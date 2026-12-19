@@ -116,7 +116,7 @@ from mindroom.matrix_rtc.events import (
 )
 from mindroom.matrix_rtc.focus import SfuGrant
 from mindroom.matrix_rtc.frame_keys import _SharedWith
-from mindroom.matrix_rtc.screen_share import SCREEN_SHARE_EVENT, ScreenShare
+from mindroom.matrix_rtc.screen_share import NATIVE_SCREEN_SHARE_EVENT, SCREEN_SHARE_EVENT, ScreenShare
 from mindroom.matrix_rtc.screen_track import LatestScreenFrame
 from mindroom.matrix_rtc.transcript import CallTranscript
 from mindroom.matrix_rtc.voice_agent import (
@@ -583,7 +583,7 @@ def _manager(
     )
 
 
-def _live_config(*, agent_model: str | None = None) -> Config:
+def _live_config(*, agent_model: str | None = None, native_video: bool = False) -> Config:
     """Configure Live credentials independently from the normal agent model."""
     config = _config()
     if agent_model is not None:
@@ -594,7 +594,8 @@ def _live_config(*, agent_model: str | None = None) -> Config:
             "profiles": {
                 "live": {
                     "backend": "live",
-                    "model": "gpt-live-1",
+                    "model": "gpt-live-1.2" if native_video else "gpt-live-1",
+                    "native_video": native_video,
                     "credentials_service": "openai_live",
                     "voice": "marin",
                     "agent_model": agent_model,
@@ -8954,10 +8955,13 @@ def _screen_event(
     encrypted: bool = True,
     device: str = "ALICEDEV",
     authenticated: str = "ALICEDEV",
+    native: bool = False,
 ) -> AuthenticatedToDeviceEvent:
     user = "@alice:example.org"
+    kind = NATIVE_SCREEN_SHARE_EVENT if native else SCREEN_SHARE_EVENT
     content = {
-        "v": 1,
+        "v": 2 if native else 1,
+        **({"mode": "openai_live_video"} if native else {}),
         "room_id": ROOM_ID,
         "device_id": device,
         "active": active,
@@ -8966,9 +8970,9 @@ def _screen_event(
         **({} if encrypted else {"media_e2ee": False}),
     }
     return AuthenticatedToDeviceEvent(
-        source={"type": SCREEN_SHARE_EVENT, "sender": user, "content": content},
+        source={"type": kind, "sender": user, "content": content},
         sender=user,
-        type=SCREEN_SHARE_EVENT,
+        type=kind,
         authenticated_sender=AuthenticatedDevice(user, authenticated, "curve", "signing"),
     )
 
@@ -9280,9 +9284,11 @@ async def test_private_screen_waits_for_the_exclusive_sender_key_to_be_active(
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("deliver_frame_keys")
+@pytest.mark.parametrize("native", [False, True])
 async def test_only_current_private_intent_fences_desktop_even_on_unsupported_voice_delegate(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    native: bool,
 ) -> None:
     """An authenticated but unserviceable Start ends ordinary Desktop, not public voice."""
     send = AsyncMock()
@@ -9290,7 +9296,8 @@ async def test_only_current_private_intent_fences_desktop_even_on_unsupported_vo
     client, room = _client(), _room(encrypted=True)
     own, remote = _remote_member_event(BOT_USER, BOT_DEVICE), _remote_member_event()
     nonce, stopped = str(uuid4()), str(uuid4())
-    offer = _screen_event(nonce)
+    share_event = partial(_screen_event, native=native)
+    offer = share_event(nonce)
     async with proxy_bridge() as (bridge, media, _):
         manager = _manager(client, bridge, tmp_path, _live_config())
         try:
@@ -9298,16 +9305,16 @@ async def test_only_current_private_intent_fences_desktop_even_on_unsupported_vo
             logical = _call_state(manager).logical_call
             assert logical is not None
             fence = logical.screen_call
-            wrong_room = _screen_event(nonce)
+            wrong_room = share_event(nonce)
             wrong_room.source["content"]["room_id"] = "!other:example.org"
             stale = replace(offer, authenticated_sender=AuthenticatedDevice(remote["sender"], "ALICEDEV", "old", "old"))
             for event in (
                 wrong_room,
                 stale,
-                _screen_event("bad"),
-                _screen_event(nonce, device="ALICESECOND", authenticated="ALICESECOND"),
-                _screen_event(stopped, active=False),
-                _screen_event(stopped),
+                share_event("bad"),
+                share_event(nonce, device="ALICESECOND", authenticated="ALICESECOND"),
+                share_event(stopped, active=False),
+                share_event(stopped),
             ):
                 await manager.on_to_device_event(event)
             await bridge.connect(GRANT)
@@ -9319,8 +9326,9 @@ async def test_only_current_private_intent_fences_desktop_even_on_unsupported_vo
             assert send.await_args.args[1].device_id == "ALICEDEV"
             expected = {**offer.source["content"], "active": False, "device_id": BOT_DEVICE}
             assert send.await_args.kwargs["content"] == expected
+            assert send.await_args.kwargs["event_type"] == f"io.mindroom.screen_share_ack.v{2 if native else 1}"
             await manager.on_to_device_event(offer)
-            await manager.on_to_device_event(_screen_event(nonce, active=False))
+            await manager.on_to_device_event(share_event(nonce, active=False))
             await bridge.connect(GRANT)
             assert media[0].matched is None
             assert logical.screen_device_id is None
@@ -9383,3 +9391,90 @@ async def test_unsupported_call_denies_only_authenticated_private_share_at_start
         bridge.release_connect.set()
         await starting
         await manager.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("deliver_frame_keys")
+@pytest.mark.parametrize("encrypted", [True, False])
+async def test_native_ready_and_first_sample_pin_call_without_delegation(  # noqa: PLR0915 - one consent lifecycle
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    encrypted: bool,
+) -> None:
+    """Drive authenticated Matrix Start/Stop through both IPC endpoints without calling the provider."""
+    send = AsyncMock()
+    turns = MagicMock()
+    monkeypatch.setattr("mindroom.matrix_rtc.call_manager.send_encrypted_to_device", send)
+    monkeypatch.setattr("mindroom.matrix_rtc.call_manager.build_call_tools", _screen_tools)
+    monkeypatch.setattr("mindroom.matrix_rtc.call_manager.CallTranscript.record", turns)
+    client, room = _client(), _room(encrypted=encrypted)
+    event = partial(_screen_event, native=True, encrypted=encrypted)
+    async with proxy_bridge(encrypted=encrypted) as (bridge, media, _):
+        manager = _manager(client, bridge, tmp_path, _live_config(native_video=True))
+        try:
+            await _reconcile_roster(
+                manager,
+                client,
+                room,
+                _remote_member_event(),
+                _remote_member_event(BOT_USER, BOT_DEVICE),
+                _agent_call_state_event(),
+                _join_rule_event(),
+            )
+            logical = _call_state(manager).logical_call
+            child = media[0]
+            assert logical is not None
+            assert child.options is not None
+            assert child.options.native_video
+            assert child.options.on_conversation_turn is not None
+            child.options.on_conversation_turn("user", "Before screen", time.time())
+            await _until(lambda: turns.call_count == 1)
+            stopped = str(uuid4())
+            await manager.on_to_device_event(event(stopped, active=False))
+            await manager.on_to_device_event(event(stopped))  # An old Start cannot resurrect consent.
+            await manager.on_to_device_event(event(str(uuid4()), device="ALICESECOND", authenticated="ALICESECOND"))
+            await bridge.connect(GRANT)
+            assert child.native_ready is None
+            assert send.await_count == 0
+            share = str(uuid4())
+            await manager.on_to_device_event(event(share))
+            await _until(lambda: child.native_ready is not None)
+            assert child.native_ready is not None
+            assert child.matched is not None
+            assert logical.screen_call.is_set()
+            assert bridge.current_screen_share() is None
+            assert send.await_count == 0
+            child.native_ready()
+            await _until(lambda: send.await_count == 1)
+            expected = {
+                "v": 2,
+                "mode": "openai_live_video",
+                "room_id": ROOM_ID,
+                "device_id": BOT_DEVICE,
+                "share_id": share,
+                "track_sid": "TR_test",
+                "active": True,
+            }
+            assert send.await_args.kwargs["event_type"] == "io.mindroom.screen_share_ready.v2"
+            assert send.await_args.kwargs["content"] == expected
+            assert send.await_args.kwargs["authorize"]()
+            assert logical.screen_device_id is None  # READY must not imply exposure or a public-transcript change.
+            await manager.on_to_device_event(_screen_event(share, active=False, encrypted=encrypted))
+            child.matched(share, time.monotonic_ns() // 1_000_000)
+            await _until(lambda: send.await_count == 2)
+            assert send.await_args.kwargs["event_type"] == "io.mindroom.screen_share_ack.v2"
+            assert send.await_args.kwargs["content"] == expected
+            assert logical.screen_device_id == "ALICEDEV"
+            child.options.on_conversation_turn("assistant", "A private value", time.time())
+            await manager.on_to_device_event(event(share, active=False))
+            child.matched(share, time.monotonic_ns() // 1_000_000)
+            child.options.on_conversation_turn("assistant", "Historical private value", time.time())
+            await _until(lambda: send.await_count == 3)
+            assert send.await_args.kwargs["content"] == {**expected, "active": False}
+            assert bridge.current_screen_share() is None
+            assert logical.screen_device_id == "ALICEDEV"
+            assert logical.screen_call.is_set()
+            assert not child.closed
+            turns.assert_called_once()
+        finally:
+            await manager.shutdown()

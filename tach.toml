@@ -9460,6 +9460,8 @@ visibility = [
 [[modules]]
 path = "mindroom.matrix_rtc.live_voice_agent"
 depends_on = [
+    "mindroom.matrix_rtc.live_webrtc",
+    "mindroom.matrix_rtc.screen_share",
     "mindroom.matrix_rtc.screen_track",
     "mindroom.matrix_rtc.live_relay",
     "mindroom.matrix_rtc.spoken_turns",
@@ -9469,6 +9471,11 @@ depends_on = [
     "mindroom.model_defaults",
     "mindroom.timing",
 ]
+
+[[modules]]
+path = "mindroom.matrix_rtc.live_webrtc"
+depends_on = ["mindroom.model_defaults"]
+visibility = ["mindroom.matrix_rtc.live_voice_agent"]
 
 [[modules]]
 path = "mindroom.matrix_rtc.transcript"
@@ -9564,7 +9571,7 @@ expose = [
 [[modules]]
 path = "mindroom.matrix_rtc.screen_share"
 depends_on = ["mindroom.llm"]
-visibility = ["mindroom.matrix_rtc.audio_process", "mindroom.matrix_rtc.call_manager", "mindroom.matrix_rtc.call_tools"]
+visibility = ["mindroom.matrix_rtc.audio_process", "mindroom.matrix_rtc.call_manager", "mindroom.matrix_rtc.call_tools", "mindroom.matrix_rtc.live_voice_agent"]
 
 [[modules]]
 path = "mindroom.matrix_rtc.screen_track"

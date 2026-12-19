@@ -16,6 +16,7 @@ from mindroom.matrix_rtc.audio_protocol import encode_frame
 from mindroom.matrix_rtc.screen_share import (
     ScreenConsent,
     ScreenShare,
+    current_native_control,
     current_screen_image,
     current_screen_turn,
     parse_screen_share,
@@ -233,3 +234,61 @@ def test_queued_expiry_cannot_revoke_newer_sample_or_publication(
     active.reset_mock()
     callback(*args)
     active.assert_not_called()
+
+
+def test_native_wire_reuses_publication_identity_without_cross_mode() -> None:
+    """The exact v2 event contract cannot be accepted by the stills decoder."""
+    native = _event(v=2, mode="openai_live_video", media_e2ee=False)
+    assert parse_screen_share(native, _SHARE.user_id, _SHARE.device_id) is None
+    assert parse_screen_share(native, _SHARE.user_id, _SHARE.device_id, native=True) == (_SHARE, True, False)
+    assert parse_screen_share(_event(), _SHARE.user_id, _SHARE.device_id, native=True) is None
+    assert parse_screen_share({**native, "mode": "stills"}, _SHARE.user_id, _SHARE.device_id, native=True) is None
+    assert _SHARE.ack_content("agent", active=True, native=True) == {
+        "v": 2,
+        "mode": "openai_live_video",
+        "room_id": _SHARE.room_id,
+        "device_id": "agent",
+        "share_id": _SHARE.share_id,
+        "track_sid": _SHARE.track_sid,
+        "active": True,
+    }
+
+
+@pytest.mark.asyncio
+async def test_native_readiness_precedes_pixels_and_first_admission_is_generation_bound(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Hold the first generation until parent privacy admission, and never expose a still."""
+    monkeypatch.setattr(screen_share, "_now_ms", lambda: _NOW)
+    events = []
+    screen = ScreenConsent(events.append)
+    assert screen.update(
+        _SHARE,
+        active=True,
+        allowed=lambda: True,
+        ack=lambda active: events.append(("ack", active)),
+        native_ready=lambda: events.append("ready"),
+        native_admit=lambda: events.append("private"),
+    )
+    generation = events[0]["generation"]
+    screen.sample(_SHARE.share_id, _NOW, generation=generation)
+    assert len(events) == 1
+    screen.ready(_SHARE.share_id, generation)
+    assert events[-1] == "ready"
+    assert screen.current() is None
+    screen.sample(_SHARE.share_id, _NOW, generation=generation + 1)
+    assert events[-1] == "ready"
+    screen.sample(_SHARE.share_id, _NOW, generation=generation)
+    assert events[-3:] == ["private", {"type": "AdmitScreen", "generation": generation}, ("ack", True)]
+    assert screen.current() is _SHARE
+    with screen.turn(None, native_request="MindRoom, ask the agent to check the weather, end request."):
+        assert current_native_control() is None
+    with screen.turn(_frame(), native_request="MindRoom, ask the agent to click the circle, end request."):
+        assert current_native_control() == "click"
+        assert current_screen_turn() is _SHARE
+        assert current_screen_image(_SHARE.room_id, _SHARE.user_id) is None
+        screen.clear()
+        assert current_screen_turn() is None
+        assert current_native_control() is None
+    screen.sample(_SHARE.share_id, _NOW, generation=generation)
+    assert screen.current() is None

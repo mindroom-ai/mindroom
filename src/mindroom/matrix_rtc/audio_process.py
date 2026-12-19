@@ -202,6 +202,7 @@ class ProcessLiveVoiceBridge:
         allowed: Callable[[], bool],
         ack: Callable[[bool], None] | None = None,
         ready: Callable[[], bool] = lambda: True,
+        native_ready: Callable[[], None] | None = None,
     ) -> bool:
         """Report whether this publication was handled, so a pending Start remains retryable."""
 
@@ -211,10 +212,29 @@ class ProcessLiveVoiceBridge:
         def available() -> bool | None:
             if not self._agent_started or not self._options or not ready():
                 return None
+            if native_ready is not None:
+                return self._options.native_video and self._options.on_native_exposure is not None
             check = self._options.screen_available
             return check() if check else False
 
-        return self._screen.update(share, active=active, allowed=authorized, ack=ack, available=available)
+        def mark_private() -> None:
+            assert self._options is not None
+            assert self._options.on_native_exposure is not None
+            self._options.on_native_exposure(share.device_id)
+
+        return self._screen.update(
+            share,
+            active=active,
+            allowed=authorized,
+            ack=ack,
+            available=available,
+            native_ready=native_ready,
+            native_admit=mark_private if native_ready is not None else None,
+        )
+
+    def screen_capture_ready(self, share: ScreenShare) -> bool:
+        """Revalidate the native grant immediately before releasing the blank publisher."""
+        return self._screen.pending(share)
 
     def clear_screen(self) -> None:
         """Revoke vision and control without interrupting voice."""
@@ -354,6 +374,8 @@ class ProcessLiveVoiceBridge:
                 "api_key": options.api_key,
                 "voice": options.voice,
                 "speed": options.speed,
+                "native_video": options.native_video,
+                "native_exposed": options.native_exposed,
                 "instructions": instructions,
                 "greeting_instructions": options.greeting_instructions,
             },
@@ -460,7 +482,9 @@ class ProcessLiveVoiceBridge:
         kind = message["type"]
         options = self._options
         if kind == "ScreenFrame":
-            self._screen.sample(message["share_id"], message["capture_ts_ms"])
+            self._screen.sample(message["share_id"], message["capture_ts_ms"], generation=message.get("generation"))
+        elif kind == "ScreenReady":
+            self._screen.ready(message["share_id"], message["generation"])
         elif kind == "DiscardScreenFrame":
             if self._screen_request == message["req"]:
                 self._screen_request = None
@@ -492,7 +516,12 @@ class ProcessLiveVoiceBridge:
         delegated_desktop.set(self.live_desktop)
         try:
             # Both IPC messages can arrive in the same read before this task has even started.
-            with self._screen.turn(screen_frame if request == self._screen_request else None) as admitted:
+            with self._screen.turn(
+                screen_frame if request == self._screen_request else None,
+                native_request=prompt
+                if options.native_video and desktop is not None and self.current_desktop_turn()
+                else None,
+            ) as admitted:
                 del screen_frame
                 if admitted is not None and options.on_screen_delegation is not None:
                     options.on_screen_delegation(admitted.device_id)
@@ -574,6 +603,8 @@ class ProcessLiveVoiceBridge:
             return
         self._termination_reported = True
         self.clear_screen()
+        if self._options is not None and self._options.native_video:
+            self._cancel_responds()
         if self._options is not None and self._options.on_session_terminated is not None:
             self._options.on_session_terminated(retryable)
 

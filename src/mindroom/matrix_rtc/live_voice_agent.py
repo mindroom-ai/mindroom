@@ -6,12 +6,14 @@ import asyncio
 import sys
 import time
 from collections import deque
-from dataclasses import replace
+from contextlib import suppress
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 from mindroom.background_tasks import wait_for_future_until_complete
 from mindroom.logging_config import exception_frames, get_logger
 from mindroom.matrix_rtc.live_relay import LiveRelay, desktop_turn
+from mindroom.matrix_rtc.screen_share import native_spoken_request
 from mindroom.matrix_rtc.screen_track import LatestScreenFrame, ScreenTrack, media_mode_matches
 from mindroom.matrix_rtc.spoken_turns import merge_spoken_turns
 from mindroom.matrix_rtc.voice_agent import (
@@ -27,9 +29,12 @@ from mindroom.timing import elapsed_ms_since
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
+    from livekit import rtc
     from livekit.agents import Agent, ErrorEvent
     from livekit.agents.llm import ChatContext, InputSpeechStartedEvent, RealtimeSessionReconnectedEvent
     from livekit.plugins.openai.realtime import GPTLiveDelegation, GPTLiveSession
+
+    from mindroom.matrix_rtc.live_webrtc import LiveWebRTCSession
 
 __all__ = ["LiveVoiceBridge", "LiveVoiceSession"]
 
@@ -90,12 +95,65 @@ def _commentary_chunks(text: str) -> Iterator[str]:
         yield text[start:]
 
 
+_REQUEST_NEEDED = "Ask the caller to say: MindRoom, ask the agent to [request], end request. Do not guess the request."
+_EXPOSURE_RULE = "For delegated tasks require: MindRoom, ask the agent to [request], end request."
+_VIEW_ON = "Live window sharing is on. Use only fresh frames for the current view. Don't announce this change."
+_VIEW_OFF = "Live window sharing is off. Earlier images are history only. Don't announce this change."
+
+
+class _CallerRequest:
+    """Accept an explicit application delimiter, not the provider's guess at a turn boundary."""
+
+    def __init__(self, authorized: Callable[[], bool] | None) -> None:
+        self._authorized = authorized
+        self._end = -1
+        self._text = ""
+        self._received = 0.0
+
+    def add(self, event: dict[str, Any]) -> None:
+        delta, start, end = event.get("delta"), event.get("start_ms"), event.get("end_ms")
+        if type(start) is not int or type(end) is not int or not 0 <= start < end or start < self._end:
+            return
+        now = time.monotonic()
+        if now - self._received > 2 or start - self._end > 1500:
+            self.clear()
+        self._end = end
+        if (
+            self._authorized is None
+            or not self._authorized()
+            or not isinstance(delta, str)
+            or len(self._text) + len(delta) > 1800
+        ):
+            self.clear()
+            return
+        self._received = now
+        self._text += delta
+
+    def take(self, *, explicit: bool) -> str | None:
+        text = self._text.strip()
+        if (
+            time.monotonic() - self._received <= 5
+            and self._authorized is not None
+            and self._authorized()
+            and (native_spoken_request(text) is not None if explicit else any(ch.isalnum() for ch in text))
+        ):
+            self.clear()
+            return text
+        return None
+
+    def clear(self) -> None:
+        self._text = ""
+        self._received = 0
+
+
 class _LiveDelegationRunner:
     """Own and serialize client delegations, including authorization admission."""
 
-    def __init__(self, options: LiveVoiceAgentOptions, session: GPTLiveSession) -> None:
+    def __init__(self, options: LiveVoiceAgentOptions, session: GPTLiveSession | LiveWebRTCSession) -> None:
         self._options = options
         self._session = session
+        self._caller_request = _CallerRequest(options.caller_speech_authorized) if options.native_video else None
+        self._native_exposed = options.native_exposed
         self._lock = asyncio.Lock()
         self._tasks: dict[asyncio.Task[None], str | None] = {}
         self._delegation_ids: set[str] = set()
@@ -118,6 +176,13 @@ class _LiveDelegationRunner:
             responder = self._options.speech_responder()
             self._speech_options = replace(self._options, respond=responder) if responder else None
 
+    def input_transcript(self, event: dict[str, Any]) -> None:
+        """Keep raw caller fragments separate from assistant and delegation events."""
+        if self._caller_request is not None:
+            self._caller_request.add(event)
+        if isinstance(delta := event.get("delta"), str) and delta.strip():
+            self.user_spoke()
+
     def submit(self, delegation: GPTLiveDelegation, context: ChatContext) -> None:
         """Snapshot new speech synchronously before the SDK finalizes pending text."""
         from livekit.agents.llm import ChatMessage  # noqa: PLC0415
@@ -127,16 +192,31 @@ class _LiveDelegationRunner:
         self._delegation_ids.add(delegation.id)
         self._created_at[delegation.id] = time.monotonic()
         self._log_stage(delegation.id, "created")
-        messages = tuple(
-            (item.id, item.role, item.text_content)
-            for item in context.items
-            if isinstance(item, ChatMessage) and item.role in {"user", "assistant"} and item.text_content
+        original = None
+        if self._caller_request is not None:
+            original = self._caller_request.take(explicit=self._native_exposed)
+            if original is None:
+                self._append_commentary(
+                    delegation.id,
+                    [
+                        _REQUEST_NEEDED if self._native_exposed else "Ask the caller to say what they want done.",
+                    ],
+                )
+                return
+        messages = (
+            ()
+            if self._caller_request is not None
+            else tuple(
+                (item.id, item.role, item.text_content)
+                for item in context.items
+                if isinstance(item, ChatMessage) and item.role in {"user", "assistant"} and item.text_content
+            )
         )
         speech, self._speech_options = self._speech_options, None
         relay = self._options.desktop_relay() if self._options.desktop_relay else None
         binding = relay.turn if relay is not None and not relay.closed else None
         task = asyncio.create_task(
-            self._answer(delegation, messages, self._generation, self._utterance, speech, binding),
+            self._answer(delegation, messages, self._generation, self._utterance, speech, binding, original),
         )
         self._tasks[task] = binding
         task.add_done_callback(self._on_task_done)
@@ -181,6 +261,7 @@ class _LiveDelegationRunner:
         utterance: int,
         speech: LiveVoiceAgentOptions | None,
         binding: str | None,
+        original: str | None,
     ) -> None:
         desktop_turn.set(binding)
         async with self._lock:
@@ -189,11 +270,15 @@ class _LiveDelegationRunner:
                 return
             # New speech while this request waited behind another delegation supersedes its image, not its words.
             options = speech if speech is not None and utterance == self._utterance else self._options
-            prompt, pending = self._prompt(messages, " ".join(delegation.pending_transcript.split()))
+            prompt = original
+            if prompt is None:
+                prompt, self._pending_transcript = self._prompt(
+                    messages,
+                    " ".join(delegation.pending_transcript.split()),
+                )
             # An attempted request can complete tools without returning text,
             # or fail after side effects. Never label it as new context again.
             self._message_ids.update(identifier for identifier, _, _ in messages)
-            self._pending_transcript = pending
             try:
                 response = await options.respond(prompt, options.on_tools_executed)
                 self._log_stage(delegation.id, "response_done", response_chars=len(response.text))
@@ -256,15 +341,22 @@ class _LiveDelegationRunner:
         """Return whether the SDK could send queued delegated commentary after reconnecting."""
         return bool(self._unsent_chunks)
 
-    def on_reconnected(self) -> None:
-        """Invalidate connection-scoped IDs and cancel their unfinished work."""
+    def retire_speech(self, exposed: bool = False) -> None:
+        """Retire queued work at a capture boundary without revalidating old provider delegation IDs."""
+        self._native_exposed |= exposed
         self._speech_options = None
+        if self._caller_request is not None:
+            self._caller_request.clear()
         if self._options.desktop_relay and (relay := self._options.desktop_relay()):
             relay.close()
         self._generation += 1
-        self._delegation_ids.clear()
         for task in self._tasks:
             task.cancel()
+
+    def on_reconnected(self) -> None:
+        """Invalidate connection-scoped IDs and cancel their unfinished work."""
+        self.retire_speech()
+        self._delegation_ids.clear()
 
     def stop(self) -> None:
         """Reject new work immediately when the provider session ends."""
@@ -284,7 +376,13 @@ def _build_live_agent(  # noqa: C901 - SDK class is defined lazily
     suppress_wrapped_error: Callable[[], None],
     *,
     startup_speed: float | None = None,
-) -> tuple[Agent, Callable[[float], None]]:
+    native_event: Callable[[dict[str, Any]], None] | None = None,
+) -> tuple[
+    Agent,
+    Callable[[float], None],
+    Callable[[GPTLiveSession | LiveWebRTCSession], None],
+    Callable[[bool], None],
+]:
     """Load the optional SDK only when a Live call starts."""
     from livekit.agents import Agent  # noqa: PLC0415
     from livekit.plugins.openai.realtime import GPTLiveSession  # noqa: PLC0415
@@ -293,7 +391,7 @@ def _build_live_agent(  # noqa: C901 - SDK class is defined lazily
         def __init__(self) -> None:
             super().__init__(instructions=instructions, tools=[])
             self._delegations: _LiveDelegationRunner | None = None
-            self._live_session: GPTLiveSession | None = None
+            self._live_session: GPTLiveSession | LiveWebRTCSession | None = None
             self._provider_close_task: asyncio.Task[None] | None = None
             self._last_recovered_content_close: float | None = None
             self._recovery_deadline: asyncio.TimerHandle | None = None
@@ -313,10 +411,15 @@ def _build_live_agent(  # noqa: C901 - SDK class is defined lazily
                 self._live_session.append_instructions(_live_speaking_rate_instruction(rate))
 
         async def on_enter(self) -> None:
+            if options.native_video:
+                return  # The native model attaches before it configures or starts the peer.
             session = self.duplex_session
             if not isinstance(session, GPTLiveSession):
                 msg = "GPT-Live requires a GPTLiveSession"
                 raise TypeError(msg)
+            self.attach(session)
+
+        def attach(self, session: GPTLiveSession | LiveWebRTCSession) -> None:
             self._live_session = session
             self._delegations = _LiveDelegationRunner(options, session)
             session.on("input_speech_started", self._delegations.on_speech_started)
@@ -332,6 +435,10 @@ def _build_live_agent(  # noqa: C901 - SDK class is defined lazily
             self._confirm_replacement_started()
             if self._delegations is not None and self._recovery_deadline is None:
                 self._delegations.submit(event, self.chat_ctx)
+
+        def retire_speech(self, exposed: bool) -> None:
+            if self._delegations is not None:
+                self._delegations.retire_speech(exposed)
 
         def _on_reconnected(self, _event: RealtimeSessionReconnectedEvent) -> None:
             self._awaiting_replacement_start = self._recovery_deadline is not None
@@ -351,10 +458,10 @@ def _build_live_agent(  # noqa: C901 - SDK class is defined lazily
 
         def _on_server_event(self, event: dict[str, Any]) -> None:
             event_type = event.get("type")
+            if native_event is not None:
+                native_event(event)
             if event_type == "session.input_transcript.delta" and self._delegations is not None:
-                delta = event.get("delta")
-                if isinstance(delta, str) and delta.strip():
-                    self._delegations.user_spoke()
+                self._delegations.input_transcript(event)
             if event_type == "session.commentary.appended" and self._delegations is not None:
                 self._delegations.on_commentary_acked(event)
             if event_type == "session.started":
@@ -384,7 +491,7 @@ def _build_live_agent(  # noqa: C901 - SDK class is defined lazily
             retryable = True
             fast_repeat_fallback = False
             queued_commentary_fallback = False
-            if not ending and reason == "content":
+            if not ending and reason == "content" and not options.native_video:
                 now = time.monotonic()
                 previous = self._last_recovered_content_close
                 elapsed = now - previous if previous is not None else None
@@ -521,7 +628,8 @@ def _build_live_agent(  # noqa: C901 - SDK class is defined lazily
                     logger.error("call_live_usage_unpersisted")
 
     agent = LiveCallAgent()
-    return agent, agent.set_speaking_rate
+
+    return agent, agent.set_speaking_rate, agent.attach, agent.retire_speech
 
 
 class LiveVoiceSession(VoiceSession):
@@ -544,36 +652,65 @@ class LiveVoiceSession(VoiceSession):
             return None
         return super()._describe_session_error(event)
 
-    async def _start_live_agent(self, options: LiveVoiceAgentOptions) -> None:
+    async def _start_live_agent(
+        self,
+        options: LiveVoiceAgentOptions,
+        *,
+        native_attach: Callable[[LiveWebRTCSession, Callable[[bool], None]], None] | None = None,
+        native_event: Callable[[dict[str, Any]], None] | None = None,
+    ) -> None:
         from livekit.agents import AgentSession, APIConnectOptions  # noqa: PLC0415
         from livekit.plugins.openai.realtime import GPTLiveModel  # noqa: PLC0415
 
+        if native_attach is None and options.native_video:
+            options = replace(options, native_video=False)
         if options.close_responder is not None:
             self._owned_speech_resource_closers += (options.close_responder,)
         instructions = await options.get_instructions()
+        if options.native_video and options.native_exposed:
+            instructions = f"{instructions}\n\n{_EXPOSURE_RULE}"
         startup_speed = self._pending_speaking_rate if self._pending_speaking_rate is not None else options.speed
         self._pending_speaking_rate = None
         if startup_speed is not None and startup_speed != 1.0:
             instructions = f"{instructions}\n\n{_live_speaking_rate_instruction(startup_speed)}"
-        model = GPTLiveModel(
-            model=options.model,
-            api_key=options.api_key,
-            base_url=OPENAI_BASE_URL_DEFAULT,
-            voice=options.voice,
-            delegation="client",
-            # CallManager retries transport failures with a fresh provider queue.
-            # The SDK can still reconnect after a graceful moderation close.
-            conn_options=APIConnectOptions(max_retry=0),
-        )
-        self._owned_speech_resource_closers += (model.aclose,)
-        session: AgentSession = AgentSession(llm=model)
-        self._live_agent, self._set_model_speaking_rate = _build_live_agent(
+        self._live_agent, self._set_model_speaking_rate, attach, invalidate = _build_live_agent(
             options,
             instructions,
             self._mark_moderation_error,
             startup_speed=startup_speed,
+            native_event=native_event,
         )
+        native_session: LiveWebRTCSession | None = None
+        if native_attach is not None:
+            from mindroom.matrix_rtc.live_webrtc import LiveWebRTCModel  # noqa: PLC0415
+
+            def attach_native(session: LiveWebRTCSession) -> None:
+                nonlocal native_session
+                native_session = session
+                attach(session)
+                native_attach(session, invalidate)
+
+            model = LiveWebRTCModel(
+                api_key=options.api_key,
+                voice=options.voice,
+                instructions=instructions,
+                on_session=attach_native,
+            )
+        else:
+            model = GPTLiveModel(
+                model=options.model,
+                api_key=options.api_key,
+                base_url=OPENAI_BASE_URL_DEFAULT,
+                voice=options.voice,
+                delegation="client",
+                # Retry in CallManager with a fresh provider queue, except graceful SDK moderation recovery.
+                conn_options=APIConnectOptions(max_retry=0),
+            )
+        self._owned_speech_resource_closers += (model.aclose,)
+        session: AgentSession = AgentSession(llm=model)
         await self._start_session(session, self._live_agent, options)
+        if native_session is not None:
+            await native_session.wait_ready()
         if options.greeting_instructions:
             session.generate_reply(instructions=options.greeting_instructions)
 
@@ -587,10 +724,27 @@ class LiveVoiceSession(VoiceSession):
             await super().aclose()
 
 
+def _fresh_native_stamp(captured: int) -> bool:
+    return 0 <= time.monotonic_ns() // 1_000_000 - captured <= 3000
+
+
+@dataclass(slots=True)
+class _NativeScreen:
+    generation: int
+    pending: tuple[rtc.VideoFrame, int, Callable[[], bool]] | None = None
+    admitted: bool = False
+    viewing: bool = False
+    last_sample: int = 0
+
+
 class LiveVoiceBridge(LiveVoiceSession, RealtimeVoiceBridge):
     """MatrixRTC media with GPT-Live speech."""
 
     _screen: ScreenTrack | None = None
+    _native: _NativeScreen | None = None
+    _native_session: LiveWebRTCSession | None = None
+    _native_interrupted = False
+    _retire_speech: Callable[[bool], None] | None = None
 
     def _media_ready(self) -> bool:
         """Reassert encrypted data keys, never infer an unencrypted call from missing keys."""
@@ -600,6 +754,19 @@ class LiveVoiceBridge(LiveVoiceSession, RealtimeVoiceBridge):
 
     def set_screen(self, identity: str, share_id: str, sid: str, on_frame: Callable[[str, int], None]) -> None:
         """Admit a single publication in this session's original media mode."""
+        self._capture_changed()
+        self._set_screen(identity, share_id, sid, on_frame)
+
+    def _set_screen(
+        self,
+        identity: str,
+        share_id: str,
+        sid: str,
+        on_frame: Callable[[str, int], None],
+        *,
+        on_ready: Callable[[], None] | None = None,
+        on_video: Callable[[rtc.VideoFrame, int, Callable[[], bool]], None] | None = None,
+    ) -> None:
         if (
             self._roster_vacated
             or self._participant_identities != {identity}
@@ -610,10 +777,149 @@ class LiveVoiceBridge(LiveVoiceSession, RealtimeVoiceBridge):
             return
         if self._screen is None:
             self._screen = ScreenTrack(self._room, on_frame, media_e2ee=self._e2ee_enabled)
-        self._screen.authorize(identity, share_id, sid)
+
+        def report(share_id: str, captured: int) -> None:
+            if not captured:
+                self._capture_changed()
+            on_frame(share_id, captured)
+
+        self._screen.authorize(
+            identity,
+            share_id,
+            sid,
+            on_sample=report,
+            on_ready=on_ready,
+            on_video=on_video,
+        )
+
+    def set_native_screen(
+        self,
+        identity: str,
+        share_id: str,
+        sid: str,
+        generation: int,
+        on_ready: Callable[[], None],
+        on_frame: Callable[[str, int], None],
+    ) -> None:
+        """Subscribe only to the exact publication, keeping its initial sample out of the provider."""
+        self.clear_screen()
+        self._capture_changed()
+        session = self._native_session
+        if self._native_interrupted or session is None or not session.video_ready:
+            on_frame(share_id, 0)
+            return
+        grant = self._native = _NativeScreen(generation)
+
+        def lost(share_id: str, captured: int) -> None:
+            if not captured and self._native is grant:
+                self._stop_viewing()
+            on_frame(share_id, captured)
+
+        def sample(frame: rtc.VideoFrame, captured: int, valid: Callable[[], bool]) -> None:
+            if self._native is not grant:
+                return
+            if not session.video_ready:
+                self.clear_screen()
+                return
+            grant.pending = frame, captured, valid
+            if grant.last_sample == 0 or captured - grant.last_sample >= 250:
+                grant.last_sample = captured
+                on_frame(share_id, captured)
+            self._publish_native(grant)
+
+        # Each grant binds its own callbacks; a retired reader cannot report a later grant.
+        self._set_screen(identity, share_id, sid, lost, on_ready=on_ready, on_video=sample)
+
+    def admit_native_screen(self, generation: int) -> None:
+        """Apply only the parent reply for the current fresh sample generation."""
+        if (grant := self._native) is not None and grant.generation == generation and not grant.admitted:
+            self._capture_changed(exposed=True)
+            grant.admitted = True
+            self._publish_native(grant)
+
+    def _publish_native(self, grant: _NativeScreen) -> None:
+        session = self._native_session
+        if not grant.admitted or grant.pending is None or session is None:
+            return
+        frame, captured, bound = grant.pending
+        grant.pending = None
+
+        def valid() -> bool:
+            return self._native is grant and _fresh_native_stamp(captured) and bound()
+
+        if not valid():
+            self.clear_screen()
+            return
+        if not grant.viewing:
+            session.append_instructions(f"{_VIEW_ON} {_EXPOSURE_RULE}")
+        grant.viewing = session.publish_video(frame, valid)
+        if not grant.viewing:
+            self.clear_screen()
+
+    def _stop_viewing(self) -> None:
+        grant, self._native = self._native, None
+        if grant is not None:
+            grant.pending = None
+            if (session := self._native_session) is not None:
+                session.clear_video()
+                if grant.viewing and session.video_ready:
+                    session.append_instructions(_VIEW_OFF)
+
+    def _native_event(self, event: dict[str, Any]) -> None:
+        if event.get("type") in {"error", "session.closed"}:
+            self.clear_screen()
+        elif event.get("type") == "session.resumed" and self._native_session is not None:
+            viewing = self._native and self._native.viewing and self._screen is not None and self._screen.active()
+            self._native_session.append_instructions(_VIEW_ON if viewing else _VIEW_OFF)
+
+    def _capture_changed(self, *, exposed: bool = False) -> None:
+        if self._retire_speech is not None:
+            self._retire_speech(exposed)
+
+    def _attach_native(
+        self,
+        session: LiveWebRTCSession,
+        invalidate: Callable[[bool], None],
+        terminate: Callable[[bool], None] | None,
+    ) -> None:
+        self._native_session = session
+        self._retire_speech = invalidate
+
+        def connection_changed(*_event: object) -> None:
+            if self._native_interrupted:
+                return
+            self._native_interrupted = True
+            self.clear_screen()
+            invalidate(False)
+            session.stop()
+            if terminate is not None:
+                terminate(True)
+
+        for event in ("reconnecting", "reconnected", "disconnected", "moved"):
+            self._room.on(event, connection_changed)
+
+    def _caller_speech_authorized(self) -> bool:
+        if (
+            self._native_interrupted
+            or self._roster_vacated
+            or self._audio_input is None
+            or len(self._participant_identities) != 1
+        ):
+            return False
+        identity = next(iter(self._participant_identities))
+        with suppress(Exception):
+            return (
+                len(self._room.remote_participants) == 1
+                and self._room.isconnected()
+                and media_mode_matches(self._room, media_e2ee=self._e2ee_enabled)
+                and self._audio_input.sole_microphone(identity) is not None
+                and (not self._e2ee_enabled or identity in self._decrypted)
+            )
+        return False
 
     def clear_screen(self) -> None:
         """Drop all pending and active vision without closing voice."""
+        self._stop_viewing()
         if self._screen is not None:
             self._screen.clear()
 
@@ -633,6 +939,8 @@ class LiveVoiceBridge(LiveVoiceSession, RealtimeVoiceBridge):
 
     async def aclose(self) -> None:
         """Unsubscribe before tearing down the room or waiting for pending voice work."""
+        self._native_interrupted = True
+        self.clear_screen()
         if self._screen is not None:
             await self._screen.aclose()
         await super().aclose()
@@ -667,4 +975,15 @@ class LiveVoiceBridge(LiveVoiceSession, RealtimeVoiceBridge):
         if not isinstance(options, LiveVoiceAgentOptions):
             msg = "LiveVoiceBridge requires live agent options"
             raise TypeError(msg)
-        await self._start_live_agent(options)
+        if options.native_video:
+            await self._start_live_agent(
+                replace(options, caller_speech_authorized=self._caller_speech_authorized),
+                native_attach=lambda session, invalidate: self._attach_native(
+                    session,
+                    invalidate,
+                    options.on_session_terminated,
+                ),
+                native_event=self._native_event,
+            )
+        else:
+            await self._start_live_agent(options)

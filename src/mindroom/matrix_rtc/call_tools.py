@@ -68,7 +68,7 @@ from mindroom.llm.usage import HelperUsage, MessageMetrics, ModelMetrics, Reques
 from mindroom.logging_config import get_logger
 from mindroom.matrix_rtc.live_control import live_control_turn
 from mindroom.matrix_rtc.live_desktop import delegated_desktop
-from mindroom.matrix_rtc.screen_share import current_screen_image, current_screen_turn
+from mindroom.matrix_rtc.screen_share import current_native_control, current_screen_image, current_screen_turn
 from mindroom.matrix_rtc.voice_agent import CallAgentResponse
 from mindroom.message_target import MessageTarget
 from mindroom.providers.names import ROUTE_PROVIDERS
@@ -922,6 +922,8 @@ async def _bind_call_desktop(
     prepared: ResponseTurnContext,
     build: AgentBuild,
     call: ToolCallContext,
+    *,
+    helper_eligible: bool = False,
 ) -> ResponseTurnContext:
     """Keep cached tools unmodified. Even after Stop, a stale delegate must never fall back to Olm."""
     fence = screen_call.get()
@@ -936,20 +938,29 @@ async def _bind_call_desktop(
     )
     stack.enter_context(tool_runtime_context(runtime))
     vision = prepared.live_vision
+    native_action = current_native_control() if helper_eligible else None
     projected, window = await stack.enter_async_context(
         live_control_turn(
             delegated_desktop.get(),
             build,
             call,
             allowed=lambda fn: allowed is None or allowed(fn),
-            share=current_screen_turn if vision is not None else lambda: None,
+            share=current_screen_turn if vision is not None or native_action is not None else lambda: None,
+            native_action=native_action,
             received=functools.partial(live_image_seen, runtime.turn_id),
         ),
     )
     prepared = replace(prepared, reusable_build=projected)
-    if window is not None and runtime.turn_id and vision is not None:
+    if window is not None and runtime.turn_id:
         prepared = replace(prepared, live_vision=LiveVision(runtime.turn_id, window))
     return prepared
+
+
+def _call_image_eligible(build: AgentBuild, turn: ResponseTurnContext, requested_model: str | None) -> bool:
+    """The admitted primary model alone may receive an ephemeral observation."""
+    return bool(
+        requested_model and requested_model == turn.active_model_name and build.spec.model.capabilities.live_screen,
+    )
 
 
 def _call_vision(
@@ -959,13 +970,7 @@ def _call_vision(
     requested_model: str | None,
 ) -> LiveVision | None:
     """Only the admitted primary model may receive the image. Recheck the source at transport dispatch."""
-    if (
-        not requested_model
-        or requested_model != turn.active_model_name
-        or not build.spec.model.capabilities.live_screen
-        or not turn.room_id
-        or not turn.requester_id
-    ):
+    if not _call_image_eligible(build, turn, requested_model) or not turn.room_id or not turn.requester_id:
         return None
     source = functools.partial(current_screen_image, turn.room_id, turn.requester_id)
     return LiveVision(turn_id, source) if source() is not None else None
@@ -1085,6 +1090,7 @@ async def _run_authorized_call_agent(
                         user_id=requester_id,
                         model_name=active_model_name,
                     ),
+                    helper_eligible=_call_image_eligible(build, turn, requested_model),
                 )
                 return (
                     await ai_response(

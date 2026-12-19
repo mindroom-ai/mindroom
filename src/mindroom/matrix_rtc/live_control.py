@@ -20,13 +20,14 @@ if TYPE_CHECKING:
 
 __all__ = ["live_control_turn"]
 
+_PROPERTIES = {
+    "action": {"type": "string", "enum": ["annotate", "clear_annotations", "click", "drag"]},
+    **{name: {"type": "integer", "minimum": 0, "maximum": 1000} for name in ("x", "y", "end_x", "end_y")},
+    "label": {"type": "string", "maxLength": 80},
+}
 _PARAMETERS = {
     "type": "object",
-    "properties": {
-        "action": {"type": "string", "enum": ["annotate", "clear_annotations", "click", "drag"]},
-        **{name: {"type": "integer", "minimum": 0, "maximum": 1000} for name in ("x", "y", "end_x", "end_y")},
-        "label": {"type": "string", "maxLength": 80},
-    },
+    "properties": _PROPERTIES,
     "required": ["action"],
     "additionalProperties": False,
 }
@@ -41,6 +42,7 @@ async def live_control_turn(  # noqa: C901 - short-lived closures must share a s
     allowed: Callable[[ToolFunction], bool],
     share: Callable[[], object],
     received: Callable[[], bool],
+    native_action: str | None = None,
 ) -> AsyncIterator[tuple[AgentBuild, Callable[[], Image | None] | None]]:
     """Issue one ephemeral window observation under the original call and function middleware."""
     frame: Observation | None = None
@@ -60,7 +62,14 @@ async def live_control_turn(  # noqa: C901 - short-lived closures must share a s
 
     async def control(**command: object) -> str:
         nonlocal consumed
-        if not desktop or not frame or consumed or not received() or not desktop.matches(share()):
+        if (
+            not desktop
+            or not frame
+            or consumed
+            or not received()
+            or not desktop.matches(share())
+            or (native_action is not None and command.get("action") != native_action)
+        ):
             return "No current live window response. No action sent; ask for a new instruction."
         consumed = True
         result = await desktop.act(frame, command)
@@ -87,7 +96,12 @@ async def live_control_turn(  # noqa: C901 - short-lived closures must share a s
             replace(
                 fn,
                 entrypoint=control,
-                parameters=_PARAMETERS,
+                parameters=_PARAMETERS
+                if native_action is None
+                else {
+                    **_PARAMETERS,
+                    "properties": {**_PROPERTIES, "action": {"type": "string", "enum": [native_action]}},
+                },
                 direct_only=True,
                 offer_background_after=False,
                 offer_output_path=False,

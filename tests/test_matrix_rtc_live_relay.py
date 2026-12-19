@@ -259,10 +259,14 @@ async def test_provider_barge_in_invalidates_queued_work_and_sends_priority_canc
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("encrypted", [True, False])
-@pytest.mark.parametrize("loss", ["speech", "mute", "stop"])
-async def test_gpt_live_cancels_a_real_encrypted_desktop_confirmation(
+@pytest.mark.parametrize(
+    ("loss", "native_action"),
+    [("speech", None), ("mute", None), ("stop", None), ("stop", "click")],
+)
+async def test_gpt_live_cancels_a_real_encrypted_desktop_confirmation(  # noqa: PLR0915 - one paired turn lifecycle
     encrypted: bool,
     loss: str,
+    native_action: str | None,
     room: _Room,
     provider: _ProviderHTTP,
     monkeypatch: pytest.MonkeyPatch,
@@ -288,8 +292,15 @@ async def test_gpt_live_cancels_a_real_encrypted_desktop_confirmation(
                 allowed=lambda _: True,
                 share=bridge.current_screen_share,
                 received=lambda: bool(seen),
+                native_action=native_action,
             ) as (selected, window):
                 assert window
+                if native_action is not None:
+                    tool = selected.spec.model_functions["desktop_control"]
+                    assert tool.parameters["properties"]["action"]["enum"] == ["click"]
+                    not_yet = await tool.entrypoint(action="click", x=5, y=20)
+                    assert "No action sent" in not_yet
+                    assert not shown.is_set()
                 image = window()
                 assert image
                 seen.append(image.content == _JPEG)

@@ -44,7 +44,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable
 
 _SRC = Path(__file__).resolve().parents[1] / "src"
-_AGENT_STACK = ("agno", "nio", "mindroom.agents", "mindroom.matrix_rtc.call_manager", "mindroom.memory")
+_AGENT_STACK = ("aiortc", "agno", "nio", "mindroom.agents", "mindroom.matrix_rtc.call_manager", "mindroom.memory")
 
 
 def _loaded_agent_stack(*modules: str) -> list[str]:
@@ -145,11 +145,30 @@ class FakeLiveBridge:
 
     latest: LatestScreenFrame | None = None
     matched: Callable[[str, int], None] | None = None
+    native_ready: Callable[[], None] | None = None
 
     def set_screen(self, identity: str, share: str, sid: str, callback: Callable[[str, int], None]) -> None:
         """Keep the authorized subscription callback."""
         self.calls.append(("screen", identity, share, sid))
         self.matched = callback
+
+    def set_native_screen(
+        self,
+        identity: str,
+        share: str,
+        sid: str,
+        generation: int,
+        ready: Callable[[], None],
+        callback: Callable[[str, int], None],
+    ) -> None:
+        """Expose independent publication readiness and sample events to the test."""
+        self.calls.append(("native_screen", identity, share, sid, generation))
+        self.native_ready = ready
+        self.matched = callback
+
+    def admit_native_screen(self, generation: int) -> None:
+        """Record the parent's generation-bound approval before any synthetic frame release."""
+        self.calls.append(("admit_native", generation))
 
     def clear_screen(self) -> None:
         """Invalidate this fake publication."""
@@ -967,7 +986,8 @@ async def test_proxy_forwards_speed_custom_voice_and_mid_call_set_speaking_rate(
 
 
 @pytest.mark.asyncio
-async def test_screen_delegation_requires_a_matched_sample_and_speech_under_the_same_share() -> None:
+@pytest.mark.parametrize("native_video", [False, True])
+async def test_screen_delegation_requires_a_matched_sample_and_speech_under_the_same_share(native_video: bool) -> None:
     """Exercise both IPC directions, including queued work after Stop and the independent voice path."""
     share = ScreenShare("!call:x", "@alice:x", "ALICE", "018baf70-bbef-4a09-8842-e63dd23b12db", "TR_shared")
     jpeg = b"\xff\xd8\xff" + b"X" * 262139 + b"\xff\xd9"
@@ -980,7 +1000,9 @@ async def test_screen_delegation_requires_a_matched_sample_and_speech_under_the_
         return CallAgentResponse("reply")
 
     async with proxy_bridge() as (bridge, media, _children):
-        await bridge.start_agent(replace(_main_side().options(), respond=respond, screen_available=lambda: True))
+        await bridge.start_agent(
+            replace(_main_side().options(), respond=respond, screen_available=lambda: True, native_video=native_video),
+        )
         child = media[0]
         options = child.options
         assert options is not None

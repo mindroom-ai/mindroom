@@ -513,6 +513,10 @@ class LiveVoiceAgentOptions:
     on_session_terminated: Callable[[bool], None] | None = None
     on_session_error: Callable[[str], None] | None = None
     desktop_relay: Callable[[], LiveRelay | None] | None = None
+    native_video: bool = False
+    native_exposed: bool = False
+    on_native_exposure: Callable[[str], None] | None = None
+    caller_speech_authorized: Callable[[], bool] | None = None
 
 
 type CallVoiceAgentOptions = VoiceAgentOptions | CascadedVoiceAgentOptions | LiveVoiceAgentOptions

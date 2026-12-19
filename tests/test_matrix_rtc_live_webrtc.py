@@ -1,0 +1,438 @@
+"""Exercise Live signaling and media with real, synthetic, loopback-only peers."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from typing import TYPE_CHECKING, Any
+from unittest.mock import AsyncMock
+
+import pytest
+import pytest_asyncio
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator, Callable
+
+    from aiortc import MediaStreamTrack, RTCDataChannel
+    from numpy.typing import ArrayLike
+
+    from mindroom.matrix_rtc.live_webrtc import LiveWebRTCSession
+
+pytest.importorskip("aiortc")
+pytest.importorskip("livekit.agents")
+
+import aioice.ice
+import av
+import numpy as np
+from aiohttp import web
+from aiortc import (
+    AudioStreamTrack,
+    RTCBundlePolicy,
+    RTCConfiguration,
+    RTCPeerConnection,
+    RTCSessionDescription,
+)
+from livekit import rtc
+from livekit.agents import Agent, AgentSession, llm
+from livekit.plugins.openai.realtime import GPTLiveDelegation
+
+from mindroom.matrix_rtc import live_webrtc
+from mindroom.matrix_rtc.live_voice_agent import LiveVoiceSession
+from mindroom.matrix_rtc.live_webrtc import LiveWebRTCModel
+from mindroom.matrix_rtc.voice_agent import CallAgentResponse, CallVoiceAgentOptions, LiveVoiceAgentOptions
+
+pytestmark = pytest.mark.asyncio
+
+_ID = "live_synthetic"
+
+
+def _pcm(frequency: int, rate: int) -> bytes:
+    return (10_000 * np.sin(2 * np.pi * frequency * np.arange(rate // 50) / rate)).astype("int16").tobytes()
+
+
+class _Tone(AudioStreamTrack):
+    async def recv(self) -> av.AudioFrame:
+        frame = await super().recv()
+        frame.planes[0].update(_pcm(1000, 8000))
+        return frame
+
+
+class _Provider:
+    def __init__(self) -> None:
+        self.peer = RTCPeerConnection(RTCConfiguration(iceServers=[], bundlePolicy=RTCBundlePolicy.MAX_BUNDLE))
+        self.tracks: dict[str, MediaStreamTrack] = {}
+        self.peer.on("track", lambda track: self.tracks.update({track.kind: track}))
+        self.peer.addTrack(_Tone())
+        self.peer.on("datachannel", self._register)
+        self.channel: RTCDataChannel | None = None
+        self.opened = asyncio.Event()
+        self.commands: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+        self.offer_seen = False
+        self.reject_video = False
+
+    def _register(self, channel: RTCDataChannel) -> None:
+        assert channel.label == "oai-events"
+        self.channel = channel
+        channel.on("message", self._receive)
+        self.opened.set()
+
+    def _receive(self, data: str) -> None:
+        event = json.loads(data)
+        self.commands.put_nowait(event)
+        if event["type"] == "session.close":
+            self.send("session.closed", reason="close_requested", usage={"seconds": 4})
+
+    def send(self, kind: str, **fields: object) -> None:
+        assert self.channel is not None
+        self.channel.send(json.dumps({"type": kind, "event_id": f"server_{kind}", **fields}))
+
+    async def offer(self, request: web.Request) -> web.Response:
+        self.offer_seen = True
+        assert request.headers["Authorization"] == "Bearer synthetic"
+        data = await request.json()
+        assert data["session"] == {
+            "model": "gpt-live-1.2",
+            "instructions": "Synthetic instructions",
+            "audio": {"output": {"voice": "marin"}},
+            "delegation": {"type": "client"},
+            "store": False,
+        }
+        assert data["transport"]["type"] == "webrtc"
+        sdp = data["transport"]["sdp"]
+        candidates = [line.split() for line in sdp.splitlines() if line.startswith("a=candidate:")]
+        assert candidates
+        assert all(c[4] == "127.0.0.1" and c[6:8] == ["typ", "host"] for c in candidates)
+        await self.peer.setRemoteDescription(RTCSessionDescription(sdp, "offer"))
+        await self.peer.setLocalDescription(await self.peer.createAnswer())
+        answer = self.peer.localDescription.sdp
+        if self.reject_video:
+            # Keep recvonly/H264 attributes to distinguish explicit port rejection from a codec mismatch.
+            answer = "\r\n".join(
+                " ".join(["m=video", "0", *line.split()[2:]]) if line.startswith("m=video ") else line
+                for line in answer.split("\r\n")
+            )
+        return web.json_response(
+            {"session": {"id": _ID}, "transport": {"type": "webrtc", "sdp": answer}},
+            status=201,
+        )
+
+    async def video_packets(self) -> int:
+        return sum(
+            row.packetsReceived
+            for row in (await self.peer.getStats()).values()
+            if row.type == "inbound-rtp" and row.kind == "video"
+        )
+
+
+@pytest_asyncio.fixture
+async def provider(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[_Provider]:
+    """Replace only the external endpoint and candidate discovery, never media or events."""
+    monkeypatch.setattr(aioice.ice, "get_host_addresses", lambda **_kwargs: ["127.0.0.1"])
+    peer = _Provider()
+    app = web.Application()
+    app.router.add_post("/v1/live/sessions", peer.offer)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    try:
+        await web.TCPSite(runner, "127.0.0.1", 0).start()
+        ((_, port),) = runner.addresses
+        monkeypatch.setattr(live_webrtc, "_LIVE_SESSIONS_URL", f"http://127.0.0.1:{port}/v1/live/sessions")
+        yield peer
+    finally:
+        await peer.peer.close()
+        await runner.cleanup()
+
+
+def _model(on_session: Callable[[LiveWebRTCSession], None]) -> LiveWebRTCModel:
+    return LiveWebRTCModel(
+        api_key="synthetic",
+        voice="marin",
+        instructions="Synthetic instructions",
+        on_session=on_session,
+    )
+
+
+def _picture(gray: int) -> rtc.VideoFrame:
+    return rtc.VideoFrame(96, 64, rtc.VideoBufferType.RGBA, bytes((gray, gray, gray, 255)) * (96 * 64))
+
+
+def _has_tone(pcm: ArrayLike, sample_rate: int, target_hz: int) -> bool:
+    samples = np.asarray(pcm, dtype=float)
+    peak = int(np.argmax(abs(np.fft.rfft(samples * np.hanning(samples.size)))))
+    return abs(peak * sample_rate / samples.size - target_hz) <= 50 and max(abs(samples)) > 2000
+
+
+async def _input_tone(session: LiveWebRTCSession) -> None:
+    pcm = _pcm(500, 16000)
+    while True:
+        session.push_audio(rtc.AudioFrame(pcm, 16000, 1, 320))
+        await asyncio.sleep(0.02)
+
+
+async def _hear_mic(provider: _Provider) -> None:
+    while True:
+        frame = await provider.tracks["audio"].recv()
+        assert isinstance(frame, av.AudioFrame)
+        if _has_tone(frame.to_ndarray().reshape(-1, 2).mean(axis=1), frame.sample_rate, 500):
+            return
+
+
+async def _hear_model(session: LiveWebRTCSession) -> None:
+    async for output in session.audio_stream:
+        if _has_tone(output.frame.data, output.frame.sample_rate, 1000):
+            return
+    pytest.fail("Provider audio ended without a tone")
+
+
+async def _decoded_gray(provider: _Provider) -> tuple[float, int]:
+    frame = await provider.tracks["video"].recv()
+    assert isinstance(frame, av.VideoFrame)
+    assert frame.pts is not None
+    return float(frame.to_ndarray(format="rgb24").mean()), frame.pts
+
+
+async def _grant(session: LiveWebRTCSession, gray: int) -> None:
+    # Each generation supplies new frames; the RTP decoder needs a following packet to flush a picture.
+    for _ in range(5):
+        assert session.publish_video(_picture(gray), lambda: True)
+        await asyncio.sleep(0.10)
+
+
+async def test_real_peers_are_audio_duplex_and_send_video_only_during_grants(provider: _Provider) -> None:  # noqa: PLR0915 - one peer across Stop and regrant.
+    """Idle video has no samples, Stop drops pending pixels, and the peer survives a fresh grant."""
+    started = asyncio.Event()
+    closed_ready: asyncio.Queue[bool] = asyncio.Queue()
+
+    def install(session: LiveWebRTCSession) -> None:
+        assert not provider.offer_seen
+
+        def on_event(event: dict[str, Any]) -> None:
+            if event["type"] == "session.started":
+                started.set()
+            elif event["type"] == "session.closed":
+                closed_ready.put_nowait(session.video_ready)
+
+        session.on("openai_server_event_received", on_event)
+
+    async with _model(install) as model, asyncio.timeout(12):
+        session = model.session()
+        await session._update_session()
+        await provider.opened.wait()
+        assert not session.video_ready
+        assert not session.publish_video(_picture(64), lambda: True)
+        await asyncio.sleep(0.12)
+        assert await provider.video_packets() == 0  # Negotiated and connected, but no accepted start.
+        provider.send("session.started", session={"id": _ID})
+        await started.wait()
+        assert session.video_ready
+        assert not session.publish_video(_picture(64), lambda: False)
+        mic = asyncio.create_task(_input_tone(session))
+        try:
+            await asyncio.gather(_hear_mic(provider), _hear_model(session))
+            assert await provider.video_packets() == 0  # Audio RTP flows, but there is no grant.
+
+            await _grant(session, 40)
+            gray, first_pts = await _decoded_gray(provider)
+            assert gray < 65
+            before_stop = await provider.video_packets()
+            assert before_stop > 0
+
+            # A frame accepted into the mailbox is not a promise to emit it.
+            assert session.publish_video(_picture(110), lambda: True)
+            session.clear_video()
+            assert not session.publish_video(_picture(110), lambda: False)
+            still_valid = True
+            assert session.publish_video(_picture(110), lambda: still_valid)
+            still_valid = False  # External revocation even if the caller has not cleared the mailbox.
+            await asyncio.sleep(0.25)
+            assert await provider.video_packets() == before_stop
+            await asyncio.gather(_hear_mic(provider), _hear_model(session))
+            assert await provider.video_packets() == before_stop
+
+            await _grant(session, 220)
+            while True:
+                gray, pts = await _decoded_gray(provider)
+                if gray > 195:
+                    break
+                assert gray < 65  # A pre-Stop encoder packet can reach the decoder late; no 110-gray frame may.
+            assert pts > first_pts
+            assert session.session_id == _ID
+            assert await provider.video_packets() > before_stop
+
+            provider.send("session.closed", reason="remote_hangup", usage={"seconds": 4})
+            assert not await closed_ready.get()  # Fence before application observers see the close.
+            assert not session.publish_video(_picture(64), lambda: True)
+        finally:
+            mic.cancel()
+            await asyncio.gather(mic, return_exceptions=True)
+
+
+async def test_h264_rejected_is_an_error_not_audio_only(provider: _Provider) -> None:
+    """An answer can explicitly reject H.264 even while retaining its advertised codec."""
+    provider.reject_video = True
+    errors: asyncio.Queue[llm.RealtimeModelError] = asyncio.Queue()
+    async with _model(lambda session: session.on("error", errors.put_nowait)) as model, asyncio.timeout(8):
+        session = model.session()
+        await session._update_session()
+        failure = await errors.get()
+        assert not failure.recoverable
+        assert "H.264" in str(failure.error)
+        assert not session.video_ready
+        assert not session.publish_video(_picture(64), lambda: True)
+        assert session.session_id is None
+
+
+async def test_agent_session_greeting_raw_events_delegation_and_graceful_close(provider: _Provider) -> None:  # noqa: PLR0915 - one peer's greeting through final usage.
+    """Use the real playout seam and keep visual delegation separate from caller transcripts."""
+    sessions: list[LiveWebRTCSession] = []
+    starts: asyncio.Queue[bool] = asyncio.Queue()
+    stops = asyncio.Event()
+    delegations: asyncio.Queue[GPTLiveDelegation] = asyncio.Queue()
+    transcripts: asyncio.Queue[llm.InputTranscriptionCompleted] = asyncio.Queue()
+    output_text: asyncio.Queue[llm.DuplexOutputTranscriptDelta] = asyncio.Queue()
+    raw_out: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    raw_in: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+
+    def install(session: LiveWebRTCSession) -> None:
+        assert not provider.offer_seen
+        sessions.append(session)
+        session.on("input_speech_started", lambda _event: starts.put_nowait(True))
+        session.on("input_speech_stopped", lambda _event: stops.set())
+        session.on("input_audio_transcription_completed", transcripts.put_nowait)
+        session.on("transcript_delta", output_text.put_nowait)
+        session.on("delegation_created", delegations.put_nowait)
+        session.on("openai_client_event_queued", raw_out.put_nowait)
+        session.on("openai_server_event_received", raw_in.put_nowait)
+
+    async with _model(install) as model, asyncio.timeout(12):
+        agent_session = AgentSession(llm=model)
+        try:
+            history = llm.ChatContext.empty()
+            history.add_message(role="user", content="Old synthetic context must not reach the provider.")
+            await agent_session.start(Agent(instructions="Synthetic instructions", chat_ctx=history), record=False)
+            (session,) = sessions
+            agent_session.generate_reply(instructions="Say hello.")
+            await provider.opened.wait()
+            assert provider.commands.empty()
+            provider.send("session.input_transcript.delta", delta="Pre-start text", start_ms=0, end_ms=200)
+            provider.send("session.started", session={"id": _ID})
+            assert (await raw_in.get())["type"] == "session.started"
+            greeting = await provider.commands.get()
+            assert greeting["type"] == "session.thinking.append"
+            assert greeting["delegation_id"] is None
+            assert "Say hello." in greeting["content"]
+            assert await raw_out.get() == greeting
+
+            provider.send(
+                "session.delegation.created",
+                delegation={"type": "delegation", "target": "client", "id": "task_1"},
+                pending_transcript="Unattributed visual text",
+            )
+            assert await delegations.get() == GPTLiveDelegation(id="task_1", pending_transcript="")
+            assert starts.empty()
+            assert transcripts.empty()
+            provider.send("session.output_transcript.delta", delta="Hello", start_ms=0, end_ms=200)
+            assert await output_text.get() == llm.DuplexOutputTranscriptDelta("Hello", 0, 200)
+            assert starts.empty()
+            assert transcripts.empty()
+            provider.send("session.input_transcript.delta", delta="Caller words", start_ms=250, end_ms=600)
+            assert await starts.get()
+            partial = await transcripts.get()
+            assert (partial.transcript, partial.is_final) == ("Caller words", False)
+            final = await transcripts.get()
+            assert (final.item_id, final.transcript, final.is_final) == (partial.item_id, "Caller words", True)
+            await stops.wait()
+
+            session.append_instructions("The view is off.")
+            session.append_commentary("Task complete.", delegation_id="task_1")
+            instruction, commentary = await provider.commands.get(), await provider.commands.get()
+            assert (instruction["type"], instruction["content"]) == ("session.instructions.append", "The view is off.")
+            assert (commentary["type"], commentary["delegation_id"]) == ("session.commentary.append", "task_1")
+            assert instruction["event_id"] != commentary["event_id"]
+            assert [await raw_out.get(), await raw_out.get()] == [instruction, commentary]
+            await session.aclose()
+            assert (await provider.commands.get())["type"] == "session.close"
+            assert not session.video_ready
+            events = [raw_in.get_nowait() for _ in range(raw_in.qsize())]
+            assert any(event["type"] == "session.closed" and event["usage"] == {"seconds": 4} for event in events)
+        finally:
+            await agent_session.aclose()
+
+
+async def test_started_must_match_the_http_session(provider: _Provider) -> None:
+    """An open data channel cannot activate viewing with a different Live session ID."""
+    errors: asyncio.Queue[llm.RealtimeModelError] = asyncio.Queue()
+    async with _model(lambda session: session.on("error", errors.put_nowait)) as model, asyncio.timeout(8):
+        session = model.session()
+        await session._update_session()
+        await provider.opened.wait()
+        provider.send("session.started", session={"id": "live_other"})
+        assert not (await errors.get()).recoverable
+        assert session.session_id is None
+        assert not session.publish_video(_picture(64), lambda: True)
+
+
+async def test_native_voice_runner_keeps_sdk_greeting_rate_usage_and_caller_authority(provider: _Provider) -> None:
+    """The production Live runner attaches before startup and shares the real AgentSession seam."""
+
+    class LocalVoice(LiveVoiceSession):
+        async def _start_session(self, session: AgentSession, agent: Agent, options: CallVoiceAgentOptions) -> None:
+            del options
+            self._session = session
+            await session.start(agent, record=False)
+
+    voice = LocalVoice()
+    respond = AsyncMock(return_value=CallAgentResponse("Synthetic task done."))
+    usage = AsyncMock()
+    options = LiveVoiceAgentOptions(
+        get_instructions=AsyncMock(return_value="Synthetic instructions"),
+        model="gpt-live-1.2",
+        api_key="synthetic",
+        voice="marin",
+        respond=respond,
+        record_usage=usage,
+        native_video=True,
+        caller_speech_authorized=lambda: True,
+        greeting_instructions="Say hello to the synthetic caller.",
+    )
+    retire: list[Callable[[bool], None]] = []
+    async with asyncio.timeout(12):
+        starting = asyncio.create_task(
+            voice._start_live_agent(options, native_attach=lambda _session, invalidate: retire.append(invalidate)),
+        )
+        try:
+            await provider.opened.wait()
+            provider.send("session.started", session={"id": _ID})
+            provider.send("session.usage.updated", usage={"seconds": 2})
+            await starting
+            greeting = await provider.commands.get()
+            assert greeting["type"] == "session.thinking.append"
+            assert "Say hello" in greeting["content"]
+            voice.set_speaking_rate(0.75)
+            instruction = await provider.commands.get()
+            assert instruction["type"] == "session.instructions.append"
+            assert "0.75x" in instruction["content"]
+            provider.send("session.input_transcript.delta", delta="Check the weather.", start_ms=0, end_ms=300)
+            provider.send("session.delegation.created", delegation={"target": "client", "id": "ordinary"})
+            assert (await provider.commands.get())["delegation_id"] == "ordinary"
+            respond.assert_awaited_once_with("Check the weather.", None)
+            respond.reset_mock()
+            retire[0](True)  # First parent-authorized native frame changes speech admission for this call.
+            provider.send("session.delegation.created", delegation={"target": "client", "id": "screen"})
+            assert "Do not guess" in (await provider.commands.get())["content"]
+            respond.assert_not_awaited()
+            spoken = "MindRoom, ask the agent to check the weather, end request."
+            provider.send("session.input_transcript.delta", delta=spoken, start_ms=500, end_ms=800)
+            provider.send("session.delegation.created", delegation={"target": "client", "id": "speech"})
+            result = await provider.commands.get()
+            assert result["content"] == "Synthetic task done."
+            assert result["delegation_id"] == "speech"
+            respond.assert_awaited_once_with(spoken, None)
+        finally:
+            starting.cancel()
+            await asyncio.gather(starting, return_exceptions=True)
+            await voice.aclose()
+    totals = [call.args[0] for call in usage.await_args_list]
+    assert totals[0].duration_seconds == 2
+    assert totals[-1].duration_seconds == 4
+    assert totals[-1].finalized
