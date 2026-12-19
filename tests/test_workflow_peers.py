@@ -59,9 +59,12 @@ from mindroom.turn_model import ModelScope, resolve_turn_model
 from mindroom.workflow_runs import agent_nodes, peers
 from mindroom.workflow_runs import engine as engine_module
 from mindroom.workflow_runs import interactions as interactions_module
+from mindroom.workflow_runs import nodes as workflow_nodes
+from mindroom.workflow_runs import store as workflow_store
 from mindroom.workflow_runs.graph import graph_rows
 from mindroom.workflow_runs.models import (
     TERMINAL_RUN_STATES,
+    WorkflowNode,
     WorkflowNodeState,
     WorkflowRun,
     WorkflowRunState,
@@ -91,6 +94,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
     from pathlib import Path
 
+    from mindroom.config.database import ResolvedStoreDatabase
     from mindroom.hooks.context import ToolBeforeBatchContext, ToolBeforeCallContext
     from mindroom.llm.provider import ModelRequest, StreamEvent
     from mindroom.llm.runs import RunRecord
@@ -143,6 +147,175 @@ async def local_stack(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncI
             stack.gateway_url = stack.scripts.gateway_url = f"http://127.0.0.1:{port}/api/script-gateway"
             yield stack
         await stack.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["send", "state", "inbox", "delayed-inbox"])
+async def test_script_peer_effect_and_outcome_commit_together(
+    tmp_path: Path,
+    workflow_database: ResolvedStoreDatabase,
+    monkeypatch: pytest.MonkeyPatch,
+    kind: str,
+) -> None:
+    """Crash after the node outcome reaches SQL but before commit; a new connection sees neither write."""
+    with workflow_stack(tmp_path, database=workflow_database) as stack:
+        run = await stack.start()
+        inbox = kind.endswith("inbox")
+        delayed = kind == "delayed-inbox"
+        reader = NodeRef("script", 1, "script")
+        if delayed:
+            waiting = _waiting_inbox(run)
+            waiting = stack.store.put_node(waiting, run.epoch)
+        if inbox:
+            peers.steer(stack.store, run.run_id, op_id="owner-mail", text="next", epoch=run.epoch)
+        request = (
+            {"wait_seconds": 0}
+            if inbox
+            else {"to": "script", "text": "hello"}
+            if kind == "send"
+            else {"op": "set", "key": "sample", "value": "hello"}
+        )
+
+        async def execute() -> None:
+            if delayed:
+                await interactions_module.wait_inbox(stack.engine, waiting, run.epoch, 60)
+            else:
+                await stack.submit("@0", kind, request)
+
+        def crash(*_args: object) -> None:
+            msg = "simulated crash before commit"
+            raise RuntimeError(msg)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(workflow_store, "_write_spill", crash)
+            with pytest.raises(RuntimeError, match="simulated crash before commit"):
+                await execute()
+        with closing(WorkflowRunStore.from_database(workflow_database, sqlite_path=stack.store.database_path)) as read:
+            assert read.get_node(run.run_id, "@0") == (waiting if delayed else None)
+            assert len(peers.all_messages(read, run.run_id)) == int(inbox)
+            assert peers.all_state(read, run.run_id) == {}
+            if inbox:
+                with peers.peek_unread(read, run.run_id, reader, ("script",)) as rows:
+                    assert [mail["text"] for _, mail in rows] == ["next"]
+        await execute()
+        node = stack.store.get_node(run.run_id, "@0")
+        assert node is not None
+        assert node.state is WorkflowNodeState.COMPLETED
+        # The original SDK retry gets the same receipt, not a second peer effect or settlement notification.
+        assert (await stack.submit("@0", node.kind, node.request)).id == f"n{node.seq}"
+        assert stack.store.settlement_revision(run.run_id) == 1
+        with closing(WorkflowRunStore.from_database(workflow_database, sqlite_path=stack.store.database_path)) as read:
+            assert read.get_node(run.run_id, node.key) == node
+            if inbox:
+                assert isinstance(node.result, dict)
+                assert [mail["text"] for mail in node.result["messages"]] == ["next"]
+                with peers.peek_unread(read, run.run_id, reader, ("script",)) as rows:
+                    assert list(rows) == []
+            elif kind == "send":
+                assert [mail["text"] for mail in peers.all_messages(read, run.run_id)] == ["hello"]
+            else:
+                assert peers.all_state(read, run.run_id) == {"sample": "hello"}
+                assert peers.get_state(read, run.run_id, op_id="observe", key="sample")["version"] == 1
+        await stack.engine.close()
+
+
+@pytest.mark.asyncio
+async def test_session_turn_mail_rolls_back_with_the_turn(
+    tmp_path: Path,
+    workflow_database: ResolvedStoreDatabase,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Between-turn mail is not acknowledged before the consuming turn owns a durable node."""
+    with workflow_stack(tmp_path, database=workflow_database, extra_tools=("workflow",), require_approval=()) as stack:
+        await stack.open_jobs()
+        stack.script_agents(monkeypatch)
+        run = await stack.start()
+        _route_agents(stack, lambda _request: answer("done"))
+        await stack.result("@0", "session", {"name": "reviewer"})
+        await stack.result("@1", "turn", {"session": "@0", "turn": 1, "message": "first"})
+        await stack.result("@2", "send", {"to": "reviewer", "text": "check this"})
+        request = {"session": "@0", "turn": 2, "message": "second"}
+
+        def crash(*_args: object) -> None:
+            msg = "simulated crash before commit"
+            raise RuntimeError(msg)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(workflow_store, "_write_spill", crash)
+            with pytest.raises(RuntimeError, match="simulated crash before commit"):
+                await stack.submit("@3", "turn", request)
+        with closing(WorkflowRunStore.from_database(workflow_database, sqlite_path=stack.store.database_path)) as read:
+            assert read.get_node(run.run_id, "@3") is None
+            with read.read_connection() as conn:
+                mail = conn.execute("SELECT was_read FROM workflow_messages WHERE run_id = ?", (run.run_id,)).fetchone()
+            assert mail is not None
+            assert not mail["was_read"]
+        assert await stack.result("@3", "turn", request) == "done"
+        turn = stack.store.get_node(run.run_id, "@3")
+        assert turn is not None
+        assert turn.request["effective_message"] == (
+            "Messages received since your last turn:\nscript: check this\n\nsecond"
+        )
+        await stack.close()
+
+
+def _waiting_inbox(run: WorkflowRun) -> WorkflowNode:
+    return WorkflowNode(
+        run_id=run.run_id,
+        key="@0",
+        kind="inbox",
+        lane="",
+        idx=0,
+        attempt=run.attempt,
+        state=WorkflowNodeState.WAITING,
+        waiting_on="peer",
+        digest="legacy",
+        request={"wait_seconds": 60},
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("legacy_receipt", [False, True], ids=["late-after-stop", "legacy-receipt"])
+async def test_waiting_inbox_reconciliation(
+    tmp_path: Path,
+    workflow_database: ResolvedStoreDatabase,
+    *,
+    legacy_receipt: bool,
+) -> None:
+    """A late waiter cannot consume after cancellation; an older committed receipt is not lost on restart."""
+    with workflow_stack(tmp_path, database=workflow_database) as stack:
+        run = await stack.start()
+        node = stack.store.put_node(_waiting_inbox(run), run.epoch)
+        reader = NodeRef("script", 1, "script")
+        peers.steer(stack.store, run.run_id, op_id="owner-mail", text="next", epoch=run.epoch)
+        if legacy_receipt:
+            reply = peers.read_call(stack.store, run.run_id, op_id="@0:1", reader=reader, names=("script",))
+            assert reply is not None
+            async with stack.engine.condition(run.run_id):
+                assert not await workflow_nodes.reconcile(stack.engine, run, node, run.epoch)
+        else:
+            assert stack.store.settle_node(
+                run.run_id,
+                node.key,
+                node.generation,
+                run.epoch,
+                state=WorkflowNodeState.CANCELLED,
+            )
+            await interactions_module.wait_inbox(stack.engine, node, run.epoch, 60)
+        with closing(WorkflowRunStore.from_database(workflow_database, sqlite_path=stack.store.database_path)) as read:
+            persisted = read.get_node(run.run_id, node.key)
+            assert persisted is not None
+            if legacy_receipt:
+                assert (persisted.state, persisted.result, persisted.wire_digest) == (
+                    WorkflowNodeState.COMPLETED,
+                    reply,
+                    None,
+                )
+            else:
+                assert persisted.state is WorkflowNodeState.CANCELLED
+                with peers.peek_unread(read, run.run_id, reader, ("script",)) as rows:
+                    assert [mail["text"] for _, mail in rows] == ["next"]
+        await stack.engine.close()
 
 
 def _ref(stack: WorkflowStack, key: str) -> NodeRef:
@@ -757,7 +930,8 @@ async def test_peer_mail_joins_the_request_after_tool_results_and_advances_the_t
     assert sum(message.id == delivered.id for message in last.messages) == 1
     assert _tool_outputs(last) == [{}, {"messages": []}]
     sender = _ref(stack, "@1")
-    assert peers.withdraw_unread(stack.store, stack.run_id, sender.key, sender.generation) == 0
+    with stack.store.write_transaction(run_id=stack.run_id) as conn:
+        assert workflow_store.withdraw_unread(conn, stack.run_id, sender.key, sender.generation) == 0
 
 
 @pytest.mark.asyncio
@@ -1426,6 +1600,81 @@ async def test_session_gets_queued_messages_in_front_of_its_next_turn(stack: Wor
     )
     assert sum("Watch out for edge case" in text for text in second_turn) == 1
     assert _tool_outputs(model.requests[-1])[-1] == {"messages": []}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("workflow_database", ["sqlite", "postgres"], indirect=True)
+@pytest.mark.parametrize("delivery", ["automatic", "explicit", "between-turns"])
+async def test_owner_steering_uses_script_inbox_not_peer_name(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    workflow_database: ResolvedStoreDatabase,
+    delivery: str,
+) -> None:
+    """Peers named script advance only over ordinary mail; the real script still sees owner steering."""
+    with workflow_stack(tmp_path, database=workflow_database, extra_tools=("workflow",), require_approval=()) as stack:
+        await stack.open_jobs()
+        stack.script_agents(monkeypatch)
+        await stack.start()
+        try:
+            await _read_with_script_name(stack, delivery)
+        finally:
+            await stack.close()
+
+
+async def _read_with_script_name(stack: WorkflowStack, delivery: str) -> None:
+    generating, continue_read = asyncio.Event(), asyncio.Event()
+    model = stack.child_script(answer("done"))
+    named = {"name": "script"}
+    if delivery == "explicit":
+
+        async def hold() -> None:
+            generating.set()
+            await continue_read.wait()
+
+        model = stack.child_script([Await(hold), *calls(tool_call("read_peer_messages", "read"))], answer("done"))
+        await stack.submit("@0", "agent", {"prompt": "Read your inbox", **named}, named)
+        await asyncio.wait_for(generating.wait(), SETTLE_TIMEOUT_SECONDS)
+    elif delivery == "between-turns":
+        model = stack.child_script(answer("first"), answer("done"))
+        await stack.result("@0", "session", named, named)
+        await stack.result("@1", "turn", {"session": "@0", "turn": 1, "message": "First turn"}, named)
+
+    await stack.call("workflow_write", action="steer", run_id=stack.run_id, message="owner steering")
+    await asyncio.to_thread(
+        peers.send,
+        stack.store,
+        stack.run_id,
+        op_id="peer-to-script",
+        sender=NodeRef("!peer", 1, "peer"),
+        to="script",
+        text="ordinary mail",
+    )
+    if delivery == "between-turns":
+        key = "@2"
+        await stack.result(key, "turn", {"session": "@0", "turn": 2, "message": "Read your inbox"}, named)
+        received = _user_texts(model.requests[-1])[-1]
+    else:
+        key = "@0"
+        continue_read.set()
+        await stack.result(key, "agent", {"prompt": "Read your inbox", **named}, named)
+        received = (
+            str(_tool_outputs(model.requests[-1]))
+            if delivery == "explicit"
+            else str(_delivered_mail(model.requests[0]))
+        )
+    assert "ordinary mail" in received
+    assert "owner steering" not in received
+    assert not any(
+        "owner steering" in str(message.content) for request in model.requests for message in request.messages
+    )
+    assert _unread_texts(stack, key, "script") == []
+    inbox = await stack.result("@3", "inbox", {"wait_seconds": 0})
+    assert [(m["text"], m.get("origin")) for m in inbox["messages"]] == [
+        ("owner steering", "owner"),
+        ("ordinary mail", None),
+    ]
+    assert await stack.result("@4", "inbox", {"wait_seconds": 0}) == {"messages": []}
 
 
 @pytest.mark.asyncio
@@ -2122,7 +2371,9 @@ agents:
         with store.write_transaction() as conn:
             for seq, (key, name) in enumerate([("@0", "backend"), ("@1", "frontend"), ("@2", "integrator")], start=1):
                 conn.execute(
-                    "INSERT INTO workflow_nodes VALUES "
+                    "INSERT INTO workflow_nodes (run_id, key, seq, kind, lane, idx, digest, request_json, generation, "
+                    "attempt, state, waiting_on, handle_json, stale, label, name, phase, members_json, session_key, "
+                    "cached, started_at, ended_at, result_json, result_file, error_json, links_json) VALUES "
                     "(?, ?, ?, 'agent', '', ?, 'd', '{}', 1, 1, 'running', NULL, '{}', 0, ?, ?, NULL, '[]', NULL, 0, "
                     "'2026-01-01T00:00:00Z', '2026-01-01T00:00:01Z', ?, NULL, '{}', '{}')",
                     (run_id, key, seq, seq, name, name, json.dumps("ok")),
@@ -2173,6 +2424,50 @@ async def test_resume_edited_send_resolves_reachability_against_current_attempt(
     # After the current attempt's reviewer finishes, sending to it still fails with PeerUnreachableError.
     with pytest.raises(NodeFailed, match=r"'reviewer' has finished and will not read this\. Use spawn\(\)"):
         await stack.result("@3", "send", {"to": "reviewer", "text": "too late"})
+
+
+@pytest.mark.asyncio
+async def test_refused_replacement_send_withdraws_held_mail_only_on_commit(
+    tmp_path: Path,
+    workflow_database: ResolvedStoreDatabase,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Rolling back a refused generation keeps the original mail; committing it retires unread mail."""
+    with workflow_stack(tmp_path, database=workflow_database, extra_tools=("workflow",), require_approval=()) as stack:
+        await stack.open_jobs()
+        stack.script_agents(monkeypatch)
+        run = await stack.start()
+        model = _route_agents(stack, lambda _request: answer("done"))
+        await stack.result("@1", "send", {"to": "reviewer", "text": "old instruction"})
+        await stack.finish_attempt(result="done")
+        await stack.resume(run.run_id)
+        await stack.result("@0", "agent", {"prompt": "Finish", "name": "finished"}, meta={"name": "finished"})
+        replacement = {"to": "finished", "text": "new instruction"}
+        reader = NodeRef("@2", 1, "reviewer")
+
+        def crash(*_args: object) -> None:
+            msg = "crash before replacement commit"
+            raise RuntimeError(msg)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(workflow_store, "_write_spill", crash)
+            with pytest.raises(RuntimeError, match="crash before replacement commit"):
+                await stack.submit("@1", "send", replacement)
+        with closing(WorkflowRunStore.from_database(workflow_database, sqlite_path=stack.store.database_path)) as read:
+            original = read.get_node(run.run_id, "@1")
+            assert original is not None
+            assert original.generation == 1
+            with peers.peek_unread(read, run.run_id, reader, ("reviewer",)) as rows:
+                assert [mail["text"] for _, mail in rows] == ["old instruction"]
+
+        with pytest.raises(NodeFailed, match="has finished and will not read this"):
+            await stack.result("@1", "send", replacement)
+        refused = stack.store.get_node(run.run_id, "@1")
+        assert refused is not None
+        assert (refused.generation, refused.state) == (2, WorkflowNodeState.FAILED)
+        await stack.result("@2", "agent", {"prompt": "Review", "name": "reviewer"}, meta={"name": "reviewer"})
+        assert _delivered_mail(model.requests[-1]) == []
+        await stack.close()
 
 
 @pytest.mark.asyncio

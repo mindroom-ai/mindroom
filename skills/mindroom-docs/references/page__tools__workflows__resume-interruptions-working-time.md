@@ -47,6 +47,10 @@ The run's job stays `running`, and within about a minute of the interruption, or
 A write that finished before the interruption is not made again, and neither is a write whose end is unknown: that call is `indeterminate`, as described above.
 A run whose script had already returned its report ends with that report and gets no new attempt.
 
+The rules below describe ordinary recovery, which can retry queued calls.
+When a live amendment protects earlier calls, the next attempt retries a queued call only if it can prove the work did not start and queueing the call had no effect.
+If queueing drained session mail, withdrew unread mail from the call it replaced, or may have had an effect, the next attempt keeps the `interrupted` outcome instead of rerunning the call.
+
 - The next attempt starts once the requester's access to the agent in the run's room is confirmed; while MindRoom cannot check it yet, for example because the agent's bot has not synced or room membership is still loading after a start, the run waits `starting`.
   Every attempt is checked in this way when it starts, the first one of a run and one that `workflow_write(action="resume", ...)` asked for included.
   When the access is gone, or the bot is no longer in the run's room, the run ends `interrupted` with `The requester no longer has access.`

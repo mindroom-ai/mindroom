@@ -288,7 +288,7 @@ Matrix sync callback
 | `orchestration/workflow_runtime.py` | Builds the workflow store and engine on the script runtime, ties the engine's life to the orchestrator's, and follows each script-runtime pass by settling runs whose attempts ended, resuming interrupted ones with their owner's live context, and pruning runs past the script retention |
 | `orchestration/script_checks.py` | Bridges scheduled `script_check` triggers onto `script_runs`: headless `ToolRuntimeContext` reconstruction, decoupled cold-launch timeout and process-exit observation (`observe_process_exit`), and tracked background worker retirement/pruning |
 | `custom_tools/script.py` | `script` agent tool: start, inspect, cancel, and list the requester's background scripts |
-| `custom_tools/workflow.py` | `workflow_read` and `workflow_write` agent tools: reserve a workflow run and start it as its background job or wait for it inline, read, cancel or resume the requester's runs, continue a run's job after a restart, and resume a run for its requester's control event |
+| `custom_tools/workflow.py` | `workflow_read` and `workflow_write` agent tools: reserve a workflow run and start it as its background job or wait for it inline, read, cancel or resume the requester's runs, and admit inline steering and amendments from the direct Matrix owner, continue a run's job after a restart, and resume a run for its requester's control event |
 | `script_runs/manager.py` | Starts, polls, and cancels script runs in a worker or unsafe-local, and finalizes their cleanup |
 | `script_runs/store.py` | The primary-only SQLite store of script runs and their tool-call receipts, with atomic state transitions |
 | `script_runs/legacy_schema.py` | Script-run columns that older releases' databases lack |
@@ -306,7 +306,8 @@ Matrix sync callback
 | `workflow_constants.py` | Receipt and continuation keys and local workflow storage paths |
 | `workflow_runs/models.py` | Workflow run and node records, their states, dispatch handles, and the run ID |
 | `workflow_runs/store.py` | The SQLite store of workflow runs, nodes, usage entries, and log lines, with versioned migrations, spilled large results, and the epoch that every write of an attempt must name |
-| `workflow_runs/replay.py` | Pure replay rules: a call's digest, lane keys, what a submitted call does with the node saved at its key, dirty lanes, and stale nodes |
+| `workflow_runs/amendments.py` | Proposal lifecycle and continuation handoff for live workflow amendments |
+| `workflow_runs/replay.py` | Shared workflow replay decisions, wire and canonical request evidence, and protected prefix coverage |
 | `workflow_runs/engine.py` | The workflow engine: a run's attempts on the script runtime and the one check that admits each, per-run coordination state and concurrency places, working time, ending an attempt or run, and the run's state from its attempt |
 | `workflow_runs/budget_recovery.py` | Workflow agent admission and restart spend floors, including checkpoints whose usage has not settled |
 | `workflow_runs/nodes.py` | Script gateway calls and node dispatch: admitting and replaying saved calls on resume, tool nodes and delegated gates on the broker with their dispatch handles, reconciling unsettled nodes from their handles, and observing script exit after finish |

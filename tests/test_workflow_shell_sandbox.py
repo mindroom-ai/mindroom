@@ -856,7 +856,10 @@ async def test_named_worker_owner_takes_precedence_over_ambient_turn_id(
                 ),
             ):
                 _, call = _resolve_named_shell_dispatch(
-                    stand_ins, shell_toolkit.run_shell_command, ("echo hi",), {"worker": "box"}
+                    stand_ins,
+                    shell_toolkit.run_shell_command,
+                    ("echo hi",),
+                    {"worker": "box"},
                 )
                 assert call is not None
                 assert call._fleet.owner_id == "workflow:explicit-owner"
@@ -880,13 +883,7 @@ async def test_interrupted_workflow_run_replay_preserves_pods_until_terminal_set
 
         # Attempt replay (STARTING) must keep run-scoped worker resources alive.
         run = stack.store.get_run(stack.run_id)
-        replayed = await stack.engine.end_run(
-            run,
-            WorkflowRunState.STARTING,
-            None,
-            finished_at=None,
-            previous_source_digest=run.source_digest,
-        )
+        replayed = await stack.engine.end_run(run, WorkflowRunState.STARTING, None, finished_at=None)
         assert replayed.state is WorkflowRunState.STARTING
         assert worker_key not in backend.retired
         assert named_module._fleets

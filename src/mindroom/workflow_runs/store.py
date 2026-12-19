@@ -10,6 +10,7 @@ from collections import OrderedDict, defaultdict
 from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass, fields, replace
 from datetime import datetime
+from os import fstat
 from threading import Condition, Lock, local
 from typing import TYPE_CHECKING, Any, cast
 
@@ -32,7 +33,9 @@ from mindroom.workflow_runs.models import (
     NESTED_CALLER_OWNER_PREFIX,
     SERVED_RUN_STATES,
     TERMINAL_RUN_STATES,
+    Amendment,
     DispatchHandle,
+    NodeProtection,
     WorkflowNode,
     WorkflowNodeState,
     WorkflowRun,
@@ -40,8 +43,22 @@ from mindroom.workflow_runs.models import (
     nested_owner_parent,
     validated_workflow_run_id,
 )
-from mindroom.workflow_runs.postgres_backend import PostgresBackend, PostgresConnection, PostgresSchemaError
-from mindroom.workflow_runs.replay import DIRTY_DIGEST, parent_group, result_digest, split_key
+from mindroom.workflow_runs.postgres_backend import (
+    AMENDMENT_SCHEMA,
+    PostgresBackend,
+    PostgresConnection,
+    PostgresSchemaError,
+)
+from mindroom.workflow_runs.replay import (
+    DIRTY_DIGEST,
+    has_amendment_proof,
+    mandatory_history,
+    owns_child_group,
+    parent_group,
+    result_digest,
+    sdk_transcript,
+    split_key,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Mapping, Sequence
@@ -56,6 +73,7 @@ if TYPE_CHECKING:
 __all__ = [
     "SCHEMA_VERSION",
     "InvocationCost",
+    "PrepareNode",
     "SupersededAttemptError",
     "UsageSummary",
     "UsageTotals",
@@ -71,7 +89,9 @@ __all__ = [
     "open_workflow_run_store",
     "owned_run",
     "redact_json_text",
+    "require_live_control",
     "sum_usage",
+    "withdraw_unread",
     "workflow_store_read_errors",
 ]
 
@@ -114,13 +134,14 @@ _RUN_UPDATE_FIELDS = frozenset(field.name for field in fields(WorkflowRun)) - {
     *_OWNER_COLUMNS,
 }
 _ENDED_NODE_STATES = frozenset(WorkflowNodeState) - LIVE_NODE_STATES
+_WITHDRAWS_MAIL = frozenset({"agent", "turn", "send"})
 type _SettlementListener = Callable[[], object]
 
 _NOT_FAN_OUT = "members_json = 'null'"
 # What a stamp may change on a node: never its identity, its generation, or its outcome.
 _NODE_STAMP_FIELDS = frozenset(
     {"state", "waiting_on", "handle", "attempt", "stale", "label", "name", "phase", "members"}
-    | {"session_key", "cached", "started_at", "links"},
+    | {"session_key", "cached", "started_at", "links", "wire_digest", "protected"},
 )
 _HEADLESS_ROOMS = "headless:%"
 _TERMINAL_STATE_VALUES = tuple(sorted(TERMINAL_RUN_STATES))
@@ -186,6 +207,9 @@ class WorkflowRunWorker:
     resource_profile: str | None
     sandbox_json: str | None
     created_at: str
+
+
+type PrepareNode = Callable[[WorkflowConnection, WorkflowNode], WorkflowNode]
 
 
 class WorkflowRunStoreError(ValueError):
@@ -398,6 +422,7 @@ class WorkflowRunStore:
         max_active: int | None = None,
         turn_restrictions: TurnRestrictions | None = None,
         kept_delivery: dict[str, object] | None = None,
+        clear_prefix: bool = False,
         **changes: object,
     ) -> WorkflowRun:
         """Write the named fields of one run for the holder of *epoch*, and return the stored run.
@@ -446,6 +471,7 @@ class WorkflowRunStore:
                 kept = None if run.job_id else _retained_claim(kept_delivery or run.outcome_text())
                 edits["claims"] = dict.fromkeys(run.claims) | {run.owner: kept, taker: None}
             _require_slot(connection, run, max_active)
+            _update_amendments(connection, run, edits, clear_prefix=clear_prefix)
             if rerun_keys:
                 if isinstance(connection, PostgresConnection):
                     connection.execute(
@@ -462,6 +488,113 @@ class WorkflowRunStore:
             return self._committing_admission(updated, changed_owner=taker is not None)
 
         return self.write(update, changed=run_id)
+
+    def amendments(self, run_id: str, limit: int = 10) -> list[Amendment]:
+        """Read the most recent proposal receipts without loading source."""
+        # Sort the UTC second and its zero-padded microseconds before the stable tie-break.
+        with self.read_connection() as connection:
+            rows = connection.execute(
+                f"SELECT {_AMENDMENT_FIELDS} FROM workflow_amendments WHERE run_id = ? "  # noqa: S608
+                "ORDER BY substr(created_at, 1, 19) DESC, "
+                "substr(replace(substr(created_at, 21), 'Z', '') || '000000', 1, 6) DESC, id DESC LIMIT ?",
+                (run_id, limit),
+            ).fetchall()
+        return [_amendment(row) for row in rows]
+
+    def amendment(self, run_id: str, proposal_id: str) -> Amendment | None:
+        """Read a single deduplicated receipt without reopening its source file."""
+        with self.read_connection() as connection:
+            return _select_amendment(connection, run_id, proposal_id)
+
+    def propose_amendment(
+        self,
+        run_id: str,
+        proposal: Amendment,
+        source: str,
+        *,
+        available: bool,
+        refusal: Callable[[], str | None] | None = None,
+    ) -> Amendment:
+        """Queue one candidate, or return the original receipt of a redelivered call."""
+
+        def queue(connection: WorkflowConnection) -> Amendment:
+            if (prior := _select_amendment(connection, run_id, proposal.id)) is not None:
+                return prior
+            require_live_control(connection, run_id, proposal.epoch if available else None, refusal=refusal)
+            if _pending_amendment(connection, run_id, "id") is not None:
+                msg = "An amendment is already queued for this run."
+                raise WorkflowRunStoreError(msg)
+            _insert(
+                connection,
+                "INSERT INTO workflow_amendments",
+                asdict(proposal)
+                | {
+                    "run_id": run_id,
+                    "source": source,
+                    "created_at": utc_timestamp(),
+                },
+            )
+            _append_log(connection, run_id, "Workflow amendment queued.")
+            return proposal
+
+        return self.write(queue, run_id=run_id, changed=run_id)
+
+    def pending_amendment(self, run_id: str) -> str | None:
+        """Read whether a cut needs a transaction without loading a candidate's source."""
+        with self.read_connection() as connection:
+            row = _pending_amendment(connection, run_id, "id")
+        return None if row is None else row["id"]
+
+    def decide_amendment(
+        self,
+        run: WorkflowRun,
+        proposal_id: str,
+        status: str,
+        admit: Callable[[], str | None],
+        *,
+        offered: Sequence[WorkflowNode] = (),
+    ) -> tuple[str, list[WorkflowNode]] | str | None:
+        """Persist an exact cut or settle its proposal under the same run fence."""
+
+        def decide(connection: WorkflowConnection) -> tuple[str, list[WorkflowNode]] | str | None:
+            require_live_control(connection, run.run_id, run.epoch)
+            pending = _pending_amendment(connection, run.run_id, "*")
+            if pending is None or pending["id"] != proposal_id:
+                prior = _select_amendment(connection, run.run_id, proposal_id)
+                if prior is not None and prior.status in (status, "rejected"):
+                    return prior.status  # A decision can outlive its acknowledgement.
+                raise SupersededAttemptError(run.run_id)
+            if status == "applied" and (pending["status"] != "validating" or pending["epoch"] != run.epoch):
+                raise SupersededAttemptError(run.run_id)
+            refusal = admit()  # Re-admit on each transaction retry, including interrupted offers.
+            if status == pending["status"] == "validating":
+                refusal = _VALIDATION_INTERRUPTED
+            if status == "validating" and refusal is None:
+                return _offer_cut(connection, run, pending)
+            decision = "rejected" if refusal is not None else status
+            if decision == "applied":
+                _write_run(
+                    connection,
+                    run,
+                    {
+                        "revision": proposal_id,
+                        "source": pending["source"],
+                        "source_digest": pending["to_digest"],
+                        "previous_source_digest": run.source_digest,
+                    },
+                )
+            elif decision == "rejected":
+                for protection in (NodeProtection.NONE, NodeProtection.RECOVERING):
+                    seqs = [n.seq for n in offered if n.protected is protection]
+                    _set_protection(connection, run.run_id, seqs, protection)
+            _close_amendments(connection, run.run_id, decision, refusal)
+            return decision
+
+        return self.write(decide, run_id=run.run_id, changed=run.run_id)
+
+    def protected_nodes(self, run_id: str) -> list[WorkflowNode]:
+        """Read the durable recovery prefix without loading request and result payloads."""
+        return self._select_nodes("run_id = ? AND protected != 0", (run_id,), light=True)
 
     def note_budget_stop(
         self,
@@ -577,12 +710,22 @@ class WorkflowRunStore:
         write: Callable[[WorkflowConnection], tuple[T, _SettlementListener | None]],
     ) -> T:
         """Fire the listener captured by the fenced write only after commit."""
-        result, settled = self.write(write, run_id=run_id, changed=run_id)
+        result, settled = self.write(write, run_id=run_id)
+        if result and self.on_change is not None:
+            self.on_change(run_id)
         if settled is not None:
             settled()
         return result
 
-    def put_node(self, node: WorkflowNode, epoch: int, *, dirty_after: bool = False) -> WorkflowNode:
+    def put_node(
+        self,
+        node: WorkflowNode,
+        epoch: int,
+        *,
+        dirty_after: bool = False,
+        prepare: PrepareNode | None = None,
+        withdraw_old_mail: bool = True,
+    ) -> WorkflowNode:
         """Claim a new key, or the next generation of a saved one, for the holder of *epoch*; return the node as stored.
 
         A new key gets the run's next sequence number and a saved one keeps its own.
@@ -609,9 +752,13 @@ class WorkflowRunStore:
                     msg = f"Node {node.key} is at generation {saved['generation']}; generation {node.generation} cannot replace it."
                     raise WorkflowRunConflictError(msg)
                 seq = saved["seq"]
-            preview, result_file, spill = self._prepare_result(node.run_id, seq, node.generation, node.result)
+                if withdraw_old_mail and node.kind in _WITHDRAWS_MAIL:
+                    # An admitted replacement supersedes unread mail even if dispatch later refuses it.
+                    withdraw_unread(connection, node.run_id, node.key, saved["generation"])
+            prepared = node if prepare is None else prepare(connection, node)
+            preview, result_file, spill = self._prepare_result(node.run_id, seq, node.generation, prepared.result)
             stored = replace(
-                node,
+                prepared,
                 seq=seq,
                 result=preview,
                 result_file=result_file,
@@ -619,8 +766,8 @@ class WorkflowRunStore:
             )
             _put_node(connection, stored)
             _write_spill(connection, stored.run_id, stored.seq, stored.generation, spill)
-            settled = node.state in _ENDED_NODE_STATES and node.members is None
-            _count_progress(connection, node.run_id, node.state, settled=settled)
+            settled = stored.state in _ENDED_NODE_STATES and stored.members is None
+            _count_progress(connection, node.run_id, stored.state, settled=settled)
             if dirty_after:
                 _forget_after(connection, node.run_id, node.key, node.attempt)
             return stored, self._settlement_listener(node.run_id) if settled else None
@@ -643,6 +790,7 @@ class WorkflowRunStore:
         epoch: int,
         *,
         dirty_after: bool = False,
+        display_owner: WorkflowNode | None = None,
         **changes: object,
     ) -> bool:
         """Stamp fields on *generation* of a node for the holder of *epoch*; false when the node has moved on.
@@ -671,8 +819,11 @@ class WorkflowRunStore:
                 if row is None:
                     return False
                 _forget_after(connection, run_id, key, row["attempt"])
-                return True
-            return updated.rowcount == 1
+            elif updated.rowcount != 1:
+                return False
+            if display_owner is not None and display_owner.kind != "group":
+                _adopt_display_groups(connection, display_owner, changes["attempt"])
+            return True
 
         return self.write(stamp, run_id=run_id, changed=run_id)
 
@@ -712,8 +863,7 @@ class WorkflowRunStore:
             cached = self._cache_get(self._nodes_cache, key)
             if cached is None:
                 where = "run_id = ?" if include_stale else "run_id = ? AND stale = 0"
-                columns = (_PG_LIGHT_COLUMNS if self.is_postgres else _LIGHT_COLUMNS) if light else "*"
-                rows = _select_node_rows(connection, where, (run_id,), columns)
+                rows = _select_node_rows(connection, where, (run_id,), light=light)
                 nodes = [_node_from_row(row) for row in rows]
                 if key is None or sum(map(_row_chars, rows)) > _MAX_CACHED_NODE_LIST_CHARS:
                     return nodes
@@ -748,13 +898,14 @@ class WorkflowRunStore:
         """Return every `turn` node of *session_key* in *run_id* (stale included), in submission order."""
         return self._select_nodes("run_id = ? AND kind = 'turn' AND session_key = ?", (run_id, session_key))
 
-    def node_states(self, run_id: str) -> frozenset[WorkflowNodeState]:
-        """Return the states the run's current nodes are in, excluding peer waits (which do not pause for a person)."""
+    def node_states(self, run_id: str, attempt: int) -> frozenset[WorkflowNodeState]:
+        """Return states for the work clock, excluding peer waits and passive orphans."""
         with self.read_connection() as connection:
             rows = connection.execute(
-                "SELECT DISTINCT state FROM workflow_nodes "
-                "WHERE run_id = ? AND stale = 0 AND NOT (state = 'waiting' AND COALESCE(waiting_on, '') = 'peer')",
-                (run_id,),
+                "SELECT DISTINCT state FROM workflow_nodes "  # noqa: S608 - fixed orphan predicate
+                "WHERE run_id = ? AND stale = 0 AND NOT (state = 'waiting' AND COALESCE(waiting_on, '') = 'peer') "
+                f"AND NOT ({_passive_orphan(connection)})",
+                (run_id, attempt),
             ).fetchall()
         return frozenset(WorkflowNodeState(row["state"]) for row in rows)
 
@@ -770,11 +921,15 @@ class WorkflowRunStore:
         error: dict[str, object] | None = None,
         links: Mapping[str, str] | None = None,
         dirty_after: bool = False,
+        waiting_result: Callable[[WorkflowConnection], object | None] | None = None,
+        abandoned: bool = False,
     ) -> bool:
         """Record how *generation* of a node ended, for the holder of *epoch*; false when it moved on or has an outcome.
 
         An unsettled node takes any end, and an `indeterminate` one takes the proven outcome of a late receipt.
         Nonempty *links* augment the saved links, taking precedence on shared keys.
+        A waiting result may consume local mail and must return None if there is nothing to settle yet.
+        A safe abandoned generation is historical position only, unless its claim or job already affected the mailbox.
         """
         if state not in _ENDED_NODE_STATES:
             msg = f"A node settles into an ended state, not {state}."
@@ -783,8 +938,11 @@ class WorkflowRunStore:
         def settle(connection: WorkflowConnection) -> tuple[bool, _SettlementListener | None]:
             _fenced(connection, run_id, epoch)
             pg = isinstance(connection, PostgresConnection)
+            claim = (
+                "kind, protected, CASE WHEN kind = 'turn' THEN request_json END AS request_json, " if abandoned else ""
+            )
             saved = connection.execute(
-                f"SELECT seq, state, result_file, attempt, links_json, {_NOT_FAN_OUT} AS counts_settlement "  # noqa: S608
+                f"SELECT {claim}seq, state, result_file, attempt, links_json, {_NOT_FAN_OUT} AS counts_settlement "  # noqa: S608
                 "FROM workflow_nodes WHERE run_id = ? AND key = ? AND generation = ?",
                 (run_id, key, generation),
             ).fetchone()
@@ -793,7 +951,12 @@ class WorkflowRunStore:
             proven = saved["state"] == WorkflowNodeState.INDETERMINATE and state is not WorkflowNodeState.INDETERMINATE
             if saved["state"] in _ENDED_NODE_STATES and not proven:
                 return False, None
-            preview, result_file, spill = self._prepare_result(run_id, saved["seq"], generation, result)
+            value = result
+            if waiting_result is not None and (
+                saved["state"] != WorkflowNodeState.WAITING or (value := waiting_result(connection)) is None
+            ):
+                return False, None
+            preview, result_file, spill = self._prepare_result(run_id, saved["seq"], generation, value)
             projection = ""
             if pg:
                 merged = json.loads(saved["links_json"]) if links else None
@@ -807,11 +970,23 @@ class WorkflowRunStore:
                 link_sql = "coalesce(json_patch(links_json, ?), links_json)"
                 extra = ()
                 links_json = _dumps(dict(links)) if links else None
+            disposable = abandoned and _may_abandon_claim(connection, run_id, key, generation, saved)
             connection.execute(
                 "UPDATE workflow_nodes "  # noqa: S608 - fixed backend-specific SET clauses
                 "SET state = ?, result_json = ?, result_file = ?, error_json = ?, ended_at = ?, waiting_on = NULL, "
-                f"links_json = {link_sql}{projection} WHERE run_id = ? AND key = ?",
-                (state, _dumps(preview), result_file, _dumps(error), utc_timestamp(), links_json, *extra, run_id, key),
+                f"abandoned = ?, links_json = {link_sql}{projection} WHERE run_id = ? AND key = ?",
+                (
+                    state,
+                    _dumps(preview),
+                    result_file,
+                    _dumps(error),
+                    utc_timestamp(),
+                    int(disposable),
+                    links_json,
+                    *extra,
+                    run_id,
+                    key,
+                ),
             )
             _write_spill(connection, run_id, saved["seq"], generation, spill)
             _count_progress(connection, run_id, state, settled=bool(saved["counts_settlement"]))
@@ -823,7 +998,7 @@ class WorkflowRunStore:
         return self._write_notifying(run_id, settle)
 
     def result_size(self, node: WorkflowNode) -> int:
-        """Return the encoded result size without opening or fetching a spill body."""
+        """Return the encoded size for ordinary bounded reads, not as amendment evidence."""
         if node.result_file is None:
             return len(_dumps(node.result))
         if self.is_postgres:
@@ -833,12 +1008,12 @@ class WorkflowRunStore:
         return (self.directory / node.result_file).stat().st_size
 
     def iter_result_bytes(self, node: WorkflowNode) -> Generator[bytes]:
-        """Yield encoded JSON in bounded chunks, without buffering the complete spill."""
+        """Yield one complete spill in bounded chunks, or fail instead of reporting EOF."""
         if node.result_file is None:
             yield _dumps(node.result).encode()
-        elif self.is_postgres:
-            remaining = self.result_size(node)
-            part = 0
+            return
+        if self.is_postgres:
+            remaining, part = self.result_size(node), 0
             while remaining > 0:
                 # Release the pool slot before yielding to the caller (which may be a slow HTTP client).
                 with self.read_connection() as connection:
@@ -850,14 +1025,19 @@ class WorkflowRunStore:
                 if not rows:
                     raise FileNotFoundError(node.result_file)
                 for row in rows:
-                    part = row["part"] + 1
                     remaining -= len(row["payload"])
+                    if row["part"] != part or remaining < 0:
+                        raise FileNotFoundError(node.result_file)
+                    part += 1
                     yield row["payload"]
-            if remaining != 0:
-                raise FileNotFoundError(node.result_file)
         else:
             with (self.directory / node.result_file).open("rb") as file:
-                yield from iter(lambda: file.read(_RESULT_CHUNK_BYTES), b"")
+                remaining = fstat(file.fileno()).st_size
+                while chunk := file.read(_RESULT_CHUNK_BYTES):
+                    remaining -= len(chunk)
+                    yield chunk
+        if remaining != 0:
+            raise FileNotFoundError(node.result_file)
 
     def whole_result(self, node: WorkflowNode) -> object:
         """Return the whole result, fetching the spill when the row only keeps a preview."""
@@ -1064,11 +1244,7 @@ class WorkflowRunStore:
 
         def append(connection: WorkflowConnection) -> None:
             _fenced(connection, run_id, epoch)
-            connection.execute(
-                "INSERT INTO workflow_log (run_id, attempt, created_at, text) "
-                "SELECT run_id, attempt, ?, ? FROM workflow_runs WHERE run_id = ?",
-                (utc_timestamp(), text.encode() if self.is_postgres else text, run_id),
-            )
+            _append_log(connection, run_id, text)
 
         self.write(append, run_id=run_id, changed=run_id)
 
@@ -1283,9 +1459,9 @@ class WorkflowRunStore:
             rows = connection.execute(query, bound).fetchall()
         return [_run_from_row(row) for row in rows]
 
-    def _select_nodes(self, where: str, params: tuple[object, ...]) -> list[WorkflowNode]:
+    def _select_nodes(self, where: str, params: tuple[object, ...], *, light: bool = False) -> list[WorkflowNode]:
         with self.read_connection() as connection:
-            rows = _select_node_rows(connection, where, params)
+            rows = _select_node_rows(connection, where, params, light=light)
         return [_node_from_row(row) for row in rows]
 
     def _cache_get[K, V](self, cache: OrderedDict[K, V], key: K | None) -> V | None:
@@ -1730,7 +1906,13 @@ def _node_from_row(row: WorkflowRow) -> WorkflowNode:
     values = _record_fields(row, skip={"light_request_json", "has_event_link", "sandboxed"})
     if isinstance(label := values["label"], bytes):
         values["label"] = label.decode()
-    values.update(state=WorkflowNodeState(values["state"]), stale=bool(values["stale"]), cached=bool(values["cached"]))
+    values.update(
+        state=WorkflowNodeState(values["state"]),
+        stale=bool(values["stale"]),
+        cached=bool(values["cached"]),
+        protected=NodeProtection(values["protected"]),
+        abandoned=bool(values["abandoned"]),
+    )
     if values["handle"] is not None:
         values["handle"] = DispatchHandle(**values["handle"])
     if values["members"] is not None:
@@ -1752,8 +1934,10 @@ def _select_node_rows(
     connection: WorkflowConnection,
     where: str,
     params: tuple[object, ...],
-    columns: str = "*",
+    *,
+    light: bool = False,
 ) -> Sequence[WorkflowRow]:
+    columns = (_PG_LIGHT_COLUMNS if isinstance(connection, PostgresConnection) else _LIGHT_COLUMNS) if light else "*"
     return connection.execute(
         f"SELECT {columns} FROM workflow_nodes WHERE {where} ORDER BY seq",  # noqa: S608
         params,
@@ -1781,6 +1965,215 @@ def _write_run(connection: WorkflowConnection, run: WorkflowRun, changes: dict[s
             (*values.values(), run.run_id),
         )
     return run
+
+
+_AMENDMENT_COLUMNS = tuple(field.name for field in fields(Amendment))
+_AMENDMENT_FIELDS = ", ".join(_AMENDMENT_COLUMNS)
+_VALIDATION_INTERRUPTED = "Validation was interrupted; resubmit the amendment."
+
+
+def _pending_amendment(connection: WorkflowConnection, run_id: str, columns: str) -> WorkflowRow | None:
+    return connection.execute(
+        f"SELECT {columns} FROM workflow_amendments WHERE run_id = ? AND source IS NOT NULL",  # noqa: S608 - Fixed columns.
+        (run_id,),
+    ).fetchone()
+
+
+def _amendment(row: WorkflowRow) -> Amendment:
+    return Amendment(**{key: row[key] for key in _AMENDMENT_COLUMNS})
+
+
+def _select_amendment(connection: WorkflowConnection, run_id: str, proposal_id: str) -> Amendment | None:
+    row = connection.execute(
+        f"SELECT {_AMENDMENT_FIELDS} FROM workflow_amendments WHERE run_id = ? AND id = ?",  # noqa: S608
+        (run_id, proposal_id),
+    ).fetchone()
+    return None if row is None else _amendment(row)
+
+
+def _update_amendments(
+    connection: WorkflowConnection,
+    run: WorkflowRun,
+    edits: dict[str, object],
+    *,
+    clear_prefix: bool,
+) -> None:
+    if clear_prefix:
+        connection.execute("UPDATE workflow_nodes SET protected = 0 WHERE run_id = ? AND protected != 0", (run.run_id,))
+        edits["revision"] = None
+    if edits.get("finished_at") is not None or edits.get("state") in TERMINAL_RUN_STATES:
+        _close_amendments(
+            connection,
+            run.run_id,
+            "overtaken",
+            "The run stopped or reported before the amendment could apply.",
+        )
+    elif edits.get("state") is WorkflowRunState.STARTING and not clear_prefix:
+        pending = _pending_amendment(connection, run.run_id, "status")
+        if pending is not None and pending["status"] == "validating":
+            # The offer already sealed its cut; rows outside it are ordinary recovery work.
+            _close_amendments(connection, run.run_id, "rejected", _VALIDATION_INTERRUPTED)
+        elif pending is not None:
+            where = "run_id = ? AND attempt = ? AND stale = 0"
+            rows = _select_node_rows(connection, where, (run.run_id, run.attempt), light=True)
+            seqs = [n.seq for n in sdk_transcript(map(_node_from_row, rows), run.attempt) if not n.protected]
+            _set_protection(connection, run.run_id, seqs, NodeProtection.RECOVERING)
+
+
+def _adopt_display_groups(connection: WorkflowConnection, node: WorkflowNode, attempt: object) -> None:
+    where = "run_id = ? AND lane = ? AND kind = 'group'"
+    rows = _select_node_rows(connection, where, (node.run_id, node.key), light=True)
+    for group in map(_node_from_row, rows):
+        if "child_run_id" in group.links and owns_child_group(node, group):
+            connection.execute(
+                "UPDATE workflow_nodes SET attempt = ?, stale = 0, cached = 1 WHERE run_id = ? AND key = ?",
+                (attempt, node.run_id, group.key),
+            )
+
+
+def _passive_orphan(connection: WorkflowConnection) -> str:
+    """A prior unprotected passive wait has no live caller; a queued question must also be unposted."""
+    unposted = (
+        "NOT has_event_link"
+        if isinstance(connection, PostgresConnection)
+        else "json_type(links_json, '$.event_id') IS NULL"
+    )
+    return (
+        "attempt < ? AND protected = 0 AND handle_json = 'null' AND kind IN ('ask', 'sleep', 'inbox') "
+        f"AND (state = 'waiting' OR (state = 'queued' AND kind != 'inbox' AND {unposted}))"
+    )
+
+
+def _offer_cut(
+    connection: WorkflowConnection,
+    run: WorkflowRun,
+    pending: WorkflowRow,
+) -> tuple[str, list[WorkflowNode]] | None:
+    blocker = connection.execute(
+        "SELECT 1 FROM workflow_nodes WHERE run_id = ? AND state IN ('queued', 'running', 'waiting') "  # noqa: S608
+        f"AND NOT ({_passive_orphan(connection)}) LIMIT 1",
+        (run.run_id, run.attempt),
+    ).fetchone()
+    if blocker is not None:
+        return None
+    rows = list(map(_node_from_row, _select_node_rows(connection, "run_id = ?", (run.run_id,), light=True)))
+    cut = [row for row in sdk_transcript(rows, run.attempt) if mandatory_history(row)]
+    if (missing := next((row for row in cut if not has_amendment_proof(row)), None)) is not None:
+        _close_amendments(connection, run.run_id, "rejected", f"Cannot verify the original request of n{missing.seq}.")
+        return None
+    seqs = [n.seq for n in cut if n.protected is not NodeProtection.SEALED]
+    _set_protection(connection, run.run_id, seqs, NodeProtection.SEALED)
+    connection.execute(
+        "UPDATE workflow_amendments SET status = 'validating', epoch = ? WHERE run_id = ? AND id = ?",
+        (run.epoch, run.run_id, pending["id"]),
+    )
+    return pending["source"], cut
+
+
+def _set_protection(
+    connection: WorkflowConnection,
+    run_id: str,
+    seqs: list[int],
+    protection: NodeProtection,
+) -> None:
+    if seqs:
+        if isinstance(connection, PostgresConnection):
+            selection, ids = "SELECT unnest(?::bigint[])", seqs
+        else:
+            selection, ids = "SELECT value FROM json_each(?)", _dumps(seqs)
+        connection.execute(
+            "UPDATE workflow_nodes SET protected = ? WHERE run_id = ? "  # noqa: S608 - Fixed selectors.
+            f"AND seq IN ({selection})",
+            (int(protection), run_id, ids),
+        )
+
+
+def _close_amendments(connection: WorkflowConnection, run_id: str, status: str, detail: str | None) -> None:
+    changed = connection.execute(
+        "UPDATE workflow_amendments SET status = ?, detail = ?, source = NULL WHERE run_id = ? AND source IS NOT NULL",
+        (status, detail, run_id),
+    )
+    if changed.rowcount:
+        _append_log(connection, run_id, f"Workflow amendment {status}.")
+
+
+def _may_abandon_claim(
+    connection: WorkflowConnection,
+    run_id: str,
+    key: str,
+    generation: int,
+    saved: WorkflowRow,
+) -> bool:
+    """Do not abandon a prior seal or a claim that already affected the mailbox."""
+    if saved["protected"] == NodeProtection.SEALED:
+        return False
+    kind = saved["kind"]
+    if kind == "turn":
+        # A queued turn may inherit a positive cursor; only a drain changes its effective message.
+        request = json.loads(saved["request_json"])
+        message = request.get("message")
+        if not isinstance(message, str) or request.get("effective_message") != message:
+            return False
+    elif (
+        connection.execute(
+            "SELECT 1 FROM workflow_cursors WHERE run_id = ? AND reader_key = ? AND reader_generation = ? AND seq > 0",
+            (run_id, key, generation),
+        ).fetchone()
+        is not None
+    ):
+        return False
+    # Only admission of this successor could have withdrawn its immediate predecessor's unread mail.
+    return (
+        generation == 1
+        or kind not in _WITHDRAWS_MAIL
+        or connection.execute(
+            "SELECT 1 FROM workflow_messages WHERE run_id = ? AND sender_key = ? AND sender_generation = ? "
+            "AND withdrawn = 1 LIMIT 1",
+            (run_id, key, generation - 1),
+        ).fetchone()
+        is None
+    )
+
+
+def withdraw_unread(connection: WorkflowConnection, run_id: str, sender_key: str, generation: int) -> int:
+    """Withdraw an old generation's unread mail when its replacement is recorded."""
+    return connection.execute(
+        "UPDATE workflow_messages SET withdrawn = 1 "
+        "WHERE run_id = ? AND sender_key = ? AND sender_generation = ? AND withdrawn = 0 AND was_read = 0",
+        (run_id, sender_key, generation),
+    ).rowcount
+
+
+def require_live_control(
+    connection: WorkflowConnection,
+    run_id: str,
+    epoch: int | None,
+    *,
+    refusal: Callable[[], str | None] | None = None,
+) -> None:
+    """Check liveness, report and current access under the run lock, after deduplication."""
+    row = connection.execute(
+        "SELECT epoch, state, finished_at, parent_run_id FROM workflow_runs WHERE run_id = ?",
+        (run_id,),
+    ).fetchone()
+    if (
+        row is None
+        or row["epoch"] != epoch
+        or row["state"] not in SERVED_RUN_STATES
+        or (row["finished_at"] is not None or row["parent_run_id"] is not None)
+    ):
+        msg = "This workflow is no longer accepting live controls."
+        raise WorkflowRunStoreError(msg)
+    if refusal is not None and (detail := refusal()) is not None:
+        raise WorkflowRunStoreError(detail)
+
+
+def _append_log(connection: WorkflowConnection, run_id: str, text: str) -> None:
+    connection.execute(
+        "INSERT INTO workflow_log (run_id, attempt, created_at, text) "
+        "SELECT run_id, attempt, ?, ? FROM workflow_runs WHERE run_id = ?",
+        (utc_timestamp(), text.encode() if isinstance(connection, PostgresConnection) else text, run_id),
+    )
 
 
 def _fenced(connection: WorkflowConnection, run_id: str, epoch: int) -> None:
@@ -1838,7 +2231,7 @@ def _forget_after(connection: WorkflowConnection, run_id: str, key: str, attempt
         connection.execute(
             """
             UPDATE workflow_nodes n SET digest = ? WHERE run_id = ?
-            AND state != 'indeterminate' AND digest != '' AND attempt < ?
+            AND state != 'indeterminate' AND digest != '' AND attempt < ? AND protected = 0
             AND EXISTS (
                 SELECT 1 FROM unnest(?::text[], ?::bigint[]) AS g(lane, idx)
                 WHERE (n.lane = g.lane AND n.idx > g.idx)
@@ -1855,7 +2248,7 @@ def _forget_after(connection: WorkflowConnection, run_id: str, key: str, attempt
         connection.execute(
             "UPDATE workflow_nodes SET digest = :dirty WHERE run_id = :run "
             "AND state != 'indeterminate' AND digest != '' "
-            "AND attempt < :attempt "
+            "AND attempt < :attempt AND protected = 0 "
             "AND ((lane = :lane AND idx > :idx) "
             "OR (substr(lane, 1, :size + 1) = :lane || '/' AND CAST(substr(lane, :size + 2) AS INTEGER) > :idx))",
             {"dirty": DIRTY_DIGEST, "run": run_id, "attempt": attempt, "lane": lane, "idx": index, "size": len(lane)},
@@ -2212,6 +2605,30 @@ def _add_run_settlement_revision(connection: sqlite3.Connection) -> None:
         )
 
 
+# LEGACY_COMPAT: Requests written before the independent replay identity.
+# Legacy format: No revision fence, protected prefix, or raw SDK request digest in SQLite v8 or PostgreSQL v3.
+# Last legacy release: v2026.12.550; the new writer records evidence on SDK admission.
+# Handling: Migrate eagerly; leave past digests absent so amendments fail closed without request evidence.
+# Coverage: tests/test_workflow_run_store.py::test_v7_migration_backfills_workflow_settlement_revision
+# and tests/test_workflow_postgres.py::test_workflow_store_upgrades_and_backfills_settlement_revision.
+def _add_amendments(connection: sqlite3.Connection) -> None:
+    runs = {row["name"] for row in connection.execute("PRAGMA table_info(workflow_runs)")}
+    nodes = {row["name"] for row in connection.execute("PRAGMA table_info(workflow_nodes)")}
+    if "revision" not in runs:
+        connection.execute("ALTER TABLE workflow_runs ADD COLUMN revision TEXT")
+    if "wire_digest" not in nodes:
+        connection.execute("ALTER TABLE workflow_nodes ADD COLUMN wire_digest TEXT")
+    if "protected" not in nodes:
+        connection.execute("ALTER TABLE workflow_nodes ADD COLUMN protected INTEGER NOT NULL DEFAULT 0")
+    for statement in AMENDMENT_SCHEMA:
+        connection.execute(statement)
+
+
+def _add_abandoned_generation(connection: sqlite3.Connection) -> None:
+    if not any(row["name"] == "abandoned" for row in connection.execute("PRAGMA table_info(workflow_nodes)")):
+        connection.execute("ALTER TABLE workflow_nodes ADD COLUMN abandoned INTEGER NOT NULL DEFAULT 0")
+
+
 # Each entry upgrades the database by one schema version; the stored version is how many have run.
 _MIGRATIONS: tuple[Callable[[sqlite3.Connection], None] | None, ...] = (
     _create_schema,
@@ -2222,5 +2639,7 @@ _MIGRATIONS: tuple[Callable[[sqlite3.Connection], None] | None, ...] = (
     _add_state_version,
     _add_run_budget_stop,
     _add_run_settlement_revision,
+    _add_amendments,
+    _add_abandoned_generation,
 )
 SCHEMA_VERSION = len(_MIGRATIONS)

@@ -9,7 +9,9 @@ import hashlib
 import inspect
 import io
 import json
+import sys
 import threading
+from concurrent.futures import Future
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast, get_type_hints
 from urllib.error import HTTPError, URLError
@@ -25,7 +27,7 @@ from mindroom.script_runs.launch_contract import (
     WORKFLOW_GATEWAY_UNREACHABLE_EXIT_CODE,
     WORKFLOW_SUPERSEDED_EXIT_CODE,
 )
-from mindroom.script_runs.transport import ScriptGatewayTransport
+from mindroom.script_runs.transport import GatewayHTTPError, ScriptGatewayTransport
 from mindroom.workflow_runs.replay import node_digest
 from tests.workflow_helpers import TOKEN, FakeWorkflowGateway, completed, failed, sdk_env
 
@@ -605,6 +607,7 @@ def test_name_main_guard_is_harmless(gateway: FakeWorkflowGateway, run_source: C
     """The script loads as `__workflow__`, so its `__main__` guard is false."""
     run_source('def main(args):\n    return "ok"\n\nif __name__ == "__main__":\n    main()\n')
     assert gateway.finished == {"result": "ok"}
+    assert "__workflow__" not in sys.modules
 
 
 def test_main_receives_the_runs_args(gateway: FakeWorkflowGateway, run_source: Callable[[str], None]) -> None:
@@ -642,6 +645,19 @@ def test_missing_main_reports_what_to_do(gateway: FakeWorkflowGateway, run_sourc
     with pytest.raises(SystemExit):
         run_source("report = 1\n")
     assert "Define def main(args): and return the report. MindRoom calls it." in gateway.finished["error"]
+    assert "__workflow__" not in sys.modules
+
+
+def test_missing_workflow_source_reports_the_error(
+    gateway: FakeWorkflowGateway,
+    sdk: ModuleType,
+    tmp_path: Path,
+) -> None:
+    """A missing attempt source should appear in the run's report, not only in stderr."""
+    with pytest.raises(SystemExit) as raised:
+        sdk.run_workflow(str(tmp_path / "missing.py"))
+    assert raised.value.code == 1
+    assert "FileNotFoundError" in gateway.finished["error"]
 
 
 def test_traceback_keeps_the_users_line_numbers(
@@ -1049,7 +1065,9 @@ def test_foreach_lanes_are_keyed_by_item_value(gateway: FakeWorkflowGateway, sdk
     a, b = _item("a"), _item("b")
     [group] = gateway.nodes_of_kind("group")
     assert (group["key"], group["args"]) == ("@0", {"op": "foreach"})
-    assert group["meta"] == {"cached": True, "phase": "Research", "members": [f"/0:{b}", f"/0:{a}", f"/0:{b}#2"]}
+    assert group["meta"]["members"] == [f"/0:{b}", f"/0:{a}", f"/0:{b}#2"]
+    assert group["meta"]["phase"] == "Research"
+    assert group["meta"]["cached"] is True
     agents = {node["key"]: node["meta"] for node in gateway.nodes_of_kind("agent")}
     assert sorted(agents) == sorted([f"/0:{b}@0", f"/0:{a}@0", f"/0:{b}#2@0"])
     # A lane starts in the phase of the call that opened it, and the next call of the root lane follows the group.
@@ -1125,10 +1143,15 @@ def test_labels_follow_immediate_lanes_in_nested_fan_outs(gateway: FakeWorkflowG
     leaves = [f"{named}/0:{_item(part)}" for part in parts]
     other = f"{unnamed}/0:{_item(False)}"
     assert {node["key"]: node["meta"] for node in gateway.nodes_of_kind("group")} == {
-        "@0": {"cached": True, "members": [outer]},
+        "@0": {"cached": True, "members": [outer], "inputs": sdk._stable_inputs([batch])["inputs"]},
         f"{outer}@1": {"cached": True, "members": [named, unnamed], "label": "Batch"},
-        f"{named}@0": {"cached": True, "members": leaves, "label": "collect parts"},
-        f"{unnamed}@0": {"cached": True, "members": [other]},
+        f"{named}@0": {
+            "cached": True,
+            "members": leaves,
+            "label": "collect parts",
+            "inputs": sdk._stable_inputs(parts)["inputs"],
+        },
+        f"{unnamed}@0": {"cached": True, "members": [other], "inputs": sdk._stable_inputs([False])["inputs"]},
     }
     tools = gateway.nodes_of_kind("tool")
     labels = {node["key"]: cast("dict[str, object]", node["meta"]).get("label") for node in tools}
@@ -1557,3 +1580,25 @@ def test_fan_out_of_nothing_returns_nothing_and_still_has_its_group(
     """An empty list is a fan-out too: its group is saved, so a resume sees items that were added since."""
     assert (sdk.foreach([], str), sdk.parallel([])) == ([], [])
     assert [node["meta"]["members"] for node in gateway.nodes_of_kind("group")] == [[], []]  # type: ignore[index]
+
+
+@pytest.mark.usefixtures("in_main", "retry_clock")
+def test_amendment_control_resets_consecutive_server_faults(sdk: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
+    """There can be a full run of retryable faults on either side of a validated handoff."""
+    client = sdk._gateway()
+    decision: Future[bool] = Future()
+    script = sdk._Continuation("revision", "candidate.py", None, decision)
+    monkeypatch.setattr(sdk._local, "continuation", script)
+    cap = sdk._MAX_SERVER_FAULTS
+    statuses = iter([*([500] * cap), 412, *([500] * cap), 200])
+
+    def request(*_args: object, **_kwargs: object) -> object:
+        status = next(statuses)
+        if status == 200:
+            return completed("result", id="n1")
+        detail = {"amendment": "applied"} if status == 412 else "fault"
+        raise GatewayHTTPError(status=status, reason="test", payload={"detail": detail}, sent_bytes=0)
+
+    monkeypatch.setattr(client._transport, "request_json", request)
+    assert sdk.tool("test", "read") == "result"
+    assert decision.result(timeout=0) is True

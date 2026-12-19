@@ -2375,13 +2375,12 @@ async def test_primary_kubernetes_coerces_textual_null_shell_selectors(
     shell, target = _worker_shell(runtime_paths)
     actor = job_actor(*toolkit_job_tools(shell, authored_name="shell").values(), name="code")
     posts = _route_through(monkeypatch, backend)
-    model = ScriptedModel(
-        [
-            calls(tool_call("run_shell_command", "worker", args="echo ok", worker="null")),
-            calls(tool_call("run_shell_command", "size", args="echo ok", resource_profile="null")),
-            answer("done"),
-        ]
-    )
+    script = [
+        calls(tool_call("run_shell_command", "worker", args="echo ok", worker="null")),
+        calls(tool_call("run_shell_command", "size", args="echo ok", resource_profile="null")),
+        answer("done"),
+    ]
+    model = ScriptedModel(script)
     with tool_runtime_context(_tool_context(runtime_paths)):
         async with execution_resources(response=True):
             record = await run_job_turn(actor, model)
