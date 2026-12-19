@@ -2099,23 +2099,43 @@ async def test_file_backend_conversation_keeps_its_entrypoint_whose_first_line_i
 
 
 @pytest.mark.asyncio
-async def test_file_backend_keyword_search_matches_non_ascii_words(config: Config) -> None:
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        ("préfère café", {"L'utilisateur préfère le café noir"}),
+        ("Москве", {"Пользователь живёт в Москве"}),
+        ("東京", {"ユーザーは東京に住んでいる"}),
+        ("dark mode", {"User prefers dark mode"}),
+        ("cafe\u0301", {"L'utilisateur préfère le café noir"}),
+        ("thé", {"Le the\u0301 vert"}),
+        ("हिन्दी", {"हिन्दी में नोट"}),
+        ("عَرَبِيّ", {"نَصّ عَرَبِيّ"}),
+        ("Pythonについて", {"Python runner_2"}),
+        ("東京runner_2", {"ユーザーは東京に住んでいる", "Python runner_2"}),
+        ("runner_2東京", {"ユーザーは東京に住んでいる", "Python runner_2"}),
+        ("☕\ufe0frunner_2", {"Python runner_2"}),
+    ],
+)
+async def test_file_backend_keyword_search_matches_non_ascii_words(
+    config: Config,
+    query: str,
+    expected: set[str],
+) -> None:
     """Keyword search splits the query into whole Unicode words, so accented and non-Latin words find their memory."""
     for content in (
         "User prefers dark mode",
         "L'utilisateur préfère le café noir",
         "Пользователь живёт в Москве",
         "ユーザーは東京に住んでいる",
+        "Cafeteria runner",
+        "Le the\u0301 vert",
+        "हिन्दी में नोट",
+        "نَصّ عَرَبِيّ",
+        "Python runner_2",
     ):
         await add_agent_memory(content, "general", config)
 
-    async def found(query: str) -> list[str]:
-        return [result["memory"] for result in await search_agent_memories(query, "general", config)]
-
-    assert await found("préfère café") == ["L'utilisateur préfère le café noir"]
-    assert await found("Москве") == ["Пользователь живёт в Москве"]
-    assert await found("東京") == ["ユーザーは東京に住んでいる"]
-    assert await found("dark mode") == ["User prefers dark mode"]
+    assert {result["memory"] for result in await search_agent_memories(query, "general", config)} == expected
 
 
 @pytest.mark.asyncio

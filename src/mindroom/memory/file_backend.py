@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import os
-import re
 import stat
 from contextlib import suppress
 from dataclasses import dataclass, replace
@@ -12,7 +11,10 @@ from datetime import datetime
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from unicodedata import normalize
 from zoneinfo import ZoneInfo
+
+import regex
 
 from mindroom.ai_policy import AIPolicyError, require_embedder_allowed
 from mindroom.atomic_file import atomic_write_bytes_at, existing_file_mode
@@ -50,6 +52,7 @@ from .shared import (
 )
 
 if TYPE_CHECKING:
+    import re
     from collections.abc import Iterator, Sequence
 
     from mindroom.config.main import Config
@@ -464,15 +467,20 @@ def _load_scope_entries_for_search(scope: MemoryScope) -> list[MemoryResult]:
     return _load_scope_id_entries(scope)
 
 
+# Keep Latin identifiers separate from adjacent non-Latin text (e.g. Pythonについて).
+# Keep combining marks attached to their base characters without starting tokens on marks.
+_QUERY_TOKEN_PATTERN = regex.compile(r"(?:[\p{Latin}0-9_]\p{M}*)+|(?:(?![\p{Latin}0-9])[\p{L}\p{N}]\p{M}*)+")
+
+
 def _extract_query_tokens(query: str) -> set[str]:
-    return {token for token in re.findall(r"\w+", query.lower()) if len(token) > 1}
+    return {token for token in _QUERY_TOKEN_PATTERN.findall(normalize("NFC", query.lower())) if len(token) > 1}
 
 
 def _match_score(query_tokens: set[str], text: str) -> float:
     if not query_tokens:
         return 0.0
-    lowered = text.lower()
-    return sum(1 for token in query_tokens if token in lowered) / len(query_tokens)
+    normalized = normalize("NFC", text.lower())
+    return sum(1 for token in query_tokens if token in normalized) / len(query_tokens)
 
 
 def _format_entry_line(memory_id: str, content: str) -> str:
