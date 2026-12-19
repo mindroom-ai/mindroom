@@ -3628,6 +3628,89 @@ async def test_bot_departure_ends_active_rtc_call_during_early_shutdown(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("terminal", [True, False], ids=["shutdown", "same-room-rejoin"])
+async def test_cancelled_departure_keeps_call_stop_owned(  # noqa: PLR0915 - one detach, shutdown and rejoin lifecycle
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    *,
+    terminal: bool,
+) -> None:
+    """A cancelled departure cannot strand cleanup or let an old clear clobber a new session."""
+    client, room = _client(), _room()
+    client.rooms[ROOM_ID] = room
+    old_bridge, replacement = FakeBridge(), FakeBridge()
+    bridges = iter((old_bridge, replacement))
+    manager = _manager(client, old_bridge, tmp_path, bridge_factory=lambda *_: next(bridges))
+    await _reconcile_roster(manager, client, room, _remote_member_event(), _agent_call_state_event())
+    old = _call_state(manager).session
+    assert old is not None
+    finalizing, release_finalize = asyncio.Event(), asyncio.Event()
+    on_stopped = old.deps.on_stopped
+    assert on_stopped is not None
+
+    async def finish() -> None:
+        finalizing.set()
+        await release_finalize.wait()
+        await on_stopped()
+
+    finalize = AsyncMock(side_effect=finish)
+    monkeypatch.setattr(old.deps, "on_stopped", finalize)
+    entered, release = asyncio.Event(), asyncio.Event()
+    writes: list[dict] = []
+
+    async def room_put_state(_room: str, _kind: str, content: dict, **_kwargs: object) -> nio.RoomPutStateResponse:
+        if not content:
+            entered.set()
+            await release.wait()
+        writes.append(content)
+        return nio.RoomPutStateResponse("$put", ROOM_ID)
+
+    client.room_put_state.side_effect = room_put_state
+    if terminal:
+        manager.begin_shutdown()
+    departure = asyncio.create_task(manager.on_sync_room_membership(joined_room_ids=set(), left_room_ids={ROOM_ID}))
+    shutdown: asyncio.Task[None] | None = None
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=2)
+        await _until(lambda: not manager.watches(ROOM_ID))
+        departure.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await departure
+        assert old_bridge.closed
+        finalize.assert_not_awaited()
+        if terminal:
+            shutdown = asyncio.create_task(manager.shutdown())
+            done, _ = await asyncio.wait({shutdown}, timeout=0.05)
+            assert not done, "shutdown returned while detached cleanup still owned the client"
+        else:
+            await manager.on_sync_room_membership(joined_room_ids={ROOM_ID}, left_room_ids=set())
+            await _reconcile_roster(manager, client, room, _remote_member_event(), _agent_call_state_event())
+            assert replacement.connected_grant is None
+            assert writes == []
+        release.set()
+        await asyncio.wait_for(finalizing.wait(), timeout=2)
+        if shutdown is not None:
+            assert not shutdown.done()
+        release_finalize.set()
+        if shutdown is not None:
+            await asyncio.wait_for(shutdown, timeout=2)
+        else:
+            await _until(lambda: replacement.connected_grant is GRANT and len(writes) >= 2)
+            assert not writes[0]
+            assert writes[1]
+        finalize.assert_awaited_once()
+        assert old_bridge.close_count == 1
+    finally:
+        release.set()
+        release_finalize.set()
+        await asyncio.gather(departure, return_exceptions=True)
+        await old.stop()
+        if shutdown is not None:
+            await shutdown
+        await manager.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_caller_ban_during_api_drain_cannot_leave_legacy_rtc_media_running(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

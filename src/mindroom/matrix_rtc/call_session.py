@@ -138,6 +138,8 @@ class CallSessionDeps:
     clock_ms: Callable[[], int] = lambda: int(time.time() * 1000)
     #: Frame-key timing (grace and activation delay); a wall-clock jump cannot shorten it.
     monotonic_ms: Callable[[], int] = lambda: int(time.monotonic() * 1000)
+    #: Transfer ownership of the actual cleanup task before a caller can detach or cancel its wait.
+    on_stop_started: Callable[[asyncio.Task[None]], None] | None = None
     #: Awaited once after the session fully stopped (transcript finalization).
     on_stopped: Callable[[], Coroutine[None, None, None]] | None = None
     #: Publish a safe, actionable failure notice into the Matrix room.
@@ -381,6 +383,8 @@ class CallSession:
                 self._run_stop(),
                 name=f"matrix_rtc_stop_{self.room_id}",
             )
+            if self.deps.on_stop_started is not None:
+                self.deps.on_stop_started(self._stop_task)
             self.fence_media()
 
     async def stop(self) -> None:

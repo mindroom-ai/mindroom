@@ -28,7 +28,7 @@ import nio
 from nio import AuthenticatedToDeviceEvent
 
 from mindroom.authorization import is_sender_allowed_for_agent_reply_in_room
-from mindroom.background_tasks import run_coroutine_until_complete, wait_for_future_until_complete
+from mindroom.background_tasks import drain_tasks, run_coroutine_until_complete, wait_for_future_until_complete
 from mindroom.config.calls import LiveCustomVoice
 from mindroom.contacts.store import contact_room_ids, is_contact_room
 from mindroom.custom_tools.attachment_helpers import room_access_allowed
@@ -833,6 +833,8 @@ class CallManager:
         self._reconcile_requests: dict[str, nio.MatrixRoom] = {}
         self._reconcile_tasks: dict[str, asyncio.Task[None]] = {}
         self._background_tasks: set[asyncio.Task[None]] = set()
+        # Cleanup survives detachment and must not be cancelled with ordinary background work.
+        self._stopping_sessions: dict[asyncio.Task[None], str] = {}
         # Each room's call in progress, from when its session started until it stopped: its caller and transcript.
         self._live_transcripts: dict[str, tuple[str, CallTranscript]] = {}
         self._shutting_down = False
@@ -1549,6 +1551,7 @@ class CallManager:
             await _stop_session(starting_call.session, event="call_start_shutdown_failed")
         for room_call in room_calls:
             await room_call.end_call(event="call_session_shutdown_failed")
+        await drain_tasks(self._stopping_sessions)
 
     def _request_reconcile(self, room: nio.MatrixRoom) -> None:
         """Run at most one background reconcile per room, with the latest requested room snapshot.
@@ -1714,7 +1717,8 @@ class CallManager:
             # A forced replacement may have planned this agent as idle; join once it publishes its config.
             self._schedule_reconcile_retry(room, room_call)
             return
-        if self._has_ws_conflict(members[0].user_id, room.room_id):
+        # A detached session may still be clearing the same Matrix membership state key.
+        if room.room_id in self._stopping_sessions.values() or self._has_ws_conflict(members[0].user_id, room.room_id):
             self._schedule_reconcile_retry(room, room_call)
             return
         # Count the call as active before tool materialization captures the current config.
@@ -2076,6 +2080,7 @@ class CallManager:
                         requester_id,
                         logical_call,
                     ),
+                    on_stop_started=lambda task: self._track_session_stop(room_id, task),
                     on_stopped=finish_call,
                     on_failure=lambda message: self._send_call_failure_notice(
                         room_id,
@@ -2338,6 +2343,15 @@ class CallManager:
             return
         # Staggered sender-chosen expiries share the coalescer's minimum interval.
         self._request_reconcile(room)
+
+    def _track_session_stop(self, room_id: str, task: asyncio.Task[None]) -> None:
+        self._stopping_sessions[task] = room_id
+
+        def observe(done: asyncio.Task[None]) -> None:
+            self._stopping_sessions.pop(done)
+            self._observe_background_task("call_session_cleanup_failed", room_id, done)
+
+        task.add_done_callback(observe)
 
     def _track_background_task(self, task: asyncio.Task[None], *, event: str, room_id: str) -> None:
         self._background_tasks.add(task)
