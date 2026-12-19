@@ -754,7 +754,7 @@ def _rtc_screen_member_matches(event: dict[str, Any], pair: tuple[CallMember, ..
     )
 
 
-def _screen_state_changed(event: object, pair: tuple[CallMember, ...]) -> bool:
+def _screen_state_changed(event: object, pair: tuple[CallMember, ...], *, live: bool) -> bool:
     if isinstance(event, nio.SlidingSyncStateStub):
         return event.type in _CALL_STATE_TYPES
     if not isinstance(event, (nio.Event, nio.BadEvent, nio.UnknownBadEvent)):
@@ -763,10 +763,13 @@ def _screen_state_changed(event: object, pair: tuple[CallMember, ...]) -> bool:
     if kind not in _CALL_STATE_TYPES:
         return False
     if isinstance(event, nio.RoomMemberEvent):
-        # A profile echo must agree with the approved roster, not just with its own prev_content.
-        if any(event.state_key == member.user_id for member in pair):
-            return event.membership != "join" or event.prev_membership not in (None, "join")
-        return event.membership == "join" or event.membership != event.prev_membership
+        in_pair = any(event.state_key == member.user_id for member in pair)
+        roster_changed = (event.membership == "join") != in_pair
+        # A snapshot's prev_content describes an old transition, not a live one.
+        if not live:
+            return not pair or roster_changed
+        unchanged_from = (None, "join") if in_pair else (event.membership,)
+        return roster_changed or event.prev_membership not in unchanged_from
     return kind != CALL_MEMBER_EVENT_TYPE or not _rtc_screen_member_matches(event.source, pair)
 
 
@@ -996,11 +999,22 @@ class CallManager:
         finally:
             del self._ws_calls[room_id]
 
-    def sync_evidence_revokes_screen(self, room_id: str, *, boundary: bool, events: Iterable[object]) -> bool:
+    def sync_evidence_revokes_screen(
+        self,
+        room_id: str,
+        *,
+        boundary: bool,
+        state: Iterable[object],
+        timeline: Iterable[object],
+    ) -> bool:
         """Check received evidence before durable dispatch can block on another room's history."""
-        watched = self._rooms.get(room_id)
-        return watched is not None and (
-            boundary or any(_screen_state_changed(event, watched.screen_pair or ()) for event in events)
+        if (watched := self._rooms.get(room_id)) is None:
+            return False
+        pair = watched.screen_pair or ()
+        return (
+            boundary
+            or any(_screen_state_changed(event, pair, live=False) for event in state)
+            or any(_screen_state_changed(event, pair, live=True) for event in timeline)
         )
 
     def watches(self, room_id: str) -> bool:

@@ -19,6 +19,7 @@ from uuid import uuid4
 import aiohttp
 import nio
 from nio.client.base_client import _SyncItem, logged_in_async
+from nio.client.sliding_sync import live_event_count
 from nio.durable.codec import freeze_event
 from nio.store.database import DefaultStore, SqliteStore
 from yarl import URL
@@ -280,21 +281,20 @@ def _same_origin_redirect(url: URL, location: str | None) -> URL | None:
     return None
 
 
-def _sync_room_evidence(response: nio.Response) -> Iterator[tuple[str, bool, Iterable[object]]]:
-    """Project room boundaries and candidate live state without interpreting their authority."""
+def _sync_room_evidence(response: nio.Response) -> Iterator[tuple[str, bool, Iterable[object], Iterable[object]]]:
+    """Project room boundaries, state snapshots and live timeline evidence."""
     if isinstance(response, nio.SyncResponse):
         for room_id in chain(response.rooms.invite, response.rooms.leave):
-            yield room_id, True, ()
+            yield room_id, True, (), ()
         for room_id, room in response.rooms.join.items():
-            yield room_id, room.timeline.limited, chain(room.state, room.timeline.events)
+            yield room_id, room.timeline.limited, room.state, room.timeline.events
     elif isinstance(response, nio.SlidingSyncResponse):
         for room_id, room in response.rooms.items():
             boundary = (
                 room.initial or room.limited or bool(room.stripped_state) or room.membership not in (None, "join")
             )
-            # Sliding can include backfilled timeline events which are not live changes.
-            start = 0 if room.num_live is None or room.num_live < 0 else max(0, len(room.timeline) - room.num_live)
-            yield room_id, boundary, chain(room.required_state, islice(room.timeline, start, None))
+            start = len(room.timeline) - live_event_count(room)
+            yield room_id, boundary, room.required_state, islice(room.timeline, start, None)
 
 
 class MindRoomAsyncClient(nio.AsyncClient):
@@ -305,7 +305,9 @@ class MindRoomAsyncClient(nio.AsyncClient):
     _transport_failure_logged = False
     cross_signed_device_id: str | None = None
     on_matrix_http_event: Callable[[nio.AuthenticatedToDeviceEvent], asyncio.Task[None] | None] | None = None
-    on_sync_room_evidence: Callable[[MindRoomAsyncClient, str, bool, Iterable[object]], None] | None = None
+    on_sync_room_evidence: (
+        Callable[[MindRoomAsyncClient, str, bool, Iterable[object], Iterable[object]], None] | None
+    ) = None
     _matrix_http_pending: list[nio.AuthenticatedToDeviceEvent] | None = None
     _matrix_http_delivery: asyncio.Task[None] | None = None
     _matrix_http_closes = 0
@@ -317,8 +319,8 @@ class MindRoomAsyncClient(nio.AsyncClient):
         durable = self._durable_session
         if durable is not None and (inspect_room := self.on_sync_room_evidence) is not None:
             # Recovery can page missing history after this iterator, even if it yields no events.
-            for room_id, boundary, events in _sync_room_evidence(response):
-                inspect_room(self, room_id, boundary, events)
+            for room_id, boundary, state, timeline in _sync_room_evidence(response):
+                inspect_room(self, room_id, boundary, state, timeline)
         # Nio calls this hook only with its sync response variants.
         for item in super()._iter_to_device(response):  # ty: ignore[invalid-argument-type]
             event = item.event

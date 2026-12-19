@@ -1478,13 +1478,14 @@ class AgentBot:
         client: MindRoomAsyncClient,
         room_id: str,
         boundary: bool,
-        events: Iterable[object],
+        state: Iterable[object],
+        timeline: Iterable[object],
     ) -> None:
         if (
             client is self.client
             and self._ingestion_session is not None
             and (manager := self._call_manager) is not None
-            and manager.sync_evidence_revokes_screen(room_id, boundary=boundary, events=events)
+            and manager.sync_evidence_revokes_screen(room_id, boundary=boundary, state=state, timeline=timeline)
         ):
             self._revoke_call_screens(room_id)
 

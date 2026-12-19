@@ -10121,12 +10121,23 @@ def _held_room_change(scenario: str, *, sliding: bool, leave: dict, caller_rtc: 
         "event_id": "$third",
         "unsigned": {"prev_content": {"membership": "join"}},
     }
+    old_join = {
+        **_room_member_event(),
+        "event_id": "$old-invited-join",
+        "origin_server_ts": 1,
+        "unsigned": {"prev_content": {"membership": "invite"}},
+    }
+    if scenario == "healthy-snapshot":
+        return {"required_state": [old_join]}
+    if scenario == "healthy-expanded":
+        return {"unstable_expanded_timeline": True, "timeline": [join]}
     if scenario != "healthy":
         return {
             "leave": {"membership": "leave", "timeline": [leave]},
             "required-leave": {"required_state": [leave]},
             "live-ban": {"timeline": [{**leave, "content": {"membership": "ban"}}], "num_live": 1},
             "join": {"timeline": [join], "num_live": 1} if sliding else {"required_state": [join]},
+            "live-transition": {"timeline": [old_join]},
             "rtc": {"timeline": [{**_remote_member_event(expires_ms=9_000_000), "event_id": "$changed-rtc"}]},
             "deleted-marker": {"required_state": [{"type": AGENT_CALL_STATE_EVENT_TYPE, "state_key": ""}]},
             "policy": {
@@ -10178,6 +10189,10 @@ def _held_room_change(scenario: str, *, sliding: bool, leave: dict, caller_rtc: 
         (False, "policy"),
         (False, "healthy"),
         (True, "healthy"),
+        (False, "healthy-snapshot"),
+        (True, "healthy-snapshot"),
+        (True, "healthy-expanded"),
+        (False, "live-transition"),
     ],
 )
 async def test_limited_sync_fences_screen_before_history_page(  # noqa: C901, PLR0915 - one real recovery lifecycle
@@ -10296,7 +10311,7 @@ async def test_limited_sync_fences_screen_before_history_page(  # noqa: C901, PL
                 changes[ROOM_ID] = _held_room_change(scenario, sliding=sliding, leave=leave, caller_rtc=caller_rtc)
             frames.put_nowait(_recovery_frame(sliding, "recovered", changes, starts[:1] if scenario == "start" else []))
             await _until(paging.is_set)
-            if scenario == "healthy":
+            if scenario.startswith("healthy"):
                 assert bridge.current_screen_share() is not None
                 assert watched.screen_pair is not None
                 assert not bot._call_rooms_reconcile_pending
