@@ -770,18 +770,46 @@ class _KubernetesWorkerBackend:
             with _named_worker_admission_read() as timeout:
                 deployments = self._resources.list_deployments(request_timeout=timeout)
             live = {
-                key
+                key: deployment.metadata.name
                 for deployment in deployments
                 if (key := self._is_ephemeral_sandbox_deployment(deployment)) is not None
             }
-            counted = live | self._starting_ephemeral_workers
+            counted = live.keys() | self._starting_ephemeral_workers
             if worker_key not in counted and len(counted) >= self.named_workers_max:
-                msg = (
-                    f"Cannot start {worker_label}: this deployment already has its limit of "
-                    f"{self.named_workers_max} ephemeral named/sandbox workers. Try again later."
-                )
-                raise WorkerBackendError(msg)
+                if self.config.scratch_only:
+                    # A rotated root token changes scratch IDs, leaving the old pods unreachable by the primary.
+                    for key in live.keys() - self._starting_ephemeral_workers:
+                        if self._retire_stale_scratch_worker(key, worker_id=live[key]):
+                            counted.remove(key)
+                            if len(counted) < self.named_workers_max:
+                                break
+                if len(counted) >= self.named_workers_max:
+                    msg = (
+                        f"Cannot start {worker_label}: this deployment already has its limit of "
+                        f"{self.named_workers_max} ephemeral named/sandbox workers. Try again later."
+                    )
+                    raise WorkerBackendError(msg)
             self._starting_ephemeral_workers.add(worker_key)
+
+    def _retire_stale_scratch_worker(self, worker_key: str, *, worker_id: str) -> bool:
+        """Free a slot only when the worker is gone or its runner token no longer matches."""
+        lock = self._worker_locks.for_key(worker_key)
+        if not lock.acquire(blocking=False):
+            return False
+        try:
+            with _named_worker_admission_read() as timeout:
+                deployment = self._resources.read_deployment(worker_id, request_timeout=timeout)
+            if deployment is None:
+                return True
+            if not self._resources.matches_discovery_labels(deployment):
+                return False
+            self._require_scratch_identity(deployment, worker_key)
+            if not self._resources.has_stale_runner_auth(deployment, worker_key):
+                return False
+            self._delete_worker_resources(worker_key, worker_id, uid=deployment.metadata.uid)
+            return True
+        finally:
+            lock.release()
 
     def named_worker_keys(self) -> frozenset[str]:
         """Return the key of every named worker that exists, running or stopped, and is not being removed."""

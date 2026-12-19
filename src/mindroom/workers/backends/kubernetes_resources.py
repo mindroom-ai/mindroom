@@ -869,6 +869,13 @@ class KubernetesResourceManager:
                 return None
             raise
 
+    def has_stale_runner_auth(self, deployment: _KubernetesLiveDeployment, worker_key: str) -> bool:
+        """Check the token hash already stamped on the pod template, without reading the runner's Secret."""
+        metadata = deployment.spec.template.metadata
+        recorded = (metadata.annotations or {}).get(_ANNOTATION_RUNNER_TOKEN_HASH) if metadata is not None else None
+        current = _worker_auth_token_hash(self.auth_token, worker_key)
+        return recorded is not None and current is not None and recorded != current
+
     def baseline_legacy_workspace_sources(self, snapshot: KubernetesDeployment, *, request_timeout: float) -> None:
         """Record the applied workspace sources of a running, unstamped user Deployment."""
         annotations = snapshot.metadata.annotations or {}
