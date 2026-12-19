@@ -21,7 +21,12 @@ from mindroom.tool_system.worker_routing import (
     worker_id_for_key,
     worker_log_id,
 )
-from mindroom.workers.backend import effective_idle_status, filter_and_sort_worker_handles, mirrored_credential_services
+from mindroom.workers.backend import (
+    AuxiliaryWorkerTouchError,
+    effective_idle_status,
+    filter_and_sort_worker_handles,
+    mirrored_credential_services,
+)
 from mindroom.workers.backends._dedicated_worker_common import (
     ScopedWorkspaceMount,
     SharedDirectoryMount,
@@ -594,7 +599,7 @@ class _KubernetesWorkerBackend:
             )
 
     def _touch_auxiliary_worker(self, worker_key: str, *, now: float, timeout: float) -> WorkerHandle | None:
-        """Refresh scratch usage without letting Kubernetes bookkeeping replace a runner result."""
+        """Refresh scratch usage within a bounded budget, or signal maintenance to retry."""
         lock = self._worker_locks.for_key(worker_key)
         deadline = time.monotonic() + timeout
 
@@ -606,7 +611,8 @@ class _KubernetesWorkerBackend:
 
         if not lock.acquire(timeout=timeout):
             logger.warning("Auxiliary worker %s idle refresh skipped: busy", worker_log_id(worker_key))
-            return None
+            msg = "Auxiliary worker idle refresh lock is busy."
+            raise AuxiliaryWorkerTouchError(msg)
         try:
             worker_id = self._worker_id(worker_key)
             deployment = self._resources.read_deployment(worker_id, request_timeout=remaining())
@@ -630,7 +636,8 @@ class _KubernetesWorkerBackend:
             return self._handle_from_deployment(deployment, now=now, annotations_override=current | annotations)
         except Exception as exc:
             logger.warning("Scratch worker %s touch failed (%s)", worker_log_id(worker_key), type(exc).__name__)
-            return None
+            msg = "Auxiliary worker idle refresh failed."
+            raise AuxiliaryWorkerTouchError(msg) from None
         finally:
             lock.release()
 

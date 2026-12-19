@@ -12,6 +12,7 @@ if TYPE_CHECKING:
     from mindroom.workers.models import ProgressSink, WorkerHandle, WorkerLaunchConfig, WorkerSpec, WorkerStatus
 
 __all__ = [
+    "AuxiliaryWorkerTouchError",
     "RetiringWorkerBackend",
     "WorkerBackend",
     "WorkerBackendDefaults",
@@ -24,6 +25,10 @@ __all__ = [
     "mirrored_credential_services",
     "worker_startup_timeout_seconds",
 ]
+
+
+class AuxiliaryWorkerTouchError(RuntimeError):
+    """An auxiliary worker's activity could not be refreshed, so maintenance must retry."""
 
 
 class WorkerBackendShuttingDownError(WorkerBackendError):

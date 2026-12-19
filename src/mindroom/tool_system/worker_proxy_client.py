@@ -11,7 +11,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import Future
-from contextlib import AbstractContextManager, ExitStack, nullcontext
+from contextlib import AbstractContextManager, ExitStack, nullcontext, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
@@ -46,6 +46,7 @@ from mindroom.tool_system.tool_function import (
     note_native_tool_failure,
     tool_outcome,
 )
+from mindroom.workers.backend import AuxiliaryWorkerTouchError
 from mindroom.workers.in_flight import acquire_worker_in_flight
 from mindroom.workers.models import WorkerHandle, normalize_sandbox_runner_api_root, worker_api_endpoint
 from mindroom.workers.protocol import (
@@ -305,6 +306,12 @@ def _is_request_level_proxy_transport_error(exc: Exception) -> bool:
     return False
 
 
+def _touch_answering_worker(worker_manager: WorkerBackend, worker_handle: WorkerHandle | None) -> None:
+    if worker_handle is not None:
+        with suppress(AuxiliaryWorkerTouchError):
+            worker_manager.touch_worker(worker_handle.worker_key)
+
+
 def record_proxy_response_failure_for_worker(
     *,
     worker_handle: WorkerHandle | None,
@@ -316,7 +323,7 @@ def record_proxy_response_failure_for_worker(
     if worker_handle is None:
         return
     if failure_kind == "tool":
-        worker_manager.touch_worker(worker_handle.worker_key)
+        _touch_answering_worker(worker_manager, worker_handle)
         return
     worker_manager.record_failure(
         worker_handle.worker_key,
@@ -821,8 +828,7 @@ def execute_worker_proxy_request(
                 # Scratch API bookkeeping stays on the lease-owning thread, but no longer owns a runner request.
                 if runner_settled is not None:
                     runner_settled.set_result(None)
-    if worker_handle is not None:
-        worker_manager.touch_worker(worker_handle.worker_key)
+    _touch_answering_worker(worker_manager, worker_handle)
     if answer.shell_backgrounded and not answer.is_error and isinstance(answer.result, str):
         return ToolReceiptText(answer.result)
     return (

@@ -11400,6 +11400,7 @@ depends_on = [
     "mindroom.tool_system.output_files",
     "mindroom.tool_system.progress",
     "mindroom.tool_system.tool_function",
+    "mindroom.workers.backend",
     "mindroom.workers.in_flight",
     "mindroom.workers.models",
     "mindroom.workers.protocol",

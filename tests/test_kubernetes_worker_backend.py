@@ -30,6 +30,7 @@ import httpx
 import pytest
 from structlog.testing import capture_logs
 
+from mindroom.api.workers import maintain_leased_workers
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.runtime import load_config
@@ -74,7 +75,7 @@ from mindroom.tool_system.worker_routing import (
 )
 from mindroom.workers import progress as progress_module
 from mindroom.workers import worker_retirement as worker_retirement_module
-from mindroom.workers.backend import WorkerStartTimeoutError
+from mindroom.workers.backend import AuxiliaryWorkerTouchError, WorkerStartTimeoutError
 from mindroom.workers.backends import kubernetes as kubernetes_backend_module
 from mindroom.workers.backends import kubernetes_config as kubernetes_config_module
 from mindroom.workers.backends import kubernetes_resources as kubernetes_resources_module
@@ -92,6 +93,7 @@ from mindroom.workers.backends.kubernetes_resources import (
     parse_sandbox_annotation,
     worker_auth_token,
 )
+from mindroom.workers.in_flight import worker_call_in_flight
 from mindroom.workers.models import (
     LABEL_WORKER_SANDBOX,
     WorkerHandle,
@@ -9366,7 +9368,7 @@ def test_auxiliary_execute_keeps_runner_answer_through_idle_refresh(
             worker_handle=handle,
             worker_manager=backend,
             client_factory=_recording_client_class(responder=respond),
-            cancellation=WorkerCallCancellation(separate_runner_completion=True),
+            cancellation=WorkerCallCancellation(separate_runner_completion=True) if stage == "patch-error" else None,
         )
         assert result == "runner output\n"
     assert [method for method, _ in requests] == (
@@ -9389,9 +9391,50 @@ def test_auxiliary_touch_does_not_join_a_busy_worker_lock(
     backend, apps, handle = auxiliary_touch_backend
     backend._maintenance_request_timeout = 0.05
     apps.read_names.clear()
-    with ThreadPoolExecutor(max_workers=1) as pool, backend._worker_locks.for_key(handle.worker_key):
-        assert pool.submit(backend.touch_worker, handle.worker_key).result(timeout=1) is None
+    with (
+        ThreadPoolExecutor(max_workers=1) as pool,
+        backend._worker_locks.for_key(handle.worker_key),
+        pytest.raises(AuxiliaryWorkerTouchError, match="lock is busy"),
+    ):
+        pool.submit(backend.touch_worker, handle.worker_key).result(timeout=1)
     assert not apps.read_names
+
+
+def test_auxiliary_maintenance_skips_cleanup_after_a_failed_in_flight_refresh(
+    auxiliary_touch_backend: tuple[_KubernetesWorkerBackend, _FakeAppsApi, WorkerHandle],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed activity write must not let the same maintenance pass stop a running command."""
+    backend, apps, handle = auxiliary_touch_backend
+    deployment = apps.deployments[handle.worker_id]
+    deployment.metadata.annotations[kubernetes_resources_module._ANNOTATION_LAST_USED_AT] = str(
+        handle.last_used_at - backend.config.named_worker_idle_timeout_seconds - 1,
+    )
+    patch = apps.patch_namespaced_deployment
+
+    def fail_keepalive(
+        name: str,
+        namespace: str,
+        body: dict[str, object],
+        *,
+        _request_timeout: float | None = None,
+    ) -> object:
+        if _request_timeout is not None:
+            msg = "private cluster detail"
+            raise RuntimeError(msg)
+        return patch(name, namespace, body)
+
+    monkeypatch.setattr(apps, "patch_namespaced_deployment", fail_keepalive)
+    deferred: AuxiliaryWorkerTouchError | None = None
+    with worker_call_in_flight(backend, handle.worker_key):
+        try:
+            maintain_leased_workers(backend, touch_live_workers=lambda _: None, held_worker_keys=frozenset())
+        except AuxiliaryWorkerTouchError as exc:
+            deferred = exc
+    assert deployment.spec.replicas == 1
+    assert deferred is not None
+    assert str(deferred) == "Auxiliary worker idle refresh failed."
+    assert deferred.__suppress_context__
 
 
 def test_off_cluster_scratch_launch_has_no_primary_storage(tmp_path: Path) -> None:
