@@ -11336,6 +11336,7 @@ path = "mindroom.tool_system.sandbox_proxy"
 depends_on = [
     "mindroom.ai_policy",
     "mindroom.egress_broker.env",
+    "mindroom.requester_identity",
     "mindroom.tool_system.media_transport",
     "mindroom.tool_system.placement",
     "mindroom.tool_system.progress",

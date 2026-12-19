@@ -96,15 +96,33 @@ if TYPE_CHECKING:
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("enforce_turn_authorization")
-@pytest.mark.parametrize("source", ["bot", "person", "steward", "scheduled-relay", "visible-router-relay"])
+@pytest.mark.parametrize(
+    ("source", "reclassify"),
+    [
+        ("bot", None),
+        ("person", None),
+        ("steward", None),
+        ("scheduled-relay", None),
+        ("visible-router-relay", None),
+        ("person", "before-warmup"),
+        ("person", "during-warmup"),
+    ],
+)
 async def test_auxiliary_reply_requires_human_authorship_at_matrix_ingress(
     paths: RuntimePaths,
     config: Config,
     reply: ToolRuntimeContext,
+    monkeypatch: pytest.MonkeyPatch,
     source: str,
+    reclassify: str | None,
 ) -> None:
     """Authorized bots and relays still wake the agent, but only a person or their verified handoff gets scratch."""
     bot, person = "@bot:example.org", "@user:localhost"
+    sender = person
+    if reclassify is not None:
+        sender = "@bridge-user:localhost"
+        config.authorization.aliases = {person: [sender]}
+        config.background_tool_jobs.enabled = False
     config.bot_accounts = [bot]
     config.agents["sender"] = AgentConfig(display_name="Sender")
     with_responder_access(config, "code", users=[bot, person])
@@ -164,7 +182,7 @@ async def test_auxiliary_reply_requires_human_authorship_at_matrix_ingress(
             **(mentions | {ORIGINAL_SENDER_KEY: person, SOURCE_KIND_KEY: TRUSTED_INTERNAL_RELAY_SOURCE_KIND}),
         )
     else:
-        event = _text(bot if source == "bot" else person, "Do work", **mentions)
+        event = _text(bot if source == "bot" else sender, "Do work", **mentions)
     room = nio.MatrixRoom(reply.room_id, matrix_id.full_id)
     facts = validator.classify(event, room_id=room.room_id)
     assert await validator.precheck_event(room, event, facts)
@@ -189,6 +207,66 @@ async def test_auxiliary_reply_requires_human_authorship_at_matrix_ingress(
                 retained = _offered_entrypoint(_shell(paths, config), "run_shell_command")
             with pytest.raises(named.NamedWorkerError, match="live top-level interactive reply"):
                 await retained(args="true", worker="backend")
+        if reclassify is not None:
+            assert facts.run_requester_id == person
+            retained_reply = named.auxiliary_scratch_reply("code")
+            assert retained_reply is not None
+            await _assert_auxiliary_refuses_reclassified_requester(
+                retained_reply,
+                monkeypatch,
+                before_warmup=reclassify == "before-warmup",
+            )
+
+
+async def _assert_auxiliary_refuses_reclassified_requester(
+    reply: ToolRuntimeContext,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    before_warmup: bool,
+) -> None:
+    """Publish a new bot classification without revoking the ordinary reply grant."""
+    config, paths = reply.config, reply.runtime_paths
+    coordinator = reply.orchestrator._tool_job_runtime
+    reloaded = config.model_copy(update={"bot_accounts": [*config.bot_accounts, reply.requester_id]})
+    backend = _FakeBackend()
+    posts = []
+
+    def reclassify() -> None:
+        reply.orchestrator.config = reloaded
+        assert reply.current_config is reloaded
+        assert reply.interactive_reply  # The proof of authorship belongs to the retained turn.
+        assert is_sender_allowed_for_responder(
+            reply.requester_id,
+            "code",
+            reply.room_id,
+            reloaded,
+            paths,
+            reply.require_agent_reply_memberships(),
+        )
+
+    route_scratch(monkeypatch, backend)
+    monkeypatch.setattr(httpx, "Client", _recording_client_class(captured_calls=posts))
+    coordinator.publish_authorizer()
+    try:
+        build = build_agent(paths, config, reply)
+        if before_warmup:
+            reclassify()
+        else:
+            backend.after_listing = reclassify
+        async with execution_resources(response=True):
+            result = await run_tool_call(
+                build.spec.functions["run_shell_command"],
+                {"args": "printf never", "worker": "backend"},
+                _run_context(reply).call_context("reclassified"),
+                middleware=agent_tool_middleware(build),
+            )
+        assert not result.succeeded, posts
+        assert "live top-level interactive reply" in result.failure_text
+        assert not posts
+        assert len(backend.specs) == (0 if before_warmup else 1)
+        assert await _retired(backend) == [spec.worker_key for spec in backend.specs]
+    finally:
+        coordinator.release_instance()
 
 
 def _run_context(reply: ToolRuntimeContext) -> RunContext:

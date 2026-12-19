@@ -317,6 +317,8 @@ Workspace-backed primary Kubernetes also offers `sandbox`, `mount_dir`, and `mou
 When Kubernetes is the primary backend, the agent's workers must be per requester and agent: set `worker_scope: user_agent`, or make it a [private agent](../configuration/agents.md#private-instances) with `private.per: user_agent`.
 When Kubernetes is the primary backend, the runtime must also enable idle-worker cleanup, as for [dedicated subagent workers](agent-orchestration.md#dedicated-workers).
 
+This example uses workspace-backed Kubernetes so both named workers can run scripts from the agent's existing checkout.
+
 ```yaml
 agents:
   code:
@@ -339,21 +341,28 @@ run_shell_command("bash e2e/shard.sh 1 2", worker="e2e-1", resource_profile="lar
   A later call that asks for another size fails.
   Commands in Kubernetes workers (not Docker workers) get the `sandbox-runner` container's CPU limit in `MINDROOM_WORKER_CPUS` and derived `OMP_NUM_THREADS`, `PYTHON_CPU_COUNT`, and `PYTEST_XDIST_AUTO_NUM_WORKERS` so GNU `nproc` (BusyBox `nproc` ignores `OMP_NUM_THREADS`) and parallel tools match the worker container; `free` still reports the host node, so read `MINDROOM_WORKER_MEMORY_BYTES` or cgroup v2 `/sys/fs/cgroup/memory.max` for the container memory limit.
 - The result starts with `[worker: <name>]`, or `[worker: <name>, started]` on the first call to a Deployment or a start MindRoom recorded.
-  Kubernetes may replace a pod or restart its container without changing the Deployment. The marker does not report those restarts.
+  Kubernetes may replace a pod or restart its container without changing the Deployment.
+  The marker does not report those restarts.
 - A named worker has its own processes, network ports, and `/tmp`.
-  It sees the same workspace, shared directories, and knowledge as the agent's normal worker, with the same leased tool settings and shared credentials, but not the packages installed into the normal worker's environment or its package caches.
-- Workers share the workspace, so give each one its own output directory, and its own git worktree when it changes a checkout, and build or install what all of them need once before starting them.
-- Set `sandbox=true` (empty ephemeral scratch directory only) or `mount_dir` (one existing workspace-relative subdirectory without symlinks, optionally with `mount_read_only=true`; the workspace root `"."` and dot-prefixed segments such as `.mindroom`, `.config`, or `.git` are refused) on the first call for a name to isolate that worker. `mount_dir` always enables sandbox mode.
-  A sandboxed named worker mounts no other workspace files, no shared directories, no additional knowledge bases, and no ordinary-worker `extra_containers` or `extra_volumes`; does not source `.mindroom/worker-env.sh`; and omits mirrored shared credentials, credential leases, Agent Keys broker variables, per-call environment secrets and `extra_env_passthrough`, primary manifest secrets, and `MINDROOM_AGENT_CLI_TOKEN`. Its pod and Deployment carry the label `mindroom.ai/worker-sandbox: "true"` for optional Kubernetes `NetworkPolicy` egress rules.
+  An unsandboxed, workspace-backed named worker sees the same workspace, shared directories, and knowledge as the agent's normal worker, with the same leased tool settings and shared credentials, but not the packages installed into the normal worker's environment or its package caches.
+- When workers share a workspace, give each one its own output directory and its own git worktree when it changes a checkout, and prepare shared build inputs before starting them.
+- On workspace-backed Kubernetes, set `sandbox=true` (empty ephemeral scratch directory only) or `mount_dir` (one existing workspace-relative subdirectory without symlinks, optionally with `mount_read_only=true`; the workspace root `"."` and dot-prefixed segments such as `.mindroom`, `.config`, or `.git` are refused) on the first call for a name to isolate that worker.
+  `mount_dir` always enables sandbox mode.
+  A sandboxed named worker mounts no other workspace files, no shared directories, no additional knowledge bases, and no ordinary-worker `extra_containers` or `extra_volumes`; does not source `.mindroom/worker-env.sh`; and omits mirrored shared credentials, credential leases, Agent Keys broker variables, per-call environment secrets and `extra_env_passthrough`, primary manifest secrets, and `MINDROOM_AGENT_CLI_TOKEN`.
+  Its pod and Deployment carry the label `mindroom.ai/worker-sandbox: "true"` for optional Kubernetes `NetworkPolicy` egress rules.
   Note that a writable `mount_dir` still allows repo-local files such as `.git/hooks` to be modified if the normal worker later runs `git` there; use `mount_read_only=true` or empty-scratch `sandbox=true` for untrusted code.
   `mount_dir` requires an inode-preserving container runtime and storage driver and is refused when `workers.kubernetes.runtimeClassName` is set unless the operator enables [`workers.kubernetes.runtimeClassPreservesInodes`](../deployment/kubernetes.md#worker-settings).
-  Runtimes such as gVisor do not preserve host inode numbers for mount verification. Empty-scratch `sandbox=true` without `mount_dir` works with any `runtimeClassName`.
-  Its `HOME` and `XDG_*_HOME` stay on the writable worker state root while `cwd` and `MINDROOM_AGENT_WORKSPACE` point to the mounted directory (or ephemeral scratch). Explicit `mindroom_output_path` is not supported in sandboxed named workers; auto-saved output on a writable `mount_dir` returns an agent-workspace-relative path (`<mount_dir>/...`).
+  Runtimes such as gVisor do not preserve host inode numbers for mount verification.
+  Empty-scratch `sandbox=true` without `mount_dir` works with any `runtimeClassName`.
+  Its `HOME` and `XDG_*_HOME` stay on the writable worker state root while `cwd` and `MINDROOM_AGENT_WORKSPACE` point to the mounted directory (or ephemeral scratch).
+  Explicit `mindroom_output_path` is not supported in sandboxed named workers; auto-saved output on a writable `mount_dir` returns an agent-workspace-relative path (`<mount_dir>/...`).
   Sandbox settings lock on the first admitted call alongside `resource_profile`; follow-up calls omitting them reuse the locked sandbox and still strip all credentials, secrets, and CLI grants, while conflicting sandbox options fail.
 
 Named workers are removed, with their processes and package caches, when the reply and its background jobs end.
 A named worker in which no command has run for 10 minutes is removed sooner, and every named worker is removed 4 hours after it started, whatever runs in it; [worker settings](../deployment/kubernetes.md#worker-settings) lists both limits.
-Run long work as the call's own command rather than detached with `nohup`, and keep results in the workspace.
+Run long work as the call's own command rather than detached with `nohup`.
+If the worker has a writable workspace or mount, keep files you need there rather than in the worker's temporary directory.
+For scratch, return the results you need as command output before idle cleanup, maximum age, a pod restart, or the end of the reply and its background jobs.
 Stopping the reply or cancelling a job stops its command in the named worker, as in the normal worker.
 A MindRoom restart ends a reply's use of its named workers: the first cleanup pass after the restart removes them, and a later reply's calls start new ones.
 If a named worker crashes, the call that ran in it fails, and the next call with its name starts a new one.
