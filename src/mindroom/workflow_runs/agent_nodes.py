@@ -1073,7 +1073,7 @@ async def _job_outcome(  # noqa: C901 - one settlement across current and cut-sh
     final_attempt = _final_attempt(job, reading, node)
     tool_evidence: ChildToolEvidence = {}
     vetoed = job.adapter.get(DELEGATION_VETOED_KEY) is True
-    records = [
+    records: list[Decoded[RunRecord | None]] = [
         Decoded(None)
         if turn is child and vetoed
         else await read_child_evidence(

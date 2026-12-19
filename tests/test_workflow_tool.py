@@ -2559,6 +2559,8 @@ async def test_workflow_help_teaches_the_sdk_and_lists_available_agents_models_a
         "description",
         "message",
         "reason",
+        "node_id",
+        "attempt",
     }
     assert functions["workflow_write"].parameters["required"] == ["action"]
 

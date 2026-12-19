@@ -468,7 +468,7 @@ class _Gateway:
         self._request("POST", "status", {"text": text})
 
     def finish(self, *, result: object = None, error: str | None = None, skipped_group: str | None = None) -> None:
-        body = {"result": result} if error is None else {"error": error}
+        body: dict[str, object] = {"result": result} if error is None else {"error": error}
         if skipped_group is not None:
             body["skipped_group"] = skipped_group
         self._request("POST", "finish", body)

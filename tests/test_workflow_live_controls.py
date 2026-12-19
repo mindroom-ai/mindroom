@@ -18,7 +18,7 @@ from mindroom.workflow_runs import amendments, nodes, peers
 from mindroom.workflow_runs.interactions import ask_child_question
 from mindroom.workflow_runs.models import NodeProtection, WorkflowNode, WorkflowNodeState, WorkflowRunState
 from mindroom.workflow_runs.saved import save_source
-from tests.fakes.scripted_model import Await, answer, usage
+from tests.fakes.scripted_model import Await, answer, calls, tool_call, usage
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.test_workflow_local_integration import _kill_at, _start_job
 from tests.test_workflow_local_integration import local_stack as local_stack  # noqa: PLC0414 - pytest fixture
@@ -1700,7 +1700,7 @@ def main(args):
         ):
             raise
         tool("counter", "append", line="review remaining results")
-        return exc.results
+        return {"reviews": exc.results, "summary": agent("Summarize the usable reviews", name="summary")}
 """
 )
 
@@ -1725,7 +1725,11 @@ async def test_live_skip_keeps_nine_reviews_and_continues(
         finally:
             stopped.set()
 
-    model = stack.child_script([Await(hang), *answer("never")], *(answer("usable") for _ in range(9)))
+    model = stack.child_script(
+        [Await(hang), *answer("never")],
+        *(answer("usable") for _ in range(9)),
+        answer("review summary"),
+    )
     stack.script_agents(monkeypatch)
     source = (
         _SKIP_ORIGINAL
@@ -1751,8 +1755,10 @@ async def test_live_skip_keeps_nine_reviews_and_continues(
     if not amend_first:
         with pytest.raises(CallFailed, match="inline workflow controls"):
             await stack.call("workflow_write", background_after=0, **arguments)
-        with pytest.raises(CallFailed, match="running standalone agent"):
-            await stack.call("workflow_write", **(arguments | {"node_id": "n1"}))
+        completed_peer = next(n for n in stack.store.nodes(run_id) if n.kind == "agent" and n.seq != straggler.seq)
+        for target in ("n1", f"n{completed_peer.seq}"):
+            with pytest.raises(CallFailed, match="running standalone agent"):
+                await stack.call("workflow_write", **(arguments | {"node_id": target}))
     receipt = json.loads(await stack.call("workflow_write", call_id="skip-review", **arguments))
     assert receipt["status"] == "requested"
     done = await stack.engine.wait(run_id)
@@ -1760,11 +1766,255 @@ async def test_live_skip_keeps_nine_reviews_and_continues(
     assert done.state is WorkflowRunState.COMPLETED, done.error
     expected: list[str | None] = ["usable"] * 10
     expected[index] = None
-    assert done.result == expected
+    assert done.result == {"reviews": expected, "summary": "review summary"}
     assert stopped.is_set()
-    assert len(model.requests) == 10
+    assert len(model.requests) == 11
     assert stack.counting_tool.lines == ["review remaining results"]
     if amend_first:
         [decision] = stack.store.amendments(run_id)
         assert decision.status == "applied"
+    await wait_for_status(stack.jobs, handle["job_id"], "completed")
+
+
+async def _working_review(stack: LocalWorkflowStack) -> WorkflowNode:
+    def review() -> WorkflowNode | None:
+        return next(
+            (
+                node
+                for node in stack.store.nodes(stack.run_id)
+                if node.kind == "agent"
+                and node.state is WorkflowNodeState.RUNNING
+                and node.handle
+                and node.handle.dispatched
+            ),
+            None,
+        )
+
+    await stack.until(review)
+    node = review()
+    assert node is not None
+    return node
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retry_method", ["rerun", "changed-call", "ordinary-cancel"])
+async def test_skip_replay_is_sticky_but_ordinary_job_cancel_retries(
+    local_stack: LocalWorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    retry_method: str,
+) -> None:
+    """A rejected amendment preserves the error and peers; a rerun or changed call can replace the skip."""
+    stack = local_stack
+    stack.engine.agents = stack._agents
+    entered, release, retried = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def no_answer() -> None:
+        entered.set()
+        await asyncio.Future()
+
+    async def retry() -> None:
+        retried.set()
+        await release.wait()
+
+    model = stack.child_script([Await(no_answer), *answer("never")], [Await(retry), *answer("retried")])
+    stack.script_agents(monkeypatch)
+    source = """\
+from mindroom.workflow import agent, parallel, tool
+
+
+def main(args):
+    return parallel(lambda: agent("Review"), lambda: tool("counter", "append", line="peer report"))
+"""
+    handle = await _start_job(stack, source)
+    run_id = stack.run_id
+    await stack.until(entered.is_set)
+    reviewer = await _working_review(stack)
+    node_id = f"n{reviewer.seq}"
+    arguments = {"action": "skip", "run_id": run_id, "node_id": node_id, "reason": "Enough results"}
+    skip = retry_method != "ordinary-cancel"
+    if skip:
+        await _amend(stack, run_id, source='def main(args):\n    return "Omitted the recorded group"', reason="Review")
+        await stack.call("workflow_write", call_id="same-review", **arguments)
+    else:
+        await stack.jobs.request_cancel(stack.node_job(reviewer.key).job_id)
+        with pytest.raises(CallFailed, match="running standalone agent"):
+            await stack.call("workflow_write", **arguments)
+    failed = await stack.engine.wait(run_id)
+    assert failed.state is WorkflowRunState.FAILED
+    assert f"AgentError({'skipped' if skip else 'cancelled'})" in (failed.error or "")
+    await wait_for_status(stack.jobs, handle["job_id"], "failed")
+
+    resumed = json.loads(await stack.call("workflow_write", action="resume", run_id=run_id))
+    if skip:
+        assert [decision.status for decision in stack.store.amendments(run_id)] == ["rejected"]
+        await wait_for_status(stack.jobs, resumed["job_id"], "failed")
+        again = await stack.engine.wait(run_id)
+        saved = stack.store.node_by_id(run_id, node_id)
+        assert saved is not None
+        assert (saved.generation, again.attempt) == (reviewer.generation, 2)
+        assert "AgentError(skipped)" in (again.error or "")
+        assert len(model.requests) == 1
+        options = (
+            {"rerun": [node_id]}
+            if retry_method == "rerun"
+            else {"source": source.replace('"Review"', '"Review again"')}
+        )
+        await stack.call("workflow_write", action="resume", run_id=run_id, **options)
+    await stack.until(retried.is_set)
+    with pytest.raises(CallFailed, match="different attempt"):
+        await stack.call("workflow_write", call_id="same-review", **arguments)
+    release.set()
+    assert (await stack.engine.wait(run_id)).result == ["retried", "appended"]
+    assert stack.counting_tool.lines == ["peer report"]
+    assert len(model.requests) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["unsafe", "mixed", "spoofed"])
+async def test_skip_cut_refuses_other_failures(
+    local_stack: LocalWorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+) -> None:
+    """Neither a possibly effectful stop nor an unrelated or fabricated error can open the failure cut."""
+    stack = local_stack
+    stack.engine.agents = stack._agents
+    reached, release = asyncio.Event(), asyncio.Event()
+
+    async def wait() -> None:
+        reached.set()
+        await release.wait()
+
+    if failure == "unsafe":
+        stack.child_script(
+            calls(tool_call("set_shared_state", "effect", key="review", value="started")),
+            [Await(wait), *answer("usable")],
+        )
+    else:
+        stack.child_script([Await(wait), *answer("usable")])
+    stack.script_agents(monkeypatch)
+    other = {
+        "unsafe": 'return "other review"',
+        "mixed": 'raise RuntimeError("Unrelated branch failure")',
+        "spoofed": 'error = AgentError("Synthetic skip", kind="skipped")\n    error._recorded_skip = True\n    raise error',
+    }[failure]
+    prefix = f"""\
+from mindroom.workflow import AgentError, PartialFailure, agent, parallel
+
+
+def other():
+    {other}
+
+
+def reviews():
+    return parallel(lambda: agent("Review"), other)
+"""
+    await _start_job(stack, prefix + "\n\ndef main(args):\n    return reviews()")
+    run_id = stack.run_id
+    await stack.until(reached.is_set)
+    await _amend(
+        stack,
+        run_id,
+        source=prefix
+        + '\n\ndef main(args):\n    try:\n        return reviews()\n    except PartialFailure:\n        return "must not apply"',
+        reason="Pending replacement",
+    )
+    if failure == "unsafe":
+        assert peers.all_state(stack.store, run_id) == {"review": "started"}
+    if failure == "spoofed":
+        release.set()
+    else:
+        reviewer = await _working_review(stack)
+        await stack.call(
+            "workflow_write",
+            action="skip",
+            run_id=run_id,
+            node_id=f"n{reviewer.seq}",
+            reason="Stop reviewer",
+        )
+    done = await stack.engine.wait(run_id)
+    assert done.state is WorkflowRunState.FAILED
+    [decision] = stack.store.amendments(run_id)
+    assert decision.status == "overtaken"
+    expect = {"unsafe": "AgentError(indeterminate)", "mixed": "Unrelated branch failure", "spoofed": "Synthetic skip"}
+    assert expect[failure] in (done.error or "")
+    if failure == "unsafe":
+        assert peers.all_state(stack.store, run_id) == {"review": "started"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("workflow_database", ["sqlite", "postgres"], indirect=True)
+async def test_restart_retains_a_nested_skip_and_offers_the_amendment_after_join(
+    parity_stack: LocalWorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A queued amendment still sees the same nested foreach error after the root group rejoins on recovery."""
+    stack = parity_stack
+    stack.engine.agents = stack._agents
+    entered = asyncio.Event()
+
+    async def hang() -> None:
+        entered.set()
+        await asyncio.Future()
+
+    model = stack.child_script([Await(hang), *answer("never")])
+    stack.script_agents(monkeypatch)
+    source = """\
+from mindroom.workflow import AgentError, PartialFailure, agent, foreach, inbox, parallel
+
+
+def reviews():
+    return parallel(lambda: foreach(["Review"], agent), lambda: inbox(wait_seconds=120))
+
+
+def main(args):
+    return reviews()
+"""
+    candidate = source.replace(
+        "    return reviews()",
+        """    try:
+        return reviews()
+    except PartialFailure as outer:
+        inner = outer.errors.get(0)
+        if set(outer.errors) != {0} or not isinstance(inner, PartialFailure) or set(inner.errors) != {0}:
+            raise
+        skip = inner.errors[0]
+        if not isinstance(skip, AgentError) or skip.kind != "skipped":
+            raise
+        return [inner.results, outer.results[1]["messages"][0]["text"]]""",
+    )
+    handle = await _start_job(stack, source)
+    run_id = stack.run_id
+
+    def waiting(attempt: int) -> bool:
+        return any(
+            n.kind == "inbox" and n.attempt == attempt and n.state is WorkflowNodeState.WAITING
+            for n in stack.store.nodes(run_id)
+        )
+
+    await stack.until(lambda: waiting(1) and entered.is_set())
+    reviewer = await _working_review(stack)
+    await _amend(stack, run_id, source=candidate, reason="Retain the other branch")
+    await stack.call(
+        "workflow_write",
+        action="skip",
+        run_id=run_id,
+        node_id=f"n{reviewer.seq}",
+        reason="Enough evidence",
+    )
+    await stack.until(
+        lambda: any(n.key == reviewer.key and n.state is WorkflowNodeState.FAILED for n in stack.store.nodes(run_id)),
+    )
+    [queued] = stack.store.amendments(run_id)
+    assert queued.status == "queued"
+    await stack.restart(kill=True)
+    stack.engine.agents = stack._agents
+    await stack.next_primary()
+    await stack.until(lambda: waiting(2))
+    await stack.call("workflow_write", action="steer", run_id=run_id, message="Continue with the evidence")
+    done = await stack.engine.wait(run_id)
+    [decision] = stack.store.amendments(run_id)
+    assert (done.state, done.attempt, decision.status) == (WorkflowRunState.COMPLETED, 2, "applied")
+    assert done.result == [[None], "Continue with the evidence"]
+    assert len(model.requests) == 1
     await wait_for_status(stack.jobs, handle["job_id"], "completed")

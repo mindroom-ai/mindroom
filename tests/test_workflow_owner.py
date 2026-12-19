@@ -64,7 +64,7 @@ if TYPE_CHECKING:
     from mindroom.workflow_runs.engine import ResumeAccess
     from mindroom.workflow_runs.models import WorkflowRun
     from mindroom.workflow_runs.replay import Outcome
-    from mindroom.workflow_runs.store import WorkflowConnection
+    from mindroom.workflow_runs.store import WorkflowConnection, WorkflowRow
 
 SCRIPT = "def main(args):\n    return 'counted'\n"
 _A = tool_args("counter", "append", line="a")
@@ -1321,10 +1321,16 @@ async def test_offer_retry_rechecks_shutdown_before_sealing_cut(
     offer = store_module._offer_cut
     calls = 0
 
-    def roll_back(*args: Any) -> tuple[str, list[WorkflowNode]] | None:  # noqa: ANN401 - store callback arguments
+    def roll_back(
+        connection: WorkflowConnection,
+        run: WorkflowRun,
+        pending: WorkflowRow,
+        *,
+        skipped_group: str | None,
+    ) -> tuple[str, list[WorkflowNode]] | None:
         nonlocal calls
         calls += 1
-        result = offer(*args)
+        result = offer(connection, run, pending, skipped_group=skipped_group)
         if calls == 1:
             raise SerializationFailure
         return result
