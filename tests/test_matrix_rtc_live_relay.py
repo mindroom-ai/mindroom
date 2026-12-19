@@ -393,7 +393,10 @@ async def _start_screen(
     bridge.update_screen(share, active=True, allowed=lambda: True)
     await audio._until(lambda: media._screen is not None)
     assert media._screen
-    media._screen._on_frame(share.share_id, time.monotonic_ns() // 1_000_000)
+    grant = media._screen._consent
+    assert grant is not None
+    assert grant.share_id == share.share_id
+    grant.on_sample(grant.share_id, time.monotonic_ns() // 1_000_000)
     await audio._until(lambda: bridge.current_screen_share() is share)
 
 

@@ -42,7 +42,7 @@ class _Consent:
     identity: str
     share_id: str
     track_sid: str
-    on_sample: Callable[[str, int], None] | None = field(default=None, compare=False)
+    on_sample: Callable[[str, int], None] = field(compare=False)
     on_ready: Callable[[], None] | None = field(default=None, compare=False)
     on_video: Callable[[rtc.VideoFrame, int, Callable[[], bool]], None] | None = field(default=None, compare=False)
 
@@ -115,13 +115,12 @@ class ScreenTrack:
     All methods and LiveKit callbacks run on the room's event loop.
     """
 
-    def __init__(self, room: rtc.Room, on_frame: Callable[[str, int], None], *, media_e2ee: bool) -> None:
+    def __init__(self, room: rtc.Room, *, media_e2ee: bool) -> None:
         from livekit import rtc  # noqa: PLC0415
 
         self._rtc = rtc
         self._room = room
         self._media_e2ee = media_e2ee
-        self._on_frame = on_frame
         self._consent: _Consent | None = None
         self._publication: rtc.RemoteTrackPublication | None = None
         self._track: rtc.RemoteTrack | None = None
@@ -158,7 +157,7 @@ class ScreenTrack:
         share_id: str,
         track_sid: str,
         *,
-        on_sample: Callable[[str, int], None] | None = None,
+        on_sample: Callable[[str, int], None],
         on_ready: Callable[[], None] | None = None,
         on_video: Callable[[rtc.VideoFrame, int, Callable[[], bool]], None] | None = None,
     ) -> None:
@@ -321,7 +320,7 @@ class ScreenTrack:
                 if frame is not None:
                     self._latest = frame
                     self._expire_at(received + _MAX_AGE_MS + 1)
-                    (consent.on_sample or self._on_frame)(consent.share_id, received)
+                    consent.on_sample(consent.share_id, received)
                     if self._consent is not consent:
                         break
         except Exception:
@@ -386,7 +385,7 @@ class ScreenTrack:
                 publication.set_subscribed(False)
         if consent is not None:
             with suppress(Exception):
-                (consent.on_sample or self._on_frame)(consent.share_id, 0)
+                consent.on_sample(consent.share_id, 0)
 
     async def aclose(self) -> None:
         """Detach listeners and wait for the native streams to close, including retired ones."""

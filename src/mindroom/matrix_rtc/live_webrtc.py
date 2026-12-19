@@ -31,7 +31,7 @@ from livekit.agents import APIStatusError, llm
 from livekit.agents.types import NOT_GIVEN, NotGivenOr
 from livekit.agents.utils import aio, audio, is_given
 
-from mindroom.model_defaults import OPENAI_BASE_URL_DEFAULT
+from mindroom.model_defaults import OPENAI_BASE_URL_DEFAULT, OPENAI_LIVE_NATIVE_VIDEO
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterable, Callable
@@ -41,7 +41,6 @@ if TYPE_CHECKING:
 __all__ = ["LiveWebRTCModel", "LiveWebRTCSession", "SettledCallerRequest"]
 
 _LIVE_SESSIONS_URL = f"{OPENAI_BASE_URL_DEFAULT}/live/sessions"
-_MODEL = "gpt-live-1.2"
 _START_TIMEOUT = 15.0
 _CLOSE_TIMEOUT = 5.0  # Match the Live WebSocket plugin's budget for final usage.
 _SPEECH_GAP = 0.8  # Match the WebSocket SDK's pause on the model timeline; not a provider turn marker.
@@ -53,11 +52,12 @@ _ACKNOWLEDGMENT = re.compile(
     r"|go ahead|do (?:it|that)|please do|that's (?:it|right|the window)|thank you|thanks",
 )
 _OPUS_RATE = 48_000
-_AUDIO_STEP = 0.02  # aiortc's Opus encoder uses 20 ms frames.
-_AUDIO_SAMPLES = 960
+_AUDIO_SAMPLES = 960  # aiortc's Opus encoder uses 20 ms frames.
+_AUDIO_STEP = _AUDIO_SAMPLES / _OPUS_RATE
 _AUDIO_QUEUE = 5  # At most 100 ms of buffered PCM in either adapter direction.
 _AUDIO_TIME_BASE = Fraction(1, _OPUS_RATE)
-_VIDEO_TIME_BASE = Fraction(1, 90_000)
+_VIDEO_RATE = 90_000
+_VIDEO_TIME_BASE = Fraction(1, _VIDEO_RATE)
 _VIDEO_STEP = 1 / 15
 _MAX_CONTROL_BYTES = 64 * 1024
 _MAX_PENDING_COMMANDS = 32
@@ -179,7 +179,7 @@ class _Screen(VideoStreamTrack):
         if self._origin is None:
             self._origin = now
         self._last = now
-        frame.pts, frame.time_base = int((now - self._origin) * 90_000), _VIDEO_TIME_BASE
+        frame.pts, frame.time_base = int((now - self._origin) * _VIDEO_RATE), _VIDEO_TIME_BASE
         return frame
 
     async def recv(self) -> av.VideoFrame:
@@ -262,7 +262,7 @@ class LiveWebRTCModel(llm.DuplexModel):
     @property
     def model(self) -> str:
         """The Live model selected by this transport."""
-        return _MODEL
+        return OPENAI_LIVE_NATIVE_VIDEO
 
     @property
     def provider(self) -> str:
@@ -417,7 +417,7 @@ class LiveWebRTCSession(llm.DuplexSession[_LiveEvent]):
     async def _exchange(self, sdp: str) -> tuple[str, str]:
         request = {
             "session": {
-                "model": _MODEL,
+                "model": OPENAI_LIVE_NATIVE_VIDEO,
                 "instructions": self._instructions,
                 "audio": {"output": {"voice": self._model._voice}},
                 "delegation": {"type": "client"},

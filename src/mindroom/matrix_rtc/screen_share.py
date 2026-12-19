@@ -380,7 +380,6 @@ class ScreenConsent:
             yield turn.share if turn else None
         finally:
             if turn is not None:
-                turn.active = False
-                turn.image = None
+                self.discard_turn()
                 self._turn = None
             _TURN.reset(token)

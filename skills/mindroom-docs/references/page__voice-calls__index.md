@@ -127,7 +127,8 @@ See the example in [Setup](#setup).
 ### Live with agent delegation
 
 Live answers from the agent's full rendered system prompt, including its context files and caller-specific workspace, and delegates requests that need tools, research, more memory, or actions to the normal MindRoom agent, then relays the result conversationally.
-If the agent's prompt plus voice guidance exceeds about 16,000 tokens (a local estimate, not a provider limit), Live instead delegates every substantive request, including questions about identity and preferences, to the normal agent.
+If the agent's prompt plus voice guidance exceeds about 16,000 tokens (a local estimate, not a provider limit), Live instead delegates substantive requests, including questions about identity and preferences, to the normal agent.
+Direct questions about a live view are an exception on native-video profiles: the speech model still answers them without delegating.
 Delegated turns keep their history while the call lasts, and each new call starts a fresh delegate session.
 For MatrixRTC calls, Live runs audio in a separate Python process, so a busy MindRoom process does not interrupt the call's audio; expect one extra process per active call, plus one idle process (about 130 MB) that MindRoom starts ahead of the next call so pickup stays fast.
 
@@ -198,9 +199,7 @@ Use a profile with native video enabled and choose the separate OpenAI live view
 Ask questions about the live view naturally.
 Ask for ordinary delegated work, such as research, memory, or a speaking-rate change, in your own words, including after Stop.
 You can still explicitly choose still sharing instead of live viewing; a failed native share never falls back to stills.
-Only paired window control needs a separate spoken request naming one action, such as “MindRoom, ask the agent to click the blue button, end request.”
-An ordinary request cannot use the paired controls, and a yes or a visual instruction cannot authorize them.
-The delegated agent gets the spoken request, not pixels from the video track; a paired helper must supply its own fresh observation before control is possible.
+Use a [separate spoken request](#spoken-requests-for-paired-window-actions) for paired window control.
 This sends live video of the selected window to GPT-Live even during silence, so it can follow changes and comment without another spoken prompt.
 Readiness only lets the Mac begin capture; the active sharing indicator waits until the agent admits the first fresh frame, not until the model sees or understands it.
 If native sharing cannot be confirmed, the Mac stops the attempt without switching to stills.
@@ -212,6 +211,16 @@ While the same authorized speech session lasts, GPT-Live can still use what it s
 A new share requires a fresh approval in the Mac picker.
 MindRoom does not save the video or replay it to a replacement session.
 The session requests `store: false`, which does not guarantee that the provider retains nothing.
+
+#### Spoken requests for paired window actions
+
+Native viewing itself does not require an image-capable delegate, but paired window actions require a delegate that meets the [image eligibility requirements for stills](#stills-for-delegated-questions).
+For a MatrixRTC profile with native video enabled, use the following English wording for a paired action even if you explicitly choose still sharing.
+Start with “MindRoom, ask the agent to”, say exactly one action, and finish with “end request”.
+Use `click <target>`, `drag <target>`, `annotate <target>`, or `clear annotations`.
+For example, say “MindRoom, ask the agent to click the blue button, end request”.
+An ordinary request cannot use the paired controls, and a yes or a visual instruction cannot authorize them.
+The delegated agent gets the spoken request, not pixels from the video track; the paired helper must supply its own fresh observation before control is possible.
 
 ### Cascaded
 

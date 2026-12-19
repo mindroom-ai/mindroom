@@ -659,6 +659,22 @@ async def test_proxy_respond_runs_in_main_with_tool_callback() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("closing", [False, True], ids=["admitted", "declined"])
+async def test_proxy_dispatch_drops_the_screen_payload_from_its_ipc_message(closing: bool) -> None:
+    """The reader may retain its last message while idle, so that message must not keep pixels."""
+    main = _main_side()
+    main.responses["describe"] = CallAgentResponse("Done.")
+    async with proxy_bridge() as (bridge, _bridges, _children):
+        await bridge.start_agent(main.options())
+        if closing:
+            bridge.begin_close()
+        message = {"type": "RespondRequest", "req": 1, "prompt": "describe", "screen_frame": {"data_base64": "AA=="}}
+        bridge._dispatch(message)
+        assert "screen_frame" not in message
+        assert (1 in bridge._responds) is not closing
+
+
+@pytest.mark.asyncio
 async def test_proxy_respond_cancel_reaches_main_task() -> None:
     """Cancelling a delegation in the child cancels the main-process agent turn."""
     main = _main_side()

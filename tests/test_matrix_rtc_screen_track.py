@@ -79,7 +79,16 @@ class _Room(rtc.EventEmitter[str]):
         self.cryptors = [rtc.FrameCryptor(0, _CALLER, _SID, 0, enabled=True)]
         self.e2ee_manager = SimpleNamespace(enabled=True, frame_cryptors=lambda: self.cryptors)
         self.notifications: asyncio.Queue[tuple[str, int]] = asyncio.Queue()
-        self.screen = ScreenTrack(self, lambda share, ts: self.notifications.put_nowait((share, ts)), media_e2ee=True)
+        self.screen = ScreenTrack(self, media_e2ee=True)
+
+    def authorize(self) -> None:
+        """Install the sample and loss listener with this synthetic grant."""
+        self.screen.authorize(
+            _CALLER,
+            _SHARE,
+            _SID,
+            on_sample=lambda share, ts: self.notifications.put_nowait((share, ts)),
+        )
 
     def publish(self) -> None:
         """Match Room's publication registration before event dispatch."""
@@ -98,7 +107,7 @@ class _Room(rtc.EventEmitter[str]):
         """Exercise track-first order with manual subscription."""
         self.publish()
         self.publication.set_subscribed.assert_not_called()
-        self.screen.authorize(_CALLER, _SHARE, _SID)
+        self.authorize()
         self.publication.set_subscribed.assert_called_once_with(True)
         self.subscribed()
         await asyncio.wait_for(self.stream.waiting.get(), 2)
@@ -132,7 +141,7 @@ async def test_olm_first_only_accepts_one_encrypted_track(
 ) -> None:
     """Bind the exact SID and nonce, never write pixels, and tear down all listeners."""
     monkeypatch.chdir(tmp_path)
-    room.screen.authorize(_CALLER, _SHARE, _SID)
+    room.authorize()
     room.publication.set_subscribed.assert_not_called()
     room.publish()
     room.publication.set_subscribed.assert_called_once_with(True)
@@ -235,7 +244,7 @@ async def test_no_speculative_subscription(room: _Room, invalid: str) -> None:
         case "extra":
             room.remote_participants["other"] = SimpleNamespace(identity="other")
     room.publish()
-    room.screen.authorize(_CALLER, _SHARE, _SID)
+    room.authorize()
     pub.set_subscribed.assert_not_called()
     room.open_stream.assert_not_called()
     assert room.screen.latest() is None
@@ -291,7 +300,7 @@ async def test_revocation_fences_late_events(room: _Room, event: str) -> None:
 async def test_publication_metadata_alone_is_not_encryption(room: _Room, mismatch: str) -> None:
     """A matching *enabled* receiver cryptor is required, not the microphone's or a stale one."""
     room.publish()
-    room.screen.authorize(_CALLER, _SHARE, _SID)
+    room.authorize()
     room.cryptors = [
         rtc.FrameCryptor(
             0,
@@ -313,7 +322,7 @@ async def test_publication_metadata_alone_is_not_encryption(room: _Room, mismatc
 async def test_pending_consent_expires_even_without_polling(room: _Room, monkeypatch: pytest.MonkeyPatch) -> None:
     """Never revive an expired consent when its late publication finally arrives."""
     monkeypatch.setattr(screen_track, "_PENDING_MS", 1)
-    room.screen.authorize(_CALLER, _SHARE, _SID)
+    room.authorize()
     assert await asyncio.wait_for(room.notifications.get(), 2) == (_SHARE, 0)
     room.publish()
     room.publication.set_subscribed.assert_not_called()
@@ -322,7 +331,7 @@ async def test_pending_consent_expires_even_without_polling(room: _Room, monkeyp
 async def test_unsubscribe_even_before_sfu_ack(room: _Room) -> None:
     """SDK subscribed stays False until a track arrives; Stop must cancel the request anyway."""
     room.publish()
-    room.screen.authorize(_CALLER, _SHARE, _SID)
+    room.authorize()
     room.screen.clear()
     room.loss()
     assert room.publication.set_subscribed.call_args_list == [call(True), call(False)]
@@ -408,7 +417,7 @@ async def test_native_sdk_video_stream_with_generated_pixels(monkeypatch: pytest
 
         room.open_stream.side_effect = attach
         room.publish()
-        room.screen.authorize(_CALLER, _SHARE, _SID)
+        room.authorize()
         room.subscribed()
         await asyncio.wait_for(opened.wait(), 2)
         source.capture_frame(_gradient())
@@ -506,9 +515,9 @@ async def test_plain_screen_requires_the_exact_sdk_none(room: _Room, invalid: ob
     await room.screen.aclose()
     room.e2ee_manager = rtc.E2EEManager(0, None)
     room.publication.encryption_type = invalid
-    room.screen = ScreenTrack(room, lambda share, ts: room.notifications.put_nowait((share, ts)), media_e2ee=False)
+    room.screen = ScreenTrack(room, media_e2ee=False)
     room.publish()
-    room.screen.authorize(_CALLER, _SHARE, _SID)
+    room.authorize()
     room.publication.set_subscribed.assert_not_called()
     room.loss()
 

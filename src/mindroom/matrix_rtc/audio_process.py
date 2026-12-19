@@ -477,13 +477,16 @@ class ProcessLiveVoiceBridge:
             self._dispatch_event(message)
 
     def _admit_respond(self, message: dict[str, Any]) -> None:
+        has_screen_frame = "screen_frame" in message
+        # Transfer ownership even on refusal: the reader can retain its last IPC message while idle.
+        screen_frame = message.pop("screen_frame", None)
         if self._delegation_stopped():
             return
         request = message["req"]
-        if "screen_frame" in message:
+        if has_screen_frame:
             self._screen_request = request
         self._responds[request] = asyncio.create_task(
-            self._respond(request, message["prompt"], message.get("screen_frame"), message.get("desktop")),
+            self._respond(request, message["prompt"], screen_frame, message.get("desktop")),
         )
 
     def _dispatch_event(self, message: dict[str, Any]) -> None:
@@ -522,8 +525,9 @@ class ProcessLiveVoiceBridge:
         # The child delegates only after StartAgent, which is sent after the options are set.
         assert options is not None
         action = native_control_action(prompt) if options.native_video else None
-        desktop_turn.set(desktop if not options.native_video or action is not None else None)
-        delegated_desktop.set(self.live_desktop if not options.native_video or action is not None else None)
+        allow_desktop = not options.native_video or action is not None
+        desktop_turn.set(desktop if allow_desktop else None)
+        delegated_desktop.set(self.live_desktop if allow_desktop else None)
         verified_caller_turn.set(options.native_video)
         try:
             # Both IPC messages can arrive in the same read before this task has even started.

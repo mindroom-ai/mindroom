@@ -791,7 +791,7 @@ class LiveVoiceBridge(LiveVoiceSession, RealtimeVoiceBridge):
             on_frame(share_id, 0)
             return
         if self._screen is None:
-            self._screen = ScreenTrack(self._room, on_frame, media_e2ee=self._e2ee_enabled)
+            self._screen = ScreenTrack(self._room, media_e2ee=self._e2ee_enabled)
 
         def report(share_id: str, captured: int) -> None:
             if not captured and on_video is None:

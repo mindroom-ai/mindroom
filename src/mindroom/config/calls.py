@@ -11,6 +11,7 @@ from mindroom.config.ai_policy import AITags  # noqa: TC001 - Pydantic needs the
 from mindroom.config.schema_hints import dashboard_hint
 from mindroom.config.validation import CredentialServiceName, validate_assigned_call_profiles
 from mindroom.config.voice import SpeechServiceConfig  # noqa: TC001 - Pydantic needs the runtime model
+from mindroom.model_defaults import OPENAI_LIVE_NATIVE_VIDEO
 
 __all__ = [
     "REALTIME_SPEAKING_RATE_BOUNDS",
@@ -83,7 +84,10 @@ class LiveCallProfile(_CallProfileBase):
     native_video: bool = Field(
         default=False,
         strict=True,
-        description="Enable native screen video on MatrixRTC with gpt-live-1.2; direct WebSocket calls stay voice-only",
+        description=(
+            f"Enable native screen video on MatrixRTC with {OPENAI_LIVE_NATIVE_VIDEO}; "
+            "direct WebSocket calls stay voice-only"
+        ),
     )
     credentials_service: CredentialServiceName = Field(
         description="Named credential service containing the Live API key",
@@ -107,8 +111,8 @@ class LiveCallProfile(_CallProfileBase):
     @model_validator(mode="after")
     def _validate_native_video_model(self) -> Self:
         """Limit the native video transport to the verified model."""
-        if self.native_video and self.model != "gpt-live-1.2":
-            msg = "native_video requires model gpt-live-1.2"
+        if self.native_video and self.model != OPENAI_LIVE_NATIVE_VIDEO:
+            msg = f"native_video requires model {OPENAI_LIVE_NATIVE_VIDEO}"
             raise ValueError(msg)
         return self
 

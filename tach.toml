@@ -21568,7 +21568,13 @@ depends_on = ["mindroom.config.schema_hints"]
 
 [[modules]]
 path = "mindroom.config.calls"
-depends_on = ["mindroom.config.ai_policy", "mindroom.config.schema_hints", "mindroom.config.validation", "mindroom.config.voice"]
+depends_on = [
+    "mindroom.config.ai_policy",
+    "mindroom.config.schema_hints",
+    "mindroom.config.validation",
+    "mindroom.config.voice",
+    "mindroom.model_defaults",
+]
 
 [[modules]]
 path = "mindroom.config.knowledge"
