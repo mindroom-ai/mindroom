@@ -4155,9 +4155,9 @@ def test_kubernetes_shared_worker_reuse_skips_mount_planning(tmp_path: Path, mon
     backend, _apps_api, _core_api = _backend(runtime_paths=runtime_paths)
     backend.ensure_worker(_spec("v1:tenant-123:shared:helper"), now=10.0)
     monkeypatch.setattr(
-        kubernetes_backend_module,
-        "plan_scoped_workspace_mounts",
-        lambda **_kwargs: pytest.fail("cached shared workers must not re-plan their mounts"),
+        backend._resources,
+        "plan_workspace_mounts",
+        lambda *_args, **_kwargs: pytest.fail("cached shared workers must not re-plan their mounts"),
     )
 
     backend.ensure_worker(_spec("v1:tenant-123:shared:helper"), now=20.0)

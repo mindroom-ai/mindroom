@@ -11367,7 +11367,6 @@ depends_on = [
 visibility = [
     "mindroom.delegation.workers",
     "mindroom.workers.backends._dedicated_worker_common",
-    "mindroom.workers.backends.kubernetes",
     "mindroom.workers.backends.kubernetes_resources",
     "mindroom.workers.named",
 ]
@@ -14051,7 +14050,6 @@ depends_on = [
     "mindroom.workers.compatibility",
     "mindroom.workers.models",
     "mindroom.workers.progress",
-    "mindroom.workers.sandbox_mounts",
     "mindroom.workers.worker_retirement",
     "mindroom.credentials.manager",
     "mindroom.runtime_env_policy",

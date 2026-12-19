@@ -830,8 +830,8 @@ class KubernetesResourceManager:
     def adopt_legacy_workspace_sources(self, deployment: _KubernetesLiveDeployment) -> None:
         """Fingerprint an ordinary user Deployment's applied workspace sources before preparing any missing ones."""
         # LEGACY_COMPAT: Adopt a user Deployment without a mount-source fingerprint.
-        # Legacy format: Deployment metadata records only the pod-template hash.
-        # Last legacy release: v2026.12.559 (pinned base); ordinary user workers now stamp sources too.
+        # Legacy format: Deployment metadata has template hashes but no separate workspace-source fingerprint.
+        # Last legacy release: Unstamped Deployments were written through at least v2026.12.561; replacement unreleased.
         # Handling: Fingerprint live template mounts before preparation, even when the requested template differs.
         # Coverage: tests/test_user_worker_workspace_mounts.py::test_kubernetes_manager_adopts_a_legacy_user_deployment.
         annotations = deployment.metadata.annotations or {}
@@ -1360,7 +1360,7 @@ class KubernetesResourceManager:
         sandbox_agent_name: str | None = None,
     ) -> bool:
         """Return whether one Deployment's recorded pod template differs from the one ``launch`` renders."""
-        workspace_mounts = self._plan_workspace_mounts_for_template(
+        workspace_mounts = self.plan_workspace_mounts(
             worker_key,
             private_agent_names=private_agent_names,
             agent_policies=launch.agent_policies,
@@ -1546,7 +1546,7 @@ class KubernetesResourceManager:
         sandbox: WorkerSandboxConfig | None = None,
         sandbox_agent_name: str | None = None,
     ) -> dict[str, object]:
-        workspace_mounts = self._plan_workspace_mounts_for_template(
+        workspace_mounts = self.plan_workspace_mounts(
             worker_key,
             private_agent_names=private_agent_names,
             agent_policies=launch.agent_policies,
@@ -1964,16 +1964,18 @@ class KubernetesResourceManager:
             resolved_agent_policies=agent_policies,
         )
 
-    def _plan_workspace_mounts_for_template(
+    def plan_workspace_mounts(
         self,
         worker_key: str,
         *,
         private_agent_names: frozenset[str] | None,
         agent_policies: Mapping[str, ResolvedAgentPolicy],
         state_scope_worker_key: str | None,
+        create_shared: bool = False,
         sandbox: WorkerSandboxConfig | None = None,
         sandbox_agent_name: str | None = None,
     ) -> tuple[ScopedWorkspaceMount, ...]:
+        """Plan workspace mounts, preparing sources only when requested for startup."""
         if (
             sandbox is not None
             and sandbox.mount_dir is not None
@@ -1986,6 +1988,7 @@ class KubernetesResourceManager:
             worker_visible_shared_storage_root=Path(self.config.storage_mount_path),
             private_agent_names=private_agent_names,
             resolved_agent_policies=agent_policies,
+            create_shared=create_shared,
             sandbox=sandbox,
             sandbox_agent_name=sandbox_agent_name,
         )
@@ -2001,7 +2004,7 @@ class KubernetesResourceManager:
         workspace_mounts: tuple[ScopedWorkspaceMount, ...] | None = None,
     ) -> list[dict[str, object]]:
         planned_mounts = (
-            self._plan_workspace_mounts_for_template(
+            self.plan_workspace_mounts(
                 worker_key,
                 private_agent_names=private_agent_names,
                 agent_policies=agent_policies,

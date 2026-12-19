@@ -8,7 +8,6 @@ import threading
 import time
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
-from pathlib import Path
 from typing import TYPE_CHECKING, Literal, cast
 
 from mindroom.credentials.manager import get_runtime_credentials_manager, sync_shared_credentials_to_worker
@@ -32,7 +31,6 @@ from mindroom.workers.backends._dedicated_worker_common import (
     ScopedWorkspaceMount,
     SharedDirectoryMount,
     idle_pinned_worker_expired,
-    plan_scoped_workspace_mounts,
     resolve_state_scope_worker_key,
     retire_pinned_worker,
     stable_json_digest,
@@ -69,7 +67,6 @@ from mindroom.workers.models import (
     WorkerStatus,
 )
 from mindroom.workers.progress import WorkerStartReporter, WorkerWarmupProgress
-from mindroom.workers.sandbox_mounts import sandbox_mount_dir_runtime_class_refusal
 from mindroom.workers.worker_retirement import (
     open_worker_state_root,
     read_worker_identity,
@@ -86,6 +83,7 @@ from .kubernetes_config import (
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
+    from pathlib import Path
 
     import httpx
 
@@ -1131,20 +1129,13 @@ class _KubernetesWorkerBackend:
         spec: WorkerSpec,
         launch: WorkerLaunchConfig,
         *,
-        create_shared: bool,
+        create_shared: bool = False,
     ) -> tuple[ScopedWorkspaceMount, ...]:
-        if (
-            spec.sandbox is not None
-            and spec.sandbox.mount_dir is not None
-            and (runtime_class := self.config.sandbox_mount_blocking_runtime_class) is not None
-        ):
-            raise WorkerBackendError(sandbox_mount_dir_runtime_class_refusal(runtime_class))
-        return plan_scoped_workspace_mounts(
-            worker_key=resolve_state_scope_worker_key(spec.worker_key, spec.state_scope_worker_key),
-            local_shared_storage_root=self._resources.storage_root,
-            worker_visible_shared_storage_root=Path(self.config.storage_mount_path),
+        return self._resources.plan_workspace_mounts(
+            spec.worker_key,
+            state_scope_worker_key=spec.state_scope_worker_key,
             private_agent_names=spec.private_agent_names,
-            resolved_agent_policies=launch.agent_policies,
+            agent_policies=launch.agent_policies,
             create_shared=create_shared,
             sandbox=spec.sandbox,
             sandbox_agent_name=spec.sandbox_agent_name,
@@ -1181,11 +1172,7 @@ class _KubernetesWorkerBackend:
             or resolved_worker_key_scope(state_scope_worker_key) == "user"
             or (spec.sandbox is not None and spec.sandbox.mount_dir is not None)
         )
-        if recheck_workspace_mounts and entry.workspace_mounts != self._plan_workspace_mounts(
-            spec,
-            launch,
-            create_shared=False,
-        ):
+        if recheck_workspace_mounts and entry.workspace_mounts != self._plan_workspace_mounts(spec, launch):
             self._invalidate_ready_worker(spec.worker_key)
             return None
         # Shared directories change at runtime, so the Deployment is re-applied whenever their mounts differ.
