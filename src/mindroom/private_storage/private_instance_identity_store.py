@@ -44,6 +44,7 @@ __all__ = [
     "PrivateInstanceIdentityError",
     "PrivateInstanceListing",
     "ensure_private_instance_identity",
+    "has_matching_private_instance_owner",
     "is_recorded_private_instance",
     "load_private_instance_identity",
     "load_private_instance_record_payload",
@@ -218,6 +219,15 @@ def is_recorded_private_instance(
             raise
         return False
     return identity == PrivateInstanceIdentity(worker_key, requester_id)
+
+
+def has_matching_private_instance_owner(base: Path, worker_key: str, requester_id: str) -> bool:
+    """Return false for an absent primary owner record, but reject invalid or conflicting records."""
+    identity = load_private_instance_identity(base, private_instance_scope_root_path(base, worker_key))
+    if identity is None:
+        return False
+    _matching_identity(identity, PrivateInstanceIdentity(worker_key, requester_id))
+    return True
 
 
 def _is_record_io_error(error: PrivateInstanceIdentityError | OSError) -> bool:

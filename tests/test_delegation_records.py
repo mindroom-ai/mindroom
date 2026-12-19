@@ -29,9 +29,14 @@ from mindroom.delegation.records import (
 )
 from mindroom.delegation.state import SubagentPersona
 from mindroom.private_storage import workspace_reservations
-from mindroom.private_storage.private_instance_identity_store import private_instances_for_agent
+from mindroom.private_storage.private_instance_identity_store import (
+    load_private_instance_identity,
+    private_instance_identity_payload,
+    private_instance_record_path,
+    private_instances_for_agent,
+)
 from mindroom.redaction import REDACTED
-from mindroom.runtime_resolution import resolve_agent_runtime
+from mindroom.runtime_resolution import resolve_agent_runtime, resolve_agent_storage
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from tests.runtime_fixture_helpers import test_runtime_paths
 
@@ -1074,6 +1079,87 @@ def private_child_with_template(tmp_path: Path) -> tuple[DelegationRecordOwner, 
     private.template_dir = str(template)
     private.knowledge = AgentPrivateKnowledgeConfig(path="docs")
     return DelegationRecordOwner(config, test_runtime_paths(tmp_path)), template
+
+
+@pytest.fixture
+def recordless_child(
+    private_child_with_template: tuple[DelegationRecordOwner, Path],
+) -> tuple[DelegationRecordOwner, Path]:
+    """A retained requester scope holds real old data but has no primary owner record or child workspace."""
+    owner, template = private_child_with_template
+    _install_child_template(template)
+    base = owner.runtime_paths.storage_root
+    child = resolve_agent_storage("child", owner.config, owner.runtime_paths, execution_identity=_identity("child"))
+    scope = base / child.scope_path.parent
+    sibling = scope / "sibling"
+    sibling.mkdir(parents=True)
+    (sibling / "older-data.txt").write_text("Retained", encoding="utf-8")
+    assert not child.workspace(owner.config, owner.runtime_paths).root.exists()
+    return owner, scope
+
+
+@pytest.mark.asyncio
+async def test_recordless_private_child_exports_without_becoming_owned(
+    recordless_child: tuple[DelegationRecordOwner, Path],
+) -> None:
+    """Audit, artifacts and reopened finish still work without a workspace setup or owner record."""
+    owner, scope = recordless_child
+    base = owner.runtime_paths.storage_root
+    handle = await _start(owner, delegation_id="recordless")
+    exported = _record_dir(handle)
+    assert handle.child_workspace.stat().st_mode & 0o777 == 0o700
+    assert _read_events(exported / "events.jsonl")[0]["kind"] == "delegation_started"
+    assert _read_json(_receipt_path(handle))["delegation_id"] == "recordless"
+
+    output = "é" * 100_000
+    await owner.append_event(handle, DelegationEvent(kind="tool_result", data={"result": output}))
+    artifact = _read_events(exported / "events.jsonl")[-1]["data"]["result"]
+    assert artifact["oversized"] is True
+    assert json.loads((exported / artifact["artifact_path"]).read_bytes()) == output
+
+    recovered = DelegationRecordOwner(owner.config, owner.runtime_paths)
+    await recovered.finish(await recovered.reopen(handle.locator), status="completed", output="done")
+    assert _read_json(exported / "run.json")["status"] == "completed"
+    assert (exported / "transcript.md").is_file()
+    assert (exported / "events.jsonl").read_bytes() == (handle.state_dir / "events.jsonl").read_bytes()
+    assert not (handle.child_workspace / "docs").exists()
+    assert not (handle.child_workspace / "knowledge").exists()
+    assert not workspace_reservations.workspace_needs_setup(base, handle.child_workspace)
+    assert load_private_instance_identity(base, scope) is None
+    assert [instance.requester_id for instance in private_instances_for_agent(base, "child", "user")] == [None]
+
+
+@pytest.mark.parametrize("bad_record", ["invalid", "conflicting"])
+@pytest.mark.asyncio
+async def test_cold_recovered_export_rejects_bad_owner_records(
+    recordless_child: tuple[DelegationRecordOwner, Path],
+    bad_record: str,
+) -> None:
+    """Recovery does not treat a bad primary owner record as an authorized unrecorded scope."""
+    owner, scope = recordless_child
+    handle = await _start(owner, delegation_id="owner-changed")
+    path = private_instance_record_path(owner.runtime_paths.storage_root, scope)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = (
+        "null"
+        if bad_record == "invalid"
+        else json.dumps(
+            private_instance_identity_payload("v1:default:user:~@bob:localhost", "@bob:localhost"),
+        )
+    )
+    path.write_text(payload, encoding="utf-8")
+    config = owner.config.model_copy(deep=True)
+    private = config.agents["child"].private
+    assert private is not None
+    private.root = "changed/root"
+
+    recovered = DelegationRecordOwner(config, owner.runtime_paths)
+    resumed = await recovered.reopen(handle.locator)
+    await recovered.finish(resumed, status="completed", output="must stay in tracking")
+    assert _read_events(handle.state_dir / "events.jsonl")[-1]["kind"] == "delegation_finished"
+    assert _read_json(_receipt_path(handle))["status"] == "completed"
+    assert not resumed.child_workspace.exists()
+    assert path.read_text(encoding="utf-8") == payload
 
 
 def _install_child_template(template: Path) -> None:

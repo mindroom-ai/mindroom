@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import os
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -126,15 +126,16 @@ def reserve_workspace_for_setup(base: Path, root: Path) -> None:
 
 @contextmanager
 def workspace_export(base: Path, root: Path, owns_workspace: Callable[[], bool]) -> Iterator[int]:
-    """Open an owned export root without setup, and publish just the agent directory after a successful write."""
+    """Open an export without setup, reserving and publishing only for a recorded owner."""
     base = base.resolve()
     agent_root, workspace = _workspace_paths(base, root)
     relative = agent_root / workspace
-    if not root.is_dir():
-        with private_instance_lock(base):
-            if owns_workspace():
-                prepare_workspace(base, agent_root, relative)
-    with open_directory_within_root(base, relative) as directory:
+    create = not root.is_dir()
+    with ExitStack() as opened:
+        with private_instance_lock(base) if create else nullcontext():
+            if create and owns_workspace():
+                _reserve_missing_prefixes(base, agent_root, relative)
+            directory = opened.enter_context(open_directory_within_root(base, relative, create=create, mode=0o700))
         yield directory
         if instance_is_mount_only(base, agent_root):
             with private_instance_lock(base):

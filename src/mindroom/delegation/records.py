@@ -26,7 +26,7 @@ from mindroom.delegation.state import TERMINAL_CHILD_STATUSES
 from mindroom.durable_write import create_directory_durable, write_json_file_durable
 from mindroom.logging_config import get_logger
 from mindroom.path_confinement import open_directory_within_root, open_regular_file_at, write_file_within_root
-from mindroom.private_storage.private_instance_identity_store import is_recorded_private_instance
+from mindroom.private_storage.private_instance_identity_store import has_matching_private_instance_owner
 from mindroom.private_storage.workspace_reservations import reserve_workspace_for_setup, workspace_export
 from mindroom.redaction import redact_sensitive_data
 from mindroom.runtime_resolution import record_private_instance_owner, resolve_agent_storage
@@ -657,7 +657,7 @@ def _record_directory(handle: DelegationRecordHandle) -> Iterator[int]:
         workspace = workspace_export(
             base,
             handle.child_workspace,
-            partial(is_recorded_private_instance, base, worker_key, requester_id, strict=True),
+            partial(has_matching_private_instance_owner, base, worker_key, requester_id),
         )
     with workspace as root, open_directory_within_root(root, handle.scoped_path, create=True, mode=0o700) as record_fd:
         yield record_fd
