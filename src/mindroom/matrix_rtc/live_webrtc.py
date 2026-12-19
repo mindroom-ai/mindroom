@@ -47,10 +47,10 @@ _SPEECH_GAP = 0.8  # Match the WebSocket SDK's pause on the model timeline; not 
 _REQUEST_MAX_AGE = 5.0
 _REQUEST_MAX_CHARS = 1800
 # These acknowledge a conversation, not a new independent request to the normal agent.
-# Match "please do it/that" together so the shorter "please do" cannot strand its last word.
+# Commit only a complete atom, not a prefix like "that" inside "that's".
 _ACKNOWLEDGMENT_ATOM = (
-    r"(?>yes|yeah|yep|sure|ok(?:ay)?|right|no|go ahead|do (?:it|that)|"
-    r"please(?: do(?: (?:it|that))?)?|that's (?:it|right|the window)|thank you|thanks)"
+    r"(?>(?:yes|yeah|yep|sure|ok(?:ay)?|right|no|go ahead|do (?:it|that)|"
+    r"please(?: do(?: (?:it|that))?)?|that's (?:it|right|the window)|thank you|thanks)(?= |\Z))"
 )
 _ACKNOWLEDGMENT = re.compile(rf"{_ACKNOWLEDGMENT_ATOM}(?: {_ACKNOWLEDGMENT_ATOM})*+")
 _OPUS_RATE = 48_000

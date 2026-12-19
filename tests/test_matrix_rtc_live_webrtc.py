@@ -6,6 +6,7 @@ import asyncio
 import json
 import socket
 import time
+from itertools import product
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, Mock
 
@@ -54,25 +55,36 @@ pytestmark = pytest.mark.asyncio
 _ID = "live_synthetic"
 
 
-@pytest.mark.parametrize(
-    ("utterance", "acknowledgment"),
-    [
-        ("go ahead please", True),
-        ("please go ahead", True),
-        ("okay yeah go ahead", True),
-        ("yes thank you", True),
-        ("yes please do", True),
-        ("yes please do it", True),
-        ("yes please go ahead", True),
-        ("that's the window right " * 30 + "thanks", True),
-        ("okay please go ahead and send it", False),
-        ("go aheadplease", False),
-        ("please don't", False),
-    ],
-)
-async def test_acknowledgment_composes_complete_atoms(utterance: str, acknowledgment: bool) -> None:
-    """Only entire combinations of the closed acknowledgment phrases match."""
-    assert bool(live_webrtc._ACKNOWLEDGMENT.fullmatch(utterance)) is acknowledgment
+async def test_acknowledgment_composes_complete_atoms() -> None:
+    """Every ordered pair of closed acknowledgment phrases matches, but substantive speech does not."""
+    phrases = [
+        "yes",
+        "yeah",
+        "yep",
+        "sure",
+        "ok",
+        "okay",
+        "right",
+        "no",
+        "go ahead",
+        "do it",
+        "do that",
+        "please",
+        "please do",
+        "please do it",
+        "please do that",
+        "that's it",
+        "that's right",
+        "that's the window",
+        "thank you",
+        "thanks",
+    ]
+    match = live_webrtc._ACKNOWLEDGMENT.fullmatch
+    pairs = (f"{first} {second}" for first, second in product(phrases, repeat=2))
+    assert not [pair for pair in pairs if not match(pair)]
+    assert match("that's the window right " * 30 + "thanks")
+    for utterance in ("okay please go ahead and send it", "go aheadplease", "please don't"):
+        assert not match(utterance), utterance
 
 
 def _pcm(frequency: int, rate: int) -> bytes:
@@ -1024,9 +1036,14 @@ async def test_native_voice_runner_keeps_sdk_greeting_rate_usage_and_caller_auth
             respond.assert_awaited_once_with(" Please find the train times but don't book anything.", None)
 
             await _quiet_hint(provider, "same_speech", offset_ms=3300)
-            provider.send("session.input_transcript.delta", delta="Okay, yeah, go ahead.", start_ms=4200, end_ms=4500)
+            provider.send(
+                "session.input_transcript.delta",
+                delta="Please do, that's right.",
+                start_ms=4200,
+                end_ms=4500,
+            )
             await _quiet_hint(provider, "confirmation", offset_ms=4600)
-            assert await finals.get() == "Okay, yeah, go ahead."
+            assert await finals.get() == "Please do, that's right."
             respond.assert_awaited_once()
 
             provider.send(
