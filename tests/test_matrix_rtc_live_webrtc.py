@@ -69,6 +69,7 @@ class _Provider:
         self.commands: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
         self.offer_seen = False
         self.reject_video = False
+        self.confirm_close = True
 
     def _register(self, channel: RTCDataChannel) -> None:
         assert channel.label == "oai-events"
@@ -79,7 +80,7 @@ class _Provider:
     def _receive(self, data: str) -> None:
         event = json.loads(data)
         self.commands.put_nowait(event)
-        if event["type"] == "session.close":
+        if event["type"] == "session.close" and self.confirm_close:
             self.send("session.closed", reason="close_requested", usage={"seconds": 4})
 
     def send(self, kind: str, **fields: object) -> None:
@@ -143,12 +144,17 @@ async def provider(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[_Provider]:
         await runner.cleanup()
 
 
-def _model(on_session: Callable[[LiveWebRTCSession], None]) -> LiveWebRTCModel:
+def _model(
+    on_session: Callable[[LiveWebRTCSession], None],
+    *,
+    caller_speech_source: Callable[[], tuple[str, str] | None] | None = None,
+) -> LiveWebRTCModel:
     return LiveWebRTCModel(
         api_key="synthetic",
         voice="marin",
         instructions="Synthetic instructions",
         on_session=on_session,
+        caller_speech_source=caller_speech_source,
     )
 
 
@@ -375,6 +381,139 @@ async def test_started_must_match_the_http_session(provider: _Provider) -> None:
         assert not (await errors.get()).recoverable
         assert session.session_id is None
         assert not session.publish_video(_picture(64), lambda: True)
+
+
+async def test_long_native_utterance_keeps_every_transcript_fragment_without_delegating(provider: _Provider) -> None:
+    """A hint for a short prefix cannot authorize an overlong utterance or truncate its public text."""
+    transcripts: asyncio.Queue[llm.InputTranscriptionCompleted] = asyncio.Queue()
+    received = []
+
+    def install(session: LiveWebRTCSession) -> None:
+        session.on("input_audio_transcription_completed", transcripts.put_nowait)
+        session.on("caller_delegation", lambda identifier, turn: received.append((identifier, turn.text)))
+
+    async with _model(install, caller_speech_source=lambda: ("caller", "mic")) as model, asyncio.timeout(8):
+        session = model.session()
+        await session._update_session()
+        await provider.opened.wait()
+        provider.send("session.started", session={"id": _ID})
+        await session.wait_ready()
+        text = ""
+        for index, fragment in enumerate(("word " * 358, "continue " * 20, "end.")):
+            text += fragment
+            provider.send(
+                "session.input_transcript.delta",
+                delta=fragment,
+                start_ms=index * 100,
+                end_ms=(index + 1) * 100,
+            )
+            partial = await transcripts.get()
+            assert (partial.transcript, partial.is_final) == (text, False)
+            if index == 0:
+                await _quiet_hint(provider, "long", offset_ms=99)
+        final = await transcripts.get()
+        assert (final.transcript, final.is_final) == (text, True)
+        assert received == []
+
+        provider.send("session.input_transcript.delta", delta="Find train times.", start_ms=1500, end_ms=2100)
+        await _quiet_hint(provider, "fresh", offset_ms=2080)
+        assert not (await transcripts.get()).is_final
+        assert (await transcripts.get()).is_final
+        assert received == [("fresh", "Find train times.")]
+
+
+@pytest.mark.parametrize("finish", ["receipt", "disconnect", "timeout"])
+async def test_graceful_close_keeps_opus_alive_on_silence_only(
+    provider: _Provider,
+    monkeypatch: pytest.MonkeyPatch,
+    finish: str,
+) -> None:
+    """Queued and arriving caller PCM are fenced before a graceful close, not drained into the peer."""
+    provider.confirm_close = False
+    monkeypatch.setattr(live_webrtc, "_CLOSE_TIMEOUT", 0.5)
+    receipts = []
+
+    def install(session: LiveWebRTCSession) -> None:
+        session.on(
+            "openai_server_event_received",
+            lambda event: receipts.append(event["usage"]) if event["type"] == "session.closed" else None,
+        )
+
+    async with _model(install) as model, asyncio.timeout(8):
+        session = model.session()
+        await session._update_session()
+        await provider.opened.wait()
+        provider.send("session.started", session={"id": _ID})
+        await session.wait_ready()
+
+        actual = rtc.AudioFrame(_pcm(500, 48000), 48000, 1, 960)
+        after_close: asyncio.Queue[av.AudioFrame] = asyncio.Queue()
+        recv = session._mic.recv
+
+        async def observe() -> av.AudioFrame:
+            frame = await recv()
+            if not session.video_ready:
+                after_close.put_nowait(frame)
+            return frame
+
+        monkeypatch.setattr(session._mic, "recv", observe)
+        # The peer has sent playout audio; none already queued should play after the terminal fence.
+        output = await anext(aiter(session.audio_stream))
+        if session._audio.empty():
+            session._audio.send_nowait(output)
+        session.push_audio(actual)
+        assert session._mic._queue
+        session.stop()
+        assert not session.video_ready
+        assert session._mic.readyState == "live"
+        assert not session._mic._queue
+        assert session._audio.empty()
+        assert not session.publish_video(_picture(80), lambda: True)
+        session.push_audio(actual)
+        assert (await provider.commands.get())["type"] == "session.close"
+        first, second = await after_close.get(), await after_close.get()
+        assert not first.to_ndarray().any()
+        assert not second.to_ndarray().any()
+        assert second.pts - first.pts == 960
+        assert session._mic.readyState == "live"
+        if finish == "receipt":
+            provider.send("session.closed", reason="close_requested", usage={"seconds": 7})
+        elif finish == "disconnect":
+            assert provider.channel is not None
+            provider.channel.close()
+        await session.aclose()
+        assert session._mic.readyState == "ended"
+        assert receipts == ([{"seconds": 7}] if finish == "receipt" else [])
+
+
+@pytest.mark.parametrize("reconnect", [False, True], ids=["close", "reconnect"])
+async def test_native_bridge_releases_room_listeners_on_terminal_boundary(
+    monkeypatch: pytest.MonkeyPatch,
+    reconnect: bool,
+) -> None:
+    """The SDK emitter retains callbacks across disconnection unless the bridge unregisters them."""
+    room = rtc.Room()
+    removed = Mock(wraps=room.off)
+    added = Mock(wraps=room.on)
+    monkeypatch.setattr(room, "off", removed)
+    monkeypatch.setattr(room, "on", added)
+    voice = LiveVoiceBridge(local_identity="agent", e2ee_enabled=False)
+    voice._room = room
+    session, terminated = Mock(), Mock()
+    voice._attach_native(session, Mock(), terminated)
+    if reconnect:
+        room.emit("reconnecting")
+        session.stop.assert_called_once_with()
+        terminated.assert_called_once_with(True)
+    await voice.aclose()
+    assert removed.call_args_list == added.call_args_list
+    assert [call.args[0] for call in removed.call_args_list] == ["reconnecting", "reconnected", "disconnected", "moved"]
+    late = Mock()
+    voice._attach_native(late, Mock(), terminated)
+    late.stop.assert_called_once_with()
+    assert added.call_count == 4
+    room.emit("moved")
+    assert terminated.call_count == int(reconnect)
 
 
 async def test_native_voice_runner_keeps_sdk_greeting_rate_usage_and_caller_authority(  # noqa: PLR0915 - one call from greeting and view to Stop and final usage.

@@ -436,14 +436,18 @@ async def test_native_delegate_uses_desktop_relay_only_for_explicit_settled_cont
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("loss", ["expired", "microphone-lost", "microphone-changed", "new-speech"])
+@pytest.mark.parametrize(
+    "loss",
+    ["expired", "microphone-lost", "microphone-changed", "new-speech", "newer-request", "two-stale", "roster", "close"],
+)
 async def test_queued_native_delegate_rechecks_fresh_caller_authority(loss: str) -> None:
     """Admission does not extend the deadline or survive loss of the verified microphone in the queue."""
     source: tuple[str, str] | None = ("caller", "mic")
     respond = AsyncMock(return_value=CallAgentResponse("Done."))
+    sink = CommentarySink()
     runner = _LiveDelegationRunner(
         _options(respond, native_video=True, caller_speech_source=lambda: source),
-        cast("GPTLiveSession", CommentarySink()),
+        cast("GPTLiveSession", sink),
     )
     loop = asyncio.get_running_loop()
     async with runner._lock:
@@ -457,10 +461,54 @@ async def test_queued_native_delegate_rechecks_fresh_caller_authority(loss: str)
             source = None
         elif loss == "microphone-changed":
             source = "caller", "other mic"
+        elif loss == "roster":
+            runner.retire_speech(capture_only=False)
+        elif loss == "close":
+            runner.stop()
         else:
             runner.user_spoke()
+            if loss in {"newer-request", "two-stale"}:
+                runner.submit_native("two", SettledCallerRequest("Find buses instead.", deadline, ("caller", "mic")))
+                if loss == "two-stale":
+                    runner.user_spoke()
+        tasks = list(runner._tasks)
+    await asyncio.gather(*tasks, return_exceptions=True)
+    notice = "That follow-up wasn't run. Please ask again if you still want it."
+    if loss == "newer-request":
+        respond.assert_awaited_once_with("Find buses instead.", None)
+        assert sink.results == [("Done.", "two")]
+    else:
+        respond.assert_not_awaited()
+        expected = {"expired": [(notice, "one")], "new-speech": [(notice, "one")], "two-stale": [(notice, "two")]}
+        assert sink.results == expected.get(loss, [])
+    await runner.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("still", [False, True], ids=["control-without-relay", "still-bound"])
+async def test_stale_native_capture_work_is_silent_even_without_a_relay(still: bool) -> None:
+    """Feedback is for ordinary work only, never for a request with capture or control authority."""
+    respond, snapshot = AsyncMock(), AsyncMock()
+    sink = CommentarySink()
+    runner = _LiveDelegationRunner(
+        _options(
+            respond,
+            native_video=True,
+            speech_responder=lambda: snapshot if still else None,
+            caller_speech_source=lambda: ("caller", "mic"),
+        ),
+        cast("GPTLiveSession", sink),
+    )
+    deadline = asyncio.get_running_loop().time() + 5
+    prompt = "What is on the chart?" if still else "MindRoom, ask the agent to click Save, end request."
+    async with runner._lock:
+        runner.user_spoke()
+        runner.submit_native("capture", SettledCallerRequest(prompt, deadline, ("caller", "mic")))
+        runner.user_spoke()
     await asyncio.gather(*runner._tasks)
     respond.assert_not_awaited()
+    snapshot.assert_not_awaited()
+    assert sink.results == []
     await runner.aclose()
 
 

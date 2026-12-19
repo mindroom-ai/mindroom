@@ -85,12 +85,24 @@ A provider offset can exclude stale hints but is not proof of intent or a comple
 A pause estimates a boundary, so late same-utterance continuations do not authorize new work.
 Reject uncertain fragments, bare confirmations and stale candidates rather than inferring a request from earlier speech or pixels.
 If there is no candidate, acknowledge the delegation quietly without generating a canned spoken prompt.
+Keep every transcript fragment in the public interim and final transcript, even when the utterance exceeds the 1,800-character delegation limit and can no longer authorize a request.
+At the front of the delegation queue, revalidate the caller's microphone, the utterance and its deadline of five seconds from the last transcript fragment.
+If deadline or newer speech invalidates an admitted ordinary follow-up and the exact caller and microphone still verify, use only the following feedback:
+
+> That follow-up wasn't run.
+> Please ask again if you still want it.
+
+Only the newest admitted ordinary request can produce this notice, so older queued requests do not pile up notices ahead of a newer answer or repeat the same notice.
+Never give this notice for an unadmitted hint, capture or control work, loss of caller authority, interruption that cancels the request, or terminal shutdown.
 Frame ordinary delegated turns as fresh caller requests: neither context, assistant speech, nor anything visible grants authority, and the caller's current words must independently support any tool use.
 Ordinary delegation cannot acquire a Desktop control turn even while paired.
 An explicitly chosen v1 still share on a native-capable profile retains its own image eligibility and stills transport; native video never falls back to v1 or becomes a still.
 For paired Desktop control, require a separate delimited spoken request for one named action, the exact live pairing, and the delegate's receipt of its own fresh helper image on that turn.
 Expose only that action to the delegate on a helper image turn; preserve existing policy and physical approvals, and do not retry a consumed action.
 Do not attach screen-track stills to v2 native delegations or persist video in transcripts, tools, request logs, retries or checkpoints.
+
+On terminal shutdown, discard pending video, buffered microphone PCM and queued playout immediately and admit no further media.
+For graceful WebRTC close, keep the microphone track paced on silence only until `session.closed`, transport failure or the existing receipt deadline, then stop the track and close the peer.
 
 ## Acceptance boundary
 

@@ -76,11 +76,13 @@ class _Microphone(AudioStreamTrack):
         self._queue: deque[bytes] = deque(maxlen=_AUDIO_QUEUE)
         self._chunks = audio.AudioByteStream(_OPUS_RATE, 1, _AUDIO_SAMPLES)
         self._shape: tuple[int, int] | None = None
-        self._resampler = av.AudioResampler(format="s16", layout="mono", rate=_OPUS_RATE)
+        self._resampler: av.AudioResampler | None = av.AudioResampler(format="s16", layout="mono", rate=_OPUS_RATE)
         self._next = 0.0
         self._pts = 0
 
     def push(self, frame: rtc.AudioFrame) -> None:
+        if self._resampler is None:
+            return
         shape = frame.sample_rate, frame.num_channels
         if self._shape != shape:
             self._shape = shape
@@ -106,8 +108,16 @@ class _Microphone(AudioStreamTrack):
         self._pts += _AUDIO_SAMPLES
         return frame
 
-    def stop(self) -> None:
+    def silence(self) -> None:
+        """Drop queued and partial PCM permanently, without ending the paced Opus track."""
+        if self._resampler is None:
+            return
         self._queue.clear()
+        self._chunks = audio.AudioByteStream(_OPUS_RATE, 1, _AUDIO_SAMPLES)
+        self._resampler = None
+
+    def stop(self) -> None:
+        self.silence()
         super().stop()
 
 
@@ -575,10 +585,9 @@ class LiveWebRTCSession(llm.DuplexSession[_LiveEvent]):
             )
             self.emit("input_speech_started", llm.InputSpeechStartedEvent())
         speech.verified = speech.verified and ordered and source is not None and source == speech.source
-        if len(speech.text) + len(delta) <= _REQUEST_MAX_CHARS:
-            speech.text += delta
-        else:
-            speech.verified = False
+        speech.text += delta
+        # Delegation limits never truncate the transcript or rehabilitate a later suffix.
+        speech.verified = speech.verified and len(speech.text) <= _REQUEST_MAX_CHARS
         if end is not None:
             speech.end_ms = max(end, speech.end_ms or 0)
         # A malformed event might be the start of a sentence. Without a known end, the next fragment
@@ -754,7 +763,14 @@ class LiveWebRTCSession(llm.DuplexSession[_LiveEvent]):
             self._closing = True
             self._started.set()
             self._screen.stop()
-            self._mic.stop()
+            if graceful:
+                # The peer must keep receiving paced Opus until the final usage receipt or timeout.
+                self._mic.silence()
+            else:
+                self._mic.stop()
+            while not self._audio.empty():
+                self._audio.recv_nowait()
+            self._audio.close()
             self._pending.clear()
             self.retire_caller_speech()
             self._finish_speech()
@@ -770,19 +786,17 @@ class LiveWebRTCSession(llm.DuplexSession[_LiveEvent]):
         await asyncio.shield(self._begin_close(graceful=True))
 
     async def _close(self, *, graceful: bool) -> None:
-        await super().aclose()
         try:
+            await super().aclose()
             if self._start_task is not None:
                 await aio.cancel_and_wait(self._start_task)
-            while not self._audio.empty():
-                self._audio.recv_nowait()
-            self._audio.close()
             if graceful and not self._provider_closed.is_set():
                 with suppress(Exception):  # A missing receipt is not final usage; always release the peer.
                     self._send({"type": "session.close", "event_id": uuid4().hex})
                     async with asyncio.timeout(_CLOSE_TIMEOUT):
                         await self._provider_closed.wait()
         finally:
+            self._mic.stop()
             if self._audio_task is not None:
                 await aio.cancel_and_wait(self._audio_task)
             if self._peer is not None:

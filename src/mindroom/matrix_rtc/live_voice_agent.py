@@ -41,6 +41,7 @@ __all__ = ["LiveVoiceBridge", "LiveVoiceSession"]
 logger = get_logger(__name__)
 _DELEGATION_ERROR = "Voice call error: the agent could not complete the delegated request. Please try again."
 _EMPTY_DELEGATION_RESPONSE = "No response is available from the agent for this request."
+_MISSED_FOLLOW_UP = "That follow-up wasn't run. Please ask again if you still want it."
 _CONTENT_CLOSE_RECOVERY_WINDOW_SECONDS = 5 * 60
 _CONTENT_CLOSE_FAST_REPEAT_SECONDS = 30
 _CONTENT_CLOSE_RECOVERY_TIMEOUT_SECONDS = 10
@@ -113,6 +114,7 @@ class _LiveDelegationRunner:
         self._pending_transcript = ""
         self._speech_options: LiveVoiceAgentOptions | None = None
         self._native_speech_binding: str | None = None
+        self._latest_ordinary_request: str | None = None
         self._utterance = 0
         self._closed = False
         self._created_at: dict[str, float] = {}
@@ -163,8 +165,11 @@ class _LiveDelegationRunner:
         if caller is None:
             binding = self._desktop_binding()
         else:
-            binding = self._native_speech_binding if native_control_action(caller.text) is not None else None
+            control = native_control_action(caller.text) is not None
+            binding = self._native_speech_binding if control else None
             self._native_speech_binding = None
+            if not control and speech is None:
+                self._latest_ordinary_request = identifier
         task = asyncio.create_task(
             self._answer(
                 identifier,
@@ -217,6 +222,17 @@ class _LiveDelegationRunner:
         )
         return prompt, pending or previous_pending
 
+    def _admit_caller_request(self, identifier: str, caller: SettledCallerRequest, utterance: int) -> bool:
+        source = self._options.caller_speech_source
+        if source is None or source() != caller.source:
+            return False
+        if utterance == self._utterance and asyncio.get_running_loop().time() < caller.expires_at:
+            return True
+        # Report only the newest ordinary follow-up, not a stack of notices for older requests.
+        if self._latest_ordinary_request == identifier:
+            self._append_commentary(identifier, [_MISSED_FOLLOW_UP])
+        return False
+
     async def _answer(
         self,
         identifier: str,
@@ -240,13 +256,7 @@ class _LiveDelegationRunner:
                 # Work can execute tools even without delivering a reply. Never label it as new context again.
                 self._message_ids.update(identifier for identifier, _, _ in messages)
             else:
-                source = self._options.caller_speech_source
-                if (
-                    utterance != self._utterance
-                    or asyncio.get_running_loop().time() >= caller.expires_at
-                    or source is None
-                    or source() != caller.source
-                ):
+                if not self._admit_caller_request(identifier, caller, utterance):
                     return
                 prompt = caller.text
                 if binding is not None and binding != self._desktop_binding():
@@ -328,6 +338,7 @@ class _LiveDelegationRunner:
         """Invalidate connection-scoped IDs and cancel their unfinished work."""
         self.retire_speech(capture_only=False)
         self._delegation_ids.clear()
+        self._latest_ordinary_request = None
 
     def stop(self) -> None:
         """Permanently stop admission and commentary delivery before any teardown awaits."""
@@ -748,6 +759,7 @@ class LiveVoiceBridge(LiveVoiceSession, RealtimeVoiceBridge):
     _native_session: LiveWebRTCSession | None = None
     _native_interrupted = False
     _retire_speech: Callable[[bool], None] | None = None
+    _detach_native_room_listeners: Callable[[], None] | None = None
 
     def _media_ready(self) -> bool:
         """Reassert encrypted data keys, never infer an unencrypted call from missing keys."""
@@ -886,21 +898,39 @@ class LiveVoiceBridge(LiveVoiceSession, RealtimeVoiceBridge):
         invalidate: Callable[[bool], None],
         terminate: Callable[[bool], None] | None,
     ) -> None:
+        if self._native_interrupted:
+            session.stop()
+            return
+        if self._detach_native_room_listeners is not None:
+            self._detach_native_room_listeners()
         self._native_session = session
         self._retire_speech = invalidate
+        room = self._room
+        events = ("reconnecting", "reconnected", "disconnected", "moved")
 
         def connection_changed(*_event: object) -> None:
             if self._native_interrupted:
                 return
-            self._native_interrupted = True
-            self.fence_delegation()
-            self.clear_screen()
+            self._retire_native_media()
             session.stop()
             if terminate is not None:
                 terminate(True)
 
-        for event in ("reconnecting", "reconnected", "disconnected", "moved"):
-            self._room.on(event, connection_changed)
+        def detach() -> None:
+            for event in events:
+                room.off(event, connection_changed)
+
+        self._detach_native_room_listeners = detach
+        for event in events:
+            room.on(event, connection_changed)
+
+    def _retire_native_media(self) -> None:
+        self._native_interrupted = True
+        self.fence_delegation()
+        detach, self._detach_native_room_listeners = self._detach_native_room_listeners, None
+        if detach is not None:
+            detach()
+        self.clear_screen()
 
     def _caller_speech_source(self) -> tuple[str, str] | None:
         if (
@@ -955,9 +985,7 @@ class LiveVoiceBridge(LiveVoiceSession, RealtimeVoiceBridge):
 
     async def aclose(self) -> None:
         """Unsubscribe before tearing down the room or waiting for pending voice work."""
-        self._native_interrupted = True
-        self.fence_delegation()
-        self.clear_screen()
+        self._retire_native_media()
         if self._screen is not None:
             await self._screen.aclose()
         await super().aclose()
