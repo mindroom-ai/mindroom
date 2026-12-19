@@ -361,6 +361,7 @@ class DelegationRecordOwner:
                 execution_identity=child_execution_identity,
             ).execution,
             self.runtime_paths,
+            state_only=True,
         )
         run = redact_sensitive_data(
             {

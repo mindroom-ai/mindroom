@@ -32,10 +32,22 @@ from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.main import Config
 from mindroom.constants import resolve_runtime_paths
 from mindroom.requester_identity import agent_instances
+from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.workers.backends._dedicated_worker_common import plan_scoped_workspace_mounts
 from mindroom.workspace_files import operations, raw, watch
 from tests.access_schema_support import joined_members_response
-from tests.api.test_plugin_room_agents import ALICE, BOB, CAROL, ROOM, _agents, _Room, _room, _turn_root, _turn_worker
+from tests.api.test_plugin_room_agents import (
+    ALICE,
+    BOB,
+    CAROL,
+    ROOM,
+    _agents,
+    _Room,
+    _room,
+    _turn,
+    _turn_root,
+    _turn_worker,
+)
 from tests.runtime_fixture_helpers import test_runtime_paths
 from tests.test_plugin_client_stream import _serving
 from tests.workspace_files.test_watch import broken_scan
@@ -180,9 +192,16 @@ def test_a_save_before_the_agent_s_first_turn_makes_the_workspace_a_turn_would(t
     assert _turn_root(client.room, "diary", ALICE) == root
 
 
-@pytest.mark.parametrize("first_write", ["file", "folder"])
-def test_first_write_to_a_reserved_workspace_materializes_it(tmp_path: Path, first_write: str) -> None:
-    """Mounting a sibling does not initialize it, but the first save or folder creation does."""
+@pytest.mark.parametrize(
+    ("prior_use", "first_write"),
+    [("none", "file"), ("none", "folder"), ("session", "file"), ("old-root", "file")],
+)
+def test_first_write_to_a_prepared_workspace_materializes_it(
+    tmp_path: Path,
+    prior_use: str,
+    first_write: str,
+) -> None:
+    """The first save or folder creation initializes a prepared workspace, even for a discoverable agent."""
     template = tmp_path / "template"
     (template / "docs").mkdir(parents=True)
     (template / "docs" / "starter.md").write_text("Starter", encoding="utf-8")
@@ -203,18 +222,39 @@ def test_first_write_to_a_reserved_workspace_materializes_it(tmp_path: Path, fir
     assert client.put(ALICE, "parent", "file", {"path": "parent.md", "content": "Parent"}).status_code == 200
     worker_key = _turn_worker(room, "parent", ALICE)
     assert worker_key is not None
-    root = _turn_root(room, "child", ALICE)
+    runtime = _turn(room, "child", ALICE)
+    root = runtime.workspace.root
+    original = room.config
+    config = original
+    if prior_use == "session":
+        create_session_storage("child", config, room.paths, runtime.execution.execution_identity)
+    elif prior_use == "old-root":
+        new_root = "new/workspace"
+        config = _switch_private_root(room, child, new_root)
+        root = root.parent / new_root
+    expected = [] if prior_use == "none" else [("child", ALICE)]
+    assert not root.exists()
+    assert agent_instances(config, room.paths, ["child"]) == expected
     plan_scoped_workspace_mounts(
         worker_key=worker_key,
         local_shared_storage_root=room.paths.storage_root,
         worker_visible_shared_storage_root=room.paths.storage_root,
         private_agent_names=None,
-        resolved_agent_policies=room.config.get_agent_policies(),
+        resolved_agent_policies=config.get_agent_policies(),
         create_shared=True,
     )
     assert root.is_dir()
     assert client.get(ALICE, "child", "folder").json()["entries"] == []
-    assert agent_instances(room.config, room.paths, ["child"]) == []
+    assert agent_instances(config, room.paths, ["child"]) == expected
+
+    if prior_use == "old-root":
+        # A pending new leaf must not reinitialize the old one or lose the pending scaffolding on a revert.
+        room.serve(original)
+        room.apply(original)
+        assert client.put(ALICE, "child", "file", {"path": "old.md", "content": "Edited"}).status_code == 200
+        assert not (runtime.workspace.root / "docs" / "starter.md").exists()
+        room.serve(config)
+        room.apply(config)
 
     if first_write == "file":
         conflict = client.put(ALICE, "child", "file", {"path": "docs/starter.md", "content": "Wrong", "create": True})
@@ -228,7 +268,21 @@ def test_first_write_to_a_reserved_workspace_materializes_it(tmp_path: Path, fir
     [knowledge_link] = (root / "knowledge").iterdir()
     assert knowledge_link.is_symlink()
     assert knowledge_link.resolve() == root / "docs"
-    assert agent_instances(room.config, room.paths, ["child"]) == [("child", ALICE)]
+    assert agent_instances(config, room.paths, ["child"]) == [("child", ALICE)]
+
+
+def _switch_private_root(room: _Room, child: AgentConfig, root: str) -> Config:
+    client = _Client(room)
+    before = _turn(room, "child", ALICE)
+    assert client.put(ALICE, "child", "file", {"path": "old.md", "content": "Previous root"}).status_code == 200
+    assert client.delete(ALICE, "child", "entry", path="docs/starter.md").status_code == 204
+    assert not before.state_root.exists()
+    assert child.private is not None
+    moved_child = child.model_copy(update={"private": child.private.model_copy(update={"root": root})})
+    config = Config(agents=room.config.agents | {"child": moved_child}, server_emoji={"enabled": True})
+    room.serve(config)
+    room.apply(config)
+    return config
 
 
 def test_a_save_with_a_stale_etag_answers_409_with_the_current_one(client: _Client) -> None:

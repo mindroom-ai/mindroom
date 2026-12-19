@@ -19,8 +19,10 @@ from mindroom.constants import (
     resolve_session_state_root,
 )
 from mindroom.private_storage.private_instance_identity_store import (
+    PrivateInstanceIdentity,
     PrivateInstanceIdentityError,
-    activate_private_instance_workspace,
+    complete_private_workspace,
+    ensure_private_instance_anchor,
     ensure_private_instance_identity,
     is_recorded_private_instance,
 )
@@ -31,6 +33,7 @@ from mindroom.tool_system.worker_routing import (
     build_agent_toolkit_worker_target,
     build_requester_execution_identity,
     private_instance_scope_root_path,
+    private_root_name,
     resolve_worker_key,
     shared_storage_root,
     written_by_other_workers,
@@ -120,8 +123,17 @@ class ResolvedAgentStorage:
             self.execution.policy.private_workspace_enabled
             and self.execution.execution_scope == "user"
             and not runs_in_sandbox_runner(runtime_paths)
-            and workspace_is_reserved(shared_storage_root(runtime_paths.storage_root), self.scope_path)
+            and workspace_is_reserved(
+                shared_storage_root(runtime_paths.storage_root),
+                self.scope_path,
+                self.private_leaf,
+            )
         )
+
+    @property
+    def private_leaf(self) -> str:
+        """The configured leaf path relative to a private agent root."""
+        return Path(private_root_name(self.execution.agent_name, self.execution.policy.private_root)).as_posix()
 
     def with_workspace(self, workspace: ResolvedAgentWorkspace) -> ResolvedAgentRuntime:
         """Combine these storage roots with a resolved workspace."""
@@ -200,15 +212,11 @@ def record_private_instance_owner(
     runtime_paths: RuntimePaths,
     *,
     state_only: bool = False,
-) -> None:
-    """Record who owns a private instance before the primary stores its first data there.
-
-    A preexisting scope without owner provenance stays undiscoverable.
-    For a recorded user scope, real use activates any mount-only workspace; state-only users need no workspace root.
-    """
+) -> PrivateInstanceIdentity | None:
+    """Record a private owner, with a discoverable state anchor for real state-only use."""
     # An identity record in primary-only tracking is never written by a runner.
     if not resolved_execution.policy.private_workspace_enabled or runs_in_sandbox_runner(runtime_paths):
-        return
+        return None
     execution_identity = resolved_execution.execution_identity
     worker_key = resolved_execution.worker_key
     if execution_identity is None or worker_key is None or execution_identity.requester_id is None:
@@ -219,8 +227,9 @@ def record_private_instance_owner(
         worker_key=worker_key,
         requester_id=execution_identity.requester_id,
     )
-    if identity is not None:
-        activate_private_instance_workspace(runtime_paths.storage_root, identity, agent_name, state_only=state_only)
+    if identity is not None and state_only:
+        ensure_private_instance_anchor(runtime_paths.storage_root, identity, agent_name)
+    return identity
 
 
 def resolve_agent_runtime(
@@ -240,8 +249,15 @@ def resolve_agent_runtime(
         execution_identity=execution_identity,
     )
     resolved_execution = resolved_storage.execution
-    if create:
-        record_private_instance_owner(agent_name, resolved_execution, runtime_paths)
+    owner = record_private_instance_owner(agent_name, resolved_execution, runtime_paths) if create else None
+    workspace_owner = owner if resolved_execution.execution_scope == "user" else None
+    if workspace_owner is not None:
+        ensure_private_instance_anchor(
+            runtime_paths.storage_root,
+            workspace_owner,
+            agent_name,
+            workspace=resolved_storage.private_leaf,
+        )
 
     workspace = resolved_storage.workspace(config, runtime_paths, create=create)
     if create or (workspace.root.exists() and not resolved_storage.workspace_is_reserved(runtime_paths)):
@@ -272,6 +288,12 @@ def resolve_agent_runtime(
             workspace.root,
             knowledge_paths=knowledge_paths,
             protected_paths=protected_knowledge_paths,
+        )
+    if workspace_owner is not None:
+        complete_private_workspace(
+            runtime_paths.storage_root,
+            resolved_storage.scope_path,
+            resolved_storage.private_leaf,
         )
     runtime = resolved_storage.with_workspace(workspace)
     if not for_tools:

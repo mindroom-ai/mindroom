@@ -19,9 +19,10 @@ from mindroom.path_confinement import (
     read_regular_file_within_root,
 )
 from mindroom.private_storage.workspace_reservations import (
-    activate_workspace,
     directory_is_missing,
+    instance_is_mount_only,
     prepare_workspace,
+    release_workspace_reservation,
     workspace_is_reserved,
 )
 from mindroom.tool_system.worker_routing import (
@@ -43,7 +44,8 @@ __all__ = [
     "PrivateInstanceIdentity",
     "PrivateInstanceIdentityError",
     "PrivateInstanceListing",
-    "activate_private_instance_workspace",
+    "complete_private_workspace",
+    "ensure_private_instance_anchor",
     "ensure_private_instance_identity",
     "is_recorded_private_instance",
     "load_private_instance_identity",
@@ -147,7 +149,7 @@ def scan_private_instances_for_agent(
     for relative, has_state in sorted(scopes.items()):
         logical_path = trusted_base_path / "private_instances" / relative
         try:
-            if not has_state and workspace_is_reserved(trusted_base_path, logical_path.relative_to(trusted_base_path)):
+            if not has_state and instance_is_mount_only(trusted_base_path, logical_path.relative_to(trusted_base_path)):
                 continue
             identity = load_private_instance_identity(trusted_base_path, logical_path.parent)
             requester_id = (
@@ -281,25 +283,33 @@ def _scope_has_exact_owner(base: Path, scope: Path, worker_key: str) -> bool:
     return identity is not None and identity.worker_key == worker_key
 
 
-def activate_private_instance_workspace(
+def ensure_private_instance_anchor(
     base: Path,
     identity: PrivateInstanceIdentity,
     agent_name: str,
     *,
-    state_only: bool,
+    workspace: str | None = None,
 ) -> None:
-    """Activate one real primary use after the requester and worker key have been verified."""
+    """Establish a real user workspace or state root before mount preparation can claim it."""
     if resolved_worker_key_scope(identity.worker_key) != "user":
         return
     base = shared_storage_root(base)
     agent_root = private_instance_scope_root_path(base, identity.worker_key).relative_to(base) / agent_name
-    anchor = Path("agent_state") / agent_root if state_only else agent_root
-    # Check the directory first: a concurrent preparation publishes the reservation before the directory.
-    if not directory_is_missing(base, anchor) and not workspace_is_reserved(base, agent_root):
-        return
-    with advisory_file_lock(base / "tracking" / _LOCK_FILENAME):
-        # Establish the normal agent root before releasing the lock, even if activation beat preparation.
-        activate_workspace(base, agent_root, anchor)
+    anchor = Path("agent_state") / agent_root if workspace is None else agent_root / workspace
+    if directory_is_missing(base, anchor):
+        with (
+            advisory_file_lock(base / "tracking" / _LOCK_FILENAME),
+            open_directory_within_root(base, anchor, create=True, mode=0o700),
+        ):
+            pass
+
+
+def complete_private_workspace(base: Path, agent_root: Path, leaf: str) -> None:
+    """Release a reservation after primary workspace scaffolding, without locking normal writes."""
+    base = shared_storage_root(base)
+    if workspace_is_reserved(base, agent_root, leaf):
+        with advisory_file_lock(base / "tracking" / _LOCK_FILENAME):
+            release_workspace_reservation(base, agent_root, leaf)
 
 
 def ensure_private_instance_identity(

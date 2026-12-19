@@ -12,7 +12,10 @@ import pytest
 
 from mindroom.config.runtime import load_config
 from mindroom.constants import resolve_primary_runtime_paths
-from mindroom.private_storage.private_instance_identity_store import private_instances_for_agent
+from mindroom.private_storage.private_instance_identity_store import (
+    ensure_private_instance_anchor,
+    private_instances_for_agent,
+)
 from mindroom.requester_identity import agent_instances
 from mindroom.runtime_resolution import record_private_instance_owner, resolve_agent_runtime
 from mindroom.session_storage.agent_storage import create_session_storage, probe_agent_storage
@@ -160,20 +163,27 @@ def test_mount_preparation_is_not_private_instance_activation(
     assert tuple(mount.local_path for mount in plan(worker_key=worker_key)) == (parent.workspace.root,)
     assert not workspace.exists()
 
-    if first != "mount":
-        # Pause the primary between recording real use and creating its first workspace/session files.
-        record_private_instance_owner("child", child.execution, paths, state_only=first == "state-activation")
-        assert not workspace.exists()
+    if first == "workspace-activation":
+        # Pause after claiming the actual leaf under the identity lock, before scaffolding it.
+        owner = record_private_instance_owner("child", child.execution, paths)
+        assert owner is not None
+        ensure_private_instance_anchor(
+            paths.storage_root,
+            owner,
+            "child",
+            workspace=workspace.relative_to(scope / "child").as_posix(),
+        )
+        assert workspace.is_dir()
     mounts = plan(worker_key=worker_key, create_shared=True)
     assert {mount.local_path for mount in mounts} == {workspace, parent.workspace.root}
     assert S_IMODE(workspace.stat().st_mode) == 0o700
     assert not (scope / "isolated").exists()
-    assert child.state_root.exists() == (first == "state-activation")
+    assert not child.state_root.exists()
     assert plan(worker_key=worker_key.replace("alice", "bob"), create_shared=True) == ()
     assert not (workspace / "starter.md").exists()
     (workspace / "worker.txt").write_text("from worker", encoding="utf-8")
 
-    if first == "mount":
+    if first != "workspace-activation":
         resolve_agent_runtime("child", config, paths, identity, create=False)
         assert not (workspace / "knowledge").exists()
         assert private_instances_for_agent(paths.storage_root, "child", "user") == ()
@@ -184,6 +194,9 @@ def test_mount_preparation_is_not_private_instance_activation(
 
     if first == "state-activation":
         create_session_storage("child", config, paths, identity)
+        assert agent_instances(config, paths, ["child"]) == [("child", _REQUESTER)]
+        resolve_agent_runtime("child", config, paths, identity, create=False)
+        assert not (workspace / "knowledge").exists()
     resolve_agent_runtime("child", config, paths, identity, create=True)
     # For workspace-only use, a state root cannot mask a stale reservation in discovery.
     assert child.state_root.exists() == (first == "state-activation")

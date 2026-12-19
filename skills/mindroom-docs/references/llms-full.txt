@@ -7801,6 +7801,7 @@ Without `etag` it overwrites the file; with the `etag` the client read, it saves
 With `"create": true`, for a new file, it saves only where nothing is yet, not even a link leading nowhere, and otherwise answers 409 and changes nothing; it can't be combined with `etag`, which answers 422.
 A save is atomic, keeps an existing file's permissions, and makes the folders above a new file.
 The first save or new folder materializes a workspace that is missing or has only been prepared for mounting, just as the agent's first turn would.
+An instance with existing session state or a previous workspace remains discoverable while its newly prepared workspace awaits initialization.
 Making a folder where something already is, or moving onto a taken name, answers 409, and moving a folder into itself answers 400.
 
 A missing, unknown, or expired session answers 401.
