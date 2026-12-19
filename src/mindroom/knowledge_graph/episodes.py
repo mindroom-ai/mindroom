@@ -24,11 +24,8 @@ from mindroom.history.interrupted_replay import is_interrupted_replay_run
 from mindroom.history.run_checkpoint import is_recovered_run
 from mindroom.history.session_runs import DELEGATION_SESSION_PREFIX
 from mindroom.knowledge.search import KNOWLEDGE_SEARCH_TOOL_NAME
-from mindroom.knowledge_graph.scope import graph_scope
 from mindroom.knowledge_graph.store import EpisodeInput, EpisodeKind
 from mindroom.llm.runs import RunRecord
-from mindroom.matrix.visible_body import strip_matrix_rich_reply_fallback
-from mindroom.memory.prompting import redact_memory_text, strip_user_turn_time_prefix
 from mindroom.redaction import redact_sensitive_data, redact_sensitive_text
 from mindroom.run_metadata_keys import GRAPH_MEMORY_INPUT_KEY, HOOK_SOURCE_RUN_METADATA_KEY
 from mindroom.session_storage.codec import source_event_ids
@@ -38,18 +35,14 @@ if TYPE_CHECKING:
     from collections.abc import Set as AbstractSet
 
     from mindroom.config.knowledge_graph import KnowledgeGraphIngestConfig
-    from mindroom.config.main import Config
-    from mindroom.constants import RuntimePaths
     from mindroom.knowledge_graph.names import EntityNames, KnownEntity
     from mindroom.llm.runs import AnyRunRecord, ToolExecution
     from mindroom.session_storage.store import LoggedRun
-    from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 __all__ = [
     "RUN_DONE",
     "RenderedEpisode",
     "classify_thread",
-    "human_input_record",
     "is_evidence",
     "newest_display_names",
     "render_episodes",
@@ -266,31 +259,6 @@ def render_episodes(
         progress = (seq, RUN_DONE)
     flush()
     return rendered
-
-
-def human_input_record(
-    sources: Sequence[tuple[str, str]],
-    *,
-    previously_claimed: AbstractSet[str],
-    source_count: int,
-    agent: str,
-    requester: str,
-    config: Config,
-    runtime_paths: RuntimePaths,
-    identity: ToolExecutionIdentity,
-) -> dict[str, object]:
-    """Bind already authenticated originals to this graph and keep only bounded, redacted input."""
-    cap = config.knowledge_graph.ingest.max_episode_chars
-    return {
-        "graph": graph_scope(agent, config, runtime_paths, identity).graph_name,
-        "sender": requester,
-        "source_count": source_count,
-        "admitted": [event_id for event_id, _ in sources if event_id not in previously_claimed],
-        "sources": [
-            [event_id, redact_memory_text(strip_matrix_rich_reply_fallback(strip_user_turn_time_prefix(text)))[:cap]]
-            for event_id, text in sources
-        ],
-    }
 
 
 def _graph_admission(run: RunRecord, graph_name: str, requester: str | None) -> dict[str, object] | None:

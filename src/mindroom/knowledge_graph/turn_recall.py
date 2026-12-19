@@ -1,4 +1,4 @@
-"""Read Graph memory only with the same authority as an unprompted search tool call."""
+"""Authorize automatic Graph memory recall against the live tool offers."""
 
 from __future__ import annotations
 

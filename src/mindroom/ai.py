@@ -64,6 +64,7 @@ from mindroom.hooks.enrichment import (
     render_transient_context,
 )
 from mindroom.knowledge.utils import resolve_agent_knowledge_access_async
+from mindroom.knowledge_graph.turn_recall import authorized_recall_scope
 from mindroom.llm.events import RunFinished, ToolCompleted, ToolProgress, ToolStarted
 from mindroom.llm.message_meta import EMPTY_META
 from mindroom.llm.messages import Message, is_parent_steering_message, wake_prompt_event
@@ -83,7 +84,6 @@ from mindroom.memory.functions import (
     prompt_memory_overlap,
 )
 from mindroom.memory.prompting import strip_user_turn_time_prefix
-from mindroom.memory.turn_recall import authorized_recall_scope
 from mindroom.metadata_merge import deep_merge_metadata
 from mindroom.owner_run_options import (
     NO_OWNER_EFFECTS,

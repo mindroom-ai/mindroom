@@ -407,7 +407,8 @@ Matrix sync callback
 | `knowledge_graph/clients.py` | MindRoom's Graphiti clients: extraction, embedding, no reranking, and the RelateDB driver adapter |
 | `memory/_graph_backend.py` | Graph memory reads current Graphiti facts and routes exact saves and edits to the scoped ledger |
 | `memory/_graph_ledger.py` | Durable exact notes, same-ID corrections, and suppression markers, separate from Graphiti |
-| `memory/turn_recall.py` | Built-agent and live-scope authority for fresh Graph memory recall |
+| `memory/graph_admission.py` | Binds redacted original human input to its first Graph memory scope |
+| `knowledge_graph/turn_recall.py` | Checks the built agent and live tool offers before automatic Graph memory recall |
 | `knowledge_graph/async_support.py` | Cross-loop calls and the shared error for unusable model extraction output |
 | `knowledge_graph/usage.py` | Which conversation an extraction call's tokens are charged to |
 | `knowledge_graph/extraction.py` | What Graphiti is told when it extracts an episode: the entity types and the extraction instructions, built-in, configured, and the names of the episode's known entities |
