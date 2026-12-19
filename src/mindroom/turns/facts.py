@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
 from mindroom.commands.parsing import CommandType, command_input, command_parser, parse_goal_text
@@ -143,10 +143,10 @@ class IngressFacts:
         return (
             bool(self.routed_event_ids)
             and self.sender_is_managed
-            and self.original_sender_is_human
+            and self.trusted_user_relay
+            and bool(self.original_sender)
             and not self.acts_for_requester
             and self.automation_origin is None
-            and self.origin.intent is TurnIntent.ROUTER_HANDOFF
         )
 
     @property
@@ -161,7 +161,7 @@ class IngressFacts:
     @property
     def origin(self) -> TurnOrigin:
         """Return the canonical turn origin these facts describe."""
-        return classify_turn_origin(
+        origin = classify_turn_origin(
             transport_sender_id=self.physical_sender,
             requester_id=self.run_requester_id,
             sender_entity_name=self.sender_entity_name,
@@ -175,6 +175,11 @@ class IngressFacts:
             restrictions=self.restrictions,
             silent=self.silent,
         )
+        if self.human_route or (
+            self.physical_sender_is_human and not self.acts_for_requester and origin.intent is TurnIntent.USER_MESSAGE
+        ):
+            return replace(origin, human_authored=True)
+        return origin
 
 
 def is_voice_echo(facts: IngressFacts, content: object) -> bool:

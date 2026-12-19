@@ -23,10 +23,12 @@ from mindroom.agent_loop.spec import RunContext
 from mindroom.approval.placement import approval_arguments, approval_tool_digest
 from mindroom.authorization import is_sender_allowed_for_responder
 from mindroom.bot_runtime_view import BotRuntimeState
+from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.worker_backend import WorkerBackendError, scratch_workers_enabled
-from mindroom.constants import resolve_runtime_paths
+from mindroom.constants import ORIGINAL_SENDER_KEY, SOURCE_KIND_KEY, resolve_runtime_paths
 from mindroom.conversation_resolver import ConversationResolver, ConversationResolverDeps
+from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND
 from mindroom.ingress_validation import IngressValidator, IngressValidatorDeps
 from mindroom.journal_dispatch import _route_as_message
 from mindroom.llm.messages import system_text
@@ -409,16 +411,17 @@ async def test_auxiliary_admission_rechecks_live_placement_after_worker_start(
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("enforce_turn_authorization")
-@pytest.mark.parametrize("source", ["bot", "person", "steward"])
-async def test_auxiliary_reply_requires_a_human_requester_at_matrix_ingress(
+@pytest.mark.parametrize("source", ["bot", "person", "steward", "scheduled-relay", "visible-router-relay"])
+async def test_auxiliary_reply_requires_human_authorship_at_matrix_ingress(
     paths: RuntimePaths,
     config: Config,
     reply: ToolRuntimeContext,
     source: str,
 ) -> None:
-    """An authorized bot can wake the agent, but only a person or their verified handoff gets scratch."""
+    """Authorized bots and relays still wake the agent, but only a person or their verified handoff gets scratch."""
     bot, person = "@bot:example.org", "@user:localhost"
     config.bot_accounts = [bot]
+    config.agents["sender"] = AgentConfig(display_name="Sender")
     with_responder_access(config, "code", users=[bot, person])
     ids = entity_ids(config, paths)
     matrix_id = ids["code"]
@@ -465,11 +468,18 @@ async def test_auxiliary_reply_requires_a_human_requester_at_matrix_ingress(
         Mock(bindings=lambda: reply.hooks),
         Mock(),
     )
-    event = (
-        _route_as_message(_route(ids["router"].full_id, matrix_id.full_id))
-        if source == "steward"
-        else _text(bot if source == "bot" else person, "Do work", **{"m.mentions": {"user_ids": [matrix_id.full_id]}})
-    )
+    mentions = {"m.mentions": {"user_ids": [matrix_id.full_id]}}
+    if source == "steward":
+        event = _route_as_message(_route(ids["router"].full_id, matrix_id.full_id))
+    elif source in {"scheduled-relay", "visible-router-relay"}:
+        # matrix_message stamps this exact requester attribution, even in a scheduled turn, with no automation marker.
+        event = _text(
+            ids["sender" if source == "scheduled-relay" else "router"].full_id,
+            "Do work",
+            **(mentions | {ORIGINAL_SENDER_KEY: person, SOURCE_KIND_KEY: TRUSTED_INTERNAL_RELAY_SOURCE_KIND}),
+        )
+    else:
+        event = _text(bot if source == "bot" else person, "Do work", **mentions)
     room = nio.MatrixRoom(reply.room_id, matrix_id.full_id)
     facts = validator.classify(event, room_id=room.room_id)
     assert await validator.precheck_event(room, event, facts)
@@ -484,8 +494,9 @@ async def test_auxiliary_reply_requires_a_human_requester_at_matrix_ingress(
     with idle_worker_cleanup_owner(), tool_runtime_context(replace(context, _matrix_reply_available=True)):
         offered = toolkit_function(_shell(paths, config), "run_shell_command")
         assert offered is not None
-        assert ("worker" in offered.parameters["properties"]) is (source != "bot")
-        if source == "bot":
+        allowed = source in {"person", "steward"}
+        assert ("worker" in offered.parameters["properties"]) is allowed
+        if not allowed:
             with tool_runtime_context(reply):
                 retained = _offered_entrypoint(_shell(paths, config), "run_shell_command")
             with pytest.raises(named.NamedWorkerError, match="live top-level interactive reply"):

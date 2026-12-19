@@ -77,6 +77,8 @@ class TurnOrigin:
     automation_origin: str | None = None
     restrictions: TurnRestrictions = field(default_factory=TurnRestrictions)
     silent: bool = False
+    # Matrix ingress verified a human author, not just a human requester for a relay.
+    human_authored: bool = field(default=False, kw_only=True)
 
     # LEGACY_COMPAT: Silent schedule origins encoded quiet delivery in the source kind.
     # Legacy format: `source_kind="silent_scheduled"` without `silent` (Last legacy release: v2026.12.166).
