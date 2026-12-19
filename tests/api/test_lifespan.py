@@ -55,6 +55,14 @@ def _api_app(tmp_path: Path) -> FastAPI:
     return api_app
 
 
+def _scratch_paths(api_app: FastAPI, **overrides: str) -> constants.RuntimePaths:
+    paths = main._app_runtime_paths(api_app)
+    return replace(
+        paths,
+        process_env={**paths.process_env, "MINDROOM_WORKER_BACKEND": "docker", **_AUXILIARY_SCRATCH_ENV, **overrides},
+    )
+
+
 @pytest.mark.asyncio
 async def test_the_api_refuses_to_serve_outside_mindroom_run(tmp_path: Path) -> None:
     """Served without the runtime `mindroom run` lends it, the dashboard API fails at startup instead of serving."""
@@ -115,14 +123,7 @@ async def test_lifespan_logs_auxiliary_crash_without_stopping_the_ordinary_loop(
 ) -> None:
     """An unexpected scratch failure withdraws its owner, but not the API or ordinary cleanup."""
     api_app = _api_app(tmp_path)
-    paths = replace(
-        main._app_runtime_paths(api_app),
-        process_env={
-            "MINDROOM_WORKER_BACKEND": "docker",
-            "MINDROOM_WORKER_CLEANUP_INTERVAL_SECONDS": "60",
-            **_AUXILIARY_SCRATCH_ENV,
-        },
-    )
+    paths = _scratch_paths(api_app, MINDROOM_WORKER_CLEANUP_INTERVAL_SECONDS="60")
     main.initialize_api_app(api_app, paths)
     bind_test_embedded_runtime(api_app)
     failure_logged = asyncio.Event()
@@ -174,18 +175,8 @@ async def test_cleanup_loop_dispatch_and_ownership_are_lane_specific(
     api_app = _api_app(tmp_path)
     default_docker = replace(main._app_runtime_paths(api_app), process_env={"MINDROOM_WORKER_BACKEND": "docker"})
     main.initialize_api_app(api_app, default_docker)
-    paths = replace(
-        default_docker,
-        process_env={
-            **default_docker.process_env,
-            **_AUXILIARY_SCRATCH_ENV,
-            **overrides,
-        },
-    )
-    ordinary_enabled = replace(
-        paths,
-        process_env={**paths.process_env, "MINDROOM_WORKER_CLEANUP_INTERVAL_SECONDS": "60"},
-    )
+    paths = _scratch_paths(api_app, **overrides)
+    ordinary_enabled = _scratch_paths(api_app, MINDROOM_WORKER_CLEANUP_INTERVAL_SECONDS="60")
     maintain_workers = Mock(return_value=WorkerMaintenanceResult((), ()))
     lease = Mock(
         return_value=nullcontext(SimpleNamespace(cleanup_locator="local:test", maintain_workers=maintain_workers)),
@@ -294,8 +285,7 @@ def test_hung_auxiliary_io_does_not_hold_docker_or_event_loop_shutdown(
 ) -> None:
     """A real auxiliary pass with global cleanup unset cannot make Docker join its blocked I/O."""
     api_app, docker_daemon = _docker_worker_api_app(monkeypatch, tmp_path)
-    paths = main._app_runtime_paths(api_app)
-    paths = replace(paths, process_env={**paths.process_env, **_AUXILIARY_SCRATCH_ENV})
+    paths = _scratch_paths(api_app)
     main.initialize_api_app(api_app, paths)
     bind_test_embedded_runtime(api_app)
     config_lifecycle.load_config_into_app(paths, api_app)

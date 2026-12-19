@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
-import threading
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
@@ -16,11 +14,11 @@ import pytest
 
 from mindroom.agent_cli.delegation import approval_calls_for_cli_pause
 from mindroom.agent_cli.events import emit_cli_suspension
-from mindroom.agent_cli.lifetime import response_cli_lifetime
-from mindroom.agent_cli.minimal_agent import bind_minimal_owner, prepare_minimal_catalog
+from mindroom.agent_cli.minimal_agent import prepare_minimal_catalog
 from mindroom.agent_cli.protocol import ToolCallOperation
 from mindroom.agent_loop.spec import RunContext
 from mindroom.ai import ai_response
+from mindroom.approval.tool_owners import authorize_prepared_tool_call
 from mindroom.authorization import is_sender_allowed_for_responder
 from mindroom.bot_runtime_view import BotRuntimeState
 from mindroom.config.agent import AgentConfig
@@ -38,16 +36,16 @@ from mindroom.response_turn import (
     PausedAnswer,
     PausedAttempt,
     ResponsePausedForApproval,
-    ResponseTurnContext,
 )
 from mindroom.run_storage import RunStorage
 from mindroom.session_storage.types import ConversationSession
-from mindroom.shell.runner import ShellRunResult
+from mindroom.shell.runner import ShellRunResult, run_foreground
 from mindroom.tool_jobs.execution import agent_tool_middleware
-from mindroom.tool_jobs.instances import background_runtime_scope
 from mindroom.tool_jobs.resources import execution_resources
+from mindroom.tool_system.agent_tool_calls import AgentToolCallStep, execute_agent_tool_call
 from mindroom.tool_system.invocation import run_tool_call
 from mindroom.tool_system.runtime_context import ToolRuntimeSupport, tool_runtime_context
+from mindroom.tool_system.tool_access import ToolKey
 from mindroom.tool_system.toolkits import toolkit_function
 from mindroom.tools import shell as shell_module
 from mindroom.workers import named
@@ -78,7 +76,6 @@ from tests.minimal_agent_fixtures import (  # noqa: F401 - pytest fixture
     shell_cli_owner,
 )
 from tests.runtime_fakes import ready_runtime
-from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.support.turn_mocks import install_model_providers, make_turn_context
 from tests.test_ingress_validation import _route, _text
 from tests.test_named_workers import _FakeBackend, _retired
@@ -87,7 +84,6 @@ from tests.test_sandbox_proxy import (
     _recording_client_class,
     _runner_routes_responder,
 )
-from tests.tool_job_helpers import tool_job_runtime
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable
@@ -195,8 +191,25 @@ async def test_auxiliary_reply_requires_human_authorship_at_matrix_ingress(
                 await retained(args="true", worker="backend")
 
 
+def _run_context(reply: ToolRuntimeContext) -> RunContext:
+    return RunContext(
+        run_id="run",
+        user_id=reply.requester_id,
+        session=ConversationSession(session_id=reply.session_id, kind="agent", owner_id="code"),
+    )
+
+
+def _withdraw_membership(reply: ToolRuntimeContext) -> None:
+    assert reply.require_agent_reply_memberships().apply_member_event(
+        reply.config,
+        reply.room_id,
+        member_event(reply.requester_id, "leave", previous="join"),
+        control_user_id=OBSERVER_USER_ID,
+    )
+
+
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("agent_cli_api", "enforce_turn_authorization")
+@pytest.mark.usefixtures("enforce_turn_authorization")
 @pytest.mark.parametrize("state", ["authorized", "revoked", "no-cleanup"])
 async def test_deferred_cli_named_shell_rechecks_room_grant_after_warmup(
     paths: RuntimePaths,
@@ -205,15 +218,14 @@ async def test_deferred_cli_named_shell_rechecks_room_grant_after_warmup(
     monkeypatch: pytest.MonkeyPatch,
     state: str,
 ) -> None:
-    """The CLI's exact deferred binding must still be authorized when the ready runner receives its command."""
+    """The prepared CLI binding must still be authorized when the ready runner receives its command."""
     config.agents["code"].tools = [{"shell": {"defer": True}}]
     reply = await _room_granted_reply(paths, config, reply)
-    index = reply.require_agent_reply_memberships()
     backend = _FakeBackend()
-    release = backend.hold_starts = threading.Event()
-    posts = []
-
+    if state == "revoked":
+        backend.after_listing = lambda: _withdraw_membership(reply)
     route_scratch(monkeypatch, backend)
+    posts = []
     monkeypatch.setattr(
         httpx,
         "Client",
@@ -222,85 +234,48 @@ async def test_deferred_cli_named_shell_rechecks_room_grant_after_warmup(
             responder=lambda *_: {"ok": True, "result": "ran"},
         ),
     )
-    session = ConversationSession(session_id=reply.session_id, kind="agent", owner_id="code")
-    run = RunContext(run_id="generation-1", user_id=reply.requester_id, session=session)
-    response = ResponseTurnContext(
-        entity_label="code",
-        session_id=reply.session_id,
-        run_id=run.run_id,
-        correlation_id="correlation",
-        reply_to_event_id=reply.reply_to_event_id,
-        room_id=reply.room_id,
-        thread_id=reply.resolved_thread_id,
-        requester_id=reply.requester_id,
-        matrix_run_metadata=None,
-    )
-    runtime = await tool_job_runtime(paths.storage_root)
-    try:
-        with (
-            idle_worker_cleanup_owner(auxiliary_scratch=state != "no-cleanup"),
-            tool_runtime_context(reply),
-            background_runtime_scope(paths, runtime),
-        ):
-            build = build_agent(paths, config, reply, minimal=True)
-            assert build.tool_jobs is not None
-            assert "run_shell_command" not in build.tool_jobs.tools
-            async with execution_resources(response=True), response_cli_lifetime():
-                catalog = await prepare_minimal_catalog(
-                    build,
-                    run=run,
-                    storage=RunStorage(None, session, None),
-                    delegation_depth=0,
-                )
-                owner = bind_minimal_owner(
-                    build,
-                    catalog,
-                    response_context=response,
-                    context_documents={},
-                    delegation_depth=0,
-                    refresh_scheduler=None,
-                )
-                async with owner._window("bash") as window:
-                    queued = await owner.operation(
-                        window=window,
-                        operation=ToolCallOperation(
-                            operation="tools.call",
-                            call_id=uuid4(),
-                            toolkit="shell",
-                            function="run_shell_command",
-                            arguments={"args": "printf ran", "worker": "backend", "resource_profile": "large"},
-                        ),
+    run = _run_context(reply)
+    with idle_worker_cleanup_owner(auxiliary_scratch=state != "no-cleanup"), tool_runtime_context(reply):
+        build = build_agent(paths, config, reply, minimal=True)
+        assert build.tool_jobs is not None
+        assert "run_shell_command" not in build.tool_jobs.tools
+        async with execution_resources(response=True):
+            catalog = await prepare_minimal_catalog(
+                build,
+                run=run,
+                storage=RunStorage(None, run.session, None),
+                delegation_depth=0,
+            )
+            try:
+                binding = await catalog.bind(ToolKey("shell", "run_shell_command"))
+                target = reply.resolve_worker_target()
+                events = [
+                    event
+                    async for event in execute_agent_tool_call(
+                        binding,
+                        "cli-call",
+                        {"args": "printf ran", "worker": "backend", "resource_profile": "large"},
+                        authorize=lambda: authorize_prepared_tool_call(binding, expected_worker_target=target),
                     )
-                    try:
-                        if state != "no-cleanup":
-                            assert await asyncio.to_thread(backend.entered.acquire, timeout=SETTLE_TIMEOUT_SECONDS)
-                        if state == "revoked":
-                            assert index.apply_member_event(
-                                config,
-                                reply.room_id,
-                                member_event(reply.requester_id, "leave", previous="join"),
-                                control_user_id=OBSERVER_USER_ID,
-                            )
-                    finally:
-                        release.set()
-                    receipt = await settled_receipt(owner, queued["call_id"])
-        if state == "no-cleanup":
-            assert receipt["status"] == "failed"
-            assert "Auxiliary scratch named shells require idle-worker cleanup" in str(receipt["outcome"])
-            assert not posts
-            assert not backend.specs
-            return
-        if state == "revoked":
-            assert receipt["status"] == "failed"
-            assert "Current authorization no longer permits" in str(receipt["outcome"])
-            assert not posts
-        else:
-            assert receipt["status"] == "completed"
-            assert len(posts) == 1
-        [worker] = backend.specs
-        assert await _retired(backend) == [worker.worker_key]
-    finally:
-        await runtime.shutdown()
+                ]
+            finally:
+                await catalog.close()
+    outcome = events[-1]
+    assert isinstance(outcome, AgentToolCallStep)
+    if state == "no-cleanup":
+        assert outcome.call.is_error
+        assert "Auxiliary scratch named shells require idle-worker cleanup" in str(outcome.call.result)
+        assert not posts
+        assert not backend.specs
+        return
+    if state == "revoked":
+        assert outcome.call.is_error
+        assert "Current authorization no longer permits" in str(outcome.call.result)
+        assert not posts
+    else:
+        assert not outcome.call.is_error
+        assert len(posts) == 1
+    assert await _retired(backend) == [backend.specs[0].worker_key]
 
 
 @pytest.mark.asyncio
@@ -317,14 +292,8 @@ async def test_native_auxiliary_shell_keeps_its_exact_grant_without_background_j
     config.background_tool_jobs.enabled = False
     reply = await _room_granted_reply(paths, config, reply)
     coordinator = reply.orchestrator._tool_job_runtime
-    index = reply.require_agent_reply_memberships()
     backend = _FakeBackend()
-    backend.after_listing = lambda: index.apply_member_event(
-        config,
-        reply.room_id,
-        member_event(reply.requester_id, "leave", previous="join"),
-        control_user_id=OBSERVER_USER_ID,
-    )
+    backend.after_listing = lambda: _withdraw_membership(reply)
     client = Mock(side_effect=AssertionError("revoked call reached the runner"))
 
     route_scratch(monkeypatch, backend)
@@ -334,15 +303,7 @@ async def test_native_auxiliary_shell_keeps_its_exact_grant_without_background_j
     try:
         with idle_worker_cleanup_owner(auxiliary_scratch=True), tool_runtime_context(reply):
             build = build_agent(paths, config, reply)
-            run = RunContext(
-                run_id="run",
-                user_id=reply.requester_id,
-                session=ConversationSession(
-                    session_id=reply.session_id,
-                    kind="agent",
-                    owner_id="code",
-                ),
-            )
+            run = _run_context(reply)
             async with execution_resources(response=True):
                 result = await run_tool_call(
                     build.spec.functions["run_shell_command"],
@@ -414,12 +375,11 @@ async def test_approved_auxiliary_shell_and_followup_use_the_rebuilt_worker(  # 
         yield suspend
 
     if minimal:
-        real_foreground = shell_module.run_foreground
 
         async def local_bash(**kwargs: Any) -> ShellRunResult:  # noqa: ANN401
             command = kwargs["argv"][-1]
             if command not in {"cli-initial", "cli-followup"}:
-                return await real_foreground(**kwargs)
+                return await run_foreground(**kwargs)
             owner = shell_cli_owner(reply.orchestrator.agent_cli_registry)
             queued = await owner.operation(
                 window=cli_window(),

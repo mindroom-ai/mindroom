@@ -108,47 +108,61 @@ async def test_retained_shell_refuses_named_dispatch_without_the_reply_capabilit
 
 
 @pytest.mark.asyncio
-async def test_auxiliary_shell_invalid_options_and_unavailable_backend_never_run_locally(
+async def test_auxiliary_refusals_do_not_start_a_job_or_run_locally(
     paths: RuntimePaths,
     config: Config,
     reply: ToolRuntimeContext,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """Named intent survives bad selectors and cluster failures instead of reaching the local shell."""
+    """Invalid options, services, and cluster failure cannot fall back to local commands."""
     lease = Mock(side_effect=WorkerBackendError("cluster unavailable"))
     monkeypatch.setattr(sandbox_proxy, "lease_primary_worker_manager", lease)
-    with idle_worker_cleanup_owner(auxiliary_scratch=True), tool_runtime_context(reply):
-        async with execution_resources(response=True):
-            run = _offered_entrypoint(_shell(paths, config), "run_shell_command")
-            mark = tmp_path / "never-written"
-            command = f"touch {mark}"
-            for kwargs in (
-                {"worker": "bad/path"},
-                {"worker": False},
-                {"worker": "backend", "sandbox": False},
-                {"worker": "backend", "mount_dir": "repo"},
-                {"worker": "backend", "mount_read_only": True},
-                {"worker": "backend", "resource_profile": "unbounded"},
-                {"worker": None, "resource_profile": "large"},
-            ):
-                with pytest.raises(named.NamedWorkerError):
-                    await run(args=command, **kwargs)
-            lease.assert_not_called()
-            runtime = await tool_job_runtime(paths.storage_root)
-            try:
-                actor = job_actor(
-                    *toolkit_job_tools(_shell(paths, config), authored_name="shell").values(),
-                    name="code",
+    mark = tmp_path / "never-written"
+    command = f"touch {mark}"
+    runtime = await tool_job_runtime(paths.storage_root)
+    try:
+        with (
+            idle_worker_cleanup_owner(auxiliary_scratch=True),
+            tool_runtime_context(reply),
+            background_runtime_scope(paths, runtime),
+        ):
+            shell = _shell(paths, config)
+            run = _offered_entrypoint(shell, "run_shell_command")
+            actor = job_actor(*toolkit_job_tools(shell, authored_name="shell").values(), name="code")
+            async with execution_resources(response=True):
+                blocked = await call_job_tool(
+                    actor,
+                    "run_shell_command",
+                    {
+                        "args": command,
+                        "worker": "backend",
+                        "service": True,
+                    },
                 )
-                with background_runtime_scope(paths, runtime):
-                    failed = await call_job_tool(actor, "run_shell_command", {"args": command, "worker": "backend"})
+                assert blocked.is_error
+                assert "only supported for local shell calls" in blocked.content
+                assert not await runtime.list_jobs(owner=reply.execution_identity, depth=0)
+                for kwargs in (
+                    {"worker": "bad/path"},
+                    {"worker": False},
+                    {"worker": "backend", "sandbox": False},
+                    {"worker": "backend", "mount_dir": "repo"},
+                    {"worker": "backend", "mount_read_only": True},
+                    {"worker": "backend", "resource_profile": "unbounded"},
+                    {"worker": None, "resource_profile": "large"},
+                ):
+                    with pytest.raises(named.NamedWorkerError):
+                        await run(args=command, **kwargs)
+                lease.assert_not_called()
+            async with execution_resources(response=True, jobs_enabled=False):
+                failed = await call_job_tool(actor, "run_shell_command", {"args": command, "worker": "backend"})
                 assert failed.is_error
                 assert "cluster unavailable" in failed.content
-            finally:
-                await runtime.shutdown()
-            assert not mark.exists()
-            assert await run(args="printf still-local", worker=None) == "still-local"
+                assert await run(args="printf still-local", worker=None) == "still-local"
+    finally:
+        await runtime.shutdown()
+    assert not mark.exists()
 
 
 def test_auxiliary_shell_approval_is_distinct_from_exclusive_and_ordinary_placement(paths: RuntimePaths) -> None:
@@ -189,42 +203,6 @@ def test_minimal_reply_discovers_auxiliary_shell_without_switching_workspace(
     prompt = system_text(turn.system_messages)
     assert "mindroom-agent workers run NAME -- COMMAND" in prompt
     assert "ordinary Bash commands stay local" in prompt
-
-
-@pytest.mark.asyncio
-async def test_auxiliary_shell_refuses_service_before_job_admission(
-    paths: RuntimePaths,
-    config: Config,
-    reply: ToolRuntimeContext,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A service request is rejected before it can lose the reserved service argument on its way to the proxy."""
-    lease = Mock(side_effect=AssertionError("no worker manager should be leased"))
-    monkeypatch.setattr(sandbox_proxy, "lease_primary_worker_manager", lease)
-    runtime = await tool_job_runtime(paths.storage_root)
-    try:
-        with (
-            idle_worker_cleanup_owner(auxiliary_scratch=True),
-            tool_runtime_context(reply),
-            background_runtime_scope(paths, runtime),
-        ):
-            shell = _shell(paths, config)
-            actor = job_actor(*toolkit_job_tools(shell, authored_name="shell").values(), name="code")
-            model = ScriptedModel(
-                [
-                    calls(tool_call("run_shell_command", "named", args="true", worker="backend", service=True)),
-                    answer("done"),
-                ],
-            )
-            async with execution_resources(response=True):
-                record = await run_job_turn(actor, model)
-        [refused] = record.tools
-        assert refused.is_error
-        assert "only supported for local shell calls" in str(refused.result)
-        assert not await runtime.list_jobs(owner=reply.execution_identity, depth=0)
-        lease.assert_not_called()
-    finally:
-        await runtime.shutdown()
 
 
 @pytest.mark.asyncio
