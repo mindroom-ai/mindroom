@@ -14,7 +14,7 @@ from mindroom.background_tasks import wait_for_future_until_complete
 from mindroom.logging_config import exception_frames, get_logger
 from mindroom.matrix_rtc.live_relay import LiveRelay, desktop_turn
 from mindroom.matrix_rtc.screen_share import native_control_action
-from mindroom.matrix_rtc.screen_track import LatestScreenFrame, ScreenTrack, media_mode_matches
+from mindroom.matrix_rtc.screen_track import LatestScreenFrame, ScreenTrack, media_mode_matches, receiver_enabled
 from mindroom.matrix_rtc.spoken_turns import merge_spoken_turns
 from mindroom.matrix_rtc.voice_agent import (
     CallVoiceAgentOptions,
@@ -862,14 +862,12 @@ class LiveVoiceBridge(LiveVoiceSession, RealtimeVoiceBridge):
         def valid() -> bool:
             return self._native is grant and _fresh_native_stamp(captured) and bound()
 
-        if not valid():
+        if not session.publish_video(frame, valid):
             self.clear_screen()
             return
         if not grant.viewing:
             session.append_instructions(_VIEW_ON)
-        grant.viewing = session.publish_video(frame, valid)
-        if not grant.viewing:
-            self.clear_screen()
+            grant.viewing = True
 
     def _stop_viewing(self) -> None:
         grant, self._native = self._native, None
@@ -948,6 +946,7 @@ class LiveVoiceBridge(LiveVoiceSession, RealtimeVoiceBridge):
                 and media_mode_matches(self._room, media_e2ee=self._e2ee_enabled)
                 and (not self._e2ee_enabled or identity in self._decrypted)
                 and (microphone := self._audio_input.sole_microphone(identity)) is not None
+                and receiver_enabled(self._room, identity, microphone.sid, media_e2ee=self._e2ee_enabled)
             ):
                 return identity, microphone.sid
         return None
@@ -977,7 +976,12 @@ class LiveVoiceBridge(LiveVoiceSession, RealtimeVoiceBridge):
         if frame and (not self._e2ee_enabled or frame.participant_identity in self._decrypted):
             try:
                 mic = self._audio_input.sole_microphone(frame.participant_identity)
-                if mic is not None and self._screen.receiver_enabled(frame.participant_identity, mic.sid):
+                if mic is not None and receiver_enabled(
+                    self._room,
+                    frame.participant_identity,
+                    mic.sid,
+                    media_e2ee=self._e2ee_enabled,
+                ):
                     return frame
             except Exception:
                 self.clear_screen()

@@ -16,7 +16,7 @@ if TYPE_CHECKING:
     from livekit import rtc
     from livekit.rtc.room import EventTypes
 
-__all__ = ["LatestScreenFrame", "ScreenTrack", "media_mode_matches"]
+__all__ = ["LatestScreenFrame", "ScreenTrack", "media_mode_matches", "receiver_enabled"]
 
 _PENDING_MS = 15_000
 _MAX_AGE_MS = 5000
@@ -55,6 +55,15 @@ def media_mode_matches(room: rtc.Room, *, media_e2ee: bool) -> bool:
             return manager.enabled is True
         return media_e2ee is False and manager.enabled is False and manager.options is None
     return False
+
+
+def receiver_enabled(room: rtc.Room, identity: str, sid: str, *, media_e2ee: bool) -> bool:
+    """After checking publications, require the exact track's encrypted receiver to be enabled."""
+    if not media_e2ee:
+        return True
+    # e2ee_state_changed identifies only the participant, not the track.
+    cryptors = [c for c in room.e2ee_manager.frame_cryptors() if c.track_sid == sid]
+    return len(cryptors) == 1 and cryptors[0].participant_identity == identity and cryptors[0].enabled
 
 
 def _now_ms() -> int:
@@ -285,16 +294,8 @@ class ScreenTrack:
             and track.name == pub.name
             and track.kind == pub.kind
             and not track.muted
-            and self.receiver_enabled(consent.identity, pub.sid)
+            and receiver_enabled(self._room, consent.identity, pub.sid, media_e2ee=self._media_e2ee)
         )
-
-    def receiver_enabled(self, identity: str, sid: str) -> bool:
-        """After checking the peer's publications, require each encrypted receiver's own cryptor."""
-        if not self._media_e2ee:
-            return True
-        # e2ee_state_changed identifies only the participant, not the track.
-        cryptors = [c for c in self._room.e2ee_manager.frame_cryptors() if c.track_sid == sid]
-        return len(cryptors) == 1 and cryptors[0].participant_identity == identity and cryptors[0].enabled
 
     async def _read(self, consent: _Consent, track: rtc.RemoteTrack) -> None:  # noqa: C901 - one cancellable reader lifecycle
         stream = None

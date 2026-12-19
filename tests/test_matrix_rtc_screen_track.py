@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import io
 import threading
+import time
 from contextlib import aclosing
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
@@ -16,7 +17,7 @@ from livekit import rtc
 from PIL import Image
 
 from mindroom.matrix_rtc import screen_track
-from mindroom.matrix_rtc.live_voice_agent import LiveVoiceBridge
+from mindroom.matrix_rtc.live_voice_agent import LiveVoiceBridge, _NativeScreen
 from mindroom.matrix_rtc.screen_track import ScreenTrack
 from mindroom.matrix_rtc.voice_agent import _AuthorizedParticipantAudioInput
 
@@ -89,6 +90,10 @@ class _Room(rtc.EventEmitter[str]):
             _SID,
             on_sample=lambda share, ts: self.notifications.put_nowait((share, ts)),
         )
+
+    def isconnected(self) -> bool:
+        """Expose the same connection check used by the canonical microphone source."""
+        return self.connection_state == rtc.ConnectionState.CONN_CONNECTED
 
     def publish(self) -> None:
         """Match Room's publication registration before event dispatch."""
@@ -499,10 +504,17 @@ async def test_actual_screen_and_mixer_must_match_the_call_mode(
             assert media.speaking_screen() is None
             media._decrypted.add(_CALLER)
             assert media.speaking_screen() is None
+            assert (
+                media._caller_speech_source() is None
+            )  # The participant is decrypted, but only the video receiver is verified.
             room.cryptors.append(rtc.FrameCryptor(0, _CALLER, track.sid, 0, enabled=True))
         assert media.speaking_screen() is not None
+        media._screen = None
+        assert media._caller_speech_source() == (_CALLER, track.sid)  # Unrelated to an active screen grant.
+        media._screen = room.screen
         mic.track = SimpleNamespace(sid=track.sid, kind=track.kind, muted=False)
         assert media.speaking_screen() is None
+        assert media._caller_speech_source() is None
         mic.track = track
         mic.encryption_type = rtc.EncryptionType.NONE if encrypted else rtc.EncryptionType.GCM
         assert media.speaking_screen() is None
@@ -539,6 +551,32 @@ async def test_missing_call_keys_never_select_plain_media(room: _Room, missing: 
     media.set_screen(_CALLER, _SHARE, _SID, lambda share, ts: room.notifications.put_nowait((share, ts)))
     room.publication.set_subscribed.assert_not_called()
     room.loss()
+
+
+@pytest.mark.parametrize("was_viewing", [False, True], ids=["first-frame-refused", "later-frame-refused"])
+async def test_native_view_instructions_follow_frame_admission(was_viewing: bool) -> None:
+    """A refused first frame cannot announce a view; a refused update must retire an existing view."""
+    live = LiveVoiceBridge(local_identity="@agent:x:A", e2ee_enabled=True)
+    grant = live._native = _NativeScreen(1, admitted=True)
+    session = live._native_session = MagicMock(video_ready=True)
+    frame = _gradient()
+    if was_viewing:
+        session.publish_video.return_value = True
+        grant.pending = frame, time.monotonic_ns() // 1_000_000, lambda: True
+        live._publish_native(grant)
+    session.publish_video.return_value = False
+    grant.pending = frame, time.monotonic_ns() // 1_000_000, lambda: True
+    live._publish_native(grant)
+    assert live._native is None
+    assert [call[0] for call in session.mock_calls] == (
+        ["publish_video", "append_instructions", "publish_video", "clear_video", "append_instructions"]
+        if was_viewing
+        else ["publish_video", "clear_video"]
+    )
+    if was_viewing:
+        first, last = session.append_instructions.call_args_list
+        assert "sharing is on" in first.args[0]
+        assert "sharing is off" in last.args[0]
 
 
 async def test_native_child_cannot_release_retired_sample_after_stop(  # noqa: PLR0915 - one grant lifecycle
