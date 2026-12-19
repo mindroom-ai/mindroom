@@ -554,10 +554,10 @@ def build_prepared_turn(
     human_prompts = tuple(
         (item.event.event_id, text)
         for item in ordered_pending_events
-        if item.facts.is_requester_authored_message
-        and item.event.event_id not in source_event_revisions
+        if item.event.event_id not in source_event_revisions
         and not EventInfo.from_event(item.event.source).is_edit
         and (text := authored_prompt_for_event(item.event, source_event_prompts[item.event.event_id]))
+        and item.facts.admits_human_evidence(text)
     )
     return PreparedTurn(
         original_human_prompts=human_prompts,

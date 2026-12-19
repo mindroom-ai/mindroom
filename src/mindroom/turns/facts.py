@@ -150,9 +150,8 @@ class IngressFacts:
             and self.origin.intent is TurnIntent.ROUTER_HANDOFF
         )
 
-    @property
-    def is_requester_authored_message(self) -> bool:
-        """Whether a person wrote the input themselves, including through their own bridge alias."""
+    def admits_human_evidence(self, text: str) -> bool:
+        """Whether this original is the requester's own conversation, not a typed command."""
         # For an unmanaged sender not acting for someone else, ingress has already alias-resolved the requester.
         return (
             self.physical_sender_is_human
@@ -160,6 +159,8 @@ class IngressFacts:
             and self.origin.intent is TurnIntent.USER_MESSAGE
             and self.automation_origin is None
             and not self.acts_for_requester
+            and source_disposition_for(self, text) is None
+            and command_for(self, text) is None
         )
 
     @property

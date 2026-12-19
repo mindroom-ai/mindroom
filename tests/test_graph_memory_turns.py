@@ -250,7 +250,7 @@ async def test_graph_mutation_excludes_the_source_across_replay(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["two-originals", "one-revised", "with-media", "with-bridge"])
+@pytest.mark.parametrize("case", ["two-originals", "one-revised", "with-media", "with-bridge", "with-commands"])
 async def test_graph_learns_authored_sources_of_a_routed_batch(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -268,6 +268,11 @@ async def test_graph_learns_authored_sources_of_a_routed_batch(
         bot.config.authorization.aliases = {_REQUESTER: [_BRIDGE]}
         room.add_member(_BRIDGE, "Alice (bridge)", None)
     texts = {"$first": "I work at Orchard", "$second": "I play the flute"}
+    commands = (
+        {"$goal": "  @General /goal Check the inventory", "$resume": "!goal resume", "$help": "/help"}
+        if case == "with-commands"
+        else {}
+    )
     media: dict[str, dict[str, str]] = {}
     transcripts: dict[str, str] = {}
     if case == "with-media":
@@ -281,11 +286,12 @@ async def test_graph_learns_authored_sources_of_a_routed_batch(
             "$second": VOICE_PREFIX + texts["$second"],
             "$spoken-save": VOICE_PREFIX + "Remember: I play jazz",
         }
-    source_ids = list(dict.fromkeys((*texts, *media)))
+    bodies = texts | commands
+    source_ids = list(dict.fromkeys((*bodies, *media)))
     for index, event_id in enumerate(source_ids, 2):
-        text = texts.get(event_id, "")
-        content = _text(turn, text, thread=_SOURCE)
-        del content["m.mentions"]
+        content = _text(turn, bodies.get(event_id, ""), thread=_SOURCE)
+        if event_id != "$goal":
+            del content["m.mentions"]
         if event_id in media:
             content |= media[event_id] | {"url": "mxc://localhost/media"}
         await _dispatch_room_message(

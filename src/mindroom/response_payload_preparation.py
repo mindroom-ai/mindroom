@@ -199,15 +199,16 @@ class ResponsePayloadPreparer:
             ):
                 continue
             facts = self.ingress.classify_source(source.sender, {"content": source.content}, room_id=request.room_id)
-            if facts.is_requester_authored_message and facts.run_requester_id == request.response_envelope.requester_id:
-                msgtype = source.content.get("msgtype")
-                body = source.body if msgtype == "m.text" else None
-                if msgtype == "m.audio" and (transcript := preparation.routed_voice_transcripts.get(event_id)):
-                    body = transcript.removeprefix(VOICE_PREFIX)
-                elif is_matrix_media_msgtype(msgtype):
-                    body = caption_from_media_content(source.content, source.content.get("body"))
-                if body:
-                    prompts.append((event_id, body))
+            if facts.run_requester_id != request.response_envelope.requester_id:
+                continue
+            msgtype = source.content.get("msgtype")
+            body = source.body if msgtype == "m.text" else None
+            if msgtype == "m.audio" and (transcript := preparation.routed_voice_transcripts.get(event_id)):
+                body = transcript.removeprefix(VOICE_PREFIX)
+            elif is_matrix_media_msgtype(msgtype):
+                body = caption_from_media_content(source.content, source.content.get("body"))
+            if body and facts.admits_human_evidence(body):
+                prompts.append((event_id, body))
         return tuple(prompts)
 
     async def _with_routed_edit(

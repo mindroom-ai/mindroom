@@ -407,6 +407,26 @@ def test_coalesced_media_evidence_omits_reply_scaffolding() -> None:
     assert turn.original_human_prompts == (("$caption", caption), ("$voice", "I play the flute"))
 
 
+@pytest.mark.parametrize(
+    "command",
+    ["/goal Summarize the report", "  @General !goal Check the inventory", "/goal resume", "/help"],
+)
+def test_coalesced_evidence_excludes_individual_commands(command: str) -> None:
+    """A typed command stays in the turn but only its ordinary sibling is Graph evidence."""
+    text = "/notes/woodwork is where I keep my plans"
+    statement = _pending(_text_event("$statement", text, 1_000))
+    typed = _pending(_text_event("$command", command, 2_000))
+    statement.facts = replace(statement.facts, physical_sender_is_human=True)
+    typed.facts = replace(typed.facts, physical_sender_is_human=True, mention_names=("General",))
+    turn = build_prepared_turn(
+        requester_coalescing_key(statement.room.room_id, "$thread", statement.facts.run_requester_id),
+        [statement, typed],
+        queues_other_run=nothing_else_queued,
+    )
+    assert turn.handled_turn.source_event_prompts == {"$statement": text, "$command": command}
+    assert turn.original_human_prompts == (("$statement", text),)
+
+
 def test_bare_goal_uses_a_substantive_sibling_as_its_task() -> None:
     """The batch keeps both the bare modifier and the separately authored task."""
     room = nio.MatrixRoom("!room:localhost", "@mindroom:localhost")
