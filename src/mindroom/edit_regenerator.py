@@ -377,7 +377,12 @@ class EditRegenerator:
             prompt=prompt,
             mention_names=mention_names,
             disposition=record.disposition_for(edited.live_source_event_ids),
-            response_envelope=envelope,
+            # Stored requester IDs cannot prove who wrote the other live messages in the prompt.
+            response_envelope=(
+                replace(envelope, origin=replace(envelope.origin, _human_authored=False))
+                if len(edited.live_source_event_ids) > 1
+                else envelope
+            ),
             sources=ResponseSources(
                 pending_event_ids=(revision[1],),
                 logical_source_event_ids=record.source_event_ids,
