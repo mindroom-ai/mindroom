@@ -2634,6 +2634,27 @@ def test_offered_workflow_description_example_is_valid_python(stack: WorkflowSta
 
 
 @pytest.mark.asyncio
+async def test_workflow_help_shows_how_to_change_a_running_workflow(stack: WorkflowStack) -> None:
+    """The offered description points to actionable live controls and complete replacement examples."""
+    guide = await stack.call("workflow_read", action="help")
+    live_help, _, _ = guide.partition("\nAdvanced workflow reference")
+    for hint in ('action="steer"', "inbox()", 'action="amend"', "include_source=True", "amendments", "overtaken"):
+        assert hint in live_help
+
+    examples = live_help.split("```python\n")[1:]
+    assert len(examples) == 2
+    for block in examples:
+        source, closing_fence, _ = block.partition("```")
+        assert closing_fence
+        tree = ast.parse(source)
+        assert any(isinstance(node, ast.FunctionDef) and node.name == "main" for node in tree.body)
+
+    description = toolkit_offers(WorkflowTools(), "workflow_write").description or ""
+    for hint in ("`steer`", "`amend`", "include_source=True", "`queued`", 'workflow_read(action="help")'):
+        assert hint in description
+
+
+@pytest.mark.asyncio
 async def test_the_registered_toolkit_takes_its_limits_from_the_agents_tool_entry(stack: WorkflowStack) -> None:
     """An agent's `workflow` entry sets the limits, and `workflow_read` can write its answer to a workspace file."""
     context = stack.context
