@@ -1586,6 +1586,7 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
         launch: WorkerLaunchConfig,
         *,
         create_shared: bool,
+        prepare_private: bool = False,
     ) -> tuple[ScopedWorkspaceMount, ...]:
         return plan_scoped_workspace_mounts(
             worker_key=resolve_state_scope_worker_key(spec.worker_key, spec.state_scope_worker_key),
@@ -1594,6 +1595,7 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
             private_agent_names=spec.private_agent_names,
             resolved_agent_policies=launch.agent_policies,
             create_shared=create_shared,
+            prepare_private=prepare_private,
         )
 
     def _plan_shared_directory_mounts(
@@ -1641,13 +1643,13 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
             return None
         try:
             state_scope_worker_key = resolve_state_scope_worker_key(spec.worker_key, spec.state_scope_worker_key)
-            recheck_workspace_mounts = (
-                not entry.workspace_mounts or resolved_worker_key_scope(state_scope_worker_key) == "user"
-            )
+            prepare_private = resolved_worker_key_scope(state_scope_worker_key) == "user"
+            recheck_workspace_mounts = not entry.workspace_mounts or prepare_private
             if recheck_workspace_mounts and entry.workspace_mounts != self._plan_workspace_mounts(
                 spec,
                 launch,
                 create_shared=False,
+                prepare_private=prepare_private,
             ):
                 self._invalidate_ready_worker(spec.worker_key)
                 return None

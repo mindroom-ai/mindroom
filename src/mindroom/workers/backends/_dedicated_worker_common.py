@@ -265,6 +265,7 @@ def plan_scoped_workspace_mounts(
     private_agent_names: frozenset[str] | None,
     resolved_agent_policies: Mapping[str, ResolvedAgentPolicy],
     create_shared: bool = False,
+    prepare_private: bool = False,
     sandbox: WorkerSandboxConfig | None = None,
     sandbox_agent_name: str | None = None,
 ) -> tuple[ScopedWorkspaceMount, ...]:
@@ -272,8 +273,8 @@ def plan_scoped_workspace_mounts(
 
     A workspace is mounted only when it is a real directory reached without links
     from the storage root, because container runtimes create missing sources as
-    root. ``create_shared`` first creates missing shared workspaces and prepares private
-    workspaces for a user scope with an exact primary owner record.
+    root. ``create_shared`` creates missing shared workspaces and implies ``prepare_private``,
+    which prepares missing private user workspaces only for an exact primary owner record.
     Private mounts repeat at the verified legacy spellings of their scope.
     When ``sandbox`` is set, either no workspace or only one validated directory is mounted.
     """
@@ -293,7 +294,7 @@ def plan_scoped_workspace_mounts(
             workspaces=workspaces,
             sandbox=sandbox,
         )
-    if create_shared:
+    if create_shared or prepare_private:
         try:
             prepare_private_user_workspaces(storage_root, worker_key, workspaces)
         except OSError:

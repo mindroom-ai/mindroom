@@ -2097,6 +2097,7 @@ class KubernetesResourceManager:
         sandbox: WorkerSandboxConfig | None = None,
         sandbox_agent_name: str | None = None,
         create_shared: bool = False,
+        prepare_private: bool = False,
     ) -> tuple[ScopedWorkspaceMount, ...]:
         """Plan the same mounts for launch, reconcile, and cache revalidation."""
         if self.config.scratch_only:
@@ -2114,6 +2115,7 @@ class KubernetesResourceManager:
             private_agent_names=private_agent_names,
             resolved_agent_policies=agent_policies,
             create_shared=create_shared,
+            prepare_private=prepare_private,
             sandbox=sandbox,
             sandbox_agent_name=sandbox_agent_name,
         )

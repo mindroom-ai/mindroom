@@ -17,7 +17,11 @@ from mindroom.config.runtime import load_config
 from mindroom.config.worker_backend import WorkerBackendError
 from mindroom.constants import resolve_primary_runtime_paths
 from mindroom.private_storage import workspace_reservations
-from mindroom.private_storage.private_instance_identity_store import private_instances_for_agent
+from mindroom.private_storage.private_instance_identity_store import (
+    PRIVATE_INSTANCE_RECORD_FILENAME,
+    private_instance_record_path,
+    private_instances_for_agent,
+)
 from mindroom.requester_identity import agent_instances
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.session_storage.agent_storage import create_session_storage, probe_agent_storage
@@ -152,6 +156,71 @@ def test_owner_backed_user_worker_survives_private_sibling_first_use(
         if link_replacement:
             assert child_target not in _storage_mounts(kube.created_bodies[-1])
     assert backend.ensure_worker(spec, now=40.0).startup_count == replacement.startup_count
+
+
+@pytest.mark.parametrize("backend_kind", ["docker", "kubernetes"])
+def test_cached_user_worker_prepares_sibling_after_owner_backfill(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    owner_backed_siblings: tuple[RuntimePaths, Config, ResolvedAgentRuntime, ResolvedAgentRuntime],
+    backend_kind: str,
+) -> None:
+    """A nonprivate user worker may be warm when the matching primary owner is first recorded."""
+    paths, _, parent, child = owner_backed_siblings
+    worker_key = parent.execution.worker_key
+    identity = parent.execution.execution_identity
+    assert worker_key is not None
+    assert identity is not None
+    scope = private_instance_scope_root_path(paths.storage_root, worker_key)
+    owner_record = private_instance_record_path(paths.storage_root, scope)
+    owner_record.rename(scope / PRIVATE_INSTANCE_RECORD_FILENAME)
+    config_text = _CONFIG.replace("agents:\n", "agents:\n  warmer: {display_name: Warmer, worker_scope: user}\n", 1)
+    paths.config_path.write_text(config_text, encoding="utf-8")
+    config = load_config(paths)
+    warmer = resolve_agent_runtime(
+        "warmer",
+        config,
+        paths,
+        execution_identity=replace(identity, agent_name="warmer"),
+        create=True,
+        for_tools=True,
+    )
+    assert warmer.execution.worker_key == worker_key
+    spec = WorkerSpec(worker_key)
+    if backend_kind == "docker":
+        backend, docker, _ = _docker_backend(
+            monkeypatch,
+            tmp_path,
+            config_text=config_text,
+            runtime_paths=paths,
+            storage_root=paths.storage_root,
+        )
+    else:
+        backend, kube, _ = _kubernetes_backend(runtime_paths=paths)
+
+    first = backend.ensure_worker(spec, now=10.0)
+    assert backend.ensure_worker(spec, now=15.0).incarnation == first.incarnation
+    assert not owner_record.exists()
+    assert not child.workspace.root.exists()
+
+    resolve_agent_runtime("parent", config, paths, execution_identity=identity, create=True, for_tools=True)
+    assert owner_record.is_file()
+    assert backend.get_worker(worker_key, now=17.0) is not None
+    assert not child.workspace.root.exists()
+
+    ready = backend.ensure_worker(spec, now=20.0)
+    assert child.workspace.root.is_dir()
+    assert ready.startup_count == first.startup_count + 1
+    for workspace in (parent.workspace.root, child.workspace.root):
+        target = f"/app/worker/{workspace.relative_to(paths.storage_root).as_posix()}"
+        if backend_kind == "docker":
+            assert f"{workspace}:{target}:rw" in docker.containers.run_calls[-1]["volumes"]
+        else:
+            assert target in _storage_mounts(kube.created_bodies[-1])
+
+    resolve_agent_runtime("child", config, paths, execution_identity=child.execution.execution_identity, create=True)
+    assert (child.workspace.root / "starter.md").read_text(encoding="utf-8") == "Starter"
+    assert backend.ensure_worker(spec, now=30.0).incarnation == ready.incarnation
 
 
 @pytest.mark.parametrize("backend_kind", ["docker", "kubernetes"])
