@@ -25,6 +25,7 @@ from mindroom.tool_system import sandbox_proxy
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.toolkits import toolkit_function
 from mindroom.workers import named
+from mindroom.workers import runtime as worker_runtime
 from mindroom.workers.runtime import idle_worker_cleanup_owner, lease_primary_worker_manager
 from tests.auxiliary_shell_helpers import (  # noqa: F401 - pytest fixtures
     _shell,
@@ -73,13 +74,27 @@ if TYPE_CHECKING:
         {"MINDROOM_KUBERNETES_WORKER_ENABLE_SERVICE_LINKS": "true"},
     ],
 )
-def test_unsafe_auxiliary_config_cannot_lease_any_backend(paths: RuntimePaths, override: dict[str, str]) -> None:
+def test_unsafe_auxiliary_config_cannot_lease_any_backend(
+    paths: RuntimePaths,
+    override: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Partial or unsafe opt-in cannot build even an ordinary Kubernetes or Docker backend for a named call."""
-    settings = {**paths.process_env, "MINDROOM_KUBERNETES_WORKER_IMAGE": "runner:test", **override}
+    url_setting = "MINDROOM_KUBERNETES_SCRATCH_WORKER_URL_TEMPLATE"
+    match = f"Auxiliary scratch requires {url_setting}" if override.get(url_setting) == "" else None
+    settings = {
+        **paths.process_env,
+        "MINDROOM_KUBERNETES_WORKER_IMAGE": "runner:test",
+        "MINDROOM_KUBERNETES_WORKER_STORAGE_PVC_NAME": "valid-pvc",
+        **override,
+    }
     paths = replace(paths, process_env=settings)
+    build = Mock(side_effect=AssertionError("invalid auxiliary settings must not build a manager"))
+    monkeypatch.setattr(worker_runtime, "_resolve_primary_worker_manager_entry", build)
     assert not scratch_workers_enabled(paths)
-    with pytest.raises(WorkerBackendError):
+    with pytest.raises(WorkerBackendError, match=match):
         lease_primary_worker_manager(paths, proxy_url=None, proxy_token=None, auxiliary_scratch=True)
+    build.assert_not_called()
 
 
 @pytest.mark.asyncio

@@ -1043,13 +1043,14 @@ class KubernetesResourceManager:
         *,
         annotations: dict[str, str],
         request_timeout: float | None = None,
+        uid: str | None = None,
     ) -> bool:
-        """Merge selected Deployment annotations, returning false when it disappeared."""
+        """Merge annotations with an optional immutable UID check, returning false when the Deployment is gone."""
         try:
             self._apps.patch_namespaced_deployment(
                 deployment_name,
                 self.config.namespace,
-                {"metadata": {"annotations": annotations}},
+                {"metadata": {"annotations": annotations, **({"uid": uid} if uid is not None else {})}},
                 _request_timeout=request_timeout,
             )
         except self.api_exception as exc:

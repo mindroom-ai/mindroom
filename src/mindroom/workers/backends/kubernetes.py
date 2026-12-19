@@ -569,6 +569,8 @@ class _KubernetesWorkerBackend:
     def touch_worker(self, worker_key: str, *, now: float | None = None) -> WorkerHandle | None:
         """Refresh last-used metadata for one existing worker, never moving its last use back."""
         timestamp = time.time() if now is None else now
+        if (timeout := self._maintenance_request_timeout) is not None:
+            return self._touch_auxiliary_worker(worker_key, now=timestamp, timeout=timeout)
         with self._worker_locks.for_key(worker_key):
             cached_handle = self._touch_cached_worker(worker_key, now=timestamp)
             if cached_handle is not None:
@@ -590,6 +592,47 @@ class _KubernetesWorkerBackend:
                 now=timestamp,
                 annotations_override=annotations,
             )
+
+    def _touch_auxiliary_worker(self, worker_key: str, *, now: float, timeout: float) -> WorkerHandle | None:
+        """Refresh scratch usage without letting Kubernetes bookkeeping replace a runner result."""
+        lock = self._worker_locks.for_key(worker_key)
+        deadline = time.monotonic() + timeout
+
+        def remaining() -> float:
+            budget = deadline - time.monotonic()
+            if budget <= 0:
+                raise TimeoutError
+            return budget
+
+        if not lock.acquire(timeout=timeout):
+            logger.warning("Auxiliary worker %s idle refresh skipped: busy", worker_log_id(worker_key))
+            return None
+        try:
+            worker_id = self._worker_id(worker_key)
+            deployment = self._resources.read_deployment(worker_id, request_timeout=remaining())
+            if deployment is None or deployment.metadata.deletion_timestamp is not None:
+                return None
+            self._require_scratch_identity(deployment, worker_key)
+            uid = deployment.metadata.uid
+            entry = self._cached_ready_worker(worker_key, now=now)
+            if entry is not None and entry.incarnation != uid:
+                self._invalidate_ready_worker(worker_key)
+                return None
+            current = deployment.metadata.annotations or {}
+            state = resources.lifecycle_from_annotations(current, now=now)
+            lifecycle = touch_worker_lifecycle(state, now=max(now, state.last_used_at))
+            annotations = resources.usage_annotations(lifecycle)
+            patch = self._resources.patch_deployment_annotations
+            if not patch(worker_id, annotations=annotations, request_timeout=remaining(), uid=uid):
+                return None
+            if entry is not None:
+                self._store_ready_worker(replace(entry, lifecycle=lifecycle))
+            return self._handle_from_deployment(deployment, now=now, annotations_override=current | annotations)
+        except Exception as exc:
+            logger.warning("Scratch worker %s touch failed (%s)", worker_log_id(worker_key), type(exc).__name__)
+            return None
+        finally:
+            lock.release()
 
     def get_worker(self, worker_key: str, *, now: float | None = None) -> WorkerHandle | None:
         """Read one in-scope Deployment for the requested worker key."""
