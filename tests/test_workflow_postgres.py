@@ -108,7 +108,7 @@ def test_generation_guard_is_readonly_and_rejects_future_schema(tmp_path: Path, 
 
 
 @pytest.mark.parametrize("pinned_open", [True, False], ids=["pinned", "unpinned"])
-@pytest.mark.parametrize("version", [1, 2, 4])
+@pytest.mark.parametrize("version", [1, 2, 3, 4])
 def test_workflow_store_upgrades_and_backfills_settlement_revision(
     tmp_path: Path,
     postgres_journal_url: str,
@@ -132,7 +132,9 @@ def test_workflow_store_upgrades_and_backfills_settlement_revision(
         nodes = sql.Identifier(target.schema, "workflow_nodes")
         raw.execute(sql.SQL("ALTER TABLE {} DROP COLUMN abandoned").format(nodes))
         if version < 4:
-            raw.execute(sql.SQL("ALTER TABLE {} DROP COLUMN settlement_revision, DROP COLUMN revision").format(runs))
+            raw.execute(sql.SQL("ALTER TABLE {} DROP COLUMN revision").format(runs))
+            if version < 3:
+                raw.execute(sql.SQL("ALTER TABLE {} DROP COLUMN settlement_revision").format(runs))
             raw.execute(sql.SQL("ALTER TABLE {} DROP COLUMN wire_digest, DROP COLUMN protected").format(nodes))
             raw.execute(sql.SQL("DROP TABLE {}").format(sql.Identifier(target.schema, "workflow_amendments")))
         if version == 1:

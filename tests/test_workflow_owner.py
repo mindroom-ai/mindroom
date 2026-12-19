@@ -608,6 +608,9 @@ async def test_amendment_admission_deduplicates_a_path_and_overtakes_on_report(s
         await stack.call("workflow_write", action="steer", run_id=stack.run_id, message="too late")
     await stack.end_attempt(ScriptRunState.FAILED)
     assert (await _ended_job(stack, first["job_id"])).status == "failed"
+    with pytest.raises(CallFailed, match="no longer accepting live controls"):
+        await stack.call("workflow_write", **send, call_id="after-end")
+    assert json.loads(await stack.call("workflow_write", **send, call_id=winner))["status"] == "overtaken"
 
 
 @pytest.mark.asyncio
@@ -691,7 +694,20 @@ async def reload_stack(tmp_path: Path, workflow_database: ResolvedStoreDatabase)
 
 
 @pytest.mark.asyncio
-async def test_candidate_must_validate_group_members_before_transfer(reload_stack: WorkflowStack) -> None:
+@pytest.mark.parametrize(
+    ("kind", "args", "meta"),
+    [
+        ("group", {"op": "parallel"}, {"members": [1]}),
+        ("tool", {"toolkit": "counter", "function": 1, "arguments": {}}, {}),
+    ],
+    ids=["group-members", "tool-envelope"],
+)
+async def test_candidate_must_validate_request_before_transfer(
+    reload_stack: WorkflowStack,
+    kind: str,
+    args: dict[str, object],
+    meta: dict[str, object],
+) -> None:
     """A malformed first new root group is not evidence of a successful replay."""
     stack = reload_stack
     attempt = stack.attempt
@@ -704,10 +720,10 @@ async def test_candidate_must_validate_group_members_before_transfer(reload_stac
     async with stack.http() as client:
         invalid = await client.post(
             "nodes",
-            json={"key": "@0", "kind": "group", "args": {"op": "parallel"}, "meta": {"members": [1]}},
+            json={"key": "@0", "kind": kind, "args": args, "meta": meta},
             headers={"X-Workflow-Continuation": f"v:{proposal['id']}"},
         )
-    assert (invalid.status_code, invalid.json()["detail"]["amendment"]) == (412, "rejected")
+    assert (invalid.status_code, invalid.json()["detail"]) == (412, {"amendment": "rejected"})
     await nodes.finish(stack.engine, attempt, result="original", error=None, continuation=original)
     assert (_run(stack).revision, _run(stack).result, stack.store.nodes(stack.run_id)) == (None, "original", [])
 

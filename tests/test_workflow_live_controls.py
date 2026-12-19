@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta, tzinfo
 from typing import TYPE_CHECKING
 
 import pytest
@@ -330,6 +330,14 @@ async def test_orphan_sleep_does_not_block_amendment_before_review(
     at_cut, release = tmp_path / "at-cut", tmp_path / "release"
     old_engine, poll_receipt = stack.engine, nodes.node_receipt
     polling, release_poll = asyncio.Event(), asyncio.Event()
+    timer_now = datetime.now(UTC)
+
+    class TimerClock(datetime):
+        @classmethod
+        def now(cls, tz: tzinfo | None = None) -> TimerClock:
+            return cls.fromtimestamp(timer_now.timestamp(), tz)
+
+    monkeypatch.setattr(nodes, "datetime", TimerClock)
 
     async def hold_old_sleep(
         engine: WorkflowEngine,
@@ -385,16 +393,15 @@ def main(args):
         assert orphan is not None
         assert not orphan.protected
         await stack.restart(kill=True)
+        timer_now = datetime.fromisoformat(orphan.links["wake_at"]) + timedelta(seconds=1)
         await stack.next_primary()
     finally:
         release_poll.set()
     await stack.until(at_cut.exists)
-    assert stack.counting_tool.calls == 2
-    assert stack.store.get_run(run_id).attempt == 2
-    deadline = datetime.fromisoformat(orphan.links["wake_at"])
-    await stack.until(lambda: datetime.now(UTC) >= deadline)
+    assert (stack.counting_tool.calls, stack.store.get_run(run_id).attempt) == (2, 2)
     saved = waiting("sleep")
     assert saved is not None
+    assert nodes.sleep_remaining(saved) < 0
     assert (saved.key, saved.attempt, saved.generation, saved.links) == (
         orphan.key,
         orphan.attempt,

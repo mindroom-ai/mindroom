@@ -76,6 +76,7 @@ from mindroom.workflow_runs.limits import (
 from mindroom.workflow_runs.models import (
     LIVE_NODE_STATES,
     NESTED_CALLER_OWNER_PREFIX,
+    SERVED_RUN_STATES,
     TERMINAL_RUN_STATES,
     Amendment,
     WorkflowNodeState,
@@ -857,6 +858,9 @@ async def _live_control(action: str, run_id: str, arguments: dict[str, Any]) -> 
         prior = await run_blocking_until_complete(engine.store.amendment, run_id, op_id)
         if prior is not None:
             return json.dumps({"run_id": run_id, **_amendment_receipt(prior)})
+        if run.state not in SERVED_RUN_STATES or run.finished_at is not None:
+            msg = "This workflow is no longer accepting live controls."
+            raise WorkflowRunStoreError(msg)
         if (detail := engine.live_control_refusal(run, recheck_membership=False)()) is not None:
             raise WorkflowRunStoreError(detail)
         reason = arguments["reason"].strip()
