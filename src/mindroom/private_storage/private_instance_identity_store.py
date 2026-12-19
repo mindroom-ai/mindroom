@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import stat
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, NoReturn, cast
@@ -266,7 +267,9 @@ def prepare_private_user_workspaces(base: Path, worker_key: str, visible_workspa
         if not _scope_has_exact_owner(base, scope, worker_key):
             return
         for workspace in missing:
-            prepare_workspace(base, relative_scope / workspace.parts[0], relative_scope / workspace)
+            # This is opportunistic; the mount planner still validates each existing source.
+            with suppress(OSError):
+                prepare_workspace(base, relative_scope / workspace.parts[0], relative_scope / workspace)
 
 
 def _scope_has_exact_owner(base: Path, scope: Path, worker_key: str) -> bool:

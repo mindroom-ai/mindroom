@@ -46,6 +46,7 @@ from mindroom.runtime_env_policy import (
 )
 from mindroom.tool_system.worker_routing import (
     WORKER_SHARED_CREDENTIALS_DIRNAME,
+    private_instance_scope_root_path,
     resolved_worker_key_scope,
     worker_log_id,
     written_by_other_workers,
@@ -92,6 +93,8 @@ from mindroom.workers.sandbox_mounts import sandbox_mount_dir_runtime_class_refu
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from kubernetes.client import V1PodTemplateSpec
+
     from mindroom.agent_policy import ResolvedAgentPolicy
     from mindroom.config.main import Config
     from mindroom.workers.models import WorkerLaunchConfig, WorkerStatus
@@ -103,7 +106,6 @@ __all__ = [
     "ANNOTATION_STATE_SUBPATH",
     "ANNOTATION_TEMPLATE_HASH",
     "ANNOTATION_WORKER_KEY",
-    "ANNOTATION_WORKSPACE_SOURCES_HASH",
     "ANNOTATION_WORKSPACE_TEMPLATE_HASH",
     "LABEL_WORKER_ID",
     "KubernetesDeployment",
@@ -148,7 +150,7 @@ _ANNOTATION_STATE_SCOPE_WORKER_KEY = "mindroom.ai/state-scope-worker-key"
 _ANNOTATION_RESOURCE_PROFILE = "mindroom.ai/resource-profile"
 _ANNOTATION_SANDBOX = "mindroom.ai/worker-sandbox"
 ANNOTATION_SANDBOX_AGENT_NAME = "mindroom.ai/sandbox-agent-name"
-ANNOTATION_WORKSPACE_SOURCES_HASH = "mindroom.ai/workspace-sources-hash"
+_ANNOTATION_WORKSPACE_SOURCES_HASH = "mindroom.ai/workspace-sources-hash"
 # The template hash this release wrote, so a template an older release rewrote after a downgrade reads as old.
 ANNOTATION_WORKSPACE_TEMPLATE_HASH = "mindroom.ai/workspace-template-hash"
 
@@ -251,6 +253,16 @@ class KubernetesDeployment(Protocol):
     def status(self) -> _KubernetesDeploymentStatus | None: ...  # noqa: D102
 
 
+class _KubernetesLiveDeploymentSpec(_KubernetesDeploymentSpec, Protocol):
+    @property
+    def template(self) -> V1PodTemplateSpec: ...
+
+
+class _KubernetesLiveDeployment(KubernetesDeployment, Protocol):
+    @property
+    def spec(self) -> _KubernetesLiveDeploymentSpec: ...
+
+
 @dataclass(slots=True)
 class _DeploymentMetadataSnapshot:
     name: str
@@ -295,7 +307,7 @@ class _KubernetesRawResponse(Protocol):
 
 
 class _AppsApiProtocol(Protocol):
-    def read_namespaced_deployment(self, name: str, namespace: str, **kwargs: object) -> KubernetesDeployment: ...
+    def read_namespaced_deployment(self, name: str, namespace: str, **kwargs: object) -> _KubernetesLiveDeployment: ...
 
     def create_namespaced_deployment(self, namespace: str, body: dict[str, object]) -> KubernetesDeployment: ...
 
@@ -499,7 +511,7 @@ def _template_hash(template: dict[str, object]) -> str:
 
 def _launch_drifted(annotations: Mapping[str, str], template_hash: str, sources_hash: str | None) -> bool:
     return annotations.get(ANNOTATION_TEMPLATE_HASH) != template_hash or (
-        sources_hash is not None and annotations.get(ANNOTATION_WORKSPACE_SOURCES_HASH) not in (None, sources_hash)
+        sources_hash is not None and annotations.get(_ANNOTATION_WORKSPACE_SOURCES_HASH) not in (None, sources_hash)
     )
 
 
@@ -806,7 +818,7 @@ class KubernetesResourceManager:
             raise WorkerBackendError(msg)
         return [_deployment_snapshot(item) for item in payload["items"]]
 
-    def read_deployment(self, name: str, *, request_timeout: float | None = None) -> KubernetesDeployment | None:
+    def read_deployment(self, name: str, *, request_timeout: float | None = None) -> _KubernetesLiveDeployment | None:
         """Read one Deployment, returning ``None`` for 404s."""
         try:
             return self._apps.read_namespaced_deployment(name, self.config.namespace, _request_timeout=request_timeout)
@@ -814,6 +826,45 @@ class KubernetesResourceManager:
             if exc.status == 404:
                 return None
             raise
+
+    def adopt_legacy_workspace_sources(self, deployment: _KubernetesLiveDeployment) -> None:
+        """Fingerprint an ordinary user Deployment's applied workspace sources before preparing any missing ones."""
+        # LEGACY_COMPAT: Adopt a user Deployment without a mount-source fingerprint.
+        # Legacy format: Deployment metadata records only the pod-template hash.
+        # Last legacy release: v2026.12.559 (pinned base); ordinary user workers now stamp sources too.
+        # Handling: Fingerprint live template mounts before preparation, even when the requested template differs.
+        # Coverage: tests/test_user_worker_workspace_mounts.py::test_kubernetes_manager_adopts_a_legacy_user_deployment.
+        annotations = deployment.metadata.annotations or {}
+        if _ANNOTATION_WORKSPACE_SOURCES_HASH in annotations or _ANNOTATION_SANDBOX in annotations:
+            return
+        scope_key = parse_state_scope_worker_key_annotation(annotations) or annotations.get(ANNOTATION_WORKER_KEY, "")
+        if resolved_worker_key_scope(scope_key) != "user":
+            return
+        pod_spec = deployment.spec.template.spec
+        if pod_spec is None:
+            return
+        runner = next((container for container in pod_spec.containers if container.name == _CONTAINER_NAME), None)
+        if runner is None:
+            return
+
+        scope = private_instance_scope_root_path(self.storage_root, scope_key).relative_to(self.storage_root)
+        sources: dict[str, int] = {}
+        for mount in runner.volume_mounts or ():
+            if mount.name != WORKER_STORAGE_VOLUME_NAME or not mount.sub_path:
+                continue
+            relative = Path(mount.sub_path)
+            if not relative.is_relative_to(scope) or len(relative.relative_to(scope).parts) < 2:
+                continue
+            try:
+                with open_directory_within_root(self.storage_root, relative) as directory:
+                    sources[mount.mount_path] = os.fstat(directory).st_ino
+            except OSError:
+                # Leave missing sources out so even a retry after preparation sees that the bind changed.
+                continue
+        self.patch_deployment_annotations(
+            deployment.metadata.name,
+            annotations={_ANNOTATION_WORKSPACE_SOURCES_HASH: stable_json_digest(sources)},
+        )
 
     def apply_service(self, worker_id: str, *, ssh: bool) -> None:
         """Create or patch a worker Service, with sshd's port only if marked."""
@@ -894,7 +945,7 @@ class KubernetesResourceManager:
             if recreate or _launch_drifted(
                 existing_annotations,
                 desired_annotations[ANNOTATION_TEMPLATE_HASH],
-                desired_annotations.get(ANNOTATION_WORKSPACE_SOURCES_HASH) if sandbox is None else None,
+                desired_annotations.get(_ANNOTATION_WORKSPACE_SOURCES_HASH) if sandbox is None else None,
             ):
                 self._recreate_deployment(worker_id, manifest, timeout_seconds=self.config.ready_timeout_seconds)
                 return True, ssh
@@ -1535,7 +1586,7 @@ class KubernetesResourceManager:
         desired_annotations = dict(annotations)
         desired_annotations[ANNOTATION_TEMPLATE_HASH] = _template_hash(template)
         if sandbox is None and resolved_worker_key_scope(state_scope_worker_key or worker_key) == "user":
-            desired_annotations[ANNOTATION_WORKSPACE_SOURCES_HASH] = stable_json_digest(
+            desired_annotations[_ANNOTATION_WORKSPACE_SOURCES_HASH] = stable_json_digest(
                 workspace_source_inodes(workspace_mounts),
             )
         desired_annotations[ANNOTATION_WORKSPACE_TEMPLATE_HASH] = desired_annotations[ANNOTATION_TEMPLATE_HASH]

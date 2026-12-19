@@ -37,7 +37,6 @@ from mindroom.workers.backends._dedicated_worker_common import (
     retire_pinned_worker,
     stable_json_digest,
     tailnet_ssh_marked,
-    workspace_source_inodes,
 )
 from mindroom.workers.backends._lifecycle import (
     WorkerLifecycleState,
@@ -400,22 +399,8 @@ class _KubernetesWorkerBackend:
             # kubelet resolves the read-only mirror subPath when the pod starts, so the
             # primary validates and creates the worker's credential directories first.
             get_runtime_credentials_manager(self.runtime_paths).for_worker(worker_key)
-            if (
-                existing is not None
-                and spec.sandbox is None
-                and resolved_worker_key_scope(spec.state_scope_worker_key or worker_key) == "user"
-                and resources.ANNOTATION_WORKSPACE_SOURCES_HASH not in (existing.metadata.annotations or {})
-            ):
-                # LEGACY_COMPAT: Adopt a user Deployment without a mount-source fingerprint.
-                # Legacy format: Deployment metadata records only the pod-template hash.
-                # Last legacy release: v2026.12.559 (pinned base); ordinary user workers now stamp sources too.
-                # Handling: Record the read-only plan before preparation so a retry cannot forget a missing source.
-                # Coverage: tests/test_user_worker_workspace_mounts.py::test_kubernetes_manager_adopts_a_legacy_user_deployment.
-                sources = workspace_source_inodes(self._plan_workspace_mounts(spec, launch, create_shared=False))
-                self._resources.patch_deployment_annotations(
-                    worker_id,
-                    annotations={resources.ANNOTATION_WORKSPACE_SOURCES_HASH: stable_json_digest(sources)},
-                )
+            if existing is not None and spec.sandbox is None:
+                self._resources.adopt_legacy_workspace_sources(existing)
             # kubelet creates missing subPath sources as root, so shared workspaces exist first;
             # the cache keeps these mounts to notice a workspace that appears after planning.
             workspace_mounts = self._plan_workspace_mounts(spec, launch, create_shared=True)

@@ -296,9 +296,8 @@ def plan_scoped_workspace_mounts(
     if create_shared:
         try:
             prepare_private_user_workspaces(storage_root, worker_key, workspaces)
-        except OSError as exc:
-            msg = f"Could not prepare private workspace mounts for {worker_log_id(worker_key)}"
-            raise WorkerBackendError(msg) from exc
+        except OSError:
+            logger.warning("Could not prepare private workspace mounts", worker=worker_log_id(worker_key))
     private_root = private_instances_root_path(storage_root)
     canonical_scope = private_instance_scope_root_path(storage_root, worker_key)
     pin_private_sources = resolved_worker_key_scope(worker_key) == "user"

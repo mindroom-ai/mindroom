@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import errno
+import os
 from contextlib import contextmanager
 from dataclasses import replace
 from functools import partial
@@ -22,8 +24,8 @@ from mindroom.tool_system.worker_routing import build_requester_execution_identi
 from mindroom.workers.backend import WorkerBackendError
 from mindroom.workers.backends._dedicated_worker_common import plan_scoped_workspace_mounts, stable_json_digest
 from mindroom.workers.backends.kubernetes_resources import (
+    _ANNOTATION_WORKSPACE_SOURCES_HASH,
     ANNOTATION_TEMPLATE_HASH,
-    ANNOTATION_WORKSPACE_SOURCES_HASH,
     ANNOTATION_WORKSPACE_TEMPLATE_HASH,
 )
 from mindroom.workers.models import WorkerSandboxConfig, WorkerSpec
@@ -146,7 +148,52 @@ def test_owner_backed_user_worker_survives_private_sibling_first_use(
     assert backend.ensure_worker(spec, now=40.0).startup_count == replacement.startup_count
 
 
-@pytest.mark.parametrize("source", ["unchanged", "missing", "missing-retry"])
+@pytest.mark.parametrize("backend_kind", ["docker", "kubernetes"])
+def test_uncreatable_private_workspace_does_not_block_a_sibling(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    owner_backed_siblings: tuple[RuntimePaths, Config, ResolvedAgentRuntime, ResolvedAgentRuntime],
+    backend_kind: str,
+) -> None:
+    """A workspace that cannot be prepared is omitted without blocking the other mounts."""
+    paths, _, parent, child = owner_backed_siblings
+    assert parent.execution.worker_key is not None
+    child_root = child.workspace.root
+    child_root.parent.mkdir(parents=True)
+    read_only_parent = child_root.parent.stat()
+    mkdir = os.mkdir
+
+    def refuse_child(path: str | Path, mode: int = 0o777, *, dir_fd: int | None = None) -> None:
+        if path == child_root.name and dir_fd is not None and os.path.samestat(os.fstat(dir_fd), read_only_parent):
+            raise OSError(errno.EROFS, "Read-only file system", path)
+        mkdir(path, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "mkdir", refuse_child)
+    spec = WorkerSpec(parent.execution.worker_key)
+    parent_target = f"/app/worker/{parent.workspace.root.relative_to(paths.storage_root).as_posix()}"
+    child_target = f"/app/worker/{child_root.relative_to(paths.storage_root).as_posix()}"
+    if backend_kind == "docker":
+        backend, docker, _ = _docker_backend(
+            monkeypatch,
+            tmp_path,
+            config_text=_CONFIG,
+            runtime_paths=paths,
+            storage_root=paths.storage_root,
+        )
+        assert backend.ensure_worker(spec, now=10.0).status == "ready"
+        volumes = docker.containers.run_calls[0]["volumes"]
+        assert f"{parent.workspace.root}:{parent_target}:rw" in volumes
+        assert all(child_target not in mount for mount in volumes)
+    else:
+        backend, kube, _ = _kubernetes_backend(runtime_paths=paths)
+        assert backend.ensure_worker(spec, now=10.0).status == "ready"
+        mounts = _storage_mounts(kube.created_bodies[0])
+        assert parent_target in mounts
+        assert child_target not in mounts
+    assert not child_root.exists()
+
+
+@pytest.mark.parametrize("source", ["unchanged", "missing", "missing-retry", "changed-root-revert"])
 def test_kubernetes_manager_adopts_a_legacy_user_deployment(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -164,15 +211,18 @@ def test_kubernetes_manager_adopts_a_legacy_user_deployment(
     legacy_hash = stable_json_digest(body["spec"]["template"])
     annotations = kube.deployments[first.worker_id].metadata.annotations
     annotations[ANNOTATION_TEMPLATE_HASH] = annotations[ANNOTATION_WORKSPACE_TEMPLATE_HASH] = legacy_hash
-    annotations.pop(ANNOTATION_WORKSPACE_SOURCES_HASH, None)
+    annotations.pop(_ANNOTATION_WORKSPACE_SOURCES_HASH, None)
     old_manager.shutdown()
-    missing = source != "unchanged"
+    missing = source in {"missing", "missing-retry"}
     if missing:
         child.workspace.root.rename(tmp_path / "moved")
 
+    changed_root = source == "changed-root-revert"
+    if changed_root:
+        paths.config_path.write_text(_CONFIG.replace("data/workspace", "changed/workspace"), encoding="utf-8")
     new_manager, _, _ = _kubernetes_backend(runtime_paths=paths)
     _wire_fake_apis(new_manager, kube, core)
-    if source == "missing-retry":
+    if source in {"missing-retry", "changed-root-revert"}:
 
         def fail_delete(*_args: object, **_kwargs: object) -> None:
             raise _FakeApiError(503)
@@ -181,7 +231,10 @@ def test_kubernetes_manager_adopts_a_legacy_user_deployment(
             patch.setattr(kube, "delete_namespaced_deployment", fail_delete)
             with pytest.raises(WorkerBackendError, match="503"):
                 new_manager.ensure_worker(spec, now=15.0)
-        assert child.workspace.root.is_dir(), "the pathname already exists when a new manager retries"
+        if changed_root:
+            paths.config_path.write_text(_CONFIG, encoding="utf-8")
+        else:
+            assert child.workspace.root.is_dir(), "the pathname already exists when a new manager retries"
         new_manager.shutdown()
         new_manager, _, _ = _kubernetes_backend(runtime_paths=paths)
         _wire_fake_apis(new_manager, kube, core)
@@ -192,7 +245,7 @@ def test_kubernetes_manager_adopts_a_legacy_user_deployment(
     assert kube.deleted_names == ([first.worker_id] if missing else [])
     actual = kube.deployments[first.worker_id].metadata.annotations
     assert actual[ANNOTATION_TEMPLATE_HASH] == actual[ANNOTATION_WORKSPACE_TEMPLATE_HASH] == legacy_hash
-    assert ANNOTATION_WORKSPACE_SOURCES_HASH in actual
+    assert _ANNOTATION_WORKSPACE_SOURCES_HASH in actual
 
 
 @pytest.mark.parametrize("first", ["mount", "workspace-activation", "state-activation", "raced-activation"])
