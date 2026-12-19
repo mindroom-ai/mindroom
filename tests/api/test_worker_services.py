@@ -50,11 +50,17 @@ from mindroom.previews import listeners
 from mindroom.previews.listeners import group_sockets
 from mindroom.tool_system import sandbox_proxy
 from mindroom.tool_system.plugins import PLUGIN_NAME_SCOPE_KEY
-from mindroom.tool_system.worker_routing import ToolExecutionIdentity, resolve_worker_target, subagent_worker_key
+from mindroom.tool_system.worker_routing import (
+    ToolExecutionIdentity,
+    resolve_worker_target,
+    subagent_worker_key,
+    thread_worker_key,
+)
 from mindroom.workers.in_flight import touch_workers_in_flight
 from mindroom.workers.models import WorkerHandle, WorkerSpec
 from mindroom.workers.placements import DedicatedWorkerPlacement, dedicated_worker_placement
 from mindroom.workers.protocol import WORKER_PROTOCOL_VERSION
+from mindroom.workers.runtime import idle_worker_cleanup_owner
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.process_helpers import linux_pid_is_running, with_sigterm_wait
 from tests.runtime_fixture_helpers import bind_runtime_paths, make_conversation_reader_mock, make_relation_lookup
@@ -68,7 +74,6 @@ if TYPE_CHECKING:
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
 pytestmark = [
-    pytest.mark.skipif(sys.platform != "linux", reason="Services run in their own process groups."),
     # The runner serves WebSockets with uvicorn's default implementation, the deprecated websockets.legacy one.
     pytest.mark.filterwarnings(r"ignore:websockets\.legacy is deprecated.*:DeprecationWarning:websockets\.legacy"),
     pytest.mark.filterwarnings(
@@ -150,12 +155,15 @@ def _config(plugin_root: Path, paths: RuntimePaths) -> Config:
     return bind_runtime_paths(Config(agents={"coder": agent}, plugins=[str(plugin_root)]), paths)
 
 
-def _demo_primary(tmp_path: Path, backend: str) -> tuple[RuntimePaths, Config]:
+def _demo_primary(tmp_path: Path, backend: str, *, cleanup: bool = False) -> tuple[RuntimePaths, Config]:
     """Return a primary's paths on ``backend`` and its published config, which loads an empty plugin ``demo``."""
     paths = resolve_runtime_paths(
         config_path=tmp_path / "config.yaml",
         storage_path=tmp_path,
-        process_env={"MINDROOM_WORKER_BACKEND": backend},
+        process_env={
+            "MINDROOM_WORKER_BACKEND": backend,
+            "MINDROOM_WORKER_CLEANUP_INTERVAL_SECONDS": "60" if cleanup else "0",
+        },
     )
     plugin_root = tmp_path / "plugins" / "demo"
     plugin_root.mkdir(parents=True)
@@ -904,6 +912,48 @@ async def test_a_plugin_load_stops_a_service_in_the_worker_it_started_in(
     subagent_key = subagent_worker_key(_WORKER_KEY, subagent)
     root = f"http://{abs(hash(subagent_key))}.workers/api/sandbox-runner/plugin-services"
     assert workers.touched == [subagent_key]
+    assert sent == [("POST", f"{root}/demo/hello"), ("DELETE", f"{root}/demo/hello")]
+
+
+@pytest.mark.asyncio
+async def test_a_stored_thread_target_relays_to_and_stops_the_worker_it_started(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Start with config, then relay without config and stop after the opt-in is disabled."""
+    paths, config = _demo_primary(tmp_path, "docker", cleanup=True)
+    config.agents["coder"].thread_workers = True
+    context = build_plugin_context("demo", config, paths, lambda: config)
+    target = make_test_tool_runtime_context(
+        agent_name="coder",
+        target=MessageTarget.resolve("!room:localhost", None, "$thread", thread_start_root_event_id="$thread"),
+        requester_id="@alice:localhost",
+        client=AsyncMock(),
+        config=config,
+        runtime_paths=paths,
+        relations=make_relation_lookup(),
+        conversation_reader=make_conversation_reader_mock(),
+        turn_id="$thread",
+    ).resolve_worker_target()
+    workers = _AnyWorkers()
+    monkeypatch.setattr(sandbox_proxy, "lease_primary_worker_manager", lambda *_a, **_k: nullcontext(workers))
+    sent: list[tuple[str, str]] = []
+
+    async def send(method: str, endpoint: object, path: str, _body: object) -> bytes:
+        sent.append((method, f"{endpoint.root}/{path}"))  # type: ignore[attr-defined]
+        return b'{"state": "running", "port": 1, "exit_code": null}'
+
+    monkeypatch.setattr(plugin_worker_services, "_send", send)
+    with idle_worker_cleanup_owner():
+        await ensure_worker_service(context, _SERVICE, target)
+    loaded = load_worker_target(json.loads(json.dumps(dump_worker_target(target))))
+    config.agents["coder"].thread_workers = False
+    await open_worker_relay(paths, loaded, "demo")
+    await stop_worker_service(context, _SERVICE, loaded)
+
+    key = thread_worker_key(_WORKER_KEY, "!room:localhost", "$thread")
+    root = f"http://{abs(hash(key))}.workers/api/sandbox-runner/plugin-services"
+    assert workers.touched == [key, key]
     assert sent == [("POST", f"{root}/demo/hello"), ("DELETE", f"{root}/demo/hello")]
 
 

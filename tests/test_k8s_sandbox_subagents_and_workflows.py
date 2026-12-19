@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import threading
 from contextlib import AsyncExitStack, nullcontext
 from dataclasses import asdict, replace
@@ -25,11 +26,14 @@ from mindroom.agent_loop.tools import PreparedTools
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.agents import create_agent
 from mindroom.api.sandbox_runner_app import app as sandbox_runner_app
+from mindroom.approval.response import identify_approval_tools, plan_approval_calls
 from mindroom.config.agent import AgentConfig
+from mindroom.config.approval import ToolApprovalConfig
 from mindroom.config.knowledge import KnowledgeBaseConfig
 from mindroom.config.main import Config
 from mindroom.config.memory import MemoryConfig
 from mindroom.config.models import BackgroundToolJobsConfig, DefaultsConfig, ModelConfig, ToolConfigEntry
+from mindroom.config.worker_backend import WorkerBackendError
 from mindroom.constants import RuntimePaths, resolve_runtime_paths, write_startup_manifest
 from mindroom.custom_tools.delegate import DelegateTools
 from mindroom.delegation import execution as delegation_execution
@@ -38,13 +42,14 @@ from mindroom.delegation import workers as delegation_workers
 from mindroom.delegation.background import delegation_child
 from mindroom.delegation.continuation import continued_subagent_job
 from mindroom.delegation.lifecycle import (
+    NodeAdmissionRefusal,
     child_run_context,
     finish_child_turn,
     prepare_child_turn,
     reserve_child_turn,
     start_child_turn,
 )
-from mindroom.delegation.state import DelegationChild, SubagentPersona, child_execution_identity
+from mindroom.delegation.state import DelegationChild, DelegationState, SubagentPersona, child_execution_identity
 from mindroom.delegation.targets import DelegationTarget, resolve_delegation_target, resolve_fresh_target
 from mindroom.delegation.workers import (
     _SandboxedSubagentUnavailableError,
@@ -57,8 +62,10 @@ from mindroom.history.types import HistoryScope
 from mindroom.llm.messages import system_text
 from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
 from mindroom.orchestration.tool_job_runtime import ToolJobRuntimeCoordinator
-from mindroom.response_turn import ResponseTurnContext
+from mindroom.response_turn import CompletedApprovalRun, PausedAttempt, ResponseTurnContext
 from mindroom.run_storage import RunStorage
+from mindroom.script_runs.models import ScriptRunState
+from mindroom.script_runs.reasons import WORKER_CONFIGURATION_CHANGED
 from mindroom.session_storage.types import ConversationSession
 from mindroom.tool_jobs.execution import agent_tool_middleware, offered_definitions, wait_mode
 from mindroom.tool_jobs.resources import execution_resources
@@ -93,7 +100,6 @@ from mindroom.tool_system.worker_routing import (
     worker_root_path,
 )
 from mindroom.turn_model import TurnModel
-from mindroom.workers.backend import WorkerBackendError
 from mindroom.workers.backends.docker import _DockerWorkerBackend
 from mindroom.workers.backends.local import _LocalWorkerBackend
 from mindroom.workers.backends.static_runner import StaticSandboxRunnerBackend
@@ -105,22 +111,29 @@ from mindroom.workers.runtime import idle_worker_cleanup_owner
 from mindroom.workers.sandbox_mounts import resolve_worker_sandbox_mount
 from mindroom.workflow_runs import agent_nodes
 from mindroom.workflow_runs import engine as engine_module
-from mindroom.workflow_runs.models import WorkflowRunState
-from mindroom.workflow_runs.peers import NodeRef, PeerUnreachableError, send
-from mindroom.workflow_runs.store import SupersededAttemptError
+from mindroom.workflow_runs.models import NodeReceipt, WorkflowNode, WorkflowNodeState, WorkflowRunState
+from mindroom.workflow_runs.peers import NodeRef, PeerUnreachableError, list_peers, send
+from mindroom.workflow_runs.replay import node_digest, result_digest
+from mindroom.workflow_runs.store import SupersededAttemptError, WorkflowRunStoreError
 from tests.access_schema_support import with_responder_access
 from tests.delegation_helpers import (
     ScriptedAgents,
     _delegate_runtime_context,
+    _saved_approval_calls,
+    approval_executor,
     default_delegation_executor,
     direct_failure_text,
+    respond,
+    resume,
+    stored_run,
 )
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
+from tests.identity_helpers import entity_ids
 from tests.runtime_fixture_helpers import bind_runtime_paths
 from tests.test_kubernetes_worker_backend import _backend, _named_backend, _named_spec
 from tests.test_kubernetes_worker_backend import _spec as _k8s_spec
-from tests.tool_job_helpers import tool_job_journal
-from tests.workflow_helpers import NodeFailed, workflow_stack
+from tests.tool_job_helpers import tool_job_journal, wait_for_status
+from tests.workflow_helpers import NodeFailed, tool_args, workflow_stack
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterator, Mapping
@@ -138,6 +151,7 @@ _K8S_ENV = {
     "MINDROOM_KUBERNETES_STORAGE_PVC_NAME": "mindroom-storage",
     "MINDROOM_KUBERNETES_NAMED_WORKERS_MAX": "4",
 }
+_SCRATCH_ENV = {**_K8S_ENV, "MINDROOM_KUBERNETES_SCRATCH_WORKER_URL_TEMPLATE": "https://{worker}.example.org"}
 _DOCKER_ENV = {
     "MINDROOM_WORKER_BACKEND": "docker",
     "MINDROOM_WORKER_CLEANUP_INTERVAL_SECONDS": "60",
@@ -992,7 +1006,7 @@ def test_sandbox_create_agent_uses_allowlist_prompt_and_strips_ambient_context(
     )
     assert disabled_build.tool_jobs is None
     assert build.surface.cli_shell is False
-    assert build.surface.named_workers is False
+    assert build.surface.named_worker_mode is None
     assert build.surface.deferred == ()
     assert build.surface.skill_toolkit is None
     assert build.surface.knowledge_sources == ()
@@ -1345,11 +1359,12 @@ def test_workflow_sdk_agent_options_preserve_digests_and_forward_contradictions(
     }
 
 
-def _enable_sandbox_on_stack(stack: WorkflowStack, *, user_scope: bool = False) -> None:
+def _enable_sandbox_on_stack(stack: WorkflowStack, *, user_scope: bool = False, scratch: bool = False) -> None:
     """Configure workflow stack's watcher agent for Kubernetes sandboxed subagents."""
+    env = {key: value for key, value in stack.context.runtime_paths.process_env.items() if key not in _SCRATCH_ENV}
     new_paths = replace(
         stack.context.runtime_paths,
-        process_env={**stack.context.runtime_paths.process_env, **_K8S_ENV},
+        process_env={**env, **(_SCRATCH_ENV if scratch else _K8S_ENV)},
     )
     watcher = AgentConfig.model_validate(
         {
@@ -1358,7 +1373,7 @@ def _enable_sandbox_on_stack(stack: WorkflowStack, *, user_scope: bool = False) 
             "delegate_to": ["watcher"],
             "worker_scope": "user" if user_scope else "user_agent",
             "tools": ["counter", "shell", "filesystem", "workflow"],
-            "worker_tools": ["shell", "filesystem"],
+            "worker_tools": [] if scratch else ["shell", "filesystem"],
         },
     )
     agents = {**stack.context.config.agents, "watcher": watcher}
@@ -1366,11 +1381,102 @@ def _enable_sandbox_on_stack(stack: WorkflowStack, *, user_scope: bool = False) 
         agents["other"] = AgentConfig(display_name="Other", worker_scope="user")
         (agent_workspace_root_path(new_paths.storage_root, "other") / "repo").mkdir(parents=True)
     new_cfg = bind_runtime_paths(stack.context.config.model_copy(update={"agents": agents}), new_paths)
-    stack.context = replace(stack.context, config=new_cfg, runtime_paths=new_paths)
-    stack.runtime_paths = new_paths
+    stack.context = stack.resolver.context = replace(
+        stack.context,
+        config=new_cfg,
+        runtime_paths=new_paths,
+        plugins=config_plugins(new_cfg, new_paths),
+    )
+    stack.runtime_paths = stack.engine.runtime_paths = new_paths
     stack.engine.agents = lambda: agent_nodes.AgentRuntime(stack.jobs, new_cfg, new_paths)
     ws = agent_workspace_root_path(new_paths.storage_root, "watcher")
     (ws / "repo").mkdir(parents=True, exist_ok=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("explicit", [False, True], ids=["automatic", "explicit"])
+async def test_workflow_delegate_gate_retains_scratch_on_retry(  # noqa: PLR0915 - full retry, replay, and edit flow
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    explicit: bool,
+) -> None:
+    """An unchanged delegate call still needs scratch approval on automatic retries and explicit reruns."""
+    with workflow_stack(tmp_path, extra_tools=("workflow",), require_approval=()) as stack:
+        _enable_sandbox_on_stack(stack, scratch=True)
+        stack.context.config.tool_approval = ToolApprovalConfig.model_validate(
+            {
+                "default": "auto_approve",
+                "rules": [{"match": "run_subagent", "arguments": {"sandbox": True}, "action": "require_approval"}],
+            },
+        )
+        await stack.open_jobs()
+        stack.script_agents(monkeypatch)
+        first_turns = [answer("first-ok")] if explicit else []
+        model = stack.child_script(*first_turns, answer("child-ok"), answer("edited-ok"))
+        gate = stack.resolver.hold_approvals = asyncio.Event()
+        args = {"task": "Check the draft.", "dedicated_worker": True}
+        meta = {"name": "reviewer"}
+        qualified = tool_args("delegate", "run_subagent", **args)
+        bare = tool_args(None, "run_subagent", **args)
+        run = await stack.start("def main(args): return None")
+        try:
+            original = await stack.submit("@0", "tool", qualified, meta)
+            await stack.until(lambda: len(stack.resolver.asks) == 1)
+            [first] = stack.status(stack.run_id)[1]
+
+            if explicit:
+                gate.set()
+                assert (await stack.settled(original)).result == "first-ok"
+                assert delegation_child(stack.node_job("@0")).worker_sandbox == WorkerSandboxConfig()
+                gate.clear()
+                await stack.finish_attempt(error="rerun for the test")
+                await stack.call("workflow_write", action="resume", run_id=stack.run_id, rerun=[f"n{first.seq}"])
+                await stack.until(lambda: stack.store.get_run(stack.run_id).state is WorkflowRunState.RUNNING)
+                [marked] = stack.status(stack.run_id)[1]
+                assert (marked.digest, marked.generation) == ("", first.generation)
+            else:
+                await stack.scripts.end(
+                    stack.attempt.run_id,
+                    ScriptRunState.INTERRUPTED,
+                    reason=WORKER_CONFIGURATION_CHANGED,
+                )
+                assert (await stack.engine.settle(run, replay=True)).state is WorkflowRunState.STARTING
+                assert await stack.maintain() == [stack.run_id]
+
+            retry = await stack.submit("@0", "tool", bare, meta)
+            assert not retry.cached
+            prior_calls = len(first_turns)
+            await stack.until(lambda: len(stack.resolver.asks) == 2 or len(model.requests) > prior_calls)
+            assert len(model.requests) == prior_calls, "retry started an ordinary child without its scratch approval"
+            [waiting] = stack.status(stack.run_id)[1]
+            assert (waiting.state, waiting.waiting_on, waiting.handle) == (WorkflowNodeState.WAITING, "approval", None)
+            assert waiting.generation == first.generation + 1
+            assert (waiting.request, waiting.digest, waiting.request["sandbox"]) == (first.request, first.digest, True)
+            sender = NodeRef("script", 1, "script")
+            with pytest.raises(PeerUnreachableError, match="'reviewer' is sandboxed"):
+                send(stack.store, stack.run_id, op_id="direct", sender=sender, to="reviewer", text="hi")
+            assert send(stack.store, stack.run_id, op_id="all", sender=sender, to="*", text="hi all")["delivered"] == 0
+
+            gate.set()
+            assert (await stack.settled(retry)).result == "child-ok"
+            assert delegation_child(stack.node_job("@0")).worker_sandbox == WorkerSandboxConfig()
+            await stack.finish_attempt(error="resume for the test")
+            await stack.resume(stack.run_id)
+            replay = await stack.submit("@0", "tool", bare, meta)
+            assert (replay.cached, replay.result, len(model.requests)) == (True, "child-ok", prior_calls + 1)
+            assert len(stack.resolver.asks) == 2
+
+            await stack.finish_attempt(error="edit for the test")
+            await stack.resume(stack.run_id, source="# edited", rerun=[f"n{first.seq}"])
+            edited = tool_args("delegate", "run_subagent", **{**args, "task": "Check the edit."})
+            assert await stack.result("@0", "tool", edited, meta) == "edited-ok"
+            [changed] = stack.status(stack.run_id)[1]
+            assert changed.digest == node_digest("tool", edited)
+            assert changed.request["prompt"] == "Check the edit."
+            assert delegation_child(stack.node_job("@0")).worker_sandbox == WorkerSandboxConfig()
+        finally:
+            gate.set()
+            await stack.close()
 
 
 @pytest.mark.asyncio
@@ -1396,6 +1502,211 @@ async def test_workflow_refuses_sandbox_dispatch_with_dedicated_worker_false(tmp
             assert not stack.jobs.retained_jobs()
         finally:
             await stack.close()
+
+
+async def _assert_failed_session_is_unregistered(stack: WorkflowStack) -> None:
+    refused = stack.store.get_node(stack.run_id, "@1")
+    assert refused is not None
+    assert refused.state is WorkflowNodeState.FAILED
+    turn = {"session": "@1", "turn": 1, "message": "Check again"}
+    with pytest.raises(WorkflowRunStoreError, match="did not register"):
+        await stack.submit("@2", "turn", turn)
+    sender = NodeRef("script", 1, "script")
+    with pytest.raises(PeerUnreachableError, match="will not read this"):
+        send(stack.store, stack.run_id, op_id="direct", sender=sender, to="reviewer", text="hi")
+    assert send(stack.store, stack.run_id, op_id="all", sender=sender, to="*", text="hi")["delivered"] == 0
+    assert list_peers(stack.store, stack.run_id)[1]["status"] == "failed"
+    assert stack.store.get_node(stack.run_id, refused.key) == refused
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scratch", [False, True], ids=["ordinary-replay", "scratch-refusal"])
+async def test_workflow_dedicated_placement_preserves_replay_or_refuses_false(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    scratch: bool,
+) -> None:
+    """The same SDK selectors preserve ordinary replay lineage but cannot opt out of empty scratch."""
+    with workflow_stack(tmp_path, extra_tools=("workflow",), require_approval=()) as stack:
+        _enable_sandbox_on_stack(stack, scratch=scratch)
+        await stack.open_jobs()
+        try:
+            await stack.start()
+            stack.script_agents(monkeypatch)
+            stack.child_script(answer("child-ok"), answer("turn-ok"))
+            agent_args = {"prompt": "Check the draft", "dedicated_worker": True}
+            session_args = {"name": "reviewer", "dedicated_worker": True}
+            if scratch:
+                for key, kind, args in (("@0", "agent", agent_args), ("@1", "session", session_args)):
+                    with pytest.raises(NodeFailed, match="Off-cluster workers require empty scratch"):
+                        await stack.result(key, kind, {**args, "sandbox": False})
+                await _assert_failed_session_is_unregistered(stack)
+                assert not stack.jobs.retained_jobs()
+                await stack.result("@2", "session", session_args)
+                session = stack.store.get_node(stack.run_id, "@2")
+                assert session is not None
+                assert session.request["sandbox"] is True
+                await stack.finish_attempt(error="resume for the test")
+                await stack.resume(stack.run_id)
+                assert (await stack.submit("@2", "session", session_args)).cached
+            else:
+                assert await stack.result("@0", "agent", agent_args) == "child-ok"
+                await stack.result("@1", "session", session_args)
+                turn_args = {"session": "@1", "turn": 1, "message": "Check again"}
+                assert await stack.result("@2", "turn", turn_args) == "turn-ok"
+                agent, session, turn = (stack.store.get_node(stack.run_id, key) for key in ("@0", "@1", "@2"))
+                assert agent is not None
+                assert session is not None
+                assert turn is not None
+                assert agent.digest == node_digest("agent", agent_args)
+                assert session.digest == node_digest("session", session_args)
+                assert turn.digest == result_digest(
+                    {"kind": "turn", "args": turn_args, "lineage": [(session.digest, 1)]},
+                )
+                await stack.finish_attempt(error="replay with explicit sandbox=false")
+                await stack.resume(stack.run_id)
+                replayed = [
+                    await stack.submit("@0", "agent", {**agent_args, "sandbox": False}),
+                    await stack.submit("@1", "session", {**session_args, "sandbox": False}),
+                    await stack.submit("@2", "turn", turn_args),
+                ]
+                assert [entry.cached for entry in replayed] == [True, True, True]
+                with pytest.raises(NodeFailed, match="mount_dir always runs in sandbox mode"):
+                    await stack.result("@3", "agent", {**agent_args, "sandbox": False, "mount_dir": "repo"})
+        finally:
+            await stack.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry", ["agent", "session", "qualified-delegate", "bare-delegate"])
+async def test_ordinary_workflow_replay_does_not_infer_sandbox_from_saved_request(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    entry: str,
+) -> None:
+    """An unchanged call reuses its result; dropping sandbox creates a new ordinary child."""
+    with workflow_stack(tmp_path, extra_tools=("workflow",), require_approval=()) as stack:
+        _enable_sandbox_on_stack(stack)
+        await stack.open_jobs()
+        try:
+            stack.script_agents(monkeypatch)
+            model = stack.child_script(answer("sandboxed"), answer("ordinary"))
+            await stack.start()
+
+            async def submit(sandbox: bool) -> NodeReceipt:
+                opts = {"dedicated_worker": True, **({"sandbox": True} if sandbox else {})}
+                if entry == "session":
+                    await stack.result("@0", "session", {"name": "reviewer", **opts})
+                    turn = {"session": "@0", "turn": 1, "message": "Check the draft."}
+                    return await stack.settled(await stack.submit("@1", "turn", turn))
+                if entry == "agent":
+                    receipt = await stack.submit("@0", "agent", {"prompt": "Check the draft.", **opts})
+                    return await stack.settled(receipt)
+                tool = tool_args(
+                    "delegate" if entry == "qualified-delegate" else None,
+                    "run_subagent",
+                    task="Check the draft.",
+                    **opts,
+                )
+                return await stack.settled(await stack.submit("@0", "tool", tool))
+
+            key = "@1" if entry == "session" else "@0"
+            assert (await submit(True)).result == "sandboxed"
+            assert delegation_child(stack.node_job(key)).worker_sandbox == WorkerSandboxConfig()
+            await stack.finish_attempt(error="resume unchanged")
+            await stack.resume(stack.run_id)
+            assert (await submit(True)).cached
+            await stack.finish_attempt(error="resume with changed options")
+            await stack.resume(stack.run_id)
+            changed = await submit(False)
+            assert (changed.cached, changed.result, len(model.requests)) == (False, "ordinary", 2)
+            assert delegation_child(stack.node_job(key)).worker_sandbox is None
+        finally:
+            await stack.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scratch", [False, True], ids=["to-scratch", "to-ordinary"])
+@pytest.mark.parametrize("entry", ["live", "manual", "recover"])
+async def test_workflow_refuses_scratch_mode_drift(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    scratch: bool,
+    entry: str,
+) -> None:
+    """Drift cannot rerun completed effects or continue retained jobs ahead of script recovery."""
+    with workflow_stack(tmp_path, extra_tools=("workflow",), require_approval=()) as stack:
+        _enable_sandbox_on_stack(stack, scratch=scratch)
+        stack.continues = lambda job: job.kind == "delegation"
+        await stack.open_jobs()
+        try:
+            await stack.start()
+            call = tool_args("counter", "append", line="completed once")
+            await stack.result("@0", "tool", call)
+            completed = stack.store.get_node(stack.run_id, "@0")
+            assert completed is not None
+            message = "scratch worker mode changed.*new workflow run"
+            if entry == "manual":
+                await stack.finish_attempt(error="resume explicitly")
+                before = stack.status(stack.run_id)
+                _enable_sandbox_on_stack(stack, scratch=not scratch)
+                with pytest.raises(WorkflowRunStoreError, match=message):
+                    await stack.resume(stack.run_id, rerun=[f"n{completed.seq}"])
+                assert stack.status(stack.run_id) == before
+            elif entry == "live":
+                before = stack.status(stack.run_id)
+                _enable_sandbox_on_stack(stack, scratch=not scratch)
+                with pytest.raises(WorkflowRunStoreError, match=message):
+                    await stack.submit("@1", "tool", call)
+                assert stack.status(stack.run_id) == before
+            else:
+                stack.script_agents(monkeypatch)
+                hanging = stack.child_script([Await(asyncio.Event().wait), *answer("never")])
+                await stack.submit("@1", "agent", {"prompt": "Check the draft."})
+                await stack.until(lambda: len(hanging.requests) == 1)
+                job_id = stack.node_job("@1").job_id
+                attempt = stack.attempt.run_id
+                await stack.restart()
+                _enable_sandbox_on_stack(stack, scratch=not scratch)
+                model = stack.child_script(answer("must not run"))
+                await stack.continue_agents()
+                await wait_for_status(stack.jobs, job_id, "interrupted")
+                assert not model.requests
+                assert await stack.recover() == []
+                ended = stack.store.get_run(stack.run_id)
+                assert ended.script_run_id == attempt
+                assert ended.error is not None
+                assert re.search(message, ended.error)
+            assert stack.counting_tool.lines == ["completed once"]
+            assert stack.store.get_node(stack.run_id, "@0") == completed
+        finally:
+            await stack.close()
+
+
+@pytest.mark.asyncio
+async def test_workflow_node_admission_fences_drifted_ancestor(tmp_path: Path) -> None:
+    """The retained job fence checks every owner, even if the job's own run matches the backend."""
+    with workflow_stack(tmp_path, extra_tools=("workflow",)) as stack:
+        _enable_sandbox_on_stack(stack)
+        outer = stack.reserve()
+        _enable_sandbox_on_stack(stack, scratch=True)
+        inner = stack.reserve(owner="nested:inner", parent_run_id=outer.run_id)
+        node = WorkflowNode(
+            run_id=inner.run_id,
+            key="@0",
+            kind="agent",
+            lane="",
+            idx=0,
+            digest="draft",
+            request={},
+            attempt=1,
+        )
+        try:
+            admission = await stack.engine.admit_node_turn(inner.run_id, node.key, 1, new_node=node)
+            assert isinstance(admission, NodeAdmissionRefusal)
+            assert "Start a new workflow run" in admission.reason
+        finally:
+            await stack.engine.close()
 
 
 @pytest.mark.asyncio
@@ -1955,6 +2266,8 @@ def _record_sandbox_proxy_requests(monkeypatch: pytest.MonkeyPatch) -> list[tupl
 
 async def _start_sandbox_child_job_coordinator(
     tmp_path: Path,
+    *,
+    scratch: bool,
 ) -> tuple[
     RuntimePaths,
     list[Config],
@@ -1963,8 +2276,11 @@ async def _start_sandbox_child_job_coordinator(
     DelegationChild,
     ToolExecutionIdentity,
 ]:
-    paths = _paths(tmp_path, _K8S_ENV)
+    paths = _paths(tmp_path, _SCRATCH_ENV if scratch else _K8S_ENV)
+    child_name = "helper"
     cfg = _config(paths, background_tool_jobs=BackgroundToolJobsConfig(enabled=True))
+    if scratch:
+        cfg.agents["leader"].worker_tools = cfg.agents[child_name].worker_tools = []
     config_box = [cfg]
     coordinator = ToolJobRuntimeCoordinator(
         runtime_paths=paths,
@@ -1978,7 +2294,7 @@ async def _start_sandbox_child_job_coordinator(
     caller_identity = replace(_identity("leader", session_id="parent-sess-1"), transport_agent_name="leader")
     child = prepare_child_turn(
         "leader",
-        "helper",
+        child_name,
         "Run sandboxed check",
         owner=caller_identity,
         config=cfg,
@@ -2003,19 +2319,23 @@ async def _start_sandbox_child_job_coordinator(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("scratch", [False, True], ids=["workspace-worker", "off-cluster-distinct-child"])
 async def test_sandbox_subagent_tool_jobs_enforces_live_revocation_inline(  # noqa: PLR0915 - reuse the same live sandbox across revocations
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    scratch: bool,
 ) -> None:
     """Standard sandboxed children retain JobActor authorization middleware while keeping all calls inline."""
     paths, config_box, coordinator, caller_identity, child, child_identity = await _start_sandbox_child_job_coordinator(
         tmp_path,
+        scratch=scratch,
     )
+    child_name = child_identity.agent_name
     cfg = config_box[0]
     sandbox = WorkerSandboxConfig()
     child_context = replace(
         _delegate_runtime_context(cfg, paths, execution_identity=child_identity),
-        agent_name="helper",
+        agent_name=child_name,
         transport_agent_name="leader",
         plugins=config_plugins(cfg, paths),
     )
@@ -2026,8 +2346,8 @@ async def test_sandbox_subagent_tool_jobs_enforces_live_revocation_inline(  # no
         "plugins": config_plugins(cfg, paths),
         "worker_sandbox": sandbox,
     }
-    child_build = create_agent("helper", cfg, paths, child_identity, delegation_depth=1, **build_kwargs)
-    depth0_build = create_agent("helper", cfg, paths, child_identity, delegation_depth=0, **build_kwargs)
+    child_build = create_agent(child_name, cfg, paths, child_identity, delegation_depth=1, **build_kwargs)
+    depth0_build = create_agent(child_name, cfg, paths, child_identity, delegation_depth=0, **build_kwargs)
     assert child_build.tool_jobs is not None
     assert child_build.tool_jobs.inline_only is True
     assert depth0_build.tool_jobs is not None
@@ -2076,10 +2396,25 @@ async def test_sandbox_subagent_tool_jobs_enforces_live_revocation_inline(  # no
                 assert isinstance(bad_wait.error, ValueError)
                 assert len(worker_requests) == 2
 
-                # Revoke shell from helper while leaving leader -> helper delegation authorized.
+                if scratch:
+                    # Change only the immediate caller's placement; the helper still has its shell and grant.
+                    routed_caller = cfg.model_copy(deep=True)
+                    routed_caller.agents[caller_identity.agent_name].worker_tools = ["shell"]
+                    config_box[0] = routed_caller
+                    revoked_caller = await run_tool_call(
+                        child_build.spec.functions["run_shell_command"],
+                        {"args": "echo caller-revoked"},
+                        replace(call_ctx, call_id="caller-revoked"),
+                        middleware=agent_tool_middleware(child_build),
+                    )
+                    assert isinstance(revoked_caller.error, JobAccessError)
+                    assert len(worker_requests) == 2
+
+                # Revoke shell without changing the placement or dedicated-worker grant.
                 revoked_cfg = cfg.model_copy(deep=True)
-                revoked_cfg.agents["helper"].tools = ["filesystem"]
-                revoked_cfg.agents["helper"].worker_tools = ["filesystem"]
+                revoked_cfg.agents[child_name].tools = ["filesystem"]
+                if not scratch:
+                    revoked_cfg.agents[child_name].worker_tools = ["filesystem"]
                 config_box[0] = revoked_cfg
 
                 refused = await run_tool_call(
@@ -2335,3 +2670,295 @@ def test_resolve_locked_worker_options_policy() -> None:
             sandbox_specified=True,
             scope="run",
         )
+
+
+@pytest.mark.asyncio
+async def test_off_cluster_dedicated_child_of_local_agent_has_only_sandbox_tools(tmp_path: Path) -> None:
+    """Admission and construction agree on explicit remote placement without changing the primary's worker_tools."""
+    paths = _paths(tmp_path, _SCRATCH_ENV)
+    cfg = _config(paths)
+    cfg.agents["leader"].worker_tools = []
+    cfg.defaults.allow_shell_without_worker = True
+    identity = _identity()
+    delegate = adapt_toolkit(
+        DelegateTools("leader", paths, cfg, tmp_path, identity, delegation_depth=0),
+        key="delegate",
+    )
+    function = next(fn for fn in delegate.functions if fn.name == "run_subagent")
+    description = function.parameters["properties"]["dedicated_worker"]["description"]
+    assert "empty Kubernetes scratch" in description
+    assert "Supply inputs explicitly" in description
+    assert "Mounts are unavailable" in description
+    # A checkpointed call skips provider decoding but must still refuse a malformed advertised selector.
+    resumed = await run_tool_call(
+        function,
+        {"task": "Check status", "dedicated_worker": "false"},
+        ToolCallContext(run_id="replay", session_id="parent", user_id=identity.requester_id),
+        middleware=(),
+    )
+    assert resumed.status == "failed"
+    assert "dedicated_worker must be a boolean or null" in resumed.failure_text
+    opts = {"dedicated_worker": True, "resource_profile": "large"}
+    assert parse_delegation_sandbox(opts, runtime_paths=paths) == (True, "large", WorkerSandboxConfig())
+    for denied in ({"sandbox": False}, {"mount_dir": "repo"}):
+        assert isinstance(parse_delegation_sandbox({**opts, **denied}, runtime_paths=paths), str)
+    assert (
+        _validate_sandbox_execution(
+            caller_name="leader",
+            child_name="leader",
+            config=cfg,
+            runtime_paths=paths,
+            execution_identity=identity,
+            sandbox=WorkerSandboxConfig(),
+            resource_profile="large",
+        )
+        is None
+    )
+    model = TurnModel("default", "default", None, False)
+    provider = ScriptedModel(answer("ok"))
+    plugins = config_plugins(cfg, paths)
+    primary = create_agent(
+        "leader",
+        cfg,
+        paths,
+        identity,
+        knowledge=None,
+        model=model,
+        provider=provider,
+        plugins=plugins,
+    )
+    worker_only = create_agent(
+        "helper",
+        cfg,
+        paths,
+        identity,
+        knowledge=None,
+        model=model,
+        provider=provider,
+        plugins=plugins,
+    )
+    assert "worker" in primary.spec.functions["run_shell_command"].parameters["properties"]
+    assert "run_shell_command" not in worker_only.spec.functions
+    build = create_agent(
+        "leader",
+        cfg,
+        paths,
+        identity,
+        knowledge=None,
+        model=model,
+        provider=provider,
+        plugins=plugins,
+        delegation_depth=1,
+        worker_sandbox=WorkerSandboxConfig(),
+    )
+    run = build.spec.functions["run_shell_command"]
+    assert "worker" not in run.parameters["properties"]
+    assert not {"run_unsandboxed_shell_command", "view_file", "run_subagent"} & set(build.spec.functions)
+    with pytest.raises(RuntimeError, match="requires an active sandbox placement"):
+        await run.entrypoint(args="pwd")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mount_dir", ["none", "null", None], ids=["none-string", "null-string", "json-null"])
+async def test_off_cluster_model_delegation_does_not_coerce_mount_requests_to_local(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mount_dir: str | None,
+) -> None:
+    """Only an actual JSON null leaves placement unspecified for a local child."""
+    paths = _paths(tmp_path, _SCRATCH_ENV)
+    cfg = _config(paths)
+    cfg.agents["leader"].worker_tools = []
+    cfg.defaults.allow_shell_without_worker = True
+    entity_ids(cfg, paths)
+    parent = ScriptedModel(
+        [calls(tool_call("run_subagent", "delegate", task="Check status", mount_dir=mount_dir)), answer("Done")],
+    )
+    child = ScriptedModel([answer("Child finished")])
+    parent_session = "parent"
+    ScriptedAgents({"leader": child}, by_session={parent_session: parent}).install(monkeypatch)
+
+    await respond("leader", "Delegate", config=cfg, runtime_paths=paths, identity=_identity(session_id=parent_session))
+
+    [result] = [message for message in parent.requests[-1].messages if message.role == "tool"]
+    if mount_dir is None:
+        assert len(child.requests) == 1
+        assert "Child finished" in str(result.content)
+    else:
+        assert not child.requests
+        assert "Off-cluster workers require empty scratch" in str(result.content)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("switch_backend", "placement", "refusal"),
+    [
+        pytest.param(False, {}, None, id="same-placement"),
+        pytest.param(True, {}, "no worker-routed sandbox tools", id="switch-to-pvc"),
+        pytest.param(True, {"sandbox": False}, "require empty scratch", id="contradictory-placement"),
+    ],
+)
+async def test_off_cluster_queued_sibling_keeps_its_sandbox_requirement(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    switch_backend: bool,
+    placement: dict[str, bool],
+    refusal: str | None,
+) -> None:
+    """A child approval cannot let its not-yet-admitted sibling lose the requested isolation on restart."""
+    paths = _paths(tmp_path, _SCRATCH_ENV)
+    cfg = _config(
+        paths,
+        background_tool_jobs=BackgroundToolJobsConfig(enabled=False),
+        tool_approval={"rules": [{"match": "run_shell_command", "action": "require_approval"}]},
+    )
+    for name in ("leader", "helper"):
+        cfg.agents[name].worker_tools = []
+    cfg.defaults.allow_shell_without_worker = True
+    entity_ids(cfg, paths)
+    identity = _identity()
+    parent = ScriptedModel(
+        [
+            calls(
+                tool_call("run_subagent", "first", agent_name="helper", task="Write a report"),
+                tool_call(
+                    "run_subagent",
+                    "second",
+                    agent_name="helper",
+                    task="Check status",
+                    dedicated_worker=True,
+                    **placement,
+                ),
+            ),
+            answer("Done"),
+        ],
+    )
+    child = ScriptedModel(
+        [
+            calls(tool_call("run_shell_command", "write", args="printf report")),
+            answer("Report done"),
+            answer("Scratch done"),
+        ],
+    )
+    ScriptedAgents({"leader": parent, "helper": child}).install(monkeypatch)
+
+    paused = await respond("leader", "Delegate", config=cfg, runtime_paths=paths, identity=identity)
+    assert isinstance(paused, PausedAttempt), [
+        message.content for message in parent.requests[-1].messages if message.role == "tool"
+    ]
+    record = stored_run("leader", paused.run_id, config=cfg, runtime_paths=paths, identity=identity)
+    state = DelegationState.from_metadata(record.metadata)
+    assert len(state.children) == len(child.requests) == 1
+    [card] = _saved_approval_calls(state)
+    assert card.tool_name == "run_shell_command"
+
+    next_paths = _paths(tmp_path, _K8S_ENV) if switch_backend else paths
+    next_cfg = bind_runtime_paths(cfg.model_copy(deep=True), next_paths)
+    result = await resume(
+        approval_executor(next_cfg, next_paths),
+        paused,
+        [card],
+        agent_name="leader",
+        identity=identity,
+        config=next_cfg,
+        runtime_paths=next_paths,
+        decisions={card.tool_call_id: True},
+    )
+    assert isinstance(result, CompletedApprovalRun)
+    assert any(message.role == "tool" and message.content == "report" for message in child.requests[1].messages)
+
+    [second] = [message for message in parent.requests[-1].messages if message.tool_call_id == "second"]
+    if refusal is not None:
+        assert len(child.requests) == 2
+        assert refusal in str(second.content)
+    else:
+        assert len(child.requests) == 3
+        assert "Scratch done" in str(second.content)
+        record = stored_run("leader", paused.run_id, config=next_cfg, runtime_paths=next_paths, identity=identity)
+        _, scratch = DelegationState.from_metadata(record.metadata).children
+        assert scratch.worker_sandbox == WorkerSandboxConfig()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("managed", [False, True], ids=["delegation-gate", "tool-policy-gate"])
+@pytest.mark.parametrize("switch_backend", [False, True], ids=["same-placement", "switch-to-pvc"])
+async def test_off_cluster_pending_delegation_approval_binds_placement(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    switch_backend: bool,
+    managed: bool,
+) -> None:
+    """A fresh child can run under the placement approved on its card, never a different one after restart."""
+    paths = _paths(tmp_path, _SCRATCH_ENV)
+    cfg = _config(
+        paths,
+        background_tool_jobs=BackgroundToolJobsConfig(enabled=managed),
+        tool_approval={
+            "rules": [{"match": "run_subagent", "arguments": {"sandbox": True}, "action": "require_approval"}],
+        },
+    )
+    for name in ("leader", "helper"):
+        cfg.agents[name].worker_tools = []
+    cfg.defaults.allow_shell_without_worker = True
+    entity_ids(cfg, paths)
+    identity = _identity()
+    parent = ScriptedModel(
+        [
+            calls(
+                tool_call("run_subagent", "delegate", agent_name="helper", task="Check status", dedicated_worker=True),
+            ),
+            answer("Done"),
+        ],
+    )
+    child = ScriptedModel([answer("Child finished")])
+    ScriptedAgents({"leader": parent, "helper": child}).install(monkeypatch)
+    paused = await respond("leader", "Delegate", config=cfg, runtime_paths=paths, identity=identity)
+    assert isinstance(paused, PausedAttempt)
+    record = stored_run("leader", paused.run_id, config=cfg, runtime_paths=paths, identity=identity)
+    assert bool(DelegationState.from_metadata(record.metadata).pending_tools) is not managed
+    plan = await plan_approval_calls(
+        identify_approval_tools(paused, default_agent_name="leader"),
+        config=cfg,
+        runtime_paths=paths,
+        requester_id=identity.requester_id or "",
+        toolkit_owners=paused.toolkit_owners,
+        room_id=identity.room_id,
+        thread_id=identity.thread_id,
+    )
+    next_paths = _paths(tmp_path, _K8S_ENV) if switch_backend else paths
+    next_cfg = bind_runtime_paths(cfg.model_copy(deep=True), next_paths)
+
+    async def approve() -> CompletedApprovalRun | PausedAttempt:
+        return await resume(
+            approval_executor(next_cfg, next_paths),
+            paused,
+            plan.calls,
+            agent_name="leader",
+            identity=identity,
+            config=next_cfg,
+            runtime_paths=next_paths,
+            decisions={plan.calls[0].tool_call_id: True},
+        )
+
+    if switch_backend:
+        with pytest.raises(RuntimeError, match=r"approval.*no longer match"):
+            await approve()
+        assert not child.requests
+    else:
+        assert isinstance(await approve(), CompletedApprovalRun)
+        assert len(child.requests) == 1
+        [shell] = [tool for tool in child.requests[0].tools if tool.name == "run_shell_command"]
+        assert "worker" not in shell.parameters["properties"]
+        assert "run_unsandboxed_shell_command" not in {tool.name for tool in child.requests[0].tools}
+        if not managed:
+            record = stored_run("leader", paused.run_id, config=next_cfg, runtime_paths=next_paths, identity=identity)
+            [retained] = DelegationState.from_metadata(record.metadata).children
+            assert child_placement(retained, next_cfg, next_paths) == DedicatedWorkerPlacement(
+                retained.subagent_id,
+                None,
+                WorkerSandboxConfig(),
+            )
+            pvc_paths = _paths(tmp_path, _K8S_ENV)
+            pvc_cfg = bind_runtime_paths(cfg.model_copy(deep=True), pvc_paths)
+            with pytest.raises(_SandboxedSubagentUnavailableError, match="no worker-routed sandbox tools"):
+                child_placement(retained, pvc_cfg, pvc_paths)

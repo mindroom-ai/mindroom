@@ -318,7 +318,7 @@ The tool runtime imports the plugins that set [`worker_preload`](../plugins.md#i
 
 Each worker's `/tmp` is disk-backed, and exceeding its size limit evicts that worker pod rather than refusing writes.
 `MINDROOM_KUBERNETES_WORKER_TMP_SIZE_LIMIT` (for example `4Gi`) also requests and limits the same amount of container `ephemeral-storage`, which clusters such as GKE Autopilot otherwise cap at 1 GiB.
-Tool subprocesses already get a `TMPDIR` on persistent storage, so only explicit `/tmp` paths use this space.
+On ordinary PVC-backed workers, tool subprocesses get a `TMPDIR` on persistent storage, so only explicit `/tmp` paths use the temporary volume.
 
 Each Kubernetes worker's `sandbox-runner` container (not sidecars or the pod as a whole; Docker workers do not get these) receives its own limits from the Kubernetes downward API as `MINDROOM_KUBERNETES_POD_CPU_LIMIT` (CPU limit rounded up to whole CPUs, or node allocatable when no limit is set) and `MINDROOM_KUBERNETES_POD_MEMORY_LIMIT_BYTES` (memory limit in bytes, or node allocatable when unset).
 From those container markers, tool subprocesses, background scripts, plugin services, and `.mindroom/worker-env.sh` hooks receive `MINDROOM_WORKER_CPUS`, `MINDROOM_WORKER_MEMORY_BYTES`, `OMP_NUM_THREADS`, `PYTHON_CPU_COUNT`, and `PYTEST_XDIST_AUTO_NUM_WORKERS`, so GNU coreutils `nproc` (the worker image; BusyBox `nproc` ignores `OMP_NUM_THREADS`), OpenMP/BLAS, Python 3.13+ `os.cpu_count()`/`os.process_cpu_count()`, and `pytest -n auto` match the worker container instead of the node while keeping the runner process's own thread-pool budget unchanged.
@@ -380,6 +380,67 @@ Label that namespace with `pod-security.kubernetes.io/enforce=baseline` so admis
 ### Operations
 
 To list active and idle workers or run an idle-worker cleanup pass, use the dashboard's [Workers API](../dashboard.md#workers-api).
+
+### Off-cluster scratch workers
+
+Use this option to keep the primary outside the cluster and run only explicitly named shell workers and dedicated subagents in Kubernetes.
+This setting makes the entire primary's Kubernetes backend scratch-only; ordinary workspace workers and default Kubernetes script workers cannot launch on it.
+A workflow's Python interpreter is placed separately from the named shell workers or dedicated subagents its script calls.
+For trusted scripts only, explicitly setting `MINDROOM_SANDBOX_EXECUTION_MODE=local` runs the workflow interpreter on the primary host.
+This [local execution](../tools/background-scripts.md#local-execution) setting is runtime-wide, also changes default tool placement, and provides no secret isolation.
+Disable `thread_workers` for every agent before enabling this backend, because conversation threads cannot automatically start scratch workers.
+
+Before changing the worker backend, Kubernetes namespace, or scratch mode, finish or cancel and drain background scripts and workflows under the old configuration.
+Worker ownership does not transfer to the new configuration, so start new workflow runs rather than resuming the old ones.
+
+1. Run the primary with `MINDROOM_WORKER_BACKEND=kubernetes`, `MINDROOM_KUBERNETES_WORKER_IMAGE`, `MINDROOM_KUBERNETES_WORKER_NAMESPACE`, the runner authentication setting above, and idle-worker cleanup enabled.
+   Set `MINDROOM_KUBERNETES_SCRATCH_WORKER_URL_TEMPLATE` to a private HTTPS URL prefix, such as `https://{worker}.scratch.example.org` or `https://scratch.example.org/workers/{worker}`.
+   The template is unset by default and must contain exactly one literal `{worker}` as a whole DNS label or path segment, with no user info, query, or fragment.
+   The private ingress must map each rendered name to that worker's Service, strip any routing path prefix, serve `/healthz` and all `/api/sandbox-runner/...` operations without redirects, and support streaming and disconnect cancellation.
+   Use certificates trusted by the primary and restrict ingress to authorized primaries.
+2. Point the primary's kubeconfig at a dedicated scratch namespace using a renewable, noninteractive machine identity.
+   The primary must reach the Kubernetes API at startup even for local-only work, because it checks for legacy workers that mount primary state directories.
+   Grant that identity namespace-scoped access to get, list, create, patch, and delete worker Deployments, get and list their Pods and ReplicaSets for inspection, and get, create, patch, and delete worker Services and per-worker Secrets.
+   Do not give it cluster-wide privileges, share its identity with the pods, or configure a shared worker auth Secret or PVC.
+   Runner authentication is separate from kubeconfig authentication.
+3. Require restricted pod admission and quotas for pod count, CPU, memory, and ephemeral storage in that namespace.
+   Prohibit service-account tokens, privileged containers, host mounts, and injected credentials in worker pods, and restrict egress to explicitly approved destinations with no route back to the primary, Kubernetes API, metadata services, or private workload networks.
+   The workers need no callback to MindRoom.
+4. Install independent expiry in a separate maintenance namespace before enabling the primary.
+   Reserve enough scheduling capacity for its pod even when workers use their full quotas.
+   The [example expiry CronJob](https://github.com/mindroom-ai/mindroom/blob/main/cluster/k8s/scratch-workers/expiry.yaml) uses its own namespace-limited service account and deletes each labeled Deployment, Service, and Secret after its configured maximum age, even after a partial launch or when the primary is offline.
+   Create both namespaces and update the example's namespaces and target argument, leaving the Role and RoleBinding in the worker namespace and the CronJob and its account in the maintenance namespace.
+   Review the image pin, admission, and API egress before applying it with your operator identity.
+   `MINDROOM_KUBERNETES_NAMED_WORKER_MAX_AGE_SECONDS` sets the maximum age for both kinds of scratch worker, defaulting to four hours.
+   Actual removal can lag until the next expiry sweep.
+   The expiry job must be able to reach the Kubernetes API even when worker egress is denied.
+   In a disposable cluster, fill the scratch pod quota and stop the primary, then confirm the sweeper still starts and removes expired resources from the worker namespace.
+
+On the trusted primary, opt the agent into local execution explicitly:
+
+```yaml
+agents:
+  builder:
+    display_name: Builder
+    tools: [shell, delegate]
+    worker_tools: []
+    worker_scope: user_agent
+    named_workers: 2
+    dedicated_subagent_workers: true
+    delegate_to: [builder]
+defaults:
+  allow_shell_without_worker: true
+```
+
+Use an already trusted local shell; enabling scratch mode neither grants local shell access nor moves an existing worker-only shell onto the primary.
+`MINDROOM_KUBERNETES_NAMED_WORKERS_MAX` caps named workers and dedicated sandbox children together per deployment (default `16`, or `0` to disable both), in addition to agent and namespace quotas.
+Each worker starts with a 1 GiB work volume and a separate temporary volume bounded by `MINDROOM_KUBERNETES_WORKER_TMP_SIZE_LIMIT` (default `1Gi`).
+The per-volume maxima are not guaranteed to be usable together: the work volume, temporary volume, writable container layers, and logs share an aggregate `ephemeral-storage` request and limit of `2Gi` by default.
+Setting `MINDROOM_KUBERNETES_WORKER_TMP_SIZE_LIMIT` explicitly sets both the temporary volume maximum and that full shared request and limit.
+See [Named workers](../tools/execution-and-coding.md#named-workers) and [Dedicated workers](../tools/agent-orchestration.md#dedicated-workers) for placement at the call site.
+Scratch includes no files from the primary and can be lost when the pod restarts.
+
+**Approve once** applies to the exact call shown, but a [timed grant](../tool-approval.md#auto-approval-for-a-few-minutes) covers the operation across eligible local and remote calls, not just the placement shown on the card.
 
 ## Backup and Restore
 

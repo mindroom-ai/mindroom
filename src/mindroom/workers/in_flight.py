@@ -7,9 +7,9 @@ from collections import Counter
 from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
+from mindroom.config.worker_backend import WorkerBackendError
 from mindroom.logging_config import get_logger
 from mindroom.tool_system.worker_routing import worker_log_id
-from mindroom.workers.backend import WorkerBackendError
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator

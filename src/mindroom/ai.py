@@ -28,7 +28,6 @@ from mindroom.ai_run_metadata import (
 )
 from mindroom.ai_runtime import EMPTY_RESPONSE_NOTICE, reply_ended_for_follow_up
 from mindroom.approval.resume import resume_from_session
-from mindroom.config.resolution import memory_backend as agent_memory_backend
 from mindroom.constants import CLAUDE_CODE_PARKED_TTL_SECONDS
 from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost
 from mindroom.delegation.execution import delegation_call_job, drive_delegation_stream
@@ -80,6 +79,7 @@ from mindroom.memory.functions import (
     build_memory_prompt_parts,
     conversation_entrypoint_preamble,
     memory_capabilities,
+    prompt_memory_overlap,
 )
 from mindroom.memory.prompting import strip_user_turn_time_prefix
 from mindroom.metadata_merge import deep_merge_metadata
@@ -137,6 +137,7 @@ from mindroom.tool_system.events import (
     CollectedStreamPresentation,
     FailedReply,
     StreamingToolTracker,
+    StructuredStreamChunk,
     append_stream_text,
 )
 from mindroom.tool_system.runtime_context import current_plugins, detached_tool_scope, tool_runtime_context
@@ -183,7 +184,15 @@ __all__ = [
     "stream_agent_response",
 ]
 AIStreamChunk = (
-    TextDelta | ReasoningDelta | ReasoningReset | ToolStarted | ToolProgress | ToolCompleted | RunFinished | FailedReply
+    TextDelta
+    | ReasoningDelta
+    | ReasoningReset
+    | ToolStarted
+    | ToolProgress
+    | ToolCompleted
+    | RunFinished
+    | FailedReply
+    | StructuredStreamChunk
 )
 
 
@@ -355,7 +364,7 @@ def _agent_turn_adapter(
     return TurnAdapter[AIStreamChunk](
         load_scope=_load_scope,
         run_attempt=run_attempt,
-        make_text_chunk=TextDelta,
+        make_text_chunk=lambda text: TextDelta(text) if text else StructuredStreamChunk("", terminal_only=True),
         user_message=user_message,
         unexpected_error_text=error_text,
     )
@@ -863,9 +872,7 @@ def _memory_conversation(
         policy = PromptCachePolicy(warm_ttl_seconds=240.0, cold_ttl_seconds=CLAUDE_CODE_PARKED_TTL_SECONDS)
     if (
         policy is None
-        or ctx.worker_sandbox is not None
-        or ctx.persona is not None
-        or ctx.agent_mode == "minimal"
+        or _skips_turn_memory(ctx)
         or ctx.scheduled_history_budget is not None
         or ctx.usage_kind is not None
         or scope_context is None
@@ -913,6 +920,10 @@ def _with_prompt_hold(
     return replace(build, request_template=replace(build.request_template, prompt_hold=path))
 
 
+def _skips_turn_memory(ctx: ResponseTurnContext) -> bool:
+    return ctx.worker_sandbox is not None or ctx.persona is not None or ctx.agent_mode == "minimal"
+
+
 async def _prepare_turn_memory(
     ctx: ResponseTurnContext,
     config: Config,
@@ -920,7 +931,7 @@ async def _prepare_turn_memory(
     conversation: ConversationRef | None,
 ) -> MemoryPromptParts:
     """Recall memories for a configured agent turn; personas and minimal turns recall none automatically."""
-    if ctx.worker_sandbox is not None or ctx.persona is not None or ctx.agent_mode == "minimal":
+    if _skips_turn_memory(ctx):
         return MemoryPromptParts()
     return await build_memory_prompt_parts(
         ctx.prompt,
@@ -1071,11 +1082,11 @@ async def _prepare_agent_and_prompt(
             )
         return runtime_model, _with_prompt_hold(ctx, build, scope_context)
 
-    memory_backend = agent_memory_backend(config, agent_name)
+    memory_backend, overlap = prompt_memory_overlap(config, agent_name)
     memory_conversation = _memory_conversation(ctx, config, runtime_paths, scope_context, provider=provider)
-    parallel_branches = memory_backend == "mem0"
+    parallel_branches = overlap.is_parallel
     serial_reason: str | None = None
-    if memory_backend == "file":
+    if overlap.needs_workspace_check and not _skips_turn_memory(ctx):
         parallel_branches = reusable_build is not None or await asyncio.to_thread(
             agent_build_can_overlap_file_memory,
             agent_name,

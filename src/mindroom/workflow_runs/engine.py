@@ -26,6 +26,7 @@ from mindroom.background_tasks import (
 )
 from mindroom.budgets.limits import limit_reached
 from mindroom.cancellation import current_task_is_process_shutdown, task_is_process_shutdown
+from mindroom.config.worker_backend import scratch_workers_enabled
 from mindroom.delegation.lifecycle import DelegationPendingError
 from mindroom.delegation.personas import persona_allows
 from mindroom.logging_config import get_logger
@@ -84,6 +85,7 @@ if TYPE_CHECKING:
 
     from mindroom.budgets.run_budget import BudgetLimit, BudgetStatus, RunCostBudget
     from mindroom.config.main import Config
+    from mindroom.constants import RuntimePaths
     from mindroom.delegation.lifecycle import NodeAdmission, NodeAdmissionRefusal
     from mindroom.delegation.state import DelegationChild
     from mindroom.script_runs.broker import ScriptToolBroker
@@ -213,11 +215,14 @@ class WorkflowEngine:
         scripts: ScriptRunManager,
         broker: ScriptToolBroker,
         clock: Callable[[], float] = time.monotonic,
+        *,
+        runtime_paths: RuntimePaths,
     ) -> None:
         self.store = store
         self.scripts = scripts
         self.broker = broker
         self.clock = clock
+        self.runtime_paths = runtime_paths
         # What agent turns run on, None while there is no job runtime; set by the runtime that knows it.
         self.agents: Callable[[], AgentRuntime | None] = lambda: None
         # What the saved owner of a run may start an attempt with now; set by the runtime that knows the live bots.
@@ -828,6 +833,15 @@ class WorkflowEngine:
                     return True
         return False
 
+    def attempt_is_live(self, run: WorkflowRun) -> bool:
+        """An attempt is live only while this engine owns it and its script still accepts calls."""
+        script_run_id = run.script_run_id
+        if run.state not in SERVED_RUN_STATES or script_run_id is None or self.launched.get(script_run_id) != run.epoch:
+            return False
+        with suppress(ScriptRunNotFoundError):
+            return self.scripts.store.get_run(script_run_id).accepts_calls
+        return False
+
     def _time_left(self, run: WorkflowRun, span: tuple[float, float]) -> float | None:
         """Return the working time *run* has left after what it used since the last charge, or None when unchanged.
 
@@ -888,6 +902,17 @@ class WorkflowEngine:
             self.wake_node(n.run_id, f"n{n.seq}")
         return changed
 
+    @property
+    def scratch_workers(self) -> bool:
+        """Whether this primary uses the scratch-only Kubernetes backend."""
+        return scratch_workers_enabled(self.runtime_paths)
+
+    def scratch_mode_refusal(self, run: WorkflowRun) -> str | None:
+        """Refuse to reinterpret a run's placement after a backend mode change."""
+        if run.scratch_workers != self.scratch_workers:
+            return "The scratch worker mode changed. Start a new workflow run."
+        return None
+
     def authorize(self, run: WorkflowRun, grant: ScriptToolGrant | None = None) -> ToolExecutionContext | str | None:
         """Say whether *run* may act now: its owner's live context, why not, or None while that cannot be said yet.
 
@@ -897,6 +922,8 @@ class WorkflowEngine:
         answers it now (`owner_access`): the agent the run is named for still has the toolkit and may still answer
         the requester, and the bot that serves the run is still in the run's room.
         """
+        if refusal := self.scratch_mode_refusal(run):
+            return refusal
         kept = cast("list[str] | None", (run.persona or {}).get("tools"))
         tool = (grant.toolkit_name, grant.function_name) if grant is not None and kept is not None else None
         if tool is not None and not persona_allows(tuple(kept or ()), *tool):
@@ -918,6 +945,7 @@ class WorkflowEngine:
             if room_turn_offers(config, run.agent_name, "workflow", include_code_mode_only=False)
             and (not recheck_membership or self.live_control_authorized(run, config))
             and access.current_config is config
+            and self.scratch_mode_refusal(run) is None
             and not self.shutting_down
             else unavailable
         )
@@ -1704,6 +1732,8 @@ class WorkflowEngine:
         state, error = _run_outcome(current, attempt, stopped=stopped)
         cancelled = attempt is not None and attempt.state is ScriptRunState.CANCELLED
         if replay and not cancelled and state is WorkflowRunState.INTERRUPTED and error in WORKFLOW_AUTO_RESUME_REASONS:
+            if refusal := self.scratch_mode_refusal(current):
+                return await self.end_run(run, WorkflowRunState.INTERRUPTED, refusal)
             # The attempt is over and the run is not: its nodes are settled, and the next attempt runs the same script.
             return await self.end_run(run, WorkflowRunState.STARTING, None, finished_at=None)
         budget_stop = for_budget and cancelled and (state, error) == (stopped, reason)

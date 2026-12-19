@@ -121,6 +121,7 @@ _RUN_JSON_FIELDS = frozenset(
     {"execution_identity", "persona", "args", "result", "claims", "turn_restrictions", "budget_stop"},
 )
 _NODE_JSON_FIELDS = frozenset({"request", "handle", "members", "result", "error", "links"})
+_SCRATCH_RESERVATION = "scratch:"
 # A run keeps the owner and the origin key it was reserved with; a redelivered start is checked against both.
 _OWNER_COLUMNS = ("agent_name", "owner_user_id", "room_id", "thread_root_event_id")
 _RUN_UPDATE_FIELDS = frozenset(field.name for field in fields(WorkflowRun)) - {
@@ -129,6 +130,7 @@ _RUN_UPDATE_FIELDS = frozenset(field.name for field in fields(WorkflowRun)) - {
     "epoch",
     "depth",
     "turn_restrictions",
+    "scratch_workers",
     *_OWNER_COLUMNS,
 }
 _ENDED_NODE_STATES = frozenset(WorkflowNodeState) - LIVE_NODE_STATES
@@ -1783,6 +1785,7 @@ def _run_row_values(fields: Mapping[str, object], *, postgres: bool) -> dict[str
 
 def _run_values(run: WorkflowRun, *, postgres: bool) -> dict[str, object]:
     values = _run_row_values({**asdict(run), "turn_restrictions": run.turn_restrictions}, postgres=postgres)
+    values.pop("scratch_workers")
     values["reservation_digest"] = _reservation_digest(run)
     return values
 
@@ -1892,6 +1895,7 @@ def _run_from_row(row: WorkflowRow) -> WorkflowRun:
             values[field] = text.decode()
     values.update(
         state=WorkflowRunState(values["state"]),
+        scratch_workers=row["reservation_digest"].startswith(_SCRATCH_RESERVATION),
         large=bool(values["large"]),
         turn_restrictions=decode_stored_turn_restrictions(row),
     )
@@ -2277,11 +2281,13 @@ def _reservation_digest(run: WorkflowRun) -> str:
     """Return the digest of what a redelivered start must share with the run it hits.
 
     It is taken once, when the run is reserved: the owner, the script as first submitted, and the
-    arguments in canonical JSON, in which key order does not matter and `true` is not `1`.
+    arguments in canonical JSON, in which key order does not matter and `true` is not `1`. The scratch
+    prefix binds the immutable mode without changing the historical ordinary reservation bytes.
     """
-    return result_digest(
+    digest = result_digest(
         [run.agent_name, run.owner_user_id, run.room_id, run.thread_root_event_id, run.source_digest, run.args],
     )
+    return f"{_SCRATCH_RESERVATION}{digest}" if run.scratch_workers else digest
 
 
 def sum_usage(entries: Iterable[dict[str, Any]]) -> UsageTotals:

@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, get_args
 
 from mindroom.agent_cli_launchers import append_agent_cli_path
 from mindroom.background_tasks import run_blocking_until_complete
+from mindroom.config.worker_backend import scratch_workers_enabled
 from mindroom.constants import (
     RuntimePaths,
     shell_execution_runtime_env_values,
@@ -124,6 +125,9 @@ _UNMANAGED_RUN_NOTE = (
     "at 120s; set `kill_after` above 120s for longer calls in this case. "
     "Wait in one command (`until <check>; do sleep 10; done`), not in repeated tool calls."
 )
+_WORKER_SELECTORS = frozenset({"worker", "resource_profile", "mount_dir"})
+_WORKER_FLAGS = ("sandbox", "mount_read_only")
+_WORKER_PLACEMENT_ARGUMENTS = _WORKER_SELECTORS.union(_WORKER_FLAGS)
 _SAVE_OUTPUT_NOTE = "`mindroom_output_path` saves full output (up to the byte limit, ignoring `tail`) on completion."
 
 # How a call uses the named workers its agent may run, which `workers.named` owns and removes.
@@ -409,6 +413,7 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
             self._refuse_commands = shell_refuses_commands(runtime_paths, allow_without_worker=allow_without_worker)
             # Whether calls may name a worker of their own, which the primary then routes them to.
             self._named_workers = named_workers
+            self._scratch_workers = scratch_workers_enabled(runtime_paths)
             self._in_worker = runtime_paths.env_flag(SANDBOX_RUNTIME_ENV_BY_KEY["runner_mode"])
             self._in_sandbox_request = in_sandbox_request
             self._sandbox = sandbox
@@ -489,25 +494,52 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                         "For unsandboxed host access, request run_unsandboxed_shell_command with a justification.",
                     )
             if self._named_workers:
-                notes = (*notes, _NAMED_WORKERS_NOTE)
                 managed += " Cold pod startup counts toward `background_after`; set `background_after=0` to fan out."
+                if self._scratch_workers:
+                    notes += (
+                        "Omit `worker` to run locally; a named worker starts with empty Kubernetes scratch. "
+                        "Reuse its name in this reply; set `resource_profile` on its first call.",
+                    )
+                    managed += " Use `service=True` only for local calls, without worker placement arguments."
+                else:
+                    notes += (_NAMED_WORKERS_NOTE,)
             if not read_only:
                 managed += f" {_SAVE_OUTPUT_NOTE} Stopped commands save no file."
                 unavailable = "Stopped" if self._local_sandbox_active else "Stopped or backgrounded"
                 unmanaged += f" {_SAVE_OUTPUT_NOTE} {unavailable} commands save no file."
-            hidden = (
-                () if self._named_workers else ("worker", "resource_profile", "sandbox", "mount_dir", "mount_read_only")
-            )
+            hidden = (*_WORKER_FLAGS, "mount_dir") if self._scratch_workers else ()
+            if not self._named_workers:
+                hidden = _WORKER_PLACEMENT_ARGUMENTS
             properties = {
                 name: value for name, value in function.parameters["properties"].items() if name not in hidden
             }
+            if self._scratch_workers and self._named_workers:
+                properties["worker"] = {
+                    **properties["worker"],
+                    "description": "Named worker (1-32 lowercase letters/digits/hyphens); omit or set null to run locally.",
+                }
             return replace(
                 function,
                 description="\n\n".join((description, unmanaged, *notes)).strip(),
                 managed_description="\n\n".join((description, managed, *notes)).strip(),
+                literal_arguments=_WORKER_SELECTORS if self._scratch_workers else function.literal_arguments,
+                strict_boolean_arguments=_WORKER_FLAGS if self._scratch_workers else function.strict_boolean_arguments,
                 offer_service=True,
                 offer_output_path=not read_only,
                 parameters=closed_parameters(self.run_shell_command, {**function.parameters, "properties": properties}),
+            )
+
+        def runs_on_primary(self, function_name: str, arguments: Mapping[str, object]) -> bool:
+            """Only the hybrid primary shell can keep a call, and only without a placement request."""
+            return self._primary_local_execution and (
+                function_name == "run_unsandboxed_shell_command"
+                or (
+                    all(arguments.get(name) is None for name in _WORKER_SELECTORS)
+                    and all(
+                        (flag := arguments.get(name)) is None or (self._scratch_workers and flag is False)
+                        for name in _WORKER_FLAGS
+                    )
+                )
             )
 
         @property

@@ -126,6 +126,7 @@ def run_agent(
     record = RunRecord(
         **started_run_fields(ctx, spec.model, metadata=metadata),
         agent_id=spec.id,
+        thread_worker_key=spec.thread_worker_key,
         agent_display_name=spec.name,
         prior_provider_calls=prior_provider_calls,
     )
@@ -224,6 +225,7 @@ def plan_resume(
 
     A team resumes several members from one approval, so it plans every member before any of them runs.
     """
+    paused.check_thread_worker_key(spec.thread_worker_key)
     record = resumed_record(paused)
     record.model_calls = paused.model_calls_before_resume
     decided = decide_requirements(record, approved=approved, denied=denied, external_results=external_results)

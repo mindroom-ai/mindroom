@@ -284,10 +284,14 @@ def _record_codex(
     observed_at: datetime,
     plan: str | None,
     replace_all: bool,
+    preserve_newer: bool = False,
 ) -> None:
     key = ("codex", scope_key)
     with _LOCK:
         previous, previous_plan, _ = _STORE.get(key, ({}, None, True))
+        # A probe can finish after response headers supplied a newer reading for either window.
+        if preserve_newer and any(at > observed_at for _, at in previous.values()):
+            return
         readings = {} if replace_all else previous
         for slot, window in updates.items():
             if window is None:
@@ -307,10 +311,18 @@ def record_codex_windows(
     *,
     plan: str | None = None,
     now: datetime | None = None,
+    preserve_newer: bool = False,
 ) -> None:
     """Replace the displayed snapshot of windows keyed by provider slot, without granting permission to send."""
     if scope_key:
-        _record_codex(scope_key, windows, observed_at=_utc(now), plan=plan, replace_all=True)
+        _record_codex(
+            scope_key,
+            windows,
+            observed_at=_utc(now),
+            plan=plan,
+            replace_all=True,
+            preserve_newer=preserve_newer,
+        )
 
 
 def record_codex_headers(scope_key: str, headers: Mapping[str, object], *, now: datetime | None = None) -> None:

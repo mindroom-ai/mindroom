@@ -360,7 +360,7 @@ async def test_a_silent_triggers_jobs_get_a_silent_follow_up(tmp_path: Path) -> 
         request = runner._job_follow_up_request(key, follow_up_id)
         assert request.response_envelope.origin.silent
         assert request.response_envelope.origin.intent is TurnIntent.JOB_FOLLOW_UP
-        assert request.quiet
+        assert request.allows_no_report
         assert request.prompt == bot.config.get_prompt("BACKGROUND_JOBS_SILENT_FOLLOW_UP_PROMPT")
         _wait_for_next_turn(runner, key, requester_id=key.requester_id)
         assert await runner._follow_up_due(request)

@@ -8,6 +8,7 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, cast
 
 from mindroom.approval import manager as approval_manager
+from mindroom.approval.placement import approval_tool_digest
 from mindroom.approval.tool_approval import (
     evaluate_tool_approval,
     human_gate,
@@ -15,7 +16,7 @@ from mindroom.approval.tool_approval import (
     toolkit_approval_alias,
 )
 from mindroom.delegation.state import member_slot_id, pending_call_slot
-from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision, approval_arguments_digest
+from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision
 from mindroom.message_target import MessageTarget
 from mindroom.tool_approval_grants import grant_operation
 from mindroom.tool_system.events import tool_markers_match_trace
@@ -184,7 +185,7 @@ async def plan_approval_calls(
             tool_name=tool.tool_name,
             invoking_agent=invoking_agent,
             toolkit_name=toolkit_owners.get((invoking_agent, tool.tool_name)),
-            arguments_digest=approval_arguments_digest(tool.tool_args),
+            arguments_digest=approval_tool_digest(tool.tool_name, tool.tool_args, runtime_paths),
             expires_at_ns=int(
                 (now + timedelta(seconds=decisions[tool.tool_call_id][1])).timestamp() * 1_000_000_000,
             ),

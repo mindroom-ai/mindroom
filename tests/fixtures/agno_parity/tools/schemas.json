@@ -13571,7 +13571,7 @@
     "functions": [
       {
         "name": "thread_links",
-        "description": "List, add, or remove links from this thread. Unencrypted rooms only. Lists may be partial.",
+        "description": "List, add, or remove two-way links from this thread. Unencrypted rooms only.\nUnfiltered lists omit unverifiable peers.\nFiltered lists return an error if the selected pair cannot be verified.",
         "parameters": {
           "type": "object",
           "properties": {
@@ -13582,7 +13582,7 @@
                 "link",
                 "unlink"
               ],
-              "description": "Links are two-way."
+              "description": "List, add, or remove links."
             },
             "thread_id": {
               "type": "string",
@@ -13591,10 +13591,6 @@
             "room_id": {
               "type": "string",
               "description": "Room ID, alias or name. Requires thread_id; defaults to this room."
-            },
-            "result_page": {
-              "type": "integer",
-              "description": "Use next_result_page for unfiltered lists only."
             }
           },
           "required": [

@@ -21,6 +21,7 @@ from mindroom.approval.tool_approval import (
 )
 from mindroom.authorization import accessed_entities, is_sender_allowed_for_agent_reply_in_room
 from mindroom.background_tasks import run_coroutine_until_complete
+from mindroom.config.worker_backend import WorkerBackendError, WorkerBackendKind, worker_backend_kind
 from mindroom.delegation.lifecycle import bot_in_room
 from mindroom.logging_config import get_logger
 from mindroom.origins import configured_public_url
@@ -60,8 +61,6 @@ from mindroom.tool_system.worker_routing import (
     parse_tool_execution_identity_payload,
     worker_log_id,
 )
-from mindroom.workers.backend import WorkerBackendError
-from mindroom.workers.backend_kinds import WorkerBackendKind, worker_backend_kind
 from mindroom.workers.backends.docker_config import DOCKER_HOST_ALIAS
 
 from .runtime import cancel_task, create_logged_task

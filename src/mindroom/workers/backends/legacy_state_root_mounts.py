@@ -6,9 +6,8 @@ import json
 import time
 from typing import TYPE_CHECKING
 
+from mindroom.config.worker_backend import WorkerBackendError, WorkerBackendKind, worker_backend_kind
 from mindroom.logging_config import get_logger
-from mindroom.workers.backend import WorkerBackendError
-from mindroom.workers.backend_kinds import WorkerBackendKind, worker_backend_kind
 from mindroom.workers.backends import docker, kubernetes
 from mindroom.workers.backends._lifecycle import mark_worker_idle
 from mindroom.workers.backends.docker_config import LABEL_STORAGE_LAYOUT, LABEL_STORAGE_LAYOUT_VALUE
@@ -107,7 +106,7 @@ def _stop_kubernetes_workers_mounting_state_roots(resources: KubernetesResourceM
     """Scale to zero every worker whose pod template this release did not write, and wait for its pods to exit."""
     legacy = [
         deployment
-        for deployment in resources.list_deployments(request_timeout=_REQUEST_TIMEOUT_SECONDS)
+        for deployment in resources.list_legacy_mount_candidates(request_timeout=_REQUEST_TIMEOUT_SECONDS)
         if _written_by_older_release(deployment.metadata.annotations or {})
     ]
     apps_api, _core_api = resources.api_clients()

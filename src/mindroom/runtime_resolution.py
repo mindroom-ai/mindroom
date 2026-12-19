@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import hashlib
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from yaml import YAMLError
 
 from mindroom.config.resolution import agent_knowledge_base_ids, agent_policy
+from mindroom.config.worker_backend import scratch_workers_enabled, worker_backend_kind
 from mindroom.constants import (
     RuntimePaths,
     config_relative_path,
@@ -33,6 +34,7 @@ from mindroom.tool_system.worker_routing import (
     shared_storage_root,
     written_by_other_workers,
 )
+from mindroom.workers.placements import ThreadWorkerPlacement, placement_for_session
 from mindroom.workspaces import (
     ResolvedAgentWorkspace,
     confined_directory_path,
@@ -58,6 +60,21 @@ class ResolvedAgentExecution:
     agent_name: str
     policy: ResolvedAgentPolicy
     worker_target: ResolvedWorkerTarget
+
+    def tool_worker_target(self, config: Config, paths: RuntimePaths) -> ResolvedWorkerTarget:
+        """Place actual turn tools without changing the agent's normal state or room-level controls."""
+        identity = self.execution_identity
+        placement = placement_for_session(identity.session_id) if identity is not None else None
+        if placement is None and config.agents[self.agent_name].thread_workers:
+            if scratch_workers_enabled(paths):
+                msg = (
+                    f"agents.{self.agent_name}.thread_workers is incompatible with the scratch-only Kubernetes backend."
+                )
+                raise ValueError(msg)
+            thread = ThreadWorkerPlacement.from_identity(identity)
+            if thread is not None and worker_backend_kind(paths).dedicated:
+                return replace(self.worker_target, placement=thread)
+        return replace(self.worker_target, placement=placement) if placement is not None else self.worker_target
 
     @property
     def execution_scope(self) -> WorkerScope | None:
@@ -203,6 +220,7 @@ def resolve_agent_runtime(
     execution_identity: ToolExecutionIdentity | None,
     *,
     create: bool = False,
+    for_tools: bool = False,
 ) -> ResolvedAgentRuntime:
     """Resolve one agent's canonical runtime roots for the current execution scope."""
     resolved_storage = resolve_agent_storage(
@@ -245,7 +263,11 @@ def resolve_agent_runtime(
             knowledge_paths=knowledge_paths,
             protected_paths=protected_knowledge_paths,
         )
-    return resolved_storage.with_workspace(workspace)
+    runtime = resolved_storage.with_workspace(workspace)
+    if not for_tools:
+        return runtime
+    target = resolved_execution.tool_worker_target(config, runtime_paths)
+    return replace(runtime, execution=replace(resolved_execution, worker_target=target))
 
 
 def resolve_shared_agent_state_root(agent_name: str, runtime_paths: RuntimePaths) -> Path:

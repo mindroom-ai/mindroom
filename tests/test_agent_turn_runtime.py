@@ -2315,14 +2315,23 @@ def _call_mirror(seen: list[tuple[str, bool, str | None]]) -> list[object]:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("streaming", [True, False])
-@pytest.mark.parametrize("show_tool_calls", [True, False])
+@pytest.mark.parametrize(
+    ("streaming", "show_tool_calls", "source_kind"),
+    [
+        (True, True, "message"),
+        (True, False, "message"),
+        (False, True, "message"),
+        (False, False, "message"),
+        pytest.param(False, True, SILENT_SCHEDULE_SOURCE_KIND, id="collected-silent-schedule"),
+    ],
+)
 @pytest.mark.usefixtures("probe")
 async def test_the_runner_tells_a_call_s_hooks_what_its_reply_shows_of_the_call(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     streaming: bool,
     show_tool_calls: bool,
+    source_kind: str,
 ) -> None:
     """Through ``ResponseRunner``, a call's hooks read whether its reply shows it, and the preview its tool trace shows."""
     seen: list[tuple[str, bool, str | None]] = []
@@ -2331,7 +2340,7 @@ async def test_the_runner_tells_a_call_s_hooks_what_its_reply_shows_of_the_call(
     publish_hook_plugin(reply.config, reply.runtime_paths, "call-mirror", _call_mirror(seen))
     runner = _runner(reply)
 
-    await _respond_through_runner(runner, _request(), streaming=streaming)
+    await _respond_through_runner(runner, _request(source_kind=source_kind), streaming=streaming)
 
     content = runner.deps.runtime.client.room_send.await_args.kwargs["content"]
     trace = content.get("m.new_content", content).get("io.mindroom.tool_trace")
@@ -2342,32 +2351,15 @@ async def test_the_runner_tells_a_call_s_hooks_what_its_reply_shows_of_the_call(
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("probe")
-async def test_the_runner_tells_a_silent_scheduled_task_s_calls_hooks_that_they_are_hidden(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A silent scheduled task shows no progress and may post no answer, so its calls read as hidden."""
-    seen: list[tuple[str, bool, str | None]] = []
-    reply = _reply(tmp_path, monkeypatch, [calls(tool_call("touch", "call-1", label="a")), answer("Touched.")])
-    publish_hook_plugin(reply.config, reply.runtime_paths, "call-mirror", _call_mirror(seen))
-
-    await _respond_through_runner(_runner(reply), _request(source_kind=SILENT_SCHEDULE_SOURCE_KIND), streaming=False)
-
-    assert seen == [("before", False, None), ("after", False, None)]
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("show_tool_calls", "source_kind", "shown"),
-    [(True, "message", True), (False, "message", False), (True, SILENT_SCHEDULE_SOURCE_KIND, False)],
+    ("show_tool_calls", "source_kind"),
+    [(True, "message"), (False, "message"), (True, SILENT_SCHEDULE_SOURCE_KIND)],
 )
 async def test_the_runner_tells_a_team_reply_s_calls_hooks_whether_the_reply_shows_them(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     show_tool_calls: bool,
     source_kind: str,
-    shown: bool,
 ) -> None:
     """A member's call in a team's reply tells its hooks whether that reply shows it, as the turn's own calls do."""
     seen: list[tuple[str, bool, str | None]] = []
@@ -2397,8 +2389,8 @@ async def test_the_runner_tells_a_team_reply_s_calls_hooks_whether_the_reply_sho
             team_mode="coordinate",
         )
 
-    preview = "label=a" if shown else None
-    assert seen == [("before", shown, preview), ("after", shown, preview)]
+    preview = "label=a" if show_tool_calls else None
+    assert seen == [("before", show_tool_calls, preview), ("after", show_tool_calls, preview)]
 
 
 @pytest.mark.asyncio

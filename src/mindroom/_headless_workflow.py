@@ -309,7 +309,12 @@ async def _recover_abandoned(engine: WorkflowEngine, locks: int, runs: Iterable[
 def _new_engine(owner: _Owner) -> WorkflowEngine:
     scripts = ScriptRunStore(owner.context.runtime_paths)
     broker = ScriptToolBroker(store=scripts, runtime_resolver=owner)
-    return WorkflowEngine(owner.store, ScriptRunManager(scripts, broker, ScriptWorkerClient(), None, ""), broker)
+    return WorkflowEngine(
+        owner.store,
+        ScriptRunManager(scripts, broker, ScriptWorkerClient(), None, ""),
+        broker,
+        runtime_paths=owner.context.runtime_paths,
+    )
 
 
 @contextmanager

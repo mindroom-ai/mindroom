@@ -59,6 +59,7 @@ describe('LandingPage', () => {
     expect(screen.getByText('Up to 20 members')).toBeInTheDocument()
     expect(screen.getByText('$15 of AI credit every month')).toBeInTheDocument()
     expect(screen.getByText('$150 of AI credit every month')).toBeInTheDocument()
+    expect(screen.queryByText(/free for 3 days/i)).not.toBeInTheDocument()
     expect(screen.queryByRole('heading', { name: 'Free' })).not.toBeInTheDocument()
     expect(screen.getAllByRole('link', { name: 'Create account' })).toHaveLength(3)
     expect(screen.getByRole('link', { name: 'Email sales@mindroom.chat' })).toHaveAttribute('href', 'mailto:sales@mindroom.chat')

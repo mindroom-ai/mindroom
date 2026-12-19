@@ -436,6 +436,7 @@ def borrow_managed_codex_login(
     credentials_manager: CredentialsManager | None,
     user_scoped: bool = False,
     rejected_access_token: str | None = None,
+    expected_owner: str | None = None,
 ) -> BorrowedCodexLogin:
     """Borrow a dashboard or personal login, keeping storage and upstream errors private."""
     try:
@@ -444,6 +445,7 @@ def borrow_managed_codex_login(
             user_scoped=user_scoped,
             rejected_access_token=rejected_access_token,
             credentials_manager=credentials_manager,
+            expected_owner=expected_owner,
         )
     except (CodexAuthError, OSError, ValueError):
         raise (login_required_error() if user_scoped else shared_login_required_error()) from None
@@ -455,13 +457,14 @@ def _borrow_codex_key(
     user_scoped: bool = False,
     rejected_access_token: str | None = None,
     credentials_manager: CredentialsManager | None = None,
+    expected_owner: str | None = None,
 ) -> BorrowedCodexLogin:
     auth_path = _codex_home_path(codex_home=codex_home) / "auth.json"
     if not auth_path.exists():
         msg = f"Codex auth file not found at {auth_path}. Run `codex login` first."
         raise CodexAuthError(msg)
 
-    locked = user_scoped or credentials_manager is not None
+    locked = user_scoped or credentials_manager is not None or expected_owner is not None
     if not locked:
         # Keep the shared CLI's unlocked fast path, which also works with a read-only login directory.
         _, tokens = _read_codex_auth(auth_path)
@@ -470,6 +473,9 @@ def _borrow_codex_key(
 
     with advisory_file_lock(auth_path.with_name(_AUTH_LOCK_NAME)):
         auth, tokens = _read_codex_auth(auth_path, credentials_manager=credentials_manager)
+        if expected_owner is not None and expected_owner != _login_owner_tag(codex_home, auth, tokens):
+            msg = "The Codex login changed before it could be borrowed."
+            raise CodexAuthError(msg)
         access_token = _usable_access_token(tokens)
         if access_token is None or access_token == rejected_access_token:
             _refresh_codex_auth(

@@ -4,7 +4,7 @@ from datetime import UTC, datetime
 from typing import Any, NotRequired, TypedDict, cast, get_args
 
 from backend.config import logger
-from backend.entitlements import db_subscription_status
+from backend.entitlements import SERVICE_STATUSES, db_subscription_status
 from backend.pricing import BillingCycle, get_stripe_price_match
 
 
@@ -100,9 +100,9 @@ def has_paid_subscription_payment(sb: Any, stripe_subscription_id: str) -> bool:
 
 
 def subscription_status(sb: Any, status: str, stripe_subscription_id: str) -> str:
-    """Keep retry grace only for subscriptions with an actual successful payment."""
-    if status == "past_due" and not has_paid_subscription_payment(sb, stripe_subscription_id):
-        return "unpaid"
+    """Only grant nontrial service or renewal grace once this Stripe subscription has paid."""
+    if status in SERVICE_STATUSES and not has_paid_subscription_payment(sb, stripe_subscription_id):
+        return "incomplete" if status == "active" else "unpaid"
     return db_subscription_status(status)
 
 

@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING, cast
 
-from mindroom.workers.backend import WorkerBackendError
+from mindroom.config.worker_backend import WorkerBackendError
 
 if TYPE_CHECKING:
     from collections.abc import Mapping

@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Protocol, cast
 
 import httpx
 
+from mindroom.config.worker_backend import WorkerBackendError, WorkerBackendKind
 from mindroom.constants import (
     RuntimePaths,
     runtime_env_values,
@@ -43,20 +44,18 @@ from mindroom.tool_system.worker_routing import (
 )
 from mindroom.workers.backend import (
     WorkerBackendDefaults,
-    WorkerBackendError,
     WorkerBackendShuttingDownError,
     WorkerStartTimeoutError,
     filter_and_sort_worker_handles,
     mirrored_credential_services,
 )
-from mindroom.workers.backend_kinds import WorkerBackendKind
 from mindroom.workers.backends._dedicated_worker_common import (
+    idle_pinned_worker_expired,
     plan_scoped_workspace_mounts,
     plan_shared_directory_mounts,
     resolve_state_scope_worker_key,
     retire_pinned_worker,
     stable_json_digest,
-    subagent_worker_expired,
     tailnet_ssh_marked,
     validate_dedicated_worker_extra_env,
     validate_unique_worker_visible_paths,
@@ -849,15 +848,15 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
                 container = self._read_owned_container(metadata.worker_key)
                 handle = self._to_handle(metadata, container, now=timestamp, paths=paths)
                 idle_timed_out = timestamp - metadata.lifecycle.last_used_at >= self.idle_timeout_seconds
-                expired_subagent_worker = subagent_worker_expired(handle, self.idle_timeout_seconds, now=timestamp)
+                expired_pinned_worker = idle_pinned_worker_expired(handle, self.idle_timeout_seconds, now=timestamp)
                 running = self._container_is_running(container)
                 if not running:
                     self._invalidate_ready_worker(metadata.worker_key)
-                if expired_subagent_worker and not running:
+                if expired_pinned_worker and not running:
                     # A subagent's own worker serves no one once it expires: it is stopped first, then removed.
                     if retire_pinned_worker(self._retire_worker_locked, metadata.worker_key):
                         cleaned.append(handle)
-                elif running and (handle.status == "idle" or expired_subagent_worker):
+                elif running and (handle.status == "idle" or expired_pinned_worker):
                     self._invalidate_ready_worker(metadata.worker_key)
                     self._stop_container(container)
                     metadata.lifecycle = mark_worker_idle(metadata.lifecycle)

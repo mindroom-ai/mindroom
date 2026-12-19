@@ -223,7 +223,12 @@ def build_workflow_runtime(
 ) -> WorkflowRuntimeLifecycle:
     """Construct the workflow store, beside the script store, and the engine on the script runtime's manager and broker."""
     store = open_workflow_run_store(script_runtime.runtime_paths, config=script_runtime.config_provider())
-    engine = WorkflowEngine(store, script_runtime.manager, script_runtime.broker)
+    engine = WorkflowEngine(
+        store,
+        script_runtime.manager,
+        script_runtime.broker,
+        runtime_paths=script_runtime.runtime_paths,
+    )
 
     def client(account: str) -> nio.AsyncClient | None:
         """Return the client the bot of *account* has now, as the account's sub-agent frames are sent with."""

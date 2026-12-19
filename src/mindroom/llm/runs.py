@@ -517,12 +517,24 @@ def provider_calls_from_dicts(value: object) -> ProviderCalls | None:
     return decode_provider_calls({"provider_calls": value}).value or None
 
 
+class ThreadWorkerPlacementChangedError(ValueError):
+    """A paused run cannot continue on a different automatic thread route."""
+
+
 @dataclass(kw_only=True)
 class RunRecord(_RunRecordCommon):
     """A persisted agent run; a team member run carries the team run as ``parent_run_id``."""
 
     agent_id: str | None = None
     agent_display_name: str | None = None
+    # Compare on resume only; never use a saved key to route calls.
+    thread_worker_key: str | None = field(default=None, repr=False)
+
+    def check_thread_worker_key(self, current_key: str | None) -> None:
+        """Refuse to continue a run on, off, or between automatic thread workers."""
+        if self.thread_worker_key != current_key:
+            msg = "The thread worker placement changed while this run was paused; retry the request."
+            raise ThreadWorkerPlacementChangedError(msg)
 
     @property
     def child_budget_stop(self) -> Literal["wrap_up", "stop"] | None:
@@ -598,6 +610,8 @@ class RunRecord(_RunRecordCommon):
             **self._metrics_dict(),
             **self._history_dict(),
             **self._tools_dict(),
+            # CLI approval recovery also reads interrupted run records.
+            **({"thread_worker_key": self.thread_worker_key} if self.thread_worker_key is not None else {}),
         }
 
     @classmethod
@@ -606,6 +620,7 @@ class RunRecord(_RunRecordCommon):
         return cls(
             agent_id=data.get("agent_id"),
             agent_display_name=data.get("agent_name"),
+            thread_worker_key=data.get("thread_worker_key"),
             **_common_from_dict(data, calls),
         )
 
@@ -702,6 +717,7 @@ __all__ = [
     "RunRequirement",
     "RunStatus",
     "TeamRunRecord",
+    "ThreadWorkerPlacementChangedError",
     "ToolExecution",
     "decode_provider_calls",
     "denial_note_for",

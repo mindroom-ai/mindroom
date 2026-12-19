@@ -1,0 +1,286 @@
+{
+  "manualHalves": [
+    {
+      "type": "io.mindroom.thread.link",
+      "room_id": "!work:example.org",
+      "event_id": "$localLink",
+      "sender": "@casey:example.org",
+      "content": {
+        "v": 2,
+        "op": "link",
+        "id": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "peer_room_id": "!notes:example.org",
+        "peer_thread_id": "$notes",
+        "m.relates_to": {
+          "rel_type": "m.reference",
+          "event_id": "$planning"
+        }
+      }
+    },
+    {
+      "type": "io.mindroom.thread.link",
+      "room_id": "!notes:example.org",
+      "event_id": "$remoteLink",
+      "sender": "@casey:example.org",
+      "content": {
+        "v": 2,
+        "op": "link",
+        "id": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "peer_room_id": "!work:example.org",
+        "peer_thread_id": "$planning",
+        "m.relates_to": {
+          "rel_type": "m.reference",
+          "event_id": "$notes"
+        }
+      }
+    }
+  ],
+  "unlink": {
+    "type": "io.mindroom.thread.link",
+    "room_id": "!notes:example.org",
+    "event_id": "$removedLink",
+    "sender": "@robin:example.org",
+    "content": {
+      "v": 2,
+      "op": "unlink",
+      "id": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "m.relates_to": {
+        "rel_type": "m.reference",
+        "event_id": "$notes"
+      }
+    }
+  },
+  "restrictionStamp": {
+    "type": "io.mindroom.thread.link",
+    "room_id": "!work:example.org",
+    "event_id": "$stampedLink",
+    "sender": "@casey:example.org",
+    "content": {
+      "v": 2,
+      "op": "link",
+      "id": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+      "peer_room_id": "!notes:example.org",
+      "peer_thread_id": "$notes",
+      "m.relates_to": {
+        "rel_type": "m.reference",
+        "event_id": "$planning"
+      },
+      "io.mindroom.suppress_push": true,
+      "com.mindroom.turn_restrictions": {
+        "no_tools": true
+      }
+    }
+  },
+  "unpaired": {
+    "senderMismatch": [
+      {
+        "type": "io.mindroom.thread.link",
+        "room_id": "!work:example.org",
+        "event_id": "$senderA",
+        "sender": "@casey:example.org",
+        "content": {
+          "v": 2,
+          "op": "link",
+          "id": "1111111111111111111111111111111111111111111111111111111111111111",
+          "peer_room_id": "!notes:example.org",
+          "peer_thread_id": "$notes",
+          "m.relates_to": {
+            "rel_type": "m.reference",
+            "event_id": "$planning"
+          }
+        }
+      },
+      {
+        "type": "io.mindroom.thread.link",
+        "room_id": "!notes:example.org",
+        "event_id": "$senderB",
+        "sender": "@robin:example.org",
+        "content": {
+          "v": 2,
+          "op": "link",
+          "id": "1111111111111111111111111111111111111111111111111111111111111111",
+          "peer_room_id": "!work:example.org",
+          "peer_thread_id": "$planning",
+          "m.relates_to": {
+            "rel_type": "m.reference",
+            "event_id": "$notes"
+          }
+        }
+      }
+    ],
+    "wrongPeer": [
+      {
+        "type": "io.mindroom.thread.link",
+        "room_id": "!work:example.org",
+        "event_id": "$wrongPeerA",
+        "sender": "@casey:example.org",
+        "content": {
+          "v": 2,
+          "op": "link",
+          "id": "2222222222222222222222222222222222222222222222222222222222222222",
+          "peer_room_id": "!notes:example.org",
+          "peer_thread_id": "$notes",
+          "m.relates_to": {
+            "rel_type": "m.reference",
+            "event_id": "$planning"
+          }
+        }
+      },
+      {
+        "type": "io.mindroom.thread.link",
+        "room_id": "!notes:example.org",
+        "event_id": "$wrongPeerB",
+        "sender": "@casey:example.org",
+        "content": {
+          "v": 2,
+          "op": "link",
+          "id": "2222222222222222222222222222222222222222222222222222222222222222",
+          "peer_room_id": "!work:example.org",
+          "peer_thread_id": "$otherThread",
+          "m.relates_to": {
+            "rel_type": "m.reference",
+            "event_id": "$notes"
+          }
+        }
+      }
+    ],
+    "conflictingPeers": [
+      {
+        "type": "io.mindroom.thread.link",
+        "room_id": "!work:example.org",
+        "event_id": "$conflictA1",
+        "sender": "@casey:example.org",
+        "content": {
+          "v": 2,
+          "op": "link",
+          "id": "3333333333333333333333333333333333333333333333333333333333333333",
+          "peer_room_id": "!notes:example.org",
+          "peer_thread_id": "$notes",
+          "m.relates_to": {
+            "rel_type": "m.reference",
+            "event_id": "$planning"
+          }
+        }
+      },
+      {
+        "type": "io.mindroom.thread.link",
+        "room_id": "!work:example.org",
+        "event_id": "$conflictA2",
+        "sender": "@casey:example.org",
+        "content": {
+          "v": 2,
+          "op": "link",
+          "id": "3333333333333333333333333333333333333333333333333333333333333333",
+          "peer_room_id": "!notes:example.org",
+          "peer_thread_id": "$extra",
+          "m.relates_to": {
+            "rel_type": "m.reference",
+            "event_id": "$planning"
+          }
+        }
+      },
+      {
+        "type": "io.mindroom.thread.link",
+        "room_id": "!notes:example.org",
+        "event_id": "$conflictB",
+        "sender": "@casey:example.org",
+        "content": {
+          "v": 2,
+          "op": "link",
+          "id": "3333333333333333333333333333333333333333333333333333333333333333",
+          "peer_room_id": "!work:example.org",
+          "peer_thread_id": "$planning",
+          "m.relates_to": {
+            "rel_type": "m.reference",
+            "event_id": "$notes"
+          }
+        }
+      }
+    ]
+  },
+  "rejected": {
+    "legacyV1": {
+      "type": "io.mindroom.thread.link",
+      "room_id": "!work:example.org",
+      "event_id": "$legacyV1",
+      "sender": "@casey:example.org",
+      "content": {
+        "v": 1,
+        "op": "link",
+        "id": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "m.relates_to": {
+          "rel_type": "m.reference",
+          "event_id": "$planning"
+        }
+      }
+    },
+    "selfLink": {
+      "type": "io.mindroom.thread.link",
+      "room_id": "!work:example.org",
+      "event_id": "$selfLink",
+      "sender": "@casey:example.org",
+      "content": {
+        "v": 2,
+        "op": "link",
+        "id": "4444444444444444444444444444444444444444444444444444444444444444",
+        "peer_room_id": "!work:example.org",
+        "peer_thread_id": "$planning",
+        "m.relates_to": {
+          "rel_type": "m.reference",
+          "event_id": "$planning"
+        }
+      }
+    },
+    "unlinkWithPeer": {
+      "type": "io.mindroom.thread.link",
+      "room_id": "!notes:example.org",
+      "event_id": "$unlinkWithPeer",
+      "sender": "@robin:example.org",
+      "content": {
+        "v": 2,
+        "op": "unlink",
+        "id": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "peer_room_id": "!work:example.org",
+        "peer_thread_id": "$planning",
+        "m.relates_to": {
+          "rel_type": "m.reference",
+          "event_id": "$notes"
+        }
+      }
+    },
+    "linkMissingPeer": {
+      "type": "io.mindroom.thread.link",
+      "room_id": "!work:example.org",
+      "event_id": "$linkMissingPeer",
+      "sender": "@casey:example.org",
+      "content": {
+        "v": 2,
+        "op": "link",
+        "id": "5555555555555555555555555555555555555555555555555555555555555555",
+        "peer_room_id": "!notes:example.org",
+        "m.relates_to": {
+          "rel_type": "m.reference",
+          "event_id": "$planning"
+        }
+      }
+    },
+    "extraKey": {
+      "type": "io.mindroom.thread.link",
+      "room_id": "!work:example.org",
+      "event_id": "$extraKey",
+      "sender": "@casey:example.org",
+      "content": {
+        "v": 2,
+        "op": "link",
+        "id": "6666666666666666666666666666666666666666666666666666666666666666",
+        "peer_room_id": "!notes:example.org",
+        "peer_thread_id": "$notes",
+        "extra": true,
+        "m.relates_to": {
+          "rel_type": "m.reference",
+          "event_id": "$planning"
+        }
+      }
+    }
+  }
+}

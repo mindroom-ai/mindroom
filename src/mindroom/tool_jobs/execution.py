@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any
 from mindroom.active_runs import pause_current_active_run
 from mindroom.agent_loop.model_loop import SendRequest
 from mindroom.background_tasks import run_coroutine_until_complete, wait_for_future_until_complete
+from mindroom.config.worker_backend import scratch_workers_enabled
 from mindroom.custom_tools.job import JobTools
 from mindroom.custom_tools.subagent_parent import SubagentParentTools
 from mindroom.custom_tools.workflow_peers import WorkflowPeerTools
@@ -59,6 +60,7 @@ from mindroom.tool_jobs.settings import background_tool_jobs_enabled, toolkit_is
 from mindroom.tool_system.agent_tool_calls import cli_dispatch_active
 from mindroom.tool_system.call_record import record_call
 from mindroom.tool_system.context_scope import get_detached_requester_context, get_tool_runtime_context
+from mindroom.tool_system.declarations import SupportsPrimaryCallPlacement
 from mindroom.tool_system.dedicated_threads import JOB_CALL_EXECUTOR
 from mindroom.tool_system.dynamic_toolkits import search_definition_projection
 from mindroom.tool_system.invocation import JobAdmission, run_tool_call
@@ -459,8 +461,18 @@ async def _admit(actor: JobActor, inner: Sequence[ToolMiddleware], call: ToolCal
             inline_only=actor.inline_only,
         )
     )
-    if service and mode != "managed":
-        raise ValueError(SERVICE_REQUIRES_MANAGED_CALL)
+    if service:
+        if mode != "managed":
+            raise ValueError(SERVICE_REQUIRES_MANAGED_CALL)
+        toolkit = job_call.tool.toolkit
+        if (
+            (call.function.registered_toolkit, call.function.name) == ("shell", "run_shell_command")
+            and scratch_workers_enabled(scope.context.runtime_paths)
+            and isinstance(toolkit, SupportsPrimaryCallPlacement)
+            and not toolkit.runs_on_primary(call.function.name, call.arguments)
+        ):
+            msg = "service=True is only supported for local shell calls in off-cluster scratch mode."
+            raise ValueError(msg)
     if job_approval and mode != "managed":
         raise ValueError(_UNASKABLE)
     background_after = _wait_budget(call, mode=mode, depth=actor.depth, inline_only=actor.inline_only)
@@ -655,6 +667,17 @@ async def _call_job(
             runtime_paths=context.runtime_paths,
             response_event_id=response_event_id,
         )
+        # The function was built under the reply's placement, not the config that accepted this approval.
+        if (
+            decision.approved
+            and decision.human_approved
+            and (live := context.current_config) is not context.config
+            and context.agent_name in live.agents
+            and context.worker_target().thread_worker_key
+            != replace(context, config=live).worker_target().thread_worker_key
+        ):
+            msg = "The thread worker placement changed while this tool job was awaiting approval; retry the request."
+            raise PermissionError(msg)
         if decision.approved:
             runtime.finish_pre_execution_approval(job_id)
         return decision

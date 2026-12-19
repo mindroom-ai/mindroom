@@ -16,6 +16,7 @@ from backend.services.instance_lifecycle import (
     cancel_unpaid_subscriptions,
     delete_auth_user,
     end_account_billing_at_period_end,
+    expire_hosted_checkout_sessions,
     reconcile_all_subscriptions,
     resume_subscriptions,
     tear_down_account,
@@ -86,9 +87,15 @@ async def _end_billing_unless_restored(sb: Any, account_id: str) -> None:  # noq
     if not account_pending_deletion(sb, account_id):
         await resume_subscriptions(scheduled)
         return
+    completed = await expire_hosted_checkout_sessions(account_id)
+    if completed and account_pending_deletion(sb, account_id):
+        scheduled += await end_account_billing_at_period_end(account_id, extra_subscription_ids=completed)
+    if not account_pending_deletion(sb, account_id):
+        await resume_subscriptions(scheduled)
+        return
     # A restore landing in the one Stripe round trip after this check can still see an unpaid subscription cancelled;
     # it had no paid period, and checkout accepts the account again.
-    await cancel_unpaid_subscriptions(account_id)
+    await cancel_unpaid_subscriptions(account_id, extra_subscription_ids=completed)
 
 
 def cleanup_old_audit_logs(retention_days: int = 90) -> dict:

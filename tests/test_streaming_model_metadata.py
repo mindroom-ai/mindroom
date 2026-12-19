@@ -1157,13 +1157,13 @@ async def test_approval_pause_resumed_stream_progress_and_final_carry_model_meta
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("quiet", [True, False], ids=["pause-creates-reply", "pause-edits-placeholder"])
+@pytest.mark.parametrize("silent", [False, True], ids=["no-parent-create", "silent-parent-edit"])
 async def test_approval_pause_propagates_turn_denials(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     echo_tool: None,
     *,
-    quiet: bool,
+    silent: bool,
 ) -> None:
     """A real approval pause stamps its create or both layers of its replacement without the PR allowance."""
     del echo_tool
@@ -1181,8 +1181,10 @@ async def test_approval_pause_propagates_turn_denials(
     request = _plain_request(_target())
     envelope = request.response_envelope
     denied = {AUTOMATION_WRITE_CAPABILITY}
-    if quiet:
+    if silent:
         denied.add(SCRIPT_CHECK_WRITE_CAPABILITY)
+    else:
+        monkeypatch.setattr(turn.runner, "_has_queued_forced_compaction", AsyncMock(return_value=True))
     restrictions = TurnRestrictions(
         frozenset(denied),
         GitHubPRScope("github", _REQUESTER, "general", _ROOM, None, "1" * 64),
@@ -1190,7 +1192,7 @@ async def test_approval_pause_propagates_turn_denials(
     origin = replace(
         envelope.origin,
         restrictions=restrictions,
-        source_kind=SILENT_SCHEDULE_SOURCE_KIND if quiet else envelope.origin.source_kind,
+        source_kind=SILENT_SCHEDULE_SOURCE_KIND if silent else envelope.origin.source_kind,
     )
     request = replace(request, response_envelope=replace(envelope, origin=origin))
     _install_approval_store(turn)
@@ -1206,11 +1208,14 @@ async def test_approval_pause_propagates_turn_denials(
         assert decode_presentation(reply.presentation).turn_restrictions == restrictions.derived()
         [pause] = [write for write in turn.homeserver.writes if _stream_status(write) == STREAM_STATUS_APPROVAL_PENDING]
         assert pause[TURN_RESTRICTIONS_KEY] == {"denied": sorted(denied)}
-        if quiet:
-            assert "m.new_content" not in pause
-        else:
+        if silent:
+            assert _stream_status(turn.homeserver.writes[0]) == STREAM_STATUS_PENDING
+            assert continuation.response_event_id == "$sent0"
             assert pause["m.relates_to"] == {"rel_type": "m.replace", "event_id": continuation.response_event_id}
             assert pause["m.new_content"][TURN_RESTRICTIONS_KEY] == pause[TURN_RESTRICTIONS_KEY]
+        else:
+            assert turn.homeserver.writes == [pause]
+            assert "m.new_content" not in pause
     finally:
         await shutdown_approval_runtime()
 

@@ -367,6 +367,7 @@ def child_tool_runtime_context(
         persona=child.persona,
         turn_id=observation.turn_id,
         parent_turn_id=context.turn_id,
+        _background_worker=False,
         _memory_exposure_turn_id=(
             (context._memory_exposure_turn_id or context.turn_id) if context._memory_exposures is not None else None
         ),

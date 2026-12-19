@@ -18,6 +18,7 @@ from mindroom.approval.auto_approve_windows import auto_approve_expires_at
 from mindroom.approval.manager import (
     ApprovalActionResult,
 )
+from mindroom.approval.placement import approval_arguments, scratch_approval_digest
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.config.approval import ApprovalRuleConfig
 from mindroom.constants import RuntimePaths, resolve_config_relative_path
@@ -479,6 +480,7 @@ async def evaluate_tool_approval(
     default_timeout = (
         config.tool_approval.timeout_days * 86400 if default_timeout_seconds is None else default_timeout_seconds
     )
+    arguments = approval_arguments(tool_name, arguments, runtime_paths)
     requires_approval, timeout_seconds = await _evaluate_rules(
         config,
         runtime_paths,
@@ -683,6 +685,8 @@ def scheduled_call_offers_any_arguments(
     approving any arguments there would approve every tool on the server.
     """
     if not config.tool_approval.scheduled_any_arguments or approver_id != requester_id or authored_confirmation:
+        return False
+    if runtime_paths is not None and scratch_approval_digest(tool_name, arguments, runtime_paths) is not None:
         return False
     operation = grant_operation(
         config,

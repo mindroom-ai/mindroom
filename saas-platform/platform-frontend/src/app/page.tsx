@@ -706,7 +706,7 @@ export default function LandingPage() {
         <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8">
           <SectionHeading
             title={<>Prefer us to <Em>host it?</Em></>}
-            body="Nothing to install: bring your own model keys or include AI usage in your plan, and try MindRoom free for 3 days."
+            body="Nothing to install: bring your own model keys or choose a plan with monthly AI usage included."
           />
           <div className="mt-12 grid divide-y divide-gray-950/8 overflow-hidden rounded-2xl bg-white shadow-[0_24px_60px_-28px_rgba(47,33,97,0.25)] dark:divide-white/8 dark:bg-gray-950 dark:shadow-none dark:outline dark:outline-1 dark:outline-white/10 lg:grid-cols-3 lg:divide-x lg:divide-y-0">
             {plans.map((plan) => (

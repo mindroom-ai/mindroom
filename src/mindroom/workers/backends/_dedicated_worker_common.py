@@ -7,6 +7,7 @@ import json
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from mindroom.config.worker_backend import WorkerBackendError
 from mindroom.constants import serialize_public_runtime_paths
 from mindroom.logging_config import get_logger
 from mindroom.path_confinement import open_directory_within_root
@@ -28,7 +29,6 @@ from mindroom.tool_system.worker_routing import (
     worker_key_agent_name,
     worker_log_id,
 )
-from mindroom.workers.backend import WorkerBackendError
 from mindroom.workers.sandbox_mounts import resolve_sandbox_mount_target
 
 if TYPE_CHECKING:
@@ -44,13 +44,13 @@ __all__ = [
     "SharedDirectoryMount",
     "agent_names_addressed_by_worker_key",
     "build_backend_config_signature",
+    "idle_pinned_worker_expired",
     "plan_scoped_workspace_mounts",
     "plan_shared_directory_mounts",
     "resolve_state_scope_worker_key",
     "retire_pinned_worker",
     "stable_json_digest",
     "stable_signature_json",
-    "subagent_worker_expired",
     "tailnet_ssh_marked",
     "validate_dedicated_worker_extra_env",
     "validate_unique_worker_visible_paths",
@@ -101,9 +101,12 @@ def resolve_state_scope_worker_key(worker_key: str, state_scope_worker_key: str 
     raise WorkerBackendError(msg)
 
 
-def subagent_worker_expired(handle: WorkerHandle, idle_timeout_seconds: float, *, now: float) -> bool:
-    """Return whether ``handle`` is a subagent's own worker, running or stopped, unused for the idle timeout."""
-    return pinned_worker_kind(handle.worker_key) == "subagent" and now - handle.last_used_at >= idle_timeout_seconds
+def idle_pinned_worker_expired(handle: WorkerHandle, idle_timeout_seconds: float, *, now: float) -> bool:
+    """Return whether ``handle`` is a subagent's or a thread's own worker, running or stopped, unused for the idle timeout."""
+    return (
+        pinned_worker_kind(handle.worker_key) in {"subagent", "thread"}
+        and now - handle.last_used_at >= idle_timeout_seconds
+    )
 
 
 def retire_pinned_worker(retire_locked: Callable[[str], None], worker_key: str) -> bool:

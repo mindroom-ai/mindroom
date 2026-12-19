@@ -130,10 +130,10 @@ export default function BillingPage() {
 
       {/* Current Plan */}
       <div className="bg-white dark:bg-gray-800 rounded-lg p-6 shadow-sm">
-        <div className="flex items-start justify-between">
+        <div className="flex flex-wrap items-start justify-between">
           <div>
             <h2 className="text-xl font-bold mb-2 dark:text-white">Current Plan</h2>
-            <div className="flex items-center gap-3 mb-2">
+            <div className="flex flex-wrap items-center gap-3 mb-2">
               <span className={`px-3 py-1 rounded-full text-sm font-medium ${
                 subscription?.cancelled_at && subscription?.status !== 'cancelled'
                   ? 'bg-yellow-100 text-yellow-700 dark:bg-yellow-900/50 dark:text-yellow-300'
@@ -185,7 +185,9 @@ export default function BillingPage() {
 
             {state === 'needs_billing' && (
               <p className="text-sm text-gray-600 dark:text-gray-400 mb-4">
-                Your hosted instance is stopped until billing is fixed. Update your payment method in the billing portal.
+                {subscription?.status === 'incomplete'
+                  ? 'A successful payment is required to run your hosted instance. Manage your subscription in the billing portal.'
+                  : 'Your hosted instance is stopped until billing is fixed. Update your payment method in the billing portal.'}
               </p>
             )}
 

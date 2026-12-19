@@ -80,17 +80,22 @@ export function ModelAccountsPanel({
   state: ReturnType<typeof useModelAccounts>;
   shared?: boolean;
 }) {
-  const { accounts, updateAccount, error, loading, reload, send, path } = state;
-  const { enter } = state;
+  const { accounts, updateAccount, error, loading, reload, send, path, enter } =
+    state;
+  const [entered, setEntered] = useState(false);
   useEffect(() => {
-    if (!shared) enter();
+    if (shared) return;
+    enter();
+    setEntered(true);
   }, [enter, shared]);
   const sectionId = shared ? "shared-model-connections" : "model-accounts";
   const [usage, setUsage] = useState<
     ModelAccountUsage[] | "loading" | "error" | null
   >(null);
   const usageRequest = useRef<AbortController | null>(null);
-  const visible = !loading && accounts.length > 0;
+  // Don't mount cached rows before enter() can start a re-entry reload.
+  const checking = loading || (!shared && !entered);
+  const visible = !checking && accounts.length > 0;
   const named = accounts.some((account) => account.connection);
   const canShowUsage =
     !shared && accounts.some((account) => account.models.length > 0);
@@ -111,13 +116,22 @@ export function ModelAccountsPanel({
         controller.signal,
       );
       if (controller.signal.aborted) return;
-      // Keep the latest allowance when a sibling action clears the token details.
-      for (const { connection } of accounts) {
+      for (const { connection, allowance } of accounts) {
+        if (!allowance) continue;
+        const reading = usageFor(result, connection);
+        const observedAt = reading?.limits_observed_at;
+        if (
+          observedAt &&
+          allowance.limits_observed_at &&
+          Date.parse(observedAt) < Date.parse(allowance.limits_observed_at)
+        )
+          continue;
+        // Only replace (or clear) the allowance this request started with.
         updateAccount(connection, (account) =>
-          account.allowance
+          account.allowance === allowance
             ? {
                 ...account,
-                allowance: usageFor(result, connection) ?? {
+                allowance: reading ?? {
                   windows: [],
                   limits_observed_at: null,
                 },
@@ -138,7 +152,7 @@ export function ModelAccountsPanel({
       document.getElementById(sectionId)?.scrollIntoView();
   }, [shared, sectionId, visible]);
 
-  if (error)
+  if (error && !checking)
     return (
       <Alert variant="destructive">
         <AlertDescription>{error}</AlertDescription>
@@ -153,7 +167,7 @@ export function ModelAccountsPanel({
         role="status"
         className="rounded-2xl border bg-card p-4 text-sm text-muted-foreground"
       >
-        {loading
+        {checking
           ? "Checking model accounts…"
           : "No personal model accounts are available on this server."}
       </p>

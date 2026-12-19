@@ -790,6 +790,12 @@
           "title": "Tailnet Ssh",
           "type": "boolean"
         },
+        "thread_workers": {
+          "default": false,
+          "description": "Use separate compute per conversation thread and normal worker key on Docker or Kubernetes, without changing workspace or credential scope; requires idle worker cleanup",
+          "title": "Thread Workers",
+          "type": "boolean"
+        },
         "named_workers": {
           "default": 0,
           "description": "How many named workers this agent's shell calls may have at once for one requester on the kubernetes worker backend, for an agent whose workers are per requester and agent; 0 turns them off",

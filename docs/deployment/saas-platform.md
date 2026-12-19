@@ -266,6 +266,7 @@ To retry it, set its `status` to `error` in Supabase and provision it again from
 Hosted instances follow their subscription.
 Stripe subscription and invoice webhooks reconcile the account's instances after the webhook response, so Kubernetes or OpenRouter trouble never fails a webhook.
 The nightly cleanup job at 03:00 UTC reconciles every subscription that owns an instance the same way, which also catches missed webhooks and retries failed steps.
+It also checks pending Stripe subscriptions without instances, so provisioning can become available even if the first payment webhook never arrives.
 
 See [Hosted Subscriptions](../support.md#hosted-subscriptions).
 
@@ -279,15 +280,32 @@ For Stripe-billed subscriptions the lifecycle rechecks the subscription with Str
 When a price cannot be mapped to a tier and billing cycle, the lifecycle logs a warning and still refreshes status and trial end so inactive subscriptions are held.
 A budget-only change updates the existing OpenRouter key in place during reconciliation, without restarting pods.
 Set the non-resetting trial cap with `trial.included_ai_budget_usd` in `saas-platform/pricing-config.yaml`; the cap cannot exceed the plan's included budget.
-A 100%-off coupon leaves the included AI allowance at the trial cap until Stripe records a positive payment on the current subscription, even if it is active and did not start with a trial.
-Before deploying the cap, check that each paid Stripe subscription in `active` or `past_due` has a `payments` row with `status = 'succeeded'` and `amount > 0` on its current Stripe subscription ID.
-Preview the backfill with `python -m backend.scripts.backfill_payments`, then add `--apply` to write the missing history.
-The lifecycle also checks recent paid invoices when Stripe reports a subscription as active or past due but the platform has no record of a positive payment.
+The lifecycle checks recent paid invoices when Stripe reports a subscription as active or past due but the platform has no record of a positive payment on that subscription.
 Operator reprovisioning (`/system/provision`, admin provision) redeploys a held instance but keeps it stopped with its key disabled.
 Reprovisioning reuses a usable OpenRouter key, and a paid instance can recover a lost key or missing Secret by reprovisioning.
 An unpaid instance whose issued key or Secret was lost must recover the original key or pay before it can get a replacement; do not clear its issuance metadata to grant more trial credit.
 Starting an instance with an over-budget trial key applies the cap before scaling, and a failed limit update blocks the start.
 Each subscription has at most one instance, so a concurrent second provision request for it gets `409`.
+
+### Paid hosted signup cutover
+
+Before deploying, reconcile payment evidence for existing paid Stripe subscribers: preview `python -m backend.scripts.backfill_payments`, then add `--apply` to write missing history.
+Verify every actually paid `active` or `past_due` subscription has a `payments` row with `status = 'succeeded'` and `amount > 0` on its current Stripe subscription ID.
+Pause creation of new hosted Checkout Sessions before rolling out the change, without disabling the billing portal, webhook delivery, or existing renewals.
+Deactivate independent Stripe Payment Links for hosted signup before draining old sessions, because those links bypass the platform's single-session guard even without trials or discounts.
+Expire only old open hosted subscription Checkout Sessions, including any that could give a trial or accept promotion codes; do not expire unrelated sessions or alter subscriptions, including already-created trials.
+Check again for open sessions after the last old checkout worker has stopped and verify that stale checkout links cannot be completed.
+Stripe Checkout's **Limit customers to one subscription** setting is a supplemental safeguard, not a substitute for the hosted checkout checks below.
+Before reopening checkout, test the release in Stripe test mode with the account's payment methods and without relying on the Dashboard limit.
+Open the same hosted plan and billing interval for one customer in two tabs before submitting either, then verify that both use one Checkout Session and submitting from both produces only one subscription and one paid invoice.
+For another customer, open hosted checkout in one tab, request a different price in the second tab, and verify that the superseded tab cannot complete and only the replacement can collect payment.
+If delayed payment methods are enabled, repeat the price change with the first payment still pending and verify that checkout does not issue a second payable link for the existing subscription.
+Keep hosted checkout paused if the stale-session drain or single-subscription checks fail.
+Before reopening, verify that the backend and website have rolled out, `trial.enabled` is false, no hosted plan or billing interval offers a trial or promotion code, and no independent Stripe Payment Link for hosted signup is still active.
+Reconcile existing Stripe subscription statuses under the new policy, including subscriptions without instances, and confirm that paid accounts and unexpired trials retain access while a zero-charge first invoice does not grant it.
+If Stripe is unavailable while the platform processes `customer.subscription.created`, the webhook returns an error so Stripe can redeliver the event.
+If redelivery has not established a local subscription binding after Stripe recovers, replay the failed creation event, since dashboard and nightly payment recovery cannot discover an unbound subscription.
+Reopen hosted checkout only after these checks pass.
 
 ### Trial cap rollout
 

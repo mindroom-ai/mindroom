@@ -63,9 +63,10 @@ __all__ = [
 # 16: ExecuteRequest config_snapshot may carry ai_policy for worker-side AI-service tool enforcement.
 # 17: agent CLI tools list accepts toolkit filtering and tools describe supports multi-function toolkits.
 # 18: /execute progress lines carry intact unclipped reports within the redaction budget, never a raw tail.
+# 19: runners recognize `thread=` keys and resolve workspace and credential scope from their normal worker key.
 # A wire model change bumps this, except an opt-in field declared with ``exclude_if``;
 # `tests/test_worker_protocol_schema.py` pins each version's schema.
-WORKER_PROTOCOL_VERSION = 18
+WORKER_PROTOCOL_VERSION = 19
 
 FailureKind = Literal["tool", "worker"]
 

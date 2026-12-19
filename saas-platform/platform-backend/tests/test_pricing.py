@@ -1,7 +1,6 @@
 """Tests for pricing module."""
 
 from pathlib import Path
-from unittest.mock import patch
 
 import pytest
 import yaml
@@ -97,7 +96,7 @@ class TestPricingConfig:
         assert set(model.plans) == {"free", "byok", "hobby", "pro", "enterprise"}
 
         # Check trial configuration
-        assert model.trial.enabled is True
+        assert model.trial.enabled is False
         assert model.trial.days == 3
         assert "byok" in model.trial.applicable_plans
         assert "hobby" in model.trial.applicable_plans
@@ -288,31 +287,8 @@ class TestPricingHelperFunctions:
 
     def test_is_trial_enabled_for_plan(self) -> None:
         """Test checking if trial is enabled for plans."""
-        # Trial enabled for hosted paid plans
-        assert is_trial_enabled_for_plan("byok") is True
-        assert is_trial_enabled_for_plan("hobby") is True
-        assert is_trial_enabled_for_plan("pro") is True
-
-        # Trial not enabled for free and enterprise
-        assert is_trial_enabled_for_plan("free") is False
-        assert is_trial_enabled_for_plan("enterprise") is False
-
-        # Non-existent plan
-        assert is_trial_enabled_for_plan("nonexistent") is False
-
-    def test_trial_disabled_globally(self) -> None:
-        """Test behavior when trial is disabled globally."""
-        # Temporarily modify the config to disable trials
-        model = load_pricing_config_model()  # noqa: F841
-
-        with patch("backend.pricing.PRICING_CONFIG_MODEL") as mock_model:
-            # Create a mock with trial disabled
-            mock_model.trial.enabled = False
-            mock_model.trial.applicable_plans = ["byok", "hobby", "pro"]
-
-            # Mock the function to use our patched model.
-            with patch("backend.pricing.load_pricing_config_model", return_value=mock_model):
-                assert is_trial_enabled_for_plan("byok") is False
+        for tier in ("byok", "hobby", "pro", "free", "enterprise", "nonexistent"):
+            assert is_trial_enabled_for_plan(tier) is False
 
 
 class TestPricingIntegration:

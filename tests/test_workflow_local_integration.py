@@ -104,7 +104,7 @@ class LocalWorkflowStack(WorkflowStack):
             cancellation_grace_seconds=0.2,
             cancellation_poll_interval_seconds=0.02,
         )
-        self.engine = WorkflowEngine(self.store, self.scripts, self.broker)
+        self.engine = WorkflowEngine(self.store, self.scripts, self.broker, runtime_paths=self.context.runtime_paths)
         self.engine.owner_access = self._owner_access
         self.engine.owner_limits = self._owner_limits
         self.context.orchestrator.workflow_engine = self.engine  # type: ignore[union-attr]

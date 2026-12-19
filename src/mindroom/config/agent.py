@@ -536,6 +536,15 @@ class AgentConfig(BaseModel):
             "Let authorized users SSH from the operator's tailnet to the dedicated worker this agent's shell uses"
         ),
     )
+    # Keep existing timed grant hashes unchanged when thread workers are disabled.
+    thread_workers: bool = Field(
+        default=False,
+        exclude_if=lambda value: value is False,
+        description=(
+            "Use separate compute per conversation thread and normal worker key on Docker or Kubernetes, "
+            "without changing workspace or credential scope; requires idle worker cleanup"
+        ),
+    )
     named_workers: int = Field(
         default=0,
         ge=0,
