@@ -396,6 +396,8 @@ async def test_native_voice_runner_keeps_sdk_greeting_rate_usage_and_caller_auth
     voice._room = Mock(spec=rtc.Room)
     respond = AsyncMock(return_value=CallAgentResponse("Synthetic task done."))
     usage = AsyncMock()
+    notices = asyncio.Queue[str]()
+    terminated = Mock()
     options = LiveVoiceAgentOptions(
         get_instructions=AsyncMock(return_value="Synthetic instructions"),
         model="gpt-live-1.2",
@@ -404,6 +406,8 @@ async def test_native_voice_runner_keeps_sdk_greeting_rate_usage_and_caller_auth
         respond=respond,
         record_usage=usage,
         native_video=True,
+        on_session_error=notices.put_nowait,
+        on_session_terminated=terminated,
         greeting_instructions="Say hello to the synthetic caller.",
     )
     monkeypatch.setattr(
@@ -495,11 +499,27 @@ async def test_native_voice_runner_keeps_sdk_greeting_rate_usage_and_caller_auth
             await _quiet_hint(provider, "unbound_suffix", offset_ms=8000)
             assert await finals.get() == "send the report."
             assert respond.await_count == 2
+
+            voice.set_native_screen("caller", "new-share", "new-track", 2, lambda: None, lambda *_event: None)
+            voice.admit_native_screen(2)
+            assert "sharing is on" in (await provider.commands.get())["content"]
+            provider.send("error", error={"type": "content_filter"})
+            assert "moderation stopped that reply" in await notices.get()
+            assert "sharing is off" in (await provider.commands.get())["content"]
+            assert session.video_ready
+            terminated.assert_not_called()
+            provider.send("session.resumed")
+            assert "sharing is off" in (await provider.commands.get())["content"]
+            provider.send("session.input_transcript.delta", delta="What time is it?", start_ms=9200, end_ms=9600)
+            await _quiet_hint(provider, "after_moderation", offset_ms=9700)
+            assert await finals.get() == "What time is it?"
+            assert (await provider.commands.get())["delegation_id"] == "after_moderation"
             assert voice._native_session is session
             assert session.session_id == _ID
             assert [call.args[0] for call in respond.await_args_list] == [
                 " Please find the train times but don't book anything.",
                 "Could you speak a bit faster?",
+                "What time is it?",
             ]
         finally:
             starting.cancel()
@@ -520,3 +540,24 @@ async def _quiet_hint(provider: _Provider, identifier: str, *, offset_ms: int) -
     )
     update = await provider.commands.get()
     assert (update["type"], update["delegation_id"], update["content"]) == ("session.thinking.append", identifier, "")
+
+
+@pytest.mark.parametrize("started", [False, True])
+async def test_provider_errors_fail_closed_on_startup_or_when_not_moderation(
+    started: bool,
+    provider: _Provider,
+) -> None:
+    """A startup content error and a running transport error must not look like readiness."""
+    errors: asyncio.Queue[llm.RealtimeModelError] = asyncio.Queue()
+    async with _model(lambda session: session.on("error", errors.put_nowait)) as model, asyncio.timeout(10):
+        session = model.session()
+        await session._update_session()
+        await provider.opened.wait()
+        if started:
+            provider.send("session.started", session={"id": _ID})
+            await session.wait_ready()
+        provider.send("error", error={"code": "connection_lost" if started else "content_filter"})
+        failure = await errors.get()
+        assert not failure.recoverable
+        assert not session.video_ready
+        assert not session.publish_video(_picture(220), lambda: True)

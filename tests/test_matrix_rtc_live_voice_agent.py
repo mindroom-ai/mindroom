@@ -496,3 +496,50 @@ async def test_native_live_keeps_explicit_stills_but_not_the_paired_control_bind
     respond.assert_not_awaited()
     assert sink.results == [("A chart.", "stills")]
     await runner.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("capture", ["stills", "paired"])
+async def test_capture_boundary_preserves_accepted_voice_and_retires_only_bound_work(capture: str) -> None:
+    """Stop must not interrupt a plain research turn, even if a share-bound turn is queued."""
+    entered, finish = asyncio.Event(), asyncio.Event()
+
+    async def respond(prompt: str, _tools: object) -> CallAgentResponse:
+        assert prompt == "Find the next train."
+        entered.set()
+        await finish.wait()
+        return CallAgentResponse("The next train is at nine.")
+
+    relay = Mock(spec=LiveRelay, turn="matched", closed=False)
+    snapshot = AsyncMock()
+    use_still = False
+    sink = CommentarySink()
+    runner = _LiveDelegationRunner(
+        _options(
+            respond,
+            native_video=True,
+            caller_speech_source=lambda: ("caller", "mic"),
+            desktop_relay=lambda: relay,
+            speech_responder=lambda: snapshot if use_still else None,
+        ),
+        cast("GPTLiveSession", sink),
+    )
+    deadline = asyncio.get_running_loop().time() + 5
+    runner.submit_native("voice", SettledCallerRequest("Find the next train.", deadline, ("caller", "mic")))
+    async with asyncio.timeout(2):
+        await entered.wait()
+        use_still = capture == "stills"
+        runner.on_speech_started(InputSpeechStartedEvent())
+        runner.user_spoke()
+        text = "What is visible?" if use_still else "MindRoom, ask the agent to click Save, end request."
+        runner.submit_native("share", SettledCallerRequest(text, deadline, ("caller", "mic")))
+        ordinary, captured = tuple(runner._tasks)
+        runner.retire_speech()
+        finish.set()
+        await asyncio.gather(ordinary, captured, return_exceptions=True)
+    assert not ordinary.cancelled()
+    assert captured.cancelled()
+    relay.close.assert_called_once()
+    snapshot.assert_not_awaited()
+    assert sink.results == [("The next train is at nine.", "voice")]
+    await runner.aclose()

@@ -2741,7 +2741,7 @@ class CallManager:
                 await get_system_prompt(),
                 agent_display_name=self._config.agents[self._agent_name].display_name,
                 counter=openai_model_counter(live_config.model),
-                origin_context=None if native_video else origin_context,
+                origin_context=origin_context,
                 native_video=native_video,
             )
 

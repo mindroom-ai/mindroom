@@ -3937,9 +3937,11 @@ async def test_cascaded_delegate_receives_origin_brief(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("native_video", [False, True])
 async def test_live_call_instructions_and_delegate_include_origin_brief(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    native_video: bool,
 ) -> None:
     """Live calls brief both the speaking model and its delegate agent."""
     tooling_kwargs: dict[str, object] = {}
@@ -3962,7 +3964,13 @@ async def test_live_call_instructions_and_delegate_include_origin_brief(
     client = _client()
     client.room_get_state.return_value = _state_response(_remote_member_event(), _agent_call_state_event())
     bridge = FakeBridge()
-    manager = _manager(client, bridge, tmp_path, _live_config(), tool_support=_origin_tool_support())
+    manager = _manager(
+        client,
+        bridge,
+        tmp_path,
+        _live_config(native_video=native_video),
+        tool_support=_origin_tool_support(),
+    )
 
     await _deliver(manager, manager.on_room_event(_room(), _member_unknown_event()))
 
@@ -3971,7 +3979,10 @@ async def test_live_call_instructions_and_delegate_include_origin_brief(
     live_instructions = await options.get_instructions()
     assert live_instructions.startswith("You are Helper.\n\n")
     assert "Book the 9am train" in live_instructions
-    assert live_instructions.endswith(_LIVE_VOICE_INSTRUCTIONS)
+    if native_video:
+        assert "For paired window control only" in live_instructions
+    else:
+        assert live_instructions.endswith(_LIVE_VOICE_INSTRUCTIONS)
     assert "Book the 9am train" in tooling_kwargs["origin_brief"](fake_token_counter())
     assert 'thread_id "$root"' in str(tooling_kwargs["handoff_note"])
     await manager.shutdown()

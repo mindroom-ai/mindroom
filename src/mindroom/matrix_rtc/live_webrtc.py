@@ -494,11 +494,20 @@ class LiveWebRTCSession(llm.DuplexSession[_LiveEvent]):
         ):
             return
         elif kind == "error":
-            # Fence now, but let an already accepted session report its final usage.
-            self._begin_close(graceful=True)
-            self.emit("openai_server_event_received", event)
-            self._emit_error(llm.RealtimeError("GPT-Live WebRTC reported a provider error"))
-            return
+            error = event.get("error")
+            if (
+                self._session_id is None
+                or not isinstance(error, dict)
+                or "content_filter" not in (error.get("code"), error.get("type"))
+            ):
+                # Unknown or startup errors are fatal; an accepted session can still report final usage.
+                self._begin_close(graceful=True)
+                self.emit("openai_server_event_received", event)
+                self._emit_error(llm.RealtimeError("GPT-Live WebRTC reported a provider error"))
+                return
+            # Moderation can cut off a reply without closing the conversation.
+            self.clear_video()
+            self.retire_caller_speech()
         # No pre-start transcript can be attributed to the accepted provider session.
         if kind != "session.closed" and self._session_id is None:
             return

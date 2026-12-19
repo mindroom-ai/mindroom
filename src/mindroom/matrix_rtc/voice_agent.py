@@ -389,7 +389,7 @@ class _AuthorizedParticipantAudioInput:
 
 
 #: Modules the optional ``matrix_calls`` extra provides; pyproject.toml owns its package requirements.
-MATRIX_CALLS_MODULES = ["livekit.rtc", "livekit.agents", "livekit.plugins.openai"]
+MATRIX_CALLS_MODULES = ["aiortc", "livekit.rtc", "livekit.agents", "livekit.plugins.openai"]
 
 
 def matrix_calls_dependencies_available() -> bool:
