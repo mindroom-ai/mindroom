@@ -7791,14 +7791,17 @@ Each route below is under `/api/rooms/{room_id}`, and `{agent_user_id}` is the a
 
 An entry has `name`, `path`, `kind` (`file`, `folder`, or `link`), `size` (0 for a folder or link), `mtime` in milliseconds since the epoch, and for a link `target`, which is `file` or `folder`, or null when it leads outside, to a hidden credential, or nowhere.
 A listing takes in at most 5000 of a folder's entries, hidden ones included, and `truncated` says when there were more.
-Before the agent's first turn for this person its workspace does not exist yet, and the workspace itself lists empty.
+A missing workspace lists empty.
+In a recorded `user` scope, the workspace may already have been prepared for mounting and contain files written by a sibling worker before the agent's first turn for this person.
 A file's `content` is its text when it is valid UTF-8, with `encoding: "utf-8"`, and base64 otherwise, with `encoding: "base64"`; its `etag` is the SHA-256 of its content, in hex.
 Files over 5 MiB answer 413, to read and to save.
 
 A save sends `content` as text, or as base64 with `encoding: "base64"`.
 Without `etag` it overwrites the file; with the `etag` the client read, it saves only while the file still has that content, and otherwise answers 409 with `{"detail", "etag"}`, where `etag` is the file's current one, or null once it is gone.
 With `"create": true`, for a new file, it saves only where nothing is yet, not even a link leading nowhere, and otherwise answers 409 and changes nothing; it can't be combined with `etag`, which answers 422.
-A save is atomic, keeps an existing file's permissions, and makes the folders above a new file; the first save or new folder in a workspace not made yet makes it as the agent's first turn would.
+A save is atomic, keeps an existing file's permissions, and makes the folders above a new file.
+The first save or new folder materializes a workspace that is missing or has only been prepared for mounting, just as the agent's first turn would.
+An instance with existing session state or a previous workspace remains discoverable while its newly prepared workspace awaits initialization.
 Making a folder where something already is, or moving onto a taken name, answers 409, and moving a folder into itself answers 400.
 
 A missing, unknown, or expired session answers 401.
@@ -20874,8 +20877,11 @@ In an encrypted call the active outbound voice key must have been exposed only t
 After the first admitted image only that device may receive voice or media keys for the logical call, including after Stop or reconnect.
 Subsequent speech is withheld from transcript consumers for the rest of the logical call; ordinary agent text and tool history can still describe the screen.
 The authoritative private-instance owner records, invited-room and pending-invite ledgers, personal-room records, conversation modes, auto-approve windows, shared-directory membership, and contacts live in primary-only `tracking/`.
+Private workspace mount reservations also live in `tracking/`, and writes inside a reserved dedicated mount cannot activate the instance.
 The Desktop pairing discovery publisher keeps a restart marker in `tracking/` without storing any credentials, user IDs, or pairing details in it.
-Dedicated Docker and Kubernetes workers mount only workspaces and shared directories. The Kubernetes `static_runner` sidecar still mounts `agents/`, `private_instances/`, and `shared_directories/` read-write, but neither `agent_state/` nor `tracking/` is on those mounts.
+Dedicated Docker and Kubernetes workers mount only workspaces and shared directories.
+The Kubernetes `static_runner` sidecar still mounts `agents/`, `private_instances/`, and `shared_directories/` read-write, but neither `agent_state/` nor `tracking/` is on those mounts.
+The sidecar can create an unreserved root for a configured private agent under an already recorded requester scope, making the instance discoverable even without session state.
 Outside Kubernetes, `MINDROOM_STATIC_RUNNER_AGENT_STORAGE` declares that the runner sees agent workspaces; operators must restrict its mounts to the workspace and shared-directory trees and keep primary state and any separate session volume out of the runner.
 The static runner shares the pod network, but a native sidecar reserves the API port before the runner starts and across primary-container restarts; the primary borrows the TCP listener through a Unix control socket the runner cannot mount.
 Paused subagents' attachment grants and pending handoffs are stored in primary-only `subagent_sessions/`; worker-writable run metadata cannot grant access to an attachment.
@@ -20955,6 +20961,8 @@ A human penetration test of the proxy core is recommended before the broker is e
 
 [Worker scopes](https://docs.mindroom.chat/deployment/sandbox-proxy/#worker-scopes) lists the workspaces each dedicated worker mounts.
 A `user` worker mounts several agents' workspaces, so code working in one of them can read and write the others.
+For a recorded requester scope, the primary prepares the authorized workspace mounts together so an agent's first use does not replace a worker already serving its sibling.
+A mount reservation alone does not make the instance discoverable or eligible for background work.
 
 A shared directory lives at `shared_directories/<owner>/<name>/` and mounts read-write into its owner's dedicated workers and read-only into each member's.
 No dedicated worker mounts `shared_directories/` or an owner directory below it, so worker code cannot replace a directory another worker mounts; the primary creates and empties these directories through no-follow descriptors, reads and writes files there only through the path tools' no-follow confinement and atomic writes, and indexes a knowledge base configured inside one without following links.
@@ -28365,11 +28373,22 @@ What a worker can see depends on the backend:
 
 `shell` and `filesystem` use the agent's workspace as their default working directory (`base_dir`); this is a convenience, not a boundary.
 
-A missing or linked workspace is not mounted.
+For a recorded requester with a dedicated `user` worker, the primary prepares missing authorized private workspaces before mounting them.
+That preparation does not initialize a private agent instance.
+A workspace that is still missing after preparation, or is reached through a link, is not mounted.
 Assigned knowledge that is missing, reached through a link, or inside another agent's workspace, a private instance, a shared directory the worker does not mount, or a worker root is not mounted either, and the worker sees an empty knowledge folder.
 Kubernetes knowledge mounts are described in [Knowledge Source Visibility](https://docs.mindroom.chat/deployment/kubernetes/#knowledge-source-visibility).
 Any change to a dedicated worker's launch configuration, mounts, environment, or tool and plugin config recreates the worker on its next use, which ends its tmux sessions, background shells, and computer sessions.
 Adding, removing, or re-scoping a `worker_scope: user` agent changes every user worker's mounts, so those workers are recreated too.
+
+If a sibling worker writes a file where first-use setup needs a template directory or a managed knowledge link, setup refuses the conflict and the reservation stays pending.
+Move the conflicting data to a safe location, then retry normal first-use setup.
+
+Before rolling back to a primary that predates mount reservations, drain primary and worker writes and take a consistent backup of the data, including `tracking/`.
+Do not serve with that older primary while `tracking/private_instances/<scope>/.workspace-reserved-<agent>` markers are pending: it treats mount-only roots as initialized.
+Complete pending setup with a compatible release before downgrading, or preserve later writes separately and restore a consistent pre-upgrade snapshot.
+If a pending entry belongs to an earlier `private.root`, temporarily restore that value on a compatible release, complete authorized first-use setup, then restore the intended configuration.
+Do not simply delete the reservation markers.
 
 ### Dashboard credentials and worker scopes
 

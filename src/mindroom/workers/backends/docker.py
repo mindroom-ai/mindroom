@@ -59,6 +59,7 @@ from mindroom.workers.backends._dedicated_worker_common import (
     tailnet_ssh_marked,
     validate_dedicated_worker_extra_env,
     validate_unique_worker_visible_paths,
+    workspace_source_inodes,
 )
 from mindroom.workers.backends._lifecycle import (
     WorkerLifecycleState,
@@ -317,9 +318,16 @@ def _container_name_for_worker(worker_key: str, *, prefix: str, runtime_namespac
     return f"{_container_name_prefix(prefix)}-{digest}"
 
 
-def _launch_hash(image: str, arguments: Mapping[str, object]) -> str:
-    """Return the digest of one ``containers.run`` call, given without its launch-hash label."""
-    return stable_json_digest({"image": image, **arguments})
+def _launch_hash(
+    image: str,
+    arguments: Mapping[str, object],
+    workspace_mounts: tuple[ScopedWorkspaceMount, ...],
+) -> str:
+    """Digest the ``containers.run`` call (before adding its launch-hash label) and any pinned sources."""
+    payload = {"image": image, **arguments}
+    if sources := workspace_source_inodes(workspace_mounts):
+        payload["workspace_sources"] = sources
+    return stable_json_digest(payload)
 
 
 def _ensure_docker_dependencies(runtime_paths: RuntimePaths) -> None:
@@ -522,8 +530,7 @@ def configure_docker_worker_backend(
 class _DockerLaunch:
     """One worker container's ``containers.run`` call: the image ID it passes and exactly its keyword arguments.
 
-    ``launch_hash`` digests the image and every argument but the launch-hash label that carries it, so a
-    container whose label differs from a launch rendered now was run with some other argument.
+    ``launch_hash`` digests the image, every argument but the launch-hash label, and pinned mount sources.
     """
 
     image: str
@@ -1163,7 +1170,8 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
         image_id = self._configured_image_id()
         if container is None:
             return _WorkerContainerState(container=None, current=False, image_id=image_id, mounts=[])
-        mounts = self._worker_mounts(paths, spec=spec, launch=launch, materialize_projection=False)
+        workspace_mounts = self._plan_workspace_mounts(spec, launch, create_shared=False)
+        mounts = self._worker_mounts(paths, spec, launch, workspace_mounts, materialize_projection=False)
         render_image_id = image_id or self._container_image_id(container)
         current = (
             mounts is not None
@@ -1173,6 +1181,7 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
                 spec.worker_key,
                 image_id=render_image_id,
                 mounts=mounts,
+                workspace_mounts=workspace_mounts,
                 startup_manifest_hash=self._startup_manifest_hash(spec, launch),
                 ssh=self._ssh_marked(spec, launch),
             ).launch_hash
@@ -1185,6 +1194,7 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
         *,
         image_id: str,
         mounts: Sequence[tuple[Path, str, bool]],
+        workspace_mounts: tuple[ScopedWorkspaceMount, ...],
         startup_manifest_hash: str,
         ssh: bool,
     ) -> _DockerLaunch:
@@ -1229,7 +1239,7 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
                 else docker_worker_default_security_options()
             ),
         }
-        launch_hash = _launch_hash(image_id, arguments)
+        launch_hash = _launch_hash(image_id, arguments, workspace_mounts)
         labels[LABEL_LAUNCH_CONFIG_HASH] = launch_hash
         return _DockerLaunch(image=image_id, arguments=arguments, launch_hash=launch_hash)
 
@@ -1277,13 +1287,15 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
             image_id = self._pull_configured_image()
             self._check_not_shutting_down()
         startup_manifest_hash = self._write_startup_manifest(paths, spec=spec, launch=launch)
-        mounts = self._worker_mounts(paths, spec=spec, launch=launch, materialize_projection=True)
+        workspace_mounts = self._plan_workspace_mounts(spec, launch, create_shared=False)
+        mounts = self._worker_mounts(paths, spec, launch, workspace_mounts, materialize_projection=True)
         assert mounts is not None, "a materialized config projection is ready"
         self._prepare_nested_storage_mount_targets(paths, (mount[1] for mount in mounts))
         rendered = self._render_launch(
             spec.worker_key,
             image_id=image_id,
             mounts=mounts,
+            workspace_mounts=workspace_mounts,
             startup_manifest_hash=startup_manifest_hash,
             ssh=self._ssh_marked(spec, launch),
         )
@@ -1518,13 +1530,14 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
     def _worker_mounts(
         self,
         paths: _DockerWorkerPaths,
-        *,
         spec: WorkerSpec,
         launch: WorkerLaunchConfig,
+        workspace_mounts: tuple[ScopedWorkspaceMount, ...],
+        *,
         materialize_projection: bool,
     ) -> list[tuple[Path, str, bool]] | None:
         """Return a worker's bind mounts in container order, or None while its config projection is not written."""
-        storage_mounts = self._scoped_storage_mount_specs(spec, launch)
+        storage_mounts = self._scoped_storage_mount_specs(spec, launch, workspace_mounts)
         config_mounts, projection = self._projection_manager.config_mount_specs(
             paths.state,
             launch=launch,
@@ -1573,6 +1586,7 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
         launch: WorkerLaunchConfig,
         *,
         create_shared: bool,
+        prepare_private: bool = False,
     ) -> tuple[ScopedWorkspaceMount, ...]:
         return plan_scoped_workspace_mounts(
             worker_key=resolve_state_scope_worker_key(spec.worker_key, spec.state_scope_worker_key),
@@ -1581,6 +1595,7 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
             private_agent_names=spec.private_agent_names,
             resolved_agent_policies=launch.agent_policies,
             create_shared=create_shared,
+            prepare_private=prepare_private,
         )
 
     def _plan_shared_directory_mounts(
@@ -1595,10 +1610,14 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
             resolved_agent_policies=launch.agent_policies,
         )
 
-    def _scoped_storage_mount_specs(self, spec: WorkerSpec, launch: WorkerLaunchConfig) -> list[tuple[Path, str, bool]]:
+    def _scoped_storage_mount_specs(
+        self,
+        spec: WorkerSpec,
+        launch: WorkerLaunchConfig,
+        workspace_mounts: tuple[ScopedWorkspaceMount, ...],
+    ) -> list[tuple[Path, str, bool]]:
         mount_specs = [
-            (mount.local_path, str(mount.worker_visible_path), mount.read_only)
-            for mount in self._plan_workspace_mounts(spec, launch, create_shared=False)
+            (mount.local_path, str(mount.worker_visible_path), mount.read_only) for mount in workspace_mounts
         ]
         mount_specs.extend(
             (mount.local_path, str(mount.worker_visible_path), mount.read_only)
@@ -1624,13 +1643,13 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
             return None
         try:
             state_scope_worker_key = resolve_state_scope_worker_key(spec.worker_key, spec.state_scope_worker_key)
-            recheck_workspace_mounts = (
-                not entry.workspace_mounts or resolved_worker_key_scope(state_scope_worker_key) == "user"
-            )
+            prepare_private = resolved_worker_key_scope(state_scope_worker_key) == "user"
+            recheck_workspace_mounts = not entry.workspace_mounts or prepare_private
             if recheck_workspace_mounts and entry.workspace_mounts != self._plan_workspace_mounts(
                 spec,
                 launch,
                 create_shared=False,
+                prepare_private=prepare_private,
             ):
                 self._invalidate_ready_worker(spec.worker_key)
                 return None

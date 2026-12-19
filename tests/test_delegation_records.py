@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from mindroom.config.agent import AgentConfig, AgentPrivateConfig
+from mindroom.config.agent import AgentConfig, AgentPrivateConfig, AgentPrivateKnowledgeConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.delegation import records
@@ -28,8 +28,15 @@ from mindroom.delegation.records import (
     DelegationRecordOwner,
 )
 from mindroom.delegation.state import SubagentPersona
-from mindroom.private_storage.private_instance_identity_store import private_instances_for_agent
+from mindroom.private_storage import workspace_reservations
+from mindroom.private_storage.private_instance_identity_store import (
+    load_private_instance_identity,
+    private_instance_identity_payload,
+    private_instance_record_path,
+    private_instances_for_agent,
+)
 from mindroom.redaction import REDACTED
+from mindroom.runtime_resolution import resolve_agent_runtime, resolve_agent_storage
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from tests.runtime_fixture_helpers import test_runtime_paths
 
@@ -311,14 +318,16 @@ async def test_a_record_that_reached_its_event_cap_can_still_finish(
 
 
 @pytest.mark.asyncio
-async def test_a_task_too_large_to_finish_is_refused_at_start(tmp_path: Path) -> None:
+@pytest.mark.parametrize("private_child", [False, True])
+async def test_a_task_too_large_to_finish_is_refused_at_start(tmp_path: Path, *, private_child: bool) -> None:
     """A new run.json keeps room for what finish adds, so a record never starts that could not finish."""
-    owner = DelegationRecordOwner(_config(), test_runtime_paths(tmp_path))
+    owner = DelegationRecordOwner(_config(private_child=private_child), test_runtime_paths(tmp_path))
     near_cap = (4 << 20) - (64 << 10)
 
     with pytest.raises(DelegationRecordLimitError):
         await _start(owner, _metadata(task="t" * near_cap))
 
+    assert private_instances_for_agent(owner.runtime_paths.storage_root, "child", "user") == ()
     handle = await _start(owner, _metadata(task="t" * (near_cap - 4 * (64 << 10))))
     large_inline = "v" * ((64 << 10) - 16)
     await owner.finish(handle, status="failed", output=large_inline, error=large_inline, usage={"note": large_inline})
@@ -1060,15 +1069,216 @@ async def test_private_child_record_uses_requester_scope_and_caller_receipt(tmp_
         await owner.reopen(DelegationRecordLocator.from_dict(wrong_scope))
 
 
-@pytest.mark.asyncio
-async def test_a_private_child_record_registers_the_child_instance_owner(tmp_path: Path) -> None:
-    """A delegation can write a private child's first data before the child runs; its owner record must come first."""
-    runtime_paths = test_runtime_paths(tmp_path)
-    owner = DelegationRecordOwner(_config(private_child=True), runtime_paths)
-    await _start(owner, delegation_id="first-child-data")
+@pytest.fixture
+def private_child_with_template(tmp_path: Path) -> tuple[DelegationRecordOwner, Path]:
+    """Configure a private template whose directory the test can supply before or after first use."""
+    template = tmp_path / "template"
+    config = _config(private_child=True)
+    private = config.agents["child"].private
+    assert private is not None
+    private.template_dir = str(template)
+    private.knowledge = AgentPrivateKnowledgeConfig(path="docs")
+    return DelegationRecordOwner(config, test_runtime_paths(tmp_path)), template
 
-    instances = private_instances_for_agent(runtime_paths.storage_root, "child", "user")
+
+@pytest.fixture
+def recordless_child(
+    private_child_with_template: tuple[DelegationRecordOwner, Path],
+) -> tuple[DelegationRecordOwner, Path]:
+    """A retained requester scope holds real old data but has no primary owner record or child workspace."""
+    owner, template = private_child_with_template
+    _install_child_template(template)
+    base = owner.runtime_paths.storage_root
+    child = resolve_agent_storage("child", owner.config, owner.runtime_paths, execution_identity=_identity("child"))
+    scope = base / child.scope_path.parent
+    sibling = scope / "sibling"
+    sibling.mkdir(parents=True)
+    (sibling / "older-data.txt").write_text("Retained", encoding="utf-8")
+    assert not child.workspace(owner.config, owner.runtime_paths).root.exists()
+    return owner, scope
+
+
+@pytest.mark.asyncio
+async def test_recordless_private_child_exports_without_becoming_owned(
+    recordless_child: tuple[DelegationRecordOwner, Path],
+) -> None:
+    """Audit, artifacts and reopened finish still work without a workspace setup or owner record."""
+    owner, scope = recordless_child
+    base = owner.runtime_paths.storage_root
+    handle = await _start(owner, delegation_id="recordless")
+    exported = _record_dir(handle)
+    assert handle.child_workspace.stat().st_mode & 0o777 == 0o700
+    assert _read_events(exported / "events.jsonl")[0]["kind"] == "delegation_started"
+    assert _read_json(_receipt_path(handle))["delegation_id"] == "recordless"
+
+    output = "é" * 100_000
+    await owner.append_event(handle, DelegationEvent(kind="tool_result", data={"result": output}))
+    artifact = _read_events(exported / "events.jsonl")[-1]["data"]["result"]
+    assert artifact["oversized"] is True
+    assert json.loads((exported / artifact["artifact_path"]).read_bytes()) == output
+
+    recovered = DelegationRecordOwner(owner.config, owner.runtime_paths)
+    await recovered.finish(await recovered.reopen(handle.locator), status="completed", output="done")
+    assert _read_json(exported / "run.json")["status"] == "completed"
+    assert (exported / "transcript.md").is_file()
+    assert (exported / "events.jsonl").read_bytes() == (handle.state_dir / "events.jsonl").read_bytes()
+    assert not (handle.child_workspace / "docs").exists()
+    assert not (handle.child_workspace / "knowledge").exists()
+    assert not workspace_reservations.workspace_needs_setup(base, handle.child_workspace)
+    assert load_private_instance_identity(base, scope) is None
+    assert [instance.requester_id for instance in private_instances_for_agent(base, "child", "user")] == [None]
+
+
+@pytest.mark.parametrize("bad_record", ["invalid", "conflicting"])
+@pytest.mark.asyncio
+async def test_cold_recovered_export_rejects_bad_owner_records(
+    recordless_child: tuple[DelegationRecordOwner, Path],
+    bad_record: str,
+) -> None:
+    """Recovery does not treat a bad primary owner record as an authorized unrecorded scope."""
+    owner, scope = recordless_child
+    handle = await _start(owner, delegation_id="owner-changed")
+    path = private_instance_record_path(owner.runtime_paths.storage_root, scope)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = (
+        "null"
+        if bad_record == "invalid"
+        else json.dumps(
+            private_instance_identity_payload("v1:default:user:~@bob:localhost", "@bob:localhost"),
+        )
+    )
+    path.write_text(payload, encoding="utf-8")
+    config = owner.config.model_copy(deep=True)
+    private = config.agents["child"].private
+    assert private is not None
+    private.root = "changed/root"
+
+    recovered = DelegationRecordOwner(config, owner.runtime_paths)
+    resumed = await recovered.reopen(handle.locator)
+    await recovered.finish(resumed, status="completed", output="must stay in tracking")
+    assert _read_events(handle.state_dir / "events.jsonl")[-1]["kind"] == "delegation_finished"
+    assert _read_json(_receipt_path(handle))["status"] == "completed"
+    assert not resumed.child_workspace.exists()
+    assert path.read_text(encoding="utf-8") == payload
+
+
+def _install_child_template(template: Path) -> None:
+    (template / "docs").mkdir(parents=True)
+    (template / "docs" / "starter.md").write_text("Starter", encoding="utf-8")
+
+
+def _setup_child_workspace(owner: DelegationRecordOwner) -> None:
+    resolve_agent_runtime(
+        "child",
+        owner.config,
+        owner.runtime_paths,
+        execution_identity=_identity("child"),
+        create=True,
+    )
+
+
+@pytest.mark.parametrize("late_template", [False, True], ids=["ready", "retry-after-failure"])
+@pytest.mark.asyncio
+async def test_a_private_child_record_registers_the_child_instance_owner(
+    private_child_with_template: tuple[DelegationRecordOwner, Path],
+    *,
+    late_template: bool,
+) -> None:
+    """Export publishes the child, but only ordinary setup may seed its template and link knowledge."""
+    owner, template = private_child_with_template
+    if not late_template:
+        _install_child_template(template)
+    handle = await _start(owner, delegation_id="first-child-data")
+
+    first_audit = (handle.state_dir / "events.jsonl").read_bytes()
+    assert json.loads(first_audit)["kind"] == "delegation_started"
+    assert (_record_dir(handle) / "events.jsonl").read_bytes() == first_audit
+    instances = private_instances_for_agent(owner.runtime_paths.storage_root, "child", "user")
     assert [instance.requester_id for instance in instances] == ["@alice:localhost"]
+    workspace = handle.child_workspace
+    assert not (workspace / "docs").exists()
+    assert not (workspace / "knowledge").exists()
+    assert workspace_reservations.workspace_needs_setup(owner.runtime_paths.storage_root, workspace)
+
+    if late_template:
+        with pytest.raises((OSError, ValueError), match="template"):
+            _setup_child_workspace(owner)
+        assert workspace_reservations.workspace_needs_setup(owner.runtime_paths.storage_root, workspace)
+        _install_child_template(template)
+    _setup_child_workspace(owner)
+    assert (workspace / "docs" / "starter.md").read_text(encoding="utf-8") == "Starter"
+    [knowledge] = (workspace / "knowledge").iterdir()
+    assert knowledge.is_symlink()
+    assert knowledge.resolve() == workspace / "docs"
+    assert not workspace_reservations.workspace_needs_setup(owner.runtime_paths.storage_root, workspace)
+    assert (_record_dir(handle) / "events.jsonl").read_bytes() == first_audit
+
+
+@pytest.mark.parametrize("recovery", ["append", "finish", "changed-root"])
+@pytest.mark.asyncio
+async def test_recovered_export_publishes_the_child_without_completing_setup(
+    private_child_with_template: tuple[DelegationRecordOwner, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    recovery: str,
+) -> None:
+    """An actual export, not a committed audit or a lookup, publishes the owner-backed instance."""
+    owner, _template = private_child_with_template
+    base = owner.runtime_paths.storage_root
+
+    def fail_export(*_args: object) -> None:
+        msg = "Cannot start workspace export"
+        raise OSError(msg)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(records, "_record_directory", fail_export)
+        handle = await _start(owner, delegation_id="tracking-only")
+    assert _read_events(handle.state_dir / "events.jsonl")[0]["kind"] == "delegation_started"
+    assert _read_json(_receipt_path(handle))["delegation_id"] == "tracking-only"
+    assert not _record_dir(handle).exists()
+    assert private_instances_for_agent(base, "child", "user") == ()
+
+    config = owner.config.model_copy(deep=True)
+    if recovery == "changed-root":
+        private = config.agents["child"].private
+        assert private is not None
+        private.root = "changed/root"
+    recovered = DelegationRecordOwner(config, owner.runtime_paths)
+    resumed = await recovered.reopen(handle.locator)
+    assert (resumed.child_workspace != handle.child_workspace) == (recovery == "changed-root")
+    assert not _record_dir(resumed).exists()
+    assert private_instances_for_agent(base, "child", "user") == ()
+    if recovery == "append":
+        await recovered.append_event(resumed, DelegationEvent(kind="output", data={"content": "recovered"}))
+    else:
+        await recovered.finish(resumed, status="completed", output="recovered")
+    assert (_record_dir(resumed) / "events.jsonl").read_bytes() == (handle.state_dir / "events.jsonl").read_bytes()
+    assert [instance.requester_id for instance in private_instances_for_agent(base, "child", "user")] == [
+        "@alice:localhost",
+    ]
+    assert workspace_reservations.workspace_needs_setup(base, resumed.child_workspace)
+    assert workspace_reservations.workspace_needs_setup(base, handle.child_workspace)
+
+
+@pytest.mark.asyncio
+async def test_a_cold_private_delegation_cannot_export_without_persisting_its_reservation(
+    private_child_with_template: tuple[DelegationRecordOwner, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed reservation leaves no creator able to publish a falsely initialized workspace."""
+    owner, _template = private_child_with_template
+    base = owner.runtime_paths.storage_root
+
+    def fail_reservation(*_args: object) -> None:
+        msg = "Cannot persist workspace reservation"
+        raise OSError(msg)
+
+    monkeypatch.setattr(workspace_reservations, "_write_reservation", fail_reservation)
+    with pytest.raises(OSError, match="Cannot persist workspace reservation"):
+        await _start(owner, delegation_id="unreserved")
+
+    assert not (base / "private_instances").exists()
+    assert not list((base / "tracking").rglob("events.jsonl"))
+    assert private_instances_for_agent(base, "child", "user") == ()
 
 
 def test_locator_rejects_malformed_present_execution_identity() -> None:

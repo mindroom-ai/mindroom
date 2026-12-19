@@ -365,11 +365,22 @@ What a worker can see depends on the backend:
 
 `shell` and `filesystem` use the agent's workspace as their default working directory (`base_dir`); this is a convenience, not a boundary.
 
-A missing or linked workspace is not mounted.
+For a recorded requester with a dedicated `user` worker, the primary prepares missing authorized private workspaces before mounting them.
+That preparation does not initialize a private agent instance.
+A workspace that is still missing after preparation, or is reached through a link, is not mounted.
 Assigned knowledge that is missing, reached through a link, or inside another agent's workspace, a private instance, a shared directory the worker does not mount, or a worker root is not mounted either, and the worker sees an empty knowledge folder.
 Kubernetes knowledge mounts are described in [Knowledge Source Visibility](kubernetes.md#knowledge-source-visibility).
 Any change to a dedicated worker's launch configuration, mounts, environment, or tool and plugin config recreates the worker on its next use, which ends its tmux sessions, background shells, and computer sessions.
 Adding, removing, or re-scoping a `worker_scope: user` agent changes every user worker's mounts, so those workers are recreated too.
+
+If a sibling worker writes a file where first-use setup needs a template directory or a managed knowledge link, setup refuses the conflict and the reservation stays pending.
+Move the conflicting data to a safe location, then retry normal first-use setup.
+
+Before rolling back to a primary that predates mount reservations, drain primary and worker writes and take a consistent backup of the data, including `tracking/`.
+Do not serve with that older primary while `tracking/private_instances/<scope>/.workspace-reserved-<agent>` markers are pending: it treats mount-only roots as initialized.
+Complete pending setup with a compatible release before downgrading, or preserve later writes separately and restore a consistent pre-upgrade snapshot.
+If a pending entry belongs to an earlier `private.root`, temporarily restore that value on a compatible release, complete authorized first-use setup, then restore the intended configuration.
+Do not simply delete the reservation markers.
 
 ### Dashboard credentials and worker scopes
 

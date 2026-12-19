@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, cast
 from unittest.mock import AsyncMock, Mock, patch
@@ -17,7 +18,12 @@ from mindroom.config.main import Config
 from mindroom.event_journal.store import EventJournalStore
 from mindroom.matrix.identity import MatrixID
 from mindroom.orchestrator import _MultiAgentOrchestrator
-from mindroom.private_storage.private_instance_identity_store import ensure_private_instance_identity
+from mindroom.private_storage.private_instance_identity_store import (
+    PrivateInstance,
+    ensure_private_instance_identity,
+    private_instance_record_path,
+    scan_private_instances_for_agent,
+)
 from mindroom.response_admission import ResponseAdmissionGate
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.thread_export.models import ThreadExportAccumulator, ThreadExportRoom, ThreadExportTarget
@@ -713,8 +719,12 @@ async def test_symlinked_private_root_is_ignored(tmp_path: Path) -> None:
     assert external_thread.exists()
 
 
-async def test_unreadable_private_identity_clears_that_instance_and_keeps_the_pass_going(tmp_path: Path) -> None:
-    """A private instance whose record cannot be read is cleared like any ownerless root; other targets still export."""
+@pytest.mark.parametrize("unreadable_entry", ["record", "tracking-directory"])
+async def test_unreadable_private_identity_clears_that_instance_and_keeps_the_pass_going(
+    tmp_path: Path,
+    unreadable_entry: str,
+) -> None:
+    """Unverifiable ownership must clear stale exports, never stop other targets from exporting."""
     config = _config(
         tmp_path,
         {
@@ -740,13 +750,19 @@ async def test_unreadable_private_identity_clears_that_instance_and_keeps_the_pa
     )
     export = _export_mock()
 
-    with (
-        patch(
-            "mindroom.private_storage.private_instance_identity_store.load_private_instance_record_payload",
-            side_effect=PermissionError("record unreadable"),
-        ),
-        patch(EXPORT_PATH, new=export),
-    ):
+    record = private_instance_record_path(runtime_paths.storage_root, alice_root.parent)
+    denied = record if unreadable_entry == "record" else record.parent
+    denied_parent = denied.parent.stat()
+    original_open = os.open
+
+    def deny_tracking_entry(path: str | Path, flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
+        if path == denied.name and dir_fd is not None and os.path.samestat(os.fstat(dir_fd), denied_parent):
+            msg = "Private tracking entry is unreadable"
+            raise PermissionError(msg)
+        return original_open(path, flags, mode, dir_fd=dir_fd)
+
+    with patch.object(os, "open", deny_tracking_entry), patch(EXPORT_PATH, new=export):
+        listing = scan_private_instances_for_agent(runtime_paths.storage_root, "secret", "user")
         runner.mark_room_activity("!lobby:localhost")
         await runner._run_pass_once()
 
@@ -758,6 +774,10 @@ async def test_unreadable_private_identity_clears_that_instance_and_keeps_the_pa
         ("@mindroom_code:localhost",),
     ]
     assert not existing_thread.exists()
+    assert listing.instances == (PrivateInstance(alice_root, None),)
+    assert not listing.directory_errors
+    assert len(listing.owner_errors) == 1
+    assert listing.uncertain_scopes == {alice_root.parent}
 
 
 async def test_manual_export_borrows_live_owner_and_reserves_reload_admission(tmp_path: Path) -> None:
