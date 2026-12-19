@@ -1157,6 +1157,64 @@ async def test_leaving_a_call_room_ends_its_call_and_forgets_its_state(tmp_path:
 
 
 @pytest.mark.asyncio
+async def test_admitted_leaves_fence_active_and_starting_calls_before_room_locks(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A batch of own departures stops media in every affected room before joining any reconcile."""
+    active_room, starting_room = _room(), _room(room_id="!other:example.org")
+    rooms = {room.room_id: room for room in (active_room, starting_room)}
+    client, active_bridge, starting_bridge = _client(), FakeBridge(), FakeBridge()
+    client.rooms = rooms
+    config = _config()
+    config.agents["helper"].rooms = list(rooms)
+    bridges = iter((active_bridge, starting_bridge))
+    manager = _manager(client, active_bridge, tmp_path, config, bridge_factory=lambda *_args: next(bridges))
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def hold_start(options: CallVoiceAgentOptions) -> None:
+        starting_bridge.agent_options = options
+        entered.set()
+        await release.wait()
+
+    monkeypatch.setattr(starting_bridge, "start_agent", hold_start)
+    await _reconcile_roster(manager, client, active_room, _remote_member_event())
+    joining = asyncio.create_task(_reconcile_roster(manager, client, starting_room, _remote_member_event()))
+    leaving: asyncio.Task[None] | None = None
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        active, starting = (_call_state(manager, room_id) for room_id in rooms)
+        assert active.session is not None
+        assert starting.starting_call is not None
+        active_fence, starting_fence = MagicMock(), MagicMock()
+        active.session.deps.begin_bridge_close = active_fence
+        starting.starting_call.session.deps.begin_bridge_close = starting_fence
+        revisions = active.screen_revision, starting.screen_revision
+        async with manager._locks.setdefault(active_room.room_id, asyncio.Lock()):
+            leaving = asyncio.create_task(
+                manager.on_sync_room_membership(joined_room_ids=set(), left_room_ids=rooms.keys()),
+            )
+            await _wait_until(lambda: (active.screen_revision, starting.screen_revision) != revisions)
+            active_fence.assert_called_once_with()
+            starting_fence.assert_called_once_with()
+            assert manager._departed_rooms == set(rooms)
+            assert not leaving.done()
+            assert not active_bridge.closed
+            assert not starting_bridge.closed
+    finally:
+        release.set()
+        async with asyncio.timeout(5):
+            await joining
+            if leaving is not None:
+                await leaving
+
+    assert active_bridge.closed
+    assert starting_bridge.closed
+    assert manager._rooms == {}
+    await manager.shutdown()
+
+
+@pytest.mark.asyncio
 @pytest.mark.usefixtures("deliver_frame_keys")
 async def test_call_room_joins_a_new_call_after_the_bot_rejoins(tmp_path: Path) -> None:
     """After a leave and rejoin, the next call gets a fresh session without the keys queued before the leave."""
@@ -2402,6 +2460,73 @@ async def test_reply_revocation_stops_call_while_admission_is_closed(
     await asyncio.wait_for(_drain_background_tasks(manager), timeout=1)
     access.assert_awaited_once()
     post.assert_awaited_once()
+    await manager.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
+@pytest.mark.parametrize("replace_call", [False, True], ids=["same-call", "replacement"])
+async def test_reply_denial_fences_before_room_lock_without_revoking_a_replacement(
+    tmp_path: Path,
+    replace_call: bool,
+) -> None:
+    """Only a denied call is fenced, and its waiting cleanup cannot touch the next authorized call."""
+    client, room, bridge, successor = _client(), _room(), FakeBridge(), FakeBridge()
+    config = _config()
+    memberships = await _grant_room_memberships(config, client, tmp_path)
+    bridges = iter((bridge, successor))
+    manager = _manager(
+        client,
+        bridge,
+        tmp_path,
+        config,
+        agent_reply_memberships=memberships,
+        bridge_factory=lambda *_args: next(bridges),
+    )
+    await _reconcile_roster(manager, client, room, _remote_member_event())
+    watched = _call_state(manager)
+    original, session = watched.logical_call, watched.session
+    assert original is not None
+    assert session is not None
+    fence = MagicMock()
+    session.deps.begin_bridge_close = fence
+    revoking: asyncio.Task[None] | None = None
+    try:
+        async with manager._locks.setdefault(ROOM_ID, asyncio.Lock()):
+            await asyncio.wait_for(manager.revoke_reply_authorization(), 3)
+            fence.assert_not_called()
+            _leave_grant_room(memberships, config)
+            assert not manager.is_authorized_call_member(original.requester_id, ROOM_ID)
+            revoking = asyncio.create_task(manager.revoke_reply_authorization())
+            await _wait_until(lambda: original.join_block == "terminal")
+            assert not bridge.closed
+            assert not revoking.done()
+            if replace_call:
+                requester = "@bob:example.org"
+                _set_helper_access(config, users=[requester])
+                await manager._apply_reconciled_members(
+                    room,
+                    watched,
+                    [_member(requester, "BOB")],
+                    agent_call_events=(),
+                    joined_user_ids={BOT_USER, requester},
+                )
+                assert watched.logical_call is not original
+                assert watched.session is not None
+                assert watched.session.deps.bridge is successor
+            else:
+                fence.assert_called_once_with()
+    finally:
+        if revoking is not None:
+            await asyncio.wait_for(revoking, 5)
+
+    assert bridge.closed
+    if replace_call:
+        assert watched.session is not None
+        assert watched.session.deps.bridge is successor
+        assert not successor.closed
+    else:
+        assert watched.session is None
     await manager.shutdown()
 
 

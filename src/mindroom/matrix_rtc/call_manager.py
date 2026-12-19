@@ -586,6 +586,14 @@ class _RoomCall:
         """Return the active session or its pending startup, without granting media readiness."""
         return self.session or (self.starting_call.session if self.starting_call is not None else None)
 
+    def fence_media(self) -> None:
+        """Signal terminal media shutdown without waiting for the room lock or final usage."""
+        if (session := self.current_session) is not None and session.deps.begin_bridge_close is not None:
+            try:
+                session.deps.begin_bridge_close()
+            except Exception:
+                logger.warning("call_process_shutdown_signal_failed", room_id=session.room_id, exc_info=True)
+
     @property
     def requester_id(self) -> str | None:
         """Return the requester of the call this room has joined or is joining."""
@@ -1119,22 +1127,28 @@ class CallManager:
         # Terminal drain has no future rejoins, but sync can still report departures of active calls.
         if not self._shutting_down:
             self._departed_rooms.difference_update(joined_room_ids)
+        # Fence the whole batch before one room's teardown can block the others.
+        departures = []
         for room_id in left_room_ids:
-            if watched := self._rooms.get(room_id):
+            watched = self._rooms.get(room_id)
+            if watched is not None:
+                watched.fence_media()
                 watched.revoke_screen()
             call = self._ws_calls.get(room_id)
             if not self._shutting_down:
                 room = self._known_room(room_id)
                 if call is not None or (room is not None and self._is_configured_call_room(room)):
                     self._departed_rooms.add(room_id)
+            departures.append((room_id, watched, call))
+        for room_id, watched, call in departures:
             if call is not None:
                 await self._close_ws_call(room_id, call, reason="revoked")
-            if room_id in self._rooms:
+            if watched is not None:
                 lock = self._locks.setdefault(room_id, asyncio.Lock())
                 async with lock:
-                    room_call = self._rooms.pop(room_id, None)
-                    if room_call is not None:
-                        await room_call.end_call()
+                    if self._rooms.get(room_id) is watched:
+                        del self._rooms[room_id]
+                        await watched.end_call()
 
     def _desktop_offer(self, event: AuthenticatedToDeviceEvent) -> None:
         content = event.source.get("content")
@@ -1396,8 +1410,10 @@ class CallManager:
         if all(self.is_authorized_call_member(requester_id, room_id) for requester_id in requester_ids):
             return
 
+        fenced_session = room_call.current_session
         if logical_call is not None:
             logical_call.join_block = "terminal"
+        room_call.fence_media()
         if starting_call is not None:
             starting_call.task.cancel()
             await asyncio.gather(starting_call.task, return_exceptions=True)
@@ -1405,9 +1421,13 @@ class CallManager:
 
         lock = self._locks.setdefault(room_id, asyncio.Lock())
         async with lock:
-            # A leave while this recheck waited discards the record, and a rejoin may have created a new one.
-            room_call = self._rooms.get(room_id)
-            if room_call is not None:
+            # A rejoin or fresh session may have replaced the denied call while we waited.
+            current_session = room_call.current_session
+            if (
+                self._rooms.get(room_id) is room_call
+                and room_call.logical_call is logical_call
+                and (current_session is None or current_session is fenced_session)
+            ):
                 await room_call.end_call()
             logger.info(
                 "call_reply_authorization_revoked",
@@ -1422,11 +1442,7 @@ class CallManager:
             return
         self._shutting_down = True
         for room_call in self._rooms.values():
-            if (session := room_call.current_session) is not None and session.deps.begin_bridge_close is not None:
-                try:
-                    session.deps.begin_bridge_close()
-                except Exception:
-                    logger.warning("call_process_shutdown_signal_failed", room_id=session.room_id, exc_info=True)
+            room_call.fence_media()
 
     async def shutdown(self) -> None:
         """Leave every active call."""
@@ -1521,7 +1537,7 @@ class CallManager:
                     room_call = self._observe(room)
                     revision = room_call.screen_revision
                     state = await self._fetch_room_call_state(room)
-                    if self._shutting_down:
+                    if self._shutting_down or room_id in self._departed_rooms:
                         return
                     if state is None:
                         room_call.revoke_screen()
