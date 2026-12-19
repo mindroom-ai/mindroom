@@ -98,11 +98,8 @@ class _AudioChild:
             self._bridge.set_participant_identities(frozenset(message["identities"]))
         elif kind == "VacateRoster":
             self._bridge.vacate_roster()
-        elif kind == "SetScreen":
-            self._bridge.set_screen(message["identity"], message["share_id"], message["track_sid"], self._sample)
-        elif kind == "ClearScreen":
-            self._close_desktop()
-            self._bridge.clear_screen()
+        elif kind in {"SetScreen", "AdmitScreen", "ClearScreen"}:
+            self._handle_screen(message)
         elif kind == "SetFrameKey":
             self._bridge.set_frame_key(message["identity"], decode_key(message["key"]), message["index"])
         elif kind == "Connect":
@@ -121,6 +118,27 @@ class _AudioChild:
         else:
             self._handle_desktop(message)
         return False
+
+    def _handle_screen(self, message: dict[str, Any]) -> None:
+        kind = message["type"]
+        if kind == "SetScreen":
+            identity, share_id, sid = message["identity"], message["share_id"], message["track_sid"]
+            if (generation := message.get("generation")) is None:
+                self._bridge.set_screen(identity, share_id, sid, self._sample)
+            else:
+                self._bridge.set_native_screen(
+                    identity,
+                    share_id,
+                    sid,
+                    generation,
+                    lambda: self._send({"type": "ScreenReady", "share_id": share_id, "generation": generation}),
+                    lambda share_id, captured: self._sample(share_id, captured, generation=generation),
+                )
+        elif kind == "AdmitScreen":
+            self._bridge.admit_native_screen(message["generation"])
+        else:
+            self._close_desktop()
+            self._bridge.clear_screen()
 
     def _close_desktop(self) -> None:
         # Revoke immediately. The closed relay rejects ordinary traffic but must still
@@ -183,6 +201,7 @@ class _AudioChild:
             api_key=message["api_key"],
             voice=message["voice"],
             speed=message.get("speed"),
+            native_video=message.get("native_video", False),
             respond=self._respond,
             speech_responder=self._speech_responder,
             desktop_relay=lambda: self._desktop,
@@ -195,12 +214,19 @@ class _AudioChild:
             on_session_error=lambda error: self._send({"type": "SessionError", "message": error}),
         )
 
-    def _sample(self, share_id: str, captured: int) -> None:
+    def _sample(self, share_id: str, captured: int, *, generation: int | None = None) -> None:
         if not captured:
             self._close_desktop()
         # Never build up a queue of heartbeats if the main loop stalls. Loss is unconditional.
         if not captured or not self._writer.transport.get_write_buffer_size():
-            self._send({"type": "ScreenFrame", "share_id": share_id, "capture_ts_ms": captured})
+            self._send(
+                {
+                    "type": "ScreenFrame",
+                    "share_id": share_id,
+                    "capture_ts_ms": captured,
+                    **({"generation": generation} if generation is not None else {}),
+                },
+            )
 
     def _speech_responder(self) -> Callable[[str, object], Awaitable[CallAgentResponse]] | None:
         # The previous utterance may already have crossed IPC and be waiting on the provider connection.
@@ -251,6 +277,8 @@ class _AudioChild:
         speech: tuple[str, float] | None = None,
     ) -> CallAgentResponse:
         """Ask the main process to run one agent turn; cancelling asks it to cancel that turn."""
+        if self._closed:
+            raise asyncio.CancelledError
         request = self._next_request
         self._next_request += 1
         response = asyncio.get_running_loop().create_future()
@@ -299,6 +327,11 @@ class _AudioChild:
         if self._closed:
             return
         self._closed = True
+        # Fence native media and any runner with an already resolved result before startup cleanup can wait.
+        if self._bridge is not None:
+            self._bridge.fence_shutdown()
+        for response in self._responses.values():
+            response.cancel()
         self._close_desktop()
         self._desktop = None
         # An agent start still running holds the session lock that closing the bridge needs.
@@ -307,8 +340,6 @@ class _AudioChild:
         await asyncio.gather(*self._requests, return_exceptions=True)
         if self._bridge is not None:
             await self._bridge.aclose()
-        for response in self._responses.values():
-            response.cancel()
 
 
 def _die_with_parent() -> None:

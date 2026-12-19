@@ -11,6 +11,7 @@ from mindroom.config.ai_policy import AITags  # noqa: TC001 - Pydantic needs the
 from mindroom.config.schema_hints import dashboard_hint
 from mindroom.config.validation import CredentialServiceName, validate_assigned_call_profiles
 from mindroom.config.voice import SpeechServiceConfig  # noqa: TC001 - Pydantic needs the runtime model
+from mindroom.model_defaults import OPENAI_LIVE_NATIVE_VIDEO
 
 __all__ = [
     "REALTIME_SPEAKING_RATE_BOUNDS",
@@ -80,6 +81,14 @@ class LiveCallProfile(_CallProfileBase):
     tags: AITags = Field(default_factory=list, description="AI policy tags for this live call backend")
     backend: Literal["live"] = Field(description="OpenAI Live voice session that delegates tasks to the agent")
     model: str = Field(description="OpenAI Live speech-to-speech model")
+    native_video: bool = Field(
+        default=False,
+        strict=True,
+        description=(
+            f"Enable native screen video on MatrixRTC with {OPENAI_LIVE_NATIVE_VIDEO}; "
+            "direct WebSocket calls stay voice-only"
+        ),
+    )
     credentials_service: CredentialServiceName = Field(
         description="Named credential service containing the Live API key",
     )
@@ -98,6 +107,14 @@ class LiveCallProfile(_CallProfileBase):
         description="Configured LLM alias for delegated agent turns",
         json_schema_extra=dashboard_hint(reference="model"),
     )
+
+    @model_validator(mode="after")
+    def _validate_native_video_model(self) -> Self:
+        """Limit the native video transport to the verified model."""
+        if self.native_video and self.model != OPENAI_LIVE_NATIVE_VIDEO:
+            msg = f"native_video requires model {OPENAI_LIVE_NATIVE_VIDEO}"
+            raise ValueError(msg)
+        return self
 
 
 class CascadedCallProfile(_CallProfileBase):

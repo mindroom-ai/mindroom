@@ -388,12 +388,12 @@ class _AuthorizedParticipantAudioInput:
             await asyncio.gather(*self._close_tasks, return_exceptions=True)
 
 
-#: Modules the optional ``matrix_calls`` extra provides; pyproject.toml owns its package requirements.
+#: Base call modules; native video adds a separate optional extra.
 MATRIX_CALLS_MODULES = ["livekit.rtc", "livekit.agents", "livekit.plugins.openai"]
 
 
 def matrix_calls_dependencies_available() -> bool:
-    """Whether the optional ``matrix_calls`` extra is installed."""
+    """Whether the base call SDKs are available for preload."""
     return check_deps_installed(MATRIX_CALLS_MODULES)
 
 
@@ -513,6 +513,9 @@ class LiveVoiceAgentOptions:
     on_session_terminated: Callable[[bool], None] | None = None
     on_session_error: Callable[[str], None] | None = None
     desktop_relay: Callable[[], LiveRelay | None] | None = None
+    native_video: bool = False
+    on_native_exposure: Callable[[str], None] | None = None
+    caller_speech_source: Callable[[], tuple[str, str] | None] | None = None
 
 
 type CallVoiceAgentOptions = VoiceAgentOptions | CascadedVoiceAgentOptions | LiveVoiceAgentOptions
@@ -606,7 +609,7 @@ class VoiceSession:
             private_sync_close = await _attach_private_transcript_synchronizer(session)
             self._owned_speech_resource_closers += (private_sync_close,)
         elif isinstance(options, LiveVoiceAgentOptions):
-            _drop_live_backlog_on_caller_speech(session)
+            _drop_live_backlog_on_caller_speech(session, native=options.native_video)
 
     def _register_session_listeners(self, session: AgentSession, options: CallVoiceAgentOptions) -> None:
         self._register_conversation_listener(session, options)
@@ -1376,7 +1379,7 @@ async def _attach_private_transcript_synchronizer(
     return synchronizer.aclose
 
 
-def _drop_live_backlog_on_caller_speech(session: AgentSession) -> None:  # noqa: C901 - SDK class is defined lazily
+def _drop_live_backlog_on_caller_speech(session: AgentSession, *, native: bool) -> None:  # noqa: C901 - Lazy SDK class.
     """Play GPT-Live speech with a cushion, and discard what a stall left queued once the caller talks over it."""
     from livekit.agents.voice.io import AudioOutput, AudioOutputCapabilities  # noqa: PLC0415
 
@@ -1396,25 +1399,45 @@ def _drop_live_backlog_on_caller_speech(session: AgentSession) -> None:  # noqa:
             # RoomIO discards the rest of a segment cleared before its flush, so those frames never play.
             self._segment_cleared = False
 
+        def _playout_stopped(self) -> bool:
+            return native and not session.output.audio_enabled
+
         async def capture_frame(self, frame: rtc.AudioFrame) -> None:
+            if self._playout_stopped():
+                return
             if not self._segment_cleared and time.monotonic() >= self._playout_end:
                 # Nothing is left to play: start this audio with a cushion.
                 await asyncio.sleep(_LIVE_OUTPUT_PLAYOUT_LEAD_S)
+            if self._playout_stopped():
+                return
+            if native:
+                # RoomIO can wait for a subscription, in which case cancelling capture never starts a segment.
+                await self._sink.capture_frame(frame)
+                if self._playout_stopped():
+                    self._sink.flush()
+                    self._sink.clear_buffer()
+                    return
             # Counted only once the frame goes on: speech interrupted during the cushion left
             # nothing in RoomIO, so a segment counted here would never report its playout.
             await super().capture_frame(frame)
             self._capturing = True
-            await self._sink.capture_frame(frame)
+            if not native:
+                await self._sink.capture_frame(frame)
             if not self._segment_cleared:
                 self._playout_end = max(self._playout_end, time.monotonic()) + frame.duration
 
         def flush(self) -> None:
+            if self._playout_stopped() and not self._capturing:
+                return  # The SDK may also flush when its interrupted forwarding task ends.
             super().flush()
             self._capturing = False
             self._segment_cleared = False
             self._sink.flush()
 
         def clear_buffer(self) -> None:
+            if self._playout_stopped() and self._capturing:
+                # RoomIO clears its queued PCM in the playout task started by flush.
+                self.flush()
             self._playout_end = 0.0
             self._segment_cleared = self._capturing
             self._sink.clear_buffer()

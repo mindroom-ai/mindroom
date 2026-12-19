@@ -138,10 +138,14 @@ class CallSessionDeps:
     clock_ms: Callable[[], int] = lambda: int(time.time() * 1000)
     #: Frame-key timing (grace and activation delay); a wall-clock jump cannot shorten it.
     monotonic_ms: Callable[[], int] = lambda: int(time.monotonic() * 1000)
+    #: Transfer ownership of the actual cleanup task before a caller can detach or cancel its wait.
+    on_stop_started: Callable[[asyncio.Task[None]], None] | None = None
     #: Awaited once after the session fully stopped (transcript finalization).
     on_stopped: Callable[[], Coroutine[None, None, None]] | None = None
     #: Publish a safe, actionable failure notice into the Matrix room.
     on_failure: Callable[[str], Coroutine[None, None, None]] | None = None
+    #: Fence the process bridge synchronously, before cancellation or Matrix cleanup can yield.
+    begin_bridge_close: Callable[[], None] | None = None
 
 
 @dataclass
@@ -152,6 +156,8 @@ class CallSession:
     requester_id: str
     e2ee_enabled: bool
     deps: CallSessionDeps
+    #: Client UI hint from the profile selected at join time, not sharing authorization.
+    native_video: bool = False
     _key_manager: FrameKeyManager = field(init=False)
     _tasks: set[asyncio.Task[None]] = field(default_factory=set, init=False)
     _refresh_iteration: int = field(default=1, init=False)
@@ -361,14 +367,30 @@ class CallSession:
         finally:
             self._key_distribution_wakeup_scheduled = False
 
-    async def stop(self) -> None:
-        """Leave the call through one cancellation-safe shared cleanup task."""
+    def fence_media(self) -> None:
+        """Signal process-owned media without waiting for cleanup."""
+        if self.deps.begin_bridge_close is not None:
+            try:
+                self.deps.begin_bridge_close()
+            except Exception:
+                logger.warning("call_process_shutdown_signal_failed", room_id=self.room_id, exc_info=True)
+
+    def begin_stop(self) -> None:
+        """Fence the session immediately and start its single owned cleanup task."""
         if self._stop_task is None:
             self._stopped = True
             self._stop_task = asyncio.create_task(
                 self._run_stop(),
                 name=f"matrix_rtc_stop_{self.room_id}",
             )
+            if self.deps.on_stop_started is not None:
+                self.deps.on_stop_started(self._stop_task)
+            self.fence_media()
+
+    async def stop(self) -> None:
+        """Leave the call through one cancellation-safe shared cleanup task."""
+        self.begin_stop()
+        assert self._stop_task is not None
         await asyncio.shield(self._stop_task)
 
     async def _run_stop(self) -> None:
@@ -376,15 +398,15 @@ class CallSession:
         tasks = list(self._tasks)
         for task in tasks:
             task.cancel()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
-        # Media teardown and transcript finalization must run even when the
-        # homeserver is unreachable while leaving.
+        # Media must close even while Matrix is stalled, but membership clear must follow any in-flight refresh.
+        close = asyncio.create_task(self.deps.bridge.aclose())
         try:
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
             await self._clear_membership()
         finally:
             try:
-                await self.deps.bridge.aclose()
+                await close
             finally:
                 if self.deps.on_stopped is not None:
                     await self.deps.on_stopped()
@@ -526,6 +548,7 @@ class CallSession:
             # "join", timestamped by the server); refreshes repeat the
             # original timestamp so the expiry window stays anchored.
             created_ts=None if initial else self._created_ts,
+            native_video=self.native_video,
         )
         response = await client.room_put_state(
             self.room_id,

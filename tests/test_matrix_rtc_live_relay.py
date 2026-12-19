@@ -259,10 +259,14 @@ async def test_provider_barge_in_invalidates_queued_work_and_sends_priority_canc
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("encrypted", [True, False])
-@pytest.mark.parametrize("loss", ["speech", "mute", "stop"])
-async def test_gpt_live_cancels_a_real_encrypted_desktop_confirmation(
+@pytest.mark.parametrize(
+    ("loss", "native_action"),
+    [("speech", None), ("mute", None), ("stop", None), ("stop", "click")],
+)
+async def test_gpt_live_cancels_a_real_encrypted_desktop_confirmation(  # noqa: PLR0915 - one paired turn lifecycle
     encrypted: bool,
     loss: str,
+    native_action: str | None,
     room: _Room,
     provider: _ProviderHTTP,
     monkeypatch: pytest.MonkeyPatch,
@@ -273,7 +277,12 @@ async def test_gpt_live_cancels_a_real_encrypted_desktop_confirmation(
     shown = asyncio.Event()
     link.host.approve(monkeypatch, shown)
     paths = tools.test_runtime_paths(tmp_path)
-    config = tools._ollama_config(paths, tools=["desktop"], include_default_tools=False, memory_backend="none")
+    config = tools._ollama_config(
+        paths,
+        tools=["desktop", "calculator"],
+        include_default_tools=False,
+        memory_backend="none",
+    )
     runtime = tools._runtime_context(config=config, runtime_paths=paths, target=tools._room_target())
     build = tools._cached_call_build(config, paths, runtime)
     call = ToolCallContext(run_id="turn", session_id="call", user_id=link.share.user_id)
@@ -288,11 +297,28 @@ async def test_gpt_live_cancels_a_real_encrypted_desktop_confirmation(
                 allowed=lambda _: True,
                 share=bridge.current_screen_share,
                 received=lambda: bool(seen),
+                native_action=native_action,
             ) as (selected, window):
                 assert window
+                if native_action is not None:
+                    assert set(selected.spec.model_functions) == {"desktop_control"}
+                    tool = selected.spec.model_functions["desktop_control"]
+                    assert tool.parameters["properties"]["action"]["enum"] == ["click"]
+                    not_yet = await tool.entrypoint(action="click", x=5, y=20)
+                    assert "No action sent" in not_yet
+                    assert not shown.is_set()
                 image = window()
                 assert image
                 seen.append(image.content == _JPEG)
+                if native_action is not None:
+                    mismatched = await selected.spec.model_functions["desktop_control"].entrypoint(
+                        action="drag",
+                        x=5,
+                        y=20,
+                        end_x=25,
+                        end_y=40,
+                    )
+                    assert "No action sent" in mismatched
                 if len(seen) == 1:
                     await run_tool_call(
                         selected.spec.model_functions["desktop_control"],
@@ -367,7 +393,10 @@ async def _start_screen(
     bridge.update_screen(share, active=True, allowed=lambda: True)
     await audio._until(lambda: media._screen is not None)
     assert media._screen
-    media._screen._on_frame(share.share_id, time.monotonic_ns() // 1_000_000)
+    grant = media._screen._consent
+    assert grant is not None
+    assert grant.share_id == share.share_id
+    grant.on_sample(grant.share_id, time.monotonic_ns() // 1_000_000)
     await audio._until(lambda: bridge.current_screen_share() is share)
 
 
@@ -418,6 +447,7 @@ def _bind_active_call(
     manager._runtime_paths = paths
     manager._shutting_down = False
     manager._departed_rooms = set()
+    manager._observes_call_room = lambda _room_id: True
     session = SimpleNamespace(
         deps=SimpleNamespace(bridge=bridge),
         members=(link.share,),
@@ -428,6 +458,7 @@ def _bind_active_call(
             room=SimpleNamespace(encrypted=bridge.media_e2ee),
             session=session,
             requester_id=link.share.user_id,
+            screen_revision=0,
         ),
     }
     monkeypatch.setattr(manager, "is_authorized_call_member", Mock(return_value=True))

@@ -56,6 +56,12 @@ if TYPE_CHECKING:
 
 _CALL = ScreenShare(calls.ROOM_ID, tools.REQUESTER, "ALICEDEV", _SHARE, "TR_shared")
 _MAC = PinnedMatrixDevice(tools.REQUESTER, "ALICESECOND", "signing")
+_RESERVED_REQUESTS = (
+    "MindRoom, ask the agent to click Save, end request.",
+    "MindRoom, ask the agent to click Save and Close, end request.",
+    "MindRoom, ask the agent to click Save.",
+    "Click Save, end request.",
+)
 _WINDOW = b"\xff\xd8\xffprivate-helper-window\xff\xd9"
 _ENCODED = base64.b64encode(_WINDOW).decode()
 
@@ -178,7 +184,7 @@ def _install_delegate(
     return sent
 
 
-def _call_config(backend: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Config:
+def _call_config(backend: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, native: bool = False) -> Config:
     paths = test_runtime_paths(tmp_path)
     config = tools._ollama_config(
         paths,
@@ -187,7 +193,7 @@ def _call_config(backend: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
         memory_backend="none",
     )
     profiles = {"realtime": calls._config, "cascaded": calls._cascaded_config, "live": calls._live_config}
-    config.calls = profiles[backend]().calls
+    config.calls = (calls._live_config(native_video=True) if native else profiles[backend]()).calls
     config.agents[tools.AGENT].rooms = [_CALL.room_id]
     config.agents[tools.AGENT].access = calls._config().agents[tools.AGENT].access
     monkeypatch.setattr("mindroom.credentials.sync.get_api_key_for_service", lambda *_: "test")
@@ -300,21 +306,32 @@ async def _voice_bridge(
     return Bridge(), []
 
 
-async def _invoke_voice_tool(options: CallVoiceAgentOptions | None) -> None:
+async def _invoke_voice_tool(options: CallVoiceAgentOptions | None, prompt: str = "Open Notes.") -> None:
     assert options
     if isinstance(options, VoiceAgentOptions):
         rate = options.tools[tools._tool_names(options.tools).index("set_speaking_rate")]
         assert await rate({"rate": 1.1}) == "Speaking rate set to 1.1x."
     else:
-        assert (await options.respond("Keep talking", None)).text == "ok"
+        assert (await options.respond(prompt, None)).text == "ok"
     assert desktop_client.screen_call.get() is None
+
+
+async def _assert_transport_fenced(router: desktop_client.DesktopResponseRouter) -> None:
+    for action in ("get_app_state", "click", "browser_control", "browser_observe", "run_shell", "read_file"):
+        with pytest.raises(desktop_client.DesktopRequestError, match="screen-sharing") as blocked:
+            await router.request(_MAC, _command(action=action), timeout_seconds=0.1)
+        assert blocked.value.action_outcome == "not_sent"
 
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("deliver_frame_keys")
-@pytest.mark.parametrize("backend", ["realtime", "cascaded", "live"])
+@pytest.mark.parametrize(
+    ("backend", "native"),
+    [("realtime", False), ("cascaded", False), ("live", False), ("live", True)],
+)
 async def test_screen_intent_fences_every_call_tool_including_earlier_nested_work(
     backend: str,
+    native: bool,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -331,10 +348,7 @@ async def test_screen_intent_fences_every_call_tool_including_earlier_nested_wor
 
     async def nested() -> None:
         await release.wait()
-        for action in ("get_app_state", "click", "browser_control", "browser_observe", "run_shell", "read_file"):
-            with pytest.raises(desktop_client.DesktopRequestError, match="screen-sharing") as blocked:
-                await router.request(_MAC, _command(action=action), timeout_seconds=0.1)
-            assert blocked.value.action_outcome == "not_sent"
+        await _assert_transport_fenced(router)
 
     def queue(_rate: float) -> None:
         tasks.append(asyncio.create_task(nested()))
@@ -343,14 +357,19 @@ async def test_screen_intent_fences_every_call_tool_including_earlier_nested_wor
         assert turn.reusable_build
         assert not turn.live_vision
         functions = turn.reusable_build.spec.model_functions
-        assert "browser_control" in functions  # Host-only browser use stays possible.
-        offered.append("desktop_control" in functions)
-        queue(1.1)
+        assert any(item.key == "live_caller_authority" for item in turn.system_enrichment_items) is native
+        if turn.prompt in _RESERVED_REQUESTS:
+            assert not functions  # An unavailable or malformed helper request cannot switch tools.
+            await _assert_transport_fenced(router)
+        else:
+            assert "browser_control" in functions  # Host-only browser use stays possible.
+            offered.append("desktop_control" in functions)
+            queue(1.1)
         return TurnResult("ok")
 
     monkeypatch.setattr("mindroom.ai.ai_response", respond)
     async with AsyncExitStack() as stack:
-        config = _call_config(backend, tmp_path, monkeypatch)
+        config = _call_config(backend, tmp_path, monkeypatch, native=native)
         support = tools._tool_support(config, test_runtime_paths(tmp_path))
         bridge, media = await _voice_bridge(stack, backend, queue)
         manager = calls._manager(client, bridge, tmp_path, config, support)
@@ -365,7 +384,10 @@ async def test_screen_intent_fences_every_call_tool_including_earlier_nested_wor
             calls._join_rule_event(),
         )
         options = media[0].options if media else bridge.agent_options
-        await _invoke_voice_tool(options)
+        if native:
+            for request in _RESERVED_REQUESTS:
+                await _invoke_voice_tool(options, request)
+        await _invoke_voice_tool(options)  # Reserved requests cannot fence later voice-only turns.
         for active in (True, False):
             await manager.on_to_device_event(calls._screen_event(_SHARE, active=active))
             await _invoke_voice_tool(options)

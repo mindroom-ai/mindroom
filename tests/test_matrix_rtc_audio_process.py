@@ -12,7 +12,7 @@ import subprocess
 import sys
 import time
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, patch
@@ -33,9 +33,19 @@ from mindroom.matrix_rtc.audio_protocol import (
     read_frame,
 )
 from mindroom.matrix_rtc.focus import SfuGrant
-from mindroom.matrix_rtc.screen_share import ScreenShare, current_screen_image, current_screen_turn
+from mindroom.matrix_rtc.screen_share import (
+    ScreenShare,
+    current_native_control,
+    current_screen_image,
+    current_screen_turn,
+    verified_caller_turn,
+)
 from mindroom.matrix_rtc.screen_track import LatestScreenFrame
-from mindroom.matrix_rtc.voice_agent import CallAgentResponse, LiveVoiceAgentOptions, LiveVoiceUsage
+from mindroom.matrix_rtc.voice_agent import (
+    CallAgentResponse,
+    LiveVoiceAgentOptions,
+    LiveVoiceUsage,
+)
 from mindroom.providers.openai.responses import ResponsesAdapter
 from tests.providers.bare_adapter import drain
 from tests.providers.openai_family_support import openai_family_adapter
@@ -44,7 +54,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable
 
 _SRC = Path(__file__).resolve().parents[1] / "src"
-_AGENT_STACK = ("agno", "nio", "mindroom.agents", "mindroom.matrix_rtc.call_manager", "mindroom.memory")
+_AGENT_STACK = ("aiortc", "agno", "nio", "mindroom.agents", "mindroom.matrix_rtc.call_manager", "mindroom.memory")
 
 
 def _loaded_agent_stack(*modules: str) -> list[str]:
@@ -145,11 +155,30 @@ class FakeLiveBridge:
 
     latest: LatestScreenFrame | None = None
     matched: Callable[[str, int], None] | None = None
+    native_ready: Callable[[], None] | None = None
 
     def set_screen(self, identity: str, share: str, sid: str, callback: Callable[[str, int], None]) -> None:
         """Keep the authorized subscription callback."""
         self.calls.append(("screen", identity, share, sid))
         self.matched = callback
+
+    def set_native_screen(
+        self,
+        identity: str,
+        share: str,
+        sid: str,
+        generation: int,
+        ready: Callable[[], None],
+        callback: Callable[[str, int], None],
+    ) -> None:
+        """Expose independent publication readiness and sample events to the test."""
+        self.calls.append(("native_screen", identity, share, sid, generation))
+        self.native_ready = ready
+        self.matched = callback
+
+    def admit_native_screen(self, generation: int) -> None:
+        """Record the parent's generation-bound approval before any synthetic frame release."""
+        self.calls.append(("admit_native", generation))
 
     def clear_screen(self) -> None:
         """Invalidate this fake publication."""
@@ -173,6 +202,10 @@ class FakeLiveBridge:
             except asyncio.CancelledError:
                 self.start_cancelled = True
                 raise
+
+    def fence_shutdown(self) -> None:
+        """Record terminal delegation fencing separately from media close."""
+        self.calls.append(("fence_shutdown",))
 
     async def aclose(self) -> None:
         """Run the configured close hook."""
@@ -621,6 +654,22 @@ async def test_proxy_respond_runs_in_main_with_tool_callback() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("closing", [False, True], ids=["admitted", "declined"])
+async def test_proxy_dispatch_drops_the_screen_payload_from_its_ipc_message(closing: bool) -> None:
+    """The reader may retain its last message while idle, so that message must not keep pixels."""
+    main = _main_side()
+    main.responses["describe"] = CallAgentResponse("Done.")
+    async with proxy_bridge() as (bridge, _bridges, _children):
+        await bridge.start_agent(main.options())
+        if closing:
+            bridge.begin_close()
+        message = {"type": "RespondRequest", "req": 1, "prompt": "describe", "screen_frame": {"data_base64": "AA=="}}
+        bridge._dispatch(message)
+        assert "screen_frame" not in message
+        assert (1 in bridge._responds) is not closing
+
+
+@pytest.mark.asyncio
 async def test_proxy_respond_cancel_reaches_main_task() -> None:
     """Cancelling a delegation in the child cancels the main-process agent turn."""
     main = _main_side()
@@ -664,19 +713,24 @@ async def test_proxy_callbacks_run_in_main() -> None:
 async def test_proxy_aclose_order() -> None:
     """The responder closes only after the child confirmed Closed and its final usage was saved."""
     main = _main_side()
+    usage = LiveVoiceUsage("sess", "gpt-live-1", 1.0, 30.0, finalized=True)
+
+    async def close_responder() -> None:
+        assert main.usage == [usage]
+        main.events.append("close_responder")
+
     async with proxy_bridge() as (bridge, bridges, _children):
-        await bridge.start_agent(main.options())
+        await bridge.start_agent(replace(main.options(), close_responder=close_responder))
 
         async def final_usage() -> None:
             child_options = bridges[0].options
             assert child_options is not None
             assert child_options.record_usage is not None
-            await child_options.record_usage(LiveVoiceUsage("sess", "gpt-live-1", 1.0, 30.0, finalized=True))
+            await child_options.record_usage(usage)
             main.events.append("child_closed")
 
         bridges[0].on_close = final_usage
     assert main.events == ["instructions", "child_closed", "close_responder"]
-    assert main.usage == [LiveVoiceUsage("sess", "gpt-live-1", 1.0, 30.0, finalized=True)]
 
 
 @pytest.mark.asyncio
@@ -738,6 +792,74 @@ async def test_aclose_lets_a_cancelled_delegation_finish_its_cleanup() -> None:
         main.cleanup_gate.set()
         await asyncio.wait_for(closing, 5)
     assert main.events[-2:] == ["cleanup_done", "close_responder"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("terminal_event", ["close", "provider-terminated"])
+async def test_proxy_fences_delegation_while_usage_can_still_drain(terminal_event: str) -> None:  # noqa: PLR0915 - one wire exchange through shutdown.
+    """Terminal admission and delivery stop before the child or a cancelled responder has finished closing."""
+    main = _main_side()
+    release_respond = asyncio.Event()
+    received: list[str] = []
+
+    async def respond(prompt: str, _tools: object) -> CallAgentResponse:
+        received.append(prompt)
+        if prompt == "active":
+            main.respond_started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                main.respond_cancelled.set()
+                await release_respond.wait()
+        return CallAgentResponse("must not cross IPC")
+
+    parent_sock, child_sock = socket.socketpair()
+    bridge = ProcessLiveVoiceBridge(
+        local_identity="@bot:x:DEV",
+        e2ee_enabled=False,
+        start_child=lambda: (parent_sock, IdleProcess()),
+    )
+    reader, writer = await asyncio.open_unix_connection(sock=child_sock)
+    closing = None
+    try:
+        async with asyncio.timeout(5):
+            starting = asyncio.create_task(bridge.start_agent(replace(main.options(), respond=respond)))
+            start = await read_frame(reader)
+            assert start is not None
+            assert start["type"] == "Start"
+            start_agent = await read_frame(reader)
+            assert start_agent is not None
+            assert start_agent["type"] == "StartAgent"
+            writer.write(encode_frame({"type": "Ok", "id": start_agent["id"]}))
+            await starting
+            writer.write(encode_frame({"type": "RespondRequest", "req": 1, "prompt": "active"}))
+            await main.respond_started.wait()
+            if terminal_event == "close":
+                closing = asyncio.create_task(bridge.aclose())
+                assert await read_frame(reader) == {"type": "Close"}
+            else:
+                writer.write(encode_frame({"type": "Terminated", "retryable": True}))
+            usage = LiveVoiceUsage("sess", "gpt-live-1", 1.0, 30.0, finalized=True)
+            writer.write(
+                encode_frame({"type": "RespondRequest", "req": 2, "prompt": "late"})
+                + encode_frame({"type": "Usage", **asdict(usage)}),
+            )
+            await _until(lambda: main.usage == [usage])
+            assert (main.respond_cancelled.is_set(), received) == (True, ["active"])
+            assert "close_responder" not in main.events
+            release_respond.set()
+            await _until(lambda: not bridge._responds)
+            bridge.set_frame_key("caller", b"synthetic", 0)  # An outbound barrier after the responder unwound.
+            barrier = await read_frame(reader)
+            assert barrier is not None
+            assert barrier["type"] == "SetFrameKey"
+            if closing is not None:
+                writer.write(encode_frame({"type": "Closed"}))
+    finally:
+        release_respond.set()
+        writer.close()
+        await asyncio.wait_for(closing if closing is not None else bridge.aclose(), 5)
+    assert main.events[-1] == "close_responder"
 
 
 @pytest.mark.asyncio
@@ -967,7 +1089,8 @@ async def test_proxy_forwards_speed_custom_voice_and_mid_call_set_speaking_rate(
 
 
 @pytest.mark.asyncio
-async def test_screen_delegation_requires_a_matched_sample_and_speech_under_the_same_share() -> None:
+@pytest.mark.parametrize("native_video", [False, True])
+async def test_screen_delegation_requires_a_matched_sample_and_speech_under_the_same_share(native_video: bool) -> None:
     """Exercise both IPC directions, including queued work after Stop and the independent voice path."""
     share = ScreenShare("!call:x", "@alice:x", "ALICE", "018baf70-bbef-4a09-8842-e63dd23b12db", "TR_shared")
     jpeg = b"\xff\xd8\xff" + b"X" * 262139 + b"\xff\xd9"
@@ -975,12 +1098,16 @@ async def test_screen_delegation_requires_a_matched_sample_and_speech_under_the_
 
     async def respond(prompt: str, _tools: object) -> CallAgentResponse:
         assert prompt == "what do you see?"
+        assert verified_caller_turn.get() == native_video
+        assert current_native_control() is None
         image = current_screen_image(share.room_id, share.user_id)
         observed.append((current_screen_turn(), image.content if image else None))
         return CallAgentResponse("reply")
 
     async with proxy_bridge() as (bridge, media, _children):
-        await bridge.start_agent(replace(_main_side().options(), respond=respond, screen_available=lambda: True))
+        await bridge.start_agent(
+            replace(_main_side().options(), respond=respond, screen_available=lambda: True, native_video=native_video),
+        )
         child = media[0]
         options = child.options
         assert options is not None

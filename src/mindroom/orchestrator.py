@@ -983,12 +983,15 @@ class _MultiAgentOrchestrator:
         validate_entity_accounts(self.config, self.runtime_paths)
 
     def _create_managed_bot(self, entity_name: str, user: AgentMatrixUser) -> AgentBot:
-        return create_bot_for_entity(
+        bot = create_bot_for_entity(
             entity_name,
             user,
             self,
             on_response_finished=partial(self._idle_compaction.note_turn_finished, entity_name),
         )
+        if self._shutdown_pending():
+            bot.begin_call_shutdown()
+        return bot
 
     async def _create_bots(self, entity_names: set[str]) -> dict[str, AgentBot]:
         """Prepare Matrix accounts, then build bots for entities the published config configures."""
@@ -2033,6 +2036,9 @@ class _MultiAgentOrchestrator:
 
     def begin_shutdown(self) -> None:
         """Fence reloads and wake API waiters before waiting for listeners to drain."""
+        self._stopping = True
+        for bot in self.agent_bots.values():
+            bot.begin_call_shutdown()
         self.reactive_triggers.begin_shutdown()
         self.config_reload.begin_shutdown()
         self.workflow_engine.begin_shutdown()
@@ -2041,7 +2047,6 @@ class _MultiAgentOrchestrator:
     async def stop(self) -> None:  # noqa: C901, PLR0912, PLR0915 - one ordered shutdown sequence
         """Stop all agent bots."""
         self.running = False
-        self._stopping = True
         if self._plugin_generation is not None and self._plugin_generation.memory is not None:
             self._plugin_generation.memory.stopping = True
         self._runtime_ready_event.clear()

@@ -30,6 +30,7 @@ from mindroom.llm.media import Image
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest, NativeCompactionReplay, RequestOverrides
 from mindroom.matrix_rtc.call_tools import build_call_tools
+from mindroom.matrix_rtc.screen_share import verified_caller_turn
 from mindroom.providers.openai.responses import ResponsesAdapter
 from tests.providers.bare_adapter import completed, drain
 from tests.providers.golden_support import pipeline_provider, responses_events, sse_response
@@ -343,13 +344,15 @@ async def test_screen_limits_keep_only_safe_retry_signals(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("verified", [False, True])
 async def test_delegated_call_receipt_is_limited_to_the_answering_batch(
     tmp_path: Path,
+    verified: bool,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Go through real call admission, AI run storage, Responses, dispatch, and a follow-up without another frame."""
     paths = test_runtime_paths(tmp_path)
-    config = _ollama_config(paths, include_default_tools=False, memory_backend="none")
+    config = _ollama_config(paths, tools=["desktop", "calculator"], include_default_tools=False, memory_backend="none")
     sent: list[bytes] = []
     observed: list[bool] = []
 
@@ -392,10 +395,21 @@ async def test_delegated_call_receipt_is_limited_to_the_answering_batch(
     assert tooling.responder is not None
     assert tooling.close is not None
     try:
-        result = await tooling.responder("What is visible?", None)
+        token = verified_caller_turn.set(verified)
+        try:
+            result = await tooling.responder("Could you speak a bit faster?" if verified else "What is visible?", None)
+        finally:
+            verified_caller_turn.reset(token)
     finally:
         await tooling.close()
     assert result.text == "A chart."
     assert observed == [True, False]
+    assert (b"independently and unambiguously request" in sent[0]) == verified
+    names = {tool.get("name") for tool in json.loads(sent[0])["tools"]}
+    assert {"calculate", "set_speaking_rate"} <= names
+    assert ("desktop_read" in names) != verified
+    assert ("desktop_control" in names) != verified
+    if verified:
+        assert b"Could you speak a bit faster?" in sent[0]
     assert [_ENCODED.encode() in body for body in sent] == [True, False, False]
     _assert_private(tmp_path, result)

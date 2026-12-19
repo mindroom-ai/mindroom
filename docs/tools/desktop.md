@@ -307,6 +307,7 @@ For app-level control of the browser window, or for Safari and other browsers, a
 Screen sharing by itself is read-only.
 For live actions, use a supported [private GPT-Live call](../voice-calls.md#showing-the-agent-a-screen) in MindRoom Chat on your Mac with one caller device, one agent device, one active local account, and one computer already paired with that agent.
 The agent must already be allowed to use both Desktop tools in the call.
+A native view can work without an image-capable delegate, but paired actions require a delegate that meets the [image eligibility requirements for stills](../voice-calls.md#stills-for-delegated-questions).
 A policy requiring approval in Matrix cannot be satisfied by voice or by a local click.
 
 1. Grant local control of the application as usual, then share **one application window** with the agent.
@@ -314,8 +315,9 @@ A policy requiring approval in Matrix cannot be satisfied by voice or by a local
 2. Separately request live actions and confirm at the Mac within ten seconds.
    This does not grant Full Access or extend an existing lease.
    If the local prompt or either encrypted route is unavailable, continue by voice.
-3. Ask the agent to point something out, clear its guidance, click, or drag.
-   Each delegated response can use at most one action against a fresh image of that exact window.
+3. Ask for one action using the [spoken request format for your call profile](../voice-calls.md#spoken-requests-for-paired-window-actions).
+   With native video disabled, ask naturally, for example “Point out the Save button” or “Click Save”.
+   Each delegated response can use at most one action against a fresh image of that exact window from the paired helper, never a frame from the speech model's live view.
    Clicks and drags require an additional physical confirmation.
    The image must still be less than three seconds old when input is delivered, so a slow response or confirmation can fail.
    Check the window before giving a new instruction; an interrupted action may already have started.

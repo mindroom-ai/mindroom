@@ -18,15 +18,23 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
 __all__ = [
+    "NATIVE_SCREEN_SHARE_EVENT",
     "SCREEN_SHARE_EVENT",
     "ScreenConsent",
     "ScreenShare",
+    "current_native_control",
     "current_screen_image",
     "current_screen_turn",
+    "has_screen_context",
+    "native_control_action",
+    "native_control_requested",
     "parse_screen_share",
+    "verified_caller_turn",
 ]
 
 SCREEN_SHARE_EVENT = "io.mindroom.screen_share.v1"
+NATIVE_SCREEN_SHARE_EVENT = "io.mindroom.screen_share.v2"
+_NATIVE_MODE = "openai_live_video"
 _MAX_BYTES = 256 * 1024
 _CONTROL_MAX_AGE_MS = 3000
 _VISION_MAX_AGE_MS = 5000
@@ -51,10 +59,11 @@ class ScreenShare:
         """The exact LiveKit participant, constructed only from authenticated fields."""
         return f"{self.user_id}:{self.device_id}"
 
-    def ack_content(self, device_id: str, *, active: bool) -> dict[str, object]:
+    def ack_content(self, device_id: str, *, active: bool, native: bool = False) -> dict[str, object]:
         """Acknowledge the publication from the agent's device without echoing the media mode."""
         return {
-            "v": 1,
+            "v": 2 if native else 1,
+            **({"mode": _NATIVE_MODE} if native else {}),
             "room_id": self.room_id,
             "device_id": device_id,
             "share_id": self.share_id,
@@ -63,18 +72,27 @@ class ScreenShare:
         }
 
 
-def parse_screen_share(content: object, sender: str, device_id: str) -> tuple[ScreenShare, bool, bool] | None:
+def parse_screen_share(
+    content: object,
+    sender: str,
+    device_id: str,
+    *,
+    native: bool = False,
+) -> tuple[ScreenShare, bool, bool] | None:
     """Return the authenticated publication, active flag and required media encryption mode."""
     if not isinstance(content, dict):
         return None
     fields = {"v", "room_id", "device_id", "share_id", "track_sid", "active"}
+    if native:
+        fields.add("mode")
     media_e2ee = content.keys() == fields
     if not media_e2ee and (content.keys() != fields | {"media_e2ee"} or content["media_e2ee"] is not False):
         return None
     room, share, sid = content["room_id"], content["share_id"], content["track_sid"]
     if (
         type(content["v"]) is not int
-        or content["v"] != 1
+        or content["v"] != (2 if native else 1)
+        or (native and content.get("mode") != _NATIVE_MODE)
         or not isinstance(content["active"], bool)
         or content["device_id"] != device_id
         or not isinstance(room, str)
@@ -98,16 +116,62 @@ class _Turn:
     share: ScreenShare
     captured: int
     image: Image | None = field(repr=False)
+    active: bool = True
+    native_action: str | None = None
 
     def current(self) -> bool:
         return (
-            self.image is not None
+            self.active
             and 0 <= _now_ms() - self.captured <= _VISION_MAX_AGE_MS
             and self.consent.current(_VISION_MAX_AGE_MS) is self.share
         )
 
 
 _TURN: ContextVar[_Turn | None] = ContextVar("call_screen_turn", default=None)
+
+
+# Set by the parent only while running settled native caller words, also during explicit v1 stills.
+verified_caller_turn: ContextVar[bool] = ContextVar("verified_caller_turn", default=False)
+_CONTROL_INVOCATION = r"mind[ ]?room[,:.]?\s+ask the agent to"
+_CONTROL_END = "end request"
+_RESERVED_CONTROL = re.compile(rf"\b(?:{_CONTROL_INVOCATION}|{_CONTROL_END})\b", re.IGNORECASE)
+_EXPLICIT_CONTROL = re.compile(
+    rf"{_CONTROL_INVOCATION}\s+"
+    r"(clear annotations|(?:click|drag|annotate) [\w]+(?:[ '\u2019-][\w]+)*)"
+    rf"[,.]?\s+{_CONTROL_END}[.!?]?",
+    re.IGNORECASE,
+)
+_COMPOUND_OR_NEGATED = re.compile(
+    r"\b(?:and|or|nor|then|but|not|no|never|unless|instead|except|without|don['\u2019]t|"
+    r"click|drag|annotate|clear)\b",
+    re.IGNORECASE,
+)
+
+
+def native_control_requested(text: str) -> bool:
+    """Reserve either delimiter, even when the request cannot authorize an action."""
+    return _RESERVED_CONTROL.search(text) is not None
+
+
+def native_control_action(text: str) -> str | None:
+    """Recognize one explicitly delimited action, never a compound, correction or confirmation."""
+    if (match := _EXPLICIT_CONTROL.fullmatch(text.strip())) is None:
+        return None
+    action, target = match[1].lower().split(" ", 1)
+    if action == "clear":
+        return "clear_annotations"
+    return action if not _COMPOUND_OR_NEGATED.search(target) else None
+
+
+def current_native_control() -> str | None:
+    """Return the caller's explicit Desktop action for the exact current delegation."""
+    turn = _TURN.get()
+    return turn.native_action if turn is not None and turn.current() else None
+
+
+def has_screen_context() -> bool:
+    """Include a retired observation when separating screen turns from voice-only turns."""
+    return _TURN.get() is not None
 
 
 def current_screen_turn() -> ScreenShare | None:
@@ -131,6 +195,11 @@ class ScreenConsent:
         self._send = send
         self._ack: Callable[[bool], None] | None = None
         self._confirmed = False
+        self._generation = 0
+        self._native: int | None = None
+        self._native_ready: Callable[[], None] | None = None
+        self._native_admit: Callable[[], None] | None = None
+        self._released = False
         self._share: ScreenShare | None = None
         self._allowed: Callable[[], bool] | None = None
         self._captured = 0
@@ -156,8 +225,11 @@ class ScreenConsent:
         self._expiry = loop.call_later(remaining / 1000, self._expire, self._share, self._captured)
 
     def _expire(self, share: ScreenShare | None, captured: int) -> None:
-        if self._share is share and self._captured == captured and self.listener:
-            self.listener(None)
+        if self._share is share and self._captured == captured:
+            if self._native is not None:
+                self.clear()
+            elif self.listener:
+                self.listener(None)
 
     def update(
         self,
@@ -167,12 +239,14 @@ class ScreenConsent:
         allowed: Callable[[], bool],
         ack: Callable[[bool], None] | None = None,
         available: Callable[[], bool | None] = lambda: True,
+        native_ready: Callable[[], None] | None = None,
+        native_admit: Callable[[], None] | None = None,
     ) -> bool:
         """Apply an authenticated, replay-checked update. Only a pending Start needs a retry."""
         if not allowed():
             return False
         if not active:
-            if share == self._share:
+            if share == self._share and (native_ready is not None) == (self._native is not None):
                 self.clear()
             return True
         ready = available()
@@ -185,9 +259,19 @@ class ScreenConsent:
             return True
         self._share, self._ack = share, ack
         self._allowed = lambda: allowed() and available() is True
-        self._send(
-            {"type": "SetScreen", "identity": share.identity, "share_id": share.share_id, "track_sid": share.track_sid},
-        )
+        message: dict[str, Any] = {
+            "type": "SetScreen",
+            "identity": share.identity,
+            "share_id": share.share_id,
+            "track_sid": share.track_sid,
+        }
+        if native_ready is not None:
+            assert native_admit is not None
+            self._generation += 1
+            self._native = self._generation
+            self._native_ready, self._native_admit = native_ready, native_admit
+            message["generation"] = self._generation
+        self._send(message)
         return True
 
     def clear(self) -> None:
@@ -195,6 +279,8 @@ class ScreenConsent:
         if self._share is None:
             return
         self._share = self._allowed = None
+        self._native = self._native_ready = self._native_admit = None
+        self._released = False
         self._confirmed = False
         self._captured = 0
         self.discard_turn()
@@ -211,6 +297,7 @@ class ScreenConsent:
     def discard_turn(self) -> None:
         """Supersede the current image without revoking the publication or interrupting speech."""
         if self._turn is not None:
+            self._turn.active = False
             self._turn.image = None
 
     def current(self, max_age_ms: int = _CONTROL_MAX_AGE_MS) -> ScreenShare | None:
@@ -221,27 +308,51 @@ class ScreenConsent:
             return self._share
         return None
 
-    def sample(self, share_id: str, captured: int) -> None:
+    def pending(self, share: ScreenShare) -> bool:
+        """Check the exact validated grant before releasing the publisher from its blank state."""
+        self.current()
+        return self._share is share and self._released
+
+    def ready(self, share_id: str, generation: int) -> None:
+        """Release capture only after the child matched the publication and provider capability."""
+        self.current()
+        if (
+            self._share is not None
+            and self._share.share_id == share_id
+            and self._native == generation
+            and not self._released
+            and self._native_ready is not None
+        ):
+            self._released = True
+            self._native_ready()
+
+    def sample(self, share_id: str, captured: int, *, generation: int | None = None) -> None:
         """Receive a pixel-free heartbeat or terminal loss from the exact subscribed track."""
-        if self._share is None or self._share.share_id != share_id:
+        if self._share is None or self._share.share_id != share_id or self._native != generation:
             return
         age = _now_ms() - captured
-        if not captured or not 0 <= age <= _VISION_MAX_AGE_MS:
+        max_age = _CONTROL_MAX_AGE_MS if generation is not None else _VISION_MAX_AGE_MS
+        if not captured or not 0 <= age <= max_age:
             self.clear()
             return
-        if captured <= self._captured:
+        if (generation is not None and not self._released) or captured <= self._captured:
             return
         self._captured = captured
         if self._expiry is not None:
             self._expiry.cancel()
             self._expiry = None
         current = self.current()
-        if current is not None and self._ack is not None and not self._confirmed:
+        if current is not None and not self._confirmed:
             self._confirmed = True
-            self._ack(True)
+            if generation is not None:
+                assert self._native_admit is not None
+                self._native_admit()  # Pin the caller and fence public transcripts before releasing pixels.
+                self._send({"type": "AdmitScreen", "generation": generation})
+            if self._ack is not None:
+                self._ack(True)
+        if current is not None and (self.listener or generation is not None):
+            self._arm_expiry()
         if self.listener and self._share is not None:
-            if current is not None:
-                self._arm_expiry()
             self.listener(current)
 
     def _decode(self, data: object) -> _Turn | None:
@@ -269,16 +380,22 @@ class ScreenConsent:
         return _Turn(self, share, self._captured, Image(content=jpeg, mime_type="image/jpeg"))
 
     @contextmanager
-    def turn(self, data: object) -> Iterator[ScreenShare | None]:
+    def turn(self, data: object, *, control_action: str | None = None) -> Iterator[ScreenShare | None]:
         """Invalidate even task-local copies when the serialized delegation exits."""
-        turn = self._decode(data) if self._turn is None else None
+        turn = None
+        if self._turn is None:
+            if self._native is None:
+                turn = self._decode(data)
+            elif control_action is not None and (share := self.current()) is not None:
+                turn = _Turn(self, share, self._captured, None)
         if turn is not None:
+            turn.native_action = control_action
             self._turn = turn
         token = _TURN.set(turn)
         try:
             yield turn.share if turn else None
         finally:
             if turn is not None:
-                turn.image = None
+                self.discard_turn()
                 self._turn = None
             _TURN.reset(token)

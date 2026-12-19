@@ -710,6 +710,43 @@ def test_realtime_and_live_call_profiles_reject_invalid_speed(bad_speed: object)
             model_cls.model_validate(payload)
 
 
+@pytest.mark.parametrize(
+    ("model", "options", "expected"),
+    [
+        ("gpt-live-1.2", {}, False),
+        ("gpt-live-1.2", {"native_video": True}, True),
+        ("gpt-live-1.1", {"native_video": False}, False),
+    ],
+)
+def test_live_call_profile_native_video_opt_in(model: str, options: dict[str, bool], expected: bool) -> None:
+    """Native video requires explicit opt-in; voice-only profiles still accept other models."""
+    profile = LiveCallProfile.model_validate(
+        {"backend": "live", "model": model, "voice": "marin", "credentials_service": "openai", **options},
+    )
+    assert profile.native_video is expected
+
+
+@pytest.mark.parametrize("model", ["gpt-live-1.1", "gpt-live-1.2-preview", "gpt-live-1.2 "])
+def test_live_call_profile_rejects_native_video_for_other_models(model: str) -> None:
+    """The verified native video model must match exactly, without aliases or normalization."""
+    with pytest.raises(ValidationError, match=r"native_video requires model gpt-live-1\.2"):
+        LiveCallProfile(backend="live", model=model, voice="marin", credentials_service="openai", native_video=True)
+
+
+def test_live_call_profile_rejects_coerced_native_video_opt_in() -> None:
+    """A string does not count as explicit native video opt-in."""
+    with pytest.raises(ValidationError, match="valid boolean"):
+        LiveCallProfile.model_validate(
+            {
+                "backend": "live",
+                "model": "gpt-live-1.2",
+                "voice": "marin",
+                "credentials_service": "openai",
+                "native_video": "true",
+            },
+        )
+
+
 def test_live_call_profile_custom_voice_validation() -> None:
     """Live profiles accept strict custom voice references alongside built-in voice names."""
     profile = LiveCallProfile.model_validate(

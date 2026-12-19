@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import io
 import threading
+import time
 from contextlib import aclosing
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
@@ -16,7 +17,7 @@ from livekit import rtc
 from PIL import Image
 
 from mindroom.matrix_rtc import screen_track
-from mindroom.matrix_rtc.live_voice_agent import LiveVoiceBridge
+from mindroom.matrix_rtc.live_voice_agent import LiveVoiceBridge, _NativeScreen
 from mindroom.matrix_rtc.screen_track import ScreenTrack
 from mindroom.matrix_rtc.voice_agent import _AuthorizedParticipantAudioInput
 
@@ -79,7 +80,20 @@ class _Room(rtc.EventEmitter[str]):
         self.cryptors = [rtc.FrameCryptor(0, _CALLER, _SID, 0, enabled=True)]
         self.e2ee_manager = SimpleNamespace(enabled=True, frame_cryptors=lambda: self.cryptors)
         self.notifications: asyncio.Queue[tuple[str, int]] = asyncio.Queue()
-        self.screen = ScreenTrack(self, lambda share, ts: self.notifications.put_nowait((share, ts)), media_e2ee=True)
+        self.screen = ScreenTrack(self, media_e2ee=True)
+
+    def authorize(self) -> None:
+        """Install the sample and loss listener with this synthetic grant."""
+        self.screen.authorize(
+            _CALLER,
+            _SHARE,
+            _SID,
+            on_sample=lambda share, ts: self.notifications.put_nowait((share, ts)),
+        )
+
+    def isconnected(self) -> bool:
+        """Expose the same connection check used by the canonical microphone source."""
+        return self.connection_state == rtc.ConnectionState.CONN_CONNECTED
 
     def publish(self) -> None:
         """Match Room's publication registration before event dispatch."""
@@ -89,7 +103,7 @@ class _Room(rtc.EventEmitter[str]):
     def subscribed(self) -> None:
         """Deliver the asynchronous subscription acknowledgement."""
         track = MagicMock(spec_set=rtc.RemoteVideoTrack)
-        track.kind, track.name, track.sid, track.muted = rtc.TrackKind.KIND_VIDEO, _NAME, _SID, False
+        track.kind, track.name, track.sid, track.muted = rtc.TrackKind.KIND_VIDEO, self.publication.name, _SID, False
         self.publication.track = track
         self.publication.subscribed = True
         self.emit("track_subscribed", track, self.publication, self.remote)
@@ -98,7 +112,7 @@ class _Room(rtc.EventEmitter[str]):
         """Exercise track-first order with manual subscription."""
         self.publish()
         self.publication.set_subscribed.assert_not_called()
-        self.screen.authorize(_CALLER, _SHARE, _SID)
+        self.authorize()
         self.publication.set_subscribed.assert_called_once_with(True)
         self.subscribed()
         await asyncio.wait_for(self.stream.waiting.get(), 2)
@@ -132,7 +146,7 @@ async def test_olm_first_only_accepts_one_encrypted_track(
 ) -> None:
     """Bind the exact SID and nonce, never write pixels, and tear down all listeners."""
     monkeypatch.chdir(tmp_path)
-    room.screen.authorize(_CALLER, _SHARE, _SID)
+    room.authorize()
     room.publication.set_subscribed.assert_not_called()
     room.publish()
     room.publication.set_subscribed.assert_called_once_with(True)
@@ -235,7 +249,7 @@ async def test_no_speculative_subscription(room: _Room, invalid: str) -> None:
         case "extra":
             room.remote_participants["other"] = SimpleNamespace(identity="other")
     room.publish()
-    room.screen.authorize(_CALLER, _SHARE, _SID)
+    room.authorize()
     pub.set_subscribed.assert_not_called()
     room.open_stream.assert_not_called()
     assert room.screen.latest() is None
@@ -291,7 +305,7 @@ async def test_revocation_fences_late_events(room: _Room, event: str) -> None:
 async def test_publication_metadata_alone_is_not_encryption(room: _Room, mismatch: str) -> None:
     """A matching *enabled* receiver cryptor is required, not the microphone's or a stale one."""
     room.publish()
-    room.screen.authorize(_CALLER, _SHARE, _SID)
+    room.authorize()
     room.cryptors = [
         rtc.FrameCryptor(
             0,
@@ -313,7 +327,7 @@ async def test_publication_metadata_alone_is_not_encryption(room: _Room, mismatc
 async def test_pending_consent_expires_even_without_polling(room: _Room, monkeypatch: pytest.MonkeyPatch) -> None:
     """Never revive an expired consent when its late publication finally arrives."""
     monkeypatch.setattr(screen_track, "_PENDING_MS", 1)
-    room.screen.authorize(_CALLER, _SHARE, _SID)
+    room.authorize()
     assert await asyncio.wait_for(room.notifications.get(), 2) == (_SHARE, 0)
     room.publish()
     room.publication.set_subscribed.assert_not_called()
@@ -322,7 +336,7 @@ async def test_pending_consent_expires_even_without_polling(room: _Room, monkeyp
 async def test_unsubscribe_even_before_sfu_ack(room: _Room) -> None:
     """SDK subscribed stays False until a track arrives; Stop must cancel the request anyway."""
     room.publish()
-    room.screen.authorize(_CALLER, _SHARE, _SID)
+    room.authorize()
     room.screen.clear()
     room.loss()
     assert room.publication.set_subscribed.call_args_list == [call(True), call(False)]
@@ -408,7 +422,7 @@ async def test_native_sdk_video_stream_with_generated_pixels(monkeypatch: pytest
 
         room.open_stream.side_effect = attach
         room.publish()
-        room.screen.authorize(_CALLER, _SHARE, _SID)
+        room.authorize()
         room.subscribed()
         await asyncio.wait_for(opened.wait(), 2)
         source.capture_frame(_gradient())
@@ -490,10 +504,17 @@ async def test_actual_screen_and_mixer_must_match_the_call_mode(
             assert media.speaking_screen() is None
             media._decrypted.add(_CALLER)
             assert media.speaking_screen() is None
+            assert (
+                media._caller_speech_source() is None
+            )  # The participant is decrypted, but only the video receiver is verified.
             room.cryptors.append(rtc.FrameCryptor(0, _CALLER, track.sid, 0, enabled=True))
         assert media.speaking_screen() is not None
+        media._screen = None
+        assert media._caller_speech_source() == (_CALLER, track.sid)  # Unrelated to an active screen grant.
+        media._screen = room.screen
         mic.track = SimpleNamespace(sid=track.sid, kind=track.kind, muted=False)
         assert media.speaking_screen() is None
+        assert media._caller_speech_source() is None
         mic.track = track
         mic.encryption_type = rtc.EncryptionType.NONE if encrypted else rtc.EncryptionType.GCM
         assert media.speaking_screen() is None
@@ -506,9 +527,9 @@ async def test_plain_screen_requires_the_exact_sdk_none(room: _Room, invalid: ob
     await room.screen.aclose()
     room.e2ee_manager = rtc.E2EEManager(0, None)
     room.publication.encryption_type = invalid
-    room.screen = ScreenTrack(room, lambda share, ts: room.notifications.put_nowait((share, ts)), media_e2ee=False)
+    room.screen = ScreenTrack(room, media_e2ee=False)
     room.publish()
-    room.screen.authorize(_CALLER, _SHARE, _SID)
+    room.authorize()
     room.publication.set_subscribed.assert_not_called()
     room.loss()
 
@@ -530,3 +551,128 @@ async def test_missing_call_keys_never_select_plain_media(room: _Room, missing: 
     media.set_screen(_CALLER, _SHARE, _SID, lambda share, ts: room.notifications.put_nowait((share, ts)))
     room.publication.set_subscribed.assert_not_called()
     room.loss()
+
+
+@pytest.mark.parametrize("was_viewing", [False, True], ids=["first-frame-refused", "later-frame-refused"])
+async def test_native_view_instructions_follow_frame_admission(was_viewing: bool) -> None:
+    """A refused first frame cannot announce a view; a refused update must retire an existing view."""
+    live = LiveVoiceBridge(local_identity="@agent:x:A", e2ee_enabled=True)
+    grant = live._native = _NativeScreen(1, admitted=True)
+    session = live._native_session = MagicMock(video_ready=True)
+    frame = _gradient()
+    if was_viewing:
+        session.publish_video.return_value = True
+        grant.pending = frame, time.monotonic_ns() // 1_000_000, lambda: True
+        live._publish_native(grant)
+    session.publish_video.return_value = False
+    grant.pending = frame, time.monotonic_ns() // 1_000_000, lambda: True
+    live._publish_native(grant)
+    assert live._native is None
+    assert [call[0] for call in session.mock_calls] == (
+        ["publish_video", "append_instructions", "publish_video", "clear_video", "append_instructions"]
+        if was_viewing
+        else ["publish_video", "clear_video"]
+    )
+    if was_viewing:
+        first, last = session.append_instructions.call_args_list
+        assert "sharing is on" in first.args[0]
+        assert "sharing is off" in last.args[0]
+
+
+async def test_native_child_cannot_release_retired_sample_after_stop(  # noqa: PLR0915 - one grant lifecycle
+    room: _Room,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Use the real manual subscription and native generation gate, no still encoding or provider I/O."""
+
+    class LateStream(_Stream):
+        def __init__(self) -> None:
+            super().__init__()
+            self.retired = asyncio.Event()
+            self.release = asyncio.Event()
+
+        async def __anext__(self) -> object:
+            try:
+                return await super().__anext__()
+            except asyncio.CancelledError:
+                self.retired.set()
+                await self.release.wait()
+                return SimpleNamespace(frame=_gradient(), timestamp_us=1)
+
+    old_stream = LateStream()
+    room.open_stream.return_value = room.stream = old_stream
+    live = LiveVoiceBridge(local_identity="@agent:x:A", e2ee_enabled=True)
+    live.set_participant_identities(frozenset({_CALLER}))
+    live._room = room
+    live._installed = {_CALLER}
+    monkeypatch.setattr(live, "_media_ready", lambda: True)
+    monkeypatch.setattr(
+        "mindroom.matrix_rtc.live_voice_agent._fresh_native_stamp",
+        lambda captured: captured == room.now,
+    )
+    session = MagicMock(video_ready=True)
+    session.publish_video.return_value = True
+    live._native_session = session
+    events = []
+    await room.screen.aclose()
+    try:
+        live.set_native_screen(
+            _CALLER,
+            _SHARE,
+            _SID,
+            1,
+            lambda: events.append("ready"),
+            lambda *event: events.append(event),
+        )
+        room.publish()
+        assert events == ["ready"]
+        room.subscribed()
+        await asyncio.wait_for(room.stream.waiting.get(), 2)
+        frame = _gradient()
+        await room.push(frame)
+        assert events[-1] == (_SHARE, room.now)
+        session.publish_video.assert_not_called()
+        live.clear_screen()  # The parent reply can already be in flight when protection interrupts capture.
+        live.admit_native_screen(1)
+        session.publish_video.assert_not_called()
+        assert events[-1] == (_SHARE, 0)
+        await asyncio.wait_for(old_stream.retired.wait(), 2)
+        # A new local approval and publication; the session is deliberately the same.
+        new_share = "0c34c939-49fd-4d76-bb76-ba5e22dd9786"
+        room.publication.name = f"mindroom.screen.v1:{new_share}"
+        room.publication.track = None
+        room.publication.subscribed = False
+        room.open_stream.return_value = room.stream = _Stream()
+        live.set_native_screen(
+            _CALLER,
+            new_share,
+            _SID,
+            2,
+            lambda: events.append("fresh ready"),
+            lambda *event: events.append(event),
+        )
+        assert events[-1] == "fresh ready"
+        room.subscribed()
+        await asyncio.wait_for(room.stream.waiting.get(), 2)
+        new_frame = _gradient(reverse=True)
+        await room.push(new_frame)
+        live.admit_native_screen(1)
+        session.publish_video.assert_not_called()
+        live.admit_native_screen(2)
+        assert session.publish_video.call_args.args[0] is new_frame
+        predicate = session.publish_video.call_args.args[1]
+        assert predicate()
+        old_stream.release.set()
+        await asyncio.wait_for(old_stream.closed.wait(), 2)
+        session.publish_video.assert_called_once()
+        assert predicate()  # A retired read cannot publish or revoke the new grant.
+        live.clear_screen()
+        assert not predicate()
+        assert events[-1] == (new_share, 0)
+        live._native_event({"type": "session.resumed"})
+        assert "is off" in session.append_instructions.call_args.args[0]
+        session.aclose.assert_not_called()
+    finally:
+        old_stream.release.set()
+        assert live._screen is not None
+        await live._screen.aclose()
