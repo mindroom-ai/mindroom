@@ -274,7 +274,7 @@ class _Conversation:
     mid_turn_gate: MidTurnGate | None = None
     _active_response_turns: int = 0
     preparing_replays: int = 0
-    # Replaced on every change to signaling messages, so each waiter wakes once per change.
+    # Replaced on changes to waiting messages or finished replay preparation.
     _changed: asyncio.Event = field(default_factory=asyncio.Event)
     _idle_event: asyncio.Event = field(default_factory=asyncio.Event)
     active_requester_id: str | None = None
@@ -370,6 +370,8 @@ class _Conversation:
 
         def release() -> None:
             self.preparing_replays -= 1
+            if not self.preparing_replays:
+                self._notify_changed()
             if not self.has_response_work():
                 self._idle_event.set()
 
@@ -655,6 +657,13 @@ class ResponseLifecycleCoordinator:
         """Return whether a live claim is preparing a replay here, without implying a reply has begun."""
         conversation = self._conversations.get(ResponseLifecycleKey(room_id, thread_id))
         return conversation is not None and conversation.preparing_replays > 0
+
+    async def wait_for_replay_preparation(self, room_id: str, thread_id: str | None, runtime: BotRuntimeView) -> None:
+        """Wait for replay to reserve its place on the lock or give up its claim, not for its reply to finish."""
+        key = ResponseLifecycleKey(room_id, thread_id)
+        while (conversation := self._conversations.get(key)) is not None and conversation.preparing_replays:
+            if not await runtime.wait_for_admission_or_shutdown(conversation._changed.wait()):
+                raise ResponseAdmissionRefusedError
 
     def is_conversation_busy(self, room_id: str, thread_id: str | None) -> bool:
         """Return whether a turn, approval, queued message or locked op owns the conversation."""
