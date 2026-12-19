@@ -106,7 +106,7 @@ def aux_reply(paths: RuntimePaths, config: Config) -> ToolRuntimeContext:
         _tool_context(paths, config=config),
         config_provider=lambda: config,
         _matrix_reply_available=True,
-        _interactive_reply_requester_id=_identity().requester_id,
+        _interactive_reply_author=(_identity().requester_id, _identity().requester_id),
     )
 
 

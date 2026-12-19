@@ -35,7 +35,7 @@ from mindroom.constants import (
 )
 from mindroom.egress_broker.agent_scope import egress_agent_scope
 from mindroom.egress_broker.env import egress_broker_enabled
-from mindroom.requester_identity import is_human_requester_id
+from mindroom.requester_identity import canonical_human_requester_id
 from mindroom.runtime_env_policy import (
     KUBERNETES_POD_LIMIT_ENV_NAMES,
     scrub_active_service_venv_env,
@@ -1207,7 +1207,8 @@ def _live_auxiliary_shell_reply(stand_ins: WorkerStandIns) -> tuple[ToolRuntimeC
         or context.runtime_paths != stand_ins.runtime_paths
         or config is None
         or stand_ins.primary_placement is None
-        or not is_human_requester_id(context.requester_id, config, stand_ins.runtime_paths)
+        or (author := context._interactive_reply_author) is None
+        or canonical_human_requester_id(author[0], config, stand_ins.runtime_paths) != author[1]
     ):
         msg = "Auxiliary scratch shells require a live top-level interactive reply with a trusted local shell."
         raise NamedWorkerError(msg)

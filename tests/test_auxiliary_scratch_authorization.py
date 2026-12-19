@@ -26,6 +26,8 @@ from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.constants import ORIGINAL_SENDER_KEY, SOURCE_KIND_KEY
 from mindroom.conversation_resolver import ConversationResolver, ConversationResolverDeps
 from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND
+from mindroom.event_journal.store import EventJournalStore
+from mindroom.hooks.context import MessageEnvelope
 from mindroom.ingress_validation import IngressValidator, IngressValidatorDeps
 from mindroom.journal_dispatch import _route_as_message
 from mindroom.llm.messages import system_text
@@ -75,8 +77,11 @@ from tests.minimal_agent_fixtures import (  # noqa: F401 - pytest fixture
     settled_receipt,
     shell_cli_owner,
 )
+from tests.reply_span_helpers import paused_for_approval
 from tests.runtime_fakes import ready_runtime
+from tests.support.turn_inputs import make_ingress_facts
 from tests.support.turn_mocks import install_model_providers, make_turn_context
+from tests.test_event_journal_store import admit
 from tests.test_ingress_validation import _route, _text
 from tests.test_named_workers import _FakeBackend, _retired
 from tests.test_sandbox_proxy import (
@@ -97,15 +102,18 @@ if TYPE_CHECKING:
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("enforce_turn_authorization")
 @pytest.mark.parametrize(
-    ("source", "reclassify"),
+    ("source", "reload"),
     [
         ("bot", None),
         ("person", None),
         ("steward", None),
         ("scheduled-relay", None),
         ("visible-router-relay", None),
-        ("person", "before-warmup"),
-        ("person", "during-warmup"),
+        ("alias", None),
+        ("alias", "remove-before"),
+        ("alias", "remap-during"),
+        ("alias", "bot-during"),
+        ("alias", "requester-bot-before"),
     ],
 )
 async def test_auxiliary_reply_requires_human_authorship_at_matrix_ingress(
@@ -114,12 +122,12 @@ async def test_auxiliary_reply_requires_human_authorship_at_matrix_ingress(
     reply: ToolRuntimeContext,
     monkeypatch: pytest.MonkeyPatch,
     source: str,
-    reclassify: str | None,
+    reload: str | None,
 ) -> None:
-    """Authorized bots and relays still wake the agent, but only a person or their verified handoff gets scratch."""
+    """Ordinary access allows bots and relays, but scratch binds to the direct human author."""
     bot, person = "@bot:example.org", "@user:localhost"
     sender = person
-    if reclassify is not None:
+    if source == "alias":
         sender = "@bridge-user:localhost"
         config.authorization.aliases = {person: [sender]}
         config.background_tool_jobs.enabled = False
@@ -149,28 +157,7 @@ async def test_auxiliary_reply_requires_human_authorship_at_matrix_ingress(
             AsyncMock(),
         ),
     )
-    resolver = ConversationResolver(
-        ConversationResolverDeps(
-            runtime,
-            get_logger(__name__),
-            paths,
-            "code",
-            matrix_id,
-            reply.conversation_reader,
-            reply.relations,
-            AsyncMock(),
-        ),
-    )
-    support = ToolRuntimeSupport(
-        runtime,
-        paths,
-        paths.storage_root,
-        "code",
-        matrix_id,
-        resolver,
-        Mock(bindings=lambda: reply.hooks),
-        Mock(),
-    )
+    support = _reply_support(runtime, reply)
     mentions = {"m.mentions": {"user_ids": [matrix_id.full_id]}}
     if source == "steward":
         event = _route_as_message(_route(ids["router"].full_id, matrix_id.full_id))
@@ -187,7 +174,7 @@ async def test_auxiliary_reply_requires_human_authorship_at_matrix_ingress(
     facts = validator.classify(event, room_id=room.room_id)
     assert await validator.precheck_event(room, event, facts)
     assert facts.origin.may_answer_interactive_prompt
-    envelope = resolver.build_envelope(event=event, facts=facts, target=reply.target)
+    envelope = support.resolver.build_envelope(event=event, facts=facts, target=reply.target)
     context = support.build_turn_context(
         reply.target,
         user_id=facts.run_requester_id,
@@ -200,34 +187,69 @@ async def test_auxiliary_reply_requires_human_authorship_at_matrix_ingress(
     ):
         offered = toolkit_function(_shell(paths, config), "run_shell_command")
         assert offered is not None
-        allowed = source in {"person", "steward"}
+        allowed = source in {"person", "alias"}
         assert ("worker" in offered.parameters["properties"]) is allowed
         if not allowed:
             with tool_runtime_context(reply):
                 retained = _offered_entrypoint(_shell(paths, config), "run_shell_command")
             with pytest.raises(named.NamedWorkerError, match="live top-level interactive reply"):
                 await retained(args="true", worker="backend")
-        if reclassify is not None:
+            if source == "steward":
+                assert facts.human_route
+                assert await retained(args="printf local") == "local"
+        if source == "alias":
             assert facts.run_requester_id == person
             retained_reply = named.auxiliary_scratch_reply("code")
             assert retained_reply is not None
-            await _assert_auxiliary_refuses_reclassified_requester(
-                retained_reply,
-                monkeypatch,
-                before_warmup=reclassify == "before-warmup",
-            )
+            await _assert_retained_alias_dispatch(retained_reply, monkeypatch, author=sender, reload=reload)
 
 
-async def _assert_auxiliary_refuses_reclassified_requester(
+def _reply_support(runtime: BotRuntimeState, reply: ToolRuntimeContext) -> ToolRuntimeSupport:
+    paths = reply.runtime_paths
+    matrix_id = entity_ids(runtime.config, paths)["code"]
+    resolver = ConversationResolver(
+        ConversationResolverDeps(
+            runtime,
+            get_logger(__name__),
+            paths,
+            "code",
+            matrix_id,
+            reply.conversation_reader,
+            reply.relations,
+            AsyncMock(),
+        ),
+    )
+    return ToolRuntimeSupport(
+        runtime,
+        paths,
+        paths.storage_root,
+        "code",
+        matrix_id,
+        resolver,
+        Mock(bindings=lambda: reply.hooks),
+        Mock(),
+    )
+
+
+async def _assert_retained_alias_dispatch(
     reply: ToolRuntimeContext,
     monkeypatch: pytest.MonkeyPatch,
     *,
-    before_warmup: bool,
+    author: str,
+    reload: str | None,
 ) -> None:
-    """Publish a new bot classification without revoking the ordinary reply grant."""
+    """Change the binding without revoking the canonical requester's ordinary reply grant."""
     config, paths = reply.config, reply.runtime_paths
     coordinator = reply.orchestrator._tool_job_runtime
-    reloaded = config.model_copy(update={"bot_accounts": [*config.bot_accounts, reply.requester_id]})
+    reloaded = config.model_copy(deep=True)
+    if reload == "remove-before":
+        reloaded.authorization.aliases = {}
+    elif reload == "remap-during":
+        reloaded.authorization.aliases = {"@other:localhost": [author]}
+    elif reload == "bot-during":
+        reloaded.bot_accounts.append(author)
+    elif reload == "requester-bot-before":
+        reloaded.bot_accounts.append(reply.requester_id)
     backend = _FakeBackend()
     posts = []
 
@@ -247,11 +269,12 @@ async def _assert_auxiliary_refuses_reclassified_requester(
     route_scratch(monkeypatch, backend)
     monkeypatch.setattr(httpx, "Client", _recording_client_class(captured_calls=posts))
     coordinator.publish_authorizer()
+    before_warmup = reload is not None and reload.endswith("before")
     try:
         build = build_agent(paths, config, reply)
         if before_warmup:
             reclassify()
-        else:
+        elif reload is not None:
             backend.after_listing = reclassify
         async with execution_resources(response=True):
             result = await run_tool_call(
@@ -260,9 +283,12 @@ async def _assert_auxiliary_refuses_reclassified_requester(
                 _run_context(reply).call_context("reclassified"),
                 middleware=agent_tool_middleware(build),
             )
-        assert not result.succeeded, posts
-        assert "live top-level interactive reply" in result.failure_text
-        assert not posts
+        assert result.succeeded == (reload is None), posts
+        if reload is not None:
+            assert "live top-level interactive reply" in result.failure_text
+            assert not posts
+        else:
+            assert len(posts) == 1
         assert len(backend.specs) == (0 if before_warmup else 1)
         assert await _retired(backend) == [spec.worker_key for spec in backend.specs]
     finally:
@@ -403,7 +429,7 @@ async def test_native_auxiliary_shell_keeps_its_exact_grant_without_background_j
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("agent_cli_api", "enforce_turn_authorization")
-@pytest.mark.parametrize("minimal", [False, True], ids=["native", "cli"])
+@pytest.mark.parametrize(("minimal", "author_becomes_bot"), [(False, False), (True, False), (False, True)])
 async def test_approved_auxiliary_shell_and_followup_use_the_rebuilt_worker(  # noqa: PLR0915 - native and CLI share the same paused/rebuilt fleet assertions
     paths: RuntimePaths,
     config: Config,
@@ -411,8 +437,11 @@ async def test_approved_auxiliary_shell_and_followup_use_the_rebuilt_worker(  # 
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     minimal: bool,
+    author_becomes_bot: bool,
 ) -> None:
     """Recover the exact approved shell and a second shell call in one fresh scratch fleet."""
+    author = "@bridge-user:localhost"
+    config.authorization.aliases = {reply.requester_id: [author]}
     config.background_tool_jobs.enabled = False
     config.agents["code"].tools = [{"shell": {"shell_path_prepend": "/local-only/bin"}}]
     config.tool_approval = ToolApprovalConfig(
@@ -425,6 +454,10 @@ async def test_approved_auxiliary_shell_and_followup_use_the_rebuilt_worker(  # 
         ],
     )
     reply = await _room_granted_reply(paths, config, reply)
+    origin = replace(
+        make_ingress_facts(author, requester_user_id=reply.requester_id),
+        physical_sender_is_human=True,
+    ).origin
     backend = _FakeBackend()
     route_scratch(monkeypatch, backend)
     posts = []
@@ -525,6 +558,7 @@ async def test_approved_auxiliary_shell_and_followup_use_the_rebuilt_worker(  # 
                 thread_id=reply.resolved_thread_id,
                 turn_id=reply.turn_id,
                 state="claimed",
+                origin=origin,
                 cli_call=paused.cli_call,
                 calls=approval_calls_for_cli_pause(
                     paused,
@@ -533,11 +567,35 @@ async def test_approved_auxiliary_shell_and_followup_use_the_rebuilt_worker(  # 
                     paths,
                 ),
             )
-            # An actual resume has no inherited turn context; only its reconstructed context carries the capability.
-            result = await approval_executor(config, paths).continue_run(
-                continuation,
+            journal = EventJournalStore.open_sqlite(tmp_path / "approval.sqlite3")
+            try:
+                principal = journal.principal("code")
+                await admit(
+                    principal, "$source", room_id=reply.room_id, sender=author, thread_id=reply.resolved_thread_id,
+                )
+                restored = await paused_for_approval(principal, continuation)
+                assert restored is not None
+                assert restored.origin == origin
+            finally:
+                await journal.close()
+            live = config.model_copy(update={"bot_accounts": [author]}) if author_becomes_bot else config
+            reply.orchestrator.config = live
+            support = _reply_support(
+                BotRuntimeState(orchestrator=reply.orchestrator, client=AsyncMock(rooms={})), reply,
+            )
+            rebuilt = support.build_turn_context(
+                reply.target,
+                user_id=restored.requester_id,
+                source_envelope=MessageEnvelope(
+                    "$source", reply.target, "Run the named command.", (), (), "code", origin=restored.origin,
+                ),
+                turn_id=restored.turn_id,
+            )
+            # Approval resumes have no inherited turn context.
+            result = await approval_executor(live, paths).continue_run(
+                restored,
                 paused_answer=PausedAnswer(text=paused.response_text, tool_trace=paused.tool_trace),
-                tool_context=reply,
+                tool_context=replace(rebuilt, _matrix_reply_available=True),
                 tool_trace_collector=[],
                 quiet=False,
                 progress=None,
@@ -551,6 +609,10 @@ async def test_approved_auxiliary_shell_and_followup_use_the_rebuilt_worker(  # 
         len(model.requests),
         len(posts),
     )
+    if author_becomes_bot:
+        assert not backend.specs
+        assert not posts
+        return
     assert len(posts) == 2, result.response_text
     first, second = backend.specs
     assert first == second

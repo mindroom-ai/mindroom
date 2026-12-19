@@ -306,6 +306,8 @@ In [off-cluster scratch mode](https://docs.mindroom.chat/deployment/kubernetes/#
 The remote call cannot mount a workspace, opt out of sandboxing, or save output to a local path.
 A remote failure does not run the command locally.
 In this mode, use `service=True` only for local commands; a named scratch call can still use `background_after` to run as a work job.
+Beside Docker, named scratch requires a direct human Matrix message or a batch from the same human account, with any alias still bound to the original requester.
+Routed handoffs and batches from multiple alias accounts may still get ordinary replies, but cannot use the auxiliary scratch lane.
 
 On the Kubernetes worker backend, an agent's shell commands can run in extra workers that the agent names, so one reply runs several isolated environments side by side, such as end-to-end test stacks that listen on the same ports, or the shards of a test suite or a build.
 Set [`named_workers`](https://docs.mindroom.chat/configuration/agents/#configuration-options) on the agent to the most named workers it may have at once for one requester; use `worker` and optionally `resource_profile` in `run_shell_command` to select one.

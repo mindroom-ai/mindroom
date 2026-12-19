@@ -7088,7 +7088,8 @@ class TestApprovalContinuations:
         assert await alice.approvals.approval_continuation("approval-1") == continuation
 
         stored = await self.stored_context(alice)
-        assert stored["origin"].pop("human_authored") is True
+        assert stored["origin"].pop("direct_human_authored") is True
+        stored["origin"]["human_authored"] = True  # Older evidence did not bind the whole batch to one author.
         await self.store_context(alice, stored)
         restored = await alice.approvals.approval_continuation("approval-1")
         assert restored is not None

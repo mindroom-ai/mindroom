@@ -449,8 +449,9 @@ Set `MINDROOM_SCRATCH_WORKER_BACKEND=kubernetes` (unset by default), `MINDROOM_K
 Use the scratch namespace, private HTTPS route, Kubernetes identity, image, and cluster-side expiry described above.
 Run the API server to clean up auxiliary scratch every 30 seconds, even when `MINDROOM_WORKER_CLEANUP_INTERVAL_SECONDS` is unset, without enabling Docker idle-worker cleanup.
 The agent needs `defaults.allow_shell_without_worker: true`, explicit `worker_tools: []` and positive `named_workers`; keep its existing `worker_scope` and Agent Keys settings.
-This lane is only for top-level interactive Matrix replies to verified human requesters.
-Ordinary responder access does not make bots or automated relays eligible for scratch.
+This lane is only for top-level interactive Matrix replies to messages directly written by one verified human Matrix account.
+A bridge alias must still resolve to the same human requester when the command is dispatched.
+Ordinary responder access does not make routed handoffs, bots, automated relays, or batches from different Matrix accounts eligible for scratch, even when the accounts share a requester.
 In an eligible reply, explicitly name a [shell worker](../tools/execution-and-coding.md#named-workers) to use empty Kubernetes scratch for that reply; omitting `worker` or passing null keeps the ordinary local shell.
 This opt-in does not give subagents, workflows, scripts, or detached calls a scratch route, and a failed remote call never falls back to local execution or Docker.
 

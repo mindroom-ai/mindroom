@@ -87,7 +87,7 @@ def test_unsafe_auxiliary_config_cannot_lease_any_backend(paths: RuntimePaths, o
     ("overrides", "workflow_owner"),
     [
         ({"_matrix_reply_available": False}, False),
-        ({"_interactive_reply_requester_id": None}, False),
+        ({"_interactive_reply_author": None}, False),
         ({"_delegated_child": True}, False),
         ({"automation_origin": "scheduled"}, False),
         ({"requester_id": "@someone-else:example.org"}, False),
@@ -398,7 +398,7 @@ async def test_unavailable_auxiliary_selectors_do_not_become_local_commands(
         paths = replace(paths, process_env={**paths.process_env, "MINDROOM_SCRATCH_WORKER_AUTH_TOKEN": ""})
         reply = replace(reply, runtime_paths=paths)
     if unavailable == "non-interactive":
-        reply = replace(reply, _interactive_reply_requester_id=None)
+        reply = replace(reply, _interactive_reply_author=None)
     mark = tmp_path / "refused"
     selectors = [
         *({"worker": value} for value in ("backend", "null", "none", " Null ", False)),

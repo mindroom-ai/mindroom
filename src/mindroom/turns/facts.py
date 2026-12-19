@@ -84,6 +84,7 @@ class IngressFacts:
     # Keep the command resolver and its handlers on the same generation through async dispatch.
     command_plugins: ConfigPlugins | None = field(default=None, compare=False, repr=False)
     recovering_command: bool = False
+    _mixed_authorship: bool = field(default=False, kw_only=True, repr=False)
 
     @property
     def routed_event_id(self) -> str | None:
@@ -143,10 +144,10 @@ class IngressFacts:
         return (
             bool(self.routed_event_ids)
             and self.sender_is_managed
-            and self.trusted_user_relay
-            and bool(self.original_sender)
+            and self.original_sender_is_human
             and not self.acts_for_requester
             and self.automation_origin is None
+            and self.origin.intent is TurnIntent.ROUTER_HANDOFF
         )
 
     @property
@@ -175,8 +176,11 @@ class IngressFacts:
             restrictions=self.restrictions,
             silent=self.silent,
         )
-        if self.human_route or (
-            self.physical_sender_is_human and not self.acts_for_requester and origin.intent is TurnIntent.USER_MESSAGE
+        if (
+            not self._mixed_authorship
+            and self.physical_sender_is_human
+            and not self.acts_for_requester
+            and origin.intent is TurnIntent.USER_MESSAGE
         ):
             return replace(origin, _human_authored=True)
         return origin
