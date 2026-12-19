@@ -43,7 +43,7 @@ from mindroom.runtime_env_policy import (
 from mindroom.shell.background_scope import current_shell_background_scope
 from mindroom.shell.policy import shell_request_budget_seconds
 from mindroom.timing import reply_timing_binding
-from mindroom.tool_system.context_scope import get_tool_runtime_context
+from mindroom.tool_system.context_scope import current_tool_call, get_tool_runtime_context
 from mindroom.tool_system.declarations import SupportsPrimaryCallPlacement
 from mindroom.tool_system.dedicated_threads import WORKER_PROXY_CALL_EXECUTOR
 from mindroom.tool_system.media_transport import decode_media_result, is_media_result_envelope
@@ -1181,6 +1181,7 @@ def _dispatch_proxy_sync(
     if named is not None and named.auxiliary_scratch:
         runtime_paths = stand_ins.runtime_paths
         context, config = _live_auxiliary_shell_reply(stand_ins)
+        _check_auxiliary_shell_authority()
         # Use only this reply's live requester and agent for the scratch key, never changing toolkit placement.
         stand_ins = replace(
             stand_ins,
@@ -1209,6 +1210,7 @@ def _check_live_auxiliary_shell(stand_ins: WorkerStandIns) -> None:
     context, config = _live_auxiliary_shell_reply(stand_ins)
     if refusal := named_workers_refusal(context.agent_name, config, stand_ins.runtime_paths, auxiliary_scratch=True):
         raise NamedWorkerError(refusal)
+    _check_auxiliary_shell_authority()
 
 
 def _live_auxiliary_shell_reply(stand_ins: WorkerStandIns) -> tuple[ToolRuntimeContext, Config]:
@@ -1223,11 +1225,16 @@ def _live_auxiliary_shell_reply(stand_ins: WorkerStandIns) -> tuple[ToolRuntimeC
     ):
         msg = "Auxiliary scratch shells require a live top-level interactive reply with a trusted local shell."
         raise NamedWorkerError(msg)
+    return context, config
+
+
+def _check_auxiliary_shell_authority() -> None:
     # Deferred as the tool hook bridge is below: do not eagerly load the tool job runtime.
     from mindroom.tool_jobs.execution_authority import check_current_execution_authority  # noqa: PLC0415
 
     check_current_execution_authority()
-    return context, config
+    if (call := current_tool_call()) is not None and (reauthorize := call.context.reauthorize) is not None:
+        reauthorize()
 
 
 def _named_worker_call(

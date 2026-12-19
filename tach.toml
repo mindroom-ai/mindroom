@@ -10434,6 +10434,7 @@ visibility = [
 [[modules]]
 path = "mindroom.tool_system.runtime_context"
 depends_on = [
+    "mindroom.requester_identity",
     "mindroom.message_target",
     "mindroom.runtime_resolution",
     "mindroom.tool_system.context_bound_streams",

@@ -18,6 +18,7 @@ from mindroom.hooks.types import validate_event_name
 from mindroom.judgment.observation import bind_judgment_observer
 from mindroom.logging_config import get_logger
 from mindroom.message_target import MessageTarget
+from mindroom.requester_identity import is_human_requester_id
 from mindroom.tool_system.context_bound_streams import context_bound_async_stream
 from mindroom.tool_system.context_scope import (
     current_tool_call,
@@ -586,6 +587,7 @@ class ToolRuntimeSupport:
             return None
         config = self.runtime.config
         plugins = config_plugins(config, self.runtime_paths)
+        origin = source_envelope.origin if source_envelope is not None else None
         return ToolRuntimeContext(
             agent_name=agent_name or self.agent_name,
             target=target,
@@ -611,8 +613,11 @@ class ToolRuntimeSupport:
             membership_turn_id=source_envelope.source_event_id if source_envelope is not None else None,
             source_kind=source_envelope.source_kind if source_envelope is not None else None,
             _interactive_reply_requester_id=(
-                source_envelope.origin.requester_id
-                if source_envelope is not None and source_envelope.origin.may_answer_interactive_prompt
+                origin.requester_id
+                if origin is not None
+                and origin.may_answer_interactive_prompt
+                and not origin.acts_for_requester
+                and is_human_requester_id(origin.requester_id, config, self.runtime_paths)
                 else None
             ),
             silent=source_envelope is not None and source_envelope.origin.silent,

@@ -2791,23 +2791,27 @@ def create_agent(
         display_name=agent_config.display_name,
         tool_count=sum(entry.toolkit is not None for entry in tool_assembly.entries),
     )
-    # The agent's calls can run as jobs whenever the instance runs them, granted as the agent is now.
+    # Named scratch also uses these exact grants in a reply when background jobs are disabled.
+    jobs_enabled = background_tool_jobs_enabled(config, runtime_paths)
     tool_jobs = (
         JobActor(
             name=agent_name,
             team=False,
             depth=delegation_depth,
             tools=assembled_job_tools(tool_assembly.job_sources(), authority_snapshot(config, agent_name)),
-            inline_only=execution_identity is not None
-            and execution_identity.channel == "headless"
-            and (
-                inline_tools
-                or agent_mode == "minimal"
-                or narrowed_tools is not None
-                or tool_function_filter is not None
+            inline_only=not jobs_enabled
+            or (
+                execution_identity is not None
+                and execution_identity.channel == "headless"
+                and (
+                    inline_tools
+                    or agent_mode == "minimal"
+                    or narrowed_tools is not None
+                    or tool_function_filter is not None
+                )
             ),
         )
-        if background_tool_jobs_enabled(config, runtime_paths)
+        if jobs_enabled or (tool_assembly.named_workers and auxiliary_scratch_selected(runtime_paths))
         else None
     )
     # A minimal CLI scheduler may not be materialized yet. Neither CLI route adds scheduling targets.

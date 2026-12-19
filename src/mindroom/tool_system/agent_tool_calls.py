@@ -674,6 +674,24 @@ def structured_result_preview(text: str) -> str:
     return prefix[: limit - len(marker)].decode(errors="ignore") + marker
 
 
+def _prepared_authority_checkpoint(
+    binding: PreparedAgentToolBinding,
+    authorize: Callable[[], Awaitable[None]],
+) -> Callable[[], None]:
+    """Let the off-loop worker proxy recheck the exact prepared binding on its owner loop."""
+    loop = asyncio.get_running_loop()
+
+    async def check() -> None:
+        binding.catalog._check_binding(binding)
+        await authorize()
+        binding.catalog._check_binding(binding)
+
+    def reauthorize() -> None:
+        asyncio.run_coroutine_threadsafe(check(), loop).result()
+
+    return reauthorize
+
+
 async def _execute_agent_tool_call(
     binding: PreparedAgentToolBinding,
     call_id: str,
@@ -717,6 +735,8 @@ async def _execute_agent_tool_call(
                         call_id,
                         human_approved=requirement is not None and requirement.tool_execution.human_approved,
                     )
+                    if authorize is not None and binding.key == ToolKey("shell", SHELL_FUNCTION):
+                        context = replace(context, reauthorize=_prepared_authority_checkpoint(binding, authorize))
                     result = await run_tool_call(function, arguments, context, middleware=catalog.middleware)
                     if (error := result.error) is not None:
                         params = function.parameters if validation_parameters is None else validation_parameters

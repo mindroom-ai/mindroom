@@ -2,35 +2,65 @@
 
 from __future__ import annotations
 
+import asyncio
+import threading
 from contextlib import nullcontext
 from dataclasses import replace
 from typing import TYPE_CHECKING
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
+from uuid import uuid4
 
 import httpx
+import nio
 import pytest
 
 from mindroom import agents
-from mindroom.agent_cli.minimal_agent import minimal_turn
+from mindroom.agent_cli.lifetime import response_cli_lifetime
+from mindroom.agent_cli.minimal_agent import minimal_turn, prepare_minimal_catalog
+from mindroom.agent_cli.protocol import ToolCallOperation
+from mindroom.agent_cli.response_owner import bind_response_owner
+from mindroom.agent_loop.spec import RunContext
 from mindroom.approval.placement import approval_arguments, approval_tool_digest
+from mindroom.authorization import is_sender_allowed_for_responder
+from mindroom.bot_runtime_view import BotRuntimeState
 from mindroom.config.main import Config
 from mindroom.config.worker_backend import WorkerBackendError, scratch_workers_enabled
 from mindroom.constants import resolve_runtime_paths
+from mindroom.conversation_resolver import ConversationResolver, ConversationResolverDeps
+from mindroom.ingress_validation import IngressValidator, IngressValidatorDeps
+from mindroom.journal_dispatch import _route_as_message
 from mindroom.llm.messages import system_text
+from mindroom.logging_config import get_logger
+from mindroom.response_turn import ResponseTurnContext
+from mindroom.run_storage import RunStorage
+from mindroom.session_storage.types import ConversationSession
+from mindroom.tool_jobs.execution import agent_tool_middleware
 from mindroom.tool_jobs.instances import background_runtime_scope
 from mindroom.tool_jobs.resources import execution_resources
 from mindroom.tool_system import sandbox_proxy
+from mindroom.tool_system.invocation import run_tool_call
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.registry import builtin_tool_registry
-from mindroom.tool_system.runtime_context import tool_runtime_context
+from mindroom.tool_system.runtime_context import ToolRuntimeSupport, tool_runtime_context
 from mindroom.tool_system.toolkits import toolkit_function
 from mindroom.tool_system.worker_routing import resolve_worker_target
 from mindroom.workers import named
 from mindroom.workers.models import WorkerSandboxConfig
 from mindroom.workers.runtime import idle_worker_cleanup_owner, lease_primary_worker_manager
+from tests.access_schema_support import (
+    OBSERVER_USER_ID,
+    joined_members_response,
+    member_event,
+    refresh_memberships,
+    with_responder_access,
+)
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
-from tests.identity_helpers import persist_entity_accounts
+from tests.identity_helpers import entity_ids, persist_entity_accounts
+from tests.minimal_agent_fixtures import agent_cli_api, settled_receipt  # noqa: F401 - pytest fixture
+from tests.runtime_fakes import ready_runtime
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
+from tests.test_ingress_validation import _route, _text
 from tests.test_named_workers import _FakeBackend, _identity, _retired, _tool_context
 from tests.test_sandbox_proxy import (
     _offered_entrypoint,
@@ -375,3 +405,276 @@ async def test_auxiliary_admission_rechecks_live_placement_after_worker_start(
     [started] = backend.specs
     assert await _retired(backend) == [started.worker_key]
     client.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
+@pytest.mark.parametrize("source", ["bot", "person", "steward"])
+async def test_auxiliary_reply_requires_a_human_requester_at_matrix_ingress(
+    paths: RuntimePaths,
+    config: Config,
+    reply: ToolRuntimeContext,
+    source: str,
+) -> None:
+    """An authorized bot can wake the agent, but only a person or their verified handoff gets scratch."""
+    bot, person = "@bot:example.org", "@user:localhost"
+    config.bot_accounts = [bot]
+    with_responder_access(config, "code", users=[bot, person])
+    ids = entity_ids(config, paths)
+    matrix_id = ids["code"]
+    runtime = BotRuntimeState(orchestrator=ready_runtime(config, paths), client=AsyncMock(rooms={}))
+    policy = Mock()
+    policy.can_reply_to_sender_in_room.side_effect = lambda sender, room_id, **_kwargs: is_sender_allowed_for_responder(
+        sender,
+        "code",
+        room_id,
+        config,
+        paths,
+        runtime.agent_reply_memberships,
+    )
+    validator = IngressValidator(
+        IngressValidatorDeps(
+            runtime,
+            paths,
+            "code",
+            matrix_id,
+            Mock(is_handled=AsyncMock(return_value=False)),
+            policy,
+            AsyncMock(),
+        ),
+    )
+    resolver = ConversationResolver(
+        ConversationResolverDeps(
+            runtime,
+            get_logger(__name__),
+            paths,
+            "code",
+            matrix_id,
+            reply.conversation_reader,
+            reply.relations,
+            AsyncMock(),
+        ),
+    )
+    support = ToolRuntimeSupport(
+        runtime,
+        paths,
+        paths.storage_root,
+        "code",
+        matrix_id,
+        resolver,
+        Mock(bindings=lambda: reply.hooks),
+        Mock(),
+    )
+    event = (
+        _route_as_message(_route(ids["router"].full_id, matrix_id.full_id))
+        if source == "steward"
+        else _text(bot if source == "bot" else person, "Do work", **{"m.mentions": {"user_ids": [matrix_id.full_id]}})
+    )
+    room = nio.MatrixRoom(reply.room_id, matrix_id.full_id)
+    facts = validator.classify(event, room_id=room.room_id)
+    assert await validator.precheck_event(room, event, facts)
+    assert facts.origin.may_answer_interactive_prompt
+    envelope = resolver.build_envelope(event=event, facts=facts, target=reply.target)
+    context = support.build_turn_context(
+        reply.target,
+        user_id=facts.run_requester_id,
+        source_envelope=envelope,
+        turn_id=event.event_id,
+    )
+    with idle_worker_cleanup_owner(), tool_runtime_context(replace(context, _matrix_reply_available=True)):
+        offered = toolkit_function(_shell(paths, config), "run_shell_command")
+        assert offered is not None
+        assert ("worker" in offered.parameters["properties"]) is (source != "bot")
+        if source == "bot":
+            with tool_runtime_context(reply):
+                retained = _offered_entrypoint(_shell(paths, config), "run_shell_command")
+            with pytest.raises(named.NamedWorkerError, match="live top-level interactive reply"):
+                await retained(args="true", worker="backend")
+
+
+async def _room_granted_reply(paths: RuntimePaths, config: Config, reply: ToolRuntimeContext) -> ToolRuntimeContext:
+    with_responder_access(config, "code", current_room_members=True)
+    persist_entity_accounts(config, paths)
+    orchestrator = ready_runtime(config, paths)
+    index = orchestrator.agent_reply_memberships
+    client = AsyncMock()
+    client.joined_rooms.return_value = nio.JoinedRoomsResponse(rooms=[reply.room_id])
+    client.joined_members.return_value = joined_members_response(reply.room_id, reply.requester_id)
+    await refresh_memberships(index, config, paths, client)
+    return replace(reply, orchestrator=orchestrator, agent_reply_memberships=index)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("agent_cli_api", "enforce_turn_authorization")
+@pytest.mark.parametrize("revoked", [False, True], ids=["authorized", "revoked"])
+async def test_deferred_cli_named_shell_rechecks_room_grant_after_warmup(
+    paths: RuntimePaths,
+    config: Config,
+    reply: ToolRuntimeContext,
+    monkeypatch: pytest.MonkeyPatch,
+    revoked: bool,
+) -> None:
+    """The CLI's exact deferred binding must still be authorized when the ready runner receives its command."""
+    config.agents["code"].tools = [{"shell": {"defer": True}}]
+    reply = await _room_granted_reply(paths, config, reply)
+    index = reply.require_agent_reply_memberships()
+    backend = _FakeBackend()
+    release = backend.hold_starts = threading.Event()
+    posts = []
+
+    def lease(*_args: object, **_kwargs: object) -> object:
+        return _static_worker_manager_lease(backend)
+
+    monkeypatch.setattr(sandbox_proxy, "lease_primary_worker_manager", lease)
+    monkeypatch.setattr(named, "lease_configured_primary_worker_manager", lease)
+    monkeypatch.setattr(
+        httpx,
+        "Client",
+        _recording_client_class(
+            captured_calls=posts,
+            responder=lambda *_: {"ok": True, "result": "ran"},
+        ),
+    )
+    session = ConversationSession(session_id=reply.session_id, kind="agent", owner_id="code")
+    run = RunContext(run_id="generation-1", user_id=reply.requester_id, session=session)
+    response = ResponseTurnContext(
+        entity_label="code",
+        session_id=reply.session_id,
+        run_id=run.run_id,
+        correlation_id="correlation",
+        reply_to_event_id=reply.reply_to_event_id,
+        room_id=reply.room_id,
+        thread_id=reply.resolved_thread_id,
+        requester_id=reply.requester_id,
+        matrix_run_metadata=None,
+    )
+    runtime = await tool_job_runtime(paths.storage_root)
+    try:
+        with idle_worker_cleanup_owner(), tool_runtime_context(reply), background_runtime_scope(paths, runtime):
+            build = agents.create_agent(
+                "code",
+                config,
+                paths,
+                reply.execution_identity,
+                agent_mode="minimal",
+                knowledge=None,
+                model=turn_model(config, paths, "code"),
+                plugins=config_plugins(config, paths),
+            )
+            assert build.tool_jobs is not None
+            assert "run_shell_command" not in build.tool_jobs.tools
+            async with execution_resources(response=True), response_cli_lifetime() as lifetime:
+                catalog = await prepare_minimal_catalog(
+                    build,
+                    run=run,
+                    storage=RunStorage(None, session, None),
+                    delegation_depth=0,
+                )
+                owner = bind_response_owner(
+                    catalog,
+                    lifetime=lifetime,
+                    response_context=response,
+                    context_documents={},
+                    output_file_policy=None,
+                    delegation_depth=0,
+                    refresh_scheduler=None,
+                    reload_ends_run=True,
+                )
+                async with owner._window("bash") as window:
+                    queued = await owner.operation(
+                        window=window,
+                        operation=ToolCallOperation(
+                            operation="tools.call",
+                            call_id=uuid4(),
+                            toolkit="shell",
+                            function="run_shell_command",
+                            arguments={"args": "printf ran", "worker": "backend", "resource_profile": "large"},
+                        ),
+                    )
+                    try:
+                        assert await asyncio.to_thread(backend.entered.acquire, timeout=SETTLE_TIMEOUT_SECONDS)
+                        if revoked:
+                            assert index.apply_member_event(
+                                config,
+                                reply.room_id,
+                                member_event(reply.requester_id, "leave", previous="join"),
+                                control_user_id=OBSERVER_USER_ID,
+                            )
+                    finally:
+                        release.set()
+                    receipt = await settled_receipt(owner, queued["call_id"])
+        if revoked:
+            assert receipt["status"] == "failed"
+            assert "Current authorization no longer permits" in str(receipt["outcome"])
+            assert not posts
+        else:
+            assert receipt["status"] == "completed"
+            assert len(posts) == 1
+        [worker] = backend.specs
+        assert await _retired(backend) == [worker.worker_key]
+    finally:
+        await runtime.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
+async def test_native_auxiliary_shell_keeps_its_exact_grant_without_background_jobs(
+    paths: RuntimePaths,
+    config: Config,
+    reply: ToolRuntimeContext,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Disabling background jobs does not disable live authorization of named scratch shells."""
+    config.background_tool_jobs.enabled = False
+    reply = await _room_granted_reply(paths, config, reply)
+    coordinator = reply.orchestrator._tool_job_runtime
+    index = reply.require_agent_reply_memberships()
+    backend = _FakeBackend()
+    backend.after_listing = lambda: index.apply_member_event(
+        config,
+        reply.room_id,
+        member_event(reply.requester_id, "leave", previous="join"),
+        control_user_id=OBSERVER_USER_ID,
+    )
+    client = Mock(side_effect=AssertionError("revoked call reached the runner"))
+
+    def lease(*_args: object, **_kwargs: object) -> object:
+        return _static_worker_manager_lease(backend)
+
+    monkeypatch.setattr(sandbox_proxy, "lease_primary_worker_manager", lease)
+    monkeypatch.setattr(named, "lease_configured_primary_worker_manager", lease)
+    monkeypatch.setattr(httpx, "Client", client)
+    coordinator.publish_authorizer()
+    try:
+        with idle_worker_cleanup_owner(), tool_runtime_context(reply):
+            build = agents.create_agent(
+                "code",
+                config,
+                paths,
+                reply.execution_identity,
+                knowledge=None,
+                model=turn_model(config, paths, "code"),
+                plugins=config_plugins(config, paths),
+            )
+            run = RunContext(
+                run_id="run",
+                user_id=reply.requester_id,
+                session=ConversationSession(
+                    session_id=reply.session_id,
+                    kind="agent",
+                    owner_id="code",
+                ),
+            )
+            async with execution_resources(response=True):
+                result = await run_tool_call(
+                    build.spec.functions["run_shell_command"],
+                    {"args": "printf never", "worker": "backend"},
+                    run.call_context("named"),
+                    middleware=agent_tool_middleware(build),
+                )
+        assert "Tool execution is no longer authorized" in result.failure_text
+        [worker] = backend.specs
+        assert await _retired(backend) == [worker.worker_key]
+        client.assert_not_called()
+    finally:
+        coordinator.release_instance()
