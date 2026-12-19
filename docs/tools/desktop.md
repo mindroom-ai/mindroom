@@ -316,6 +316,7 @@ A policy requiring approval in Matrix cannot be satisfied by voice or by a local
    This does not grant Full Access or extend an existing lease.
    If the local prompt or either encrypted route is unavailable, continue by voice.
 3. Ask for one action using the [spoken request format for your call profile](../voice-calls.md#spoken-requests-for-paired-window-actions).
+   With native video disabled, ask naturally, for example “Point out the Save button” or “Click Save”.
    Each delegated response can use at most one action against a fresh image of that exact window from the paired helper, never a frame from the speech model's live view.
    Clicks and drags require an additional physical confirmation.
    The image must still be less than three seconds old when input is delivered, so a slow response or confirmation can fail.

@@ -86,7 +86,7 @@ A provider offset can exclude stale hints but is not proof of intent or a comple
 A pause estimates a boundary, so late same-utterance continuations do not authorize new work.
 Reject uncertain fragments, bare confirmations and stale candidates rather than inferring a request from earlier speech or pixels.
 If there is no candidate, acknowledge the delegation quietly without generating a canned spoken prompt.
-Keep every transcript fragment in the public interim and final transcript, even when the utterance exceeds the 1,800-character delegation limit and can no longer authorize a request.
+Keep every public-eligible transcript fragment in the public interim and final transcript, even when the utterance exceeds the 1,800-character delegation limit and can no longer authorize a request.
 At the front of the delegation queue, revalidate the caller's microphone, the utterance and its deadline of five seconds from the last transcript fragment.
 If deadline or newer speech invalidates an admitted ordinary follow-up and the exact caller and microphone still verify, use only the following feedback:
 

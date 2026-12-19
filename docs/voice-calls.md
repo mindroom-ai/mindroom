@@ -22,6 +22,8 @@ Each calls-enabled agent uses one of three backends:
 
 1. MindRoom installs the `matrix_calls` extra automatically when a calls-enabled agent starts, including after a config reload, unless `MINDROOM_NO_AUTO_INSTALL_TOOLS=1` is set.
    If auto-install is disabled or fails, install it yourself with `pip install "mindroom[matrix_calls]"` or `uv sync --extra matrix_calls`.
+   An agent with native video enabled requires both `matrix_calls` and `matrix_live_video` at startup; see [Native viewing with GPT-Live 1.2](#native-viewing-with-gpt-live-12) for manual installation.
+   If either required extra is unavailable, that agent cannot take calls, including direct WebSocket calls.
 2. Define call profiles, set their speech credentials, and assign one profile to each calls-enabled agent.
 3. For MatrixRTC calls only, set up the MatrixRTC backend; see [Server requirements](#server-requirements).
    Direct WebSocket calls use the same call profiles and speech dependencies but do not need a LiveKit SFU, a MatrixRTC authorization service, or `calls.livekit_service_url`.
@@ -204,6 +206,7 @@ For a manual install, use `pip install "mindroom[matrix_calls,matrix_live_video]
 Use a profile with native video enabled and choose the separate OpenAI live viewing option in the Mac picker.
 Ask questions about the live view naturally.
 Ask for ordinary delegated work, such as research, memory, or a speaking-rate change, in your own words, including after Stop.
+If an ordinary request goes unanswered, check whether it took effect before asking again.
 Before you request screen sharing, ordinary spoken requests can also use the agent's usual paired Desktop and browser tools if configured and permitted.
 You can still explicitly choose still sharing instead of live viewing; a failed native share never falls back to stills.
 Use a [separate spoken request](#spoken-requests-for-paired-window-actions) for paired window control.
