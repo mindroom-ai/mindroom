@@ -1293,12 +1293,20 @@ async def _run_sync_tool_call(call: Callable[[], object]) -> object:
     return await run_sync_tool_entrypoint(call)
 
 
-async def _run_in_worker_proxy_executor(call: Callable[[], object]) -> object:
+async def _run_in_worker_proxy_executor(
+    call: Callable[[], object],
+    *,
+    cancellation_boundary: Callable[[], asyncio.Future[None] | None] | None = None,
+) -> object:
     """Run one blocking worker proxy call outside asyncio's default executor."""
     # Deferred: the tool hook bridge loads OAuth and the job runtime, which the slim tool registry must not import.
     from mindroom.tool_system.tool_hooks import run_async_entrypoint_blocking_call  # noqa: PLC0415
 
-    return await run_async_entrypoint_blocking_call(call, executor=WORKER_PROXY_CALL_EXECUTOR)
+    return await run_async_entrypoint_blocking_call(
+        call,
+        executor=WORKER_PROXY_CALL_EXECUTOR,
+        cancellation_boundary=cancellation_boundary,
+    )
 
 
 def _bind_call(
@@ -1368,11 +1376,11 @@ class WorkerStandIns:
         # The toolkit being adapted, which the stand-in keeps for as long as its function lives.
         placement = None if self.primary_placement is None else self.primary_placement()
         local_is_async = inspect.iscoroutinefunction(local)
-        run_blocking = _run_in_worker_proxy_executor if local_is_async else _run_sync_tool_call
 
         @functools.wraps(local)
         async def proxy_entrypoint(*args: object, **kwargs: object) -> object:
-            if placement is not None and placement.runs_on_primary(function_name, _bind_call(local, args, kwargs)):
+            arguments = _bind_call(local, args, kwargs) if placement is not None else {}
+            if placement is not None and placement.runs_on_primary(function_name, arguments):
                 self._forbid_primary_if_sandboxed()
                 if local_is_async:
                     return await cast("Callable[..., Awaitable[object]]", local)(*args, **kwargs)
@@ -1382,7 +1390,13 @@ class WorkerStandIns:
             if self._requires_sandbox:
                 report_tool_metadata(not_started=True)
                 required_placement = self._resolve_placement()
-            cancellation = WorkerCallCancellation()
+            separate_runner_completion = (
+                local_is_async
+                and self.tool_name == "shell"
+                and arguments.get("worker") is not None
+                and auxiliary_scratch_selected(self.runtime_paths)
+            )
+            cancellation = WorkerCallCancellation(separate_runner_completion=separate_runner_completion)
             try:
                 call = functools.partial(
                     _dispatch_proxy_sync,
@@ -1394,7 +1408,14 @@ class WorkerStandIns:
                     cancellation,
                     required_placement,
                 )
-                return await run_blocking(call)
+                if not local_is_async:
+                    return await _run_sync_tool_call(call)
+                return await _run_in_worker_proxy_executor(
+                    call,
+                    cancellation_boundary=cancellation.runner_completion_after_cancel
+                    if separate_runner_completion
+                    else None,
+                )
             except NamedWorkerError:
                 report_tool_metadata(not_started=True)
                 note_call_refusal()

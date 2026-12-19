@@ -10,7 +10,8 @@ import secrets
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import AbstractContextManager
+from concurrent.futures import Future
+from contextlib import AbstractContextManager, ExitStack, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
@@ -333,31 +334,28 @@ def _checked_worker_answer[Answer: ExecuteResponse | SaveAttachmentResponse | Vi
     worker_manager: WorkerBackend,
     operation: str,
     failure: str,
+    bookkeeping: ExitStack | None = None,
 ) -> Answer:
     """Return one successful worker answer, recording a malformed or failed one against the worker.
 
     A failed answer that blames the tool does not count against the worker.
     """
+    record = functools.partial(
+        record_proxy_response_failure_for_worker,
+        worker_handle=worker_handle,
+        worker_manager=worker_manager,
+    )
+    record_failure = record if bookkeeping is None else functools.partial(bookkeeping.callback, record)
     try:
         answer = response_model.model_validate(data)
     except ValidationError as exc:
         error = f"Sandbox {operation} returned a malformed response: {exc.error_count()} invalid field(s)."
-        record_proxy_response_failure_for_worker(
-            worker_handle=worker_handle,
-            worker_manager=worker_manager,
-            error=error,
-            failure_kind=None,
-        )
+        record_failure(error=error, failure_kind=None)
         raise RuntimeError(error) from exc
     if answer.ok:
         return answer
     error = answer.error or failure
-    record_proxy_response_failure_for_worker(
-        worker_handle=worker_handle,
-        worker_manager=worker_manager,
-        error=error,
-        failure_kind=answer.failure_kind,
-    )
+    record_failure(error=error, failure_kind=answer.failure_kind)
     raise RuntimeError(error)
 
 
@@ -408,11 +406,12 @@ def post_worker_proxy_request[Answer: SaveAttachmentResponse | ViewFileResponse]
 class WorkerCallCancellation:
     """Stop a worker call its caller stopped waiting for, or keep it from being dispatched."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, separate_runner_completion: bool = False) -> None:
         self.request_id = secrets.token_hex(16)
         self._lock = threading.Lock()
         self._cancelled = False
         self._stop: Callable[[], None] | None = None
+        self._runner_settled = Future[None]() if separate_runner_completion else None
 
     def _arm(self, stop: Callable[[], None]) -> None:
         """Keep the runner stop request until it is needed; refuse to dispatch an abandoned call."""
@@ -430,12 +429,19 @@ class WorkerCallCancellation:
     def cancel(self) -> bool:
         """Ask the runner to stop the call in the background; return True if cancelled before dispatch."""
         with self._lock:
+            if self._cancelled:
+                return self._stop is None
             self._cancelled = True
             stop = self._stop
         if stop is not None:
             threading.Thread(target=stop, name="mindroom-worker-cancel", daemon=True).start()
             return False
         return True
+
+    def runner_completion_after_cancel(self) -> asyncio.Future[None] | None:
+        """Fence dispatch now; if already armed, keep ownership through runner settlement."""
+        assert self._runner_settled is not None
+        return None if self.cancel() else asyncio.wrap_future(self._runner_settled)
 
 
 def _post_execute_cancel(
@@ -610,6 +616,26 @@ def _track_shell_scope_remote(
     return kill_url
 
 
+def _finish_shell_scope_remote(
+    shell_scope: ShellBackgroundScope | None,
+    tracked_kill_url: str | None,
+    *,
+    backgrounded: bool,
+    in_flight_release: Callable[[], None] | None,
+) -> None:
+    lease_adopted = False
+    try:
+        if shell_scope is not None and tracked_kill_url is not None:
+            lease_adopted = shell_scope.track_remote_end(
+                tracked_kill_url,
+                backgrounded=backgrounded,
+                release_lease=in_flight_release,
+            )
+    finally:
+        if in_flight_release is not None and not lease_adopted:
+            in_flight_release()
+
+
 def _stream_execute_response(
     client: _WorkerProxyClient,
     *,
@@ -683,6 +709,8 @@ def execute_worker_proxy_request(
 
     in_flight_release: Callable[[], None] | None = None
     tracked_kill_url: str | None = None
+    runner_settled = cancellation._runner_settled if cancellation is not None else None
+    bookkeeping = ExitStack() if runner_settled is not None else None
     # Treat any failed or cancelled /execute as possibly backgrounded; only a decoded shell_backgrounded=False skips kill.
     maybe_backgrounded = True
     try:
@@ -705,9 +733,7 @@ def execute_worker_proxy_request(
                     "run_as_job": run_as_job,
                     "structured_result": structured_result_requested(),
                     **({"shell_scope_id": shell_scope.scope_id} if shell_scope is not None else {}),
-                }
-                sent.update(
-                    _arm_cancellation_and_stdin(
+                    **_arm_cancellation_and_stdin(
                         cancellation,
                         client=client,
                         client_factory=client_factory,
@@ -716,20 +742,21 @@ def execute_worker_proxy_request(
                         headers=headers,
                         stream=stream,
                     ),
-                )
-                lease_id = _create_credential_lease(
-                    client,
-                    config=config,
-                    lease_url=lease_url,
-                    headers=headers,
-                    credentials_manager=credentials_manager,
-                    tool_name=request.tool_name,
-                    function_name=request.function_name,
-                    worker_target=worker_target,
-                    primary_built_service=primary_built_service,
-                    worker_grantable_credentials=worker_grantable_credentials,
-                )
-                if lease_id is not None:
+                }
+                if (
+                    lease_id := _create_credential_lease(
+                        client,
+                        config=config,
+                        lease_url=lease_url,
+                        headers=headers,
+                        credentials_manager=credentials_manager,
+                        tool_name=request.tool_name,
+                        function_name=request.function_name,
+                        worker_target=worker_target,
+                        primary_built_service=primary_built_service,
+                        worker_grantable_credentials=worker_grantable_credentials,
+                    )
+                ) is not None:
                     sent["lease_id"] = lease_id
                 payload = request.model_copy(update=sent).model_dump(mode="json")
                 # A scoped call auto-backgrounds at 120s even inside a subagent job, so only unscoped job calls are unbounded.
@@ -762,31 +789,38 @@ def execute_worker_proxy_request(
                 )
         except Exception as exc:
             note_tool_output_write()  # A lost response cannot prove that no output was written.
-            _record_proxy_exception_for_worker(
-                exc,
-                worker_handle=worker_handle,
-                worker_manager=worker_manager,
+            record = (
+                _record_proxy_exception_for_worker
+                if bookkeeping is None
+                else functools.partial(bookkeeping.callback, _record_proxy_exception_for_worker)
             )
+            record(exc, worker_handle=worker_handle, worker_manager=worker_manager)
             raise
         finally:
             if stream is not None:
                 # The client that reached the command's stdin is closed.
                 stream.write_stdin = None
 
-        answer = _checked_execute_answer(data, worker_handle=worker_handle, worker_manager=worker_manager)
+        answer = _checked_execute_answer(
+            data,
+            worker_handle=worker_handle,
+            worker_manager=worker_manager,
+            bookkeeping=bookkeeping,
+        )
         maybe_backgrounded = answer.shell_backgrounded
     finally:
-        lease_adopted = False
-        try:
-            if shell_scope is not None and tracked_kill_url is not None:
-                lease_adopted = shell_scope.track_remote_end(
+        with bookkeeping or nullcontext():
+            try:
+                _finish_shell_scope_remote(
+                    shell_scope,
                     tracked_kill_url,
                     backgrounded=maybe_backgrounded,
-                    release_lease=in_flight_release,
+                    in_flight_release=in_flight_release,
                 )
-        finally:
-            if in_flight_release is not None and not lease_adopted:
-                in_flight_release()
+            finally:
+                # Scratch API bookkeeping stays on the lease-owning thread, but no longer owns a runner request.
+                if runner_settled is not None:
+                    runner_settled.set_result(None)
     if worker_handle is not None:
         worker_manager.touch_worker(worker_handle.worker_key)
     if answer.shell_backgrounded and not answer.is_error and isinstance(answer.result, str):
@@ -803,6 +837,7 @@ def _checked_execute_answer(
     *,
     worker_handle: WorkerHandle | None,
     worker_manager: WorkerBackend,
+    bookkeeping: ExitStack | None,
 ) -> ExecuteResponse:
     try:
         answer = _checked_worker_answer(
@@ -812,6 +847,7 @@ def _checked_execute_answer(
             worker_manager=worker_manager,
             operation="execute",
             failure="Sandbox execution failed.",
+            bookkeeping=bookkeeping,
         )
     except Exception:
         note_tool_output_write()

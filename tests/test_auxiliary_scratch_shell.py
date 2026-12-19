@@ -41,8 +41,16 @@ from tests.identity_helpers import persist_entity_accounts
 from tests.test_named_workers import _FakeBackend, _retired, _run
 from tests.test_sandbox_proxy import (
     _offered_entrypoint,
+    _recording_client_class,
 )
-from tests.tool_job_helpers import call_job_tool, job_actor, run_job_turn, tool_job_runtime, toolkit_job_tools
+from tests.tool_job_helpers import (
+    JOB_TEST_TIMEOUT,
+    call_job_tool,
+    job_actor,
+    run_job_turn,
+    tool_job_runtime,
+    toolkit_job_tools,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -259,6 +267,121 @@ async def test_auxiliary_admission_rechecks_live_placement_after_worker_start(
     [started] = backend.specs
     assert await _retired(backend) == [started.worker_key]
     client.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stalled", ["manager-preflight", "warmup", "touch", "failure", "transport"])
+async def test_managed_auxiliary_shell_quiescence(  # noqa: C901, PLR0915 - one managed lifecycle across five stalls
+    paths: RuntimePaths,
+    config: Config,
+    reply: ToolRuntimeContext,
+    monkeypatch: pytest.MonkeyPatch,
+    stalled: str,
+) -> None:
+    """Quiescence owns the runner request, but does not join scratch provisioning or post-request bookkeeping."""
+    backend = _FakeBackend()
+    preflight, release, lease_exited = threading.Event(), threading.Event(), threading.Event()
+    executing, finish_execute, runner_cancelled = threading.Event(), threading.Event(), threading.Event()
+    bookkeeping = threading.Event()
+    retired_at_lease_exit: list[str] = []
+    posts: list[tuple[str, dict[str, object]]] = []
+    armed = stalled in {"touch", "failure", "transport"}
+
+    @contextmanager
+    def lease(_paths: RuntimePaths, *, auxiliary_scratch: bool, **_kwargs: object) -> Iterator[_FakeBackend]:
+        assert auxiliary_scratch
+        assert threading.current_thread().daemon
+        if stalled == "manager-preflight":
+            preflight.set()
+            assert release.wait(JOB_TEST_TIMEOUT)
+        try:
+            yield backend
+        finally:
+            retired_at_lease_exit.extend(backend.retired)
+            lease_exited.set()
+
+    def respond(url: str, payload: dict[str, object]) -> object:
+        if url.endswith("/execute/cancel"):
+            assert payload["request_id"] == posts[0][1]["request_id"]
+            runner_cancelled.set()
+        elif url.endswith("/execute"):
+            assert payload["run_as_job"] is True
+            executing.set()
+            assert finish_execute.wait(JOB_TEST_TIMEOUT)
+            if stalled == "transport":
+                msg = "runner connection lost"
+                raise httpx.ConnectError(msg)
+            if stalled == "failure":
+                return {"ok": False, "error": "runner refused"}
+        return {"ok": True, "result": "ran"}
+
+    def block_bookkeeping(*_args: object, **_kwargs: object) -> None:
+        bookkeeping.set()
+        assert release.wait(JOB_TEST_TIMEOUT)
+
+    route_scratch(monkeypatch, backend)
+    monkeypatch.setattr(sandbox_proxy, "lease_primary_worker_manager", lease)
+    monkeypatch.setattr(httpx, "Client", _recording_client_class(captured_calls=posts, responder=respond))
+    if stalled == "warmup":
+        backend.hold_starts = release
+    if armed:
+        monkeypatch.setattr(backend, "touch_worker" if stalled == "touch" else "record_failure", block_bookkeeping)
+    runtime = await tool_job_runtime(paths.storage_root)
+    try:
+        with (
+            idle_worker_cleanup_owner(auxiliary_scratch=True),
+            tool_runtime_context(reply),
+            background_runtime_scope(paths, runtime),
+        ):
+            async with execution_resources(response=True):
+                actor = job_actor(
+                    *toolkit_job_tools(_shell(paths, config), authored_name="shell").values(),
+                    name="code",
+                )
+                receipt = await call_job_tool(
+                    actor,
+                    "run_shell_command",
+                    {"args": "printf ran", "worker": "build", "background_after": 0},
+                )
+                assert not receipt.is_error, receipt.content
+                entered = (
+                    executing.wait
+                    if armed
+                    else preflight.wait
+                    if stalled == "manager-preflight"
+                    else backend.entered.acquire
+                )
+                assert await asyncio.to_thread(entered, timeout=JOB_TEST_TIMEOUT)
+
+            runtime.begin_shutdown()
+            quiescence = asyncio.create_task(runtime.quiesce())
+            if armed:
+                assert await asyncio.to_thread(runner_cancelled.wait, JOB_TEST_TIMEOUT)
+                assert not (await asyncio.wait({quiescence}, timeout=0.25))[0], "still owns the live runner request"
+                finish_execute.set()
+                assert await asyncio.to_thread(bookkeeping.wait, JOB_TEST_TIMEOUT)
+            assert (await asyncio.wait({quiescence}, timeout=2))[0], f"quiescence joined stalled scratch {stalled}"
+            quiescence.result()
+            assert not lease_exited.is_set()
+    finally:
+        finish_execute.set()
+        release.set()
+        await runtime.shutdown()
+        await asyncio.to_thread(lease_exited.wait, JOB_TEST_TIMEOUT)
+
+    assert lease_exited.is_set()
+    if armed:
+        assert [url.rsplit("/", 1)[-1] for url, _ in posts if url.endswith(("/execute", "/execute/cancel"))] == [
+            "execute",
+            "cancel",
+        ]
+    else:
+        assert not posts
+        if stalled == "warmup":
+            assert retired_at_lease_exit == [backend.specs[0].worker_key]
+            assert not backend.workers
+        else:
+            assert not backend.specs
 
 
 @pytest.mark.asyncio
