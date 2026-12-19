@@ -326,9 +326,9 @@ class _LogicalCallState:
             return
         key = (share, native_ready is not None)
         if active:
+            self.screen_call.set()  # Even a rejected authenticated Start fences ordinary Desktop and browser.
             if share.share_id in self.screen_seen or key in self.screen_stopped:
                 return
-            self.screen_call.set()  # Even a rejected authenticated Start fences ordinary Desktop and browser.
             if len(self.screen_seen) + len(self.screen_stopped) >= 1024:
                 ack(False)
                 return

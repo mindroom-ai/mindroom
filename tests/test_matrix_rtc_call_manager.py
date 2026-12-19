@@ -9898,7 +9898,6 @@ async def test_only_current_private_intent_fences_desktop_even_on_unsupported_vo
                 share_event("bad"),
                 share_event(nonce, device="ALICESECOND", authenticated="ALICESECOND"),
                 share_event(stopped, active=False),
-                share_event(stopped),
             ):
                 await manager.on_to_device_event(event)
             await bridge.connect(GRANT)
@@ -9911,6 +9910,7 @@ async def test_only_current_private_intent_fences_desktop_even_on_unsupported_vo
             expected = {**offer.source["content"], "active": False, "device_id": BOT_DEVICE}
             assert send.await_args.kwargs["content"] == expected
             assert send.await_args.kwargs["event_type"] == f"io.mindroom.screen_share_ack.v{2 if native else 1}"
+            await manager.on_to_device_event(share_event(stopped))
             await manager.on_to_device_event(offer)
             await manager.on_to_device_event(share_event(nonce, active=False))
             await bridge.connect(GRANT)
@@ -9946,7 +9946,6 @@ async def test_unsupported_call_denies_only_authenticated_private_share_at_start
         logical = _call_state(manager).logical_call
         assert logical is not None
         await manager.on_to_device_event(_screen_event(stopped, active=False))
-        await manager.on_to_device_event(_screen_event(stopped))
         await manager.on_to_device_event(_screen_event(nonce, authenticated="ALICESECOND"))
         await manager.on_to_device_event(_screen_event(nonce, device="ALICESECOND", authenticated="ALICESECOND"))
         await manager.on_to_device_event(nio.UnknownToDeviceEvent.from_dict(_screen_event(nonce).source))
@@ -9959,6 +9958,7 @@ async def test_unsupported_call_denies_only_authenticated_private_share_at_start
         assert send.await_args.args[1].device_id == "ALICEDEV"
         expected = {**offer.source["content"], "active": False, "device_id": BOT_DEVICE}
         assert send.await_args.kwargs["content"] == expected
+        await manager.on_to_device_event(_screen_event(stopped))
         bridge.release_connect.set()
         await starting
         await manager.on_to_device_event(_screen_event(nonce, active=False))
@@ -10477,11 +10477,15 @@ async def test_native_ready_and_first_sample_pin_call_without_delegation(  # noq
             await _until(lambda: turns.call_count == 1)
             stopped = str(uuid4())
             await manager.on_to_device_event(event(stopped, active=False))
-            await manager.on_to_device_event(event(stopped))  # An old Start cannot resurrect consent.
             await manager.on_to_device_event(event(str(uuid4()), device="ALICESECOND", authenticated="ALICESECOND"))
+            assert not logical.screen_call.is_set()  # Stop and a non-caller Start do not fence Desktop.
+            await manager.on_to_device_event(event(stopped))
+            assert logical.screen_call.is_set()  # Authenticated intent fences Desktop even if Stop won.
             await bridge.connect(GRANT)
             assert child.native_ready is None
-            assert send.await_count == 0
+            assert bridge.current_screen_share() is None
+            assert logical.screen_device_id is None
+            send.assert_not_called()
             share = str(uuid4())
             await manager.on_to_device_event(event(share))
             await _until(lambda: child.native_ready is not None)
