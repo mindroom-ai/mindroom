@@ -10,6 +10,7 @@ import asyncio
 import json
 import threading
 from dataclasses import replace
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -24,6 +25,8 @@ from mindroom.event_journal.store import ToolJobStore
 from mindroom.history.session_context import resolve_bound_team_scope
 from mindroom.message_target import MessageTarget
 from mindroom.orchestration import tool_job_runtime as coordinator_module
+from mindroom.orchestration.script_runtime import _LiveScriptRuntimeResolver
+from mindroom.orchestration.workflow_runtime import WorkflowRuntimeLifecycle
 from mindroom.script_runs import manager as manager_module
 from mindroom.script_runs.broker import ScriptRuntimeUnavailableError
 from mindroom.script_runs.launch_contract import WORKFLOW_INITIAL_CONTINUATION
@@ -44,6 +47,7 @@ from mindroom.workflow_runs.limits import WorkflowLimits
 from mindroom.workflow_runs.models import NodeProtection, NodeRequest, WorkflowNode, WorkflowNodeState, WorkflowRunState
 from mindroom.workflow_runs.peers import visible_messages
 from mindroom.workflow_runs.store import SupersededAttemptError, WorkflowRunStoreError
+from tests.access_schema_support import OBSERVER_USER_ID, member_event, membership_index, with_responder_access
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.tool_job_helpers import job_actor, toolkit_job_tools, wait_for_status
 from tests.workflow_helpers import CallFailed, HeldWrite, WorkflowStack, set_run, tool_args, workflow_stack
@@ -52,9 +56,11 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Mapping
     from pathlib import Path
 
+    from mindroom.agent_reply_membership import AgentReplyMembershipIndex
     from mindroom.config.database import ResolvedStoreDatabase
     from mindroom.config.main import Config
     from mindroom.tool_jobs.runtime import BackgroundJob
+    from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.workflow_runs.engine import ResumeAccess
     from mindroom.workflow_runs.models import WorkflowRun
     from mindroom.workflow_runs.replay import Outcome
@@ -912,6 +918,132 @@ async def test_live_control_submission_rechecks_reload_at_writer(
         await submitting
     assert stack.store.amendments(stack.run_id) == []
     assert (await stack.result("@0", "inbox", {}))["messages"] == []
+
+
+async def _live_membership(
+    stack: WorkflowStack,
+    *,
+    independent: bool = False,
+) -> tuple[dict[str, None], AgentReplyMembershipIndex]:
+    """Use the production workflow lifecycle and resolver over a synced bot and published grant rooms."""
+    context = stack.context
+    config = with_responder_access(context.config, context.agent_name, members_of_rooms=["grant", "backup"])
+    index = await membership_index(
+        config,
+        {
+            "grant": {context.requester_id, "@other:example.test"},
+            "backup": {context.requester_id} if independent else set(),
+        },
+    )
+    rooms = dict.fromkeys([context.room_id])
+    loop_thread = threading.get_ident()
+
+    def resolve(_identity: object, **_owner: object) -> ToolRuntimeContext:
+        assert threading.get_ident() == loop_thread
+        return context
+
+    bot = SimpleNamespace(
+        running=True,
+        first_sync_complete=True,
+        client=SimpleNamespace(rooms=rooms),
+        config=config,
+        orchestrator=SimpleNamespace(agent_reply_memberships=index),
+        tool_runtime_support=SimpleNamespace(context_for_identity=resolve),
+    )
+    resolver = _LiveScriptRuntimeResolver(context.runtime_paths, lambda _name: bot, lambda _run: None)  # type: ignore[arg-type]
+    script_runtime = SimpleNamespace(resolver=resolver, config_provider=lambda: config)
+    lifecycle = WorkflowRuntimeLifecycle(engine=stack.engine, script_runtime=script_runtime)  # type: ignore[arg-type]
+    await lifecycle.start()
+    assert lifecycle._access(_run(stack)) is context
+    return rooms, index
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
+@pytest.mark.parametrize(
+    ("workflow_database", "action", "change"),
+    [
+        ("sqlite", "steer", "bot"),
+        ("postgres", "amend", "bot"),
+        ("sqlite", "amend", "grant"),
+        ("postgres", "steer", "grant"),
+        ("sqlite", "steer", "unrelated"),
+        ("postgres", "amend", "independent"),
+    ],
+    indirect=["workflow_database"],
+)
+async def test_live_control_rechecks_membership_at_writer(
+    reload_stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    action: str,
+    change: str,
+) -> None:
+    """A change after the on-loop sample fences only the controls no longer authorized by the same config."""
+    stack = reload_stack
+    rooms, index = await _live_membership(stack, independent=change == "independent")
+    context, config = stack.context, stack.context.current_config
+    arguments = {"message": "fresh mail"} if action == "steer" else {"source": SCRIPT, "reason": "review"}
+    hold = (
+        HeldWrite(workflow_module, "steer", monkeypatch)
+        if action == "steer"
+        else HeldWrite(stack.store, "propose_amendment", monkeypatch)
+    )
+    submitting = asyncio.create_task(stack.call("workflow_write", run_id=stack.run_id, action=action, **arguments))
+    try:
+        await hold.reached()
+        if change == "bot":
+            rooms.pop(context.room_id)
+        else:
+            leaving = "@other:example.test" if change == "unrelated" else context.requester_id
+            assert index.apply_member_event(
+                config,
+                "!grant:example.com",
+                member_event(leaving, "leave", "join"),
+                control_user_id=OBSERVER_USER_ID,
+            )
+    finally:
+        await hold.release()
+    assert context.current_config is config
+    if change in ("bot", "grant"):
+        with pytest.raises(CallFailed, match="access is unavailable"):
+            await submitting
+        assert not stack.store.amendments(stack.run_id)
+        assert not peers.all_messages(stack.store, stack.run_id)
+    elif action == "amend":
+        assert json.loads(await submitting)["status"] == "queued"
+    else:
+        assert json.loads(await submitting)["delivered"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
+@pytest.mark.parametrize("workflow_database", ["postgres"], indirect=True)
+async def test_live_control_rechecks_membership_on_postgres_retry(
+    reload_stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The retry cannot commit a control whose initially authorized write was rolled back after membership loss."""
+    from psycopg.errors import SerializationFailure  # noqa: PLC0415 - Optional PostgreSQL test dependency.
+
+    stack = reload_stack
+    rooms, _ = await _live_membership(stack)
+    send = peers._send
+    rolled_back = False
+
+    def retry_after_first_send(*args: Any, **kwargs: Any) -> dict[str, object]:  # noqa: ANN401 - store callback arguments
+        nonlocal rolled_back
+        receipt = send(*args, **kwargs)
+        if not rolled_back:
+            rooms.clear()
+            rolled_back = True
+            raise SerializationFailure
+        return receipt
+
+    monkeypatch.setattr(peers, "_send", retry_after_first_send)
+    with pytest.raises(CallFailed, match="access is unavailable"):
+        await stack.call("workflow_write", run_id=stack.run_id, action="steer", message="no mail")
+    assert rolled_back
+    assert not peers.all_messages(stack.store, stack.run_id)
 
 
 @pytest.mark.asyncio

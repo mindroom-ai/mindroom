@@ -83,6 +83,7 @@ if TYPE_CHECKING:
     import nio
 
     from mindroom.budgets.run_budget import BudgetLimit, BudgetStatus, RunCostBudget
+    from mindroom.config.main import Config
     from mindroom.delegation.lifecycle import NodeAdmission, NodeAdmissionRefusal
     from mindroom.delegation.state import DelegationChild
     from mindroom.script_runs.broker import ScriptToolBroker
@@ -221,6 +222,8 @@ class WorkflowEngine:
         self.agents: Callable[[], AgentRuntime | None] = lambda: None
         # What the saved owner of a run may start an attempt with now; set by the runtime that knows the live bots.
         self.owner_access: Callable[[WorkflowRun], ResumeAccess] = lambda _run: "pending"
+        # The Matrix runtime also checks published membership at writer admission; detached engines have none.
+        self.live_control_authorized: Callable[[WorkflowRun, Config], bool] = lambda _run, _config: True
         # Live workflow limits for an authorized owner context; read only where limits are used.
         self.owner_limits: Callable[[ToolExecutionContext, str], WorkflowLimits] = lambda _ctx, _agent: WorkflowLimits()
         # The bot that serves a run, which posts its cards and acts on the events people send to them: its agent's,
@@ -903,8 +906,8 @@ class WorkflowEngine:
             return None
         return NO_ACCESS if access == "revoked" else with_derived_turn_restrictions(access, run.turn_restrictions)
 
-    def live_control_refusal(self, run: WorkflowRun) -> Callable[[], str | None]:
-        """Resolve membership on-loop, then check only published configuration at store admission."""
+    def live_control_refusal(self, run: WorkflowRun, *, recheck_membership: bool = True) -> Callable[[], str | None]:
+        """Resolve owner context on-loop, then check published authority at each writer admission."""
         unavailable = "The workflow owner's access is unavailable."
         access = self.authorize(run)
         if access is None or isinstance(access, str) or access.turn_restrictions.no_tools:
@@ -913,6 +916,7 @@ class WorkflowEngine:
         return lambda: (
             None
             if room_turn_offers(config, run.agent_name, "workflow", include_code_mode_only=False)
+            and (not recheck_membership or self.live_control_authorized(run, config))
             and access.current_config is config
             else unavailable
         )

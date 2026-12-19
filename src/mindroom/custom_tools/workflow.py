@@ -857,7 +857,7 @@ async def _live_control(action: str, run_id: str, arguments: dict[str, Any]) -> 
         prior = await run_blocking_until_complete(engine.store.amendment, run_id, op_id)
         if prior is not None:
             return json.dumps({"run_id": run_id, **_amendment_receipt(prior)})
-        if (detail := engine.live_control_refusal(run)()) is not None:
+        if (detail := engine.live_control_refusal(run, recheck_membership=False)()) is not None:
             raise WorkflowRunStoreError(detail)
         reason = arguments["reason"].strip()
         if len(reason) > 1000 or "\0" in reason:
