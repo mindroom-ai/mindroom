@@ -4269,7 +4269,9 @@ def test_batch_human_authorship_requires_the_same_physical_author(first_author: 
         for index, author in enumerate((first_author, user))
     ]
     turn = build_prepared_turn(
-        requester_coalescing_key(room.room_id, None, user), pending, queues_other_run=nothing_else_queued,
+        requester_coalescing_key(room.room_id, None, user),
+        pending,
+        queues_other_run=nothing_else_queued,
     )
     assert turn.facts.physical_sender_is_human
     assert turn.facts.origin._human_authored == (first_author == user)

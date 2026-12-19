@@ -571,7 +571,11 @@ async def test_approved_auxiliary_shell_and_followup_use_the_rebuilt_worker(  # 
             try:
                 principal = journal.principal("code")
                 await admit(
-                    principal, "$source", room_id=reply.room_id, sender=author, thread_id=reply.resolved_thread_id,
+                    principal,
+                    "$source",
+                    room_id=reply.room_id,
+                    sender=author,
+                    thread_id=reply.resolved_thread_id,
                 )
                 restored = await paused_for_approval(principal, continuation)
                 assert restored is not None
@@ -581,13 +585,20 @@ async def test_approved_auxiliary_shell_and_followup_use_the_rebuilt_worker(  # 
             live = config.model_copy(update={"bot_accounts": [author]}) if author_becomes_bot else config
             reply.orchestrator.config = live
             support = _reply_support(
-                BotRuntimeState(orchestrator=reply.orchestrator, client=AsyncMock(rooms={})), reply,
+                BotRuntimeState(orchestrator=reply.orchestrator, client=AsyncMock(rooms={})),
+                reply,
             )
             rebuilt = support.build_turn_context(
                 reply.target,
                 user_id=restored.requester_id,
                 source_envelope=MessageEnvelope(
-                    "$source", reply.target, "Run the named command.", (), (), "code", origin=restored.origin,
+                    "$source",
+                    reply.target,
+                    "Run the named command.",
+                    (),
+                    (),
+                    "code",
+                    origin=restored.origin,
                 ),
                 turn_id=restored.turn_id,
             )
