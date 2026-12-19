@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from mindroom.config.agent import AgentConfig, AgentPrivateConfig
+from mindroom.config.agent import AgentConfig, AgentPrivateConfig, AgentPrivateKnowledgeConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.delegation import records
@@ -31,6 +31,7 @@ from mindroom.delegation.state import SubagentPersona
 from mindroom.private_storage import workspace_reservations
 from mindroom.private_storage.private_instance_identity_store import private_instances_for_agent
 from mindroom.redaction import REDACTED
+from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from tests.runtime_fixture_helpers import test_runtime_paths
 
@@ -1071,12 +1072,23 @@ def private_child_with_template(tmp_path: Path) -> tuple[DelegationRecordOwner, 
     private = config.agents["child"].private
     assert private is not None
     private.template_dir = str(template)
+    private.knowledge = AgentPrivateKnowledgeConfig(path="docs")
     return DelegationRecordOwner(config, test_runtime_paths(tmp_path)), template
 
 
 def _install_child_template(template: Path) -> None:
-    template.mkdir()
-    (template / "starter.md").write_text("Starter", encoding="utf-8")
+    (template / "docs").mkdir(parents=True)
+    (template / "docs" / "starter.md").write_text("Starter", encoding="utf-8")
+
+
+def _setup_child_workspace(owner: DelegationRecordOwner) -> None:
+    resolve_agent_runtime(
+        "child",
+        owner.config,
+        owner.runtime_paths,
+        execution_identity=_identity("child"),
+        create=True,
+    )
 
 
 @pytest.mark.parametrize("late_template", [False, True], ids=["ready", "retry-after-failure"])
@@ -1086,7 +1098,7 @@ async def test_a_private_child_record_registers_the_child_instance_owner(
     *,
     late_template: bool,
 ) -> None:
-    """Committed exports count, but exporting a record after setup fails does not complete setup."""
+    """Export publishes the child, but only ordinary setup may seed its template and link knowledge."""
     owner, template = private_child_with_template
     if not late_template:
         _install_child_template(template)
@@ -1097,35 +1109,68 @@ async def test_a_private_child_record_registers_the_child_instance_owner(
     assert (_record_dir(handle) / "events.jsonl").read_bytes() == first_audit
     instances = private_instances_for_agent(owner.runtime_paths.storage_root, "child", "user")
     assert [instance.requester_id for instance in instances] == ["@alice:localhost"]
+    workspace = handle.child_workspace
+    assert not (workspace / "docs").exists()
+    assert not (workspace / "knowledge").exists()
+    assert workspace_reservations.workspace_needs_setup(owner.runtime_paths.storage_root, workspace)
 
     if late_template:
-        assert not (handle.child_workspace / "starter.md").exists()
+        with pytest.raises((OSError, ValueError), match="template"):
+            _setup_child_workspace(owner)
+        assert workspace_reservations.workspace_needs_setup(owner.runtime_paths.storage_root, workspace)
         _install_child_template(template)
-        retried = await _start(owner, delegation_id="retry-first-setup")
-        assert retried.child_workspace == handle.child_workspace
-    assert (handle.child_workspace / "starter.md").read_text(encoding="utf-8") == "Starter"
+    _setup_child_workspace(owner)
+    assert (workspace / "docs" / "starter.md").read_text(encoding="utf-8") == "Starter"
+    [knowledge] = (workspace / "knowledge").iterdir()
+    assert knowledge.is_symlink()
+    assert knowledge.resolve() == workspace / "docs"
+    assert not workspace_reservations.workspace_needs_setup(owner.runtime_paths.storage_root, workspace)
     assert (_record_dir(handle) / "events.jsonl").read_bytes() == first_audit
 
 
+@pytest.mark.parametrize("recovery", ["append", "finish", "changed-root"])
 @pytest.mark.asyncio
-async def test_a_private_child_with_neither_setup_nor_export_is_not_discoverable(
+async def test_recovered_export_publishes_the_child_without_completing_setup(
     private_child_with_template: tuple[DelegationRecordOwner, Path],
     monkeypatch: pytest.MonkeyPatch,
+    recovery: str,
 ) -> None:
-    """The authoritative audit alone must not publish an incomplete instance for background work."""
+    """An actual export, not a committed audit or a lookup, publishes the owner-backed instance."""
     owner, _template = private_child_with_template
+    base = owner.runtime_paths.storage_root
 
-    def fail_export(_handle: DelegationRecordHandle) -> None:
+    def fail_export(*_args: object) -> None:
         msg = "Cannot start workspace export"
         raise OSError(msg)
 
-    monkeypatch.setattr(records, "_record_directory", fail_export)
-    handle = await _start(owner, delegation_id="tracking-only")
-
+    with monkeypatch.context() as patch:
+        patch.setattr(records, "_record_directory", fail_export)
+        handle = await _start(owner, delegation_id="tracking-only")
     assert _read_events(handle.state_dir / "events.jsonl")[0]["kind"] == "delegation_started"
     assert _read_json(_receipt_path(handle))["delegation_id"] == "tracking-only"
     assert not _record_dir(handle).exists()
-    assert private_instances_for_agent(owner.runtime_paths.storage_root, "child", "user") == ()
+    assert private_instances_for_agent(base, "child", "user") == ()
+
+    config = owner.config.model_copy(deep=True)
+    if recovery == "changed-root":
+        private = config.agents["child"].private
+        assert private is not None
+        private.root = "changed/root"
+    recovered = DelegationRecordOwner(config, owner.runtime_paths)
+    resumed = await recovered.reopen(handle.locator)
+    assert (resumed.child_workspace != handle.child_workspace) == (recovery == "changed-root")
+    assert not _record_dir(resumed).exists()
+    assert private_instances_for_agent(base, "child", "user") == ()
+    if recovery == "append":
+        await recovered.append_event(resumed, DelegationEvent(kind="output", data={"content": "recovered"}))
+    else:
+        await recovered.finish(resumed, status="completed", output="recovered")
+    assert (_record_dir(resumed) / "events.jsonl").read_bytes() == (handle.state_dir / "events.jsonl").read_bytes()
+    assert [instance.requester_id for instance in private_instances_for_agent(base, "child", "user")] == [
+        "@alice:localhost",
+    ]
+    assert workspace_reservations.workspace_needs_setup(base, resumed.child_workspace)
+    assert workspace_reservations.workspace_needs_setup(base, handle.child_workspace)
 
 
 @pytest.mark.asyncio

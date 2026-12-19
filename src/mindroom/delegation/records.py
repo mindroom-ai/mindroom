@@ -7,7 +7,7 @@ import json
 import os
 import re
 import threading
-from contextlib import contextmanager, suppress
+from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, date, datetime
 from functools import partial
@@ -26,9 +26,10 @@ from mindroom.delegation.state import TERMINAL_CHILD_STATUSES
 from mindroom.durable_write import create_directory_durable, write_json_file_durable
 from mindroom.logging_config import get_logger
 from mindroom.path_confinement import open_directory_within_root, open_regular_file_at, write_file_within_root
-from mindroom.private_storage.workspace_reservations import reserve_workspace_for_setup, workspace_needs_setup
+from mindroom.private_storage.private_instance_identity_store import is_recorded_private_instance
+from mindroom.private_storage.workspace_reservations import reserve_workspace_for_setup, workspace_export
 from mindroom.redaction import redact_sensitive_data
-from mindroom.runtime_resolution import record_private_instance_owner, resolve_agent_runtime, resolve_agent_storage
+from mindroom.runtime_resolution import record_private_instance_owner, resolve_agent_storage
 from mindroom.tool_system.output_files import current_tool_workdir
 from mindroom.tool_system.worker_routing import (
     ToolExecutionIdentity,
@@ -196,6 +197,7 @@ class DelegationRecordHandle:
     caller_workspace: Path
     # The primary-only directory holding the record's working state, of which the workspace files are exports.
     state_dir: Path
+    private_user_scope: tuple[Path, str, str] | None
 
     @property
     def _record_reference(self) -> str:
@@ -384,8 +386,7 @@ class DelegationRecordOwner:
                 execution_identity=child_execution_identity,
             )
             owner = record_private_instance_owner(metadata.child_agent_name, child.execution, self.runtime_paths)
-            owned_user = owner is not None and child.execution.execution_scope == "user"
-            if owned_user:
+            if owner is not None and handle.private_user_scope is not None:
                 # Once this event commits, export can create the workspace even if first setup fails.
                 reserve_workspace_for_setup(self.runtime_paths.storage_root, handle.child_workspace)
             create_directory_durable(handle.state_dir, mode=0o700)
@@ -402,27 +403,7 @@ class DelegationRecordOwner:
                 ),
             )
             _write_state(handle, state)
-            setup_failed = False
-            if owned_user:
-                try:
-                    if workspace_needs_setup(self.runtime_paths.storage_root, handle.child_workspace):
-                        resolve_agent_runtime(
-                            metadata.child_agent_name,
-                            self.config,
-                            self.runtime_paths,
-                            execution_identity=child_execution_identity,
-                            create=True,
-                        )
-                except (OSError, ValueError) as exc:
-                    setup_failed = True
-                    logger.warning("delegation_workspace_setup_failed", delegation_id=resolved_id, error=str(exc))
-            exported = _write_exports(handle, state, line)
-            if setup_failed and exported:
-                # Make a real export discoverable without clearing the pending workspace setup.
-                try:
-                    child.state_root.mkdir(mode=0o700, parents=True, exist_ok=True)
-                except OSError as exc:
-                    logger.warning("delegation_state_anchor_failed", delegation_id=resolved_id, error=str(exc))
+            _write_exports(handle, state, line)
         return handle
 
     def _reopen(self, locator: DelegationRecordLocator) -> DelegationRecordHandle:
@@ -519,27 +500,40 @@ class DelegationRecordOwner:
     def _resolve_handle(self, locator: DelegationRecordLocator) -> DelegationRecordHandle:
         delegation_id = _validated_id(locator.delegation_id)
         started_date = _validated_date(locator.started_date)
-        child_workspace, child_state_root = _resolve_workspace(
+        child = resolve_agent_storage(
             locator.child_agent_name,
-            config=self.config,
-            runtime_paths=self.runtime_paths,
+            self.config,
+            self.runtime_paths,
             execution_identity=locator.child_execution_identity,
         )
-        caller_workspace, _caller_state_root = _resolve_workspace(
+        caller = resolve_agent_storage(
             locator.caller_agent_name,
-            config=self.config,
-            runtime_paths=self.runtime_paths,
+            self.config,
+            self.runtime_paths,
             execution_identity=locator.caller_execution_identity,
         )
+        execution = child.execution
+        identity = execution.execution_identity
+        private_user_scope = (
+            (self.runtime_paths.storage_root, execution.worker_key, identity.requester_id)
+            if execution.policy.private_workspace_enabled
+            and execution.execution_scope == "user"
+            and execution.worker_key is not None
+            and identity is not None
+            and identity.requester_id is not None
+            else None
+        )
+        # Lookup only resolves paths, including when cancellation uses a retained storage configuration.
         return DelegationRecordHandle(
             locator=locator,
             scoped_path=(_DELEGATION_DIRECTORY / started_date / delegation_id).as_posix(),
-            child_workspace=child_workspace,
-            caller_workspace=caller_workspace,
-            state_dir=primary_records_dir(child_state_root, self.runtime_paths)
+            child_workspace=child.workspace(self.config, self.runtime_paths).root,
+            caller_workspace=caller.workspace(self.config, self.runtime_paths).root,
+            state_dir=primary_records_dir(child.state_root, self.runtime_paths)
             / "delegations"
             / started_date
             / delegation_id,
+            private_user_scope=private_user_scope,
         )
 
     def _validated_handle(self, handle: DelegationRecordHandle) -> DelegationRecordHandle:
@@ -592,25 +586,6 @@ def _validate_metadata(metadata: DelegationMetadata) -> None:
     _required_string(metadata.caller_agent_name, field_name="caller_agent_name")
     _required_string(metadata.child_agent_name, field_name="child_agent_name")
     _required_string(metadata.task, field_name="task")
-
-
-def _resolve_workspace(
-    agent_name: str,
-    *,
-    config: Config,
-    runtime_paths: RuntimePaths,
-    execution_identity: ToolExecutionIdentity | None,
-) -> tuple[Path, Path]:
-    """Return the agent's workspace root and the state root it belongs to."""
-    resolved = resolve_agent_storage(
-        agent_name,
-        config,
-        runtime_paths,
-        execution_identity=execution_identity,
-    )
-    # Record lookup must not seed templates or reconcile knowledge with a
-    # retained storage-only config during cancellation or restart recovery.
-    return resolved.workspace(config, runtime_paths).root, resolved.state_root
 
 
 def _utc_timestamp() -> str:
@@ -673,8 +648,18 @@ def _event_index(event_id: object, prefix: str) -> int:
 @contextmanager
 def _record_directory(handle: DelegationRecordHandle) -> Iterator[int]:
     """Pin the workspace record directory by a no-follow walk from the child workspace, creating what is missing."""
-    handle.child_workspace.mkdir(parents=True, exist_ok=True)
-    with open_directory_within_root(handle.child_workspace, handle.scoped_path, create=True, mode=0o700) as record_fd:
+    workspace: AbstractContextManager[Path | int]
+    if handle.private_user_scope is None:
+        handle.child_workspace.mkdir(parents=True, exist_ok=True)
+        workspace = nullcontext(handle.child_workspace)
+    else:
+        base, worker_key, requester_id = handle.private_user_scope
+        workspace = workspace_export(
+            base,
+            handle.child_workspace,
+            partial(is_recorded_private_instance, base, worker_key, requester_id, strict=True),
+        )
+    with workspace as root, open_directory_within_root(root, handle.scoped_path, create=True, mode=0o700) as record_fd:
         yield record_fd
 
 
@@ -792,13 +777,12 @@ def _write_exports(
     *,
     final: bool = False,
     refresh: bool = True,
-) -> bool:
-    """Export committed state and return whether writing the child's workspace view succeeded.
+) -> None:
+    """Write the workspace exports and the caller's receipt from the committed state, never reading them back.
 
-    Never read back the exported state. The event export is appended for each event; run.json and the receipt are rewritten only with ``refresh``.
+    The event export is appended for each event; run.json and the receipt are rewritten only with ``refresh``.
     Worker code can replace these files or their directories at will, so a failed write is only logged.
     """
-    exported = False
     try:
         with _record_directory(handle) as record_fd:
             if artifacts:
@@ -812,16 +796,14 @@ def _write_exports(
                     export.writelines(_committed_lines(handle, state))
             if final:
                 _write_transcript(handle, record_fd, state)
-        exported = True
     except (OSError, ValueError) as exc:
         logger.warning("delegation_record_export_failed", delegation_id=handle.locator.delegation_id, error=str(exc))
     if not refresh:
-        return exported
+        return
     try:
         _write_receipt(handle, state.run)
     except (OSError, ValueError) as exc:
         logger.warning("delegation_receipt_export_failed", delegation_id=handle.locator.delegation_id, error=str(exc))
-    return exported
 
 
 def _append_export(record_fd: int, line: bytes, *, size_before: int) -> bool:

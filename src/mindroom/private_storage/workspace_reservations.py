@@ -13,7 +13,7 @@ from mindroom.file_locks import advisory_file_lock
 from mindroom.path_confinement import open_directory_within_root, read_regular_file_within_root
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
 
 __all__ = [
     "directory_is_missing",
@@ -21,6 +21,7 @@ __all__ = [
     "prepare_workspace",
     "private_instance_lock",
     "reserve_workspace_for_setup",
+    "workspace_export",
     "workspace_initialization",
     "workspace_needs_setup",
 ]
@@ -121,6 +122,27 @@ def reserve_workspace_for_setup(base: Path, root: Path) -> None:
     agent_root, _ = _workspace_paths(base, root)
     with private_instance_lock(base):
         _reserve_missing_prefixes(base, agent_root, root.relative_to(base))
+
+
+@contextmanager
+def workspace_export(base: Path, root: Path, owns_workspace: Callable[[], bool]) -> Iterator[int]:
+    """Open an owned export root without setup, and publish just the agent directory after a successful write."""
+    base = base.resolve()
+    agent_root, workspace = _workspace_paths(base, root)
+    relative = agent_root / workspace
+    if not root.is_dir():
+        with private_instance_lock(base):
+            if owns_workspace():
+                prepare_workspace(base, agent_root, relative)
+    with open_directory_within_root(base, relative) as directory:
+        yield directory
+        if instance_is_mount_only(base, agent_root):
+            with private_instance_lock(base):
+                pending = _read_reservation(base, agent_root)
+                if "." in pending and owns_workspace():
+                    with open_directory_within_root(base, relative) as current:
+                        if os.path.samestat(os.fstat(directory), os.fstat(current)):
+                            _write_reservation(base, agent_root, pending - {"."})
 
 
 def prepare_workspace(base: Path, agent_root: Path, workspace: Path) -> None:

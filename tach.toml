@@ -163,6 +163,7 @@ depends_on = [
     "mindroom.tool_system.worker_routing",
 ]
 visibility = [
+    "mindroom.delegation.records",
     "mindroom.private_storage.legacy_private_storage_aliases",
     "mindroom.private_storage.alias_paths",
     "mindroom.private_storage.legacy_private_storage",
@@ -14686,6 +14687,7 @@ depends_on = [
     "mindroom.delegation.legacy_records",
     "mindroom.delegation.state",
     "mindroom.path_confinement",
+    "mindroom.private_storage.private_instance_identity_store",
     "mindroom.private_storage.workspace_reservations",
     "mindroom.runtime_resolution",
     "mindroom.tool_system.output_files",
