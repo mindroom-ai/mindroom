@@ -178,7 +178,7 @@ class IngressFacts:
         if self.human_route or (
             self.physical_sender_is_human and not self.acts_for_requester and origin.intent is TurnIntent.USER_MESSAGE
         ):
-            return replace(origin, human_authored=True)
+            return replace(origin, _human_authored=True)
         return origin
 
 

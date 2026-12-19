@@ -4364,13 +4364,13 @@ def test_kubernetes_script_worker_profile_mirrors_no_global_credentials(
 
 
 @pytest.mark.parametrize("auxiliary_scratch", [False, True], ids=["exclusive-scratch", "auxiliary-scratch"])
-def test_only_auxiliary_maintenance_bounds_the_kubernetes_list_request(
+def test_auxiliary_manager_retires_legacy_mounts_and_bounds_inventory(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     *,
     auxiliary_scratch: bool,
 ) -> None:
-    """The scratch placement shared by both modes does not change the exclusive backend's timeouts."""
+    """Only auxiliary manager construction fences legacy mounts and sets an inventory timeout."""
     paths = resolve_primary_runtime_paths(
         config_path=tmp_path / "config.yaml",
         storage_path=tmp_path / "data",
@@ -4381,15 +4381,21 @@ def test_only_auxiliary_maintenance_bounds_the_kubernetes_list_request(
             "KUBECONFIG": str(tmp_path / "unused-kubeconfig"),
         },
     )
-    monkeypatch.setattr(legacy_state_root_mounts, "retire_kubernetes_state_root_worker_mounts", lambda _resources: None)
+    retire = MagicMock()
+    monkeypatch.setattr(legacy_state_root_mounts, "retire_kubernetes_state_root_worker_mounts", retire)
     configured = configure_kubernetes_worker_backend(
         paths,
         auth_token=_TEST_AUTH_TOKEN,
         storage_root=paths.storage_root,
         auxiliary_scratch=auxiliary_scratch,
     )
+    retire.assert_not_called()
     backend = configured.build(lambda: _launch(paths))
     assert isinstance(backend, _KubernetesWorkerBackend)
+    if auxiliary_scratch:
+        retire.assert_called_once_with(backend._resources)
+    else:
+        retire.assert_not_called()
     apps_api = _FakeAppsApi()
     _wire_fake_apis(backend, apps_api, _FakeCoreApi())
 

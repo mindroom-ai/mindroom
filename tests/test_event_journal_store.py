@@ -7083,16 +7083,16 @@ class TestApprovalContinuations:
         """Exact approval can resume a verified prompt, but attribution on its own is not authorship."""
         await self.admit_sources(alice)
         continuation = self.continuation()
-        continuation = replace(continuation, origin=replace(continuation.origin, human_authored=True))
+        continuation = replace(continuation, origin=replace(continuation.origin, _human_authored=True))
         await paused_for_approval(alice, continuation)
         assert await alice.approvals.approval_continuation("approval-1") == continuation
 
         stored = await self.stored_context(alice)
-        del stored["origin"]["human_authored"]
+        assert stored["origin"].pop("human_authored") is True
         await self.store_context(alice, stored)
         restored = await alice.approvals.approval_continuation("approval-1")
         assert restored is not None
-        assert not restored.origin.human_authored
+        assert not restored.origin._human_authored
 
     @pytest.mark.parametrize(
         ("intent", "automation_origin", "local_only"),

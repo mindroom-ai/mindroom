@@ -95,11 +95,12 @@ def _written_by_older_release(annotations: Mapping[str, str]) -> bool:
 #   this release records beside it, because an older release, including after a downgrade, wrote a template that
 #   mounted agents/<agent> and private_instances/<scope> writable.
 # Last legacy release: v2026.9.326; replacement: v2026.9.327 mounts only workspaces and records its template hash.
-# Handling: before the primary serves anything, scale every such running Deployment to zero as idle cleanup does and
-#   wait up to 60 seconds for the pods of all of them to exit, ignoring evicted and completed pod objects. Any failure
-#   fails startup after the other Deployments were attempted, so the primary restarts until none run. Scaled-down
-#   Deployments stay; ensure recreates any Deployment whose template this release did not write.
+# Handling: retire before a Kubernetes primary serves, or when building the auxiliary manager before leasing it.
+#   Attempt to scale all such running Deployments to zero and wait up to 60 seconds for their running pods to exit.
+#   A failure blocks Kubernetes primary startup or the auxiliary manager build, never Docker primary startup.
+#   Scaled-down Deployments stay; ensure recreates any Deployment whose template this release did not write.
 # Coverage: tests/test_kubernetes_worker_backend.py::test_kubernetes_startup_stops_workers_whose_template_mounts_state_roots;
+#   tests/test_kubernetes_worker_backend.py::test_auxiliary_manager_retires_legacy_mounts_and_bounds_inventory;
 #   tests/test_kubernetes_worker_backend.py::test_kubernetes_pod_wait_ignores_finished_pods;
 #   tests/test_legacy_state_root_mounts.py::test_unreachable_kubernetes_api_fails_retirement;
 #   tests/test_legacy_state_root_mounts.py::test_failed_retirement_fails_startup_before_anything_serves.

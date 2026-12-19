@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import asdict, dataclass
 from functools import partial
 from typing import TYPE_CHECKING, Annotated, Any, Literal
@@ -515,9 +515,14 @@ async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
         stop_event.set()
         worker_cleanup.cancel()
         scratch_cleanup.cancel()
-        await asyncio.gather(worker_cleanup, scratch_cleanup, return_exceptions=True)
-        close_usage_export_runner(_app)
-        await close_dictation_http_client(_app)
+        try:
+            # Drain the isolated scratch task before surfacing any unexpected failure from ordinary cleanup.
+            for cleanup in (scratch_cleanup, worker_cleanup):
+                with suppress(asyncio.CancelledError):
+                    await cleanup
+        finally:
+            close_usage_export_runner(_app)
+            await close_dictation_http_client(_app)
 
 
 def bind_external_trigger_runtime(

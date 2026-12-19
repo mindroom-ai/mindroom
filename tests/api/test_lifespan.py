@@ -8,7 +8,7 @@ from contextlib import nullcontext
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from fastapi import FastAPI
@@ -117,35 +117,45 @@ async def test_the_lifespan_leaves_config_loads_to_mindroom_run(
 
 
 @pytest.mark.asyncio
-async def test_lifespan_logs_auxiliary_crash_without_stopping_the_ordinary_loop(
+@pytest.mark.parametrize("auxiliary_failure", [True, False], ids=["scratch", "primary"])
+async def test_lifespan_reports_cleanup_failures_by_lane(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    auxiliary_failure: bool,
 ) -> None:
-    """An unexpected scratch failure withdraws its owner, but not the API or ordinary cleanup."""
+    """Scratch failure only logs; primary failure surfaces on shutdown without skipping teardown."""
     api_app = _api_app(tmp_path)
     paths = _scratch_paths(api_app, MINDROOM_WORKER_CLEANUP_INTERVAL_SECONDS="60")
     main.initialize_api_app(api_app, paths)
     bind_test_embedded_runtime(api_app)
-    failure_logged = asyncio.Event()
+    failed = asyncio.Event()
     logger = Mock()
-    logger.exception.side_effect = lambda *_args: failure_logged.set()
+    close_dictation = AsyncMock()
+    message = "unexpected worker cleanup failure"
 
     def interval(runtime_paths: constants.RuntimePaths, *, auxiliary_scratch: bool = False) -> float:
-        if auxiliary_scratch:
-            msg = "unexpected auxiliary cleanup failure"
-            raise RuntimeError(msg)
-        return worker_cleanup_interval_seconds(runtime_paths)
+        if auxiliary_scratch is auxiliary_failure:
+            failed.set()
+            raise RuntimeError(message)
+        return worker_cleanup_interval_seconds(runtime_paths, auxiliary_scratch=auxiliary_scratch)
 
     monkeypatch.setattr(main, "worker_cleanup_interval_seconds", interval)
     monkeypatch.setattr(main, "logger", logger)
+    monkeypatch.setattr(main, "close_dictation_http_client", close_dictation)
 
-    async with main._lifespan(api_app), asyncio.timeout(2):
-        await failure_logged.wait()
-        assert idle_worker_cleanup_runs(paths)
-        assert not idle_worker_cleanup_runs(paths, auxiliary_scratch=True)
+    with nullcontext() if auxiliary_failure else pytest.raises(RuntimeError, match=message):
+        async with main._lifespan(api_app), asyncio.timeout(2):
+            await failed.wait()
+            assert idle_worker_cleanup_runs(paths) is auxiliary_failure
+            assert idle_worker_cleanup_runs(paths, auxiliary_scratch=True) is not auxiliary_failure
 
-    logger.exception.assert_called_once_with("Auxiliary scratch cleanup loop stopped unexpectedly")
+    if auxiliary_failure:
+        logger.exception.assert_called_once_with("Auxiliary scratch cleanup loop stopped unexpectedly")
+    else:
+        logger.exception.assert_not_called()
+    close_dictation.assert_awaited_once_with(api_app)
     assert not idle_worker_cleanup_runs(paths)
+    assert not idle_worker_cleanup_runs(paths, auxiliary_scratch=True)
 
 
 @pytest.mark.asyncio

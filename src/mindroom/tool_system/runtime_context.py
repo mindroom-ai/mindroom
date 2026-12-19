@@ -615,7 +615,7 @@ class ToolRuntimeSupport:
             _interactive_reply_requester_id=(
                 origin.requester_id
                 if origin is not None
-                and origin.human_authored
+                and origin._human_authored
                 and is_human_requester_id(origin.requester_id, config, self.runtime_paths)
                 else None
             ),
