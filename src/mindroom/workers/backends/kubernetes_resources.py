@@ -111,6 +111,7 @@ __all__ = [
     "LABEL_WORKER_ID",
     "KubernetesDeployment",
     "KubernetesResourceManager",
+    "KubernetesRunnerDeployment",
     "lifecycle_from_annotations",
     "metadata_annotations",
     "parse_private_agent_names_annotation",
@@ -163,10 +164,8 @@ _LABEL_NAME = "app.kubernetes.io/name"
 _LABEL_NAME_VALUE = "mindroom-worker"
 # Every release's Kubernetes backend writes this label on its worker Deployments and their pods.
 LABEL_WORKER_ID = "mindroom.ai/worker-id"
-# /tmp is the only writable path outside the volumes on the read-only root filesystem.
-# It stays disk-backed, so its size limit is not a hard write limit like the Docker worker
-# tmpfs: kubelet measures usage periodically and evicts only this pod once it exceeds the
-# limit, instead of the node running out of ephemeral storage.
+# On ordinary workers /tmp is disk-backed, so kubelet evicts the pod after it exceeds this limit.
+# Scratch workers use memory-backed /tmp, whose writes count toward the container's memory limit.
 _WORKER_TMP_SIZE_LIMIT = "1Gi"
 _SCRATCH_TTL_ANNOTATION = "mindroom.ai/scratch-ttl-seconds"
 _SCRATCH_MANIFEST_ANNOTATION = "mindroom.ai/scratch-startup-manifest"
@@ -300,6 +299,9 @@ class _DeploymentSnapshot:
     spec: _DeploymentSpecSnapshot
     status: _DeploymentStatusSnapshot
     runner_token_hash: str | None
+
+
+type KubernetesRunnerDeployment = _DeploymentSnapshot | _KubernetesLiveDeployment
 
 
 class _KubernetesPodSpec(Protocol):
@@ -878,7 +880,7 @@ class KubernetesResourceManager:
 
     def has_stale_runner_auth(
         self,
-        deployment: _DeploymentSnapshot | _KubernetesLiveDeployment,
+        deployment: KubernetesRunnerDeployment,
         worker_key: str,
     ) -> bool:
         """Check the token hash already stamped on the pod template, without reading the runner's Secret."""

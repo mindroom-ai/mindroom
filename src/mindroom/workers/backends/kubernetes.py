@@ -757,6 +757,18 @@ class _KubernetesWorkerBackend:
             return key
         return None
 
+    def _is_obsolete_scratch_worker(self, deployment: resources.KubernetesRunnerDeployment, worker_key: str) -> bool:
+        """Check for a scratch worker this primary can no longer reach by identity or auth."""
+        # LEGACY_COMPAT: Recognize scratch Deployments that used primary worker keys.
+        # Legacy format: raw pinned keys in scratch Deployment annotations.
+        # Last legacy release: the last scratch release before opaque runner keys ship; v2026.12.570 when verified.
+        # Handling: retire by the original key without adopting or rewriting the worker.
+        # Coverage: tests/test_kubernetes_scratch_workers.py (same-token-upgrade).
+        return self.config.scratch_only and (
+            _SCRATCH_KEY_PATTERN.fullmatch(worker_key) is None
+            or self._resources.has_stale_runner_auth(deployment, worker_key)
+        )
+
     def _admit_ephemeral_worker(self, spec: WorkerSpec) -> None:
         """Reserve one combined ephemeral sandbox/named-worker slot against ``named_workers_max``."""
         worker_key = spec.worker_key
@@ -774,10 +786,9 @@ class _KubernetesWorkerBackend:
                 if (key := self._is_ephemeral_sandbox_deployment(deployment)) is None:
                     continue
                 # The namespace can run out of pods before MindRoom runs out of worker slots.
-                if (
-                    self.config.scratch_only
-                    and self._resources.has_stale_runner_auth(deployment, key)
-                    and self._retire_stale_scratch_worker(key, worker_id=deployment.metadata.name)
+                if self._is_obsolete_scratch_worker(deployment, key) and self._retire_obsolete_scratch_worker(
+                    key,
+                    worker_id=deployment.metadata.name,
                 ):
                     continue
                 live.add(key)
@@ -790,8 +801,8 @@ class _KubernetesWorkerBackend:
                 raise WorkerBackendError(msg)
             self._starting_ephemeral_workers.add(worker_key)
 
-    def _retire_stale_scratch_worker(self, worker_key: str, *, worker_id: str) -> bool:
-        """Free a slot only after confirming the stale worker is gone."""
+    def _retire_obsolete_scratch_worker(self, worker_key: str, *, worker_id: str) -> bool:
+        """Free a slot only after confirming the obsolete worker is gone."""
         from urllib3 import exceptions  # noqa: PLC0415 - Keep the optional Kubernetes transport off the import path.
 
         if worker_id != self._worker_id(worker_key):
@@ -806,12 +817,12 @@ class _KubernetesWorkerBackend:
                 if not self._resources.matches_discovery_labels(deployment):
                     return False
                 self._require_scratch_identity(deployment, worker_key)
-                if not self._resources.has_stale_runner_auth(deployment, worker_key):
+                if not self._is_obsolete_scratch_worker(deployment, worker_key):
                     return False
                 self._delete_worker_resources(worker_key, worker_id, uid=deployment.metadata.uid)
         except (WorkerBackendError, self._resources.api_exception, exceptions.HTTPError, OSError) as exc:
             logger.warning(
-                "Stale scratch worker %s could not be retired (%s)",
+                "Obsolete scratch worker %s could not be retired (%s)",
                 worker_log_id(worker_key),
                 type(exc).__name__,
             )
@@ -830,8 +841,8 @@ class _KubernetesWorkerBackend:
             key = (deployment.metadata.annotations or {}).get(resources.ANNOTATION_WORKER_KEY, "")
             if deployment.metadata.deletion_timestamp is not None or pinned_worker_kind(key) != "named":
                 continue
-            # Rotated scratch workers no longer belong to the named fleet, but still take physical slots until retired.
-            if self.config.scratch_only and self._resources.has_stale_runner_auth(deployment, key):
+            # Obsolete scratch workers still take physical slots until retired.
+            if self._is_obsolete_scratch_worker(deployment, key):
                 continue
             keys.add(self.named_worker_inventory_key(key))
         return frozenset(keys)
@@ -948,7 +959,7 @@ class _KubernetesWorkerBackend:
 
     def _cleanup_idle_deployments(
         self,
-        deployments: Sequence[resources.KubernetesDeployment],
+        deployments: Sequence[resources.KubernetesRunnerDeployment],
         *,
         now: float,
     ) -> list[WorkerHandle]:
@@ -956,6 +967,10 @@ class _KubernetesWorkerBackend:
         cleaned: list[WorkerHandle] = []
         for deployment in deployments:
             handle = self._handle_from_deployment(deployment, now=now)
+            if self._is_obsolete_scratch_worker(deployment, handle.worker_key):
+                if self._retire_obsolete_scratch_worker(handle.worker_key, worker_id=handle.worker_id):
+                    cleaned.append(handle)
+                continue
             if self._cleanup_action(handle, deployment, now=now) is None:
                 continue
             worker_lock = self._worker_locks.for_key(handle.worker_key)
@@ -1016,12 +1031,6 @@ class _KubernetesWorkerBackend:
             pinned_worker_kind(handle.worker_key) == "subagent"
             and resources.parse_sandbox_annotation(dict(deployment.metadata.annotations or {})) is not None
         )
-        # LEGACY_COMPAT: Retire scratch Deployments that used primary worker keys.
-        # Legacy format: raw pinned keys in scratch Deployment annotations, last written by v2026.12.569.
-        # Handling: use their original keys for retirement, without adopting or rewriting them.
-        # Coverage: tests/test_kubernetes_worker_backend.py::test_scratch_maintenance_after_restart.
-        if self.config.scratch_only and _SCRATCH_KEY_PATTERN.fullmatch(handle.worker_key) is None:
-            return "retire"
         if named and handle.created_at < self._process_started_at:
             return "retire"
         expired = (

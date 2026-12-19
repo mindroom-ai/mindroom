@@ -2272,10 +2272,12 @@ def scratch_paths(runtime_paths: RuntimePaths) -> RuntimePaths:
 
 
 @pytest.mark.asyncio
-async def test_named_scratch_reclaims_its_quota_after_runner_auth_rotation(
+@pytest.mark.parametrize("legacy", [False, True], ids=["rotated-token", "same-token-upgrade"])
+async def test_named_scratch_reclaims_its_quota_after_upgrade_or_rotation(
     scratch_paths: RuntimePaths,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    legacy: bool,
 ) -> None:
     """A new reply can start at full quota after restart, but only once the stale pod's slot is free."""
     before, apps, core = _named_backend(tmp_path)
@@ -2286,12 +2288,16 @@ async def test_named_scratch_reclaims_its_quota_after_runner_auth_rotation(
     )
     before.config = before._resources.config = backend_config
     before.named_workers_max = backend_config.named_workers_max
-    old = before.ensure_worker(WorkerSpec(named_worker_key(_ALICE, "a" * 32), sandbox=WorkerSandboxConfig()))
+    with monkeypatch.context() as patch:
+        if legacy:
+            patch.setattr(before, "_backend_key", lambda key: key)
+        old = before.ensure_worker(WorkerSpec(named_worker_key(_ALICE, "a" * 32), sandbox=WorkerSandboxConfig()))
     before.shutdown()
     after, _, _ = _named_backend(tmp_path)
     after.config = after._resources.config = backend_config
     after.named_workers_max = backend_config.named_workers_max
-    after.auth_token = after._resources.auth_token = "rotated-test-token"  # noqa: S105
+    if not legacy:
+        after.auth_token = after._resources.auth_token = "rotated-test-token"  # noqa: S105
     _wire_fake_apis(after, apps, core)
     monkeypatch.setattr(
         named_module,

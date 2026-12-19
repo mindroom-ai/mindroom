@@ -22,9 +22,11 @@ if TYPE_CHECKING:
 _SCOPE = "v1:test:user_agent:~@test:example.org:agent"
 
 
-def _rotated_scratch_backend(
+def _restarted_scratch_backend(
     tmp_path: Path,
     worker_limit: int,
+    *,
+    legacy: bool = False,
 ) -> tuple[_KubernetesWorkerBackend, _FakeAppsApi, _FakeCoreApi, WorkerSpec, WorkerHandle]:
     before, apps, core = _named_backend(tmp_path)
     config = replace(
@@ -36,25 +38,35 @@ def _rotated_scratch_backend(
     before.config = before._resources.config = config
     before.named_workers_max = config.named_workers_max
     spec = WorkerSpec(subagent_worker_key(_SCOPE, "a" * 32), sandbox=WorkerSandboxConfig())
-    paused = before.ensure_worker(spec, now=1)
+    with pytest.MonkeyPatch.context() as patch:
+        if legacy:
+            # Render the old wire identity through the real scratch resource builders, including its token hash.
+            patch.setattr(before, "_backend_key", lambda key: key)
+        paused = before.ensure_worker(spec, now=1)
     before.shutdown()
 
     after, _, _ = _named_backend(tmp_path, process_started_at=2)
     after.config = after._resources.config = config
     after.named_workers_max = config.named_workers_max
-    after.auth_token = after._resources.auth_token = "new-test-token"  # noqa: S105
+    if not legacy:
+        after.auth_token = after._resources.auth_token = "new-test-token"  # noqa: S105
     _wire_fake_apis(after, apps, core)
     return after, apps, core, spec, paused
 
 
-@pytest.mark.parametrize("worker_limit", [1, 16], ids=["mindroom-quota", "namespace-quota"])
-def test_scratch_child_resumes_at_quota_after_runner_auth_rotation(
+@pytest.mark.parametrize(
+    ("worker_limit", "legacy"),
+    [(1, False), (16, False), (1, True)],
+    ids=["mindroom-quota", "namespace-quota", "same-token-upgrade"],
+)
+def test_scratch_child_resumes_at_quota_after_upgrade_or_rotation(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     worker_limit: int,
+    legacy: bool,
 ) -> None:
     """A recent paused child can resume without an extra slot or waiting for expiry."""
-    after, apps, core, spec, paused = _rotated_scratch_backend(tmp_path, worker_limit)
+    after, apps, core, spec, paused = _restarted_scratch_backend(tmp_path, worker_limit, legacy=legacy)
     create = apps.create_namespaced_deployment
 
     def create_with_pod_quota(namespace: str, body: dict[str, object]) -> object:
@@ -86,7 +98,7 @@ def test_failed_scratch_retirement_counts_toward_quota_and_can_be_retried(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """An unrelated deletion failure cannot block a free slot or let later starts oversubscribe it."""
-    after, apps, core, spec, old = _rotated_scratch_backend(tmp_path, 2)
+    after, apps, core, spec, old = _restarted_scratch_backend(tmp_path, 2)
     other = replace(spec, worker_key=subagent_worker_key(_SCOPE, "b" * 32))
 
     def fail_service_delete(name: str, _namespace: str) -> None:
