@@ -25,14 +25,13 @@ from mindroom.ai_policy import (
     retained_destination,
 )
 from mindroom.background_tasks import retry_delay_seconds, run_coroutine_until_complete
-from mindroom.config.resolution import uses_graph_memory
 from mindroom.embeddings.factory import create_configured_embedder, embedder_client_signature
 from mindroom.entity_resolution import prepared_entity_names_by_user_id
 from mindroom.event_loop_stall import event_loop_stall_stack_threshold_seconds
 from mindroom.knowledge_graph.async_support import run_on_loop
 from mindroom.knowledge_graph.extraction import ENTITY_TYPES, EXCLUDED_ENTITY_TYPES, extraction_instructions
 from mindroom.knowledge_graph.names import entity_names
-from mindroom.knowledge_graph.scope import graph_embedder_signature, graph_scope
+from mindroom.knowledge_graph.scope import authorized_graph_memory_scope, graph_embedder_signature
 from mindroom.knowledge_graph.usage import usage_target
 from mindroom.providers.model_http_client import aclose_model_http_client
 from mindroom.tool_system.dependencies import ensure_tool_deps, optional_dependency_environment
@@ -484,10 +483,14 @@ class GraphitiStore:
     def _require_scope(self, scope: GraphScope, config: Config) -> None:
         """Refuse stale graph scopes before a request can touch their database or embedder."""
         if scope.memory:
-            if (
-                not uses_graph_memory(config, scope.agent_name)
-                or graph_scope(scope.agent_name, config, self._runtime_paths, scope.execution_identity) != scope
-            ):
+            current = authorized_graph_memory_scope(
+                scope.agent_name,
+                config,
+                self._runtime_paths,
+                scope.execution_identity,
+                None,
+            )
+            if current != scope:
                 msg = "Graph memory no longer has the requested scope"
                 raise StaleGraphScopeError(msg)
         elif scope.embedder_signature and scope.embedder_signature != graph_embedder_signature(config):

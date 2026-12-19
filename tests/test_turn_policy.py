@@ -637,6 +637,25 @@ async def test_dm_auto_team_with_an_absent_mention(config: Config, *, tags_owner
 
 
 @pytest.mark.asyncio
+async def test_all_graph_dm_auto_team_has_one_visible_rejection(config: Config) -> None:
+    """Even with no eligible Graph members, only the lowest live bot explains the rejection."""
+    agents = ("general", "research")
+    for name in agents:
+        config.agents[name].memory_backend = "graph"
+    room = _room_with_members(_SENDER, *(_entity_id(config, name).full_id for name in agents))
+    room.members_synced = True
+    with patch("mindroom.turn_policy.is_dm_room", new=AsyncMock(return_value=True)):
+        owner, other = [
+            await _plan(_policy_for(config, name), room, _dispatch(_context(), agent_name=name)) for name in agents
+        ]
+    assert owner.kind == "respond"
+    assert owner.response_action.kind == "reject"
+    assert owner.response_action.rejection_message is not None
+    assert "Graph memory" in owner.response_action.rejection_message
+    assert other.kind == "ignore"
+
+
+@pytest.mark.asyncio
 async def test_dm_room_lookup_is_skipped_when_no_dm_auto_team_can_form(config: Config) -> None:
     """Thread messages and single-responder rooms plan without asking the homeserver about DM status."""
     policy = _policy_for(config, "general")

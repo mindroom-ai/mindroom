@@ -16,6 +16,7 @@ from graphiti_core.prompts.extract_nodes import ExtractedEntities, SummarizedEnt
 from mindroom.config.main import Config
 from mindroom.constants import resolve_runtime_paths
 from mindroom.custom_tools.memory import MemoryTools
+from mindroom.embeddings.errors import EmbedderRequestError
 from mindroom.knowledge_graph import store as graph_store_module
 from mindroom.knowledge_graph.clients import MindRoomLLMClient
 from mindroom.knowledge_graph.extraction import ENTITY_TYPES
@@ -382,6 +383,57 @@ async def test_private_notes_are_requester_local_and_work_without_a_store(tmp_pa
         await search_agent_memories("Orchard", *caller, execution_identity=alice)
     await delete_agent_memory(note_id, *caller, execution_identity=alice)
     assert await get_agent_memory(note_id, *caller, execution_identity=alice) is None
+
+
+@pytest.mark.asyncio
+async def test_full_note_matches_leave_a_slot_for_graph_search(tmp_path: Path) -> None:
+    """Exact matches keep their rank without concealing learned facts or search failures."""
+    config = _config()
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path)
+    caller = ("mind", config, paths)
+    for text in ("I work beside the river", "I train at the gym", "I walk to the office"):
+        await add_agent_memory(text, *caller)
+    query = "I work at Orchard"
+    with patch.object(graph_store_module, "create_configured_embedder", return_value=_HashEmbedder()):
+        store = GraphitiStore(lambda: config, paths, asyncio.get_running_loop())
+        set_knowledge_graph_store(store)
+        try:
+            fact = await _seed_fact(
+                store,
+                graph_scope(*caller, None),
+                fact="Alice works at Orchard",
+                source_description="memory_human: original",
+                valid_at=datetime.now(UTC),
+            )
+            hits = (await search_agent_memories(query, *caller, limit=3)).results
+            assert len(hits) == 3
+            assert all(row["id"].startswith("gn_") for row in hits[:2])
+            assert hits[-1]["id"] == f"gf:{fact}"
+            detail = "embedder authentication failed (HTTP 401)"
+            with patch.object(store, "search_facts", side_effect=EmbedderRequestError(detail, kind="credentials")):
+                degraded = await search_agent_memories(query, *caller, limit=3)
+            assert degraded.degraded_reason == detail
+            assert len(degraded.results) == 3
+        finally:
+            set_knowledge_graph_store(None)
+            await store.close()
+    outage = await search_agent_memories(query, *caller, limit=3)
+    assert outage.degraded_reason == "graph search is unavailable"
+    assert len(outage.results) == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit", [0, -1])
+async def test_graph_backend_nonpositive_limit_is_empty(tmp_path: Path, limit: int) -> None:
+    """Nonpositive limits never reach SQLite as unbounded requests."""
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path)
+    config = _config()
+    caller = ("mind", config, paths)
+    await add_agent_memory("Orchard", *caller)
+    assert await list_all_agent_memories(*caller, limit=limit) == []
+    hits = await search_agent_memories("Orchard", *caller, limit=limit)
+    assert not hits.results
+    assert hits.degraded_reason is None
 
 
 def _new_generation(config: Config) -> Config:

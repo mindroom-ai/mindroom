@@ -189,6 +189,23 @@ def test_offline_plugin_team_does_not_invent_mem0_destinations() -> None:
     assert {"memory.embedder", "memory.llm", "memory.auto_flush.extractor.model"}.isdisjoint(sites)
 
 
+def test_offline_team_does_not_assign_graph_to_an_unexpanded_file_member() -> None:
+    """A file-backed personal agent need not exist yet for an offline audit to work."""
+    config = Config.model_validate(
+        {
+            "agents": {"writer": {"display_name": "Writer", "memory_backend": "file"}},
+            "personal_agents": {"pet": {"agent": {"display_name": "Pet", "memory_backend": "file"}}},
+            "teams": {"research": {"display_name": "R", "role": "Help", "agents": ["writer", "pet_a"]}},
+            "memory": {"backend": "graph"},
+            "models": {"default": {"provider": "openai", "id": "gpt-6-luna"}},
+            "knowledge_graph": {"model": "default"},
+        },
+        context={"allow_unexpanded_personal_agents": True},
+    )
+    assert not embedder_in_use(config)
+    assert {"memory.llm", "memory.auto_flush.extractor.model"}.isdisjoint(_primary_by_site(audit_ai_policy(config)))
+
+
 def test_audit_mixed_trust(mixed_trust: Config) -> None:
     """Inventory active sources, inherited references and transitive fallback trust without any SDK settings."""
     report = audit_ai_policy(mixed_trust)

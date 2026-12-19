@@ -12,6 +12,7 @@ from uuid import UUID
 
 from mindroom.ai_policy import AIPolicyError
 from mindroom.background_tasks import run_blocking_until_complete
+from mindroom.embeddings.errors import classified_embedder_error
 from mindroom.knowledge_graph.scope import authorized_graph_memory_scope
 from mindroom.knowledge_graph.store import CurrentFacts, knowledge_graph_store
 from mindroom.runtime_resolution import resolve_agent_storage
@@ -67,6 +68,9 @@ class _MemoryScope:
     scope: GraphScope
     ledger: GraphLedger
 
+    async def suppressed(self) -> tuple[str, ...]:
+        return await asyncio.to_thread(self.ledger.suppressed, self.scope.graph_name)
+
 
 class GraphMemoryBackend:
     """Read current facts and handle exact saves and user edits through the standard memory tools."""
@@ -75,14 +79,18 @@ class GraphMemoryBackend:
     capabilities = MemoryCapabilities()
 
     @staticmethod
-    def _location(ctx: MemoryCallContext) -> _MemoryScope:
+    def _authorize(ctx: MemoryCallContext) -> GraphScope:
         agent = ctx.agent_name
         if agent is None:
             raise MemoryPolicyError
         scope = authorized_graph_memory_scope(agent, ctx.config, ctx.runtime_paths, ctx.identity, live_runtime_config())
         if scope is None:
             raise MemoryPolicyError
-        resolved = resolve_agent_storage(agent, ctx.config, ctx.runtime_paths, ctx.identity)
+        return scope
+
+    def _location(self, ctx: MemoryCallContext) -> _MemoryScope:
+        scope = self._authorize(ctx)
+        resolved = resolve_agent_storage(scope.agent_name, ctx.config, ctx.runtime_paths, ctx.identity)
         return _MemoryScope(scope, GraphLedger(resolved.state_root / "graph_memory.sqlite3"))
 
     async def add(
@@ -108,13 +116,12 @@ class GraphMemoryBackend:
         recall: bool = False,  # noqa: ARG002 - use the same ranking for recall
     ) -> MemorySearchOutcome:
         """Combine precise lexical notes with current Graphiti evidence, exposing only this scope."""
+        if limit <= 0:
+            return MemorySearchOutcome([])
         location = self._location(ctx)
         with _storage_errors():
             notes = await asyncio.to_thread(location.ledger.read, limit, query=query)
-        remaining = limit - len(notes)
-        self._location(ctx)
-        if not remaining:
-            return MemorySearchOutcome(notes)
+        self._authorize(ctx)
         store = knowledge_graph_store()
         if store is None:
             return MemorySearchOutcome(
@@ -122,8 +129,8 @@ class GraphMemoryBackend:
                 degraded_reason="graph search is unavailable",
             )
         with _storage_errors():
-            suppressed = await asyncio.to_thread(location.ledger.suppressed, location.scope.graph_name)
-        self._location(ctx)
+            suppressed = await location.suppressed()
+        self._authorize(ctx)
         reason = None
         facts: list[MemoryResult] = []
         try:
@@ -131,32 +138,35 @@ class GraphMemoryBackend:
                 matches = await store.search_facts(
                     location.scope,
                     query,
-                    remaining + len(suppressed),
+                    limit + len(suppressed),
                     current_only=True,
                 )
                 # A correction or forget may have landed while graph search waited on its embedder.
-                excluded = set(await asyncio.to_thread(location.ledger.suppressed, location.scope.graph_name))
-                facts = [_fact_result(fact) for fact in matches if fact.uuid not in excluded][:remaining]
+                excluded = set(await location.suppressed())
+                facts = [_fact_result(fact) for fact in matches if fact.uuid not in excluded][:limit]
         except AIPolicyError:
             reason = "graph search is blocked by AI policy"
-        except Exception:
-            reason = "graph search is unavailable"
-        self._location(ctx)
-        return MemorySearchOutcome(notes + facts, degraded_reason=reason)
+        except Exception as exc:
+            reason = classified_embedder_error(exc) or "graph search is unavailable"
+        self._authorize(ctx)
+        # Keep explicit notes first, but make room for one learned fact when both lists can fit.
+        if facts and limit > 1:
+            notes = notes[: limit - 1]
+        return MemorySearchOutcome((notes + facts)[:limit], degraded_reason=reason)
 
     async def list_all(self, ctx: MemoryCallContext, *, limit: int) -> list[MemoryResult]:
         """List notes and current facts as separate records, up to the caller's limit."""
+        if limit <= 0:
+            return []
         location = self._location(ctx)
         with _storage_errors():
             notes = await asyncio.to_thread(location.ledger.read, limit)
             remaining = limit - len(notes)
-            excluded = (
-                await asyncio.to_thread(location.ledger.suppressed, location.scope.graph_name) if remaining else ()
-            )
-        self._location(ctx)
+            excluded = await location.suppressed() if remaining else ()
+        self._authorize(ctx)
         if remaining:
             facts = await self._current(location.scope, remaining, CurrentFacts(exclude_uuids=excluded))
-            self._location(ctx)
+            self._authorize(ctx)
             notes.extend(map(_fact_result, facts))
         return notes
 
@@ -165,14 +175,9 @@ class GraphMemoryBackend:
         location = self._location(ctx)
         with _storage_errors():
             note = await asyncio.to_thread(location.ledger.get, memory_id)
-        if note is not None:
-            self._location(ctx)
-            return note
-        fact = await self._find_fact(location, memory_id)
-        self._location(ctx)
-        if fact is None:
-            return None
-        return _fact_result(fact)
+        fact = None if note is not None else await self._find_fact(location, memory_id)
+        self._authorize(ctx)
+        return _fact_result(fact) if fact is not None else note
 
     async def update(self, ctx: MemoryCallContext, memory_id: str, content: str) -> None:
         """Replace a note or fact without changing its ID."""
@@ -187,7 +192,7 @@ class GraphMemoryBackend:
         with _storage_errors():
             note = await asyncio.to_thread(location.ledger.get, memory_id)
             fact = None if note is not None else await self._find_fact(location, memory_id)
-            self._location(ctx)
+            self._authorize(ctx)
             await run_blocking_until_complete(
                 partial(
                     location.ledger.edit,
@@ -203,7 +208,7 @@ class GraphMemoryBackend:
         if edge is None:
             return None
         with _storage_errors():
-            excluded = await asyncio.to_thread(location.ledger.suppressed, location.scope.graph_name)
+            excluded = await location.suppressed()
         if edge in excluded:
             return None
         facts = await self._current(location.scope, 1, CurrentFacts(fact_id=edge))

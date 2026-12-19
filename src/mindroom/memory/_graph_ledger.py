@@ -55,6 +55,8 @@ class GraphLedger:
 
     def read(self, limit: int, *, query: str | None = None) -> list[MemoryResult]:
         """Return recent exact notes, or rank lexical matches without using an embedder."""
+        if limit <= 0:
+            return []
         with self._connect() as db:
             if query is None:
                 rows = db.execute("SELECT * FROM notes ORDER BY updated_at DESC, id LIMIT ?", (limit,))

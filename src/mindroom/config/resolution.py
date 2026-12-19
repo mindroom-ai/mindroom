@@ -213,10 +213,11 @@ def team_memory_backend(config: Config, members: Iterable[str], *, team_name: st
 
 
 def team_uses_mem0(config: Config, name: str) -> bool:
-    """Defer incomplete plugin teams in offline audits without changing built-in destination accounting."""
+    """Defer incomplete teams whose apparent backend selections cannot form a team."""
     team = config.teams[name]
     if config.team_has_unexpanded_members(team) and any(
-        memory_backend(config, member).startswith("plugin:") for member in team.agents
+        (backend := memory_backend(config, member)) == "graph" or backend.startswith("plugin:")
+        for member in team.agents
     ):
         return False
     return team_memory_backend(config, team.agents, team_name=name) == "mem0"

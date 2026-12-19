@@ -7485,6 +7485,7 @@ path = "mindroom.memory._graph_backend"
 depends_on = [
     "mindroom.ai_policy",
     "mindroom.background_tasks",
+    "mindroom.embeddings.errors",
     "mindroom.knowledge_graph.scope",
     "mindroom.knowledge_graph.store",
     "mindroom.memory._graph_ledger",
@@ -18145,7 +18146,6 @@ depends_on = [
     "mindroom.knowledge_graph.usage",
     "mindroom.tool_system.dependencies",
     "mindroom.providers.model_http_client",
-    "mindroom.config.resolution",
 ]
 
 [[modules]]
