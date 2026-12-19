@@ -252,6 +252,19 @@ class AgentTools:
             and (room_tools or not self._needs_room(entry.name) or (headless_workflow and entry.name == "workflow"))
         )
 
+    def ordinary_candidates(
+        self,
+        runtime_paths: RuntimePaths,
+        *,
+        room_tools: bool = True,
+    ) -> tuple[EffectiveToolConfig, ...]:
+        """Return ordinary candidates without toolkits that scratch mode cannot route."""
+        entries = self.candidates(room_tools=room_tools)
+        if not scratch_workers_enabled(runtime_paths):
+            return entries
+        placement = tool_placement(runtime_paths, self.tools)
+        return tuple(entry for entry in entries if self.ordinary_tool_route(entry.name, placement) is not None)
+
     def deferred_shell_uses_private_scratch(
         self,
         entry: EffectiveToolConfig,

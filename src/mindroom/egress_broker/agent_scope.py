@@ -34,7 +34,11 @@ def egress_agent_scope(config: Config, agent_name: str, runtime_paths: RuntimePa
     if agent_name not in config.agents:
         return None
     # While the broker is off, the egress tool is unavailable, so no agent uses the broker.
-    if not _uses_broker(_agent_tools(config, agent_name, runtime_paths), runtime_paths):
+    if not _uses_broker(
+        _agent_tools(config, agent_name, runtime_paths),
+        runtime_paths,
+        workers=egress_broker_serves_workers(runtime_paths),
+    ):
         return None
     execution_scope = config.resolve_agent(agent_name).policy.effective_execution_scope
     return "unscoped" if execution_scope is None else execution_scope
@@ -48,37 +52,30 @@ def broker_serves_primary_shell(config: Config, agent_name: str, runtime_paths: 
     """
     if agent_name not in config.agents:
         return False
-    return _primary_shell_uses_broker(_agent_tools(config, agent_name, runtime_paths), runtime_paths)
-
-
-def _primary_shell_uses_broker(agent_tools: AgentTools, runtime_paths: RuntimePaths) -> bool:
-    tool_names = agent_tools.tool_names
-    return (
-        EGRESS_TOOL_NAME in tool_names
-        and "shell" in tool_names
-        and not _shell_runs_in_a_worker(agent_tools, runtime_paths)
-    )
+    return _uses_broker(_agent_tools(config, agent_name, runtime_paths), runtime_paths, workers=False)
 
 
 def _agent_tools(config: Config, agent_name: str, runtime_paths: RuntimePaths) -> AgentTools:
     return resolve_agent_tools(config, agent_name, config_plugins(config, runtime_paths).tools)
 
 
-def _uses_broker(agent_tools: AgentTools, runtime_paths: RuntimePaths) -> bool:
+def _uses_broker(agent_tools: AgentTools, runtime_paths: RuntimePaths, *, workers: bool) -> bool:
     """Return whether the agent lists `egress_credentials` and a `shell` that can reach the broker.
 
     The default broker, without a port, has no worker-facing URL, so only a `shell` in the primary uses it.
     """
-    if not egress_broker_serves_workers(runtime_paths):
-        return _primary_shell_uses_broker(agent_tools, runtime_paths)
-    return EGRESS_TOOL_NAME in agent_tools.tool_names and "shell" in agent_tools.tool_names
+    tool_names = agent_tools.tool_names
+    if EGRESS_TOOL_NAME not in tool_names or "shell" not in tool_names:
+        return False
+    route = _ordinary_shell_route(agent_tools, runtime_paths)
+    return route is False or (workers and route is True)
 
 
-def _shell_runs_in_a_worker(agent_tools: AgentTools, runtime_paths: RuntimePaths) -> bool:
-    """Return whether the agent's shell runs in a worker."""
+def _ordinary_shell_route(agent_tools: AgentTools, runtime_paths: RuntimePaths) -> bool | None:
+    """Distinguish a worker shell, a primary shell, and one excluded by scratch mode."""
     try:
         placement = tool_placement(runtime_paths, agent_tools.tools)
-        return agent_tools.runs_in_worker("shell", placement)
+        return agent_tools.ordinary_tool_route("shell", placement)
     except WorkerBackendError:
         # An unreadable worker backend never runs the tool in the primary, so the agent stays listed and each page
         # degrades per service instead of failing.

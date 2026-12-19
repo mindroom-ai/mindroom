@@ -180,7 +180,10 @@ def _resolve_script_tools(
         allowed_set = None
     entries = tuple(
         entry
-        for entry in agent_tools.candidates(room_tools=turn_keeps_room_tools(context.execution_identity))
+        for entry in agent_tools.ordinary_candidates(
+            context.runtime_paths,
+            room_tools=turn_keeps_room_tools(context.execution_identity),
+        )
         if (metadata := tools.get(entry.name)) is not None
         and not metadata.requires_native_run
         and entry.name not in restricted

@@ -27771,6 +27771,7 @@ Worker ownership does not transfer to the new configuration, so start new workfl
    The private ingress must map each rendered name to that worker's Service, strip any routing path prefix, serve `/healthz` and all `/api/sandbox-runner/...` operations without redirects, and support streaming and disconnect cancellation.
    Use certificates trusted by the primary and restrict ingress to authorized primaries.
 2. Point the primary's kubeconfig at a dedicated scratch namespace using a renewable, noninteractive machine identity.
+   The primary must reach the Kubernetes API at startup even for local-only work, because it checks for legacy workers that mount primary state directories.
    Grant that identity namespace-scoped access to get, list, create, patch, and delete worker Deployments, get and list their Pods and ReplicaSets for inspection, and get, create, patch, and delete worker Services and per-worker Secrets.
    Do not give it cluster-wide privileges, share its identity with the pods, or configure a shared worker auth Secret or PVC.
    Runner authentication is separate from kubeconfig authentication.

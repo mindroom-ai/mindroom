@@ -86,9 +86,7 @@ class CallbackManagerTools(Toolkit):
             context = self._context()
             store = ExternalTriggerStore(context.runtime_paths)
             normalized_label = _callback_label(label)
-            # The agent's own workspace: a private agent's is its requester's, which only that requester's worker mounts.
-            workspace_root = context.agent_workspace_root(create=True)
-            shell_workspace_root = _shell_workspace_root(context, workspace_root)
+            workspace_root, shell_workspace_root = _callback_workspace_roots(context)
             token, token_hash = mint_trigger_capability()
             thread_id = context.resolved_thread_id or context.thread_id
             record = store.create_single_use_capability_record(
@@ -149,19 +147,25 @@ class CallbackManagerTools(Toolkit):
             return custom_tool_payload("callback_manager", "error", message=str(exc))
 
 
-def _shell_workspace_root(context: ToolRuntimeContext, workspace_root: Path) -> Path:
-    """Return the absolute path at which the agent's shell, in the primary or in its worker, sees its workspace."""
+def _callback_workspace_roots(context: ToolRuntimeContext) -> tuple[Path, Path]:
+    """Prepare the agent's workspace and return its paths on the primary and in the shell."""
     tools = config_plugins(context.config, context.runtime_paths).tools
     agent_tools = resolve_agent_tools(context.config, context.agent_name, tools)
-    if not agent_tools.runs_in_worker("shell", tool_placement(context.runtime_paths, tools)):
-        return workspace_root
+    route = agent_tools.ordinary_tool_route("shell", tool_placement(context.runtime_paths, tools))
+    if route is None:
+        msg = "Callback manager requires an available shell; scratch mode excludes ordinary worker shells."
+        raise ExternalTriggerContextError(msg)
+    workspace_root = context.agent_workspace_root(create=True)
+    if route is False:
+        return workspace_root, workspace_root
     # Read only for a worker shell: an unconfigured worker backend must not stop a local shell from minting.
     worker_root = worker_visible_storage_root(context.runtime_paths)
     if worker_root is None:
         # A static_runner sandbox that sees agent workspaces mounts them at MindRoom's paths, as the Kubernetes sidecar does.
-        return workspace_root
+        return workspace_root, workspace_root
     # A dedicated worker mounts each workspace at its path below the storage root, under its own storage mount.
-    return worker_root / workspace_root.relative_to(shared_storage_root(context.runtime_paths.storage_root))
+    relative = workspace_root.relative_to(shared_storage_root(context.runtime_paths.storage_root))
+    return workspace_root, worker_root / relative
 
 
 def _callback_label(label: str) -> str:

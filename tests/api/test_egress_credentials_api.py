@@ -610,6 +610,22 @@ def test_lists_only_usable_agents_that_opted_into_agent_keys(egress_portal: dict
     assert all(s["name"] in ("github", "openai") for a in response.json()["agents"] for s in a["services"])
 
 
+@pytest.mark.parametrize("scratch", [False, True], ids=["ordinary", "scratch"])
+def test_agent_keys_requires_an_available_worker_shell(egress_portal: dict[str, Any], *, scratch: bool) -> None:
+    """An excluded shell grants neither an Agent Keys listing nor a key write."""
+    portal = egress_portal
+    portal["payload"]["agents"]["personal"]["worker_tools"] = ["shell"]
+    env = {"MINDROOM_WORKER_BACKEND": "kubernetes"}
+    if scratch:
+        env["MINDROOM_KUBERNETES_SCRATCH_WORKER_URL_TEMPLATE"] = "https://workers.example.org/{worker}"
+    _restart_with_env(portal, **env)
+
+    listed = "personal" in _listed_agents(portal, "alice")
+    response = _put_key(portal, "alice", "personal", "github")
+
+    assert (listed, response.status_code) == ((False, 404) if scratch else (True, 204))
+
+
 def test_listing_reports_scope_scope_agents_and_managers(egress_portal: dict[str, Any]) -> None:
     """Every listed agent says how its keys are shared: its scope, the agents of the same store, and who manages it."""
     portal = egress_portal
