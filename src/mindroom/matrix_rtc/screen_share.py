@@ -25,7 +25,9 @@ __all__ = [
     "current_native_control",
     "current_screen_image",
     "current_screen_turn",
+    "has_screen_context",
     "native_control_action",
+    "native_control_requested",
     "parse_screen_share",
     "verified_caller_turn",
 ]
@@ -130,9 +132,13 @@ _TURN: ContextVar[_Turn | None] = ContextVar("call_screen_turn", default=None)
 
 # Set by the parent only while running settled native caller words, also during explicit v1 stills.
 verified_caller_turn: ContextVar[bool] = ContextVar("verified_caller_turn", default=False)
+_CONTROL_INVOCATION = r"mind[ ]?room[,:.]?\s+ask the agent to"
+_CONTROL_END = "end request"
+_RESERVED_CONTROL = re.compile(rf"\b(?:{_CONTROL_INVOCATION}|{_CONTROL_END})\b", re.IGNORECASE)
 _EXPLICIT_CONTROL = re.compile(
-    r"mind[ ]?room[,:.]?\s+ask the agent to\s+"
-    r"(clear annotations|(?:click|drag|annotate) [\w]+(?:[ '\u2019-][\w]+)*)[,.]?\s+end request[.!?]?",
+    rf"{_CONTROL_INVOCATION}\s+"
+    r"(clear annotations|(?:click|drag|annotate) [\w]+(?:[ '\u2019-][\w]+)*)"
+    rf"[,.]?\s+{_CONTROL_END}[.!?]?",
     re.IGNORECASE,
 )
 _COMPOUND_OR_NEGATED = re.compile(
@@ -140,6 +146,11 @@ _COMPOUND_OR_NEGATED = re.compile(
     r"click|drag|annotate|clear)\b",
     re.IGNORECASE,
 )
+
+
+def native_control_requested(text: str) -> bool:
+    """Reserve either delimiter, even when the request cannot authorize an action."""
+    return _RESERVED_CONTROL.search(text) is not None
 
 
 def native_control_action(text: str) -> str | None:
@@ -156,6 +167,11 @@ def current_native_control() -> str | None:
     """Return the caller's explicit Desktop action for the exact current delegation."""
     turn = _TURN.get()
     return turn.native_action if turn is not None and turn.current() else None
+
+
+def has_screen_context() -> bool:
+    """Include a retired observation when separating screen turns from voice-only turns."""
+    return _TURN.get() is not None
 
 
 def current_screen_turn() -> ScreenShare | None:

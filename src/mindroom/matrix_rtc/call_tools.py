@@ -72,7 +72,9 @@ from mindroom.matrix_rtc.screen_share import (
     current_native_control,
     current_screen_image,
     current_screen_turn,
+    has_screen_context,
     native_control_action,
+    native_control_requested,
     verified_caller_turn,
 )
 from mindroom.matrix_rtc.voice_agent import CallAgentResponse
@@ -933,21 +935,32 @@ async def _bind_call_desktop(
 ) -> ResponseTurnContext:
     """Keep cached tools unmodified. Even after Stop, a stale delegate must never fall back to Olm."""
     fence = screen_call.get()
+    fenced = fence is not None and fence.is_set()
     verified = verified_caller_turn.get()
-    if not verified and (not fence or not fence.is_set()):
+    reserved = verified and native_control_requested(prepared.prompt)
+    vision, desktop = prepared.live_vision, delegated_desktop.get()
+    voice_only = vision is None and desktop is None and not has_screen_context()
+    if not fenced and (not verified or (fence is not None and not reserved and voice_only)):
         stack.enter_context(tool_runtime_context(runtime))
         return prepared
-    action = native_control_action(prepared.prompt) if verified else None
+    if not fenced:
+        # Refuse Olm (including paired browser) for this turn without latching the logical call fence.
+        blocked = asyncio.Event()
+        blocked.set()
+        stack.callback(screen_call.reset, screen_call.set(blocked))
+    action = native_control_action(prepared.prompt) if reserved else None
     allowed = runtime.tool_function_filter
-    # Nested calls cannot reach ordinary Desktop, or any unrelated tool in a native action turn.
+    # Nested calls cannot reach ordinary Desktop, or any tool in a reserved helper request.
     runtime = replace(
         runtime,
         tool_function_filter=lambda fn: (
-            action is None and fn.registered_toolkit != "desktop" and (allowed is None or allowed(fn))
+            not reserved and fn.registered_toolkit != "desktop" and (allowed is None or allowed(fn))
         ),
     )
     stack.enter_context(tool_runtime_context(runtime))
-    vision = prepared.live_vision
+    if reserved and action is None:
+        empty = replace(build, spec=replace(build.spec, toolkits=()))
+        return replace(prepared, reusable_build=empty, live_vision=None)
     if action is not None:
         prepared = replace(prepared, live_vision=None)
     use_helper = (
@@ -957,7 +970,7 @@ async def _bind_call_desktop(
     )
     projected, window = await stack.enter_async_context(
         live_control_turn(
-            delegated_desktop.get() if use_helper else None,
+            desktop if use_helper else None,
             build,
             call,
             allowed=lambda fn: allowed is None or allowed(fn),

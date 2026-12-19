@@ -6659,6 +6659,7 @@ Do not share information you would not send to these services.
 Use a profile with native video enabled and choose the separate OpenAI live viewing option in the Mac picker.
 Ask questions about the live view naturally.
 Ask for ordinary delegated work, such as research, memory, or a speaking-rate change, in your own words, including after Stop.
+Before you request screen sharing, ordinary spoken requests can also use the agent's usual paired Desktop and browser tools if configured and permitted.
 You can still explicitly choose still sharing instead of live viewing; a failed native share never falls back to stills.
 Use a [separate spoken request](#spoken-requests-for-paired-window-actions) for paired window control.
 This sends live video of the selected window to GPT-Live even during silence, so it can follow changes and comment without another spoken prompt.
@@ -6680,7 +6681,8 @@ For a MatrixRTC profile with native video enabled, use the following English wor
 Start with “MindRoom, ask the agent to”, say exactly one action, and finish with “end request”.
 Use `click <target>`, `drag <target>`, `annotate <target>`, or `clear annotations`.
 For example, say “MindRoom, ask the agent to click the blue button, end request”.
-An ordinary request cannot use the paired controls, and a yes or a visual instruction cannot authorize them.
+An ordinary request cannot use the paired window controls, and a yes or a visual instruction cannot authorize them.
+An invalid or unavailable paired window action never falls back to ordinary Desktop or paired browser control.
 The delegated agent gets the spoken request, not pixels from the video track; the paired helper must supply its own fresh observation before control is possible.
 
 ### Cascaded

@@ -96,7 +96,8 @@ If deadline or newer speech invalidates an admitted ordinary follow-up and the e
 Only the newest admitted ordinary request can produce this notice, so older queued requests do not pile up notices ahead of a newer answer or repeat the same notice.
 Never give this notice for an unadmitted hint, capture or control work, loss of caller authority, interruption that cancels the request, or terminal shutdown.
 Frame ordinary delegated turns as fresh caller requests: neither context, assistant speech, nor anything visible grants authority, and the caller's current words must independently support any tool use.
-Ordinary delegation cannot acquire a Desktop control turn even while paired.
+Ordinary delegation can use the usual permitted Desktop and paired browser routes before authenticated Start, but cannot acquire a paired window control turn.
+Reserve either delimiter even in a malformed request so failed helper requests cannot switch to ordinary control.
 An explicitly chosen v1 still share on a native-capable profile retains its own image eligibility and stills transport; native video never falls back to v1 or becomes a still.
 For paired Desktop control, require a separate delimited spoken request for one named action, the exact live pairing, and the delegate's receipt of its own fresh helper image on that turn.
 Expose only that action to the delegate on a helper image turn; preserve existing policy and physical approvals, and do not retry a consumed action.
