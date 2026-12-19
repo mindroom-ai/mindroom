@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Literal
 from mindroom.agent_cli.shell_contract import SHELL_FUNCTION
 from mindroom.agent_loop.spec import UnstoredSession
 from mindroom.ai_policy import current_ai_policy_scope, rebind_ai_policy_scope
+from mindroom.config.worker_backend import auxiliary_scratch_selected
 from mindroom.llm.events import ReportedCall
 from mindroom.llm.runs import RunRequirement
 from mindroom.tool_jobs.control import job_owns_execution
@@ -526,10 +527,21 @@ def _invalid_arguments_reason(
         and "worker" not in binding.function.parameters.get("properties", {})
     ):
         catalog = binding.catalog
-        reason = named_workers_refusal(catalog.agent_name, catalog.config, catalog.runtime_paths)
+        auxiliary = auxiliary_scratch_selected(catalog.runtime_paths)
+        reason = named_workers_refusal(
+            catalog.agent_name,
+            catalog.config,
+            catalog.runtime_paths,
+            auxiliary_scratch=auxiliary,
+        )
+        fallback = (
+            "Auxiliary scratch needs a trusted local shell in a live top-level interactive Matrix reply."
+            if auxiliary
+            else "Named workers need a shell that runs in a worker."
+        )
         # A CLI call reports this as a named-worker refusal, as it does one its shell raises.
         note_call_refusal()
-        return reason or "Named workers need a shell that runs in a worker."
+        return reason or fallback
     return None
 
 
@@ -674,6 +686,24 @@ def structured_result_preview(text: str) -> str:
     return prefix[: limit - len(marker)].decode(errors="ignore") + marker
 
 
+def _prepared_authority_checkpoint(
+    binding: PreparedAgentToolBinding,
+    authorize: Callable[[], Awaitable[None]],
+) -> Callable[[], None]:
+    """Let the off-loop worker proxy recheck the exact prepared binding on its owner loop."""
+    loop = asyncio.get_running_loop()
+
+    async def check() -> None:
+        binding.catalog._check_binding(binding)
+        await authorize()
+        binding.catalog._check_binding(binding)
+
+    def reauthorize() -> None:
+        asyncio.run_coroutine_threadsafe(check(), loop).result()
+
+    return reauthorize
+
+
 async def _execute_agent_tool_call(
     binding: PreparedAgentToolBinding,
     call_id: str,
@@ -717,6 +747,8 @@ async def _execute_agent_tool_call(
                         call_id,
                         human_approved=requirement is not None and requirement.tool_execution.human_approved,
                     )
+                    if authorize is not None and binding.key == ToolKey("shell", SHELL_FUNCTION):
+                        context = replace(context, reauthorize=_prepared_authority_checkpoint(binding, authorize))
                     result = await run_tool_call(function, arguments, context, middleware=catalog.middleware)
                     if (error := result.error) is not None:
                         params = function.parameters if validation_parameters is None else validation_parameters

@@ -3439,7 +3439,7 @@ async def test_cancelled_late_backend_build_cannot_publish_after_final_shutdown(
         release_build.set()
 
         await late_manager.shut_down.wait()
-        assert workers_runtime_module._PRIMARY_WORKER_MANAGER_ENTRY is None
+        assert not workers_runtime_module._PRIMARY_WORKER_MANAGER_ENTRIES
         assert workers_runtime_module._RETIRED_PRIMARY_WORKER_MANAGER_ENTRIES == []
         assert late_manager.shutdown_calls == 1
 
@@ -3490,7 +3490,7 @@ async def test_cancelled_published_worker_lease_handoff_releases_after_final_shu
 
         workers_runtime_module.shutdown_primary_worker_manager(timeout_seconds=0.0)
         with workers_runtime_module._PRIMARY_WORKER_MANAGER_CONDITION:
-            assert workers_runtime_module._PRIMARY_WORKER_MANAGER_ENTRY is None
+            assert not workers_runtime_module._PRIMARY_WORKER_MANAGER_ENTRIES
             assert len(workers_runtime_module._RETIRED_PRIMARY_WORKER_MANAGER_ENTRIES) == 1
             assert workers_runtime_module._RETIRED_PRIMARY_WORKER_MANAGER_ENTRIES[0].active_leases == 1
 

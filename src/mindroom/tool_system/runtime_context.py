@@ -18,6 +18,7 @@ from mindroom.hooks.types import validate_event_name
 from mindroom.judgment.observation import bind_judgment_observer
 from mindroom.logging_config import get_logger
 from mindroom.message_target import MessageTarget
+from mindroom.requester_identity import canonical_human_requester_id
 from mindroom.tool_system.context_bound_streams import context_bound_async_stream
 from mindroom.tool_system.context_scope import (
     current_tool_call,
@@ -32,6 +33,7 @@ from mindroom.tool_system.worker_routing import (
     build_tool_execution_identity,
     detached_execution_identity,
 )
+from mindroom.turn_origin import TurnIntent
 from mindroom.turn_restrictions import TurnRestrictions
 
 if TYPE_CHECKING:
@@ -205,6 +207,8 @@ class ToolRuntimeContext:
     tool_calls_shown: bool = False
     # Quiet turns can send explicitly without a final reply; detached tool calls have no reply at all.
     _matrix_reply_available: bool = field(default=False, kw_only=True, repr=False, compare=False)
+    # The authenticated human from interactive ingress, never inferred from a tool's execution identity.
+    _interactive_reply_author: tuple[str, str] | None = field(default=None, kw_only=True, repr=False, compare=False)
     # Reply turn identity, and in a delegated child the turn that delegated it. Voice dispatches need no reply turn ID.
     turn_id: str | None = None
     parent_turn_id: str | None = None
@@ -236,6 +240,18 @@ class ToolRuntimeContext:
     def matrix_reply_available(self) -> bool:
         """Whether tools should leave ordinary text for the turn's normal Matrix reply."""
         return self._matrix_reply_available
+
+    @property
+    def interactive_reply(self) -> bool:
+        """Whether this is a top-level Matrix reply answering the authenticated human at ingress."""
+        return (
+            self.matrix_reply_available
+            and not self.is_delegated_child
+            and not self.silent
+            and self.automation_origin is None
+            and self._interactive_reply_author is not None
+            and self._interactive_reply_author[1] == self.requester_id
+        )
 
     def with_turn_restrictions(self, restrictions: TurnRestrictions) -> ToolRuntimeContext:
         """Add restrictions without relaxing any retained limits."""
@@ -573,6 +589,7 @@ class ToolRuntimeSupport:
             return None
         config = self.runtime.config
         plugins = config_plugins(config, self.runtime_paths)
+        origin = source_envelope.origin if source_envelope is not None else None
         return ToolRuntimeContext(
             agent_name=agent_name or self.agent_name,
             target=target,
@@ -597,6 +614,16 @@ class ToolRuntimeSupport:
             membership=self.membership,
             membership_turn_id=source_envelope.source_event_id if source_envelope is not None else None,
             source_kind=source_envelope.source_kind if source_envelope is not None else None,
+            _interactive_reply_author=(
+                (origin.transport_sender_id, origin.requester_id)
+                if origin is not None
+                and origin._human_authored
+                and origin.intent is TurnIntent.USER_MESSAGE
+                and not origin.acts_for_requester
+                and origin.requester_id == user_id
+                and canonical_human_requester_id(origin.transport_sender_id, config, self.runtime_paths) == user_id
+                else None
+            ),
             silent=source_envelope is not None and source_envelope.origin.silent,
             automation_origin=(
                 source_envelope.origin.effective_automation_origin if source_envelope is not None else None

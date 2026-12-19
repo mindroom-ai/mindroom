@@ -15,7 +15,7 @@ import re
 import secrets
 import threading
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -27,11 +27,15 @@ from mindroom.config.resolution import agent_policy
 from mindroom.config.worker_backend import (
     WorkerBackendError,
     WorkerBackendKind,
+    auxiliary_scratch_auth_token,
+    auxiliary_scratch_selected,
     scratch_workers_enabled,
     worker_backend_kind,
 )
 from mindroom.logging_config import get_logger
 from mindroom.tool_jobs.resources import current_response_resources
+from mindroom.tool_system.context_scope import get_tool_runtime_context
+from mindroom.tool_system.dedicated_threads import WORKER_PROXY_CALL_EXECUTOR
 from mindroom.tool_system.tool_function import OUTPUT_PATH_ARGUMENT, normalize_output_path_argument
 from mindroom.tool_system.worker_routing import (
     named_worker_key,
@@ -61,6 +65,7 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
     from mindroom.workers.backend import WorkerBackend
     from mindroom.workers.models import ProgressSink, ScriptResourceProfileName, WorkerHandle, WorkerSpec
@@ -71,6 +76,7 @@ __all__ = [
     "LockedWorkerSpec",
     "NamedWorkerCall",
     "NamedWorkerError",
+    "auxiliary_scratch_reply",
     "deserialize_sandbox_config",
     "ensure_named_worker",
     "named_worker_call",
@@ -99,8 +105,8 @@ _SCOPE_REFUSAL = (
 
 # Guards the fleets and the starts below; never held across a backend call, so the event loop may take it.
 _lock = threading.Lock()
-# The fleet of each reply or workflow owner that has not ended, by its owner ID.
-_fleets: dict[str, _NamedWorkerFleet] = {}
+# The fleet of each live reply or workflow owner, separated by lane across a placement change.
+_fleets: dict[tuple[str, bool], _NamedWorkerFleet] = {}
 # Explicit fleet owner and optional prelocked named-worker specs bound by a workflow caller.
 _FLEET_OWNER: ContextVar[tuple[str, Mapping[str, LockedWorkerSpec]] | None] = ContextVar(
     "named_worker_owner",
@@ -203,6 +209,7 @@ class _NamedWorkerFleet:
     prelocked: dict[str, LockedWorkerSpec] = field(default_factory=dict)
     # The runtime whose backend runs the fleet's workers, known once a call starts one.
     runtime_paths: RuntimePaths | None = None
+    auxiliary_scratch: bool = False
 
     def worker_key(self, normal_worker_key: str, name: str) -> str:
         """Return the key of the worker ``name`` beside the normal worker ``normal_worker_key``."""
@@ -258,13 +265,13 @@ class _NamedWorkerFleet:
             self.holders -= 1
             if self.holders:
                 return
-            del _fleets[self.owner_id]
+            del _fleets[self.owner_id, self.auxiliary_scratch]
             # A blocking start can outlive its cancelled caller; its last starter retires it instead.
             worker_keys = tuple(key for key in self.workers if key not in _starting)
         if worker_keys and self.runtime_paths is not None:
             # Removal waits for each pod to stop, which the reply that just ended does not wait for.
             create_background_task(
-                asyncio.to_thread(_retire_workers, self.runtime_paths, worker_keys),
+                _retire_reply_workers(self.runtime_paths, worker_keys, auxiliary_scratch=self.auxiliary_scratch),
                 name="named_worker_retire",
             )
 
@@ -281,6 +288,11 @@ class NamedWorkerCall:
     _fleet: _NamedWorkerFleet
     sandbox: WorkerSandboxConfig | None = None
     sandbox_specified: bool = False
+
+    @property
+    def auxiliary_scratch(self) -> bool:
+        """Use the same lane for dispatch as for the fleet's ownership and retirement."""
+        return self._fleet.auxiliary_scratch
 
     def worker_spec(self, normal_spec: WorkerSpec) -> WorkerSpec:
         """Return the spec of the named worker beside the normal worker ``normal_spec`` describes, as the call asks.
@@ -311,15 +323,16 @@ class NamedWorkerCall:
         return self._fleet.header(self.name, handle)
 
 
-def _owned_fleet(owner_id: str | None) -> _NamedWorkerFleet | None:
+def _owned_fleet(owner_id: str | None, *, auxiliary_scratch: bool) -> _NamedWorkerFleet | None:
     """Keep each calling owner's fleet until its execution resources and child operations settle."""
     owner = current_response_resources()
     if owner_id is None or owner is None:
         return None
     bound = _FLEET_OWNER.get()
     bound_prelocked = bound[1] if bound is not None and bound[0] == owner_id else None
+    key = (owner_id, auxiliary_scratch)
     with _lock:
-        fleet = _fleets.get(owner_id) or _NamedWorkerFleet(owner_id)
+        fleet = _fleets.get(key) or _NamedWorkerFleet(owner_id, auxiliary_scratch=auxiliary_scratch)
         if bound_prelocked:
             for name, spec in bound_prelocked.items():
                 existing = fleet.prelocked.get(name)
@@ -330,7 +343,7 @@ def _owned_fleet(owner_id: str | None) -> _NamedWorkerFleet | None:
         if retained is None:
             return None
         if retained:
-            _fleets[owner_id] = fleet
+            _fleets[key] = fleet
             fleet.holders += 1
         if bound_prelocked:
             fleet.prelocked.update(bound_prelocked)
@@ -343,23 +356,58 @@ def _agent_limit(agent_name: str | None, config: Config | None) -> int:
     return 0 if agent is None else agent.named_workers
 
 
-def named_workers_refusal(agent_name: str | None, config: Config | None, runtime_paths: RuntimePaths) -> str | None:
+def auxiliary_scratch_reply(agent_name: str | None) -> ToolRuntimeContext | None:
+    """Find the live reply capability, not merely an identity, turn ID, or workflow fleet owner."""
+    context = get_tool_runtime_context()
+    if (
+        context is not None
+        and context.agent_name == agent_name
+        and context.interactive_reply
+        and context.turn_id is not None
+        and _current_named_worker_owner() is None
+    ):
+        return context
+    return None
+
+
+def named_workers_refusal(
+    agent_name: str | None,
+    config: Config | None,
+    runtime_paths: RuntimePaths,
+    *,
+    auxiliary_scratch: bool = False,
+) -> str | None:
     """Return why ``agent_name``'s calls cannot run in named workers, or None when they can."""
     if config is None or agent_name is None or _agent_limit(agent_name, config) < 1:
         return "Named workers are off for this agent; named_workers in its config allows them."
-    if agent_policy(config, agent_name).effective_execution_scope != "user_agent":
-        return _SCOPE_REFUSAL
-    if worker_backend_kind(runtime_paths) is not WorkerBackendKind.KUBERNETES or not idle_worker_cleanup_runs(
-        runtime_paths,
-    ):
-        return (
-            "Named workers need the kubernetes worker backend and idle-worker cleanup, which the API server runs "
-            "when MINDROOM_WORKER_CLEANUP_INTERVAL_SECONDS is above 0."
-        )
-    if scratch_workers_enabled(runtime_paths) and config.resolve_agent(agent_name).tools.worker_tools != ():
+    if not auxiliary_scratch:
+        if agent_policy(config, agent_name).effective_execution_scope != "user_agent":
+            return _SCOPE_REFUSAL
+        if worker_backend_kind(runtime_paths) is not WorkerBackendKind.KUBERNETES or not idle_worker_cleanup_runs(
+            runtime_paths,
+        ):
+            return (
+                "Named workers need the kubernetes worker backend and idle-worker cleanup, which the API server runs "
+                "when MINDROOM_WORKER_CLEANUP_INTERVAL_SECONDS is above 0."
+            )
+    if (auxiliary_scratch or scratch_workers_enabled(runtime_paths)) and config.resolve_agent(
+        agent_name,
+    ).tools.worker_tools != ():
         return "Off-cluster named workers require explicit local placement (worker_tools: [])."
     if configured_named_workers_max(runtime_paths) == 0:
         return _DISABLED_REFUSAL
+    return _auxiliary_scratch_refusal(config, runtime_paths) if auxiliary_scratch else None
+
+
+def _auxiliary_scratch_refusal(config: Config, runtime_paths: RuntimePaths) -> str | None:
+    if not config.defaults.allow_shell_without_worker:
+        return "Auxiliary scratch requires an otherwise trusted local shell."
+    try:
+        auxiliary_scratch_auth_token(runtime_paths)
+    except WorkerBackendError as exc:
+        return str(exc)
+    if not idle_worker_cleanup_runs(runtime_paths, auxiliary_scratch=True):
+        return "Auxiliary scratch named shells require idle-worker cleanup to be running in the API server."
     return None
 
 
@@ -371,6 +419,18 @@ def shell_offers_named_workers(
     routed: bool,
 ) -> bool:
     """Whether a primary shell can offer explicit named placement even if it normally runs locally."""
+    if auxiliary_scratch_selected(runtime_paths):
+        return (
+            not routed
+            and auxiliary_scratch_reply(agent_name) is not None
+            and named_workers_refusal(
+                agent_name,
+                config,
+                runtime_paths,
+                auxiliary_scratch=True,
+            )
+            is None
+        )
     return (routed or scratch_workers_enabled(runtime_paths)) and named_workers_refusal(
         agent_name,
         config,
@@ -385,6 +445,7 @@ def parse_named_worker_sandbox(
     *,
     runtime_paths: RuntimePaths | None,
     named: bool = False,
+    auxiliary_scratch: bool = False,
 ) -> tuple[WorkerSandboxConfig | None, bool]:
     """Parse and validate sandbox options, raising ``NamedWorkerError`` on invalid combinations."""
     try:
@@ -392,7 +453,8 @@ def parse_named_worker_sandbox(
             sandbox,
             mount_dir,
             mount_read_only,
-            scratch_only=named and runtime_paths is not None and scratch_workers_enabled(runtime_paths),
+            scratch_only=auxiliary_scratch
+            or (named and runtime_paths is not None and scratch_workers_enabled(runtime_paths)),
             blocking_runtime_class_name=(
                 configured_sandbox_mount_blocking_runtime_class(runtime_paths) if runtime_paths is not None else None
             ),
@@ -540,6 +602,7 @@ def named_worker_call(
     config: Config | None,
     runtime_paths: RuntimePaths,
     turn_id: str | None = None,
+    auxiliary_scratch: bool = False,
 ) -> NamedWorkerCall | None:
     """Return the named worker a call's arguments ask for, or None for an ordinary shell call.
 
@@ -562,7 +625,7 @@ def named_worker_call(
             else "sandbox, mount_dir, and mount_read_only configure a named worker; set worker too."
         )
         raise NamedWorkerError(msg)
-    refusal = named_workers_refusal(agent_name, config, runtime_paths)
+    refusal = named_workers_refusal(agent_name, config, runtime_paths, auxiliary_scratch=auxiliary_scratch)
     if refusal is not None:
         raise NamedWorkerError(refusal)
     validated_name, validated_profile = validate_named_worker_options(name, resource_profile, require_name=True)
@@ -573,8 +636,9 @@ def named_worker_call(
         mount_read_only,
         runtime_paths=runtime_paths,
         named=True,
+        auxiliary_scratch=auxiliary_scratch,
     )
-    fleet = _owned_fleet(_current_named_worker_owner() or turn_id)
+    fleet = _owned_fleet(_current_named_worker_owner() or turn_id, auxiliary_scratch=auxiliary_scratch)
     if fleet is None:
         msg = (
             "A named worker belongs to a reply in a conversation, and this call runs outside one, "
@@ -672,13 +736,43 @@ def _retire_named_worker(backend: WorkerBackend, worker_key: str) -> None:
         logger.warning("named_worker_retire_failed", worker=worker_log_id(worker_key), exc_info=True)
 
 
-def _retire_workers(runtime_paths: RuntimePaths, worker_keys: tuple[str, ...]) -> None:
+async def _retire_reply_workers(
+    runtime_paths: RuntimePaths,
+    worker_keys: tuple[str, ...],
+    *,
+    auxiliary_scratch: bool,
+) -> None:
+    retire = partial(_retire_workers, runtime_paths, worker_keys, auxiliary_scratch=auxiliary_scratch)
+    if auxiliary_scratch:
+        # Neither lease acquisition nor Kubernetes deletion may make process shutdown join scratch I/O.
+        await asyncio.get_running_loop().run_in_executor(WORKER_PROXY_CALL_EXECUTOR, retire)
+    else:
+        await asyncio.to_thread(retire)
+
+
+def _retire_workers(runtime_paths: RuntimePaths, worker_keys: tuple[str, ...], *, auxiliary_scratch: bool) -> None:
     """Remove a fleet's workers together; one that fails is logged and left to the backend's cleanup."""
-    lease = lease_configured_primary_worker_manager(runtime_paths)
+    lease = (
+        lease_configured_primary_worker_manager(runtime_paths, auxiliary_scratch=True)
+        if auxiliary_scratch
+        else lease_configured_primary_worker_manager(runtime_paths)
+    )
     if lease is None:
         return
     with lease as backend:
         if backend.named_workers_max < 1:
+            return
+        if auxiliary_scratch:
+            retirements = []
+            try:
+                retirements.extend(
+                    WORKER_PROXY_CALL_EXECUTOR.submit(_retire_named_worker, backend, key) for key in worker_keys
+                )
+            finally:
+                # Keep the shared lease until all submitted deletions finish, even when the waiter is cancelled.
+                wait(retirements)
+            for retirement in retirements:
+                retirement.result()
             return
         with ThreadPoolExecutor(max_workers=len(worker_keys), thread_name_prefix="named-worker-retire") as pool:
             list(pool.map(partial(_retire_named_worker, backend), worker_keys))

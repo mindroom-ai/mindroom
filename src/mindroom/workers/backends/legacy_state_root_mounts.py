@@ -8,13 +8,14 @@ from typing import TYPE_CHECKING
 
 from mindroom.config.worker_backend import WorkerBackendError, WorkerBackendKind, worker_backend_kind
 from mindroom.logging_config import get_logger
-from mindroom.workers.backends import docker, kubernetes
+from mindroom.workers.backends import docker
 from mindroom.workers.backends._lifecycle import mark_worker_idle
 from mindroom.workers.backends.docker_config import LABEL_STORAGE_LAYOUT, LABEL_STORAGE_LAYOUT_VALUE
 from mindroom.workers.backends.kubernetes_resources import (
     ANNOTATION_TEMPLATE_HASH,
     ANNOTATION_WORKSPACE_TEMPLATE_HASH,
     LABEL_WORKER_ID,
+    standalone_resource_manager,
     with_lifecycle_transition,
 )
 
@@ -24,7 +25,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.workers.backends.kubernetes_resources import KubernetesResourceManager
 
-__all__ = ["retire_state_root_worker_mounts"]
+__all__ = ["retire_kubernetes_state_root_worker_mounts", "retire_state_root_worker_mounts"]
 
 logger = get_logger(__name__)
 
@@ -41,7 +42,7 @@ def retire_state_root_worker_mounts(runtime_paths: RuntimePaths) -> None:
     if kind is WorkerBackendKind.DOCKER:
         _remove_docker_workers_mounting_state_roots(runtime_paths)
     elif kind is WorkerBackendKind.KUBERNETES:
-        _stop_kubernetes_workers_mounting_state_roots(kubernetes.standalone_resource_manager(runtime_paths))
+        retire_kubernetes_state_root_worker_mounts(standalone_resource_manager(runtime_paths))
 
 
 def _warn_to_check_for_links(backend: WorkerBackendKind, workers: list[str]) -> None:
@@ -94,16 +95,18 @@ def _written_by_older_release(annotations: Mapping[str, str]) -> bool:
 #   this release records beside it, because an older release, including after a downgrade, wrote a template that
 #   mounted agents/<agent> and private_instances/<scope> writable.
 # Last legacy release: v2026.9.326; replacement: v2026.9.327 mounts only workspaces and records its template hash.
-# Handling: before the primary serves anything, scale every such running Deployment to zero as idle cleanup does and
-#   wait up to 60 seconds for the pods of all of them to exit, ignoring evicted and completed pod objects. Any failure
-#   fails startup after the other Deployments were attempted, so the primary restarts until none run. Scaled-down
-#   Deployments stay; ensure recreates any Deployment whose template this release did not write.
+# Handling: retire before a Kubernetes primary serves, or when building the auxiliary manager before leasing it.
+#   Attempt to scale all such running Deployments to zero and wait up to 60 seconds for their pods to exit,
+#   ignoring evicted and completed pods.
+#   A failure blocks Kubernetes primary startup or the auxiliary manager build, never Docker primary startup.
+#   Scaled-down Deployments stay; ensure recreates any Deployment whose template this release did not write.
 # Coverage: tests/test_kubernetes_worker_backend.py::test_kubernetes_startup_stops_workers_whose_template_mounts_state_roots;
+#   tests/test_kubernetes_worker_backend.py::test_auxiliary_manager_retires_legacy_mounts_and_bounds_inventory;
 #   tests/test_kubernetes_worker_backend.py::test_kubernetes_pod_wait_ignores_finished_pods;
 #   tests/test_legacy_state_root_mounts.py::test_unreachable_kubernetes_api_fails_retirement;
 #   tests/test_legacy_state_root_mounts.py::test_failed_retirement_fails_startup_before_anything_serves.
-def _stop_kubernetes_workers_mounting_state_roots(resources: KubernetesResourceManager) -> None:
-    """Stop unsafe workers, then baseline the surviving workspace-only Deployments."""
+def retire_kubernetes_state_root_worker_mounts(resources: KubernetesResourceManager) -> None:
+    """Stop unsafe workers, then baseline surviving workspace-only Deployments outside scratch mode."""
     inventory = resources.list_legacy_mount_candidates(request_timeout=_REQUEST_TIMEOUT_SECONDS)
     legacy = {
         deployment.metadata.name: deployment

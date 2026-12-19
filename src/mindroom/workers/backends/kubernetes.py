@@ -21,7 +21,12 @@ from mindroom.tool_system.worker_routing import (
     worker_id_for_key,
     worker_log_id,
 )
-from mindroom.workers.backend import effective_idle_status, filter_and_sort_worker_handles, mirrored_credential_services
+from mindroom.workers.backend import (
+    AuxiliaryWorkerTouchError,
+    effective_idle_status,
+    filter_and_sort_worker_handles,
+    mirrored_credential_services,
+)
 from mindroom.workers.backends._dedicated_worker_common import (
     ScopedWorkspaceMount,
     SharedDirectoryMount,
@@ -87,7 +92,6 @@ if TYPE_CHECKING:
 __all__ = [
     "check_kubernetes_workers_absent_for_storage_upgrade",
     "configure_kubernetes_worker_backend",
-    "standalone_resource_manager",
 ]
 
 _READY_WORKER_REVALIDATE_SECONDS = 300.0
@@ -153,23 +157,13 @@ class _ReadyWorkerCacheEntry:
     shared_directory_mounts: tuple[SharedDirectoryMount, ...]
 
 
-def standalone_resource_manager(runtime_paths: RuntimePaths) -> resources.KubernetesResourceManager:
-    """Build a resource manager for startup maintenance without constructing a worker backend."""
-    return resources.KubernetesResourceManager(
-        runtime_paths=runtime_paths,
-        config=KubernetesWorkerBackendConfig.from_runtime(runtime_paths),
-        auth_token=None,
-        storage_root=runtime_paths.storage_root,
-    )
-
-
 def check_kubernetes_workers_absent_for_storage_upgrade(
     runtime_paths: RuntimePaths,
     *,
     timeout_seconds: float,
 ) -> None:
     """Verify Kubernetes worker absence without constructing a worker backend."""
-    standalone_resource_manager(runtime_paths).check_workers_absent_for_storage_upgrade(
+    resources.standalone_resource_manager(runtime_paths).check_workers_absent_for_storage_upgrade(
         timeout_seconds=timeout_seconds,
     )
 
@@ -179,10 +173,30 @@ def configure_kubernetes_worker_backend(
     *,
     auth_token: str | None,
     storage_root: Path,
+    auxiliary_scratch: bool = False,
 ) -> ConfiguredWorkerBackend:
     """Read the Kubernetes backend's settings once: the manager they identify, the workers it owns, and its build."""
     config = KubernetesWorkerBackendConfig.from_runtime(runtime_paths)
     storage_root = storage_root.expanduser().resolve()
+
+    def build(current_launch: Callable[[], WorkerLaunchConfig]) -> _KubernetesWorkerBackend:
+        manager = _KubernetesWorkerBackend(
+            runtime_paths=runtime_paths,
+            config=config,
+            auth_token=auth_token,
+            storage_root=storage_root,
+            current_launch=current_launch,
+            maintenance_request_timeout=_NAMED_WORKER_REQUEST_TIMEOUT_SECONDS if auxiliary_scratch else None,
+        )
+        if auxiliary_scratch:
+            # This lane is never part of Docker startup; fence legacy mounts before publishing it on first use.
+            from mindroom.workers.backends.legacy_state_root_mounts import (  # noqa: PLC0415
+                retire_kubernetes_state_root_worker_mounts,
+            )
+
+            retire_kubernetes_state_root_worker_mounts(manager._resources)
+        return manager
+
     return ConfiguredWorkerBackend(
         signature=kubernetes_backend_config_signature(
             config,
@@ -191,13 +205,7 @@ def configure_kubernetes_worker_backend(
             storage_root=storage_root,
         ),
         cleanup_signature=kubernetes_backend_cleanup_signature(config, runtime_paths, storage_root=storage_root),
-        build=lambda current_launch: _KubernetesWorkerBackend(
-            runtime_paths=runtime_paths,
-            config=config,
-            auth_token=auth_token,
-            storage_root=storage_root,
-            current_launch=current_launch,
-        ),
+        build=build,
     )
 
 
@@ -270,9 +278,11 @@ class _KubernetesWorkerBackend:
         auth_token: str | None,
         storage_root: Path,
         current_launch: Callable[[], WorkerLaunchConfig],
+        maintenance_request_timeout: float | None = None,
     ) -> None:
         self.runtime_paths = runtime_paths
         self._current_launch = current_launch
+        self._maintenance_request_timeout = maintenance_request_timeout
         self.config = config
         self.auth_token = auth_token
         self.storage_root = storage_root.expanduser().resolve()
@@ -564,6 +574,8 @@ class _KubernetesWorkerBackend:
     def touch_worker(self, worker_key: str, *, now: float | None = None) -> WorkerHandle | None:
         """Refresh last-used metadata for one existing worker, never moving its last use back."""
         timestamp = time.time() if now is None else now
+        if (timeout := self._maintenance_request_timeout) is not None:
+            return self._touch_auxiliary_worker(worker_key, now=timestamp, timeout=timeout)
         with self._worker_locks.for_key(worker_key):
             cached_handle = self._touch_cached_worker(worker_key, now=timestamp)
             if cached_handle is not None:
@@ -585,6 +597,49 @@ class _KubernetesWorkerBackend:
                 now=timestamp,
                 annotations_override=annotations,
             )
+
+    def _touch_auxiliary_worker(self, worker_key: str, *, now: float, timeout: float) -> WorkerHandle | None:
+        """Refresh scratch usage within a bounded budget, or signal maintenance to retry."""
+        lock = self._worker_locks.for_key(worker_key)
+        deadline = time.monotonic() + timeout
+
+        def remaining() -> float:
+            budget = deadline - time.monotonic()
+            if budget <= 0:
+                raise TimeoutError
+            return budget
+
+        if not lock.acquire(timeout=timeout):
+            logger.warning("Auxiliary worker %s idle refresh skipped: busy", worker_log_id(worker_key))
+            msg = "Auxiliary worker idle refresh lock is busy."
+            raise AuxiliaryWorkerTouchError(msg)
+        try:
+            worker_id = self._worker_id(worker_key)
+            deployment = self._resources.read_deployment(worker_id, request_timeout=remaining())
+            if deployment is None or deployment.metadata.deletion_timestamp is not None:
+                return None
+            self._require_scratch_identity(deployment, worker_key)
+            uid = deployment.metadata.uid
+            entry = self._cached_ready_worker(worker_key, now=now)
+            if entry is not None and entry.incarnation != uid:
+                self._invalidate_ready_worker(worker_key)
+                return None
+            current = deployment.metadata.annotations or {}
+            state = resources.lifecycle_from_annotations(current, now=now)
+            lifecycle = touch_worker_lifecycle(state, now=max(now, state.last_used_at))
+            annotations = resources.usage_annotations(lifecycle)
+            patch = self._resources.patch_deployment_annotations
+            if not patch(worker_id, annotations=annotations, request_timeout=remaining(), uid=uid):
+                return None
+            if entry is not None:
+                self._store_ready_worker(replace(entry, lifecycle=lifecycle))
+            return self._handle_from_deployment(deployment, now=now, annotations_override=current | annotations)
+        except Exception as exc:
+            logger.warning("Scratch worker %s touch failed (%s)", worker_log_id(worker_key), type(exc).__name__)
+            msg = "Auxiliary worker idle refresh failed."
+            raise AuxiliaryWorkerTouchError(msg) from None
+        finally:
+            lock.release()
 
     def get_worker(self, worker_key: str, *, now: float | None = None) -> WorkerHandle | None:
         """Read one in-scope Deployment for the requested worker key."""
@@ -968,7 +1023,7 @@ class _KubernetesWorkerBackend:
         Reconciliation renders from the applied launch, so it waits until a config has been applied.
         """
         timestamp = time.time() if now is None else now
-        deployments = self._resources.list_deployments()
+        deployments = self._resources.list_deployments(request_timeout=self._maintenance_request_timeout)
         cleaned = self._cleanup_idle_deployments(deployments, now=timestamp)
         if self.config.scratch_only:
             return WorkerMaintenanceResult(cleaned=tuple(cleaned), reconciled=())

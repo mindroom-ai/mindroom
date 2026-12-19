@@ -548,7 +548,10 @@ class AgentConfig(BaseModel):
     named_workers: int = Field(
         default=0,
         ge=0,
-        description="How many named workers this agent's shell calls may have at once for one requester on the kubernetes worker backend, for an agent whose workers are per requester and agent; 0 turns them off",
+        description=(
+            "Maximum named shell workers per requester (0 disables them). "
+            "Primary Kubernetes requires user_agent worker scope; auxiliary scratch beside Docker keeps the existing scope."
+        ),
     )
 
     @property

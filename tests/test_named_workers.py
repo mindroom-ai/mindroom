@@ -990,8 +990,8 @@ def _identity() -> ToolExecutionIdentity:
     )
 
 
-def _shell(runtime_paths: RuntimePaths) -> tuple[Callable[..., Any], ResolvedWorkerTarget]:
-    """Return the routed entrypoint of the agent's shell and the worker target its calls normally reach."""
+def _worker_shell(runtime_paths: RuntimePaths) -> tuple[Toolkit, ResolvedWorkerTarget]:
+    """Build the primary Kubernetes shell toolkit and its ordinary worker target."""
     target = resolve_worker_target("user_agent", "code", _identity(), private_agent_names=frozenset())
     shell = get_tool_by_name(
         "shell",
@@ -1001,6 +1001,11 @@ def _shell(runtime_paths: RuntimePaths) -> tuple[Callable[..., Any], ResolvedWor
         runtime_config=_CONFIG,
         worker_target=target,
     )
+    return shell, target
+
+
+def _shell(runtime_paths: RuntimePaths) -> tuple[Callable[..., Any], ResolvedWorkerTarget]:
+    shell, target = _worker_shell(runtime_paths)
     return _offered_entrypoint(shell, "run_shell_command"), target
 
 
@@ -2358,6 +2363,32 @@ async def test_off_cluster_scratch_shell_is_local_unless_named(
     assert pinned_worker_kind(child_spec.worker_key) == "subagent"
     assert all((spec.resource_profile, spec.sandbox) == ("large", WorkerSandboxConfig()) for spec in backend.specs)
     assert await _retired(backend) == [first_spec.worker_key]
+
+
+@pytest.mark.asyncio
+async def test_primary_kubernetes_coerces_textual_null_shell_selectors(
+    runtime_paths: RuntimePaths,
+    backend: _FakeBackend,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unlike scratch, the native primary Kubernetes shell still accepts textual null for optional selectors."""
+    shell, target = _worker_shell(runtime_paths)
+    actor = job_actor(*toolkit_job_tools(shell, authored_name="shell").values(), name="code")
+    posts = _route_through(monkeypatch, backend)
+    script = [
+        calls(tool_call("run_shell_command", "worker", args="echo ok", worker="null")),
+        calls(tool_call("run_shell_command", "size", args="echo ok", resource_profile="null")),
+        answer("done"),
+    ]
+    model = ScriptedModel(script)
+    with tool_runtime_context(_tool_context(runtime_paths)):
+        async with execution_resources(response=True):
+            record = await run_job_turn(actor, model)
+    [definition] = model.requests[0].tools
+    assert {"worker", "resource_profile"} <= definition.parameters["properties"].keys()
+    assert [call.result for call in record.tools] == ["sandbox-result", "sandbox-result"]
+    assert len(posts) == 2
+    assert {spec.worker_key for spec in backend.specs} == {target.worker_key}
 
 
 @pytest.mark.asyncio

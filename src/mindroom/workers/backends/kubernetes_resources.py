@@ -75,6 +75,7 @@ from mindroom.workers.backends.dedicated_launch import (
 )
 from mindroom.workers.backends.kubernetes_config import (
     SCRATCH_WORKER_LABEL,
+    KubernetesWorkerBackendConfig,
     resolve_kubeconfig_paths,
     validated_kubernetes_object,
 )
@@ -102,8 +103,6 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.workers.models import WorkerLaunchConfig, WorkerStatus
 
-    from .kubernetes_config import KubernetesWorkerBackendConfig
-
 __all__ = [
     "ANNOTATION_SANDBOX_AGENT_NAME",
     "ANNOTATION_STATE_SUBPATH",
@@ -120,6 +119,7 @@ __all__ = [
     "parse_sandbox_annotation",
     "parse_state_scope_worker_key_annotation",
     "service_dns_name",
+    "standalone_resource_manager",
     "usage_annotations",
     "with_lifecycle_transition",
     "worker_auth_token",
@@ -746,6 +746,16 @@ def _plan_knowledge_storage_mounts(
     return tuple(plans)
 
 
+def standalone_resource_manager(runtime_paths: RuntimePaths) -> KubernetesResourceManager:
+    """Build a resource manager for startup maintenance without constructing a worker backend."""
+    return KubernetesResourceManager(
+        runtime_paths=runtime_paths,
+        config=KubernetesWorkerBackendConfig.from_runtime(runtime_paths),
+        auth_token=None,
+        storage_root=runtime_paths.storage_root,
+    )
+
+
 class KubernetesResourceManager:
     """Own Kubernetes API access, manifest construction, and cached cluster metadata."""
 
@@ -1033,13 +1043,14 @@ class KubernetesResourceManager:
         *,
         annotations: dict[str, str],
         request_timeout: float | None = None,
+        uid: str | None = None,
     ) -> bool:
-        """Merge selected Deployment annotations, returning false when it disappeared."""
+        """Merge annotations with an optional immutable UID check, returning false when the Deployment is gone."""
         try:
             self._apps.patch_namespaced_deployment(
                 deployment_name,
                 self.config.namespace,
-                {"metadata": {"annotations": annotations}},
+                {"metadata": {"annotations": annotations, **({"uid": uid} if uid is not None else {})}},
                 _request_timeout=request_timeout,
             )
         except self.api_exception as exc:

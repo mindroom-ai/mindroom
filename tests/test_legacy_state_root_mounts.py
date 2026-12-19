@@ -55,7 +55,7 @@ def test_startup_retires_old_workers_only_on_dedicated_backends(
     )
     monkeypatch.setattr(
         legacy_state_root_mounts,
-        "_stop_kubernetes_workers_mounting_state_roots",
+        "retire_kubernetes_state_root_worker_mounts",
         lambda _resources: calls.append("kubernetes"),
     )
 

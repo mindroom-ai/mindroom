@@ -67,6 +67,10 @@ Examples are symlinks or files planted in shared workspaces that the primary lat
 
 [Off-cluster scratch workers](../deployment/kubernetes.md#off-cluster-scratch-workers) isolate only the explicitly placed calls; a trusted primary's ordinary shell retains its existing local authority.
 An approval for fresh scratch placement cannot start a worker in ordinary mode, and a live child loses tool access if its caller no longer qualifies for scratch placement.
+Docker's auxiliary scratch shell lane binds a top-level interactive reply to one direct human Matrix author and rechecks that the author still resolves to the same requester.
+It uses a per-requester-and-agent scratch key without changing the agent's normal worker or Agent Keys scope.
+Dispatch requires a live tool grant at admission and again after worker startup.
+An exact approval for that auxiliary lane is distinct from one for exclusive Kubernetes scratch, and auxiliary runner authentication is separate from Docker's.
 Scratch launches have no primary state or credential mirror and never take a workspace mount, shared files, attachments, Agent Keys, CLI grants, or a local output path.
 The Kubernetes machine identity provisions workers but never authenticates runner requests; each runner has its own token and is reached over private certificate-verified HTTPS without redirects.
 The cluster operator owns admission, namespace and network isolation, and independent expiry, including resources left by a failed launch.

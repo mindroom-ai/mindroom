@@ -5,12 +5,25 @@ from __future__ import annotations
 from enum import StrEnum
 from typing import TYPE_CHECKING
 
-from mindroom.runtime_env_policy import KUBERNETES_WORKER_BACKEND_CONFIG_ENV_BY_KEY, WORKER_BACKEND_ENV
+from mindroom.runtime_env_policy import (
+    KUBERNETES_WORKER_BACKEND_CONFIG_ENV_BY_KEY,
+    SANDBOX_RUNTIME_ENV_BY_KEY,
+    SCRATCH_WORKER_AUTH_TOKEN_ENV,
+    SCRATCH_WORKER_BACKEND_ENV,
+    WORKER_BACKEND_ENV,
+)
 
 if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
 
-__all__ = ["WorkerBackendError", "WorkerBackendKind", "scratch_workers_enabled", "worker_backend_kind"]
+__all__ = [
+    "WorkerBackendError",
+    "WorkerBackendKind",
+    "auxiliary_scratch_auth_token",
+    "auxiliary_scratch_selected",
+    "scratch_workers_enabled",
+    "worker_backend_kind",
+]
 
 
 class WorkerBackendError(RuntimeError):
@@ -57,3 +70,29 @@ def scratch_workers_enabled(runtime_paths: RuntimePaths) -> bool:
     return bool(runtime_paths.env_value(KUBERNETES_WORKER_BACKEND_CONFIG_ENV_BY_KEY["scratch_url_template"])) and (
         worker_backend_kind(runtime_paths) is WorkerBackendKind.KUBERNETES
     )
+
+
+def auxiliary_scratch_selected(runtime_paths: RuntimePaths) -> bool:
+    """Whether the Docker primary explicitly selected the auxiliary Kubernetes shell lane."""
+    return (
+        runtime_paths.env_value(SCRATCH_WORKER_BACKEND_ENV, default="").strip().lower() == "kubernetes"
+        and not runtime_paths.env_flag(SANDBOX_RUNTIME_ENV_BY_KEY["runner_mode"])
+        and worker_backend_kind(runtime_paths) is WorkerBackendKind.DOCKER
+    )
+
+
+def auxiliary_scratch_auth_token(runtime_paths: RuntimePaths) -> str:
+    """Require the auxiliary lane's explicit scratch URL and isolated runner authentication."""
+    if not auxiliary_scratch_selected(runtime_paths):
+        msg = "Auxiliary scratch requires an explicit Kubernetes opt-in on a Docker primary."
+        raise WorkerBackendError(msg)
+    url_env = KUBERNETES_WORKER_BACKEND_CONFIG_ENV_BY_KEY["scratch_url_template"]
+    if not runtime_paths.env_value(url_env, default="").strip():
+        msg = "Auxiliary scratch requires MINDROOM_KUBERNETES_SCRATCH_WORKER_URL_TEMPLATE."
+        raise WorkerBackendError(msg)
+    token = runtime_paths.env_value(SCRATCH_WORKER_AUTH_TOKEN_ENV, default="").strip()
+    docker_token = runtime_paths.env_value(SANDBOX_RUNTIME_ENV_BY_KEY["proxy_token"], default="").strip()
+    if not token or not docker_token or token == docker_token:
+        msg = f"Auxiliary scratch requires {SCRATCH_WORKER_AUTH_TOKEN_ENV} distinct from the Docker runner token."
+        raise WorkerBackendError(msg)
+    return token

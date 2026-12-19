@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Any
 from mindroom.active_runs import pause_current_active_run
 from mindroom.agent_loop.model_loop import SendRequest
 from mindroom.background_tasks import run_coroutine_until_complete, wait_for_future_until_complete
-from mindroom.config.worker_backend import scratch_workers_enabled
+from mindroom.config.worker_backend import auxiliary_scratch_selected, scratch_workers_enabled
 from mindroom.custom_tools.job import JobTools
 from mindroom.custom_tools.subagent_parent import SubagentParentTools
 from mindroom.custom_tools.workflow_peers import WorkflowPeerTools
@@ -86,6 +86,7 @@ from mindroom.tool_system.toolkits import requires_connect
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterable, Mapping, Sequence
+    from contextlib import AbstractContextManager
 
     from mindroom.agent_loop.build import AgentBuild
     from mindroom.agent_loop.model_loop import BeforeRequestHook, LoopState
@@ -449,8 +450,9 @@ async def _admit(actor: JobActor, inner: Sequence[ToolMiddleware], call: ToolCal
         if scope is None and authority is not None and authority.job_host is not None:
             return await _admit_detached(actor, authority, inner, call, call_next, job_call)
         job_checkpoint()
-        check_current_execution_authority()
-        return await _run_here(call_next, call.arguments, unassembled=job_call is None)
+        with _inline_auxiliary_authority(call, job_call):
+            check_current_execution_authority()
+            return await _run_here(call_next, call.arguments, unassembled=job_call is None)
     mode = (
         "inline"
         if live_control
@@ -467,7 +469,7 @@ async def _admit(actor: JobActor, inner: Sequence[ToolMiddleware], call: ToolCal
         toolkit = job_call.tool.toolkit
         if (
             (call.function.registered_toolkit, call.function.name) == ("shell", "run_shell_command")
-            and scratch_workers_enabled(scope.context.runtime_paths)
+            and (scratch_workers_enabled(scope.context.runtime_paths) or _requests_auxiliary_shell(call, scope.context))
             and isinstance(toolkit, SupportsPrimaryCallPlacement)
             and not toolkit.runs_on_primary(call.function.name, call.arguments)
         ):
@@ -498,6 +500,22 @@ async def _admit(actor: JobActor, inner: Sequence[ToolMiddleware], call: ToolCal
         depth=actor.depth,
         background_after=background_after,
         service=service,
+    )
+
+
+def _inline_auxiliary_authority(call: ToolCall, exact: JobCall | None) -> AbstractContextManager[None]:
+    """Keep the native named scratch call's exact grant even when jobs are disabled."""
+    context = get_tool_runtime_context()
+    if exact is not None and context is not None and _requests_auxiliary_shell(call, context):
+        return authorized_tool_call(context.execution_identity, exact)
+    return nullcontext()
+
+
+def _requests_auxiliary_shell(call: ToolCall, context: ToolRuntimeContext) -> bool:
+    return (
+        (call.function.registered_toolkit, call.function.name) == ("shell", "run_shell_command")
+        and call.arguments.get("worker") is not None
+        and auxiliary_scratch_selected(context.runtime_paths)
     )
 
 

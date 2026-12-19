@@ -466,8 +466,16 @@ def implicit_tool_read_allowed(
     return True
 
 
-async def run_sync_tool_entrypoint(call: Callable[[], _ToolHookResult]) -> _ToolHookResult:
-    """Run one synchronous tool call off the event loop, retained by any completion owner."""
+async def run_sync_tool_entrypoint(
+    call: Callable[[], _ToolHookResult],
+    *,
+    cancellation_boundary: Callable[[], asyncio.Future[None] | None] | None = None,
+) -> _ToolHookResult:
+    """Run one synchronous tool call off the event loop, retained by any completion owner.
+
+    An explicit ``cancellation_boundary`` must prevent new owned work and return any owned work still settling.
+    Only after that future (if any) completes may the owner stop tracking the call on cancellation.
+    """
     tracker = _SYNC_TOOL_COMPLETION_TRACKER.get()
     if tracker is not None and tracker._loop is not asyncio.get_running_loop():
         # Code that runs its own event loop, as with asyncio.run, would start work its owner cannot hold.
@@ -496,6 +504,12 @@ async def run_sync_tool_entrypoint(call: Callable[[], _ToolHookResult]) -> _Tool
     except asyncio.CancelledError:
         if claim.cancel_before_start():
             task.cancel()
+        elif cancellation_boundary is not None:
+            # The call fences further owned work, and gives any work already dispatched a chance to settle.
+            if boundary := cancellation_boundary():
+                boundary.add_done_callback(lambda _: task.cancel())
+            else:
+                task.cancel()
         raise
 
 
@@ -503,6 +517,7 @@ async def run_async_entrypoint_blocking_call(
     call: Callable[[], _ToolHookResult],
     *,
     executor: Executor,
+    cancellation_boundary: Callable[[], asyncio.Future[None] | None] | None = None,
 ) -> _ToolHookResult:
     """Run one blocking call that an async entrypoint offloads to ``executor``.
 
@@ -512,7 +527,7 @@ async def run_async_entrypoint_blocking_call(
     tracker = _SYNC_TOOL_COMPLETION_TRACKER.get()
     if tracker is None or tracker.executor is None:
         return await asyncio.get_running_loop().run_in_executor(executor, copy_context().run, call)
-    return await run_sync_tool_entrypoint(call)
+    return await run_sync_tool_entrypoint(call, cancellation_boundary=cancellation_boundary)
 
 
 def _answered_failure(result: _ToolHookResult) -> bool:

@@ -30,7 +30,7 @@ from mindroom.tool_system.worker_routing import (
     private_instance_scope_root_path,
     thread_worker_key,
 )
-from mindroom.workers.backends import kubernetes, legacy_state_root_mounts
+from mindroom.workers.backends import legacy_state_root_mounts
 from mindroom.workers.backends._dedicated_worker_common import plan_scoped_workspace_mounts, stable_json_digest
 from mindroom.workers.backends.kubernetes_resources import (
     _ANNOTATION_WORKSPACE_SOURCES_HASH,
@@ -275,7 +275,7 @@ def _startup_mount_inventory(
 ) -> None:
     startup_paths = replace(paths, process_env={**paths.process_env, "MINDROOM_WORKER_BACKEND": "kubernetes"})
     monkeypatch.setattr(
-        kubernetes,
+        legacy_state_root_mounts,
         "standalone_resource_manager",
         lambda _: backend._resources,
     )

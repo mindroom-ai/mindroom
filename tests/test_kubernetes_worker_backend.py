@@ -30,6 +30,7 @@ import httpx
 import pytest
 from structlog.testing import capture_logs
 
+from mindroom.api.workers import maintain_leased_workers
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.runtime import load_config
@@ -52,7 +53,12 @@ from mindroom.script_runs.models import script_worker_key_for_run
 from mindroom.shared_directories.store import add_shared_directory_member, create_shared_directory
 from mindroom.tool_system import sandbox_proxy as sandbox_proxy_module
 from mindroom.tool_system.runtime_context import CallOutputStream, call_progress_sink_scope
-from mindroom.tool_system.worker_proxy_client import record_proxy_response_failure_for_worker
+from mindroom.tool_system.worker_proxy_client import (
+    WorkerCallCancellation,
+    WorkerProxyClientConfig,
+    execute_worker_proxy_request,
+    record_proxy_response_failure_for_worker,
+)
 from mindroom.tool_system.worker_routing import (
     ToolExecutionIdentity,
     named_worker_key,
@@ -69,7 +75,7 @@ from mindroom.tool_system.worker_routing import (
 )
 from mindroom.workers import progress as progress_module
 from mindroom.workers import worker_retirement as worker_retirement_module
-from mindroom.workers.backend import WorkerStartTimeoutError
+from mindroom.workers.backend import AuxiliaryWorkerTouchError, WorkerStartTimeoutError
 from mindroom.workers.backends import kubernetes as kubernetes_backend_module
 from mindroom.workers.backends import kubernetes_config as kubernetes_config_module
 from mindroom.workers.backends import kubernetes_resources as kubernetes_resources_module
@@ -87,6 +93,7 @@ from mindroom.workers.backends.kubernetes_resources import (
     parse_sandbox_annotation,
     worker_auth_token,
 )
+from mindroom.workers.in_flight import worker_call_in_flight
 from mindroom.workers.models import (
     LABEL_WORKER_SANDBOX,
     WorkerHandle,
@@ -98,6 +105,7 @@ from mindroom.workers.models import (
 )
 from mindroom.workers.protocol import WORKER_PROTOCOL_VERSION
 from mindroom.workers.runtime import _build_worker_launch_config, configured_primary_worker_manager_identity
+from tests.test_sandbox_proxy import _execute_request, _recording_client_class
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -1818,7 +1826,7 @@ def test_kubernetes_state_root_retirement_goes_through_the_installed_client(monk
         "spec": {"replicas": 1, "selector": {}, "template": {}},
     }
     with _installed_kubernetes_client(backend, {f"{_DEPLOYMENTS_PATH}/mindroom-worker-old": old_worker}) as server:
-        legacy_state_root_mounts._stop_kubernetes_workers_mounting_state_roots(backend._resources)
+        legacy_state_root_mounts.retire_kubernetes_state_root_worker_mounts(backend._resources)
 
     assert [(request.method, request.path) for request in server.sent] == [
         ("GET", _DEPLOYMENTS_PATH),
@@ -4373,6 +4381,49 @@ def test_kubernetes_script_worker_profile_mirrors_no_global_credentials(
     assert sync_calls == [frozenset()] * 2
 
 
+@pytest.mark.parametrize("auxiliary_scratch", [False, True], ids=["exclusive-scratch", "auxiliary-scratch"])
+def test_auxiliary_manager_retires_legacy_mounts_and_bounds_inventory(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    *,
+    auxiliary_scratch: bool,
+) -> None:
+    """Only auxiliary manager construction fences legacy mounts and sets an inventory timeout."""
+    paths = resolve_primary_runtime_paths(
+        config_path=tmp_path / "config.yaml",
+        storage_path=tmp_path / "data",
+        process_env={
+            "MINDROOM_WORKER_BACKEND": "docker" if auxiliary_scratch else "kubernetes",
+            "MINDROOM_KUBERNETES_WORKER_IMAGE": "test-image",
+            "MINDROOM_KUBERNETES_SCRATCH_WORKER_URL_TEMPLATE": "https://{worker}.scratch.example.org",
+            "KUBECONFIG": str(tmp_path / "unused-kubeconfig"),
+        },
+    )
+    retire = MagicMock()
+    monkeypatch.setattr(legacy_state_root_mounts, "retire_kubernetes_state_root_worker_mounts", retire)
+    configured = configure_kubernetes_worker_backend(
+        paths,
+        auth_token=_TEST_AUTH_TOKEN,
+        storage_root=paths.storage_root,
+        auxiliary_scratch=auxiliary_scratch,
+    )
+    retire.assert_not_called()
+    backend = configured.build(lambda: _launch(paths))
+    assert isinstance(backend, _KubernetesWorkerBackend)
+    if auxiliary_scratch:
+        retire.assert_called_once_with(backend._resources)
+    else:
+        retire.assert_not_called()
+    apps_api = _FakeAppsApi()
+    _wire_fake_apis(backend, apps_api, _FakeCoreApi())
+
+    with patch.object(apps_api, "list_namespaced_deployment", wraps=apps_api.list_namespaced_deployment) as inventory:
+        backend.maintain_workers()
+
+    inventory.assert_called_once()
+    assert inventory.call_args.kwargs["_request_timeout"] == (5.0 if auxiliary_scratch else None)
+
+
 def test_kubernetes_backend_cleanup_scales_idle_workers_to_zero() -> None:
     """Idle cleanup should scale dedicated workers to zero while keeping their metadata."""
     backend, apps_api, core_api = _backend(idle_timeout_seconds=5.0)
@@ -5982,7 +6033,8 @@ def test_kubernetes_backend_reconcile_revalidates_live_state_before_recreating(t
     _wire_fake_apis(updated_backend, apps_api, core_api)
     updated_backend.ensure_worker(_spec(_TEST_SCOPED_WORKER_KEY_A), now=85.0)
 
-    def _stale_snapshot() -> list[object]:
+    def _stale_snapshot(*, request_timeout: float | None) -> list[object]:
+        assert request_timeout is None
         return [stale_deployment]
 
     updated_backend._resources.list_deployments = _stale_snapshot
@@ -8236,7 +8288,7 @@ def test_kubernetes_startup_stops_workers_whose_template_mounts_state_roots(
         capture_logs() as logs,
         pytest.raises(WorkerBackendError, match=handles["broken"].worker_id),
     ):
-        legacy_state_root_mounts._stop_kubernetes_workers_mounting_state_roots(backend._resources)
+        legacy_state_root_mounts.retire_kubernetes_state_root_worker_mounts(backend._resources)
     inventory.assert_called_once_with(
         "chat",
         label_selector=selector,
@@ -8258,7 +8310,7 @@ def test_kubernetes_startup_stops_workers_whose_template_mounts_state_roots(
 
     # The restarted primary stops what failed and waits for every old worker's pods, including scaled-down ones.
     handles["broken"] = handles["current"]
-    legacy_state_root_mounts._stop_kubernetes_workers_mounting_state_roots(backend._resources)
+    legacy_state_root_mounts.retire_kubernetes_state_root_worker_mounts(backend._resources)
     assert len(pod_lists) == 2
     assert all(pod_lists)
 
@@ -8266,7 +8318,7 @@ def test_kubernetes_startup_stops_workers_whose_template_mounts_state_roots(
     monkeypatch.setattr(legacy_state_root_mounts, "_POD_EXIT_TIMEOUT_SECONDS", 0)
     pod_lists.clear()
     with pytest.raises(WorkerBackendError, match="did not stop"):
-        legacy_state_root_mounts._stop_kubernetes_workers_mounting_state_roots(backend._resources)
+        legacy_state_root_mounts.retire_kubernetes_state_root_worker_mounts(backend._resources)
 
 
 def _shared_directory_backend(tmp_path: Path) -> tuple[_KubernetesWorkerBackend, _FakeAppsApi, RuntimePaths]:
@@ -9240,6 +9292,149 @@ def test_kubernetes_sandbox_mounted_ready_cache_rechecks_rotated_mount_dir(tmp_p
     build_dir.symlink_to(rotated_dir)
     with pytest.raises(WorkerBackendError, match="symlink"):
         backend.ensure_worker(spec, now=16.0)
+
+
+@pytest.fixture
+def auxiliary_touch_backend(tmp_path: Path) -> tuple[_KubernetesWorkerBackend, _FakeAppsApi, WorkerHandle]:
+    """An auxiliary manager and an already-running scratch worker, with fake Kubernetes APIs."""
+    paths = resolve_primary_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "primary")
+    backend, apps, _ = _backend(runtime_paths=paths)
+    backend.config = backend._resources.config = replace(
+        backend.config,
+        scratch_url_template="https://{worker}.scratch.example.org",
+    )
+    backend._maintenance_request_timeout = kubernetes_backend_module._NAMED_WORKER_REQUEST_TIMEOUT_SECONDS
+    normal_key = "v1:default:user_agent:@alice:example.org:code"
+    spec = WorkerSpec(
+        named_worker_key(normal_key, "e" * 32),
+        state_scope_worker_key=normal_key,
+        sandbox=WorkerSandboxConfig(),
+    )
+    return backend, apps, backend.ensure_worker(spec)
+
+
+@pytest.mark.parametrize("stage", ["read-error", "patch-error", "refresh", "replacement"])
+def test_auxiliary_execute_keeps_runner_answer_through_idle_refresh(
+    auxiliary_touch_backend: tuple[_KubernetesWorkerBackend, _FakeAppsApi, WorkerHandle],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    stage: str,
+) -> None:
+    """An outage during a settled request cannot replace its result or a typed tool failure."""
+    backend, apps, handle = auxiliary_touch_backend
+    deployment = apps.deployments[handle.worker_id]
+    read, patch_annotations = apps.read_namespaced_deployment, apps.patch_namespaced_deployment
+    requests: list[tuple[str, float | None]] = []
+
+    def read_after_execute(*args: str, _request_timeout: float | None = None) -> object:
+        requests.append(("read", _request_timeout))
+        if stage == "read-error":
+            msg = "Kubernetes outage detail that must not reach logs"
+            raise RuntimeError(msg)
+        return read(*args, _request_timeout=_request_timeout)
+
+    def patch_after_execute(
+        name: str,
+        namespace: str,
+        body: dict[str, Any],
+        *,
+        _request_timeout: float | None = None,
+    ) -> object:
+        requests.append(("patch", _request_timeout))
+        if stage == "patch-error":
+            msg = "Kubernetes outage detail that must not reach logs"
+            raise RuntimeError(msg)
+        assert body["metadata"]["uid"] == handle.incarnation
+        return patch_annotations(name, namespace, body, _request_timeout=_request_timeout)
+
+    def respond(_url: str, _payload: dict[str, object]) -> object:
+        monkeypatch.setattr(apps, "read_namespaced_deployment", read_after_execute)
+        monkeypatch.setattr(apps, "patch_namespaced_deployment", patch_after_execute)
+        if stage == "replacement":
+            deployment.metadata.uid = "replacement-uid"
+        if stage == "patch-error":
+            return {"ok": False, "failure_kind": "tool", "error": "runner refused the command"}
+        return {"ok": True, "result": "runner output\n"}
+
+    expected_error = (
+        pytest.raises(RuntimeError, match=r"^runner refused the command$") if stage == "patch-error" else nullcontext()
+    )
+    with expected_error:
+        result = execute_worker_proxy_request(
+            config=WorkerProxyClientConfig(None, None, 5.0, 30, {}, False),
+            request=_execute_request("shell", "run_shell_command"),
+            credentials_manager=None,
+            worker_target=None,
+            worker_handle=handle,
+            worker_manager=backend,
+            client_factory=_recording_client_class(responder=respond),
+            cancellation=WorkerCallCancellation(separate_runner_completion=True) if stage == "patch-error" else None,
+        )
+        assert result == "runner output\n"
+    assert [method for method, _ in requests] == (
+        ["read", "patch"] if stage in {"patch-error", "refresh"} else ["read"]
+    )
+    [read_budget, *patch_budget] = [budget for _, budget in requests]
+    assert 0 < read_budget <= 5
+    if patch_budget:
+        assert 0 < patch_budget[0] < read_budget
+    refreshed = kubernetes_resources_module.lifecycle_from_annotations(deployment.metadata.annotations, now=0)
+    assert (refreshed.last_used_at > handle.last_used_at) is (stage == "refresh")
+    assert (worker_log_id(handle.worker_key) in caplog.text) is stage.endswith("error")
+    assert "Kubernetes outage detail" not in caplog.text
+
+
+def test_auxiliary_touch_does_not_join_a_busy_worker_lock(
+    auxiliary_touch_backend: tuple[_KubernetesWorkerBackend, _FakeAppsApi, WorkerHandle],
+) -> None:
+    """A stuck lifecycle operation must not delay idle refresh beyond its admission budget."""
+    backend, apps, handle = auxiliary_touch_backend
+    backend._maintenance_request_timeout = 0.05
+    apps.read_names.clear()
+    with (
+        ThreadPoolExecutor(max_workers=1) as pool,
+        backend._worker_locks.for_key(handle.worker_key),
+        pytest.raises(AuxiliaryWorkerTouchError, match="lock is busy"),
+    ):
+        pool.submit(backend.touch_worker, handle.worker_key).result(timeout=1)
+    assert not apps.read_names
+
+
+def test_auxiliary_maintenance_skips_cleanup_after_a_failed_in_flight_refresh(
+    auxiliary_touch_backend: tuple[_KubernetesWorkerBackend, _FakeAppsApi, WorkerHandle],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed activity write must not let the same maintenance pass stop a running command."""
+    backend, apps, handle = auxiliary_touch_backend
+    deployment = apps.deployments[handle.worker_id]
+    deployment.metadata.annotations[kubernetes_resources_module._ANNOTATION_LAST_USED_AT] = str(
+        handle.last_used_at - backend.config.named_worker_idle_timeout_seconds - 1,
+    )
+    patch = apps.patch_namespaced_deployment
+
+    def fail_keepalive(
+        name: str,
+        namespace: str,
+        body: dict[str, object],
+        *,
+        _request_timeout: float | None = None,
+    ) -> object:
+        if _request_timeout is not None:
+            msg = "private cluster detail"
+            raise RuntimeError(msg)
+        return patch(name, namespace, body)
+
+    monkeypatch.setattr(apps, "patch_namespaced_deployment", fail_keepalive)
+    deferred: AuxiliaryWorkerTouchError | None = None
+    with worker_call_in_flight(backend, handle.worker_key):
+        try:
+            maintain_leased_workers(backend, touch_live_workers=lambda _: None, held_worker_keys=frozenset())
+        except AuxiliaryWorkerTouchError as exc:
+            deferred = exc
+    assert deployment.spec.replicas == 1
+    assert deferred is not None
+    assert str(deferred) == "Auxiliary worker idle refresh failed."
+    assert deferred.__suppress_context__
 
 
 def test_off_cluster_scratch_launch_has_no_primary_storage(tmp_path: Path) -> None:

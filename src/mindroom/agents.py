@@ -39,7 +39,12 @@ from mindroom.approval.tool_approval import (
 from mindroom.config.judgment_resolution import participation
 from mindroom.config.models import EffectiveToolConfig
 from mindroom.config.resolution import memory_backend
-from mindroom.config.worker_backend import WorkerBackendKind, scratch_workers_enabled, worker_backend_kind
+from mindroom.config.worker_backend import (
+    WorkerBackendKind,
+    auxiliary_scratch_selected,
+    scratch_workers_enabled,
+    worker_backend_kind,
+)
 from mindroom.custom_tools.attachments import AttachmentTools
 from mindroom.custom_tools.code_mode import code_mode_callable
 from mindroom.custom_tools.computer_announcement import computer_announcement_middleware
@@ -2766,7 +2771,11 @@ def create_agent(
             ),
             runtime_context=_get_mind_runtime_context(agent_name, config, runtime_paths),
             # Minimal Bash has no `worker` argument, so its prompt names the CLI command where the shell offers one.
-            named_worker_mode=("scratch" if scratch_workers_enabled(runtime_paths) else "workspace")
+            named_worker_mode=(
+                "scratch"
+                if scratch_workers_enabled(runtime_paths) or auxiliary_scratch_selected(runtime_paths)
+                else "workspace"
+            )
             if tool_assembly.named_workers
             else None,
             minimal_instructions=tuple(agent_config.minimal_instructions) if persona is None else (),
@@ -2782,23 +2791,27 @@ def create_agent(
         display_name=agent_config.display_name,
         tool_count=sum(entry.toolkit is not None for entry in tool_assembly.entries),
     )
-    # The agent's calls can run as jobs whenever the instance runs them, granted as the agent is now.
+    # Named scratch also uses these exact grants in a reply when background jobs are disabled.
+    jobs_enabled = background_tool_jobs_enabled(config, runtime_paths)
     tool_jobs = (
         JobActor(
             name=agent_name,
             team=False,
             depth=delegation_depth,
             tools=assembled_job_tools(tool_assembly.job_sources(), authority_snapshot(config, agent_name)),
-            inline_only=execution_identity is not None
-            and execution_identity.channel == "headless"
-            and (
-                inline_tools
-                or agent_mode == "minimal"
-                or narrowed_tools is not None
-                or tool_function_filter is not None
+            inline_only=not jobs_enabled
+            or (
+                execution_identity is not None
+                and execution_identity.channel == "headless"
+                and (
+                    inline_tools
+                    or agent_mode == "minimal"
+                    or narrowed_tools is not None
+                    or tool_function_filter is not None
+                )
             ),
         )
-        if background_tool_jobs_enabled(config, runtime_paths)
+        if jobs_enabled or (tool_assembly.named_workers and auxiliary_scratch_selected(runtime_paths))
         else None
     )
     # A minimal CLI scheduler may not be materialized yet. Neither CLI route adds scheduling targets.

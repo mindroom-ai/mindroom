@@ -609,8 +609,12 @@ async def test_both_maintenance_paths_keep_ssh_workers_after_failed_reload(
 
     monkeypatch.setattr(workers_api, "maintain_workers", maintain)
     for module in (workers_api, api_main):
-        monkeypatch.setattr(module, "lease_configured_primary_worker_manager", lambda _paths: nullcontext(manager))
-    monkeypatch.setattr(api_main, "worker_cleanup_interval_seconds", lambda _paths: 0.01)
+        monkeypatch.setattr(
+            module,
+            "lease_configured_primary_worker_manager",
+            lambda _paths, **_kwargs: nullcontext(manager),
+        )
+    monkeypatch.setattr(api_main, "worker_cleanup_interval_seconds", lambda _paths, **_kwargs: 0.01)
 
     await asyncio.wait_for(
         api_main._worker_cleanup_loop(stop_event, api_app, touch_live_workers=lambda _manager: None),

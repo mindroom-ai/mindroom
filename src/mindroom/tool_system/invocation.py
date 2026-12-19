@@ -106,6 +106,8 @@ class ToolCallContext:
     tool_output_reader: ToolOutputReader | None = None
     # A person's grant to execute this call (including a matching timed grant), not approval by policy alone.
     human_approved: bool = False
+    # A prepared dispatch can recheck its exact call on the owning loop after a blocking worker start.
+    reauthorize: Callable[[], None] | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
