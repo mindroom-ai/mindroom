@@ -125,7 +125,8 @@ _WORKFLOW_READ = "workflow_read"
 _WORKFLOW_WRITE = "workflow_write"
 _WORKFLOW_WRITE_DESCRIPTION = """\
 Run durable Python with `start` using one of `source`, `path`, or saved `name` (optional `resource_profile`, `max_cost_usd`). Use `resume` (optional `source`/`path`/`rerun`), `cancel`, or `save` by `run_id`.
-In the run's conversation, `steer` sends `message` to its inbox, and `amend` queues a full replacement `source` or `path` with `reason`, keeping past calls. Check `workflow_read(action="get")` for the decision.
+Same conversation: `steer` sends an advisory `message` to `inbox()`; `amend` queues full `source` or `path` with `reason` for future steps.
+Read source with `workflow_read(action="get", run_id=run_id, include_source=True)` and check `amendments` (`queued` isn't applied).
 
     from mindroom.workflow import agent, parallel, shell
     def main(args):
@@ -136,9 +137,43 @@ In the run's conversation, `steer` sends `message` to its inbox, and `amend` que
 
 agent(task, agent_name=...) runs a fresh agent. shell(cmd) -> .ok, .exit_code, .output. MindRoom calls main(args). Return text or JSON. Write through shell/tool/agent so replay keeps their results. Check indeterminate effects before rerunning.
 Managed root starts/resumes return jobs by default. A positive background_after bounds the wait. Nested calls and live controls stay inline; omit background_after. Headless jobs end when the send ends; wait or collect before answering.
-Call workflow_read(action="help") for the SDK, saved workflows, and available agents and models.
+Call workflow_read(action="help") for the SDK, a live amendment example, saved workflows, and available agents and models.
 """
 _WORKFLOW_SDK_GUIDE = """\
+Change a running workflow
+
+Only the original requester can control a root run through the owning agent's own Matrix bot in the same room and thread, with current direct workflow access and normal approvals.
+Both controls return inline; omit `background_after`.
+- To advise the script, call `workflow_write(action="steer", run_id=run_id, message="Prioritize latency")`.
+  This delivers owner mail without interrupting the script, which must read `inbox()` to act on it.
+- To change future steps, fetch the current `source` with `workflow_read(action="get", run_id=run_id, include_source=True)`.
+  Pass the complete replacement with `workflow_write(action="amend", run_id=run_id, source=replacement_source, reason="Benchmark before review")`, or give a workspace `path` instead of `source`.
+  Keep completed and in-flight SDK calls identical, including their arguments, order, and parallel groups.
+  No hook or checkpoint is needed: validation starts before a new top-level durable call or successful return from `main`, without interrupting active calls, groups, or nested workflows.
+  A pending peer or human wait can delay that boundary indefinitely.
+  Recorded SDK effects aren't repeated and the budget isn't reset; direct Python side effects aren't protected.
+  A `queued` receipt isn't acceptance; poll `workflow_read(action="get", run_id=run_id)` for the proposal ID in `amendments` to see `applied`, `rejected` (the original keeps running), or `overtaken`.
+
+Before (tests are running, review has not started):
+```python
+from mindroom.workflow import agent, shell
+def main(args):
+    tests = shell("python -m pytest").output
+    return {"tests": tests, "review": agent("Review the current change.")}
+```
+
+After (submit the whole script):
+```python
+from mindroom.workflow import agent, parallel, shell
+def main(args):
+    tests = shell("python -m pytest").output
+    checks = parallel([
+        lambda: shell("python -m timeit 'sum(range(100000))'").output,
+        lambda: agent("As a performance expert, identify likely bottlenecks in the current change."),
+    ])
+    return {"tests": tests, "checks": checks, "review": agent("Review the current change.")}
+```
+
 Advanced workflow reference
 
 - Fresh copies from agent(task, ...) do not inherit the conversation. Supply context in task. system_prompt replaces the role; tools/skills/knowledge narrow access (require system_prompt). A saved subagents/<profile>.md provides persona options. timeout is seconds; worker/sandbox options match run_subagent. spawn(name, **agent_opts) creates a conversation; use sequential s.ask(message, *, schema=None, timeout=None). Use separate sessions for concurrent asks.
