@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Literal
 from mindroom.agent_cli.shell_contract import SHELL_FUNCTION
 from mindroom.agent_loop.spec import UnstoredSession
 from mindroom.ai_policy import current_ai_policy_scope, rebind_ai_policy_scope
+from mindroom.config.worker_backend import auxiliary_scratch_selected
 from mindroom.llm.events import ReportedCall
 from mindroom.llm.runs import RunRequirement
 from mindroom.tool_jobs.control import job_owns_execution
@@ -526,10 +527,21 @@ def _invalid_arguments_reason(
         and "worker" not in binding.function.parameters.get("properties", {})
     ):
         catalog = binding.catalog
-        reason = named_workers_refusal(catalog.agent_name, catalog.config, catalog.runtime_paths)
+        auxiliary = auxiliary_scratch_selected(catalog.runtime_paths)
+        reason = named_workers_refusal(
+            catalog.agent_name,
+            catalog.config,
+            catalog.runtime_paths,
+            auxiliary_scratch=auxiliary,
+        )
+        fallback = (
+            "Auxiliary scratch needs a trusted local shell in a live top-level interactive Matrix reply."
+            if auxiliary
+            else "Named workers need a shell that runs in a worker."
+        )
         # A CLI call reports this as a named-worker refusal, as it does one its shell raises.
         note_call_refusal()
-        return reason or "Named workers need a shell that runs in a worker."
+        return reason or fallback
     return None
 
 

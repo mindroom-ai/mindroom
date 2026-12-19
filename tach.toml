@@ -3711,7 +3711,6 @@ depends_on = [
     "mindroom.api.usage_export",
     "mindroom.http_validation",
     "mindroom.api.workers",
-    "mindroom.config.worker_backend",
     "mindroom.constants",
     "mindroom.matrix.decrypt_failure",
     "mindroom.orchestration.runtime",
@@ -3723,6 +3722,7 @@ depends_on = [
     "mindroom.personal_agents",
     "mindroom.runtime_env_policy",
     "mindroom.runtime_state",
+    "mindroom.tool_system.dedicated_threads",
     "mindroom.workers.runtime",
     "mindroom.embeddings.health_state",
 ]
@@ -4004,6 +4004,7 @@ visibility = ["mindroom.api.sandbox_runner"]
 path = "mindroom.tool_system.dedicated_threads"
 depends_on = []
 visibility = [
+    "mindroom.api.main",
     "mindroom.api.sandbox_runner",
     "mindroom.tool_jobs.execution",
     "mindroom.tool_system.agent_tool_calls",
@@ -16591,6 +16592,7 @@ visibility = ["mindroom.knowledge.collections", "mindroom.knowledge.index_reader
 path = "mindroom.tool_system.agent_tool_calls"
 depends_on = [
     "mindroom.ai_policy",
+    "mindroom.config.worker_backend",
     "mindroom.agent_cli.shell_contract",
     "mindroom.agent_loop",
     "mindroom.tool_jobs.control",

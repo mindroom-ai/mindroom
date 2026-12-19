@@ -1865,16 +1865,19 @@ agents:
 | `created_agents_per_owner` | int, >= 0 | `0` | How many agents each person may create through this agent with `agent_manager_write(action="create", ...)`; `0` turns agent creation off. It applies to this agent only and is not inherited from `defaults`. See [Created Agents and Self-Updates](https://docs.mindroom.chat/personal-agents/#created-agents-and-self-updates) |
 | `show_tool_calls` | bool | `null` | Show tool-call markers and trace metadata in Matrix messages; see [Tool Calls During Streaming](https://docs.mindroom.chat/streaming/#tool-calls-during-streaming) |
 | `show_reasoning` | bool | `null` | Show the model's reasoning on streamed replies to everyone in the room; see [Reasoning](https://docs.mindroom.chat/streaming/#reasoning) |
-| `worker_tools` | list | `null` | Tools to run in an isolated worker instead of the primary process; `[]` runs everything in the primary process. When unset here and in `defaults`, the deployment's [execution mode](https://docs.mindroom.chat/deployment/sandbox-proxy/#execution-modes) decides. See [Worker Routing](https://docs.mindroom.chat/deployment/sandbox-proxy/#worker-routing) |
+| `worker_tools` | list | `null` | Select which tools ordinarily run in an isolated worker instead of the primary process (`[]` keeps ordinary calls local); unset here and in `defaults` uses the deployment's [execution mode](https://docs.mindroom.chat/deployment/sandbox-proxy/#execution-modes) |
 | `worker_scope` | string | `null` | How worker runtimes are shared: `shared` (one per agent), `user` (one per user, across agents), or `user_agent` (one per user and agent). Not allowed together with `private`. See [Worker scopes](https://docs.mindroom.chat/deployment/sandbox-proxy/#worker-scopes) |
 | `file_access` | string | `null` | `workspace` limits path-taking tools such as `filesystem`, `attachments`, and `matrix_message` to the agent workspace and its attachments, and lets `filesystem` also use the agent's [shared directories](https://docs.mindroom.chat/tools/execution-and-coding/#shared_directories); `unrestricted` allows any path the tool's process can reach. `shell` and other code-execution tools are never confined; isolate them with `worker_tools`. See [File access](https://docs.mindroom.chat/architecture/security-posture/#file-access) |
 | `terminals` | string | `none` | What people in the agent's rooms may do with its [terminals](https://docs.mindroom.chat/tools/execution-and-coding/#terminal): `none` shows them nothing, `watch` lets them watch, and `type` also lets people who may post open, close, and type in them where the agent's shell runs in a worker that mounts its workspace, and lets them only watch in a worker that does not. It applies to this agent only and is not inherited from `defaults`; the agent's own use of the `terminal` toolkit does not depend on it |
 | `allow_self_config` | bool | `null` | Give the agent a tool to read and change its own entry under `agents:`; see [`self_config`](https://docs.mindroom.chat/tools/agent-orchestration/#self_config) |
 | `delegate_to` | list | `[]` | Agents this agent may run as subagents, including itself only when listed; see [Agent Delegation](https://docs.mindroom.chat/tools/agent-orchestration/#agent-delegation) |
 | `dedicated_subagent_workers` | bool | `false` | Let this agent run a subagent in a worker of its own on the Docker or Kubernetes worker backend; see [Dedicated workers](https://docs.mindroom.chat/tools/agent-orchestration/#dedicated-workers) |
-| `named_workers` | int, >= 0 | `0` | How many [named workers](https://docs.mindroom.chat/tools/execution-and-coding/#named-workers) this agent's shell commands may have at once for one requester on the Kubernetes worker backend; the agent's workers must be per requester and agent (`worker_scope: user_agent`, or `private.per: user_agent`); `0` turns named workers off |
+| `named_workers` | int, >= 0 | `0` | Maximum [named shell workers](https://docs.mindroom.chat/tools/execution-and-coding/#named-workers) per requester; `0` disables named workers |
 | `thread_workers` | bool | `false` | Opt in to [per-thread compute](https://docs.mindroom.chat/deployment/sandbox-proxy/#thread-workers) on dedicated backends without changing workspace or credential scope. |
 | `thread_exports` | bool or object | `null` | Keep YAML exports of the agent's threads under `<workspace>/thread_exports/`; `true` uses the defaults. See [Thread Exports](https://docs.mindroom.chat/thread-exports/#thread-exports) |
+
+Primary Kubernetes requires `worker_scope: user_agent` or `private.per: user_agent` for named shell workers.
+[Auxiliary scratch beside Docker](https://docs.mindroom.chat/deployment/kubernetes/#explicit-scratch-shells-beside-a-docker-primary) keeps the agent's existing worker and Agent Keys scopes and requires an explicitly trusted local shell.
 
 The model-call limit counts requests at start, including requests that fail or are interrupted. It spans retries of empty replies, model switches, and approval resumes of the same turn. Provider-level retries and fallbacks, requests to compact history, and requests made by subagents do not spend the caller's limit. Each subagent applies its own configured limit.
 
@@ -13103,7 +13106,7 @@ In this mode, use `service=True` only for local commands; a named scratch call c
 On the Kubernetes worker backend, an agent's shell commands can run in extra workers that the agent names, so one reply runs several isolated environments side by side, such as end-to-end test stacks that listen on the same ports, or the shards of a test suite or a build.
 Set [`named_workers`](https://docs.mindroom.chat/configuration/agents/#configuration-options) on the agent to the most named workers it may have at once for one requester; MindRoom then offers `worker`, `resource_profile`, `sandbox`, `mount_dir`, and `mount_read_only` in its `run_shell_command`.
 When Kubernetes is the primary backend, the agent's workers must be per requester and agent: set `worker_scope: user_agent`, or make it a [private agent](https://docs.mindroom.chat/configuration/agents/#private-instances) with `private.per: user_agent`.
-The runtime must also run idle-worker cleanup, as for [dedicated subagent workers](https://docs.mindroom.chat/tools/agent-orchestration/#dedicated-workers).
+When Kubernetes is the primary backend, the runtime must also enable idle-worker cleanup, as for [dedicated subagent workers](https://docs.mindroom.chat/tools/agent-orchestration/#dedicated-workers).
 
 ```yaml
 agents:
@@ -13158,6 +13161,7 @@ Errors:
 - `Named workers are off for this agent; named_workers in its config allows them.` - set `named_workers` on the agent.
 - `Named workers need an agent whose workers are per requester and agent: worker_scope: user_agent, or private.per: user_agent.` - set one of the two on the agent.
 - `Named workers need the kubernetes worker backend and idle-worker cleanup, which the API server runs when MINDROOM_WORKER_CLEANUP_INTERVAL_SECONDS is above 0.` - use the Kubernetes worker backend, run the API server, and set the cleanup interval.
+- `Auxiliary scratch named shells require idle-worker cleanup to be running in the API server.` - run the Docker primary with the API server enabled and [auxiliary scratch selected](https://docs.mindroom.chat/deployment/kubernetes/#explicit-scratch-shells-beside-a-docker-primary).
 - `Cannot start worker '<name>': this agent already has <n> of the <n> named workers it may have for you.` - run the command in a worker this reply started, wait until an idle one is removed, or raise `named_workers`.
 - `Cannot start worker '<name>': this deployment already has its limit of <n> named workers.` - try again later, or raise `MINDROOM_KUBERNETES_NAMED_WORKERS_MAX`.
 - `Worker '<name>' was started with resource_profile <profile> in this reply; omit resource_profile, or name another worker.` - a name keeps the size its first call gave it.
@@ -20800,7 +20804,8 @@ Examples are symlinks or files planted in shared workspaces that the primary lat
 
 [Off-cluster scratch workers](https://docs.mindroom.chat/deployment/kubernetes/#off-cluster-scratch-workers) isolate only the explicitly placed calls; a trusted primary's ordinary shell retains its existing local authority.
 An approval for fresh scratch placement cannot start a worker in ordinary mode, and a live child loses tool access if its caller no longer qualifies for scratch placement.
-Docker's auxiliary scratch shell lane requires an authenticated top-level interactive reply and uses a per-requester-and-agent scratch key without changing the agent's normal worker or Agent Keys scope.
+Docker's auxiliary scratch shell lane requires a verified human author in a top-level interactive reply and uses a per-requester-and-agent scratch key without changing the agent's normal worker or Agent Keys scope.
+Dispatch requires a live tool grant at admission and again after worker startup.
 An exact approval for that auxiliary lane is distinct from one for exclusive Kubernetes scratch, and auxiliary runner authentication is separate from Docker's.
 Scratch launches have no primary state or credential mirror and never take a workspace mount, shared files, attachments, Agent Keys, CLI grants, or a local output path.
 The Kubernetes machine identity provisions workers but never authenticates runner requests; each runner has its own token and is reached over private certificate-verified HTTPS without redirects.
@@ -27834,7 +27839,8 @@ Scratch includes no files from the primary and can be lost when the pod restarts
 
 Keep `MINDROOM_WORKER_BACKEND=docker` and the primary's existing Docker runner authentication and tool placement.
 Set `MINDROOM_SCRATCH_WORKER_BACKEND=kubernetes` (unset by default), `MINDROOM_KUBERNETES_SCRATCH_WORKER_URL_TEMPLATE`, and `MINDROOM_SCRATCH_WORKER_AUTH_TOKEN` to a separate runner secret that is not the Docker runner token.
-Use the scratch namespace, private HTTPS route, Kubernetes identity, image, idle cleanup, and cluster-side expiry described above.
+Use the scratch namespace, private HTTPS route, Kubernetes identity, image, and cluster-side expiry described above.
+Run the API server to clean up auxiliary scratch every 30 seconds, even when `MINDROOM_WORKER_CLEANUP_INTERVAL_SECONDS` is unset, without enabling Docker idle-worker cleanup.
 The agent needs `defaults.allow_shell_without_worker: true`, explicit `worker_tools: []` and positive `named_workers`; keep its existing `worker_scope` and Agent Keys settings.
 In an interactive top-level Matrix reply, explicitly name a [shell worker](https://docs.mindroom.chat/tools/execution-and-coding/#named-workers) to use empty Kubernetes scratch for that reply; omitting `worker` or passing null keeps the ordinary local shell.
 This opt-in does not give subagents, workflows, scripts, or detached calls a scratch route, and a failed remote call never falls back to local execution or Docker.

@@ -181,6 +181,7 @@ def configure_kubernetes_worker_backend(
             auth_token=auth_token,
             storage_root=storage_root,
             current_launch=current_launch,
+            maintenance_request_timeout=_NAMED_WORKER_REQUEST_TIMEOUT_SECONDS if auxiliary_scratch else None,
         )
         if auxiliary_scratch:
             # This lane is never part of Docker startup; fence legacy mounts before publishing it on first use.
@@ -272,9 +273,11 @@ class _KubernetesWorkerBackend:
         auth_token: str | None,
         storage_root: Path,
         current_launch: Callable[[], WorkerLaunchConfig],
+        maintenance_request_timeout: float | None = None,
     ) -> None:
         self.runtime_paths = runtime_paths
         self._current_launch = current_launch
+        self._maintenance_request_timeout = maintenance_request_timeout
         self.config = config
         self.auth_token = auth_token
         self.storage_root = storage_root.expanduser().resolve()
@@ -970,7 +973,7 @@ class _KubernetesWorkerBackend:
         Reconciliation renders from the applied launch, so it waits until a config has been applied.
         """
         timestamp = time.time() if now is None else now
-        deployments = self._resources.list_deployments()
+        deployments = self._resources.list_deployments(request_timeout=self._maintenance_request_timeout)
         cleaned = self._cleanup_idle_deployments(deployments, now=timestamp)
         if self.config.scratch_only:
             return WorkerMaintenanceResult(cleaned=tuple(cleaned), reconciled=())

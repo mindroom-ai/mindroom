@@ -817,31 +817,33 @@ class AgentApprovalExecution:
             telemetry.model_name = model.model_name
             telemetry.observe(persisted)
         owner_effects = await resume_owner_run(persisted)
-        build = await asyncio.to_thread(
-            create_agent,
-            continuation.entity_name,
-            config,
-            self.runtime_paths,
-            execution_identity,
-            model=model,
-            knowledge=knowledge,
-            # The turn's capture, so the rebuilt tools and the tool hooks around them come from one generation.
-            plugins=tool_context.plugins,
-            refresh_scheduler=self.refresh_scheduler(),
-            supports_native_tool_approval=True,
-            tool_function_filter=tool_context.tool_function_filter,
-            required_tool_names=required_tool_names,
-            owner_tool_offers=(START_GOAL_TOOL_OFFER,)
-            if goal_start_invocation is not None
-            else owner_effects.owner_tool_offers,
-            agent_mode="minimal" if minimal else "standard",
-            delegation_depth=delegation_depth,
-            delegation_executor=DelegationExecutor(
-                run_child=run_delegated_child_response,
-                run_direct_child=run_delegated_child_response,
-                build_job=delegation_call_job,
-            ),
-        )
+        # Tool assembly reads live reply capabilities, including the shell's named-worker schema.
+        with tool_runtime_context(tool_context):
+            build = await asyncio.to_thread(
+                create_agent,
+                continuation.entity_name,
+                config,
+                self.runtime_paths,
+                execution_identity,
+                model=model,
+                knowledge=knowledge,
+                # The turn's capture, so the rebuilt tools and the tool hooks around them come from one generation.
+                plugins=tool_context.plugins,
+                refresh_scheduler=self.refresh_scheduler(),
+                supports_native_tool_approval=True,
+                tool_function_filter=tool_context.tool_function_filter,
+                required_tool_names=required_tool_names,
+                owner_tool_offers=(START_GOAL_TOOL_OFFER,)
+                if goal_start_invocation is not None
+                else owner_effects.owner_tool_offers,
+                agent_mode="minimal" if minimal else "standard",
+                delegation_depth=delegation_depth,
+                delegation_executor=DelegationExecutor(
+                    run_child=run_delegated_child_response,
+                    run_direct_child=run_delegated_child_response,
+                    build_job=delegation_call_job,
+                ),
+            )
         scope_context = ScopeSessionContext(
             scope=HistoryScope(kind="agent", scope_id=continuation.entity_name),
             storage=store,

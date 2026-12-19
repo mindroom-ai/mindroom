@@ -4363,6 +4363,43 @@ def test_kubernetes_script_worker_profile_mirrors_no_global_credentials(
     assert sync_calls == [frozenset()] * 2
 
 
+@pytest.mark.parametrize("auxiliary_scratch", [False, True], ids=["exclusive-scratch", "auxiliary-scratch"])
+def test_only_auxiliary_maintenance_bounds_the_kubernetes_list_request(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    *,
+    auxiliary_scratch: bool,
+) -> None:
+    """The scratch placement shared by both modes does not change the exclusive backend's timeouts."""
+    paths = resolve_primary_runtime_paths(
+        config_path=tmp_path / "config.yaml",
+        storage_path=tmp_path / "data",
+        process_env={
+            "MINDROOM_WORKER_BACKEND": "docker" if auxiliary_scratch else "kubernetes",
+            "MINDROOM_KUBERNETES_WORKER_IMAGE": "test-image",
+            "MINDROOM_KUBERNETES_SCRATCH_WORKER_URL_TEMPLATE": "https://{worker}.scratch.example.org",
+            "KUBECONFIG": str(tmp_path / "unused-kubeconfig"),
+        },
+    )
+    monkeypatch.setattr(legacy_state_root_mounts, "retire_kubernetes_state_root_worker_mounts", lambda _resources: None)
+    configured = configure_kubernetes_worker_backend(
+        paths,
+        auth_token=_TEST_AUTH_TOKEN,
+        storage_root=paths.storage_root,
+        auxiliary_scratch=auxiliary_scratch,
+    )
+    backend = configured.build(lambda: _launch(paths))
+    assert isinstance(backend, _KubernetesWorkerBackend)
+    apps_api = _FakeAppsApi()
+    _wire_fake_apis(backend, apps_api, _FakeCoreApi())
+
+    with patch.object(apps_api, "list_namespaced_deployment", wraps=apps_api.list_namespaced_deployment) as inventory:
+        backend.maintain_workers()
+
+    inventory.assert_called_once()
+    assert inventory.call_args.kwargs["_request_timeout"] == (5.0 if auxiliary_scratch else None)
+
+
 def test_kubernetes_backend_cleanup_scales_idle_workers_to_zero() -> None:
     """Idle cleanup should scale dedicated workers to zero while keeping their metadata."""
     backend, apps_api, core_api = _backend(idle_timeout_seconds=5.0)
@@ -5972,7 +6009,8 @@ def test_kubernetes_backend_reconcile_revalidates_live_state_before_recreating(t
     _wire_fake_apis(updated_backend, apps_api, core_api)
     updated_backend.ensure_worker(_spec(_TEST_SCOPED_WORKER_KEY_A), now=85.0)
 
-    def _stale_snapshot() -> list[object]:
+    def _stale_snapshot(*, request_timeout: float | None) -> list[object]:
+        assert request_timeout is None
         return [stale_deployment]
 
     updated_backend._resources.list_deployments = _stale_snapshot

@@ -8,6 +8,7 @@ import logging
 import math
 import threading
 import time
+from collections import Counter
 from contextlib import contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
@@ -62,8 +63,8 @@ logger = logging.getLogger(__name__)
 _DEFAULT_PRIMARY_WORKER_SHUTDOWN_TIMEOUT_SECONDS = 5.0
 _WORKER_CLEANUP_INTERVAL_ENV = "MINDROOM_WORKER_CLEANUP_INTERVAL_SECONDS"
 _IDLE_WORKER_CLEANUP_LOCK = threading.Lock()
-# How many idle-worker cleanup loops run in this process; `mindroom run --no-api` runs none.
-_idle_worker_cleanup_owners = 0
+# Count owners separately for the primary and auxiliary scratch lanes; `mindroom run --no-api` runs neither.
+_idle_worker_cleanup_owners: Counter[bool] = Counter()
 
 
 @dataclass(slots=True)
@@ -233,8 +234,11 @@ def _build_worker_launch_config(
     )
 
 
-def worker_cleanup_interval_seconds(runtime_paths: RuntimePaths) -> float:
-    """Return how often idle-worker cleanup runs, or 0 when it never does."""
+def worker_cleanup_interval_seconds(runtime_paths: RuntimePaths, *, auxiliary_scratch: bool = False) -> float:
+    """Return the cleanup cadence for this lane, or 0 when it is disabled."""
+    if auxiliary_scratch:
+        # Opting into scratch must not turn on Docker's idle-container cleanup.
+        return 30.0 if auxiliary_scratch_selected(runtime_paths) else 0.0
     raw = runtime_paths.env_value(_WORKER_CLEANUP_INTERVAL_ENV, default="0")
     try:
         interval = float(raw)
@@ -245,23 +249,22 @@ def worker_cleanup_interval_seconds(runtime_paths: RuntimePaths) -> float:
 
 
 @contextmanager
-def idle_worker_cleanup_owner() -> Iterator[None]:
-    """Mark this process as running idle-worker cleanup while the block runs, as the API server's cleanup loop does."""
-    global _idle_worker_cleanup_owners
+def idle_worker_cleanup_owner(*, auxiliary_scratch: bool = False) -> Iterator[None]:
+    """Mark this process as owning the selected lane's idle-worker cleanup while the block runs."""
     with _IDLE_WORKER_CLEANUP_LOCK:
-        _idle_worker_cleanup_owners += 1
+        _idle_worker_cleanup_owners[auxiliary_scratch] += 1
     try:
         yield
     finally:
         with _IDLE_WORKER_CLEANUP_LOCK:
-            _idle_worker_cleanup_owners -= 1
+            _idle_worker_cleanup_owners[auxiliary_scratch] -= 1
 
 
-def idle_worker_cleanup_runs(runtime_paths: RuntimePaths) -> bool:
-    """Return whether idle workers are cleaned up in this process: a cleanup loop runs and has a positive interval."""
+def idle_worker_cleanup_runs(runtime_paths: RuntimePaths, *, auxiliary_scratch: bool = False) -> bool:
+    """Return whether this lane has a live cleanup loop and a positive interval."""
     with _IDLE_WORKER_CLEANUP_LOCK:
-        owned = _idle_worker_cleanup_owners > 0
-    return owned and worker_cleanup_interval_seconds(runtime_paths) > 0
+        owned = _idle_worker_cleanup_owners[auxiliary_scratch] > 0
+    return owned and worker_cleanup_interval_seconds(runtime_paths, auxiliary_scratch=auxiliary_scratch) > 0
 
 
 def worker_visible_storage_root(runtime_paths: RuntimePaths) -> Path | None:

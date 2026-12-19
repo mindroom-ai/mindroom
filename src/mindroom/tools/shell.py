@@ -413,9 +413,8 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
             self._refuse_commands = shell_refuses_commands(runtime_paths, allow_without_worker=allow_without_worker)
             # Whether calls may name a worker of their own, which the primary then routes them to.
             self._named_workers = named_workers
-            self._scratch_workers = scratch_workers_enabled(runtime_paths) or (
-                named_workers and auxiliary_scratch_selected(runtime_paths)
-            )
+            self._auxiliary_scratch = auxiliary_scratch_selected(runtime_paths)
+            self._scratch_workers = self._auxiliary_scratch or scratch_workers_enabled(runtime_paths)
             self._in_worker = runtime_paths.env_flag(SANDBOX_RUNTIME_ENV_BY_KEY["runner_mode"])
             self._in_sandbox_request = in_sandbox_request
             self._sandbox = sandbox
@@ -524,7 +523,8 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                 function,
                 description="\n\n".join((description, unmanaged, *notes)).strip(),
                 managed_description="\n\n".join((description, managed, *notes)).strip(),
-                literal_arguments=_WORKER_SELECTORS if self._scratch_workers else function.literal_arguments,
+                # Hidden selectors are still routing intent, not text that can be coerced to null.
+                literal_arguments=_WORKER_SELECTORS,
                 strict_boolean_arguments=_WORKER_FLAGS if self._scratch_workers else function.strict_boolean_arguments,
                 offer_service=True,
                 offer_output_path=not read_only,
@@ -669,6 +669,8 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                 return _NO_WORKER_ERROR
             # The primary routes a call to the worker it names, so one that reaches a shell outside a worker has none.
             if named_worker and not self._in_worker:
+                if self._auxiliary_scratch:
+                    return "Error: Auxiliary scratch named shells are unavailable in this turn."
                 return _NO_NAMED_WORKERS_ERROR
             return None
 
@@ -761,6 +763,11 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                     or sandbox is True
                     or mount_dir is not None
                     or mount_read_only is True
+                    or (
+                        self._auxiliary_scratch
+                        and not self._named_workers
+                        and (sandbox is not None or mount_read_only is not None)
+                    )
                 ),
             )
             read_only = self._local_sandbox_active and self._local_sandbox == "read_only"

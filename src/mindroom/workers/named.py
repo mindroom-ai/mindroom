@@ -380,15 +380,16 @@ def named_workers_refusal(
     """Return why ``agent_name``'s calls cannot run in named workers, or None when they can."""
     if config is None or agent_name is None or _agent_limit(agent_name, config) < 1:
         return "Named workers are off for this agent; named_workers in its config allows them."
-    if not auxiliary_scratch and agent_policy(config, agent_name).effective_execution_scope != "user_agent":
-        return _SCOPE_REFUSAL
-    if not (auxiliary_scratch or worker_backend_kind(runtime_paths) is WorkerBackendKind.KUBERNETES) or not (
-        idle_worker_cleanup_runs(runtime_paths)
-    ):
-        return (
-            "Named workers need the kubernetes worker backend and idle-worker cleanup, which the API server runs "
-            "when MINDROOM_WORKER_CLEANUP_INTERVAL_SECONDS is above 0."
-        )
+    if not auxiliary_scratch:
+        if agent_policy(config, agent_name).effective_execution_scope != "user_agent":
+            return _SCOPE_REFUSAL
+        if worker_backend_kind(runtime_paths) is not WorkerBackendKind.KUBERNETES or not idle_worker_cleanup_runs(
+            runtime_paths,
+        ):
+            return (
+                "Named workers need the kubernetes worker backend and idle-worker cleanup, which the API server runs "
+                "when MINDROOM_WORKER_CLEANUP_INTERVAL_SECONDS is above 0."
+            )
     if (auxiliary_scratch or scratch_workers_enabled(runtime_paths)) and config.resolve_agent(
         agent_name,
     ).tools.worker_tools != ():
@@ -405,6 +406,8 @@ def _auxiliary_scratch_refusal(config: Config, runtime_paths: RuntimePaths) -> s
         auxiliary_scratch_auth_token(runtime_paths)
     except WorkerBackendError as exc:
         return str(exc)
+    if not idle_worker_cleanup_runs(runtime_paths, auxiliary_scratch=True):
+        return "Auxiliary scratch named shells require idle-worker cleanup to be running in the API server."
     return None
 
 

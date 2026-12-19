@@ -1232,8 +1232,10 @@ def _check_auxiliary_shell_authority() -> None:
     # Deferred as the tool hook bridge is below: do not eagerly load the tool job runtime.
     from mindroom.tool_jobs.execution_authority import check_current_execution_authority  # noqa: PLC0415
 
-    check_current_execution_authority()
-    if (call := current_tool_call()) is not None and (reauthorize := call.context.reauthorize) is not None:
+    call = current_tool_call()
+    reauthorize = call.context.reauthorize if call is not None else None
+    check_current_execution_authority(require_live=reauthorize is None)
+    if reauthorize is not None:
         reauthorize()
 
 
