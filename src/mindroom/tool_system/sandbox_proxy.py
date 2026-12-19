@@ -21,6 +21,12 @@ import httpx
 
 from mindroom.ai_policy import narrowed_ai_policy
 from mindroom.browser.call_limit import browser_request_budget_seconds
+from mindroom.config.worker_backend import (
+    WorkerBackendError,
+    WorkerBackendKind,
+    scratch_workers_enabled,
+    worker_backend_kind,
+)
 from mindroom.constants import (
     EXECUTION_ENV_TOOL_NAMES,
     RETAINED_MEDIA_MAX_BYTES,
@@ -48,6 +54,7 @@ from mindroom.tool_system.runtime_context import (
     get_call_output_stream,
     get_call_progress_sink,
     get_worker_progress_pump,
+    live_runtime_config,
     note_call_cancelled_never_ran,
     note_call_refusal,
 )
@@ -77,8 +84,8 @@ from mindroom.tool_system.worker_routing import (
     serialize_tool_execution_identity,
 )
 from mindroom.trafilatura_call_limit import trafilatura_request_budget_seconds
-from mindroom.workers.backend_kinds import WorkerBackendKind, worker_backend_kind
 from mindroom.workers.models import (
+    SANDBOX_ALLOWED_TOOLKITS,
     ProgressSink,
     WorkerHandle,
     WorkerReadyProgress,
@@ -306,6 +313,11 @@ def _worker_route_with_sandbox(
             ),
         )
     _assert_sandbox_spec(placement, spec)
+    if scratch_workers_enabled(runtime_paths) and (
+        tool_name not in SANDBOX_ALLOWED_TOOLKITS or (named is None and (spec is None or spec.sandbox is None))
+    ):
+        msg = "Off-cluster workers only run explicitly placed sandbox tools."
+        raise WorkerBackendError(msg)
     worker_handle = None
     if spec is not None:
         worker_handle, spec = _ensure_route_worker(
@@ -548,7 +560,7 @@ def runner_config_snapshot(runtime_paths: RuntimePaths, runtime_config: Config |
     if runtime_config is None:
         return None
     policy = narrowed_ai_policy(runtime_config.ai_policy)
-    if worker_backend_kind(runtime_paths) is WorkerBackendKind.DOCKER:
+    if worker_backend_kind(runtime_paths) is WorkerBackendKind.DOCKER or scratch_workers_enabled(runtime_paths):
         return {"ai_policy": policy.model_dump(mode="json", exclude_unset=True)} if policy is not None else None
     if policy is not runtime_config.ai_policy:
         runtime_config = runtime_config.model_copy(update={"ai_policy": policy})
@@ -917,8 +929,10 @@ def _build_execute_request(
         call_environment = ToolEnvironment()
         execution_env: dict[str, str] = {}
         extra_env_passthrough = None
-        config_overrides.pop("extra_env_passthrough", None)
-        init_overrides.pop("extra_env_passthrough", None)
+        for overrides in (config_overrides, init_overrides):
+            overrides.pop("extra_env_passthrough", None)
+            if scratch_workers_enabled(runtime_paths):
+                overrides.pop("shell_path_prepend", None)
     else:
         # A shell call's own environment, plugin hooks' changes and a response's CLI grant, travels with each command;
         # the runner passes a variable on only when told to, so the call's pass-through patterns join the configured ones.
@@ -1154,15 +1168,21 @@ def _named_worker_call(
         return None
     worker_target = stand_ins.worker_target
     context = get_tool_runtime_context()
+    runtime_paths = stand_ins.runtime_paths
+    config = stand_ins.runtime_config
+    name = arguments.get("worker")
+    if name is not None and scratch_workers_enabled(runtime_paths):
+        # A retained toolkit can outlive its agent's scratch placement grant.
+        config = live_runtime_config() or config
     return named_worker_call(
-        arguments.get("worker"),
+        name,
         arguments.get("resource_profile"),
         sandbox=arguments.get("sandbox"),
         mount_dir=arguments.get("mount_dir"),
         mount_read_only=arguments.get("mount_read_only"),
         agent_name=worker_target.routing_agent_name if worker_target is not None else None,
-        config=stand_ins.runtime_config,
-        runtime_paths=stand_ins.runtime_paths,
+        config=config,
+        runtime_paths=runtime_paths,
         turn_id=context.turn_id if context is not None else None,
     )
 
@@ -1181,6 +1201,19 @@ async def _run_in_worker_proxy_executor(call: Callable[[], object]) -> object:
     from mindroom.tool_system.tool_hooks import run_async_entrypoint_blocking_call  # noqa: PLC0415
 
     return await run_async_entrypoint_blocking_call(call, executor=WORKER_PROXY_CALL_EXECUTOR)
+
+
+def _bind_call(
+    local: Callable[..., object],
+    args: tuple[object, ...],
+    kwargs: dict[str, object],
+) -> dict[str, object]:
+    try:
+        return inspect.signature(local).bind(*args, **_authored_arguments(kwargs)).arguments
+    except TypeError:
+        report_tool_metadata(not_started=True)
+        note_call_refusal()
+        raise
 
 
 @dataclass(frozen=True, eq=False)
@@ -1241,10 +1274,7 @@ class WorkerStandIns:
 
         @functools.wraps(local)
         async def proxy_entrypoint(*args: object, **kwargs: object) -> object:
-            if placement is not None and placement.runs_on_primary(
-                function_name,
-                inspect.signature(local).bind(*args, **_authored_arguments(kwargs)).arguments,
-            ):
+            if placement is not None and placement.runs_on_primary(function_name, _bind_call(local, args, kwargs)):
                 self._forbid_primary_if_sandboxed()
                 if local_is_async:
                     return await cast("Callable[..., Awaitable[object]]", local)(*args, **kwargs)
@@ -1299,6 +1329,7 @@ def worker_stand_ins(
     tools: ToolRegistry,
     sandbox_required: bool = False,
     expected_sandbox: WorkerSandboxConfig | None = None,
+    honor_primary_placement: bool = True,
 ) -> WorkerStandIns:
     """Return the stand-ins that send the calls of ``toolkit``, built to run in a worker, there."""
     return WorkerStandIns(
@@ -1316,7 +1347,11 @@ def worker_stand_ins(
         extra_env_passthrough=extra_env_passthrough,
         worker_target=worker_target,
         runtime_config=runtime_config,
-        primary_placement=weakref.ref(toolkit) if isinstance(toolkit, SupportsPrimaryCallPlacement) else None,
+        primary_placement=(
+            weakref.ref(toolkit)
+            if honor_primary_placement and isinstance(toolkit, SupportsPrimaryCallPlacement)
+            else None
+        ),
         sandbox_required=sandbox_required or expected_sandbox is not None,
         expected_sandbox=expected_sandbox,
     )

@@ -12,10 +12,10 @@ from pathlib import Path
 
 import pytest
 
+from mindroom.config.worker_backend import WorkerBackendError
 from mindroom.constants import RuntimePaths, resolve_runtime_paths
 from mindroom.tool_system import placement
 from mindroom.tool_system.registry import builtin_tool_registry
-from mindroom.workers.backend import WorkerBackendError
 
 _GOLDEN_PATH = Path(__file__).with_name("tool_placement_golden.txt")
 _TOKEN = "placement-test-token"  # noqa: S105

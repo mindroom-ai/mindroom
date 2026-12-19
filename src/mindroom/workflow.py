@@ -610,7 +610,7 @@ def _agent_options(
         "dedicated_worker": any(
             values.get(opt) is not None for opt in ("resource_profile", "sandbox", "mount_dir", "mount_read_only")
         ),
-        "sandbox": has_mount or values.get("mount_read_only") is True,
+        "sandbox": has_mount or values.get("mount_read_only") is True or values.get("dedicated_worker") is True,
         "mount_read_only": has_mount or values.get("sandbox") is True,
     }
     out: dict[str, object] = {}

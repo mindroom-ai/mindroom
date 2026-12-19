@@ -16,6 +16,7 @@ from weakref import WeakValueDictionary
 from yaml import YAMLError
 
 from mindroom.approval.events import card_approvable
+from mindroom.approval.placement import approval_arguments, scratch_approval_digest
 from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.contacts.parties import party_name, resolve_target
@@ -342,6 +343,19 @@ class ApprovalManager:
             },
         )
 
+    async def background_approval_matches(
+        self,
+        run_id: str,
+        call_id: str,
+        tool_name: str,
+        arguments: dict[str, object],
+    ) -> bool:
+        """Do not silently change the placement of a previously gated job when policy no longer asks."""
+        if self.cards is None:
+            return False
+        digest = scratch_approval_digest(tool_name, arguments, self.runtime_paths)
+        return await self.cards.approvals.detached_arguments_match(CallKey.detached(run_id, call_id), digest)
+
     async def request_background_approval(
         self,
         *,
@@ -493,12 +507,16 @@ class ApprovalManager:
         if cards is None:
             return False
         delivery_id = f"scheduled-approval:{binding.task_id}"
+        arguments = json.loads(binding.arguments_json)
+        any_arguments_offered = any_arguments_offered and (
+            scratch_approval_digest(binding.tool_name, arguments, self.runtime_paths) is None
+        )
         reservation = await self._prepare_approval_card(
             approval_id=delivery_id,
             tool_call_id=binding.task_id,
             tool_name=binding.tool_name,
             toolkit_name=binding.toolkit_name,
-            raw_arguments=json.loads(binding.arguments_json),
+            raw_arguments=arguments,
             agent_name=binding.agent_name,
             sender_entity=binding.agent_name,
             room_id=binding.room_id,
@@ -613,7 +631,8 @@ class ApprovalManager:
         grant_operation: ApprovalOperation | None = None,
     ) -> ApprovalCardReservation | None:
         """Prepare one shared pending-card payload for a typed exact-call target."""
-        event_arguments = await asyncio.to_thread(_build_event_arguments, raw_arguments)
+        arguments = approval_arguments(tool_name, raw_arguments, self.runtime_paths)
+        event_arguments = await asyncio.to_thread(_build_event_arguments, arguments)
         content = self._pending_event_content(
             approval_id=approval_id,
             tool_name=tool_name,
@@ -663,6 +682,7 @@ class ApprovalManager:
             approvable=card_approvable(prepared),
             grant_operation=grant_operation,
             sender_principal_id=sender_principal_id,
+            arguments_digest=scratch_approval_digest(tool_name, raw_arguments, self.runtime_paths),
         )
 
     async def settle_background_approval(

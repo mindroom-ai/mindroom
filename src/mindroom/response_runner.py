@@ -672,6 +672,8 @@ class ResponseRunner:
             on_deferred=lambda: self.deps.logger.info("response_deferred_during_replacement", **log_context),
             on_refused=lambda: self.deps.logger.warning("response_refused_after_runtime_replacement", **log_context),
         ):
+            if request.follow_up_key is not None and not self.deps.runtime.accepting_work:
+                raise ResponseAdmissionRefusedError
             identity = ActiveResponseIdentity(
                 responder=(
                     f"team/{self.deps.agent_name}"
@@ -975,7 +977,9 @@ class ResponseRunner:
         )
 
     def runtime_source_parked(self, event: JournalEvent) -> bool:
-        """Keep new folds and reruns pending while this runtime is not accepting work."""
+        """Keep new runtime work pending while this generation is not accepting it."""
+        if event.kind is EventKind.JOB_FOLLOW_UP:
+            return not self.deps.runtime.accepting_work
         return (
             event.kind in {EventKind.COMPACTION, EventKind.TURN_RERUN}
             and self.deps.runtime.phase is not RunPhase.ACCEPTING
@@ -991,6 +995,9 @@ class ResponseRunner:
     async def _run_job_follow_up(self, event: JournalEvent) -> None:
         """Run the turn a follow-up asks for, then settle a follow-up no reply took."""
         key = follow_up_key(event, self.deps.agent_name)
+        # The journal offered the preparing Matrix replay first. Let it take its FIFO place without holding
+        # replacement admission. The normal locked due check still decides who reports the jobs.
+        await self.lifecycle_coordinator.wait_for_replay_preparation(key.room_id, key.thread_id, self.deps.runtime)
         runtime = get_background_runtime(self.deps.runtime_paths)
         blocker = event.source.get("subagent_update") is True
         if runtime is not None:

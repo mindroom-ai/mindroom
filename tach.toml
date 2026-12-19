@@ -295,6 +295,7 @@ expose = [
 [[modules]]
 path = "mindroom.agent_cli.delegation"
 depends_on = [
+    "mindroom.approval.placement",
     "mindroom.agent_cli.approval",
     "mindroom.delegation.execution",
     "mindroom.delegation.state",
@@ -576,7 +577,7 @@ depends_on = [
     "mindroom.tool_system.agent_tools",
     "mindroom.tool_system.placement",
     "mindroom.tool_system.runtime_context",
-    "mindroom.workers.backend_kinds",
+    "mindroom.config.worker_backend",
     "mindroom.tools.shell",
     "mindroom.workers.backends.docker_config",
     "mindroom.runtime_state",
@@ -667,6 +668,8 @@ depends_on = [
     "mindroom.turn_restrictions",
 ]
 visibility = [
+    "mindroom.approval.placement",
+    "mindroom.approval.resume",
     "mindroom.commands.goal_commands",
     "mindroom.owner_run_options",
     "mindroom.goal_mode",
@@ -1184,6 +1187,7 @@ visibility = [
 [[modules]]
 path = "mindroom.agents"
 depends_on = [
+    "mindroom.config.worker_backend",
     "mindroom.mcp.registry",
     "mindroom.goal_mode",
     "mindroom.tool_system.owner_tools",
@@ -1246,7 +1250,6 @@ depends_on = [
     "mindroom.shared_directories.paths",
     "mindroom.system_prompt",
     "mindroom.timing",
-    "mindroom.workers.models",
     "mindroom.workers.named",
     "mindroom.workspaces",
     "mindroom.tool_system.context_scope",
@@ -1719,6 +1722,7 @@ depends_on = ["mindroom.tool_system.worker_routing"]
 [[modules]]
 path = "mindroom.approval.manager"
 depends_on = [
+    "mindroom.approval.placement",
     "mindroom.approval.events",
     "mindroom.background_tasks",
     "mindroom.entity_resolution",
@@ -1830,6 +1834,8 @@ visibility = ["mindroom.approval.continuation_runner"]
 [[modules]]
 path = "mindroom.approval.resume"
 depends_on = [
+    "mindroom.approval.placement",
+    "mindroom.event_journal",
     "mindroom.agent_loop",
     "mindroom.approval.receipt_readers",
     "mindroom.history.native",
@@ -1899,6 +1905,7 @@ visibility = [
 [[modules]]
 path = "mindroom.approval.tool_owners"
 depends_on = [
+    "mindroom.approval.placement",
     "mindroom.approval.tool_approval",
     "mindroom.credentials.manager",
     "mindroom.desktop.credentials",
@@ -1944,8 +1951,13 @@ visibility = [
 ]
 
 [[modules]]
+path = "mindroom.approval.placement"
+depends_on = ["mindroom.config.worker_backend", "mindroom.event_journal", "mindroom.workers.backend_kinds"]
+
+[[modules]]
 path = "mindroom.approval.response"
 depends_on = [
+    "mindroom.approval.placement",
     "mindroom.approval.manager",
     "mindroom.delegation.state",
     "mindroom.event_journal",
@@ -2079,6 +2091,7 @@ visibility = [
 [[modules]]
 path = "mindroom.approval.tool_approval"
 depends_on = [
+    "mindroom.approval.placement",
     "mindroom.agent_cli.shell_contract",
     "mindroom.approval.auto_approve_windows",
     "mindroom.approval.manager",
@@ -2879,7 +2892,7 @@ depends_on = [
     "mindroom.tool_system.worker_routing",
     "mindroom.requester_identity",
     "mindroom.workspaces",
-    "mindroom.workers.backend_kinds",
+    "mindroom.config.worker_backend",
     "mindroom.workers.placements",
 ]
 
@@ -2943,6 +2956,8 @@ depends_on = [
     "mindroom.delegation.workers",
     "mindroom.tool_system.context_scope",
     "mindroom.tool_jobs.instances",
+    "mindroom.config.worker_backend",
+    "mindroom.workers.backend_kinds",
 ]
 
 [[modules]]
@@ -3103,7 +3118,7 @@ depends_on = [
     "mindroom.egress_broker.secrets",
     "mindroom.egress_broker.user_services",
     "mindroom.oauth.service",
-    "mindroom.workers.backend",
+    "mindroom.config.worker_backend",
     "mindroom.logging_config",
     "mindroom.requester_identity",
 ]
@@ -4144,7 +4159,7 @@ depends_on = [
     "mindroom.api.sandbox_exec",
     "mindroom.tool_system.placement",
     "mindroom.tool_system.worker_routing",
-    "mindroom.workers.backend",
+    "mindroom.config.worker_backend",
     "mindroom.workers.backends.local",
     "mindroom.workers.models",
     "mindroom.logging_config",
@@ -4642,6 +4657,9 @@ expose = [
 [[modules]]
 path = "mindroom.workflow_runs.nodes"
 depends_on = [
+    "mindroom.approval.placement",
+    "mindroom.workers.backend_kinds",
+    "mindroom.delegation.workers",
     "mindroom.script_runs.policy",
     "mindroom.background_tasks",
     "mindroom.delegation.state",
@@ -4732,6 +4750,7 @@ depends_on = [
     "mindroom.script_runs.manager",
     "mindroom.tool_system.runtime_context",
     "mindroom.tool_system.worker_routing",
+    "mindroom.config.worker_backend",
 ]
 
 [[interfaces]]
@@ -6445,12 +6464,11 @@ depends_on = [
     "mindroom.approval.tool_approval",
     "mindroom.tool_system.worker_routing",
     "mindroom.runtime_resolution",
-    "mindroom.workers.backend_kinds",
+    "mindroom.config.worker_backend",
     "mindroom.workers.backends.docker_config",
     "mindroom.script_runs.models",
     "mindroom.script_runs.reasons",
     "mindroom.script_runs.store",
-    "mindroom.workers.backend",
     "mindroom.authorization",
     "mindroom.background_tasks",
     "mindroom.logging_config",
@@ -7130,6 +7148,10 @@ depends_on = [
 visibility = ["mindroom.reply_turn.enrichment", "mindroom.teams"]
 
 [[modules]]
+path = "mindroom.config.worker_backend"
+depends_on = ["mindroom.runtime_env_policy"]
+
+[[modules]]
 path = "mindroom.config.worker_projection"
 depends_on = ["mindroom.config.models"]
 
@@ -7253,6 +7275,7 @@ depends_on = [
     "mindroom.tool_system.registry",
     "mindroom.tool_system.settings",
     "mindroom.config.retired_tool_renames",
+    "mindroom.config.worker_backend",
 ]
 
 [[modules]]
@@ -7283,8 +7306,7 @@ depends_on = [
     "mindroom.tool_system.plugins",
     "mindroom.tool_system.sandbox_proxy",
     "mindroom.tool_system.worker_routing",
-    "mindroom.workers.backend_kinds",
-    "mindroom.workers.backend",
+    "mindroom.config.worker_backend",
     "mindroom.workers.models",
     "mindroom.authorization",
     "mindroom.logging_config",
@@ -9757,7 +9779,7 @@ depends_on = [
     "mindroom.providers.credentials",
     "mindroom.reactive_triggers.store",
     "mindroom.tool_system.worker_routing",
-    "mindroom.workers.backend_kinds",
+    "mindroom.config.worker_backend",
     "mindroom.logging_config",
     "mindroom.model_defaults",
     "mindroom.runtime_env_policy",
@@ -10850,12 +10872,11 @@ depends_on = [
     "mindroom.tool_system.agent_tools",
     "mindroom.tool_system.plugins",
     "mindroom.tool_system.tool_environment",
-    "mindroom.workers.backend_kinds",
+    "mindroom.config.worker_backend",
     "mindroom.tls_trust",
     "mindroom.credentials.manager",
     "mindroom.oauth.providers",
     "mindroom.oauth.service",
-    "mindroom.workers.backend",
     "mindroom.authorization",
     "mindroom.background_tasks",
     "mindroom.logging_config",
@@ -11293,7 +11314,7 @@ depends_on = [
     "mindroom.tool_system.worker_routing",
     "mindroom.tool_system.worker_proxy_client",
     "mindroom.egress_broker",
-    "mindroom.workers.backend_kinds",
+    "mindroom.config.worker_backend",
     "mindroom.shell.background_scope",
     "mindroom.shell.policy",
     "mindroom.workers.models",
@@ -11312,7 +11333,7 @@ depends_on = [
 path = "mindroom.tool_system.placement"
 depends_on = [
     "mindroom.config.tool_aliases",
-    "mindroom.workers.backend_kinds",
+    "mindroom.config.worker_backend",
     "mindroom.runtime_env_policy",
 ]
 
@@ -11435,6 +11456,8 @@ depends_on = [
     "mindroom.credentials.manager",
     "mindroom.tool_system.settings",
     "mindroom.tool_system.toolkits",
+    "mindroom.config.worker_backend",
+    "mindroom.workers.models",
 ]
 
 [[modules]]
@@ -13907,7 +13930,7 @@ visibility = ["mindroom.orchestration.storage_preparation"]
 
 [[modules]]
 path = "mindroom.workers.backend"
-depends_on = ["mindroom.workers.models"]
+depends_on = ["mindroom.config.worker_backend", "mindroom.workers.models"]
 
 [[modules]]
 path = "mindroom.workers.backends"
@@ -13915,7 +13938,7 @@ depends_on = []
 
 [[modules]]
 path = "mindroom.workers.backends._config_helpers"
-depends_on = ["mindroom.workers.backend"]
+depends_on = ["mindroom.config.worker_backend"]
 visibility = ["mindroom.workers.backends.docker_config", "mindroom.workers.backends.kubernetes_config"]
 
 [[modules]]
@@ -13927,7 +13950,7 @@ depends_on = [
     "mindroom.private_storage.private_instance_identity_store",
     "mindroom.shared_directories.store",
     "mindroom.tool_system.worker_routing",
-    "mindroom.workers.backend",
+    "mindroom.config.worker_backend",
     "mindroom.workers.sandbox_mounts",
     "mindroom.logging_config",
     "mindroom.runtime_env_policy",
@@ -13979,7 +14002,7 @@ depends_on = [
     "mindroom.tool_system.dependencies",
     "mindroom.tool_system.worker_routing",
     "mindroom.workers.backend",
-    "mindroom.workers.backend_kinds",
+    "mindroom.config.worker_backend",
     "mindroom.workers.backends._dedicated_worker_common",
     "mindroom.workers.backends._lifecycle",
     "mindroom.workers.backends._metadata_store",
@@ -14004,7 +14027,7 @@ path = "mindroom.workers.backends.docker_config"
 depends_on = [
     "mindroom.constants",
     "mindroom.tool_system.worker_routing",
-    "mindroom.workers.backend",
+    "mindroom.config.worker_backend",
     "mindroom.workers.backends._config_helpers",
     "mindroom.workers.backends._dedicated_worker_common",
     "mindroom.workers.backends._lifecycle",
@@ -14027,7 +14050,7 @@ depends_on = [
     "mindroom.constants",
     "mindroom.path_confinement",
     "mindroom.tool_system.worker_routing",
-    "mindroom.workers.backend",
+    "mindroom.config.worker_backend",
     "mindroom.workers.backends._dedicated_worker_common",
     "mindroom.workers.worker_retirement",
     "mindroom.logging_config",
@@ -14042,7 +14065,7 @@ depends_on = [
     "mindroom.path_confinement",
     "mindroom.tool_system.worker_routing",
     "mindroom.workers.backend",
-    "mindroom.workers.backend_kinds",
+    "mindroom.config.worker_backend",
     "mindroom.workers.backends._dedicated_worker_common",
     "mindroom.workers.backends._lifecycle",
     "mindroom.workers.backends.kubernetes_config",
@@ -14061,7 +14084,7 @@ depends_on = [
     "mindroom.constants",
     "mindroom.private_storage.private_instance_identity_store",
     "mindroom.tool_system.worker_routing",
-    "mindroom.workers.backend",
+    "mindroom.config.worker_backend",
     "mindroom.workers.backends._config_helpers",
     "mindroom.workers.backends._dedicated_worker_common",
     "mindroom.workers.backends._lifecycle",
@@ -14087,6 +14110,7 @@ visibility = ["mindroom.workers.backends.kubernetes_config", "mindroom.workers.b
 [[modules]]
 path = "mindroom.workers.backends.kubernetes_resources"
 depends_on = [
+    "mindroom.config.worker_backend",
     "mindroom.constants",
     "mindroom.path_confinement",
     "mindroom.tool_system.worker_routing",
@@ -14116,6 +14140,7 @@ visibility = ["mindroom.workers.backends.docker"]
 [[modules]]
 path = "mindroom.workers.backends.local"
 depends_on = [
+    "mindroom.config.worker_backend",
     "mindroom.tool_system.worker_routing",
     "mindroom.workers.backend",
     "mindroom.workers.backends._lifecycle",
@@ -14129,7 +14154,7 @@ path = "mindroom.workers.backends.static_runner"
 depends_on = [
     "mindroom.tool_system.worker_routing",
     "mindroom.workers.backend",
-    "mindroom.workers.backend_kinds",
+    "mindroom.config.worker_backend",
     "mindroom.workers.backends._lifecycle",
     "mindroom.workers.compatibility",
     "mindroom.workers.models",
@@ -14147,7 +14172,7 @@ depends_on = ["mindroom.workers.protocol"]
 
 [[modules]]
 path = "mindroom.workers.in_flight"
-depends_on = ["mindroom.tool_system.worker_routing", "mindroom.workers.backend", "mindroom.logging_config"]
+depends_on = ["mindroom.config.worker_backend", "mindroom.tool_system.worker_routing", "mindroom.logging_config"]
 
 [[modules]]
 path = "mindroom.workers.models"
@@ -14174,8 +14199,7 @@ depends_on = ["mindroom.config.tool_aliases", "mindroom.tool_system.worker_routi
 [[modules]]
 path = "mindroom.workers.backends.legacy_state_root_mounts"
 depends_on = [
-    "mindroom.workers.backend_kinds",
-    "mindroom.workers.backend",
+    "mindroom.config.worker_backend",
     "mindroom.workers.backends._lifecycle",
     "mindroom.workers.backends.docker",
     "mindroom.workers.backends.docker_config",
@@ -14187,13 +14211,12 @@ visibility = ["mindroom.orchestration.storage_preparation"]
 
 [[modules]]
 path = "mindroom.workers.backend_kinds"
-depends_on = ["mindroom.workers.backend", "mindroom.runtime_env_policy"]
+depends_on = ["mindroom.config.worker_backend"]
 
 [[modules]]
 path = "mindroom.workers.storage_preflight"
 depends_on = [
-    "mindroom.workers.backend_kinds",
-    "mindroom.workers.backend",
+    "mindroom.config.worker_backend",
     "mindroom.workers.backends.docker",
     "mindroom.workers.backends.kubernetes",
     "mindroom.runtime_env_policy",
@@ -14475,6 +14498,7 @@ visibility = ["mindroom.orchestrator"]
 [[modules]]
 path = "mindroom.delegation.execution"
 depends_on = [
+    "mindroom.approval.placement",
     "mindroom.agent_loop",
     "mindroom.delegation.audit",
     "mindroom.delegation.steering",
@@ -15421,8 +15445,7 @@ depends_on = [
     "mindroom.matrix_openid",
     "mindroom.worker_computer.client",
     "mindroom.worker_computer.sessions",
-    "mindroom.workers.backend_kinds",
-    "mindroom.workers.backend",
+    "mindroom.config.worker_backend",
     "mindroom.background_tasks",
     "mindroom.logging_config",
     "mindroom.runtime_env_policy",
@@ -15638,7 +15661,7 @@ depends_on = [
     "mindroom.tool_system.placement",
     "mindroom.tool_system.sandbox_proxy",
     "mindroom.tool_system.worker_proxy_client",
-    "mindroom.workers.backend_kinds",
+    "mindroom.config.worker_backend",
     "mindroom.workers.in_flight",
     "mindroom.workers.models",
 ]
@@ -15651,7 +15674,7 @@ depends_on = [
     "mindroom.tool_system.runtime_context",
     "mindroom.tool_system.sandbox_proxy",
     "mindroom.tool_system.worker_proxy_client",
-    "mindroom.workers.backend_kinds",
+    "mindroom.config.worker_backend",
     "mindroom.workers.models",
     "mindroom.logging_config",
 ]
@@ -15705,7 +15728,7 @@ depends_on = [
     "mindroom.tool_system.agent_tools",
     "mindroom.tool_system.placement",
     "mindroom.tool_system.plugins",
-    "mindroom.workers.backend_kinds",
+    "mindroom.config.worker_backend",
 ]
 visibility = ["mindroom.config.runtime", "mindroom.worker_computer.provider"]
 
@@ -16244,6 +16267,7 @@ visibility = [
 [[modules]]
 path = "mindroom.orchestration.tool_job_runtime"
 depends_on = [
+    "mindroom.delegation.workers",
     "mindroom.ai_policy",
     "mindroom.delegation.parent_updates",
     "mindroom.custom_tools.subagent_parent",
@@ -16447,6 +16471,8 @@ depends_on = [
     "mindroom.tool_system.runtime_context",
     "mindroom.tool_jobs.detached",
     "mindroom.tool_system.output_files",
+    "mindroom.tool_system.declarations",
+    "mindroom.config.worker_backend",
 ]
 visibility = [
     # Agent assembly admits the calls of agents and team leaders as jobs, and the loop hooks offer their wait budget.
@@ -16793,6 +16819,7 @@ visibility = [
 [[modules]]
 path = "mindroom.tool_jobs.approvals"
 depends_on = [
+    "mindroom.approval.placement",
     "mindroom.approval.manager",
     "mindroom.approval.response",
     "mindroom.event_journal",
@@ -16960,7 +16987,6 @@ depends_on = [
     "mindroom.tool_system.skills",
     "mindroom.tool_system.toolkits",
     "mindroom.timing",
-    "mindroom.workers.models",
     "mindroom.tool_system.metadata",
     "mindroom.tool_system.settings",
 ]
@@ -18709,8 +18735,7 @@ depends_on = [
     "mindroom.reactive_triggers.script_check_health",
     "mindroom.script_runs.manager",
     "mindroom.script_runs.models",
-    "mindroom.workers.backend",
-    "mindroom.workers.backend_kinds",
+    "mindroom.config.worker_backend",
 ]
 visibility = ["mindroom.custom_tools.triggers", "mindroom.orchestration.script_checks"]
 
@@ -19027,6 +19052,7 @@ depends_on = [
     "mindroom.runtime_env_policy",
     "mindroom.terminal.lines",
     "mindroom.shell.environment",
+    "mindroom.config.worker_backend",
 ]
 
 # Built-in tools. Keep tools/__init__.py undeclared: its registration imports would merge unrelated cycles.
@@ -20391,7 +20417,7 @@ depends_on = [
     "mindroom.tool_system.worker_routing",
     "mindroom.external_triggers.auth",
     "mindroom.external_triggers.store",
-    "mindroom.workers.backend",
+    "mindroom.config.worker_backend",
     "mindroom.callbacks.script",
     "mindroom.runtime_state",
     "mindroom.workers.runtime",
@@ -21895,6 +21921,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.delegation.workers"
 depends_on = [
+    "mindroom.config.worker_backend",
     "mindroom.agent_cli.shell_contract",
     "mindroom.approval.tool_approval",
     "mindroom.background_tasks",
@@ -22049,6 +22076,7 @@ depends_on = [
 [[modules]]
 path = "mindroom._headless_approvals"
 depends_on = [
+    "mindroom.approval.placement",
     "mindroom.agent_loop",
     "mindroom.approval.tool_approval",
     "mindroom.background_tasks",
@@ -22394,7 +22422,7 @@ depends_on = [
     "mindroom.tool_system.sandbox_proxy",
     "mindroom.tool_system.worker_routing",
     "mindroom.workers.backend",
-    "mindroom.workers.backend_kinds",
+    "mindroom.config.worker_backend",
     "mindroom.workers.backends.static_runner",
     "mindroom.workers.models",
     "mindroom.workers.runtime",
@@ -22453,7 +22481,7 @@ depends_on = [
     "mindroom.tool_system.placement",
     "mindroom.tool_system.plugins",
     "mindroom.tool_system.worker_routing",
-    "mindroom.workers.backend_kinds",
+    "mindroom.config.worker_backend",
     "mindroom.workers.runtime",
 ]
 
@@ -22637,7 +22665,7 @@ depends_on = [
     "mindroom.tool_jobs.resources",
     "mindroom.tool_system.worker_routing",
     "mindroom.workers.backend",
-    "mindroom.workers.backend_kinds",
+    "mindroom.config.worker_backend",
     "mindroom.workers.backends.kubernetes_config",
     "mindroom.workers.models",
     "mindroom.workers.runtime",
@@ -22654,7 +22682,7 @@ depends_on = [
     "mindroom.tool_system.settings",
     "mindroom.tool_system.worker_proxy_client",
     "mindroom.workers.backend",
-    "mindroom.workers.backend_kinds",
+    "mindroom.config.worker_backend",
     "mindroom.workers.backends.docker",
     "mindroom.workers.backends.docker_config",
     "mindroom.workers.backends.kubernetes",

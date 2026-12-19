@@ -30,6 +30,7 @@ from mindroom.approval.tool_approval import (
     ToolApprovalDecision,
 )
 from mindroom.config.main import Config
+from mindroom.config.worker_backend import WorkerBackendError
 from mindroom.constants import RuntimePaths
 from mindroom.event_journal.approval_calls import BackgroundApprovalDecision
 from mindroom.message_target import MessageTarget
@@ -89,7 +90,6 @@ from mindroom.turn_restrictions import (
     GitHubPRScope,
     TurnRestrictions,
 )
-from mindroom.workers.backend import WorkerBackendError
 from mindroom.workers.backends._lifecycle import WorkerLocks
 from mindroom.workers.models import ConfiguredWorkerBackend, WorkerHandle, WorkerSpec
 from mindroom.workflow_runs.models import WorkflowRunState

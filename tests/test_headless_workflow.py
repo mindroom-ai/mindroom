@@ -180,7 +180,12 @@ async def test_headless_attempt_recovery_rebinds_restrictions_for_cli_catalog(tm
         owner = _Owner(detached, store)
         scripts = ScriptRunStore(paths)
         broker = ScriptToolBroker(store=scripts, runtime_resolver=owner)
-        engine = WorkflowEngine(store, ScriptRunManager(scripts, broker, ScriptWorkerClient(), None, ""), broker)
+        engine = WorkflowEngine(
+            store,
+            ScriptRunManager(scripts, broker, ScriptWorkerClient(), None, ""),
+            broker,
+            runtime_paths=paths,
+        )
         engine.owner_access = owner.authorize
         root = await reserve_workflow(WorkflowLimits(), engine, detached, "inline:root", {"source": "pass"})
         attempt = scripts.create_run(

@@ -22,6 +22,7 @@ from mindroom.background_tasks import run_blocking_until_complete, run_coroutine
 from mindroom.cancellation import current_task_is_process_shutdown
 from mindroom.config.resolution import agent_policy
 from mindroom.config.tool_aliases import TOOL_ALIASES
+from mindroom.config.worker_backend import WorkerBackendError, WorkerBackendKind, worker_backend_kind
 from mindroom.constants import subprocess_path_with_prepends
 from mindroom.failure_text import failure_text
 from mindroom.logging_config import get_logger
@@ -82,8 +83,7 @@ from mindroom.tool_system.worker_routing import (
     durable_conversation_scope,
     serialize_tool_execution_identity,
 )
-from mindroom.workers.backend import RetiringWorkerBackend, WorkerBackendError, WorkerBackendShuttingDownError
-from mindroom.workers.backend_kinds import WorkerBackendKind, worker_backend_kind
+from mindroom.workers.backend import RetiringWorkerBackend, WorkerBackendShuttingDownError
 from mindroom.workers.backends.static_runner import StaticSandboxRunnerBackend
 from mindroom.workers.models import ScriptResourceProfileName, ScriptResourceProfiles, WorkerHandle, WorkerSpec
 from mindroom.workers.runtime import current_worker_launch_config

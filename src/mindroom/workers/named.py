@@ -24,6 +24,12 @@ from typing import TYPE_CHECKING
 
 from mindroom.background_tasks import create_background_task
 from mindroom.config.resolution import agent_policy
+from mindroom.config.worker_backend import (
+    WorkerBackendError,
+    WorkerBackendKind,
+    scratch_workers_enabled,
+    worker_backend_kind,
+)
 from mindroom.logging_config import get_logger
 from mindroom.tool_jobs.resources import current_response_resources
 from mindroom.tool_system.tool_function import OUTPUT_PATH_ARGUMENT, normalize_output_path_argument
@@ -34,8 +40,7 @@ from mindroom.tool_system.worker_routing import (
     resolved_worker_key_scope,
     worker_log_id,
 )
-from mindroom.workers.backend import RetiringWorkerBackend, WorkerBackendError
-from mindroom.workers.backend_kinds import WorkerBackendKind, worker_backend_kind
+from mindroom.workers.backend import RetiringWorkerBackend
 from mindroom.workers.backends.kubernetes_config import (
     NAMED_WORKERS_MAX_ENV,
     configured_named_workers_max,
@@ -47,6 +52,7 @@ from mindroom.workers.sandbox_mounts import (
     parse_sandbox_config,
     resolve_worker_sandbox_mount,
     sandbox_mount_dir_runtime_class_refusal,
+    validate_sandbox_option_types,
 )
 
 if TYPE_CHECKING:
@@ -75,6 +81,7 @@ __all__ = [
     "resolve_named_worker_scope",
     "sandbox_mount_relative_path",
     "serialize_sandbox_config",
+    "shell_offers_named_workers",
     "validate_effective_sandbox",
     "validate_named_worker_options",
 ]
@@ -349,9 +356,26 @@ def named_workers_refusal(agent_name: str | None, config: Config | None, runtime
             "Named workers need the kubernetes worker backend and idle-worker cleanup, which the API server runs "
             "when MINDROOM_WORKER_CLEANUP_INTERVAL_SECONDS is above 0."
         )
+    if scratch_workers_enabled(runtime_paths) and config.resolve_agent(agent_name).tools.worker_tools != ():
+        return "Off-cluster named workers require explicit local placement (worker_tools: [])."
     if configured_named_workers_max(runtime_paths) == 0:
         return _DISABLED_REFUSAL
     return None
+
+
+def shell_offers_named_workers(
+    agent_name: str | None,
+    config: Config | None,
+    runtime_paths: RuntimePaths,
+    *,
+    routed: bool,
+) -> bool:
+    """Whether a primary shell can offer explicit named placement even if it normally runs locally."""
+    return (routed or scratch_workers_enabled(runtime_paths)) and named_workers_refusal(
+        agent_name,
+        config,
+        runtime_paths,
+    ) is None
 
 
 def parse_named_worker_sandbox(
@@ -360,6 +384,7 @@ def parse_named_worker_sandbox(
     mount_read_only: object,
     *,
     runtime_paths: RuntimePaths | None,
+    named: bool = False,
 ) -> tuple[WorkerSandboxConfig | None, bool]:
     """Parse and validate sandbox options, raising ``NamedWorkerError`` on invalid combinations."""
     try:
@@ -367,6 +392,7 @@ def parse_named_worker_sandbox(
             sandbox,
             mount_dir,
             mount_read_only,
+            scratch_only=named and runtime_paths is not None and scratch_workers_enabled(runtime_paths),
             blocking_runtime_class_name=(
                 configured_sandbox_mount_blocking_runtime_class(runtime_paths) if runtime_paths is not None else None
             ),
@@ -454,6 +480,9 @@ def validate_effective_sandbox(
     arguments: Mapping[str, object],
 ) -> None:
     """Verify runtimeClassName, ``mindroom_output_path``, and on-disk ``mount_dir`` for one effective locked sandbox."""
+    if scratch_workers_enabled(runtime_paths) and sandbox != WorkerSandboxConfig():
+        msg = "Off-cluster workers require empty scratch."
+        raise NamedWorkerError(msg)
     if sandbox is None:
         return
     if normalize_output_path_argument(arguments.get(OUTPUT_PATH_ARGUMENT)) is not None:
@@ -517,15 +546,12 @@ def named_worker_call(
     The arguments are as the model sent them, so their types are checked here. An explicit
     ``named_worker_owner(...)`` binding takes precedence over ``turn_id`` as the owning fleet.
     """
-    if sandbox is not None and not isinstance(sandbox, bool):
-        msg = "sandbox must be a boolean."
-        raise NamedWorkerError(msg)
-    if mount_dir is not None and not isinstance(mount_dir, str):
-        msg = "mount_dir must be a workspace-relative directory path string."
-        raise NamedWorkerError(msg)
-    if mount_read_only is not None and not isinstance(mount_read_only, bool):
-        msg = "mount_read_only must be a boolean."
-        raise NamedWorkerError(msg)
+    sandbox, mount_dir, mount_read_only = validate_sandbox_option_types(
+        sandbox,
+        mount_dir,
+        mount_read_only,
+        error_type=NamedWorkerError,
+    )
     sandbox_requested = sandbox is True or mount_dir is not None or mount_read_only is True
     if name is None and resource_profile is None and not sandbox_requested:
         return None
@@ -546,6 +572,7 @@ def named_worker_call(
         mount_dir,
         mount_read_only,
         runtime_paths=runtime_paths,
+        named=True,
     )
     fleet = _owned_fleet(_current_named_worker_owner() or turn_id)
     if fleet is None:

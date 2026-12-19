@@ -135,7 +135,6 @@ _._refresh_token  # google-auth stores refresh token in a read-only-property bac
 _.__package__  # unused attribute (src/mindroom/tool_system/plugin_imports.py)
 _.__path__  # unused attribute (src/mindroom/tool_system/plugin_imports.py)
 sys_path  # unused variable (src/mindroom/tool_system/plugins.py)
-label_selector  # unused variable (src/mindroom/workers/backends/kubernetes_resources.py)
 send_file_message  # Public Matrix file-delivery helper exercised by tests/test_send_file_message.py (src/mindroom/matrix/client_delivery.py)
 _.invite_user  # hook plugins call this public Matrix admin method (src/mindroom/hooks/types.py, src/mindroom/hooks/matrix_admin.py)
 _.force_join_user  # hook plugins call this public Matrix admin method (src/mindroom/hooks/types.py, src/mindroom/hooks/matrix_admin.py)

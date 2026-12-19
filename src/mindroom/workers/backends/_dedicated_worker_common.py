@@ -8,6 +8,7 @@ import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from mindroom.config.worker_backend import WorkerBackendError
 from mindroom.constants import serialize_public_runtime_paths
 from mindroom.logging_config import get_logger
 from mindroom.path_confinement import open_directory_within_root
@@ -30,7 +31,6 @@ from mindroom.tool_system.worker_routing import (
     worker_key_agent_name,
     worker_log_id,
 )
-from mindroom.workers.backend import WorkerBackendError
 from mindroom.workers.sandbox_mounts import resolve_sandbox_mount_target
 
 if TYPE_CHECKING:

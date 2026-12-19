@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from mindroom.config.runtime import load_config
+from mindroom.config.worker_backend import WorkerBackendError
 from mindroom.constants import resolve_primary_runtime_paths
 from mindroom.private_storage import workspace_reservations
 from mindroom.private_storage.private_instance_identity_store import private_instances_for_agent
@@ -21,7 +22,6 @@ from mindroom.requester_identity import agent_instances
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.session_storage.agent_storage import create_session_storage, probe_agent_storage
 from mindroom.tool_system.worker_routing import build_requester_execution_identity, private_instance_scope_root_path
-from mindroom.workers.backend import WorkerBackendError
 from mindroom.workers.backends._dedicated_worker_common import plan_scoped_workspace_mounts, stable_json_digest
 from mindroom.workers.backends.kubernetes_resources import (
     _ANNOTATION_WORKSPACE_SOURCES_HASH,

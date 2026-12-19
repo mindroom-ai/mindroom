@@ -95,10 +95,25 @@ def test_no_backend_and_shell_not_allowed_is_refused_with_the_setting_named(tmp_
     assert workflow_placement(_config(), _runtime_paths(tmp_path, mode=None)) == _REFUSAL
 
 
-def test_explicitly_local_sandbox_mode_runs_locally(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A sandbox the operator turned off is the same statement as the shell switch."""
+@pytest.mark.parametrize("scratch", [False, True], ids=["no-backend", "scratch"])
+def test_explicitly_local_sandbox_mode_runs_locally(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    scratch: bool,
+) -> None:
+    """Explicit host placement also applies with a configured scratch-only worker backend."""
     monkeypatch.setattr(manager_module, "background_script_supervision_supported", lambda: True)
-    assert workflow_placement(_config(), _runtime_paths(tmp_path, mode="local")) == "local"
+    paths = _runtime_paths(tmp_path, mode="local", backend="kubernetes" if scratch else None)
+    if scratch:
+        paths = replace(
+            paths,
+            process_env={
+                **paths.process_env,
+                "MINDROOM_KUBERNETES_SCRATCH_WORKER_URL_TEMPLATE": "https://workers.example.org/{worker}",
+            },
+        )
+    assert workflow_placement(_config(), paths) == "local"
 
 
 @pytest.mark.parametrize("backend", ["docker", "kubernetes"])
