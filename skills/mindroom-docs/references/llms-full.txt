@@ -20835,9 +20835,11 @@ In an encrypted call the active outbound voice key must have been exposed only t
 After the first admitted image only that device may receive voice or media keys for the logical call, including after Stop or reconnect.
 Subsequent speech is withheld from transcript consumers for the rest of the logical call; ordinary agent text and tool history can still describe the screen.
 The authoritative private-instance owner records, invited-room and pending-invite ledgers, personal-room records, conversation modes, auto-approve windows, shared-directory membership, and contacts live in primary-only `tracking/`.
-Private workspace mount reservations also live in `tracking/`; worker code cannot activate an instance by writing into its workspace.
+Private workspace mount reservations also live in `tracking/`, and writes inside a reserved dedicated mount cannot activate the instance.
 The Desktop pairing discovery publisher keeps a restart marker in `tracking/` without storing any credentials, user IDs, or pairing details in it.
-Dedicated Docker and Kubernetes workers mount only workspaces and shared directories. The Kubernetes `static_runner` sidecar still mounts `agents/`, `private_instances/`, and `shared_directories/` read-write, but neither `agent_state/` nor `tracking/` is on those mounts.
+Dedicated Docker and Kubernetes workers mount only workspaces and shared directories.
+The Kubernetes `static_runner` sidecar still mounts `agents/`, `private_instances/`, and `shared_directories/` read-write, but neither `agent_state/` nor `tracking/` is on those mounts.
+The sidecar can create an unreserved root for a configured private agent under an already recorded requester scope, making the instance discoverable even without session state.
 Outside Kubernetes, `MINDROOM_STATIC_RUNNER_AGENT_STORAGE` declares that the runner sees agent workspaces; operators must restrict its mounts to the workspace and shared-directory trees and keep primary state and any separate session volume out of the runner.
 The static runner shares the pod network, but a native sidecar reserves the API port before the runner starts and across primary-container restarts; the primary borrows the TCP listener through a Unix control socket the runner cannot mount.
 Paused subagents' attachment grants and pending handoffs are stored in primary-only `subagent_sessions/`; worker-writable run metadata cannot grant access to an attachment.
@@ -28327,6 +28329,14 @@ Assigned knowledge that is missing, reached through a link, or inside another ag
 Kubernetes knowledge mounts are described in [Knowledge Source Visibility](https://docs.mindroom.chat/deployment/kubernetes/#knowledge-source-visibility).
 Any change to a dedicated worker's launch configuration, mounts, environment, or tool and plugin config recreates the worker on its next use, which ends its tmux sessions, background shells, and computer sessions.
 Adding, removing, or re-scoping a `worker_scope: user` agent changes every user worker's mounts, so those workers are recreated too.
+
+If a sibling worker writes a file where first-use setup needs a template directory or a managed knowledge link, setup refuses the conflict and the reservation stays pending.
+Move the conflicting data to a safe location, then retry normal first-use setup.
+
+Before rolling back to a primary that predates mount reservations, drain primary and worker writes and take a consistent backup of the data, including `tracking/`.
+Do not serve with that older primary while `tracking/private_instances/<scope>/.workspace-reserved-<agent>` markers are pending: it treats mount-only roots as initialized.
+Complete pending setup with a compatible release before downgrading, or preserve later writes separately and restore a consistent pre-upgrade snapshot.
+Do not simply delete the reservation markers.
 
 ### Dashboard credentials and worker scopes
 
