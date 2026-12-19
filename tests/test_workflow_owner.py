@@ -731,6 +731,36 @@ async def test_candidate_must_validate_request_before_transfer(
 
 
 @pytest.mark.asyncio
+async def test_candidate_transfers_before_a_new_tool_call_fails_durably(reload_stack: WorkflowStack) -> None:
+    """A well-formed request can take over even though the new call cannot execute."""
+    stack = reload_stack
+    run = _run(stack)
+    proposal = json.loads(
+        await stack.call("workflow_write", action="amend", run_id=run.run_id, source=SCRIPT, reason="review"),
+    )
+    revision = proposal["id"]
+    original = {"X-Workflow-Continuation": WORKFLOW_INITIAL_CONTINUATION}
+    request = {"key": "@0", "kind": "tool", "args": {"function": "not_a_workflow_tool", "arguments": {}}}
+    async with stack.http() as client:
+        offer = await client.post("nodes", json=request, headers=original)
+        assert (offer.status_code, offer.json()["detail"]["amendment"]) == (412, "offer")
+        transfer = await client.post("nodes", json=request, headers={"X-Workflow-Continuation": f"v:{revision}"})
+        assert (transfer.status_code, transfer.json()["detail"]) == (412, {"amendment": "applied"})
+        assert stack.store.nodes(run.run_id) == []
+        assert (await client.post("nodes", json=request, headers=original)).status_code == 409
+        failed = await client.post("nodes", json=request, headers={"X-Workflow-Continuation": revision})
+    assert (failed.status_code, failed.json()["state"]) == (200, "failed")
+    [node] = stack.store.nodes(run.run_id)
+    assert (node.attempt, node.generation, node.error) == (
+        run.attempt,
+        1,
+        {"kind": "failed", "message": "Tool is unavailable"},
+    )
+    current = _run(stack)
+    assert (current.revision, current.attempt, current.epoch) == (revision, run.attempt, run.epoch)
+
+
+@pytest.mark.asyncio
 async def test_get_identifies_source_read_before_amendment_transfer(
     reload_stack: WorkflowStack,
     monkeypatch: pytest.MonkeyPatch,

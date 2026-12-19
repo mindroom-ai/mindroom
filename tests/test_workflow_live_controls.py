@@ -72,7 +72,7 @@ def main(args):
     tool("counter", "append", line="review")
     return "original report"
 """
-    run = await local_stack.start(original, args={"line": "test"})
+    run = await local_stack.start(original, args={"line": "test"}, max_cost_usd=1.25)
     try:
         async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
             await reached.wait()
@@ -104,6 +104,7 @@ def main(args):
         run.owner,
     )
     assert done.state is WorkflowRunState.COMPLETED
+    assert done.max_cost_usd == 1.25
     assert done.result == ("review report" if matches else "original report")
     first, *checks, last = local_stack.counting_tool.lines
     assert (first, last) == ("test", "review")
