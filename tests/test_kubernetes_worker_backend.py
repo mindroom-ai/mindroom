@@ -8137,11 +8137,44 @@ def test_kubernetes_ensure_never_serves_a_live_old_template_worker(
     assert annotations["mindroom.ai/workspace-template-hash"] == annotations["mindroom.ai/template-hash"]
 
 
+def _cut_over_to_scratch(
+    backend: _KubernetesWorkerBackend,
+    apps_api: _FakeAppsApi,
+    ordinary_ids: set[str],
+    base_labels: str,
+) -> str:
+    ordinary_config = backend.config
+    scratch_config = replace(ordinary_config, scratch_url_template="https://workers.example.org/{worker}")
+    backend.config = backend._resources.config = scratch_config
+    user_agent_key = "v1:tenant-123:user_agent:@alice:example.org:code"
+    scratch_id = backend.ensure_worker(
+        WorkerSpec(
+            named_worker_key(user_agent_key, "e" * 32),
+            private_agent_names=frozenset(),
+            state_scope_worker_key=user_agent_key,
+            sandbox=WorkerSandboxConfig(),
+            mirror_grantable_credentials=False,
+        ),
+        now=10.0,
+    ).worker_id
+    assert [worker.worker_id for worker in backend.list_workers(now=10.0)] == [scratch_id]
+    assert apps_api.list_label_selectors[-1] == (
+        f"{base_labels},mindroom.ai/off-cluster-scratch=true,mindroom.ai/tenant=test"
+    )
+    backend.config = backend._resources.config = ordinary_config
+    assert {worker.worker_id for worker in backend.list_workers(now=10.0)} == ordinary_ids
+    backend.config = backend._resources.config = scratch_config
+    return scratch_id
+
+
+@pytest.mark.parametrize("scratch_cutover", [False, True], ids=["ordinary", "scratch-cutover"])
 def test_kubernetes_startup_stops_workers_whose_template_mounts_state_roots(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    scratch_cutover: bool,
 ) -> None:
-    """Old-template workers stop, even after a downgrade kept this release's marker, and their pods exit first."""
+    """Old-template workers stop after a downgrade or mode change, and their pods exit first."""
     runtime_paths = resolve_primary_runtime_paths(
         config_path=tmp_path / "config.yaml",
         storage_path=tmp_path / "storage",
@@ -8155,6 +8188,16 @@ def test_kubernetes_startup_stops_workers_whose_template_mounts_state_roots(
         # A downgrade rewrites the template and its hash but leaves this release's marker behind.
         _stamp_legacy_template(apps_api, handles[name].worker_id, name, keep_marker=name == "downgraded")
     apps_api.deployments[handles["idle"].worker_id].spec.replicas = 0
+    base_labels = (
+        "app.kubernetes.io/managed-by=mindroom,app.kubernetes.io/name=mindroom-worker,mindroom.ai/component=worker"
+    )
+    selector = f"{base_labels},mindroom.ai/tenant=test"
+    scratch_id = (
+        _cut_over_to_scratch(backend, apps_api, {handle.worker_id for handle in handles.values()}, base_labels)
+        if scratch_cutover
+        else None
+    )
+
     pod_lists: list[object] = []
 
     def list_pods(namespace: str, **kwargs: object) -> _FakeRawResponse:
@@ -8178,8 +8221,18 @@ def test_kubernetes_startup_stops_workers_whose_template_mounts_state_roots(
     monkeypatch.setattr(legacy_state_root_mounts, "_POD_POLL_INTERVAL_SECONDS", 0)
 
     # One Deployment that cannot be patched never leaves the others running, and fails startup.
-    with capture_logs() as logs, pytest.raises(WorkerBackendError, match=handles["broken"].worker_id):
+    with (
+        patch.object(apps_api, "list_namespaced_deployment", wraps=apps_api.list_namespaced_deployment) as inventory,
+        capture_logs() as logs,
+        pytest.raises(WorkerBackendError, match=handles["broken"].worker_id),
+    ):
         legacy_state_root_mounts._stop_kubernetes_workers_mounting_state_roots(backend._resources)
+    inventory.assert_called_once_with(
+        "chat",
+        label_selector=selector,
+        _preload_content=False,
+        _request_timeout=legacy_state_root_mounts._REQUEST_TIMEOUT_SECONDS,
+    )
     [warning] = [entry for entry in logs if entry["log_level"] == "warning"]
     assert warning["workers"] == [handles["legacy"].worker_id, handles["downgraded"].worker_id]
     assert patch_timeouts
@@ -8190,6 +8243,8 @@ def test_kubernetes_startup_stops_workers_whose_template_mounts_state_roots(
         assert deployment.spec.replicas == 0
         assert deployment.metadata.annotations["mindroom.ai/worker-status"] == "idle"
     assert apps_api.deployments[handles["current"].worker_id].spec.replicas == 1
+    if scratch_id is not None:
+        assert apps_api.deployments[scratch_id].spec.replicas == 1
 
     # The restarted primary stops what failed and waits for every old worker's pods, including scaled-down ones.
     handles["broken"] = handles["current"]

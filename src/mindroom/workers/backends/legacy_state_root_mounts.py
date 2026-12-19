@@ -106,7 +106,7 @@ def _stop_kubernetes_workers_mounting_state_roots(resources: KubernetesResourceM
     """Scale to zero every worker whose pod template this release did not write, and wait for its pods to exit."""
     legacy = [
         deployment
-        for deployment in resources.list_deployments(request_timeout=_REQUEST_TIMEOUT_SECONDS)
+        for deployment in resources.list_legacy_mount_candidates(request_timeout=_REQUEST_TIMEOUT_SECONDS)
         if _written_by_older_release(deployment.metadata.annotations or {})
     ]
     apps_api, _core_api = resources.api_clients()

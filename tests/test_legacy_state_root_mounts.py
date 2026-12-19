@@ -68,9 +68,9 @@ def test_startup_retires_old_workers_only_on_dedicated_backends(
     ("method", "error"),
     [
         ("_load_clients", ConfigException("Service host/port is not set.")),
-        ("list_deployments", ApiException(status=503, reason="Service Unavailable")),
-        ("list_deployments", WorkerBackendError("Kubernetes Deployment list returned invalid JSON.")),
-        ("list_deployments", ConnectionResetError("connection reset by peer")),
+        ("list_legacy_mount_candidates", ApiException(status=503, reason="Service Unavailable")),
+        ("list_legacy_mount_candidates", WorkerBackendError("Kubernetes Deployment list returned invalid JSON.")),
+        ("list_legacy_mount_candidates", ConnectionResetError("connection reset by peer")),
     ],
     ids=["config", "api", "backend", "transport"],
 )

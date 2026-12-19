@@ -790,10 +790,26 @@ class KubernetesResourceManager:
         return all(labels.get(key) == value for key, value in required.items())
 
     def list_deployments(self, *, request_timeout: float | None = None) -> list[KubernetesDeployment]:
-        """List lightweight worker snapshots without Kubernetes model deserialization."""
+        """List lightweight worker snapshots for this backend's current mode."""
+        deployments = self._list_deployment_snapshots(_list_selector(extra_labels=self._worker_labels), request_timeout)
+        return [
+            deployment
+            for deployment in deployments
+            if ((deployment.metadata.labels or {}).get(SCRATCH_WORKER_LABEL) == "true") == (self.config.scratch_only)
+        ]
+
+    def list_legacy_mount_candidates(self, *, request_timeout: float) -> list[KubernetesDeployment]:
+        """List Deployments in the startup retirement scope, regardless of the current worker mode."""
+        return self._list_deployment_snapshots(_list_selector(extra_labels=self.config.extra_labels), request_timeout)
+
+    def _list_deployment_snapshots(
+        self,
+        label_selector: str,
+        request_timeout: float | None,
+    ) -> list[KubernetesDeployment]:
         response = self._apps.list_namespaced_deployment(
             self.config.namespace,
-            label_selector=_list_selector(extra_labels=self._worker_labels),
+            label_selector=label_selector,
             _preload_content=False,
             _request_timeout=request_timeout,
         )
@@ -807,12 +823,7 @@ class KubernetesResourceManager:
         if not isinstance(payload, Mapping) or not isinstance(payload.get("items"), list):
             msg = "Kubernetes Deployment list returned an invalid items payload."
             raise WorkerBackendError(msg)
-        deployments = [_deployment_snapshot(item) for item in payload["items"]]
-        return [
-            deployment
-            for deployment in deployments
-            if ((deployment.metadata.labels or {}).get(SCRATCH_WORKER_LABEL) == "true") == (self.config.scratch_only)
-        ]
+        return [_deployment_snapshot(item) for item in payload["items"]]
 
     def read_deployment(self, name: str, *, request_timeout: float | None = None) -> KubernetesDeployment | None:
         """Read one Deployment, returning ``None`` for 404s."""
