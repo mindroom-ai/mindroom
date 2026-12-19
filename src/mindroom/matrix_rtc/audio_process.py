@@ -178,7 +178,7 @@ class ProcessLiveVoiceBridge:
         self._binding: str | None = None
         self._bound: asyncio.Event | None = None
         self._finishing = False
-        self._closing = False
+        self._close_task: asyncio.Task[None] | None = None
         self._closed = asyncio.Event()
         self._gone = asyncio.Event()
         self._termination_reported = False
@@ -207,7 +207,7 @@ class ProcessLiveVoiceBridge:
         """Report whether this publication was handled, so a pending Start remains retryable."""
 
         def authorized() -> bool:
-            return not self._closing and not self._gone.is_set() and self._roster == {share.identity} and allowed()
+            return not self._delegation_stopped() and self._roster == {share.identity} and allowed()
 
         def available() -> bool | None:
             if not self._agent_started or not self._options or not ready():
@@ -301,8 +301,7 @@ class ProcessLiveVoiceBridge:
             share is None
             or (share.identity, share.share_id) != (identity, share_id)
             or not self._agent_started
-            or self._closing
-            or self._termination_reported
+            or self._delegation_stopped()
             or not identity
             or self._roster != {identity}
             or str(UUID(share_id)) != share_id
@@ -383,27 +382,37 @@ class ProcessLiveVoiceBridge:
 
     def set_speaking_rate(self, rate: float) -> None:
         """Forward a speaking-rate adjustment to the child's live bridge."""
-        if not self._closing:
+        if self._close_task is None:
             self._send({"type": "SetSpeakingRate", "speed": rate})
 
-    async def aclose(self) -> None:
-        """Close the child's call, wait for its last events, then close the delegate."""
-        if self._closing:
+    def begin_close(self) -> None:
+        """Fence delegated work and signal Close before any teardown wait; keep reading final usage."""
+        if self._close_task is not None:
             return
-        self._closing = True
-        self.clear_screen()
-        if not self._gone.is_set():
-            self._send({"type": "Close"})
-            if not await self._wait_any(self._closed, self._gone, limit_s=_CLOSED_TIMEOUT_S):
-                logger.warning("call_audio_child_close_timed_out", timeout_s=_CLOSED_TIMEOUT_S)
-                self._child.kill()
+        self._close_task = asyncio.create_task(self._drain_close())
+        self._cancel_responds()
+        try:
+            self.clear_screen()
+        finally:
+            if not self._gone.is_set():
+                self._send({"type": "Close"})
+
+    async def aclose(self) -> None:
+        """Wait for the child's last events and close the responder once."""
+        self.begin_close()
+        assert self._close_task is not None
+        await asyncio.shield(self._close_task)
+
+    async def _drain_close(self) -> None:
+        if not self._gone.is_set() and not await self._wait_any(self._closed, self._gone, limit_s=_CLOSED_TIMEOUT_S):
+            logger.warning("call_audio_child_close_timed_out", timeout_s=_CLOSED_TIMEOUT_S)
+            self._child.kill()
         try:
             await asyncio.wait_for(self._child.wait(), _EXIT_TIMEOUT_S)
         except TimeoutError:
             self._child.kill()
         with contextlib.suppress(TimeoutError):
             await asyncio.wait_for(self._channel, _EXIT_TIMEOUT_S)
-        self._cancel_responds()
         await asyncio.gather(*self._responds.values(), return_exceptions=True)
         await self._finish_usage_saves()
         if self._options is not None and self._options.close_responder is not None:
@@ -458,23 +467,24 @@ class ProcessLiveVoiceBridge:
         elif kind == "DesktopPacket":
             self._receive_desktop(message["binding"], message["packet"])
         elif kind == "RespondRequest":
-            if "screen_frame" in message:
-                self._screen_request = message["req"]
-            self._responds[message["req"]] = asyncio.create_task(
-                self._respond(
-                    message["req"],
-                    message["prompt"],
-                    message.pop("screen_frame", None),
-                    message.get("desktop"),
-                ),
-            )
+            self._admit_respond(message)
         elif kind == "RespondCancel":
-            if (respond := self._responds.get(message["req"])) is not None:
+            if (respond := self._responds.get(message["req"])) is not None and not respond.cancelling():
                 respond.cancel()
         elif kind == "Closed":
             self._closed.set()
         else:
             self._dispatch_event(message)
+
+    def _admit_respond(self, message: dict[str, Any]) -> None:
+        if self._delegation_stopped():
+            return
+        request = message["req"]
+        if "screen_frame" in message:
+            self._screen_request = request
+        self._responds[request] = asyncio.create_task(
+            self._respond(request, message["prompt"], message.get("screen_frame"), message.get("desktop")),
+        )
 
     def _dispatch_event(self, message: dict[str, Any]) -> None:
         """Run the main-process callback for one event from the child's bridge."""
@@ -534,17 +544,19 @@ class ProcessLiveVoiceBridge:
                 error_type=type(error).__name__,
                 traceback_frames=exception_frames(error),
             )
-            self._send({"type": "RespondError", "req": request, "message": type(error).__name__})
+            if not self._delegation_stopped():
+                self._send({"type": "RespondError", "req": request, "message": type(error).__name__})
         else:
-            self._send(
-                {
-                    "type": "RespondResult",
-                    "req": request,
-                    "text": response.text,
-                    "tool_names": list(response.tool_names),
-                    "turn_id": response.turn_id,
-                },
-            )
+            if not self._delegation_stopped():
+                self._send(
+                    {
+                        "type": "RespondResult",
+                        "req": request,
+                        "text": response.text,
+                        "tool_names": list(response.tool_names),
+                        "turn_id": response.turn_id,
+                    },
+                )
         finally:
             self._responds.pop(request, None)
 
@@ -580,16 +592,19 @@ class ProcessLiveVoiceBridge:
     def _child_gone(self) -> None:
         """Fail pending requests; an unexpected exit after start ends the call as retryable."""
         self._gone.set()
+        self._cancel_responds()
         self.clear_screen()
         for reply in self._replies.values():
             if not reply.done():
                 reply.set_exception(RuntimeError("call audio process exited"))
-        if self._closing:
+        if self._close_task is not None:
             return
-        self._cancel_responds()
         if self._agent_started:
             logger.warning("call_audio_child_exited_unexpectedly")
             self._report_termination(retryable=True)
+
+    def _delegation_stopped(self) -> bool:
+        return self._close_task is not None or self._termination_reported or self._gone.is_set()
 
     def _cancel_responds(self) -> None:
         """Cancel running delegations; one already cancelling keeps running its cleanup."""
@@ -601,9 +616,8 @@ class ProcessLiveVoiceBridge:
         if self._termination_reported:
             return
         self._termination_reported = True
+        self._cancel_responds()
         self.clear_screen()
-        if self._options is not None and self._options.native_video:
-            self._cancel_responds()
         if self._options is not None and self._options.on_session_terminated is not None:
             self._options.on_session_terminated(retryable)
 

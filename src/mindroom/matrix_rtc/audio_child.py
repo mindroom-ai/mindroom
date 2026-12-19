@@ -277,6 +277,8 @@ class _AudioChild:
         speech: tuple[str, float] | None = None,
     ) -> CallAgentResponse:
         """Ask the main process to run one agent turn; cancelling asks it to cancel that turn."""
+        if self._closed:
+            raise asyncio.CancelledError
         request = self._next_request
         self._next_request += 1
         response = asyncio.get_running_loop().create_future()
@@ -325,6 +327,11 @@ class _AudioChild:
         if self._closed:
             return
         self._closed = True
+        # An already resolved future can still wake a runner; fence the runner before the first await.
+        if self._bridge is not None:
+            self._bridge.fence_delegation()
+        for response in self._responses.values():
+            response.cancel()
         self._close_desktop()
         self._desktop = None
         # An agent start still running holds the session lock that closing the bridge needs.
@@ -333,8 +340,6 @@ class _AudioChild:
         await asyncio.gather(*self._requests, return_exceptions=True)
         if self._bridge is not None:
             await self._bridge.aclose()
-        for response in self._responses.values():
-            response.cancel()
 
 
 def _die_with_parent() -> None:

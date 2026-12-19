@@ -123,6 +123,8 @@ class _LiveDelegationRunner:
 
     def user_spoke(self) -> None:
         """Snapshot the speaking share, not pixels; never carry it to a later delegation."""
+        if self._closed:
+            return
         self._utterance += 1
         if self._options.speech_responder is not None:
             responder = self._options.speech_responder()
@@ -319,7 +321,7 @@ class _LiveDelegationRunner:
         if self._options.desktop_relay and (relay := self._options.desktop_relay()):
             relay.close()
         for task, (_, capture_bound) in self._tasks.items():
-            if capture_bound or not capture_only:
+            if (capture_bound or not capture_only) and not task.cancelling():
                 task.cancel()
 
     def on_reconnected(self) -> None:
@@ -328,7 +330,9 @@ class _LiveDelegationRunner:
         self._delegation_ids.clear()
 
     def stop(self) -> None:
-        """Reject new work immediately when the provider session ends."""
+        """Permanently stop admission and commentary delivery before any teardown awaits."""
+        if self._closed:
+            return
         self._closed = True
         self.on_reconnected()
 
@@ -351,6 +355,7 @@ def _build_live_agent(  # noqa: C901 - SDK class is defined lazily
     Callable[[float], None],
     Callable[[GPTLiveSession | LiveWebRTCSession], None],
     Callable[[bool], None],
+    Callable[[], None],
 ]:
     """Load the optional SDK only when a Live call starts."""
     from livekit.agents import Agent  # noqa: PLC0415
@@ -391,6 +396,8 @@ def _build_live_agent(  # noqa: C901 - SDK class is defined lazily
         def attach(self, session: GPTLiveSession | LiveWebRTCSession) -> None:
             self._live_session = session
             self._delegations = _LiveDelegationRunner(options, session)
+            if self._exiting:
+                self._delegations.stop()
             session.on("input_speech_started", self._delegations.on_speech_started)
             if isinstance(session, GPTLiveSession):
                 session.on("delegation_created", self._on_delegation)
@@ -530,9 +537,7 @@ def _build_live_agent(  # noqa: C901 - SDK class is defined lazily
             self._end_provider_session(retryable=True)
 
         def _end_provider_session(self, *, retryable: bool) -> None:
-            self._cancel_recovery_deadline()
-            if self._delegations is not None:
-                self._delegations.stop()
+            self.fence_delegation()
             if self._live_session is not None:
                 # Close the queue before the SDK can reconnect, even with max_retry=0.
                 self._provider_close_task = asyncio.create_task(self._live_session.aclose())
@@ -580,9 +585,14 @@ def _build_live_agent(  # noqa: C901 - SDK class is defined lazily
                 else:
                     self._saved_voice_usage[session_id] = usage
 
-        async def on_exit(self) -> None:
+        def fence_delegation(self) -> None:
             self._exiting = True
             self._cancel_recovery_deadline()
+            if self._delegations is not None:
+                self._delegations.stop()
+
+        async def on_exit(self) -> None:
+            self.fence_delegation()
             if self._exit_task is None:
                 self._exit_task = asyncio.create_task(self._close())
             await wait_for_future_until_complete(self._exit_task)
@@ -616,7 +626,7 @@ def _build_live_agent(  # noqa: C901 - SDK class is defined lazily
 
     agent = LiveCallAgent()
 
-    return agent, agent.set_speaking_rate, agent.attach, agent.retire_speech
+    return agent, agent.set_speaking_rate, agent.attach, agent.retire_speech, agent.fence_delegation
 
 
 class LiveVoiceSession(VoiceSession):
@@ -624,6 +634,12 @@ class LiveVoiceSession(VoiceSession):
 
     _live_agent: Agent | None = None
     _suppress_wrapped_error = False
+    _fence_delegation: Callable[[], None] | None = None
+
+    def fence_delegation(self) -> None:
+        """Stop admitting and speaking delegated work without detaching provider usage listeners."""
+        if self._fence_delegation is not None:
+            self._fence_delegation()
 
     def _mark_moderation_error(self) -> None:
         # The SDK emits the wrapped error synchronously after the raw event and drops its code.
@@ -658,7 +674,7 @@ class LiveVoiceSession(VoiceSession):
         self._pending_speaking_rate = None
         if startup_speed is not None and startup_speed != 1.0:
             instructions = f"{instructions}\n\n{_live_speaking_rate_instruction(startup_speed)}"
-        self._live_agent, self._set_model_speaking_rate, attach, invalidate = _build_live_agent(
+        self._live_agent, self._set_model_speaking_rate, attach, invalidate, self._fence_delegation = _build_live_agent(
             options,
             instructions,
             self._mark_moderation_error,
@@ -703,6 +719,7 @@ class LiveVoiceSession(VoiceSession):
     async def aclose(self) -> None:
         """Settle delegates before the parent closes the normal agent cache."""
         agent, self._live_agent = self._live_agent, None
+        self._fence_delegation = None
         try:
             if agent is not None:
                 await agent.on_exit()
@@ -876,8 +893,8 @@ class LiveVoiceBridge(LiveVoiceSession, RealtimeVoiceBridge):
             if self._native_interrupted:
                 return
             self._native_interrupted = True
+            self.fence_delegation()
             self.clear_screen()
-            invalidate(False)
             session.stop()
             if terminate is not None:
                 terminate(True)
@@ -939,6 +956,7 @@ class LiveVoiceBridge(LiveVoiceSession, RealtimeVoiceBridge):
     async def aclose(self) -> None:
         """Unsubscribe before tearing down the room or waiting for pending voice work."""
         self._native_interrupted = True
+        self.fence_delegation()
         self.clear_screen()
         if self._screen is not None:
             await self._screen.aclose()

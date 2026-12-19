@@ -142,6 +142,8 @@ class CallSessionDeps:
     on_stopped: Callable[[], Coroutine[None, None, None]] | None = None
     #: Publish a safe, actionable failure notice into the Matrix room.
     on_failure: Callable[[str], Coroutine[None, None, None]] | None = None
+    #: Fence the process bridge synchronously, before cancellation or Matrix cleanup can yield.
+    begin_bridge_close: Callable[[], None] | None = None
 
 
 @dataclass
@@ -369,6 +371,8 @@ class CallSession:
                 self._run_stop(),
                 name=f"matrix_rtc_stop_{self.room_id}",
             )
+            if self.deps.begin_bridge_close is not None:
+                self.deps.begin_bridge_close()
         await asyncio.shield(self._stop_task)
 
     async def _run_stop(self) -> None:

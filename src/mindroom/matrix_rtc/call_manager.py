@@ -618,8 +618,6 @@ class _RoomCall:
         """Detach and stop the room's active session, if any."""
         session, self.session = self.session, None
         if session is not None:
-            if isinstance(session.deps.bridge, ProcessLiveVoiceBridge):
-                session.deps.bridge.clear_screen()
             await _stop_session(session, event=event)
 
     async def end_call(self, *, event: str = "call_session_stop_failed") -> None:
@@ -1978,6 +1976,7 @@ class CallManager:
                         logical_call,
                         message,
                     ),
+                    begin_bridge_close=bridge.begin_close if isinstance(bridge, ProcessLiveVoiceBridge) else None,
                 ),
             )
         except BaseException:

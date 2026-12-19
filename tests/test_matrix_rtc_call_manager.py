@@ -6566,20 +6566,24 @@ async def test_stop_still_tears_down_on_unexpected_clear_error() -> None:
 async def test_stop_drains_cancelled_background_tasks() -> None:
     """Session shutdown waits until cancelled background work has unwound."""
     session = _plain_session(_client(), FakeBridge())
-    cancelled = asyncio.Event()
+    started = asyncio.Event()
+    order: list[str] = []
+    session.deps.begin_bridge_close = lambda: order.append("fence")
 
     async def background() -> None:
+        started.set()
         try:
             await asyncio.Event().wait()
         finally:
-            cancelled.set()
+            order.append("background_cancelled")
 
     session._spawn(background())
-    await asyncio.sleep(0)
+    await started.wait()
 
     await session.stop()
+    await session.stop()
 
-    assert cancelled.is_set()
+    assert order == ["fence", "background_cancelled"]
     assert session._tasks == set()
 
 

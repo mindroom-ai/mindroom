@@ -13,7 +13,7 @@ import subprocess
 import sys
 import time
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, patch
@@ -207,6 +207,10 @@ class FakeLiveBridge:
             except asyncio.CancelledError:
                 self.start_cancelled = True
                 raise
+
+    def fence_delegation(self) -> None:
+        """Record terminal delegation fencing separately from media close."""
+        self.calls.append(("fence_delegation",))
 
     async def aclose(self) -> None:
         """Run the configured close hook."""
@@ -698,19 +702,24 @@ async def test_proxy_callbacks_run_in_main() -> None:
 async def test_proxy_aclose_order() -> None:
     """The responder closes only after the child confirmed Closed and its final usage was saved."""
     main = _main_side()
+    usage = LiveVoiceUsage("sess", "gpt-live-1", 1.0, 30.0, finalized=True)
+
+    async def close_responder() -> None:
+        assert main.usage == [usage]
+        main.events.append("close_responder")
+
     async with proxy_bridge() as (bridge, bridges, _children):
-        await bridge.start_agent(main.options())
+        await bridge.start_agent(replace(main.options(), close_responder=close_responder))
 
         async def final_usage() -> None:
             child_options = bridges[0].options
             assert child_options is not None
             assert child_options.record_usage is not None
-            await child_options.record_usage(LiveVoiceUsage("sess", "gpt-live-1", 1.0, 30.0, finalized=True))
+            await child_options.record_usage(usage)
             main.events.append("child_closed")
 
         bridges[0].on_close = final_usage
     assert main.events == ["instructions", "child_closed", "close_responder"]
-    assert main.usage == [LiveVoiceUsage("sess", "gpt-live-1", 1.0, 30.0, finalized=True)]
 
 
 @pytest.mark.asyncio
@@ -772,6 +781,74 @@ async def test_aclose_lets_a_cancelled_delegation_finish_its_cleanup() -> None:
         main.cleanup_gate.set()
         await asyncio.wait_for(closing, 5)
     assert main.events[-2:] == ["cleanup_done", "close_responder"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("terminal_event", ["close", "provider-terminated"])
+async def test_proxy_fences_delegation_while_usage_can_still_drain(terminal_event: str) -> None:  # noqa: PLR0915 - one wire exchange through shutdown.
+    """Terminal admission and delivery stop before the child or a cancelled responder has finished closing."""
+    main = _main_side()
+    release_respond = asyncio.Event()
+    received: list[str] = []
+
+    async def respond(prompt: str, _tools: object) -> CallAgentResponse:
+        received.append(prompt)
+        if prompt == "active":
+            main.respond_started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                main.respond_cancelled.set()
+                await release_respond.wait()
+        return CallAgentResponse("must not cross IPC")
+
+    parent_sock, child_sock = socket.socketpair()
+    bridge = ProcessLiveVoiceBridge(
+        local_identity="@bot:x:DEV",
+        e2ee_enabled=False,
+        start_child=lambda: (parent_sock, IdleProcess()),
+    )
+    reader, writer = await asyncio.open_unix_connection(sock=child_sock)
+    closing = None
+    try:
+        async with asyncio.timeout(5):
+            starting = asyncio.create_task(bridge.start_agent(replace(main.options(), respond=respond)))
+            start = await read_frame(reader)
+            assert start is not None
+            assert start["type"] == "Start"
+            start_agent = await read_frame(reader)
+            assert start_agent is not None
+            assert start_agent["type"] == "StartAgent"
+            writer.write(encode_frame({"type": "Ok", "id": start_agent["id"]}))
+            await starting
+            writer.write(encode_frame({"type": "RespondRequest", "req": 1, "prompt": "active"}))
+            await main.respond_started.wait()
+            if terminal_event == "close":
+                closing = asyncio.create_task(bridge.aclose())
+                assert await read_frame(reader) == {"type": "Close"}
+            else:
+                writer.write(encode_frame({"type": "Terminated", "retryable": True}))
+            usage = LiveVoiceUsage("sess", "gpt-live-1", 1.0, 30.0, finalized=True)
+            writer.write(
+                encode_frame({"type": "RespondRequest", "req": 2, "prompt": "late"})
+                + encode_frame({"type": "Usage", **asdict(usage)}),
+            )
+            await _until(lambda: main.usage == [usage])
+            assert (main.respond_cancelled.is_set(), received) == (True, ["active"])
+            assert "close_responder" not in main.events
+            release_respond.set()
+            await _until(lambda: not bridge._responds)
+            bridge.set_frame_key("caller", b"synthetic", 0)  # An outbound barrier after the responder unwound.
+            barrier = await read_frame(reader)
+            assert barrier is not None
+            assert barrier["type"] == "SetFrameKey"
+            if closing is not None:
+                writer.write(encode_frame({"type": "Closed"}))
+    finally:
+        release_respond.set()
+        writer.close()
+        await asyncio.wait_for(closing if closing is not None else bridge.aclose(), 5)
+    assert main.events[-1] == "close_responder"
 
 
 @pytest.mark.asyncio
