@@ -763,11 +763,6 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                     or sandbox is True
                     or mount_dir is not None
                     or mount_read_only is True
-                    or (
-                        self._auxiliary_scratch
-                        and not self._named_workers
-                        and (sandbox is not None or mount_read_only is not None)
-                    )
                 ),
             )
             read_only = self._local_sandbox_active and self._local_sandbox == "read_only"

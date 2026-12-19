@@ -285,8 +285,8 @@ async def test_unavailable_auxiliary_selectors_do_not_become_local_commands(
         {"mount_read_only": "none"},
         {"sandbox": True},
         {"mount_read_only": True},
-        {"sandbox": False},
-        {"mount_read_only": False},
+        {"sandbox": "false"},
+        {"mount_read_only": 0},
     ]
     # Owning ordinary cleanup does not grant auxiliary admission.
     owner = idle_worker_cleanup_owner(auxiliary_scratch=unavailable != "cleanup")
@@ -297,6 +297,8 @@ async def test_unavailable_auxiliary_selectors_do_not_become_local_commands(
             [
                 calls(tool_call("run_shell_command", "null", args="printf local", worker=None)),
                 calls(tool_call("run_shell_command", "omitted", args="printf local")),
+                calls(tool_call("run_shell_command", "null-false", args="printf local", worker=None, sandbox=False)),
+                calls(tool_call("run_shell_command", "omitted-false", args="printf local", mount_read_only=False)),
                 calls(
                     *(
                         tool_call("run_shell_command", str(i), args=["touch", str(mark)], **kwargs)
@@ -311,8 +313,8 @@ async def test_unavailable_auxiliary_selectors_do_not_become_local_commands(
     [definition] = model.requests[0].tools
     assert "worker" not in definition.parameters["properties"]
     assert not mark.exists(), [t.result for t in record.tools if not t.is_error]
-    assert [t.result for t in record.tools[:2]] == ["local", "local"]
-    refused = record.tools[2:]
+    assert [t.result for t in record.tools[:4]] == ["local"] * 4
+    refused = record.tools[4:]
     assert len(refused) == len(selectors)
     assert all(t.is_error and "not executed" not in str(t.result) for t in refused)
 
