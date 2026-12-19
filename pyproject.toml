@@ -324,13 +324,15 @@ lumalabs = [
 ]
 matrix_api = []
 matrix_calls = [
-  "aiortc>=1.17.2,<1.18",
   # 1.8.9 runs on OpenAI SDK 3. Each release pins livekit exactly (1.8.9 to 1.8.10 on 1.1.21, 1.8.11 on 1.2.0), and the
   # call tests cover the audio mixer of the locked one. 1.8.12 changes GPT Live delegation events and transcript
   # delivery, which the call agent does not follow yet.
   "livekit-agents[openai]>=1.8.9,<1.8.12",
 ]
 matrix-e2ee = []
+matrix_live_video = [
+  "aiortc>=1.17.2,<1.18",
+]
 matrix_message = []
 matrix_room = []
 matrix_user = []

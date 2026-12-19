@@ -199,7 +199,8 @@ Do not share information you would not send to these services.
 
 #### Native viewing with GPT-Live 1.2
 
-If you manage call dependencies manually, refresh the `matrix_calls` extra before enabling native video.
+When native video is enabled, MindRoom installs the `matrix_live_video` extra alongside `matrix_calls` at agent startup unless auto-install is disabled.
+For a manual install, use `pip install "mindroom[matrix_calls,matrix_live_video]"` or `uv sync --extra matrix_calls --extra matrix_live_video`.
 Use a profile with native video enabled and choose the separate OpenAI live viewing option in the Mac picker.
 Ask questions about the live view naturally.
 Ask for ordinary delegated work, such as research, memory, or a speaking-rate change, in your own words, including after Stop.

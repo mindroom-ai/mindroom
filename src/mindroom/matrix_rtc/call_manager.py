@@ -706,20 +706,20 @@ async def maybe_build_call_manager(
     if agent_name not in config.agents:
         return None
     profile = config.calls.resolve_agent_config(agent_name)
-    modules = (
-        [*MATRIX_CALLS_MODULES, "aiortc"]
-        if profile.backend == "live" and profile.native_video
-        else MATRIX_CALLS_MODULES
-    )
+    extras = [("matrix_calls", MATRIX_CALLS_MODULES)]
+    if profile.backend == "live" and profile.native_video:
+        extras.append(("matrix_live_video", ["aiortc"]))
+    installed = False
     try:
-        # Installing the extra can take minutes; a worker thread keeps the event loop serving other bots.
-        installed = await asyncio.to_thread(
-            ensure_optional_deps,
-            modules,
-            "matrix_calls",
-            runtime_paths,
-            missing_message="install mindroom with the [matrix_calls] extra",
-        )
+        # Installing an extra can take minutes; a worker thread keeps the event loop serving other bots.
+        for extra, modules in extras:
+            installed |= await asyncio.to_thread(
+                ensure_optional_deps,
+                modules,
+                extra,
+                runtime_paths,
+                missing_message=f"install mindroom with the [{extra}] extra",
+            )
     except ImportError as exc:
         logger.warning("calls_enabled_but_dependencies_missing", agent=agent_name, hint=str(exc))
         return None

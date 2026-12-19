@@ -388,7 +388,7 @@ class _AuthorizedParticipantAudioInput:
             await asyncio.gather(*self._close_tasks, return_exceptions=True)
 
 
-#: Base call modules; native-video profiles additionally require aiortc from the same extra.
+#: Base call modules; native video adds a separate optional extra.
 MATRIX_CALLS_MODULES = ["livekit.rtc", "livekit.agents", "livekit.plugins.openai"]
 
 

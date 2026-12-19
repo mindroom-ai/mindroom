@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import gc
+import importlib.metadata
 import importlib.util
 import json
 import os
@@ -3777,14 +3778,31 @@ async def test_maybe_build_call_manager_respects_configuration(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("backend", ["realtime", "cascaded", "live", "native"])
-async def test_older_matrix_calls_extra_without_aiortc(
+@pytest.mark.parametrize("aiortc_version", [None, "1.16.0"], ids=["absent", "incompatible"])
+async def test_older_matrix_calls_extra_only_needs_compatible_aiortc_for_native(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     backend: str,
+    aiortc_version: str | None,
 ) -> None:
-    """With manual dependency management, only native opt-in needs WebRTC to build its manager."""
+    """Manual legacy call installs work even when an unrelated incompatible aiortc is present."""
     real_find_spec = importlib.util.find_spec
-    monkeypatch.setattr(importlib.util, "find_spec", lambda name: None if name == "aiortc" else real_find_spec(name))
+    real_version = importlib.metadata.version
+
+    def find_spec(name: str) -> object:
+        if name == "aiortc":
+            return object() if aiortc_version else None
+        return real_find_spec(name)
+
+    def version(name: str) -> str:
+        if name == "aiortc":
+            if aiortc_version is None:
+                raise importlib.metadata.PackageNotFoundError(name)
+            return aiortc_version
+        return real_version(name)
+
+    monkeypatch.setattr(importlib.util, "find_spec", find_spec)
+    monkeypatch.setattr(importlib.metadata, "version", version)
     paths = replace(test_runtime_paths(tmp_path), process_env={"MINDROOM_NO_AUTO_INSTALL_TOOLS": "1"})
     config = {"realtime": _config, "cascaded": _cascaded_config, "live": _live_config}.get(backend)
     manager = await maybe_build_call_manager(
@@ -3804,26 +3822,35 @@ async def test_older_matrix_calls_extra_without_aiortc(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("outcome", ["installed", "auto_install_disabled", "install_failed"])
-async def test_maybe_build_call_manager_auto_installs_missing_livekit_package(
+@pytest.mark.parametrize(
+    ("package", "outcome"),
+    [
+        ("livekit", "installed"),
+        ("livekit", "auto_install_disabled"),
+        ("livekit", "install_failed"),
+        ("aiortc", "installed"),
+    ],
+)
+async def test_maybe_build_call_manager_auto_installs_missing_extra(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    package: str,
     outcome: str,
 ) -> None:
-    """A missing matrix_calls extra is installed before building; when it cannot be, calls stay off without crashing."""
-    livekit_installed = False
+    """Install the profile's missing extra before building; unavailable dependencies keep calls off."""
+    installed = False
     real_find_spec = importlib.util.find_spec
 
     def find_spec(name: str, *args: object) -> object:
-        if name.startswith("livekit") and not livekit_installed:
-            msg = "No module named 'livekit'"
+        if name.split(".", 1)[0] == package and not installed:
+            msg = f"No module named {package!r}"
             raise ModuleNotFoundError(msg)
         return real_find_spec(name, *args)
 
     def install(_extras: list[str]) -> bool:
-        nonlocal livekit_installed
-        livekit_installed = outcome == "installed"
-        return livekit_installed
+        nonlocal installed
+        installed = outcome == "installed"
+        return installed
 
     install_extras = MagicMock(side_effect=install)
     monkeypatch.setattr("importlib.util.find_spec", find_spec)
@@ -3835,7 +3862,7 @@ async def test_maybe_build_call_manager_auto_installs_missing_livekit_package(
     with capture_logs() as logs:
         manager = await maybe_build_call_manager(
             agent_name="helper",
-            config=_config(),
+            config=_live_config(native_video=True) if package == "aiortc" else _config(),
             client=_client(),
             runtime_paths=resolve_runtime_paths(
                 config_path=config_path,
@@ -3853,7 +3880,7 @@ async def test_maybe_build_call_manager_auto_installs_missing_livekit_package(
     if outcome == "auto_install_disabled":
         install_extras.assert_not_called()
     else:
-        install_extras.assert_called_once_with(["matrix_calls"])
+        install_extras.assert_called_once_with(["matrix_live_video" if package == "aiortc" else "matrix_calls"])
     if outcome == "installed":
         assert isinstance(manager, CallManager)
         assert "calls_optional_dependencies_auto_installed" in events

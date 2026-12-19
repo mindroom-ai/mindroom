@@ -13,11 +13,21 @@ from structlog.testing import capture_logs
 
 from mindroom.matrix_rtc.live_relay import LiveRelay, desktop_turn
 from mindroom.matrix_rtc.live_voice_agent import _live_speaking_rate_instruction, _LiveDelegationRunner
-from mindroom.matrix_rtc.live_webrtc import SettledCallerRequest
 from mindroom.matrix_rtc.voice_agent import CallAgentResponse, LiveVoiceAgentOptions
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+    from mindroom.matrix_rtc.live_webrtc import SettledCallerRequest
+
+
+@pytest.fixture
+def settled_request() -> type[SettledCallerRequest]:
+    """Keep voice-only runner tests importable without the native extra."""
+    pytest.importorskip("aiortc")
+    from mindroom.matrix_rtc.live_webrtc import SettledCallerRequest  # noqa: PLC0415 - optional native transport
+
+    return SettledCallerRequest
 
 
 class CommentarySink:
@@ -395,7 +405,9 @@ async def test_new_speech_strips_the_image_from_a_queued_delegation() -> None:
 
 
 @pytest.mark.asyncio
-async def test_native_delegate_uses_desktop_relay_only_for_explicit_settled_control() -> None:
+async def test_native_delegate_uses_desktop_relay_only_for_explicit_settled_control(
+    settled_request: type[SettledCallerRequest],
+) -> None:
     """A plain request never receives the paired binding, even with an open relay."""
     relay = Mock(spec=LiveRelay, turn="binding", closed=False)
     snapshot = Mock()
@@ -419,17 +431,17 @@ async def test_native_delegate_uses_desktop_relay_only_for_explicit_settled_cont
     ordinary = "Remember that trains don't stop here on Sundays."
     control = "MindRoom, ask the agent to click Save, end request."
     corrected = f"{control} Actually, don't click it."
-    runner.submit_native("ordinary", SettledCallerRequest(ordinary, expires_at, ("caller", "mic")))
-    runner.submit_native("correction", SettledCallerRequest(corrected, expires_at, ("caller", "mic")))
+    runner.submit_native("ordinary", settled_request(ordinary, expires_at, ("caller", "mic")))
+    runner.submit_native("correction", settled_request(corrected, expires_at, ("caller", "mic")))
     runner.on_speech_started(InputSpeechStartedEvent())
-    runner.submit_native("control", SettledCallerRequest(control, expires_at, ("caller", "mic")))
+    runner.submit_native("control", settled_request(control, expires_at, ("caller", "mic")))
     await asyncio.gather(*runner._tasks)
     assert requests == [(ordinary, None), (corrected, None), (control, "binding")]
     snapshot.assert_not_called()
     relay.turn = "first"
     runner.on_speech_started(InputSpeechStartedEvent())
     relay.turn = "replacement"
-    runner.submit_native("replaced", SettledCallerRequest(control, expires_at, ("caller", "mic")))
+    runner.submit_native("replaced", settled_request(control, expires_at, ("caller", "mic")))
     await asyncio.gather(*runner._tasks)
     assert requests[-1] == (control, None)
     await runner.aclose()
@@ -440,7 +452,10 @@ async def test_native_delegate_uses_desktop_relay_only_for_explicit_settled_cont
     "loss",
     ["expired", "microphone-lost", "microphone-changed", "new-speech", "newer-request", "two-stale", "roster", "close"],
 )
-async def test_queued_native_delegate_rechecks_fresh_caller_authority(loss: str) -> None:
+async def test_queued_native_delegate_rechecks_fresh_caller_authority(
+    loss: str,
+    settled_request: type[SettledCallerRequest],
+) -> None:
     """Admission does not extend the deadline or survive loss of the verified microphone in the queue."""
     source: tuple[str, str] | None = ("caller", "mic")
     respond = AsyncMock(return_value=CallAgentResponse("Done."))
@@ -452,7 +467,7 @@ async def test_queued_native_delegate_rechecks_fresh_caller_authority(loss: str)
     loop = asyncio.get_running_loop()
     async with runner._lock:
         deadline = loop.time() + (0.01 if loss == "expired" else 5)
-        runner.submit_native("one", SettledCallerRequest("Find train times.", deadline, ("caller", "mic")))
+        runner.submit_native("one", settled_request("Find train times.", deadline, ("caller", "mic")))
         if loss == "expired":
             elapsed = asyncio.Event()
             loop.call_at(deadline + 0.001, elapsed.set)
@@ -468,7 +483,7 @@ async def test_queued_native_delegate_rechecks_fresh_caller_authority(loss: str)
         else:
             runner.user_spoke()
             if loss in {"newer-request", "two-stale"}:
-                runner.submit_native("two", SettledCallerRequest("Find buses instead.", deadline, ("caller", "mic")))
+                runner.submit_native("two", settled_request("Find buses instead.", deadline, ("caller", "mic")))
                 if loss == "two-stale":
                     runner.user_spoke()
         tasks = list(runner._tasks)
@@ -486,7 +501,10 @@ async def test_queued_native_delegate_rechecks_fresh_caller_authority(loss: str)
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("still", [False, True], ids=["control-without-relay", "still-bound"])
-async def test_stale_native_capture_work_is_silent_even_without_a_relay(still: bool) -> None:
+async def test_stale_native_capture_work_is_silent_even_without_a_relay(
+    still: bool,
+    settled_request: type[SettledCallerRequest],
+) -> None:
     """Feedback is for ordinary work only, never for a request with capture or control authority."""
     respond, snapshot = AsyncMock(), AsyncMock()
     sink = CommentarySink()
@@ -503,7 +521,7 @@ async def test_stale_native_capture_work_is_silent_even_without_a_relay(still: b
     prompt = "What is on the chart?" if still else "MindRoom, ask the agent to click Save, end request."
     async with runner._lock:
         runner.user_spoke()
-        runner.submit_native("capture", SettledCallerRequest(prompt, deadline, ("caller", "mic")))
+        runner.submit_native("capture", settled_request(prompt, deadline, ("caller", "mic")))
         runner.user_spoke()
     await asyncio.gather(*runner._tasks)
     respond.assert_not_awaited()
@@ -513,7 +531,9 @@ async def test_stale_native_capture_work_is_silent_even_without_a_relay(still: b
 
 
 @pytest.mark.asyncio
-async def test_native_live_keeps_explicit_stills_but_not_the_paired_control_binding() -> None:
+async def test_native_live_keeps_explicit_stills_but_not_the_paired_control_binding(
+    settled_request: type[SettledCallerRequest],
+) -> None:
     """A v1 speech snapshot is distinct from the independently scoped Desktop relay."""
     relay = Mock(spec=LiveRelay, turn="bound", closed=False)
     respond = AsyncMock()
@@ -538,7 +558,7 @@ async def test_native_live_keeps_explicit_stills_but_not_the_paired_control_bind
     runner.on_speech_started(InputSpeechStartedEvent())
     runner.user_spoke()
     expires_at = asyncio.get_running_loop().time() + 5
-    runner.submit_native("stills", SettledCallerRequest("What is on the chart?", expires_at, ("caller", "mic")))
+    runner.submit_native("stills", settled_request("What is on the chart?", expires_at, ("caller", "mic")))
     await asyncio.gather(*runner._tasks)
     still_responder.assert_awaited_once()
     respond.assert_not_awaited()
@@ -548,7 +568,10 @@ async def test_native_live_keeps_explicit_stills_but_not_the_paired_control_bind
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("capture", ["stills", "paired"])
-async def test_capture_boundary_preserves_accepted_voice_and_retires_only_bound_work(capture: str) -> None:
+async def test_capture_boundary_preserves_accepted_voice_and_retires_only_bound_work(
+    capture: str,
+    settled_request: type[SettledCallerRequest],
+) -> None:
     """Stop must not interrupt a plain research turn, even if a share-bound turn is queued."""
     entered, finish = asyncio.Event(), asyncio.Event()
 
@@ -573,14 +596,14 @@ async def test_capture_boundary_preserves_accepted_voice_and_retires_only_bound_
         cast("GPTLiveSession", sink),
     )
     deadline = asyncio.get_running_loop().time() + 5
-    runner.submit_native("voice", SettledCallerRequest("Find the next train.", deadline, ("caller", "mic")))
+    runner.submit_native("voice", settled_request("Find the next train.", deadline, ("caller", "mic")))
     async with asyncio.timeout(2):
         await entered.wait()
         use_still = capture == "stills"
         runner.on_speech_started(InputSpeechStartedEvent())
         runner.user_spoke()
         text = "What is visible?" if use_still else "MindRoom, ask the agent to click Save, end request."
-        runner.submit_native("share", SettledCallerRequest(text, deadline, ("caller", "mic")))
+        runner.submit_native("share", settled_request(text, deadline, ("caller", "mic")))
         ordinary, captured = tuple(runner._tasks)
         runner.retire_speech()
         finish.set()

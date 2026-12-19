@@ -54,6 +54,27 @@ pytestmark = pytest.mark.asyncio
 _ID = "live_synthetic"
 
 
+@pytest.mark.parametrize(
+    ("utterance", "acknowledgment"),
+    [
+        ("go ahead please", True),
+        ("please go ahead", True),
+        ("okay yeah go ahead", True),
+        ("yes thank you", True),
+        ("yes please do", True),
+        ("yes please do it", True),
+        ("yes please go ahead", True),
+        ("that's the window right " * 30 + "thanks", True),
+        ("okay please go ahead and send it", False),
+        ("go aheadplease", False),
+        ("please don't", False),
+    ],
+)
+async def test_acknowledgment_composes_complete_atoms(utterance: str, acknowledgment: bool) -> None:
+    """Only entire combinations of the closed acknowledgment phrases match."""
+    assert bool(live_webrtc._ACKNOWLEDGMENT.fullmatch(utterance)) is acknowledgment
+
+
 def _pcm(frequency: int, rate: int) -> bytes:
     return (10_000 * np.sin(2 * np.pi * frequency * np.arange(rate // 50) / rate)).astype("int16").tobytes()
 
@@ -1003,9 +1024,9 @@ async def test_native_voice_runner_keeps_sdk_greeting_rate_usage_and_caller_auth
             respond.assert_awaited_once_with(" Please find the train times but don't book anything.", None)
 
             await _quiet_hint(provider, "same_speech", offset_ms=3300)
-            provider.send("session.input_transcript.delta", delta="Yes, please go ahead.", start_ms=4200, end_ms=4500)
+            provider.send("session.input_transcript.delta", delta="Okay, yeah, go ahead.", start_ms=4200, end_ms=4500)
             await _quiet_hint(provider, "confirmation", offset_ms=4600)
-            assert await finals.get() == "Yes, please go ahead."
+            assert await finals.get() == "Okay, yeah, go ahead."
             respond.assert_awaited_once()
 
             provider.send(

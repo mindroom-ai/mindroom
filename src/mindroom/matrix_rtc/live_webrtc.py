@@ -47,11 +47,12 @@ _SPEECH_GAP = 0.8  # Match the WebSocket SDK's pause on the model timeline; not 
 _REQUEST_MAX_AGE = 5.0
 _REQUEST_MAX_CHARS = 1800
 # These acknowledge a conversation, not a new independent request to the normal agent.
-_ACKNOWLEDGMENT = re.compile(
-    r"(?:yes|yeah|yep|sure|ok(?:ay)?|right|no)"
-    r"(?: please| thanks| go ahead| do (?:it|that)| that's (?:it|right|the window))*+"
-    r"|go ahead|do (?:it|that)|please do|that's (?:it|right|the window)|thank you|thanks",
+# Match "please do it/that" together so the shorter "please do" cannot strand its last word.
+_ACKNOWLEDGMENT_ATOM = (
+    r"(?>yes|yeah|yep|sure|ok(?:ay)?|right|no|go ahead|do (?:it|that)|"
+    r"please(?: do(?: (?:it|that))?)?|that's (?:it|right|the window)|thank you|thanks)"
 )
+_ACKNOWLEDGMENT = re.compile(rf"{_ACKNOWLEDGMENT_ATOM}(?: {_ACKNOWLEDGMENT_ATOM})*+")
 _OPUS_RATE = 48_000
 _AUDIO_SAMPLES = 960  # aiortc's Opus encoder uses 20 ms frames.
 _AUDIO_STEP = _AUDIO_SAMPLES / _OPUS_RATE
