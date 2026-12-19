@@ -8,6 +8,8 @@ limit, the media fallback prompt, and the request log, then through its fallback
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
+from contextvars import ContextVar
 from enum import Enum
 from functools import cache, partial
 from typing import TYPE_CHECKING, Any, Final, TypedDict, cast, get_args
@@ -72,7 +74,7 @@ from mindroom.tool_system.context_scope import current_budget_monitor, current_r
 from mindroom.tool_system.runtime_context import live_runtime_config
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Sequence
+    from collections.abc import AsyncIterator, Callable, Iterator, Sequence
 
     from mindroom.ai_policy import AIPolicyError, AIPolicyScope
     from mindroom.budgets.monitor import BudgetMonitor
@@ -92,11 +94,15 @@ __all__ = [
     "check_extra_kwargs",
     "configured_model",
     "fallback_eligibility",
+    "model_policy_prerequisites",
     "model_token_counter",
+    "require_model_allowed",
     "supports_tool_free_requests",
 ]
 
 logger = get_logger(__name__)
+
+_REQUIRED_MODELS: ContextVar[tuple[str, ...]] = ContextVar("required_models", default=())
 
 _CLAUDE_PROVIDERS = frozenset(get_args(ClaudeRouteKind.__value__))
 _COUNTER_FAMILIES = dict.fromkeys(_CLAUDE_PROVIDERS | {"claude_code"}, "claude") | {"google": "gemini"}
@@ -237,6 +243,37 @@ def _model_denial(
     )
 
 
+@contextmanager
+def model_policy_prerequisites(*model_names: str) -> Iterator[None]:
+    """Keep all required models' policy in force through every provider attempt."""
+    token = _REQUIRED_MODELS.set(model_names)
+    try:
+        yield
+    finally:
+        _REQUIRED_MODELS.reset(token)
+
+
+def _require_prerequisites(config: Config, live: Config, purpose: AIPurpose) -> tuple[str, ...]:
+    """Require the chain-wide models and return their checked references."""
+    required_models = _REQUIRED_MODELS.get()
+    for required in required_models:
+        if denial := _model_denial(config, required, purpose, site="model_provider", live=live):
+            denial.is_prerequisite = True
+            raise denial
+    return required_models
+
+
+def require_model_allowed(config: Config, model_name: str, *, purpose: AIPurpose) -> None:
+    """Apply live policy to a configured model without building its provider."""
+    live = live_runtime_config() or config
+    with refresh_active_ai_policy_scope(live):
+        required_models = _require_prerequisites(config, live, purpose)
+        if model_name not in required_models and (
+            denial := _model_denial(config, model_name, purpose, site="model_provider", live=live)
+        ):
+            raise denial
+
+
 def _policy_guard_stage(
     config: Config,
     model_name: str,
@@ -246,10 +283,8 @@ def _policy_guard_stage(
     """Build a stream stage that refuses a request under the model's live policy and bound scope."""
 
     def stream_in_scope(inner: ModelProvider, request: ModelRequest) -> AsyncIterator[StreamEvent]:
-        live = live_runtime_config() or config
-        with rebind_ai_policy_scope(bound_scope), refresh_active_ai_policy_scope(live):
-            if denial := _model_denial(config, model_name, purpose, site="model_provider", live=live):
-                raise denial
+        with rebind_ai_policy_scope(bound_scope):
+            require_model_allowed(config, model_name, purpose=purpose)
         return inner.stream(request)
 
     return stream_in_scope
@@ -441,7 +476,8 @@ def fallback_eligibility(
     def allowed(candidate: str) -> bool:
         live = live_runtime_config() or config
         with rebind_ai_policy_scope(bound_scope), refresh_active_ai_policy_scope(live):
-            if _model_denial(
+            required_models = _require_prerequisites(config, live, purpose)
+            if candidate not in required_models and _model_denial(
                 config,
                 candidate,
                 purpose,
@@ -549,10 +585,8 @@ def _build_single_provider(
     fallback: bool = False,
 ) -> ModelProvider:
     """Return the provider of the model configured as ``model_name`` alone, without its fallback chain."""
-    live = live_runtime_config() or config
-    with rebind_ai_policy_scope(bound_scope), refresh_active_ai_policy_scope(live):
-        if denial := _model_denial(config, model_name, purpose, site="model_provider", live=live):
-            raise denial
+    with rebind_ai_policy_scope(bound_scope):
+        require_model_allowed(config, model_name, purpose=purpose)
     model_config = configured_model(config, runtime_paths, model_name)
     codex_owner = (
         _codex_owner(config, runtime_paths, execution_identity) if is_user_scoped_codex_model(model_config) else None

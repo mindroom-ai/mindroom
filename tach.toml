@@ -7012,13 +7012,11 @@ depends_on = [
     "mindroom.helper_usage",
     "mindroom.routing_judgment",
     "mindroom.agent_descriptions",
-    "mindroom.constants",
     "mindroom.entity_resolution",
     "mindroom.matrix.client_visible_messages",
     "mindroom.providers.registry",
     "mindroom.agent_loop.helper",
     "mindroom.tool_system.events",
-    "mindroom.turn_model",
     "mindroom.tool_system.plugins",
     "mindroom.logging_config",
 ]
@@ -11528,6 +11526,7 @@ depends_on = [
     "mindroom.config.models",
     "mindroom.config.participation",
     "mindroom.config.resolution",
+    "mindroom.providers.openai",
 ]
 
 [[modules]]
@@ -13345,7 +13344,7 @@ from = ["mindroom.tool_system.runtime_context"]
 [[interfaces]]
 expose = ["live_config_context"]
 from = ["mindroom.tool_system.runtime_context"]
-visibility = ["mindroom.api.openai_compat", "mindroom.knowledge_graph.clients", "mindroom.response_runner", "mindroom.teams"]
+visibility = ["mindroom.api.openai_compat", "mindroom.knowledge_graph.clients", "mindroom.response_runner", "mindroom.router.relay", "mindroom.teams"]
 
 [[interfaces]]
 from = ["mindroom.tool_system.runtime_context"]
@@ -17487,6 +17486,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.routing_judgment"
 depends_on = [
+    "mindroom.ai_policy",
     "mindroom.config.judgment_resolution",
     "mindroom.config.judgment",
     "mindroom.constants",
@@ -17497,6 +17497,7 @@ depends_on = [
     "mindroom.judgment.conversation",
     "mindroom.judgment.evaluator",
     "mindroom.judgment.state",
+    "mindroom.providers.registry",
     "mindroom.tool_system.plugins",
 ]
 visibility = ["mindroom.routing", "mindroom.router.relay"]
@@ -22368,6 +22369,7 @@ depends_on = [
     "mindroom.routing",
     "mindroom.turn_origin",
     "mindroom.turn_record",
+    "mindroom.tool_system.runtime_context",
 ]
 
 [[modules]]

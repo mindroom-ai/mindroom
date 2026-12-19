@@ -12,6 +12,7 @@ from mindroom.ai_policy import (
     check_tags_allowed,
     entity_ai_policy_scope,
     intersect_allowlists,
+    is_model_allowed,
 )
 from mindroom.config import judgment_resolution as judgments
 from mindroom.config.agent import AgentConfig
@@ -387,8 +388,13 @@ def _room_sites(config: Config) -> Iterator[_Site]:
         if entities:
             yield _Site(f"room_models.{room}.routing", "routing", ref)
             matched = {shared for shared in shared_rooms if authored_rooms_match(room, shared)}
-            inherited_rooms.difference_update(matched)
-            yield _Site(f"room_models.{room}.judgment", "judgment", ref if matched else None)
+            if not matched:
+                continue
+            yield _Site(f"room_models.{room}.judgment", "judgment", ref)
+            # A personal override with no fallback is a gate, not the destination for an implicit judge.
+            substitute = judgments.router_override_replacement(config, ref)
+            if substitute is None or not is_model_allowed(config.ai_policy, config.models, ref, purpose="judgment"):
+                inherited_rooms.difference_update(matched)
     for room, ref in config.room_thread_summary_models.items():
         yield _Site(f"room_thread_summary_models.{room}", "summary", ref)
     if entities:

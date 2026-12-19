@@ -2,30 +2,33 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from itertools import islice
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from mindroom.agent_descriptions import describe_agent
+from mindroom.ai_policy import AIPolicyError
 from mindroom.config.judgment import LLMJudgmentConfig
-from mindroom.config.judgment_resolution import router_judgment
+from mindroom.config.judgment_resolution import router_judgment, router_override_replacement
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.judgment.conversation import message_judgment_text
 from mindroom.judgment.evaluator import create_choice_evaluator
 from mindroom.judgment.state import ChoiceQuestion, JudgmentMessage, fit_judgment_request
+from mindroom.providers.registry import model_policy_prerequisites, require_model_allowed
 from mindroom.thread_utils import thread_participation_messages
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.turn_model import ModelScope, resolve_turn_model
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Iterator, Sequence
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 
-__all__ = ["ResponderSelection", "judge_responder", "judge_thread_responder"]
+__all__ = ["ResponderSelection", "judge_responder", "judge_thread_responder", "resolve_router_model"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,6 +37,32 @@ class ResponderSelection:
 
     entity_name: str | None = None
     team_members: tuple[str, ...] = ()
+
+
+@contextmanager
+def resolve_router_model(
+    config: Config,
+    runtime_paths: RuntimePaths,
+    *,
+    room_id: str | None,
+    thread_id: str | None,
+    purpose: Literal["routing", "judgment"],
+) -> Iterator[str]:
+    """Bind the requesterless model for ordinary routing or implicit thread judgment."""
+    scope = ModelScope(entity=ROUTER_AGENT_NAME, room_id=room_id, thread_id=thread_id)
+    turn = resolve_turn_model(config, runtime_paths, scope, None)
+    if turn.source != "agent" and (replacement := router_override_replacement(config, turn.model_name)) is not None:
+        try:
+            require_model_allowed(config, turn.model_name, purpose=purpose)
+        except AIPolicyError:
+            # Retain the refused alias for judgment observers. The provider owns enforcement.
+            pass
+        else:
+            # The original override and its replacement both gate the whole substituted chain.
+            with model_policy_prerequisites(turn.model_name, replacement):
+                yield replacement
+            return
+    yield turn.model_name
 
 
 async def judge_responder(
@@ -188,27 +217,25 @@ async def judge_thread_responder(
     )
     if request is None:
         return fallback
-    settings = router_judgment(config) or LLMJudgmentConfig(
-        provider="llm",
-        model=resolve_turn_model(
+    with ExitStack() as stack:
+        settings = router_judgment(config) or LLMJudgmentConfig(
+            provider="llm",
+            model=stack.enter_context(
+                resolve_router_model(config, runtime_paths, room_id=room_id, thread_id=thread_id, purpose="judgment"),
+            ),
+            timeout_seconds=5.0,
+        )
+        evaluate = create_choice_evaluator(
+            settings,
             config,
             runtime_paths,
-            ModelScope(entity=ROUTER_AGENT_NAME, room_id=room_id, thread_id=thread_id),
-            None,
-        ).model_name,
-        timeout_seconds=5.0,
-    )
-    evaluate = create_choice_evaluator(
-        settings,
-        config,
-        runtime_paths,
-        owner=f"{runtime_paths.storage_root}:router",
-        question_id=question.id,
-        threshold=config.router.threshold,
-    )
-    if evaluate is None:
-        return fallback
-    result = await evaluate(request)
+            owner=f"{runtime_paths.storage_root}:router",
+            question_id=question.id,
+            threshold=config.router.threshold,
+        )
+        if evaluate is None:
+            return fallback
+        result = await evaluate(request)
     if result.failure is not None or result.decision is None:
         return fallback
     option = result.decision.option

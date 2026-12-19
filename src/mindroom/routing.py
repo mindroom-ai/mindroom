@@ -10,17 +10,15 @@ from mindroom.agent_descriptions import describe_agent
 from mindroom.agent_loop.helper import complete_prompt
 from mindroom.ai_policy import AIPolicyError
 from mindroom.config.judgment_resolution import router_judgment
-from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.helper_usage import record_system_usage
 from mindroom.llm.provider import RequestOverrides
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage, replace_visible_message
 from mindroom.providers import registry as provider_registry
-from mindroom.routing_judgment import ResponderSelection, judge_responder
+from mindroom.routing_judgment import ResponderSelection, judge_responder, resolve_router_model
 from mindroom.tool_system.events import body_without_tool_markers
 from mindroom.tool_system.plugins import config_plugins
-from mindroom.turn_model import ModelScope, resolve_turn_model
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -78,28 +76,28 @@ async def suggest_responder(
             )
             prompt = f"{config.get_prompt('ROUTER_THREAD_CONTEXT_HEADER')}\n{recent}\n{prompt}"
 
-        router_model_name = resolve_turn_model(
+        with resolve_router_model(
             config,
             runtime_paths,
-            ModelScope(entity=ROUTER_AGENT_NAME, room_id=room_id, thread_id=thread_id),
-            None,
-        ).model_name
-
-        provider = await provider_registry.abuild_model_provider(
-            config,
-            runtime_paths,
-            router_model_name,
+            room_id=room_id,
+            thread_id=thread_id,
             purpose="routing",
-        )
-        logger.info("using_router_model", model_name=router_model_name, model_id=provider.identity.id)
+        ) as router_model_name:
+            provider = await provider_registry.abuild_model_provider(
+                config,
+                runtime_paths,
+                router_model_name,
+                purpose="routing",
+            )
+            logger.info("using_router_model", model_name=router_model_name, model_id=provider.identity.id)
 
-        result = await complete_prompt(
-            provider,
-            prompt,
-            instructions=["Route messages to appropriate agents or teams"],
-            schema=_RoutingSuggestion,
-            overrides=RequestOverrides(prompt_cache=False),
-        )
+            result = await complete_prompt(
+                provider,
+                prompt,
+                instructions=["Route messages to appropriate agents or teams"],
+                schema=_RoutingSuggestion,
+                overrides=RequestOverrides(prompt_cache=False),
+            )
         await record_system_usage(result.usage, runtime_paths=runtime_paths, kind="routing")
         suggestion = result.content
         if not isinstance(suggestion, _RoutingSuggestion):

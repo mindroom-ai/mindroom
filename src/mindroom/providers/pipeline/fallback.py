@@ -224,6 +224,8 @@ async def _sendable(
             sent = sent.without_optional_tail()
             fits = await asyncio.to_thread(_fits, provider, sent, member.context_window)
     except Exception as error:
+        if isinstance(error, AIPolicyError) and error.is_prerequisite:
+            raise
         logger.warning(
             "model_fallback_skipped",
             model=member.name,
@@ -372,9 +374,12 @@ async def fallback_stream(  # noqa: C901, PLR0912, PLR0915 - one linear loop ove
                         omitted_optional_tail=request.optional_tail_id is not None and sent.optional_tail_id is None,
                     )
         except (AIPolicyError, ProviderError) as error:
-            # A fallback denied before its first event never took over from the preceding route.
-            if isinstance(error, AIPolicyError) and is_fallback and selection:
-                continue
+            if isinstance(error, AIPolicyError):
+                if error.is_prerequisite:
+                    raise
+                # A fallback denied before its first event never took over from the preceding route.
+                if is_fallback and selection:
+                    continue
             if selection:
                 _log_fallback(failure, to_model=member.name)
                 for transition in selection:

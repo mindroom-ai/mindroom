@@ -9,22 +9,31 @@ from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import nio
 import pytest
+from structlog.testing import capture_logs
 
 from mindroom.attachments.storage import _attachment_id_for_event, register_local_attachment
 from mindroom.authorization import ResponderCandidatePermissions
 from mindroom.bot_runtime_view import BotRuntimeState
 from mindroom.config.agent import AgentConfig
+from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.main import Config
+from mindroom.config.models import ModelConfig, RouterConfig
 from mindroom.constants import ATTACHMENT_IDS_KEY, FORK_CONTENT_KEY, ORIGINAL_SENDER_KEY, SOURCE_KIND_KEY
 from mindroom.conversation_resolver import MessageContext
 from mindroom.dispatch_handoff import PreparedIngress, prepare_media_ingress
 from mindroom.dispatch_source import SCHEDULED_SOURCE_KIND
 from mindroom.event_journal.models import EventClass, EventKind
+from mindroom.judgment.observation import bind_judgment_observer
+from mindroom.llm.errors import ModelSafeguardRefusal
 from mindroom.matrix.thread_history_result import ThreadHistoryResult
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.matrix_content_keys import ROUTE_EVENT_TYPE, SCHEDULED_HISTORY_LIMIT_KEY
 from mindroom.message_target import MessageTarget
 from mindroom.mid_turn import MidTurnMode
+from mindroom.orchestration.config_updates import build_config_update_plan
+from mindroom.providers import registry
+from mindroom.providers.pipeline import compose
+from mindroom.providers.pipeline.remote_media import remote_media_stream
 from mindroom.response_runner import ResponseRunner
 from mindroom.router.relay import execute_router_relay
 from mindroom.routing_judgment import ResponderSelection
@@ -46,6 +55,7 @@ from tests.bot_helpers import (
     make_test_agent_bot,
     unique_room_send_responses,
 )
+from tests.fakes.scripted_model import Await, ScriptedModel, answer
 from tests.identity_helpers import entity_ids
 from tests.journal_helpers import admit_dispatch_event
 from tests.matrix_state_helpers import make_room_get_state_mock, room_state_from_room
@@ -60,10 +70,12 @@ from tests.threading_helpers import seed_thread_history
 from tests.turn_dispatch_helpers import make_test_turn
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import AsyncIterator, Sequence
     from pathlib import Path
 
     from mindroom.attachments.storage import AttachmentRecord
+    from mindroom.config.ai_policy import AIPurpose
+    from mindroom.llm.provider import ModelProvider, ModelRequest, StreamEvent
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 
 
@@ -284,6 +296,131 @@ async def test_router_refreshes_deferred_fork_only_for_ai_selection(tmp_path: Pa
         [sent] = client.room_send.await_args_list
         route = parsed_route(sent.kwargs["content"], sender=owner.user_id)
         await _assert_fork_handoff_reply(config, route, local_history, fixed=mode == "fixed")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("purpose", ["routing", "judgment"])
+@pytest.mark.parametrize(
+    ("phase", "revoked"),
+    [
+        ("refresh", "personal"),
+        ("refresh", "operator"),
+        ("dispatch", "personal"),
+        ("dispatch", "operator"),
+        ("fallback", "personal"),
+        ("fallback", "operator"),
+        ("failure", "operator"),
+    ],
+)
+async def test_router_does_not_dispatch_after_ai_policy_publication(
+    tmp_path: Path,
+    purpose: AIPurpose,
+    revoked: str,
+    phase: str,
+) -> None:
+    """A policy-only reload can revoke either route after history refresh starts or after provider entry."""
+    config = _config(tmp_path, "general", "calculator")
+    config.router = RouterConfig(model="operator", judgment="disabled")
+    failover = phase in {"failure", "fallback"}
+    config.models["operator"] = ModelConfig(
+        provider="openai",
+        id="operator",
+        tags=["operator"],
+        fallbacks=["backup"] if failover else [],
+    )
+    config.models["backup"] = ModelConfig(provider="openai", id="backup", tags=["backup"])
+    config.models["personal"] = ModelConfig(
+        provider="codex",
+        id="personal",
+        tags=["personal"],
+        extra_kwargs={"auth_scope": "user"},
+    )
+    config.room_models["!test:localhost"] = "personal"
+    tags = ["personal", "operator", "backup"]
+    config.ai_policy = AIPolicyConfig(default=[], purposes={purpose: tags})
+    runtime = ready_runtime(config, runtime_paths_for(config))
+    owner = _owner_user()
+    bot = make_test_agent_bot(owner, orchestrator=runtime)
+    client = make_matrix_client_mock(user_id=owner.user_id)
+    bot.client = client
+    room = _router_room(owner.user_id)
+    client.rooms = {room.room_id: room}
+    client.room_send.return_value = _room_send_response("$route")
+    ids = entity_ids(config, runtime.runtime_paths)
+    for name in config.agents:
+        user = replace(make_mock_agent_user(), agent_name=name, user_id=ids[name].full_id)
+        make_test_agent_bot(user, orchestrator=runtime)
+    history = [
+        make_visible_message(sender="@user:localhost", body="context", event_id="$fork"),
+        *(
+            make_visible_message(sender=ids[name].full_id, body="answer")
+            for name in ("general", "calculator")
+            if purpose == "judgment"
+        ),
+    ]
+    event = PreparedIngress("@user:localhost", "$current", "go on", {"content": {"msgtype": "m.text", "body": "go on"}})
+    policy = AIPolicyConfig(default=[], purposes={purpose: [tag for tag in tags if tag != revoked]})
+    plan = build_config_update_plan(
+        current_config=config,
+        new_config=config.model_copy(update={"ai_policy": policy}),
+        bots=runtime.agent_bots,
+    )
+    assert not plan.requires_response_drain
+
+    def publish_at(stage: str) -> None:
+        if phase == stage:
+            runtime._publish_config(plan, staged=None)
+
+    async def refresh(*_args: object, **_kwargs: object) -> list[ResolvedVisibleMessage]:
+        publish_at("refresh")
+        return history
+
+    def dispatch(inner: ModelProvider, request: ModelRequest) -> AsyncIterator[StreamEvent]:
+        publish_at("fallback" if request.fallback_model else "dispatch")
+        return remote_media_stream(inner, request)
+
+    async def refuse() -> None:
+        publish_at("failure")
+        raise ModelSafeguardRefusal(provider="Synthetic")
+
+    output = '{"choice":"candidate_0"}' if purpose == "judgment" else '{"entity_name":"general","reasoning":"fit"}'
+    model = ScriptedModel([[Await(refuse)], answer(output)] if failover else [answer(output)])
+    summaries = []
+    with (
+        patch.object(
+            TurnPolicy,
+            "responder_candidates_for_room",
+            AsyncMock(return_value=[ids["general"], ids["calculator"]]),
+        ),
+        patch.object(bot._turn_dispatcher.deps.resolver, "fetch_thread_history", side_effect=refresh),
+        patch.object(registry, "_build_adapter", return_value=model),
+        patch.object(compose, "remote_media_stream", dispatch),
+        bind_judgment_observer(summaries.append),
+        capture_logs() as logs,
+    ):
+        await execute_router_relay(
+            bot._turn_dispatcher.deps,
+            room,
+            event,
+            history,
+            thread_id="$fork",
+            requester_user_id=event.sender,
+            restrictions=TurnRestrictions(),
+            requires_model_history_refresh=True,
+            handled_turn=TurnRecord.create([event.event_id], source_event_prompts={event.event_id: event.body}),
+        )
+
+    assert runtime.config is plan.new_config
+    assert [req.fallback_model for req in model.requests] == ([None] if failover else [])
+    [sent] = client.room_send.await_args_list
+    assert sent.kwargs["content"][ROUTE_EVENT_TYPE]["entity"] == ids["calculator"].full_id
+    assert any(
+        log.get("event") == "ai_policy_blocked" and log.get("destination") == f"models.{revoked}" for log in logs
+    )
+    assert all(log.get("event") != "model_fallback_used" for log in logs)
+    if purpose == "judgment":
+        [summary] = summaries
+        assert summary.failure == "policy_blocked"
 
 
 class TestAgentBot(AgentBotTestBase):
