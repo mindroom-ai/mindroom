@@ -78,6 +78,7 @@ workflow_write(action="start", source=None, path=None, name=None, args=None, tit
 workflow_write(action="cancel", run_id=...)
 workflow_write(action="steer", run_id=..., message=...)
 workflow_write(action="amend", run_id=..., source=None, path=None, reason=...)
+workflow_write(action="skip", run_id=..., node_id="n10", reason=..., attempt=None)
 workflow_write(action="resume", run_id=..., source=None, path=None, rerun=None, max_cost_usd=None)
 workflow_write(action="save", run_id=..., name=..., description=None)
 ```
@@ -124,8 +125,8 @@ A run that another call resumed since belongs to that call: the earlier one neit
 ## Steer Or Amend A Live Run
 
 The original requester can intervene in a root run through the owning agent's own Matrix bot in the exact room and thread, with current direct workflow tool access and the usual approval and hook policy.
-Calls through a team, including an ad hoc team, cannot steer or amend, and a direct turn cannot control a run started through a team's bot or another agent's bot.
-An interactive approval card for either action can expose the submitted arguments to the room, even though the workflow progress card does not.
+Calls through a team, including an ad hoc team, cannot use live controls, and a direct turn cannot control a run started through a team's bot or another agent's bot.
+An interactive approval card for a live control can expose the submitted arguments to the room, even though the workflow progress card does not.
 These calls return inline; omit `background_after`.
 Headless sessions, unattended or indirect calls, delegated children, and restricted turns cannot use them.
 
@@ -155,6 +156,31 @@ The replacement runs on a separate thread, so avoid Python features that require
 An explicit [resume](#resume-a-run) remains the way to rerun past calls deliberately.
 These guarantees cover recorded workflow SDK calls, not file writes, subprocesses, or other side effects done directly in Python.
 
+
+### Skip a running reviewer
+
+Use `workflow_read(action="get", run_id=...)` and `action="node"` to identify the running standalone `agent()` call in `parallel()` or `foreach()`.
+If the current script handles the intended skip, request it directly; otherwise **first** queue a complete `amend` that wraps the identical group with a handler like this, using the actual zero-based reviewer index:
+
+```python
+from mindroom.workflow import AgentError, PartialFailure
+
+try:
+    results = run_reviews()  # Keep the same parallel() or foreach() calls.
+except PartialFailure as exc:
+    error = exc.errors.get(9)
+    if set(exc.errors) != {9} or not isinstance(error, AgentError) or error.kind != "skipped":
+        raise
+    results = exc.results
+```
+
+**Then** call `workflow_write(action="skip", run_id=..., node_id="n10", reason="Nine reviews suffice")`, supplying the observed `attempt` if it is not the first attempt.
+This targets one currently running reviewer, not sessions, proxy calls, or a structured answer's correction turn.
+A `requested` receipt is not proof of a skip: inspect `action="node"` for the real outcome, and check `action="get"` for the amendment decision and final report.
+An answer that won the race is kept, and a stop with unknown effects is not a clean skip or an undo.
+The amendment can take over only after the group has settled and the original would fail from the skip alone.
+An uncaught failure without an accepted replacement still fails the run, with the other results retained at their original positions.
+Ordinary resume of the same call reuses a clean skip; use explicit `rerun` to retry it deliberately.
 
 ## What The Script Can Call
 

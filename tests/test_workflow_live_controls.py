@@ -24,7 +24,7 @@ from tests.test_workflow_local_integration import _kill_at, _start_job
 from tests.test_workflow_local_integration import local_stack as local_stack  # noqa: PLC0414 - pytest fixture
 from tests.test_workflow_local_integration import parity_stack as parity_stack  # noqa: PLC0414 - pytest fixture
 from tests.tool_job_helpers import wait_for_status
-from tests.workflow_helpers import HeldWrite
+from tests.workflow_helpers import CallFailed, HeldWrite
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -1668,3 +1668,103 @@ def main(args):
     pin = stack.store.get_source(run.run_id, 1, "review")
     assert (pin[0] if pin else None) == (refreshed if exists else None)
     assert [node.key for node in stack.store.nodes(run.run_id)] == (["@0", "@1"] if exists else ["@0"])
+
+
+_SKIP_GROUP = """\
+from mindroom.workflow import AgentError, PartialFailure, agent, parallel, tool
+
+
+def reviews():
+    return parallel([lambda i=i: agent(f"Review item {i}", name=f"review {i}") for i in range(10)])
+"""
+_SKIP_ORIGINAL = (
+    _SKIP_GROUP
+    + """\
+
+
+def main(args):
+    return reviews()
+"""
+)
+_SKIP_HANDLER = (
+    _SKIP_GROUP
+    + """\
+
+
+def main(args):
+    try:
+        return reviews()
+    except PartialFailure as exc:
+        if set(exc.errors) != {args["straggler"]} or not all(
+            isinstance(error, AgentError) and error.kind == "skipped" for error in exc.errors.values()
+        ):
+            raise
+        tool("counter", "append", line="review remaining results")
+        return exc.results
+"""
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("workflow_database", ["sqlite", "postgres"], indirect=True)
+@pytest.mark.parametrize("amend_first", [False, True], ids=["prepared", "amend-then-skip"])
+async def test_live_skip_keeps_nine_reviews_and_continues(
+    parity_stack: LocalWorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    amend_first: bool,
+) -> None:
+    """The child is really stopped and its indexed error is handled by the original or amended script."""
+    stack = parity_stack
+    stack.engine.agents = stack._agents
+    entered, stopped = asyncio.Event(), asyncio.Event()
+
+    async def hang() -> None:
+        entered.set()
+        try:
+            await asyncio.Future()
+        finally:
+            stopped.set()
+
+    model = stack.child_script([Await(hang), *answer("never")], *(answer("usable") for _ in range(9)))
+    stack.script_agents(monkeypatch)
+    source = (
+        _SKIP_ORIGINAL
+        if amend_first
+        else _SKIP_HANDLER.replace('set(exc.errors) != {args["straggler"]}', "len(exc.errors) != 1")
+    )
+    handle = await _start_job(stack, source, max_concurrent=10)
+    run_id = stack.run_id
+    await stack.until(
+        lambda: (
+            entered.is_set()
+            and sum(n.kind == "agent" and n.state is WorkflowNodeState.COMPLETED for n in stack.store.nodes(run_id))
+            == 9
+        ),
+    )
+    [straggler] = [n for n in stack.store.nodes(run_id) if n.state is WorkflowNodeState.RUNNING]
+    index = int(straggler.lane.rsplit(":p", 1)[1])
+    if amend_first:
+        candidate = _SKIP_HANDLER.replace('args["straggler"]', str(index))
+        receipt = await _amend(stack, run_id, source=candidate, reason="Use nine reviews")
+        assert receipt["status"] == "queued"
+    arguments = {"action": "skip", "run_id": run_id, "node_id": f"n{straggler.seq}", "reason": "Nine reviews suffice"}
+    if not amend_first:
+        with pytest.raises(CallFailed, match="inline workflow controls"):
+            await stack.call("workflow_write", background_after=0, **arguments)
+        with pytest.raises(CallFailed, match="running standalone agent"):
+            await stack.call("workflow_write", **(arguments | {"node_id": "n1"}))
+    receipt = json.loads(await stack.call("workflow_write", call_id="skip-review", **arguments))
+    assert receipt["status"] == "requested"
+    done = await stack.engine.wait(run_id)
+    assert json.loads(await stack.call("workflow_write", call_id="skip-review", **arguments)) == receipt
+    assert done.state is WorkflowRunState.COMPLETED, done.error
+    expected: list[str | None] = ["usable"] * 10
+    expected[index] = None
+    assert done.result == expected
+    assert stopped.is_set()
+    assert len(model.requests) == 10
+    assert stack.counting_tool.lines == ["review remaining results"]
+    if amend_first:
+        [decision] = stack.store.amendments(run_id)
+        assert decision.status == "applied"
+    await wait_for_status(stack.jobs, handle["job_id"], "completed")

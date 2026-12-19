@@ -1,7 +1,6 @@
 > Workflows — Script calls, agents & sessions. Public page: https://docs.mindroom.chat/tools/workflows/ · Task map: `page__tools__workflows__index.md`
 
 
-
 ## What The Script Can Call
 
 ```python

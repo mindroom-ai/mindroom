@@ -376,6 +376,8 @@ def decide(  # noqa: C901, PLR0911, PLR0912 - one outcome classification across 
         return "run"
     if live:
         return "attach"
+    if saved.state is WorkflowNodeState.FAILED and (saved.error or {}).get("kind") == "skipped":
+        return "recorded"
     return "hit" if saved.state is WorkflowNodeState.COMPLETED and cached else "run"
 
 

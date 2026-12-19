@@ -1810,12 +1810,13 @@ async def finish(
     result: object,
     error: str | None,
     continuation: str | None = None,
+    skipped_group: str | None = None,
 ) -> None:
     """Report under the admission lock, keeping budget cancellation outside that lock."""
     if engine.closed:
         msg = "The workflow gateway is shutting down."
         raise ScriptRuntimeUnavailableError(msg)
-    report = engine.spawn(None, _finish(engine, attempt, result, error, continuation), finishing=True)
+    report = engine.spawn(None, _finish(engine, attempt, result, error, continuation, skipped_group), finishing=True)
     await wait_for_future_until_complete(report)
 
 
@@ -1825,6 +1826,7 @@ async def _finish(
     result: object,
     error: str | None,
     continuation: str | None,
+    skipped_group: str | None,
 ) -> None:
     run_id = _attempt_run_id(attempt)
     async with _request_route(engine, attempt, continuation) as (run, candidate):
@@ -1850,8 +1852,18 @@ async def _finish(
                     drain_safe=True,
                     compatible=continuation is not None,
                 )
-            else:
-                amendments.write_fence(engine, run, drain_safe=True)
+            elif skipped_group is not None and continuation is not None and not engine.shutting_down:
+                prefix = await _recovery_prefix(engine, run)
+                if prefix.failure is None and prefix.omitted() is None:
+                    await amendments.offer_at_cut(
+                        engine,
+                        run,
+                        f"skip:{skipped_group}",
+                        skipped_group=skipped_group,
+                        drain_safe=True,
+                        compatible=True,
+                    )
+            amendments.write_fence(engine, run, drain_safe=True)
             report = partial(engine.store.update_run, run_id, run.epoch, when=SERVED_RUN_STATES)
             await run_blocking_until_complete(partial(report, result=result, error=error, finished_at=utc_timestamp()))
             if not engine.closed:

@@ -315,13 +315,13 @@ A worker isolates the unconfined tools that support worker routing (`shell`, `do
 The rest require the primary runtime and cannot run in a worker (`claude_agent`, `duckdb`, `pandas`, `sql`, `composio`, `browserbase`, and `stdio` MCP servers), so enable them only for agents trusted with everything the primary runtime can reach.
 `script` also runs in the primary process, but there it only reads the one source file it launches, from the agent workspace through no-follow descriptors whatever the agent's `file_access`, so it declares no file access; its scripts run on the worker backend.
 `workflow` runs in the primary process in the same way: for a start, edit, or live amendment by path it reads the one workspace source file using the authorized script source reader, and declares no file access.
-Live steering and amendment require the initiating requester and agent, matching the saved Matrix recipient, room, resolved thread, and session, with current tool access under normal policy and approvals.
+Live steering, amendment, and skip require the initiating requester and agent, matching the saved Matrix recipient, room, resolved thread, and session, with current tool access under normal policy and approvals.
 The saved recipient must be the agent itself, and callers in a team history scope cannot intervene even if that agent is the team's Matrix responder.
 An ad hoc team using the agent's own bot can leave the same saved owner as a direct start, because the team scope is available on the live call but not on the saved run.
 Detached, delegated, indirect, unattended, and restricted callers cannot borrow the run's grants.
 An amendment replays in the existing worker, with recorded SDK operations read-only until the server accepts the prefix and fences the old continuation.
 This fence does not confine arbitrary Python or undo effects outside the SDK; the worker remains the security boundary.
-Room workflow progress and tool trace previews do not include proposed source, the reason, or owner mail.
+Room workflow progress and tool trace previews do not include proposed source, amendment or skip reasons, or owner mail.
 Standard interactive approval sends a separate card to the conversation and may include the submitted source, reason or message for review.
 A shared-room approval card is not a private channel.
 Its scripts run in a dedicated worker when a worker backend is configured, and never fall back to the host when that backend is down.

@@ -418,7 +418,7 @@ def agent_tool_middleware(build: AgentBuild) -> tuple[ToolMiddleware, ...]:
 
 def _inline_workflow_control(call: ToolCall, *, depth: int) -> bool:
     if (call.function.registered_toolkit, call.function.name) != ("workflow", "workflow_write") or (
-        call.arguments.get("action") not in ("steer", "amend")
+        call.arguments.get("action") not in ("steer", "amend", "skip")
     ):
         return False
     if depth > 0:

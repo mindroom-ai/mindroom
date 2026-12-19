@@ -59,6 +59,7 @@ from mindroom.tools.native_helpers import validate_action_params
 from mindroom.turn_origin import TurnIntent
 from mindroom.workers.models import ScriptResourceProfileName  # noqa: TC001 - the tool schema reads it at runtime.
 from mindroom.workflow_constants import WORKFLOW_SCOPE_RECEIPT_PREFIX
+from mindroom.workflow_runs.agent_nodes import skip_agent
 from mindroom.workflow_runs.answers import handle_workflow_answer
 from mindroom.workflow_runs.limits import (
     WorkflowLimits,
@@ -125,7 +126,8 @@ _WORKFLOW_READ = "workflow_read"
 _WORKFLOW_WRITE = "workflow_write"
 _WORKFLOW_WRITE_DESCRIPTION = """\
 Run durable Python with `start` using one of `source`, `path`, or saved `name` (optional `resource_profile`, `max_cost_usd`). Use `resume` (optional `source`/`path`/`rerun`), `cancel`, or `save` by `run_id`.
-Same conversation: `steer` sends an advisory `message` to `inbox()`; `amend` queues full `source` or `path` with `reason` for future steps.
+Same conversation: `steer` sends a `message` to `inbox()`; `amend` queues full `source` or `path` with `reason` for future steps.
+`skip` requests stopping one direct parallel reviewer by `node_id` and `reason`; queue an amendment first unless the script handles the skip.
 Read source with `workflow_read(action="get", run_id=run_id, include_source=True)` and check `amendments` (`queued` isn't applied).
 
     from mindroom.workflow import agent, parallel, shell
@@ -143,7 +145,7 @@ _WORKFLOW_SDK_GUIDE = """\
 Change a running workflow
 
 Only the original requester can control a root run through the owning agent's own Matrix bot in the same room and thread, with current direct workflow access and normal approvals.
-Both controls return inline; omit `background_after`.
+Live controls return inline; omit `background_after`.
 - To advise the script, call `workflow_write(action="steer", run_id=run_id, message="Prioritize latency")`.
   This delivers owner mail without interrupting the script, which must read `inbox()` to act on it.
 - To change future steps, fetch the current `source` with `workflow_read(action="get", run_id=run_id, include_source=True)`.
@@ -152,7 +154,14 @@ Both controls return inline; omit `background_after`.
   No hook or checkpoint is needed: validation starts before a new top-level durable call or successful return from `main`, without interrupting active calls, groups, or nested workflows.
   A pending peer or human wait can delay that boundary indefinitely.
   Recorded SDK effects aren't repeated and the budget isn't reset; direct Python side effects aren't protected.
-  A `queued` receipt isn't acceptance; poll `workflow_read(action="get", run_id=run_id)` for the proposal ID in `amendments` to see `applied`, `rejected` (the original keeps running), or `overtaken`.
+  A `queued` receipt isn't acceptance; poll `workflow_read(action="get", run_id=run_id)` for the proposal ID in `amendments` to see `applied`, `rejected` (original stays in charge), or `overtaken`.
+- To use enough completed reviews, find the still-running standalone agent in parallel()/foreach() and its `node_id` and `attempt`.
+  Unless the script already handles the intended skip, FIRST use amend to queue a full replacement wrapping the identical group in `except PartialFailure as e`.
+  Require the expected failed index and `AgentError(kind="skipped")` in `e.errors`, re-raise other errors, and use `e.results` with its original indexes.
+  THEN call `workflow_write(action="skip", run_id=run_id, node_id="n10", reason="Nine reviews suffice")`; pass the observed `attempt` after the first attempt.
+  Skip requests stop only that reviewer, not sessions, proxy calls or schema correction turns; they neither undo tools nor replace a real answer.
+  Check `workflow_read(action="node")` for the actual outcome and `get` for the amendment decision and final report; `requested` isn't a skip result.
+  A clean skip can offer the amendment when the group has joined, not during it; without a handler, an uncaught skip still fails the run.
 
 Before (tests are running, review has not started):
 ```python
@@ -224,6 +233,7 @@ _WRITE_ALLOWED: dict[str, frozenset[str]] = {
     ),
     "cancel": frozenset({"run_id"}),
     "steer": frozenset({"run_id", "message"}),
+    "skip": frozenset({"run_id", "node_id", "reason", "attempt"}),
     "amend": frozenset({"run_id", "source", "path", "reason"}),
     "resume": frozenset({"run_id", "source", "path", "rerun", "max_cost_usd"}),
     "save": frozenset({"run_id", "name", "description"}),
@@ -237,6 +247,7 @@ _REQUIRED_PARAMS: dict[str, tuple[str, ...]] = {
     "node": ("run_id", "node_id"),
     "cancel": ("run_id",),
     "steer": ("run_id", "message"),
+    "skip": ("run_id", "node_id", "reason"),
     "amend": ("run_id", "reason"),
     "resume": ("run_id",),
     "save": ("run_id", "name"),
@@ -368,7 +379,7 @@ class WorkflowTools(Toolkit, ManagedWorkflowToolkit):
     @tool(description=_WORKFLOW_WRITE_DESCRIPTION, offer_background_after=True, offer_output_path=False)
     async def workflow_write(
         self,
-        action: Literal["start", "cancel", "resume", "save", "steer", "amend"],
+        action: Literal["start", "cancel", "resume", "save", "steer", "amend", "skip"],
         run_id: str | None = None,
         source: str | None = None,
         path: str | None = None,
@@ -382,6 +393,8 @@ class WorkflowTools(Toolkit, ManagedWorkflowToolkit):
         description: str | None = None,
         message: str | None = None,
         reason: str | None = None,
+        node_id: str | None = None,
+        attempt: int | None = None,
     ) -> str:
         """Manage durable Python workflows and change the future of a live run."""
         arguments: dict[str, Any] = {k: v for k, v in locals().items() if k not in {"self", "action"}}
@@ -391,7 +404,7 @@ class WorkflowTools(Toolkit, ManagedWorkflowToolkit):
         assert run_id is not None
         if action == "cancel":
             return await self._cancel(run_id)
-        if action in ("steer", "amend"):
+        if action in ("steer", "amend", "skip"):
             return await _live_control(action, run_id, arguments)
         assert name is not None
         async with _storage() as (store, owner):
@@ -889,6 +902,8 @@ async def _live_control(action: str, run_id: str, arguments: dict[str, Any]) -> 
     _require_live_owner(context, run)
     op_id = f"owner:{_inline_origin(context)}"
     source, reason = None, ""
+    if action == "skip":
+        return await engine.spawn(None, _live_skip(engine, context, run, op_id, arguments), finishing=True)
     if action == "amend":
         prior = await run_blocking_until_complete(engine.store.amendment, run_id, op_id)
         if prior is not None:
@@ -941,6 +956,30 @@ async def _live_control(action: str, run_id: str, arguments: dict[str, Any]) -> 
             )
         condition.notify_all()
     return json.dumps({"run_id": run_id, **receipt})
+
+
+async def _live_skip(
+    engine: WorkflowEngine,
+    context: ToolRuntimeContext,
+    run: WorkflowRun,
+    op_id: str,
+    arguments: dict[str, Any],
+) -> str:
+    reason = arguments["reason"].strip()
+    if len(reason) > 1000 or "\0" in reason:
+        msg = "Give a skip reason of at most 1,000 characters."
+        raise WorkflowRunStoreError(msg)
+    node_id = arguments["node_id"]
+    attempt = arguments["attempt"] if arguments["attempt"] is not None else 1
+    async with engine.condition(run.run_id):
+        current = await run_blocking_until_complete(_owned, engine.store, context, run.run_id)
+        _require_live_owner(context, current)
+        if attempt != current.attempt:
+            msg = "The skip targets a different attempt. Read the current run before requesting a skip."
+            raise WorkflowRunStoreError(msg)
+        await skip_agent(engine, current, node_id, op_id=op_id, reason=reason, epoch=run.epoch)
+    receipt = {"run_id": run.run_id, "id": op_id, "node_id": node_id, "attempt": attempt, "status": "requested"}
+    return json.dumps(receipt)
 
 
 def _in_owner_chain(store: WorkflowRunStore, inside: str | None, target: str) -> bool:

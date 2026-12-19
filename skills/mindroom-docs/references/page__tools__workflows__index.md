@@ -5,7 +5,7 @@ Public page: https://docs.mindroom.chat/tools/workflows/
 Choose a task or match the URL fragment:
 
 - Enable, start & manage runs: `page__tools__workflows__enable-start-manage-runs.md`
-  `#workflows` `#enable-the-tool` `#headless-turns` `#functions` `#steer-or-amend-a-live-run`
+  `#workflows` `#enable-the-tool` `#headless-turns` `#functions` `#steer-or-amend-a-live-run` `#skip-a-running-reviewer`
 
 - Script calls, agents & sessions: `page__tools__workflows__script-calls-agents-sessions.md`
   `#what-the-script-can-call` `#agents` `#structured-output` `#sessions`

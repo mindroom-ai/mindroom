@@ -93,7 +93,15 @@ def _incompatible() -> str:
     return "This worker SDK cannot validate an amendment."
 
 
-async def _offer(engine: WorkflowEngine, run: WorkflowRun, cut: str, *, compatible: bool, drain_safe: bool) -> None:
+async def _offer(
+    engine: WorkflowEngine,
+    run: WorkflowRun,
+    cut: str,
+    *,
+    compatible: bool,
+    drain_safe: bool,
+    skipped_group: str | None,
+) -> None:
     pending = await run_blocking_until_complete(engine.store.pending_amendment, run.run_id)
     if pending is None or engine.shutting_down:
         return
@@ -101,7 +109,8 @@ async def _offer(engine: WorkflowEngine, run: WorkflowRun, cut: str, *, compatib
     authorize = engine.live_control_refusal(run) if compatible else _incompatible
     admit = partial(_admit_while_open, engine.shutdown_signal, authorize)
     try:
-        offer = await run_blocking_until_complete(engine.store.decide_amendment, run, pending, "validating", admit)
+        decide = partial(engine.store.decide_amendment, run, pending, "validating", admit, skipped_group=skipped_group)
+        offer = await run_blocking_until_complete(decide)
     except ScriptRuntimeUnavailableError:
         if not (drain_safe and engine.shutting_down):
             raise
@@ -138,11 +147,12 @@ async def offer_at_cut(
     *,
     compatible: bool,
     drain_safe: bool = False,
+    skipped_group: str | None = None,
 ) -> None:
-    """Fence a new root call or successful report, parking the original if a cut is offered."""
+    """Fence a root call or report, parking the original if a safe cut is offered."""
     _require_current(engine, run)
     if not engine.shutting_down and run.run_id not in engine.validations:
-        await _offer(engine, run, cut, compatible=compatible, drain_safe=drain_safe)
+        await _offer(engine, run, cut, compatible=compatible, drain_safe=drain_safe, skipped_group=skipped_group)
     if (active := _parked_validation(engine, run, drain_safe=drain_safe)) is not None:
         if cut == active.cut:
             raise AmendmentControl("offer", revision=active.revision, source=active.source)  # noqa: EM101 - Protocol action, not an error message.

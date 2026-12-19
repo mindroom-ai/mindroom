@@ -144,7 +144,9 @@ class _SavedSourceMissingError(WorkflowError):
 
 
 class AgentError(WorkflowError):
-    """kind: failed | cancelled | denied | timeout | schema | refused | interrupted | indeterminate."""
+    """kind: failed | cancelled | skipped | denied | timeout | schema | refused | interrupted | indeterminate."""
+
+    _recorded_skip = False
 
 
 class ToolError(WorkflowError):
@@ -178,6 +180,8 @@ class PartialFailure(WorkflowError):  # noqa: N818 - the name the workflow's aut
     `items` is the original foreach() input list in input order, retaining the original items at failed positions,
     or None for parallel().
     """
+
+    _skipped_group: str | None = None
 
     def __init__(self, results: list[object], errors: dict[int, BaseException], items: list[object] | None) -> None:
         named = [f"[{position}] {_describe(errors[position])}" for position in sorted(errors)[:_MAX_NAMED_FAILURES]]
@@ -463,8 +467,11 @@ class _Gateway:
     def status(self, text: str | None) -> None:
         self._request("POST", "status", {"text": text})
 
-    def finish(self, *, result: object = None, error: str | None = None) -> None:
-        self._request("POST", "finish", {"result": result} if error is None else {"error": error})
+    def finish(self, *, result: object = None, error: str | None = None, skipped_group: str | None = None) -> None:
+        body = {"result": result} if error is None else {"error": error}
+        if skipped_group is not None:
+            body["skipped_group"] = skipped_group
+        self._request("POST", "finish", body)
 
 
 def _refusal(exc: GatewayHTTPError, *, route: str) -> BaseException:
@@ -544,11 +551,14 @@ def _failure(receipt: dict[str, object], error_type: type[WorkflowError]) -> Wor
     details = cast("dict[str, object]", receipt.get("error") or {})
     message = str(details.get("message") or f"The call ended {receipt['state']}.")
     raw_cause = details.get("cause")
-    return error_type(
+    error = error_type(
         message,
         kind=str(details.get("kind") or receipt["state"]),
         cause=raw_cause if isinstance(raw_cause, str) and raw_cause else None,
     )
+    if isinstance(error, AgentError) and error.kind == "skipped":
+        error._recorded_skip = True
+    return error
 
 
 def _check_options(function: str, given: Iterable[str], allowed: frozenset[str]) -> None:
@@ -987,8 +997,17 @@ def _fan_out(
     if lanes.stopped:
         raise lanes.stopped[0]
     if lanes.errors:
-        raise PartialFailure(lanes.results, lanes.errors, items)
+        failure = PartialFailure(lanes.results, lanes.errors, items)
+        if all(_recorded_skip(error) for error in lanes.errors.values()):
+            failure._skipped_group = key
+        raise failure
     return lanes.results
+
+
+def _recorded_skip(error: BaseException) -> bool:
+    return (isinstance(error, AgentError) and error._recorded_skip) or (
+        isinstance(error, PartialFailure) and error._skipped_group is not None
+    )
 
 
 @dataclass(slots=True)
@@ -1495,8 +1514,12 @@ def _execute_main(gateway: _Gateway, read_source: Callable[[], bytes], script: _
         if not isinstance(error, Exception) or script.successor is not None:
             raise
         text = traceback.format_exc()
+        group = error._skipped_group if isinstance(error, PartialFailure) else None
+        gateway.finish(
+            error=text.encode()[-_ERROR_BYTES:].decode(errors="ignore"),
+            skipped_group=group if group is not None and group.startswith("@") else None,
+        )
         sys.stderr.write(text)
-        gateway.finish(error=text.encode()[-_ERROR_BYTES:].decode(errors="ignore"))
         raise SystemExit(1) from None
     finally:
         _local.continuation = previous

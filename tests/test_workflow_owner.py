@@ -559,7 +559,11 @@ async def test_live_controls_do_not_borrow_the_owners_grants(stack: WorkflowStac
         replace(ctx, target=replace(ctx.target, session_id=DETACHED_SESSION_ID)),
         replace(ctx, target=replace(ctx.target, session_id="different-session")),
     ]
-    for action, arguments in [("amend", {"source": SCRIPT, "reason": "edit"}), ("steer", {"message": "instruction"})]:
+    for action, arguments in [
+        ("amend", {"source": SCRIPT, "reason": "edit"}),
+        ("steer", {"message": "instruction"}),
+        ("skip", {"node_id": "n10", "reason": "review"}),
+    ]:
         for other in other_contexts:
             with pytest.raises(CallFailed, match=r"same conversation|No workflow run"):
                 await stack.call("workflow_write", action=action, run_id=stack.run_id, context=other, **arguments)

@@ -2328,6 +2328,7 @@ class ToolJobRuntime:
         depth: int,
         drain: bool = False,
         before_cancel: Callable[[BackgroundJob], None] | None = None,
+        adapter_patch: Mapping[str, Any] | None = None,
     ) -> BackgroundJob:
         """Request cancellation; optionally join its drain before returning the settled job."""
         async with self._lock:
@@ -2338,7 +2339,7 @@ class ToolJobRuntime:
             pending = entry.drain
             # A durably terminal job no longer has execution to cancel.
             if entry.job.status not in TERMINAL_STATUSES or not entry.saved:
-                pending = await self._request_cancel(entry)
+                pending = await self._request_cancel(entry, adapter_patch=adapter_patch)
             if not drain or pending is None:
                 return await self._snapshot(entry)
         return await wait_for_future_until_complete(pending)

@@ -553,6 +553,7 @@ class WorkflowRunStore:
         admit: Callable[[], str | None],
         *,
         offered: Sequence[WorkflowNode] = (),
+        skipped_group: str | None = None,
     ) -> tuple[str, list[WorkflowNode]] | str | None:
         """Persist an exact cut or settle its proposal under the same run fence."""
 
@@ -570,7 +571,7 @@ class WorkflowRunStore:
             if status == pending["status"] == "validating":
                 refusal = _VALIDATION_INTERRUPTED
             if status == "validating" and refusal is None:
-                return _offer_cut(connection, run, pending)
+                return _offer_cut(connection, run, pending, skipped_group=skipped_group)
             decision = "rejected" if refusal is not None else status
             if decision == "applied":
                 _write_run(
@@ -2048,6 +2049,8 @@ def _offer_cut(
     connection: WorkflowConnection,
     run: WorkflowRun,
     pending: WorkflowRow,
+    *,
+    skipped_group: str | None,
 ) -> tuple[str, list[WorkflowNode]] | None:
     blocker = connection.execute(
         "SELECT 1 FROM workflow_nodes WHERE run_id = ? AND state IN ('queued', 'running', 'waiting') "  # noqa: S608
@@ -2058,6 +2061,8 @@ def _offer_cut(
         return None
     rows = list(map(_node_from_row, _select_node_rows(connection, "run_id = ?", (run.run_id,), light=True)))
     cut = [row for row in sdk_transcript(rows, run.attempt) if mandatory_history(row)]
+    if skipped_group is not None and not _proved_skip_cut(cut, skipped_group):
+        return None
     if (missing := next((row for row in cut if not has_amendment_proof(row)), None)) is not None:
         _close_amendments(connection, run.run_id, "rejected", f"Cannot verify the original request of n{missing.seq}.")
         return None
@@ -2068,6 +2073,26 @@ def _offer_cut(
         (run.epoch, run.run_id, pending["id"]),
     )
     return pending["source"], cut
+
+
+def _proved_skip_cut(cut: list[WorkflowNode], group_key: str) -> bool:
+    """Do not offer on a worker's error alone: the final root group needs a real, skip-only failure."""
+    last = max((node for node in cut if not node.lane), key=lambda node: node.idx, default=None)
+    if (
+        last is None
+        or last.key != group_key
+        or last.kind != "group"
+        or last.request.get("op") not in {"parallel", "foreach"}
+    ):
+        return False
+    lane_prefix = f"/{last.idx}:"
+    errors = [
+        node for node in cut if node.lane.startswith(lane_prefix) and node.state is not WorkflowNodeState.COMPLETED
+    ]
+    return bool(errors) and all(
+        node.kind == "agent" and node.state is WorkflowNodeState.FAILED and (node.error or {}).get("kind") == "skipped"
+        for node in errors
+    )
 
 
 def _set_protection(
