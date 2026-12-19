@@ -24,7 +24,7 @@ from mindroom.tool_system import sandbox_proxy
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.progress import report_tool_metadata
 from mindroom.tool_system.runtime_context import tool_runtime_context
-from mindroom.tool_system.sandbox_proxy import WorkerStandIns, _named_worker_call
+from mindroom.tool_system.sandbox_proxy import WorkerStandIns, _resolve_named_shell_dispatch
 from mindroom.tool_system.worker_routing import (
     build_agent_toolkit_worker_target,
     resolve_worker_key,
@@ -855,7 +855,9 @@ async def test_named_worker_owner_takes_precedence_over_ambient_turn_id(
                     prelocked={"box": ("small", locked)},
                 ),
             ):
-                call = _named_worker_call(stand_ins, shell_toolkit.run_shell_command, ("echo hi",), {"worker": "box"})
+                _, call = _resolve_named_shell_dispatch(
+                    stand_ins, shell_toolkit.run_shell_command, ("echo hi",), {"worker": "box"}
+                )
                 assert call is not None
                 assert call._fleet.owner_id == "workflow:explicit-owner"
                 assert call.locked_sandbox(target.worker_key) == locked

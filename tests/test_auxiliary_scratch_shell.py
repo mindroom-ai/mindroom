@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
-from contextlib import nullcontext
+import asyncio
+import queue
+import subprocess
+import sys
+import threading
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from typing import TYPE_CHECKING
 from unittest.mock import Mock
@@ -28,16 +33,19 @@ from tests.auxiliary_shell_helpers import (  # noqa: F401 - pytest fixtures
     aux_reply,
     build_agent,
     route_scratch,
+    scratch_config,
+    scratch_runtime_paths,
 )
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import persist_entity_accounts
-from tests.test_named_workers import _FakeBackend, _retired
+from tests.test_named_workers import _FakeBackend, _retired, _run
 from tests.test_sandbox_proxy import (
     _offered_entrypoint,
 )
 from tests.tool_job_helpers import call_job_tool, job_actor, run_job_turn, tool_job_runtime, toolkit_job_tools
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
     from pathlib import Path
 
     from mindroom.config.main import Config
@@ -73,7 +81,6 @@ def test_unsafe_auxiliary_config_cannot_lease_any_backend(paths: RuntimePaths, o
         ({"_matrix_reply_available": False}, False),
         ({"_interactive_reply_requester_id": None}, False),
         ({"_delegated_child": True}, False),
-        ({"_matrix_reply_available": False, "_delegated_child": False}, False),  # workflow self-copy
         ({"automation_origin": "scheduled"}, False),
         ({"requester_id": "@someone-else:example.org"}, False),
         ({}, True),
@@ -308,3 +315,73 @@ async def test_unavailable_auxiliary_selectors_do_not_become_local_commands(
     refused = record.tools[2:]
     assert len(refused) == len(selectors)
     assert all(t.is_error and "not executed" not in str(t.result) for t in refused)
+
+
+def _run_reply_retirement_probe(tmp_path: Path) -> None:
+    """End a reply with active exact deletions and attempt both loop and interpreter shutdown."""
+    paths, config = scratch_runtime_paths(tmp_path), scratch_config()
+    backend = _FakeBackend()
+    leased = threading.Event()
+    pending: queue.SimpleQueue[str] = queue.SimpleQueue()
+    stalled = threading.Event()
+
+    @contextmanager
+    def lease(_paths: RuntimePaths, *, auxiliary_scratch: bool) -> Iterator[_FakeBackend]:
+        assert auxiliary_scratch
+        leased.set()
+        try:
+            yield backend
+        finally:
+            leased.clear()
+
+    def blocked_delete(worker_key: str) -> None:
+        assert leased.is_set()
+        assert worker_key in backend.workers
+        pending.put(worker_key)
+        stalled.wait()
+
+    async def reply() -> None:
+        with idle_worker_cleanup_owner(auxiliary_scratch=True):
+            async with execution_resources(response=True):
+                for name in ("build", "test"):
+                    call = named.named_worker_call(
+                        name,
+                        None,
+                        agent_name="code",
+                        config=config,
+                        runtime_paths=paths,
+                        turn_id="reply",
+                        auxiliary_scratch=True,
+                    )
+                    assert call is not None
+                    _run(backend, call)
+        retiring = {await asyncio.to_thread(pending.get, timeout=5) for _ in range(2)}
+        assert retiring == set(backend.workers)
+        assert leased.is_set()
+        print("both exact deletions in flight", flush=True)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(named, "lease_configured_primary_worker_manager", lease)
+        patch.setattr(backend, "retire_worker", blocked_delete)
+        asyncio.run(reply())
+
+
+def test_stalled_auxiliary_reply_retirement_does_not_hold_process_shutdown(tmp_path: Path) -> None:
+    """Both exact deletions share a live lease and neither is joined at process exit."""
+    code = (
+        "import sys; from pathlib import Path; "
+        "from tests.test_auxiliary_scratch_shell import _run_reply_retirement_probe; "
+        "_run_reply_retirement_probe(Path(sys.argv[1]))"
+    )
+    try:
+        completed = subprocess.run(
+            [sys.executable, "-c", code, str(tmp_path)],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        pytest.fail(f"Retirement probe did not exit: {exc.stdout!r} {exc.stderr!r}")
+    assert completed.returncode == 0, completed.stderr
+    assert "both exact deletions in flight" in completed.stdout

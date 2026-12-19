@@ -524,7 +524,7 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                 description="\n\n".join((description, unmanaged, *notes)).strip(),
                 managed_description="\n\n".join((description, managed, *notes)).strip(),
                 # Hidden selectors are still routing intent, not text that can be coerced to null.
-                literal_arguments=_WORKER_SELECTORS,
+                literal_arguments=_WORKER_SELECTORS if self._scratch_workers else function.literal_arguments,
                 strict_boolean_arguments=_WORKER_FLAGS if self._scratch_workers else function.strict_boolean_arguments,
                 offer_service=True,
                 offer_output_path=not read_only,

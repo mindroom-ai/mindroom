@@ -40,8 +40,7 @@ if TYPE_CHECKING:
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
 
-@pytest.fixture(name="paths")
-def aux_paths(tmp_path: Path) -> RuntimePaths:
+def scratch_runtime_paths(tmp_path: Path) -> RuntimePaths:
     """A Docker runtime with the auxiliary scratch lane explicitly selected."""
     return resolve_runtime_paths(
         config_path=tmp_path / "config.yaml",
@@ -56,8 +55,13 @@ def aux_paths(tmp_path: Path) -> RuntimePaths:
     )
 
 
-@pytest.fixture(name="config")
-def aux_config() -> Config:
+@pytest.fixture(name="paths")
+def aux_paths(tmp_path: Path) -> RuntimePaths:
+    """Bind the scratch runtime paths fixture."""
+    return scratch_runtime_paths(tmp_path)
+
+
+def scratch_config() -> Config:
     """Use the same shared agent scope that Docker and Agent Keys already use."""
     return Config.model_validate(
         {
@@ -75,6 +79,12 @@ def aux_config() -> Config:
             },
         },
     )
+
+
+@pytest.fixture(name="config")
+def aux_config() -> Config:
+    """Bind the scratch configuration fixture."""
+    return scratch_config()
 
 
 def _shell(paths: RuntimePaths, config: Config) -> Toolkit:

@@ -1177,23 +1177,7 @@ def _dispatch_proxy_sync(
     required_placement: WorkerPlacement | None,
 ) -> object:
     """Resolve placement after the executor queue, in the calling reply's context."""
-    named = _named_worker_call(stand_ins, local, args, kwargs)
-    if named is not None and named.auxiliary_scratch:
-        runtime_paths = stand_ins.runtime_paths
-        context, config = _live_auxiliary_shell_reply(stand_ins)
-        _check_auxiliary_shell_authority()
-        # Use only this reply's live requester and agent for the scratch key, never changing toolkit placement.
-        stand_ins = replace(
-            stand_ins,
-            runtime_config=config,
-            worker_target=build_agent_toolkit_worker_target(
-                "user_agent",
-                context.agent_name,
-                is_private=False,
-                execution_identity=context.execution_identity,
-                runtime_paths=runtime_paths,
-            ),
-        )
+    stand_ins, named = _resolve_named_shell_dispatch(stand_ins, local, args, kwargs)
     return _call_proxy_sync(
         stand_ins=stand_ins,
         function_name=function_name,
@@ -1239,15 +1223,15 @@ def _check_auxiliary_shell_authority() -> None:
         reauthorize()
 
 
-def _named_worker_call(
+def _resolve_named_shell_dispatch(
     stand_ins: WorkerStandIns,
     local: Callable[..., object],
     args: tuple[object, ...],
     kwargs: dict[str, object],
-) -> NamedWorkerCall | None:
-    """Return the named worker a shell call asks to run in, or None for the worker its agent's calls normally reach."""
+) -> tuple[WorkerStandIns, NamedWorkerCall | None]:
+    """Resolve the named worker and its routing from a single live reply snapshot before provisioning."""
     if stand_ins.tool_name != "shell":
-        return None
+        return stand_ins, None
     try:
         arguments = inspect.signature(local).bind(*args, **_authored_arguments(kwargs)).arguments
     except TypeError as exc:
@@ -1257,19 +1241,20 @@ def _named_worker_call(
             msg = f"Invalid shell arguments: {exc}"
             raise NamedWorkerError(msg) from exc
         # The worker's own validation answers malformed calls that don't carry routing options.
-        return None
+        return stand_ins, None
     worker_target = stand_ins.worker_target
-    context = get_tool_runtime_context()
     runtime_paths = stand_ins.runtime_paths
     config = stand_ins.runtime_config
     name = arguments.get("worker")
     auxiliary_scratch = name is not None and auxiliary_scratch_selected(runtime_paths)
     if auxiliary_scratch:
         context, config = _live_auxiliary_shell_reply(stand_ins)
-    elif name is not None and scratch_workers_enabled(runtime_paths):
-        # A retained toolkit can outlive its agent's scratch placement grant.
-        config = live_runtime_config() or config
-    return named_worker_call(
+    else:
+        context = get_tool_runtime_context()
+        if name is not None and scratch_workers_enabled(runtime_paths):
+            # A retained toolkit can outlive its agent's scratch placement grant.
+            config = live_runtime_config() or config
+    named = named_worker_call(
         name,
         arguments.get("resource_profile"),
         sandbox=arguments.get("sandbox"),
@@ -1281,6 +1266,23 @@ def _named_worker_call(
         turn_id=context.turn_id if context is not None else None,
         auxiliary_scratch=auxiliary_scratch,
     )
+
+    if auxiliary_scratch:
+        assert context is not None
+        _check_auxiliary_shell_authority()
+        # Use only this reply's live requester and agent for the scratch key, never changing toolkit placement.
+        stand_ins = replace(
+            stand_ins,
+            runtime_config=config,
+            worker_target=build_agent_toolkit_worker_target(
+                "user_agent",
+                context.agent_name,
+                is_private=False,
+                execution_identity=context.execution_identity,
+                runtime_paths=runtime_paths,
+            ),
+        )
+    return stand_ins, named
 
 
 async def _run_sync_tool_call(call: Callable[[], object]) -> object:

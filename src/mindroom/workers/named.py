@@ -15,7 +15,7 @@ import re
 import secrets
 import threading
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -35,6 +35,7 @@ from mindroom.config.worker_backend import (
 from mindroom.logging_config import get_logger
 from mindroom.tool_jobs.resources import current_response_resources
 from mindroom.tool_system.context_scope import get_tool_runtime_context
+from mindroom.tool_system.dedicated_threads import WORKER_PROXY_CALL_EXECUTOR
 from mindroom.tool_system.tool_function import OUTPUT_PATH_ARGUMENT, normalize_output_path_argument
 from mindroom.tool_system.worker_routing import (
     named_worker_key,
@@ -270,12 +271,7 @@ class _NamedWorkerFleet:
         if worker_keys and self.runtime_paths is not None:
             # Removal waits for each pod to stop, which the reply that just ended does not wait for.
             create_background_task(
-                asyncio.to_thread(
-                    _retire_workers,
-                    self.runtime_paths,
-                    worker_keys,
-                    auxiliary_scratch=self.auxiliary_scratch,
-                ),
+                _retire_reply_workers(self.runtime_paths, worker_keys, auxiliary_scratch=self.auxiliary_scratch),
                 name="named_worker_retire",
             )
 
@@ -292,7 +288,11 @@ class NamedWorkerCall:
     _fleet: _NamedWorkerFleet
     sandbox: WorkerSandboxConfig | None = None
     sandbox_specified: bool = False
-    auxiliary_scratch: bool = False
+
+    @property
+    def auxiliary_scratch(self) -> bool:
+        """Use the same lane for dispatch as for the fleet's ownership and retirement."""
+        return self._fleet.auxiliary_scratch
 
     def worker_spec(self, normal_spec: WorkerSpec) -> WorkerSpec:
         """Return the spec of the named worker beside the normal worker ``normal_spec`` describes, as the call asks.
@@ -653,7 +653,6 @@ def named_worker_call(
         _fleet=fleet,
         sandbox=sandbox_config,
         sandbox_specified=sandbox_specified,
-        auxiliary_scratch=auxiliary_scratch,
     )
 
 
@@ -737,6 +736,20 @@ def _retire_named_worker(backend: WorkerBackend, worker_key: str) -> None:
         logger.warning("named_worker_retire_failed", worker=worker_log_id(worker_key), exc_info=True)
 
 
+async def _retire_reply_workers(
+    runtime_paths: RuntimePaths,
+    worker_keys: tuple[str, ...],
+    *,
+    auxiliary_scratch: bool,
+) -> None:
+    retire = partial(_retire_workers, runtime_paths, worker_keys, auxiliary_scratch=auxiliary_scratch)
+    if auxiliary_scratch:
+        # Neither lease acquisition nor Kubernetes deletion may make process shutdown join scratch I/O.
+        await asyncio.get_running_loop().run_in_executor(WORKER_PROXY_CALL_EXECUTOR, retire)
+    else:
+        await asyncio.to_thread(retire)
+
+
 def _retire_workers(runtime_paths: RuntimePaths, worker_keys: tuple[str, ...], *, auxiliary_scratch: bool) -> None:
     """Remove a fleet's workers together; one that fails is logged and left to the backend's cleanup."""
     lease = (
@@ -748,6 +761,18 @@ def _retire_workers(runtime_paths: RuntimePaths, worker_keys: tuple[str, ...], *
         return
     with lease as backend:
         if backend.named_workers_max < 1:
+            return
+        if auxiliary_scratch:
+            retirements = []
+            try:
+                retirements.extend(
+                    WORKER_PROXY_CALL_EXECUTOR.submit(_retire_named_worker, backend, key) for key in worker_keys
+                )
+            finally:
+                # Keep the shared lease until all submitted deletions finish, even when the waiter is cancelled.
+                wait(retirements)
+            for retirement in retirements:
+                retirement.result()
             return
         with ThreadPoolExecutor(max_workers=len(worker_keys), thread_name_prefix="named-worker-retire") as pool:
             list(pool.map(partial(_retire_named_worker, backend), worker_keys))
