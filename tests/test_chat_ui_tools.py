@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
-from contextlib import asynccontextmanager
 from dataclasses import replace
 from functools import partial
 from typing import TYPE_CHECKING
@@ -47,6 +46,7 @@ from tests.reply_span_helpers import reply_span
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
+    from contextlib import AbstractAsyncContextManager
     from pathlib import Path
 
     from mindroom.event_journal.store import EventJournalStore
@@ -1683,16 +1683,14 @@ async def test_canvas_page_update_presentation_is_revision_specific(
         assert canvas["width"] == 390
 
 
-@asynccontextmanager
-async def _canvas_reply(journal_store: EventJournalStore) -> AsyncIterator[SpanHandle]:
-    async with reply_span(
+def _canvas_reply(journal_store: EventJournalStore) -> AbstractAsyncContextManager[SpanHandle]:
+    return reply_span(
         journal_store.principal("researcher"),
         source_event_id="$request",
         room_id=ROOM_ID,
         thread_id=THREAD_ID,
         entity_name="researcher",
-    ) as span:
-        yield span
+    )
 
 
 @pytest.mark.asyncio

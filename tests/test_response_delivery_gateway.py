@@ -75,6 +75,7 @@ from mindroom.matrix.room_history_reads import UnresolvedOpaqueRoomHistoryError
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.matrix_content_keys import (
     DURABLE_DELIVERY_ID_KEY,
+    REPLY_ID_CONTENT_KEY,
     ROUTE_EVENT_TYPE,
     SILENT_SCHEDULE_EVENT_TYPE,
     SILENT_SCHEDULE_NO_REPLY_TOKEN,
@@ -1985,13 +1986,12 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         assert continuations
         primary = frozen if existing_event_id is None else frozen["m.new_content"]
         parts = [primary, *continuations]
-        reply_id = "io.mindroom.reply_id"
         if existing_event_id is None:
-            assert primary[reply_id] == delivery.reply_id
+            assert primary[REPLY_ID_CONTENT_KEY] == delivery.reply_id
         else:
-            assert reply_id not in frozen
-            assert reply_id not in primary
-        assert all(reply_id not in part for part in continuations)
+            assert REPLY_ID_CONTENT_KEY not in frozen
+            assert REPLY_ID_CONTENT_KEY not in primary
+        assert all(REPLY_ID_CONTENT_KEY not in part for part in continuations)
         assert primary["formatted_body"].splitlines()[1] == f'<p><a href="{href}">Canvas: Water use</a></p>'
         assert "".join(part["body"] for part in parts) == answer
         assert all(part["format"] == "org.matrix.custom.html" for part in parts)
@@ -2032,7 +2032,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         delivery = await _turn_row(alice, DeliveryStage.FINAL)
         frozen = delivery.payload
         assert frozen["msgtype"] == "m.file"
-        assert frozen["io.mindroom.reply_id"] == delivery.reply_id
+        assert frozen[REPLY_ID_CONTENT_KEY] == delivery.reply_id
         assert calculate_event_size(frozen) <= _MATRIX_EVENT_HARD_LIMIT
         assert client.upload.await_count == 1
         assert client.room_send.await_count == 1
@@ -2098,7 +2098,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
             alice.principal_id,
             frozen.delivery_id,
             frozen.stage,
-            original | ({"io.mindroom.reply_id": reply.reply_id} if existing_event_id is None else {}),
+            original | ({REPLY_ID_CONTENT_KEY: reply.reply_id} if existing_event_id is None else {}),
         )
         assert not await alice.materialize_matrix_delivery(
             delivery_id=frozen.delivery_id,
@@ -2368,7 +2368,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         assert await gateway.recover_deliveries() == RecoveryOutcome(recovered=1)
         sent = [send.kwargs["content"] for send in client.room_send.await_args_list]
         assert len(sent) > 1
-        assert all("io.mindroom.reply_id" not in content for content in sent)
+        assert all(REPLY_ID_CONTENT_KEY not in content for content in sent)
         for continuation in sent[1:]:
             relation = continuation["m.relates_to"]
             assert relation["event_id"] == "$thread"
@@ -2457,7 +2457,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
             alice.principal_id,
             pending.delivery_id,
             pending.stage,
-            pending.response_intent["content"] | {"io.mindroom.reply_id": pending.reply_id},
+            pending.response_intent["content"] | {REPLY_ID_CONTENT_KEY: pending.reply_id},
         )
 
     async def test_recovery_skips_a_reply_with_a_live_upload_lock(self, tmp_path: Path, alice: PrincipalStore) -> None:
@@ -2787,7 +2787,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         initial = await _turn_row(alice, DeliveryStage.INITIAL)
         assert initial.acknowledged_event_id is None
         assert initial.reply_id == handle.reply_id
-        assert initial.payload["io.mindroom.reply_id"] == handle.reply_id
+        assert initial.payload[REPLY_ID_CONTENT_KEY] == handle.reply_id
         assert client.room_send.await_args.kwargs["content"] == initial.payload
         pending = await _turn_row(alice, DeliveryStage.FINAL)
         assert pending.edit_target_pending
@@ -2795,7 +2795,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         assert pending.result is None
         assert pending.payload is None
         assert pending.response_intent is not None
-        assert "io.mindroom.reply_id" not in pending.response_intent["content"]
+        assert REPLY_ID_CONTENT_KEY not in pending.response_intent["content"]
         client.upload.assert_not_awaited()
         assert client.room_send.await_count == 2  # The initial reply and its immediate retry.
         client.upload.return_value = (nio.UploadResponse("mxc://localhost/late-edit"), None)
@@ -2808,8 +2808,8 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         assert frozen.response_intent is None
         assert frozen.payload["m.relates_to"] == {"rel_type": "m.replace", "event_id": "$placeholder"}
         assert frozen.payload["m.new_content"]["file"]["url"] == "mxc://localhost/late-edit"
-        assert "io.mindroom.reply_id" not in frozen.payload
-        assert "io.mindroom.reply_id" not in frozen.payload["m.new_content"]
+        assert REPLY_ID_CONTENT_KEY not in frozen.payload
+        assert REPLY_ID_CONTENT_KEY not in frozen.payload["m.new_content"]
         assert client.room_send.await_args.kwargs["content"] == frozen.payload
         assert (
             _calculate_delivery_event_size(

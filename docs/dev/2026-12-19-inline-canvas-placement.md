@@ -7,7 +7,7 @@ The complete sandboxed `show_canvas` notices remain the only authority for the p
 
 - The delivery gateway stamps `io.mindroom.reply_id` on the original primary reply, including an initial placeholder or a collected final, after resolving the create versus edit decision and before sizing or freezing the payload.
 - The value is the existing opaque reply UUID in hex, not a grant or a new identifier; replacements and split continuations do not stamp it.
-- A new inline notice in the matching live reply scope carries the same value as `io.mindroom.ui_action.reply_id`, beside `inline: true` and outside `canvas`.
+- When a Matrix reply is available and its active scope matches the Canvas context, a new inline notice carries the same value as `io.mindroom.ui_action.reply_id`, beside `inline: true` and outside `canvas`.
 - A Canvas edit inherits the notice's original binding and other authority fields, and neither binds an old notice nor returns a new placement.
 - Only a successful bound creation returns `place`, a Markdown link with a plain label and individually encoded Matrix room and event components.
 - The model copies `place` verbatim as its own paragraph between blank lines in the final answer.

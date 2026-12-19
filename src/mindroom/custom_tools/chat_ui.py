@@ -117,7 +117,7 @@ _CANVAS_REMOTE_ASSETS_HINT = (
 
 
 def _canvas_creation_fields(context: ToolRuntimeContext, *, inline: bool, share_state: bool) -> dict[str, object]:
-    """Bind only a new inline notice to the active reply that owns its conversation."""
+    """Build creation fields and bind inline canvases only to their live Matrix reply."""
     fields: dict[str, object] = {}
     if share_state:
         fields["share_state"] = True
@@ -125,15 +125,16 @@ def _canvas_creation_fields(context: ToolRuntimeContext, *, inline: bool, share_
         return fields
     fields["inline"] = True
     span = current_span()
-    if context.matrix_reply_available and span is not None and not span.exited:
-        reply = span.reply
-        if (
-            reply.current_span_id == span.span_id
-            and reply.entity_name == context.agent_name
-            and reply.room_id == context.room_id
-            and reply.thread_id == context.resolved_thread_id
-        ):
-            fields["reply_id"] = span.reply_id
+    if not context.matrix_reply_available or span is None or span.exited:
+        return fields
+    reply = span.reply
+    if (
+        reply.current_span_id == span.span_id
+        and reply.entity_name == context.agent_name
+        and reply.room_id == context.room_id
+        and reply.thread_id == context.resolved_thread_id
+    ):
+        fields["reply_id"] = span.reply_id
     return fields
 
 
