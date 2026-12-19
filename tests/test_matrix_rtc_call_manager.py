@@ -12,7 +12,7 @@ import os
 import sys
 import threading
 import time
-from contextlib import nullcontext, suppress
+from contextlib import asynccontextmanager, nullcontext, suppress
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from functools import partial
@@ -39,6 +39,7 @@ from mindroom.ai_policy import AIPolicyError
 from mindroom.api import client_sessions, config_lifecycle
 from mindroom.api.app_state import ensure_app_state
 from mindroom.authorization import is_sender_allowed_for_agent_reply_in_room
+from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.bot import AgentBot
 from mindroom.bot_runtime_view import BotRuntimeState
 from mindroom.config.access import ResponderAccessConfig
@@ -161,7 +162,7 @@ from tests.support.delivery import delivered_matrix_event
 from tests.test_matrix_rtc_audio_process import FakeLiveBridge, _until, proxy_bridge
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Coroutine
+    from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
     from pathlib import Path
 
     from starlette.types import Message
@@ -9886,6 +9887,165 @@ async def test_unsupported_call_denies_only_authenticated_private_share_at_start
         bridge.release_connect.set()
         await starting
         await manager.shutdown()
+
+
+@asynccontextmanager
+async def _receive_failure_while_cleanup_waits(bot: AgentBot) -> AsyncIterator[None]:
+    pumping, cleaning, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def receive() -> None:
+        await pumping.wait()
+        msg = "recoverable receive failure"
+        raise ConnectionError(msg)
+
+    async def next_batch() -> None:
+        pumping.set()
+        try:
+            await asyncio.Future()
+        finally:
+            cleaning.set()
+            await release.wait()
+
+    source = SimpleNamespace(run=receive, next_batch=next_batch, wait_for_work=AsyncMock())
+    with patch.object(bot, "_ingestion_session", source):
+        sync = asyncio.create_task(bot.sync_forever())
+        try:
+            await _wait_until(cleaning.is_set)
+            assert not sync.done()
+            yield
+        finally:
+            release.set()
+            with pytest.raises(ConnectionError, match="recoverable receive failure"):
+                await asyncio.wait_for(sync, timeout=2)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("deliver_frame_keys")
+@pytest.mark.parametrize("read_during_gap", [False, True], ids=["before-loss", "during-loss"])
+async def test_receive_loss_revokes_native_view_until_a_fresh_roster(  # noqa: PLR0915 - one recovery lifecycle
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    read_during_gap: bool,
+) -> None:
+    """Explicitly allowed voice survives, but neither a stale read nor a replayed grant restores video."""
+    config = _live_config(native_video=True)
+    runtime = _MultiAgentOrchestrator(test_runtime_paths(tmp_path), config=config)
+    bot = _install_call_bot(runtime)
+    client, room = _client(), _room()
+    bot.client = client
+    monkeypatch.setattr(runtime, "handle_bot_ready", AsyncMock())
+    send = AsyncMock()
+    monkeypatch.setattr("mindroom.matrix_rtc.call_manager.send_encrypted_to_device", send)
+    monkeypatch.setattr("mindroom.matrix_rtc.call_manager.build_call_tools", _screen_tools)
+    stale_started, stale_release = asyncio.Event(), asyncio.Event()
+    fresh_started, fresh_release = asyncio.Event(), asyncio.Event()
+    stale: asyncio.Task[None] | None = None
+    event = partial(_screen_event, native=True, encrypted=False)
+    old_id, new_id = str(uuid4()), str(uuid4())
+    async with proxy_bridge(encrypted=False) as (bridge, media, _):
+        monkeypatch.setattr("mindroom.matrix_rtc.call_manager._default_live_bridge_factory", lambda *_: bridge)
+        await bot._register_call_manager_callbacks(client)
+        manager = bot.call_manager
+        assert manager is not None
+        deliver = client.add_to_device_callback.call_args.args[0]
+        try:
+            bot.mark_sync_loop_started()
+            await bot._on_ingestion_frame_completion(True)
+            assert await wait_for_background_tasks(timeout=2, owner=bot._runtime_view)
+            client.rooms[ROOM_ID] = room
+            await _reconcile_roster(
+                manager,
+                client,
+                room,
+                _remote_member_event(),
+                _remote_member_event(BOT_USER, BOT_DEVICE),
+                _agent_call_state_event(),
+                _join_rule_event(),
+            )
+            child = media[0]
+            watched = _call_state(manager)
+            logical, session = watched.logical_call, watched.session
+            assert logical is not None
+            assert session is not None
+            assert manager.is_authorized_call_member(logical.requester_id, ROOM_ID)
+
+            async def approve(share_id: str) -> None:
+                await deliver(event(share_id))
+                assert await wait_for_background_tasks(timeout=2, owner=bot._runtime_view)
+                await _until(lambda: any(call[0] == "native_screen" and call[2] == share_id for call in child.calls))
+                assert child.native_ready is not None
+                assert child.matched is not None
+                sent = send.await_count
+                admitted = sum(call[0] == "admit_native" for call in child.calls)
+                child.native_ready()
+                await _until(lambda: send.await_count > sent)
+                child.matched(share_id, time.monotonic_ns() // 1_000_000)
+                await _until(
+                    lambda: (share := bridge.current_screen_share()) is not None and share.share_id == share_id,
+                )
+                await _until(lambda: sum(call[0] == "admit_native" for call in child.calls) > admitted)
+
+            await approve(old_id)
+            clear = MagicMock(wraps=child.clear_screen)
+            monkeypatch.setattr(child, "clear_screen", clear)
+
+            async def read_roster(*_args: object, **_kwargs: object) -> nio.RoomGetStateResponse:
+                entered, release = (
+                    (fresh_started, fresh_release) if stale_started.is_set() else (stale_started, stale_release)
+                )
+                entered.set()
+                await release.wait()
+                return client.room_get_state.return_value
+
+            client.room_get_state.side_effect = read_roster
+            if not read_during_gap:
+                stale = asyncio.create_task(manager.reconcile_joined_rooms())
+                await _wait_until(stale_started.is_set)
+            async with _receive_failure_while_cleanup_waits(bot):
+                assert not bot.observes_room_members
+                assert watched.screen_pair is None
+                assert bridge._screen._share is None
+                await _until(lambda: clear.call_count == 1)
+                assert not child.closed
+                assert watched.session is session
+                assert child.options is not None
+                assert child.options.respond is not None
+                assert (await child.options.respond("Keep talking", None)).text == "Private screen detail"
+                assert manager.is_authorized_call_member(logical.requester_id, ROOM_ID)
+                await deliver(event(str(uuid4())))  # A callback during the gap cannot grant capture.
+                if read_during_gap:
+                    stale = asyncio.create_task(manager.reconcile_joined_rooms())
+                    await _wait_until(stale_started.is_set)
+            bot.mark_sync_loop_started()
+            with patch.object(manager, "reconcile_joined_rooms", wraps=manager.reconcile_joined_rooms) as reconcile:
+                await bot._on_ingestion_frame_completion(False)
+                assert not bot.observes_room_members
+                reconcile.assert_not_called()
+                await bot._on_ingestion_frame_completion(True)
+                assert bot.observes_room_members
+                reconcile.assert_called_once_with()
+            stale_release.set()
+            assert stale is not None
+            await asyncio.wait_for(stale, timeout=2)
+            await _wait_until(fresh_started.is_set)
+            assert watched.screen_pair is None  # Even a successful older read is not new authority.
+            fresh_release.set()
+            await _wait_until(lambda: watched.screen_pair is not None)
+            await deliver(event(old_id))
+            assert bridge._screen._share is None
+            assert watched.logical_call is logical
+            assert watched.session is session
+            assert logical.screen_device_id == "ALICEDEV"
+            assert logical.screen_call.is_set()
+            await approve(new_id)
+            assert not child.closed
+        finally:
+            stale_release.set()
+            fresh_release.set()
+            if stale is not None:
+                await asyncio.gather(stale, return_exceptions=True)
+            await manager.shutdown()
 
 
 @pytest.mark.asyncio

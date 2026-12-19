@@ -447,6 +447,7 @@ def _bind_active_call(
     manager._runtime_paths = paths
     manager._shutting_down = False
     manager._departed_rooms = set()
+    manager._observes_call_room = lambda _room_id: True
     session = SimpleNamespace(
         deps=SimpleNamespace(bridge=bridge),
         members=(link.share,),
@@ -457,6 +458,7 @@ def _bind_active_call(
             room=SimpleNamespace(encrypted=bridge.media_e2ee),
             session=session,
             requester_id=link.share.user_id,
+            screen_revision=0,
         ),
     }
     monkeypatch.setattr(manager, "is_authorized_call_member", Mock(return_value=True))

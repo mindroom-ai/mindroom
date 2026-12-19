@@ -572,7 +572,8 @@ class _RoomCall:
         """No media grace on a Matrix roster gap, even while a state fetch is pending."""
         self.screen_revision += 1
         self.screen_pair = None
-        if self.session and isinstance(bridge := self.session.deps.bridge, ProcessLiveVoiceBridge):
+        session = self.current_session
+        if session is not None and isinstance(bridge := session.deps.bridge, ProcessLiveVoiceBridge):
             bridge.clear_screen()
 
     def accept_screen_pair(self, revision: int, pair: tuple[CallMember, CallMember] | None) -> None:
@@ -697,6 +698,7 @@ async def maybe_build_call_manager(
     response_admission_gate: ResponseAdmissionGate,
     admission_fence: Callable[[], AbstractAsyncContextManager[None]],
     is_accepting_work: Callable[[], bool] = lambda: True,
+    observes_call_room: Callable[[str], bool] = lambda _room_id: True,
     policy_config_provider: Callable[[], Config] | None = None,
     retitle_thread: Callable[[str, str, str, str], None] | None = None,
 ) -> CallManager | None:
@@ -737,6 +739,7 @@ async def maybe_build_call_manager(
         response_admission_gate=response_admission_gate,
         admission_fence=admission_fence,
         is_accepting_work=is_accepting_work,
+        observes_call_room=observes_call_room,
         policy_config_provider=policy_config_provider,
         retitle_thread=retitle_thread,
     )
@@ -760,6 +763,7 @@ class CallManager:
         response_admission_gate: ResponseAdmissionGate,
         admission_fence: Callable[[], AbstractAsyncContextManager[None]],
         is_accepting_work: Callable[[], bool] = lambda: True,
+        observes_call_room: Callable[[str], bool] = lambda _room_id: True,
         policy_config_provider: Callable[[], Config] | None = None,
         retitle_thread: Callable[[str, str, str, str], None] | None = None,
         clock_ms: Callable[[], int] = lambda: int(time.time() * 1000),
@@ -788,6 +792,7 @@ class CallManager:
         self._peers.add(self)
         self._admission_fence = admission_fence
         self._is_accepting_work = is_accepting_work
+        self._observes_call_room = observes_call_room
         self._retitle_thread = retitle_thread
         self._key_transport = ToDeviceFrameKeyTransport(client)
         self._rooms: dict[str, _RoomCall] = {}
@@ -1164,6 +1169,7 @@ class CallManager:
         if not room or not room.session or room.requester_id != event.sender:
             return
         session = room.session
+        revision = room.screen_revision
         media = session.deps.bridge
         if not isinstance(media, ProcessLiveVoiceBridge) or (media.live_desktop and not media.live_desktop.closed):
             return
@@ -1171,7 +1177,9 @@ class CallManager:
         def authorized() -> bool:
             return (
                 not self._shutting_down
+                and self._observes_call_room(room_id)
                 and self._rooms.get(room_id) is room
+                and room.screen_revision == revision
                 and room.session is session
                 and room.room.encrypted is session.e2ee_enabled
                 and room_id not in self._departed_rooms
@@ -1219,6 +1227,7 @@ class CallManager:
             now = self._clock_ms()
             return (
                 not self._shutting_down
+                and self._observes_call_room(share.room_id)
                 and call.screen_revision == revision
                 and self._rooms.get(share.room_id) is call
                 and call.current_session is session
@@ -1370,6 +1379,12 @@ class CallManager:
             *(self._evict_unowned_room(room_id) for room_id in unowned_room_ids),
             *(self._reconcile(room, owners=owners) for room in rooms),
         )
+
+    def revoke_screens(self, room_id: str | None) -> None:
+        """Fence this observer's screens before any cleanup, without touching voice sessions."""
+        for key, call in self._rooms.items():
+            if room_id is None or key == room_id:
+                call.revoke_screen()
 
     async def reconcile_reply_authorization(self) -> None:
         """Revoke denied calls, then start joined calls that became authorized."""
@@ -1543,6 +1558,7 @@ class CallManager:
                         return
                     room_call = self._observe(room)
                     revision = room_call.screen_revision
+                    observing = self._observes_call_room(room_id)
                     state = await self._fetch_room_call_state(room)
                     if self._shutting_down or room_id in self._departed_rooms:
                         return
@@ -1556,7 +1572,8 @@ class CallManager:
                         # and retry even if no further call event arrives.
                         self._schedule_reconcile_retry(room, room_call)
                         return
-                    room_call.accept_screen_pair(revision, state.screen_pair)
+                    if observing and self._observes_call_room(room_id):
+                        room_call.accept_screen_pair(revision, state.screen_pair)
                     members = state.members
                     self._schedule_expiry_reconcile(room, room_call, members)
                     await self._apply_reconciled_members(

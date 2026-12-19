@@ -1458,14 +1458,27 @@ class AgentBot:
         self._sync_shutdown_budget = None
         self._deferred_stop_required = False
         self._deferred_stop_phase = None
-        self._request_call_reconciliation()
+        self._revoke_call_screens(None)
         self.orchestrator.agent_reply_membership_sync.observer_loop_started(self.config, self.matrix_id.full_id)
         mark_matrix_sync_loop_started(self.agent_name)
 
     def invalidate_agent_reply_memberships(self, *, reason: str) -> None:
         """End this account's observation of room members; the grants of the rooms it observed fail closed."""
+        self._revoke_call_screens(None)
         membership_sync = self.orchestrator.agent_reply_membership_sync
         membership_sync.observer_closed(self.config, self.matrix_id.full_id, reason=reason)
+
+    def _revoke_call_screens(self, room_id: str | None) -> None:
+        if (manager := self._call_manager) is not None:
+            self._request_call_reconciliation(room_id)
+            manager.revoke_screens(room_id)
+
+    def _observes_call_room(self, room_id: str) -> bool:
+        return (
+            self.observes_room_members
+            and not self._calls_full_reconcile_pending
+            and room_id not in self._call_rooms_reconcile_pending
+        )
 
     @property
     def observes_room_members(self) -> bool:
@@ -1735,6 +1748,7 @@ class AgentBot:
             admission,
             timeline_provenance,
             observer_user_id=self.matrix_id.full_id,
+            on_observer_uncertainty=self._revoke_call_screens,
         )
 
     async def _after_ingestion_admission(
@@ -1889,6 +1903,7 @@ class AgentBot:
             response_admission_gate=self._runtime_view.response_admission_gate,
             admission_fence=self._runtime_view.admission_fence,
             is_accepting_work=lambda: self.accepting_work,
+            observes_call_room=self._observes_call_room,
             policy_config_provider=self.orchestrator.effective_policy_config,
             retitle_thread=lambda room_id, thread_id, event_id, body: (
                 self._post_response_effects_support.retitle_thread(
@@ -1922,13 +1937,15 @@ class AgentBot:
                     return
             call_manager.update_config(config)
         self._call_manager = call_manager
-        client.add_to_device_callback(
-            _create_best_effort_task_wrapper(
-                call_manager.on_to_device_event,
-                owner=self._runtime_view,
-            ),
-            AuthenticatedToDeviceEvent,
-        )
+
+        async def on_call_to_device(event: AuthenticatedToDeviceEvent) -> None:
+            # Apply consent in the delivering frame; the manager already schedules any I/O.
+            try:
+                await call_manager.on_to_device_event(event)
+            except Exception:
+                self.logger.exception("call_to_device_callback_failed")
+
+        client.add_to_device_callback(on_call_to_device, AuthenticatedToDeviceEvent)
 
     def _invited_call_rooms_by_agent(self) -> dict[str, frozenset[str]]:
         """Return the accepted-invite rooms of each configured call agent the runtime runs."""
@@ -1969,6 +1986,8 @@ class AgentBot:
         if (
             call_manager is None
             or not self._accepting_work
+            # A replay can settle without reopening the membership observer.
+            or (self._calls_full_reconcile_pending and not self.observes_room_members)
             or (not self._calls_full_reconcile_pending and not self._call_rooms_reconcile_pending)
         ):
             return
