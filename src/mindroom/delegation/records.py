@@ -381,7 +381,7 @@ class DelegationRecordOwner:
                 metadata.child_agent_name,
                 self.config,
                 self.runtime_paths,
-                child_execution_identity,
+                execution_identity=child_execution_identity,
             )
             owner = record_private_instance_owner(metadata.child_agent_name, child.execution, self.runtime_paths)
             create_directory_durable(handle.state_dir, mode=0o700)
@@ -407,7 +407,7 @@ class DelegationRecordOwner:
                             metadata.child_agent_name,
                             self.config,
                             self.runtime_paths,
-                            child_execution_identity,
+                            execution_identity=child_execution_identity,
                             create=True,
                         )
                 except (OSError, ValueError) as exc:
