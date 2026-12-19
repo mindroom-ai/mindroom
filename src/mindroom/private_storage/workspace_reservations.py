@@ -20,6 +20,7 @@ __all__ = [
     "instance_is_mount_only",
     "prepare_workspace",
     "private_instance_lock",
+    "reserve_workspace_for_setup",
     "workspace_initialization",
     "workspace_needs_setup",
 ]
@@ -112,8 +113,24 @@ def directory_is_missing(base: Path, relative: Path) -> bool:
         return False
 
 
+def reserve_workspace_for_setup(base: Path, root: Path) -> None:
+    """Reserve an owner-backed cold workspace before committing writes that may create it."""
+    if root.is_dir():
+        return
+    base = base.resolve()
+    agent_root, _ = _workspace_paths(base, root)
+    with private_instance_lock(base):
+        _reserve_missing_prefixes(base, agent_root, root.relative_to(base))
+
+
 def prepare_workspace(base: Path, agent_root: Path, workspace: Path) -> None:
-    """Record only the missing prefixes before creating directories under the identity lock."""
+    """Record the missing prefixes and then create them under the caller's identity lock."""
+    if _reserve_missing_prefixes(base, agent_root, workspace):
+        with open_directory_within_root(base, workspace, create=True, mode=0o700):
+            pass
+
+
+def _reserve_missing_prefixes(base: Path, agent_root: Path, workspace: Path) -> bool:
     missing: set[str] = set()
     for path in (workspace, *workspace.parents):
         if not path.is_relative_to(agent_root) or not directory_is_missing(base, path):
@@ -123,5 +140,4 @@ def prepare_workspace(base: Path, agent_root: Path, workspace: Path) -> None:
         pending = _read_reservation(base, agent_root)
         if not missing.issubset(pending):
             _write_reservation(base, agent_root, pending | missing)
-        with open_directory_within_root(base, workspace, create=True, mode=0o700):
-            pass
+    return bool(missing)

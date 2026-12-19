@@ -26,7 +26,7 @@ from mindroom.delegation.state import TERMINAL_CHILD_STATUSES
 from mindroom.durable_write import create_directory_durable, write_json_file_durable
 from mindroom.logging_config import get_logger
 from mindroom.path_confinement import open_directory_within_root, open_regular_file_at, write_file_within_root
-from mindroom.private_storage.workspace_reservations import workspace_needs_setup
+from mindroom.private_storage.workspace_reservations import reserve_workspace_for_setup, workspace_needs_setup
 from mindroom.redaction import redact_sensitive_data
 from mindroom.runtime_resolution import record_private_instance_owner, resolve_agent_runtime, resolve_agent_storage
 from mindroom.tool_system.output_files import current_tool_workdir
@@ -384,6 +384,10 @@ class DelegationRecordOwner:
                 execution_identity=child_execution_identity,
             )
             owner = record_private_instance_owner(metadata.child_agent_name, child.execution, self.runtime_paths)
+            owned_user = owner is not None and child.execution.execution_scope == "user"
+            if owned_user:
+                # Once this event commits, export can create the workspace even if first setup fails.
+                reserve_workspace_for_setup(self.runtime_paths.storage_root, handle.child_workspace)
             create_directory_durable(handle.state_dir, mode=0o700)
             line = _commit_event(
                 handle,
@@ -398,10 +402,9 @@ class DelegationRecordOwner:
                 ),
             )
             _write_state(handle, state)
-            if owner is not None and child.execution.execution_scope == "user":
+            setup_failed = False
+            if owned_user:
                 try:
-                    # The committed record lives in tracking, not on the state volume scanned for instances.
-                    child.state_root.mkdir(mode=0o700, parents=True, exist_ok=True)
                     if workspace_needs_setup(self.runtime_paths.storage_root, handle.child_workspace):
                         resolve_agent_runtime(
                             metadata.child_agent_name,
@@ -411,8 +414,15 @@ class DelegationRecordOwner:
                             create=True,
                         )
                 except (OSError, ValueError) as exc:
+                    setup_failed = True
                     logger.warning("delegation_workspace_setup_failed", delegation_id=resolved_id, error=str(exc))
-            _write_exports(handle, state, line)
+            exported = _write_exports(handle, state, line)
+            if setup_failed and exported:
+                # Make a real export discoverable without clearing the pending workspace setup.
+                try:
+                    child.state_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+                except OSError as exc:
+                    logger.warning("delegation_state_anchor_failed", delegation_id=resolved_id, error=str(exc))
         return handle
 
     def _reopen(self, locator: DelegationRecordLocator) -> DelegationRecordHandle:
@@ -782,12 +792,13 @@ def _write_exports(
     *,
     final: bool = False,
     refresh: bool = True,
-) -> None:
-    """Write the workspace exports and the caller's receipt from the committed state, never reading them back.
+) -> bool:
+    """Export committed state and return whether writing the child's workspace view succeeded.
 
-    The event export is appended for each event; run.json and the receipt are rewritten only with ``refresh``.
+    Never read back the exported state. The event export is appended for each event; run.json and the receipt are rewritten only with ``refresh``.
     Worker code can replace these files or their directories at will, so a failed write is only logged.
     """
+    exported = False
     try:
         with _record_directory(handle) as record_fd:
             if artifacts:
@@ -801,14 +812,16 @@ def _write_exports(
                     export.writelines(_committed_lines(handle, state))
             if final:
                 _write_transcript(handle, record_fd, state)
+        exported = True
     except (OSError, ValueError) as exc:
         logger.warning("delegation_record_export_failed", delegation_id=handle.locator.delegation_id, error=str(exc))
     if not refresh:
-        return
+        return exported
     try:
         _write_receipt(handle, state.run)
     except (OSError, ValueError) as exc:
         logger.warning("delegation_receipt_export_failed", delegation_id=handle.locator.delegation_id, error=str(exc))
+    return exported
 
 
 def _append_export(record_fd: int, line: bytes, *, size_before: int) -> bool:

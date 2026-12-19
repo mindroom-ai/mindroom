@@ -375,6 +375,7 @@ Move the conflicting data to a safe location, then retry normal first-use setup.
 Before rolling back to a primary that predates mount reservations, drain primary and worker writes and take a consistent backup of the data, including `tracking/`.
 Do not serve with that older primary while `tracking/private_instances/<scope>/.workspace-reserved-<agent>` markers are pending: it treats mount-only roots as initialized.
 Complete pending setup with a compatible release before downgrading, or preserve later writes separately and restore a consistent pre-upgrade snapshot.
+If a pending entry belongs to an earlier `private.root`, temporarily restore that value on a compatible release, complete authorized first-use setup, then restore the intended configuration.
 Do not simply delete the reservation markers.
 
 ### Dashboard credentials and worker scopes
