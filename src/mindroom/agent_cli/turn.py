@@ -1089,7 +1089,12 @@ class LiveTurnTools(TurnToolBridge):
                 presentation.start_tool(tool.call, origin=ToolCallOrigin(parent, child_toolkit))
             paused = replace(result, response_text=presentation.final_text(), tool_trace=tuple(presentation.tool_trace))
             resolved = await self._approved(call_id, handler, paused)
-            approval_calls = approval_calls_for_cli_pause(paused, self.catalog.agent_name, resolved)
+            approval_calls = approval_calls_for_cli_pause(
+                paused,
+                self.catalog.agent_name,
+                resolved,
+                self.catalog.runtime_paths,
+            )
 
     def _check_control(self, event: AgentToolCallEvent) -> None:
         if isinstance(event, AgentToolCallStep) and event.kind == "continuation_required":

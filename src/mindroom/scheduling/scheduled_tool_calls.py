@@ -61,12 +61,15 @@ _REFUSALS: dict[ScheduledCallRefusal, str] = {
     "used": "its approval was already used",
     "late": "it is more than 15 minutes from its scheduled time",
     "arguments": "the approval covers only the stored arguments; call it without arguments_json",
+    "placement": "the approval no longer matches worker placement",
     "left_room": "the room membership changed since the call was approved",
 }
 
 
 # Refusals after which the requester can still approve the same call the ordinary way.
-_ASK_INSTEAD: frozenset[ScheduledCallRefusal] = frozenset({"not_approved", "not_armed", "late", "left_room"})
+_ASK_INSTEAD: frozenset[ScheduledCallRefusal] = frozenset(
+    {"not_approved", "not_armed", "late", "left_room", "placement"},
+)
 
 
 @dataclass(frozen=True, slots=True)

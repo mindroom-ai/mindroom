@@ -407,6 +407,30 @@ def test_a_worker_shell_with_an_unconfigured_backend_mints_nothing(tmp_path: Pat
     assert not (_workspace(tmp_path) / ".mindroom" / "callbacks").exists()
 
 
+@pytest.mark.parametrize("scratch", [False, True], ids=["ordinary", "scratch"])
+def test_callback_requires_an_available_worker_shell(tmp_path: Path, *, scratch: bool) -> None:
+    """A removed worker route leaves neither a workspace nor a single-use trigger behind."""
+    env = {"MINDROOM_WORKER_BACKEND": "kubernetes", "MINDROOM_KUBERNETES_WORKER_IMAGE": "worker:test"}
+    if scratch:
+        env["MINDROOM_KUBERNETES_SCRATCH_WORKER_URL_TEMPLATE"] = "https://workers.example.org/{worker}"
+    else:
+        env["MINDROOM_KUBERNETES_WORKER_STORAGE_PVC_NAME"] = "worker-storage"
+    context = _context(tmp_path, process_env=env)
+    context.config.agents["coder"].tools = ["shell", "callback_manager"]
+    context.config.agents["coder"].worker_tools = ["shell"]
+    with tool_runtime_context(context):
+        payload = _payload(CallbackManagerTools().mint_callback("worker callback"))
+
+    records = ExternalTriggerStore(context.runtime_paths).list_records()
+    assert (payload["status"], len(records), _workspace(tmp_path).exists()) == (
+        ("error", 0, False) if scratch else ("ok", 1, True)
+    )
+    if scratch:
+        assert "shell" in payload["message"]
+    else:
+        assert Path(payload["script_path"]).is_relative_to("/app/worker")
+
+
 def test_mint_prunes_only_matching_regular_orphan_scripts(tmp_path: Path) -> None:
     """Keep live scripts, other names, symlinks, and directories when minting another callback."""
     with tool_runtime_context(_context(tmp_path)):

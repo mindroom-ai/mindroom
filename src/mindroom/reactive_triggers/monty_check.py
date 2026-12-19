@@ -6,6 +6,7 @@ import asyncio
 import json
 from typing import TYPE_CHECKING
 
+from mindroom.config.worker_backend import WorkerBackendError, worker_backend_kind
 from mindroom.monty_runtime import drive_monty, resolve_monty_binary
 from mindroom.reactive_triggers.script_check import (
     MAX_SCRIPT_CHECK_RESULT_BYTES,
@@ -21,8 +22,6 @@ from mindroom.script_runs.launch_contract import MAX_SCRIPT_TOOL_REQUEST_BYTES
 from mindroom.script_runs.manager import script_execution_uses_worker
 from mindroom.script_runs.models import ScriptCallState, ScriptToolGrant
 from mindroom.script_sdk import json_wire_arguments
-from mindroom.workers.backend import WorkerBackendError
-from mindroom.workers.backend_kinds import worker_backend_kind
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable

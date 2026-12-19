@@ -14,10 +14,10 @@ from hashlib import sha256
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Never, cast
 
+from mindroom.config.worker_backend import WorkerBackendError, WorkerBackendKind, worker_backend_kind
 from mindroom.config.worker_projection import worker_config_data
 from mindroom.tool_system.placement import sandbox_proxy_config
-from mindroom.workers.backend import WorkerBackendError, begin_worker_backend_shutdown
-from mindroom.workers.backend_kinds import WorkerBackendKind, worker_backend_kind
+from mindroom.workers.backend import begin_worker_backend_shutdown
 from mindroom.workers.backends.docker import configure_docker_worker_backend
 from mindroom.workers.backends.docker_config import DockerWorkerBackendConfig
 from mindroom.workers.backends.kubernetes import configure_kubernetes_worker_backend

@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 from mindroom.ai_policy import agent_ai_policy_scope, check_tool_allowed
 from mindroom.config.models import EffectiveToolConfig
 from mindroom.config.resolution import agent_policy, agent_tool_facts, expanded_tool_names
+from mindroom.config.worker_backend import scratch_workers_enabled
 from mindroom.constants import MAX_DELEGATION_DEPTH
 from mindroom.runtime_env_policy import SANDBOX_RUNTIME_ENV_BY_KEY
 from mindroom.tool_system.declarations import is_ai_service_tool
@@ -19,6 +20,7 @@ from mindroom.tool_system.settings import (
     resolve_tool_settings,
     validate_authored_tool_entry_overrides,
 )
+from mindroom.workers.models import SANDBOX_ALLOWED_TOOLKITS
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
@@ -92,6 +94,24 @@ class AgentTools:
         if metadata is not None and metadata.factory is None and tool_name not in self.local_toolkits:
             return False
         return placement.runs_in_worker(tool_name, self.facts.worker_tools)
+
+    def ordinary_tool_route(self, tool_name: str, placement: ToolPlacement) -> bool | None:
+        """Return True for a worker, False for local, or None if scratch mode excludes the toolkit."""
+        routed = self.runs_in_worker(tool_name, placement)
+        return None if routed and scratch_workers_enabled(placement.runtime_paths) else routed
+
+    def runs_in_sandbox(self, tool_name: str, placement: ToolPlacement) -> bool:
+        """Return whether a sandbox child may route this toolkit, regardless of its parent's local placement."""
+        return tool_name in SANDBOX_ALLOWED_TOOLKITS and (
+            self.runs_in_worker(tool_name, placement)
+            or (
+                scratch_workers_enabled(placement.runtime_paths)
+                and not placement.proxy_config.runner_mode
+                and tool_name not in self.local_toolkits
+                and (metadata := self.tools.get(tool_name)) is not None
+                and metadata.factory is not None
+            )
+        )
 
     def workspace_in_worker(self, tool_names: Iterable[str], placement: ToolPlacement) -> bool:
         """Return whether any of ``tool_names`` that work on workspace paths runs in a worker, where attachments go."""
@@ -231,6 +251,19 @@ class AgentTools:
             if (entry.name != "delegate" or depth < MAX_DELEGATION_DEPTH)
             and (room_tools or not self._needs_room(entry.name) or (headless_workflow and entry.name == "workflow"))
         )
+
+    def ordinary_candidates(
+        self,
+        runtime_paths: RuntimePaths,
+        *,
+        room_tools: bool = True,
+    ) -> tuple[EffectiveToolConfig, ...]:
+        """Return ordinary candidates without toolkits that scratch mode cannot route."""
+        entries = self.candidates(room_tools=room_tools)
+        if not scratch_workers_enabled(runtime_paths):
+            return entries
+        placement = tool_placement(runtime_paths, self.tools)
+        return tuple(entry for entry in entries if self.ordinary_tool_route(entry.name, placement) is not None)
 
     def deferred_shell_uses_private_scratch(
         self,

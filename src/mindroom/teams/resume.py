@@ -18,7 +18,7 @@ from mindroom.ai import run_delegated_child_response
 from mindroom.ai_policy import team_ai_policy_scope, with_ai_policy_scope
 from mindroom.ai_runtime import reply_ended_for_follow_up
 from mindroom.approval.receipt_readers import add_approval_receipt_reader
-from mindroom.approval.resume import approval_decisions, with_resumed_turn_log_context
+from mindroom.approval.resume import with_resumed_turn_log_context
 from mindroom.approval.tool_owners import require_original_toolkit, required_approval_tool_names
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.config.resolution import entity_timezone
@@ -412,14 +412,13 @@ async def continue_paused_team_run(  # noqa: PLR0915 - rebuild, resume, and sett
             telemetry=telemetry,
             model_name=model_name,
         )
-        decided = approval_decisions(approval_calls)
         tools = current_plugins(config, runtime_paths).tools
         async with asyncio.TaskGroup() as recovery:
             required_tool_tasks = {
                 name: recovery.create_task(
                     required_approval_tool_names(
                         name,
-                        tuple(call for call in decided.approved if call.invoking_agent == name),
+                        tuple(call for call in approval_calls if call.approved and call.invoking_agent == name),
                         config=config,
                         runtime_paths=runtime_paths,
                         tools=tools,
@@ -551,7 +550,7 @@ async def continue_paused_team_run(  # noqa: PLR0915 - rebuild, resume, and sett
             plan=plan,
             user_id=user_id,
         )
-        resumed, driver_calls = resume_from_approval(persisted, approval_calls, resume)
+        resumed, driver_calls = resume_from_approval(persisted, approval_calls, resume, runtime_paths)
         events = drive_team_delegations(
             resumed,
             resume,

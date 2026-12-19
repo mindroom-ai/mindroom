@@ -14,8 +14,10 @@ from functools import partial
 from typing import TYPE_CHECKING, Any, cast
 from uuid import NAMESPACE_OID, uuid5
 
+from mindroom.approval.placement import approval_arguments
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.delegation.state import RUN_SUBAGENT, SubagentPersona
+from mindroom.delegation.workers import parse_delegation_sandbox
 from mindroom.script_runs.broker import ScriptRuntimeUnavailableError
 from mindroom.script_runs.faults import hold
 from mindroom.script_runs.models import TERMINAL_SCRIPT_RUN_STATES, ScriptToolGrant, utc_timestamp
@@ -29,6 +31,7 @@ from mindroom.script_runs.store import (
 from mindroom.tool_jobs.resources import ExecutionResources, bind_execution_resources, execution_resources
 from mindroom.tool_system.tool_function import read_shell_service
 from mindroom.tool_system.worker_routing import shared_storage_root, visible_workspace_roots
+from mindroom.workers.backend_kinds import project_scratch_sandbox, requests_dedicated_worker
 from mindroom.workers.models import SCRIPT_RESOURCE_PROFILE_NAMES
 from mindroom.workers.named import (
     LockedWorkerSpec,
@@ -146,6 +149,7 @@ _RATE_WAIT_SECONDS = 1.0
 # How long after its report a script's exit is looked for, before the script runtime's own pass finds it.
 _EXIT_POLL_SECONDS = (0.05, 0.2, 0.5, 1.0, 2.0, 5.0)
 _TOOL_UNAVAILABLE = "Tool is unavailable"
+_DELEGATE_RUN = ScriptToolGrant("delegate", RUN_SUBAGENT)
 _SHELL_COMMAND = ScriptToolGrant("shell", "run_shell_command")
 _SHELL_WORKER_KEYS = ("worker", "resource_profile", "sandbox", "mount_dir", "mount_read_only")
 
@@ -384,6 +388,18 @@ async def _admit_gated(
         # Before anything is kept for the attempt: one that the run left behind leaves nothing behind here.
         msg = f"Run {run.run_id} takes no more calls from attempt {attempt.run_id}."
         raise SupersededAttemptError(msg)
+    if refusal := engine.scratch_mode_refusal(run):
+        raise WorkflowRunStoreError(refusal)
+    if (
+        not run.scratch_workers
+        and request.kind in ("agent", "session")
+        and request.args.get("dedicated_worker") is True
+        and request.args.get("sandbox") is False
+        and request.args.get("mount_dir") is None
+        and request.args.get("mount_read_only") is not True
+    ):
+        # Keep the ordinary digest from SDKs that omitted this default.
+        request = replace(request, args={key: value for key, value in request.args.items() if key != "sandbox"})
     turn_ctx = (
         await run_blocking_until_complete(_turn_context, engine, run, request.key, request.args)
         if request.kind == "turn"
@@ -559,6 +575,7 @@ def _prepare_shell_worker(
         arguments.get("mount_dir"),
         arguments.get("mount_read_only"),
         runtime_paths=runtime_paths,
+        named=worker is not None or arguments.get("sandbox") is True or arguments.get("mount_dir") is not None,
     )
     if worker is None and sandbox_config is None:
         if resource_profile is not None:
@@ -626,7 +643,7 @@ def _prepare_shell_worker(
     )
 
 
-async def _new_call_error(  # noqa: C901 - pre-dispatch refusals
+async def _new_call_error(  # noqa: C901, PLR0911 - pre-dispatch refusals
     engine: WorkflowEngine,
     run: WorkflowRun,
     attempt: ScriptRunRecord,
@@ -653,6 +670,13 @@ async def _new_call_error(  # noqa: C901 - pre-dispatch refusals
         and any(other.key != node.key and other.state in LIVE_NODE_STATES for other in turn_ctx.in_attempt)
     ):
         return {"kind": "failed", "message": _SESSION_BUSY.format(name=node.name or turn_ctx.session.key)}
+    # A contradictory spawn must not advertise a peer-capable session before its first turn.
+    if (
+        node.kind == "session"
+        and run.scratch_workers
+        and isinstance(refusal := parse_delegation_sandbox(node.request, runtime_paths=engine.runtime_paths), str)
+    ):
+        return {"kind": "refused", "message": refusal}
     if node.kind in ("agent", "turn"):
         schema_src = {**turn_ctx.session.request, **node.request} if turn_ctx is not None else node.request
         if (bad_schema := schema_failure(schema_src)) is not None:
@@ -708,7 +732,11 @@ async def _dispatch_new(  # noqa: C901, PLR0912 - dispatch by node kind
                     grant = ScriptToolGrant(owner.toolkit, owner.function)
                     digest = node_digest("tool", request.args | {"toolkit": owner.toolkit})
     delegated = grant is not None and grant.toolkit_name == "delegate"
+    if grant is not None and grant in (_DELEGATE_RUN, _SHELL_COMMAND):
+        arguments = approval_arguments(grant.function_name, arguments, engine.runtime_paths)
     shown, asked_args = ("agent", delegated_request(arguments)) if delegated else (kind, request.args)
+    if run.scratch_workers and kind in ("agent", "session"):
+        asked_args = project_scratch_sandbox(asked_args, scratch_placement=requests_dedicated_worker(asked_args))
     node_name = cast("str | None", meta.get("name"))
     if turn_ctx is not None:
         node_name = turn_ctx.session.name or node_name
@@ -886,6 +914,9 @@ def _turn_context(engine: WorkflowEngine, run: WorkflowRun, key: str, args: dict
     session = engine.store.get_node(run.run_id, session_key) if isinstance(session_key, str) else None
     if session is None or session.kind != "session":
         msg = f"Unknown session '{session_key}'."
+        raise WorkflowRunStoreError(msg)
+    if session.state is not WorkflowNodeState.COMPLETED:
+        msg = f"Session '{session_key}' did not register ({session.state.value})."
         raise WorkflowRunStoreError(msg)
     if type(turn_num) is not int or turn_num < 1:
         msg = "Session turn number must be a whole number of at least 1."

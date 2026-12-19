@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Protocol, cast
 
 import httpx
 
+from mindroom.config.worker_backend import WorkerBackendError, WorkerBackendKind
 from mindroom.constants import (
     RuntimePaths,
     runtime_env_values,
@@ -43,13 +44,11 @@ from mindroom.tool_system.worker_routing import (
 )
 from mindroom.workers.backend import (
     WorkerBackendDefaults,
-    WorkerBackendError,
     WorkerBackendShuttingDownError,
     WorkerStartTimeoutError,
     filter_and_sort_worker_handles,
     mirrored_credential_services,
 )
-from mindroom.workers.backend_kinds import WorkerBackendKind
 from mindroom.workers.backends._dedicated_worker_common import (
     idle_pinned_worker_expired,
     plan_scoped_workspace_mounts,

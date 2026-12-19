@@ -45,6 +45,7 @@ from mindroom.browser.call_limit import browser_request_budget_seconds
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.main import Config
 from mindroom.config.runtime import load_config, validate_config_with_runtime
+from mindroom.config.worker_backend import WorkerBackendError, WorkerBackendKind
 from mindroom.constants import (
     RETAINED_MEDIA_MAX_BYTES,
     RuntimePaths,
@@ -125,8 +126,6 @@ from mindroom.tool_system.worker_routing import (
 )
 from mindroom.tools import apify
 from mindroom.workers import runtime as workers_runtime_module
-from mindroom.workers.backend import WorkerBackendError
-from mindroom.workers.backend_kinds import WorkerBackendKind
 from mindroom.workers.backends import static_runner as static_runner_module
 from mindroom.workers.backends.local import local_worker_state_paths_for_root
 from mindroom.workers.backends.static_runner import StaticSandboxRunnerBackend

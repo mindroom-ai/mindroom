@@ -327,17 +327,21 @@ def test_agent_sends_its_turn_and_returns_the_answer(gateway: FakeWorkflowGatewa
 
 
 @pytest.mark.usefixtures("in_main")
-def test_agent_and_spawn_forward_explicit_nondedicated_sandbox_options(
+@pytest.mark.parametrize(("dedicated", "sandbox"), [(False, True), (True, False)])
+def test_agent_and_spawn_forward_explicit_placement_options(
     gateway: FakeWorkflowGateway,
     sdk: ModuleType,
+    dedicated: bool,
+    sandbox: bool,
 ) -> None:
-    """The SDK sends contradictory options so the engine can reject them instead of picking a placement."""
-    sdk.agent("Check the draft.", dedicated_worker=False, sandbox=True)
-    sdk.spawn("reviewer", dedicated_worker=False, sandbox=True)
+    """Send both selectors so the engine can reject contradictory placement."""
+    placement = {"dedicated_worker": dedicated, "sandbox": sandbox}
+    sdk.agent("Check the draft.", **placement)
+    sdk.spawn("reviewer", **placement)
 
     assert [(node["kind"], node["args"]) for node in gateway.nodes] == [
-        ("agent", {"prompt": "Check the draft.", "dedicated_worker": False, "sandbox": True}),
-        ("session", {"name": "reviewer", "dedicated_worker": False, "sandbox": True}),
+        ("agent", {"prompt": "Check the draft.", **placement}),
+        ("session", {"name": "reviewer", **placement}),
     ]
 
 

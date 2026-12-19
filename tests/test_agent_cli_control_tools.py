@@ -715,7 +715,7 @@ async def test_hidden_child_pause_reuses_native_resume(tmp_path, monkeypatch, mo
             approved = [
                 RunRequirement(replace(waiting.tool_execution, confirmed=True)) for waiting in paused.requirements
             ]
-            approval_calls = approval_calls_for_cli_pause(paused, "helper", approved)
+            approval_calls = approval_calls_for_cli_pause(paused, "helper", approved, runtime.runtime_paths)
 
             presentation = CollectedStreamPresentation(show_tool_calls=True, track_hidden_tools=True)
             presentation.start_tool(

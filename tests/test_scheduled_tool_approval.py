@@ -406,6 +406,55 @@ async def test_armed_approval_is_spent_once_with_its_receipt(
 
 
 @pytest.mark.asyncio
+async def test_scheduled_named_shell_approval_stays_bound_to_scratch(
+    journal_database: Callable[[], EventJournalStore],
+    tmp_path: Path,
+) -> None:
+    """The named shell's exact scheduled approval cannot be spent after switching to workspace workers."""
+    journal = journal_database()
+    sent: list[MatrixDelivery] = []
+    manager = _manager(journal, tmp_path, sent)
+    ordinary = replace(
+        manager.runtime_paths,
+        process_env={**manager.runtime_paths.process_env, "MINDROOM_WORKER_BACKEND": "kubernetes"},
+    )
+    scratch = replace(
+        ordinary,
+        process_env={
+            **ordinary.process_env,
+            "MINDROOM_KUBERNETES_SCRATCH_WORKER_URL_TEMPLATE": "https://{worker}.example.org",
+        },
+    )
+    manager.runtime_paths = scratch
+    binding = replace(
+        _binding(),
+        toolkit_name="shell",
+        tool_name="run_shell_command",
+        arguments_json=canonical_arguments({"args": "pwd", "worker": "build"}),
+    )
+    try:
+        assert await manager.request_scheduled_call_approval(
+            binding,
+            approver_user_id=_REQUESTER,
+            scheduled_for_text="9:00 AM EDT",
+            any_arguments_offered=True,
+        )
+        [card] = sent
+        assert (await _decide(manager, "approved")).consumed
+        assert await _arm(manager) == "armed"
+        sent.clear()
+        manager.runtime_paths = ordinary
+        assert await _claim(manager) == "placement"
+        assert sent == []
+        manager.runtime_paths = scratch
+        assert isinstance(await _claim(manager), ScheduledCallClaim)
+        assert card.payload["arguments"]["sandbox"] is True
+        assert "scheduled_scope_options" not in card.payload
+    finally:
+        await manager.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_concurrent_claims_spend_the_approval_once(
     journal_database: Callable[[], EventJournalStore],
     tmp_path: Path,

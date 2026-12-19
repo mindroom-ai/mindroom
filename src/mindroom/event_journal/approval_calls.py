@@ -42,6 +42,7 @@ __all__ = [
     "approval_arguments_digest",
     "delete_reply_calls",
     "deny_pending",
+    "detached_arguments_match",
     "detached_decision",
     "insert_detached",
     "insert_reply_generation",
@@ -130,9 +131,15 @@ def tool_job_run_id(job_id: str) -> str:
     return JOB_RUN_PREFIX + job_id
 
 
-def approval_arguments_digest(tool_args: Mapping[str, object] | None) -> str:
-    """Return the canonical digest that binds one approval to its call's exact arguments."""
-    encoded = json.dumps(dict(tool_args or {}), ensure_ascii=True, separators=(",", ":"), sort_keys=True)
+def approval_arguments_digest(tool_args: Mapping[str, object] | None, *, placement: str | None = None) -> str:
+    """Bind exact arguments and, when provided, placement in a separate digest domain."""
+    args = dict(tool_args or {})
+    encoded = json.dumps(
+        args if placement is None else [placement, args],
+        ensure_ascii=True,
+        separators=(",", ":"),
+        sort_keys=True,
+    )
     return hashlib.sha256(encoded.encode()).hexdigest()
 
 
@@ -262,15 +269,16 @@ def insert_detached(
     toolkit_name: str | None,
     approver_user_id: str,
     expires_at_ns: int,
+    arguments_digest: str | None,
 ) -> bool:
     """Insert one detached call after the run's earlier calls, returning whether it is new."""
     inserted = transaction.fetchone(
         """
         INSERT INTO approval_calls (
             owner_id, generation, tool_call_id, principal_id, owner_kind, call_ordinal,
-            tool_name, toolkit_name, invoking_agent, approver_user_id, expires_at_ns
+            tool_name, toolkit_name, invoking_agent, approver_user_id, expires_at_ns, arguments_digest
         )
-        SELECT ?, ?, ?, ?, ?, COALESCE(MAX(call_ordinal) + 1, 0), ?, ?, ?, ?, ?
+        SELECT ?, ?, ?, ?, ?, COALESCE(MAX(call_ordinal) + 1, 0), ?, ?, ?, ?, ?, ?
         FROM approval_calls WHERE owner_id = ? AND generation = ?
         ON CONFLICT (owner_id, generation, tool_call_id) DO NOTHING
         RETURNING tool_call_id
@@ -286,11 +294,30 @@ def insert_detached(
             invoking_agent,
             approver_user_id,
             expires_at_ns,
+            arguments_digest,
             call.owner_id,
             call.generation,
         ),
     )
     return inserted is not None
+
+
+def detached_arguments_match(
+    transaction: Transaction,
+    principal_id: str,
+    *,
+    call: CallKey,
+    arguments_digest: str | None,
+) -> bool:
+    """Check the authenticated binding of a detached call, if it has already asked for approval."""
+    row = transaction.fetchone(
+        """
+        SELECT arguments_digest FROM approval_calls
+        WHERE principal_id = ? AND owner_id = ? AND generation = ? AND tool_call_id = ?
+        """,
+        (principal_id, call.owner_id, call.generation, call.tool_call_id),
+    )
+    return row is None or row["arguments_digest"] == arguments_digest
 
 
 def detached_decision(transaction: Transaction, principal_id: str, call: CallKey) -> BackgroundApprovalDecision | None:

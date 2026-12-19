@@ -1643,6 +1643,7 @@ async def test_member_delegation_gate_and_card_keep_the_member_call_id(tmp_path:
             agent_name="leader",
             config=config,
             approval_calls=None,
+            runtime_paths=paths,
         )
         asked = await execution._advance_delegation_call(
             requirement,
@@ -1664,6 +1665,7 @@ async def test_member_delegation_gate_and_card_keep_the_member_call_id(tmp_path:
             agent_name="leader",
             config=config,
             approval_calls=card,
+            runtime_paths=paths,
         )
         assert state.gates == {"code:call": False}
         denied = await execution._advance_delegation_call(

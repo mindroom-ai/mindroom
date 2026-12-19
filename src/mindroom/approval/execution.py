@@ -428,7 +428,7 @@ async def _continue_persisted_agent(  # noqa: C901, PLR0912, PLR0915 - settle th
         on_usage_updated=on_usage_updated,
         on_login_fallback=login_fallback.note,
     )
-    native_events, driver_calls = resume_from_approval(persisted, continuation.calls, runner)
+    native_events, driver_calls = resume_from_approval(persisted, continuation.calls, runner, runtime_paths)
     events = drive_delegation_stream(
         native_events,
         record_type=RunRecord,
@@ -932,6 +932,7 @@ class AgentApprovalExecution:
                         tool_owners_by_agent(build),
                         approved_calls,
                         pending_approval_requirements(persisted),
+                        self.runtime_paths,
                     )
                     with tool_runtime_context(tool_context), receiving_subagent_cost(subagent_cost):
                         return await _continue_persisted_agent(

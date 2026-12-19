@@ -1347,7 +1347,12 @@ async def test_recovered_hidden_delegation_keeps_a_new_anchor_for_a_reused_call_
             requester_id=runtime.requester_id,
             state="claimed",
             show_tool_calls=True,
-            calls=approval_calls_for_cli_pause(pause, "helper", [RunRequirement(replace(tool, confirmed=approved))]),
+            calls=approval_calls_for_cli_pause(
+                pause,
+                "helper",
+                [RunRequirement(replace(tool, confirmed=approved))],
+                runtime.runtime_paths,
+            ),
             cli_call=pause.cli_call,
         )
         saved = store.get_run(record.run_id)
@@ -2070,6 +2075,7 @@ async def test_an_approved_call_of_an_implied_toolkit_runs_after_its_bash_stoppe
             paused,
             "helper",
             (RunRequirement(replace(waiting.tool_execution, confirmed=True)),),
+            runtime.runtime_paths,
         ),
         cli_call=paused.cli_call,
     )

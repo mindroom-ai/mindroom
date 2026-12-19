@@ -40,6 +40,7 @@ from mindroom.config.personal_agents import (
 )
 from mindroom.config.resolution import agent_policy, agent_tool_facts, memory_plugin_selectors
 from mindroom.config.retired_tool_renames import RETIRED_CONSOLIDATED_FUNCTIONS
+from mindroom.config.worker_backend import scratch_workers_enabled
 from mindroom.config.yaml_includes import (
     attach_partial_source_files,
     load_yaml_config_source_with_digests,
@@ -240,10 +241,14 @@ def _validate_runtime_data(
         raise ConfigRuntimeValidationError(str(exc)) from exc
     if not runner_mode:
         for name, agent in config.agents.items():
-            if (
-                agent.thread_workers
-                and worker_computer_enabled_for_agent(name, config, runtime_paths)
-                and isinstance(resolve_computer_browser_provider(name, config, runtime_paths, tools=tools), str)
+            if not agent.thread_workers:
+                continue
+            if scratch_workers_enabled(runtime_paths):
+                msg = f"agents.{name}.thread_workers is incompatible with the scratch-only Kubernetes backend."
+                raise ConfigRuntimeValidationError(msg)
+            if worker_computer_enabled_for_agent(name, config, runtime_paths) and isinstance(
+                resolve_computer_browser_provider(name, config, runtime_paths, tools=tools),
+                str,
             ):
                 msg = (
                     f"agents.{name}.thread_workers is incompatible with Computer; disable thread_workers "

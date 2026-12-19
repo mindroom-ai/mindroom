@@ -137,6 +137,30 @@ def test_an_agent_whose_tools_reach_no_files_opens_no_workspace(tmp_path: Path) 
     assert client.get(ALICE, "chat", "folder").status_code == 403
 
 
+@pytest.mark.parametrize("scratch", [False, True], ids=["ordinary", "scratch"])
+def test_room_omits_workspaces_backed_only_by_unavailable_workers(tmp_path: Path, *, scratch: bool) -> None:
+    """A worker-only shell grants neither a workspace nor terminal discovery in scratch mode."""
+    env = {"MINDROOM_WORKER_BACKEND": "kubernetes"}
+    if scratch:
+        env["MINDROOM_KUBERNETES_SCRATCH_WORKER_URL_TEMPLATE"] = "https://workers.example.org/{worker}"
+    coder = AgentConfig(
+        display_name="Coder",
+        tools=["shell"],
+        worker_tools=["shell"],
+        terminals="type",
+        access={"users": [ALICE]},
+    )
+    client = _Client(_room(tmp_path, {"coder": coder}, **env))
+    advertised = {
+        "agent_user_id": client.room.ids["coder"],
+        "display_name": "Coder",
+        "private": False,
+        "files": "write",
+        "terminal": "type",
+    }
+    assert client.workspaces(ALICE).json() == {"workspaces": [] if scratch else [advertised]}
+
+
 def test_bob_reads_but_cannot_change_and_carol_cannot_open(client: _Client) -> None:
     """A caller who may not post reads (200) and is refused every change (403); one the agent refuses gets 403."""
     assert client.put(ALICE, "coder", "file", {"path": "plan.md", "content": "# Plan\n"}).status_code == 200

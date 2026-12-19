@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 from yaml import YAMLError
 
 from mindroom.config.resolution import agent_knowledge_base_ids, agent_policy
+from mindroom.config.worker_backend import scratch_workers_enabled, worker_backend_kind
 from mindroom.constants import (
     RuntimePaths,
     config_relative_path,
@@ -33,7 +34,6 @@ from mindroom.tool_system.worker_routing import (
     shared_storage_root,
     written_by_other_workers,
 )
-from mindroom.workers.backend_kinds import worker_backend_kind
 from mindroom.workers.placements import ThreadWorkerPlacement, placement_for_session
 from mindroom.workspaces import (
     ResolvedAgentWorkspace,
@@ -66,6 +66,11 @@ class ResolvedAgentExecution:
         identity = self.execution_identity
         placement = placement_for_session(identity.session_id) if identity is not None else None
         if placement is None and config.agents[self.agent_name].thread_workers:
+            if scratch_workers_enabled(paths):
+                msg = (
+                    f"agents.{self.agent_name}.thread_workers is incompatible with the scratch-only Kubernetes backend."
+                )
+                raise ValueError(msg)
             thread = ThreadWorkerPlacement.from_identity(identity)
             if thread is not None and worker_backend_kind(paths).dedicated:
                 return replace(self.worker_target, placement=thread)

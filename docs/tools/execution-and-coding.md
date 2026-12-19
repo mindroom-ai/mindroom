@@ -306,6 +306,11 @@ Minimal systemd setup for a MindRoom system service running as `<user>` (uid `<u
 
 ### Named workers
 
+In [off-cluster scratch mode](../deployment/kubernetes.md#off-cluster-scratch-workers), an already trusted local shell keeps `run_shell_command(args="pwd")` on the primary, while `run_shell_command(worker="build", resource_profile="large", args="echo abc > mark")` starts an empty remote workspace that `run_shell_command(worker="build", args="cat mark")` can reuse in the same reply.
+The remote call cannot mount a workspace, opt out of sandboxing, or save output to a local path.
+A remote failure does not run the command locally.
+In this mode, use `service=True` only for local commands; a named scratch call can still use `background_after` to run as a work job.
+
 On the Kubernetes worker backend, an agent's shell commands can run in extra workers that the agent names, so one reply runs several isolated environments side by side, such as end-to-end test stacks that listen on the same ports, or the shards of a test suite or a build.
 Set [`named_workers`](../configuration/agents.md#configuration-options) on the agent to the most named workers it may have at once for one requester; MindRoom then offers `worker`, `resource_profile`, `sandbox`, `mount_dir`, and `mount_read_only` in its `run_shell_command`.
 The agent's workers must be per requester and agent: set `worker_scope: user_agent`, or make it a [private agent](../configuration/agents.md#private-instances) with `private.per: user_agent`.

@@ -5,11 +5,11 @@ from __future__ import annotations
 from enum import Enum
 from typing import TYPE_CHECKING
 
+from mindroom.config.worker_backend import worker_backend_kind
 from mindroom.runtime_env_policy import WORKER_COMPUTER_ENABLED_ENV
 from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.placement import tool_placement
 from mindroom.tool_system.plugins import config_plugins
-from mindroom.workers.backend_kinds import worker_backend_kind
 
 if TYPE_CHECKING:
     from mindroom.config.main import Config
@@ -54,7 +54,7 @@ def resolve_computer_browser_provider(
     # Match normal toolkit placement.
     if tools is None:
         tools = config_plugins(config, runtime_paths).tools
-    if not resolve_agent_tools(config, agent_name, tools).runs_in_worker(
+    if not resolve_agent_tools(config, agent_name, tools).ordinary_tool_route(
         provider,
         tool_placement(runtime_paths, tools),
     ):

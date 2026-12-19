@@ -13,7 +13,7 @@ import pytest
 from mindroom.approval.tool_approval import BackgroundScriptToolOrigin
 from mindroom.config.agent import AgentConfig
 from mindroom.event_journal.approval_calls import JOB_ENDED_REASON, BackgroundApprovalDecision, CallKey, tool_job_run_id
-from mindroom.event_journal.approval_cards import ApprovalCardReservation, ApprovalCardView
+from mindroom.event_journal.approval_cards import ApprovalCardReservation, ApprovalCardView, ApprovalDecisionMetadata
 from mindroom.event_journal.approval_store import ApprovalStore
 from mindroom.event_journal.models import DepartureSource, MatrixDelivery
 from mindroom.event_journal.store import EventJournalStore
@@ -364,6 +364,75 @@ async def test_a_job_card_names_the_reply_whose_call_started_the_job(
         assert delivery.payload["background_run_id"] == tool_job_run_id("job-1")
         assert delivery.payload.get("response_event_id") == response_event_id
         assert ("response_event_id" in delivery.payload) is (response_event_id is not None)
+
+
+@pytest.mark.asyncio
+async def test_a_detached_delegation_card_cannot_authorize_a_different_placement_after_restart(tmp_path: Path) -> None:
+    """An explicitly local workflow's child may reattach its approval, but under the same placement only."""
+    manager, journal, initial_sent = await _approval_manager(tmp_path)
+    ordinary_paths = replace(
+        manager.runtime_paths,
+        process_env={**manager.runtime_paths.process_env, "MINDROOM_WORKER_BACKEND": "kubernetes"},
+    )
+    scratch_paths = replace(
+        ordinary_paths,
+        process_env={
+            **ordinary_paths.process_env,
+            "MINDROOM_WORKER_BACKEND": "kubernetes",
+            "MINDROOM_KUBERNETES_SCRATCH_WORKER_URL_TEMPLATE": "https://{worker}.example.org",
+        },
+    )
+    manager.runtime_paths = scratch_paths
+
+    async def ask(owner: ApprovalManager) -> BackgroundApprovalDecision:
+        return await owner.request_background_approval(
+            owner_kind="job",
+            origin=replace(
+                _origin(run_id=tool_job_run_id("worker")),
+                toolkit_name="delegate",
+                function_name="run_subagent",
+            ),
+            room_id="!room:localhost",
+            thread_id="$thread",
+            agent_name="watcher",
+            requester_id="@alice:localhost",
+            approver_user_id="@alice:localhost",
+            tool_name="run_subagent",
+            arguments={"dedicated_worker": True, "task": "Check the draft"},
+            timeout_seconds=30.0,
+        )
+
+    task = asyncio.create_task(ask(manager))
+    try:
+        await asyncio.wait_for(initial_sent.wait(), timeout=_SETTLED_DECISION_WAIT_SECONDS)
+        decided = await journal.principal("router@shared").approvals.resolve_approval_call(
+            CallKey.detached(tool_job_run_id("worker"), "call-1"),
+            requested_status="approved",
+            reason=None,
+            metadata=ApprovalDecisionMetadata(resolved_by="@alice:localhost"),
+        )
+        assert decided.recorded
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await manager.shutdown()
+        await journal.close()
+
+    recovered, reopened, _initial = await _approval_manager(tmp_path)
+    try:
+        recovered.runtime_paths = scratch_paths
+        assert (await ask(recovered)).status == "approved"
+        recovered.runtime_paths = ordinary_paths
+        assert not await recovered.background_approval_matches(
+            tool_job_run_id("worker"),
+            "call-1",
+            "run_subagent",
+            {"dedicated_worker": True, "task": "Check the draft"},
+        )
+        assert (await ask(recovered)).status == "denied"
+    finally:
+        await recovered.shutdown()
+        await reopened.close()
 
 
 @pytest.mark.asyncio

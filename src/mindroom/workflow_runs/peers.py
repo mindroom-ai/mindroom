@@ -13,7 +13,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, cast
 
 from mindroom.redaction import redact_sensitive_text
-from mindroom.workflow_runs.models import LIVE_NODE_STATES, WorkflowNode
+from mindroom.workflow_runs.models import LIVE_NODE_STATES, WorkflowNode, WorkflowNodeState
 from mindroom.workflow_runs.postgres_backend import PostgresConnection
 from mindroom.workflow_runs.store import (
     WorkflowRunStore,
@@ -196,7 +196,11 @@ def send(store: WorkflowRunStore, run_id: str, *, op_id: str, sender: NodeRef, t
             )
             rows = conn.execute(q, (run_id, run_id)).fetchall()
             matching = rows if to == "*" else [r for r in rows if r["name"] == to]
-            live = [r for r in matching if r["kind"] == "session" or r["state"] in _LIVE]
+            live = [
+                r
+                for r in matching
+                if (r["state"] == WorkflowNodeState.COMPLETED if r["kind"] == "session" else r["state"] in _LIVE)
+            ]
             deliverable = [
                 r
                 for r in live
@@ -490,8 +494,10 @@ def list_peers(store: WorkflowRunStore, run_id: str) -> list[dict[str, object]]:
         if n.kind == "agent":
             out.append({"id": f"n{n.seq}", "name": n.name, "status": n.state.value, "label": n.label})
         elif n.kind == "session":
-            t = turns.get(n.key)
-            status = t.state.value if t and t.state in LIVE_NODE_STATES else "idle"
+            status = n.state.value
+            if n.state is WorkflowNodeState.COMPLETED:
+                t = turns.get(n.key)
+                status = t.state.value if t and t.state in LIVE_NODE_STATES else "idle"
             out.append({"id": f"n{n.seq}", "name": n.name, "status": status, "label": n.label, "session": True})
     return out
 
