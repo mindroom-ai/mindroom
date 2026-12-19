@@ -88,7 +88,7 @@ from mindroom.workflow_runs.models import (
 )
 from mindroom.workflow_runs.nodes import resolve_source
 from mindroom.workflow_runs.peers import all_messages, all_state, steer
-from mindroom.workflow_runs.replay import calling_node, nested_key, result_digest
+from mindroom.workflow_runs.replay import calling_node, nested_key, parent_group, result_digest
 from mindroom.workflow_runs.saved import list_saved, save_source
 from mindroom.workflow_runs.start import (
     preflight_source,
@@ -155,8 +155,8 @@ Live controls return inline; omit `background_after`.
   A pending peer or human wait can delay that boundary indefinitely.
   Recorded SDK effects aren't repeated and the budget isn't reset; direct Python side effects aren't protected.
   A `queued` receipt isn't acceptance; poll `workflow_read(action="get", run_id=run_id)` for the proposal ID in `amendments` to see `applied`, `rejected` (original stays in charge), or `overtaken`.
-- To use enough completed reviews, find the still-running standalone agent in parallel()/foreach() and its `node_id` and `attempt`.
-  Unless the script already handles the intended skip, FIRST use amend to queue a full replacement wrapping the identical group in `except PartialFailure as e`.
+- To use enough completed reviews, find the running standalone agent with `workflow_read(action="get")`, then use `action="node"` for its `branch.group_id` and zero-based `branch.index`.
+  Unless the script already handles the intended skip, FIRST use amend to queue a full replacement wrapping the identical group (or enclosing saved `run()`) in `except PartialFailure as e`.
   Require the expected failed index and `AgentError(kind="skipped")` in `e.errors`, re-raise other errors, and use `e.results` with its original indexes.
   THEN call `workflow_write(action="skip", run_id=run_id, node_id="n10", reason="Nine reviews suffice")`; pass the observed `attempt` after the first attempt.
   Skip requests stop only that reviewer, not sessions, proxy calls or schema correction turns; they neither undo tools nor replace a real answer.
@@ -1388,12 +1388,24 @@ def _node_metadata(node: WorkflowNode) -> dict[str, object]:
 
 def _node_detail(store: WorkflowRunStore, node: WorkflowNode) -> dict[str, object]:
     usage = store.node_usage(node.run_id, node.key, node.generation)
-    return _node_metadata(node) | {
+    detail = _node_metadata(node) | {
         "state": node.state.value,
         "request": node.request,
         "links": node.links,
         "runtime": node_runtime_facts(node, usage),
     }
+    if not node.stale and (key := parent_group(node.lane)) is not None:
+        group = store.get_node(node.run_id, key)
+        if (
+            group is not None
+            and not group.stale
+            and group.attempt == node.attempt
+            and group.kind == "group"
+            and group.request.get("op") in ("parallel", "foreach")
+            and node.lane in (members := group.members or ())
+        ):
+            detail["branch"] = {"group_id": f"n{group.seq}", "index": members.index(node.lane)}
+    return detail
 
 
 def _serialize_full_node_detail(store: WorkflowRunStore, node: WorkflowNode, max_bytes: int) -> str:

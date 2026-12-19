@@ -841,6 +841,10 @@ async def skip_agent(
             raise WorkflowRunStoreError(detail)
         if node.state is not WorkflowNodeState.RUNNING or job.status != "running":
             raise WorkflowRunStoreError(_SKIP_TARGET)
+        launch = engine.launched.get(run.script_run_id or "")
+        if launch is None or launch.epoch != run.epoch or not launch.supports_skip_cut:
+            msg = "This workflow's worker SDK does not support skipping a running reviewer."
+            raise WorkflowRunStoreError(msg)
 
     owner = parse_tool_execution_identity_payload(run.execution_identity)
     await runtime.jobs.cancel(

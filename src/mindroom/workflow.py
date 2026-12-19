@@ -309,6 +309,7 @@ class _Gateway:
         self._transport = ScriptGatewayTransport(timeout_seconds=_HTTP_TIMEOUT_SECONDS)
         self._prefix = f"workflow/{urllib.parse.quote(self._transport.run_id, safe='')}"
         self._retry_lock = threading.Lock()
+        self.supports_skip_cut = False
         self._stopped = threading.Event()
         self._exit_code: int | None = None
         # A successful reply in one lane needn't end another lane's failure streak.
@@ -320,11 +321,11 @@ class _Gateway:
         route: str,
         body: dict[str, object] | None = None,
         *,
-        state: str | None = None,
+        headers: dict[str, str] | None = None,
         wait: int | None = None,
         initial_handshake: bool = False,
     ) -> object:
-        headers = {} if state is None else {"X-Workflow-State": state}
+        headers = {} if headers is None else headers
         continuation = _local.continuation
         faults = 0
         diagnosis: str | None = None
@@ -433,7 +434,10 @@ class _Gateway:
         raise _GatewayExit(self._exit_code)
 
     def run_info(self, *, fresh_attempt: bool = False) -> dict[str, object]:
-        return cast("dict[str, object]", self._request("GET", "run", initial_handshake=fresh_attempt))
+        response = self._request("GET", "run", headers={"X-Workflow-Skip-Cut": "true"}, initial_handshake=fresh_attempt)
+        info = cast("dict[str, object]", response)
+        self.supports_skip_cut = info.get("skip_cut") is True
+        return info
 
     def source(self, name: str, *, key: str) -> bytes:
         route = f"sources/{urllib.parse.quote(name, safe='')}?{urllib.parse.urlencode({'key': key})}"
@@ -456,7 +460,8 @@ class _Gateway:
     def poll(self, node_id: str, *, state: str | None = None) -> dict[str, object]:
         """Return the node's receipt, held by the gateway until the node changes or the wait is over."""
         route = f"nodes/{urllib.parse.quote(node_id, safe='')}"
-        return cast("dict[str, object]", self._request("GET", route, state=state, wait=_NODE_WAIT_SECONDS))
+        headers = None if state is None else {"X-Workflow-State": state}
+        return cast("dict[str, object]", self._request("GET", route, headers=headers, wait=_NODE_WAIT_SECONDS))
 
     def result(self, node_id: str) -> object:
         return self._request("GET", f"results/{urllib.parse.quote(node_id, safe='')}")
@@ -1514,12 +1519,12 @@ def _execute_main(gateway: _Gateway, read_source: Callable[[], bytes], script: _
         if not isinstance(error, Exception) or script.successor is not None:
             raise
         text = traceback.format_exc()
-        group = error._skipped_group if isinstance(error, PartialFailure) else None
-        gateway.finish(
-            error=text.encode()[-_ERROR_BYTES:].decode(errors="ignore"),
-            skipped_group=group if group is not None and group.startswith("@") else None,
-        )
-        sys.stderr.write(text)
+        group = error._skipped_group if isinstance(error, PartialFailure) and gateway.supports_skip_cut else None
+        if group is None:
+            sys.stderr.write(text)
+        gateway.finish(error=text.encode()[-_ERROR_BYTES:].decode(errors="ignore"), skipped_group=group)
+        if group is not None:
+            sys.stderr.write(text)
         raise SystemExit(1) from None
     finally:
         _local.continuation = previous

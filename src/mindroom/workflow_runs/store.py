@@ -2076,20 +2076,26 @@ def _offer_cut(
 
 
 def _proved_skip_cut(cut: list[WorkflowNode], group_key: str) -> bool:
-    """Do not offer on a worker's error alone: the final root group needs a real, skip-only failure."""
-    last = max((node for node in cut if not node.lane), key=lambda node: node.idx, default=None)
-    if (
-        last is None
-        or last.key != group_key
-        or last.kind != "group"
-        or last.request.get("op") not in {"parallel", "foreach"}
-    ):
+    """Prove a skip-only failure at the end of a root group or a chain of inline saved run() calls."""
+    groups = {node.key: node for node in cut if node.kind == "group" and node.state is WorkflowNodeState.COMPLETED}
+    fanout = groups.get(group_key)
+    if fanout is None or fanout.request.get("op") not in {"parallel", "foreach"}:
         return False
-    lane_prefix = f"/{last.idx}:"
+    anchor = fanout
+    while (parent_key := parent_group(anchor.lane)) is not None:
+        parent = groups.get(parent_key)
+        if parent is None or parent.request.get("op") != "run" or parent.members != (anchor.lane,):
+            return False
+        # Strict candidate replay already checks the exact saved-source pin for every enclosing run().
+        anchor = parent
+    if any(not node.lane and node.idx > anchor.idx for node in cut):
+        return False
+    root_prefix = f"/{anchor.idx}:"
+    fanout_prefix = f"{fanout.lane}/{fanout.idx}:"
     errors = [
-        node for node in cut if node.lane.startswith(lane_prefix) and node.state is not WorkflowNodeState.COMPLETED
+        node for node in cut if node.lane.startswith(root_prefix) and node.state is not WorkflowNodeState.COMPLETED
     ]
-    return bool(errors) and all(
+    return any(node.lane.startswith(fanout_prefix) for node in errors) and all(
         node.kind == "agent" and node.state is WorkflowNodeState.FAILED and (node.error or {}).get("kind") == "skipped"
         for node in errors
     )

@@ -11267,8 +11267,8 @@ These guarantees cover recorded workflow SDK calls, not file writes, subprocesse
 
 ### Skip a running reviewer
 
-Use `workflow_read(action="get", run_id=...)` and `action="node"` to identify the running standalone `agent()` call in `parallel()` or `foreach()`.
-If the current script handles the intended skip, request it directly; otherwise **first** queue a complete `amend` that wraps the identical group with a handler like this, using the actual zero-based reviewer index:
+Find the running standalone `agent()` call with `workflow_read(action="get", run_id=...)`, then use `action="node"` to read its `branch.group_id` and zero-based `branch.index` in `parallel()` or `foreach()`.
+If the current script handles the intended skip, request it directly; otherwise **first** queue a complete `amend` that wraps the identical group or its enclosing saved `run()` with a handler like this, using the reported index:
 
 ```python
 from mindroom.workflow import AgentError, PartialFailure
@@ -11282,8 +11282,10 @@ except PartialFailure as exc:
     results = exc.results
 ```
 
+For nested fan-outs, follow the recorded branch indexes through each enclosing `PartialFailure` before accepting the innermost skip.
 **Then** call `workflow_write(action="skip", run_id=..., node_id="n10", reason="Nine reviews suffice")`, supplying the observed `attempt` if it is not the first attempt.
 This targets one currently running reviewer, not sessions, proxy calls, or a structured answer's correction turn.
+Older workflow workers refuse the skip without stopping the reviewer.
 A `requested` receipt is not proof of a skip: inspect `action="node"` for the real outcome, and check `action="get"` for the amendment decision and final report.
 An answer that won the race is kept, and a stop with unknown effects is not a clean skip or an undo.
 The amendment can take over only after the group has settled and the original would fail from the skip alone.

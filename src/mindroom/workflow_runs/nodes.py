@@ -268,7 +268,7 @@ def _attempt_run_id(attempt: ScriptRunRecord) -> str:
 
 async def _served_run(engine: WorkflowEngine, attempt: ScriptRunRecord, run_id: str) -> WorkflowRun:
     run = await run_blocking_until_complete(engine.store.get_run, run_id)
-    if run.epoch != engine.launched.get(attempt.run_id):
+    if (launch := engine.launched.get(attempt.run_id)) is None or run.epoch != launch.epoch:
         msg = f"Attempt {attempt.run_id} is no longer the attempt of {run_id}."
         raise SupersededAttemptError(msg)
     return run
@@ -316,12 +316,20 @@ def _check_recovery_boundary(prefix: Prefix, key: str | None) -> None:
         _recovery_mismatch(prefix, f"Recovered script omitted protected call n{missing.seq}.")
 
 
-async def run_info(engine: WorkflowEngine, attempt: ScriptRunRecord) -> dict[str, object]:
-    """Return what the attempt's script starts from."""
+async def run_info(
+    engine: WorkflowEngine,
+    attempt: ScriptRunRecord,
+    *,
+    supports_skip_cut: bool = False,
+) -> dict[str, object]:
+    """Return what this script starts from and record the optional feature negotiated by this exact attempt."""
     run_id = _attempt_run_id(attempt)
     async with engine.condition(run_id):
         run = await _served_run(engine, attempt, run_id)
+        if supports_skip_cut:
+            engine.launched[attempt.run_id].supports_skip_cut = True
     return {
+        **({"skip_cut": True} if supports_skip_cut else {}),
         "run_id": run.run_id,
         "attempt": run.attempt,
         "args": run.args,
@@ -1852,7 +1860,12 @@ async def _finish(
                     drain_safe=True,
                     compatible=continuation is not None,
                 )
-            elif skipped_group is not None and continuation is not None and not engine.shutting_down:
+            elif (
+                skipped_group is not None
+                and continuation is not None
+                and engine.launched[attempt.run_id].supports_skip_cut
+                and not engine.shutting_down
+            ):
                 prefix = await _recovery_prefix(engine, run)
                 if prefix.failure is None and prefix.omitted() is None:
                     await amendments.offer_at_cut(
