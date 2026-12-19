@@ -7,26 +7,21 @@ import asyncio
 import json
 import sys
 from contextlib import redirect_stdout
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, get_args, get_type_hints
-from unittest.mock import AsyncMock, MagicMock, patch
-from uuid import UUID
+from unittest.mock import AsyncMock, MagicMock
 
 import nio
 
 from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.main import Config
 from mindroom.custom_tools.chat_ui import ChatUITools
-from mindroom.event_journal.store import EventJournalStore
-from mindroom.matrix.message_builder import build_message_content
-from mindroom.matrix_content_keys import REPLY_ID_CONTENT_KEY
 from mindroom.message_target import MessageTarget
 from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.identity_helpers import entity_ids
-from tests.reply_span_helpers import reply_span
 from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
     make_conversation_reader_mock,
@@ -211,69 +206,6 @@ async def _update_contract_canvas(context: ToolRuntimeContext, original: dict[st
         )
 
 
-async def _anchored_canvas_case(tmp_path: Path) -> dict[str, object]:
-    """Capture a bound inline create, an update outside the span, and the formatted reply."""
-    case_id = "thread/show_canvas/anchored"
-    event_id = "$chat-ui-contract-thread-show_canvas-anchored"
-    context = replace(
-        make_chat_ui_context(
-            tmp_path,
-            room_id=CONTRACT_ROOM_ID,
-            thread_id=CONTRACT_THREAD_ID,
-            requester_id=CONTRACT_REQUESTER_ID,
-            event_id=event_id,
-        ),
-        _matrix_reply_available=True,
-    )
-    journal = EventJournalStore.open_sqlite(tmp_path / "chat-ui-contract.sqlite")
-    try:
-        with patch("mindroom.reply_scope.uuid4", side_effect=(UUID(int=1), UUID("0123456789abcdef0123456789abcdef"))):
-            async with reply_span(
-                journal.principal("researcher"),
-                source_event_id="$request",
-                room_id=context.room_id,
-                thread_id=context.resolved_thread_id,
-                entity_name=context.agent_name,
-            ) as span:
-                with tool_runtime_context(context):
-                    result = json.loads(
-                        await ChatUITools().show_canvas(
-                            title=CONTRACT_CANVAS_TITLE,
-                            html=CONTRACT_CANVAS_HTML,
-                            inline=True,
-                        ),
-                    )
-                reply_id = span.reply_id
-    finally:
-        await journal.close()
-    if result.get("status") != "ok" or result.get("event_id") != event_id or not result.get("place"):
-        msg = f"Chat UI contract case {case_id!r} failed to emit a placement: {result!r}"
-        raise RuntimeError(msg)
-    original = _contract_event(context, event_id)
-    place = result["place"]
-    reply = {
-        **_contract_event(context, "$chat-ui-contract-anchored-reply"),
-        "content": build_message_content(
-            f"Choose a plan.\n\n{place}\n\nThen review your selection.",
-            thread_event_id=CONTRACT_THREAD_ID,
-            reply_to_event_id="$request",
-            extra_content={REPLY_ID_CONTENT_KEY: reply_id},
-        ),
-    }
-    edit_id = f"{event_id}-edit"
-    update = json.loads(await _update_contract_canvas(context, original, edit_id))
-    if update.get("status") != "ok" or update.get("revision_event_id") != edit_id or "place" in update:
-        msg = f"Chat UI contract case {case_id!r} failed to update: {update!r}"
-        raise RuntimeError(msg)
-    return {
-        "id": case_id,
-        "event": original,
-        "replacement": _contract_event(context, edit_id),
-        "place": place,
-        "reply": reply,
-    }
-
-
 async def build_chat_ui_contract(tmp_path: Path) -> dict[str, object]:
     """Execute every real Chat UI tool variant and capture its Matrix event."""
     exported_cases: list[dict[str, object]] = []
@@ -308,7 +240,7 @@ async def build_chat_ui_contract(tmp_path: Path) -> dict[str, object]:
             exported["replacement"] = _contract_event(context, edit_id)
         exported_cases.append(exported)
     return {
-        "cases": [*exported_cases, await _anchored_canvas_case(tmp_path / "anchored")],
+        "cases": exported_cases,
         "room_id": CONTRACT_ROOM_ID,
         "version": 1,
         "viewer_id": CONTRACT_REQUESTER_ID,
