@@ -1091,8 +1091,7 @@ class CallManager:
         The bot's own membership arrives only through ``on_sync_room_membership``, from durably admitted sync sections.
         """
         if (
-            self._shutting_down
-            or event.state_key == self._client.user_id
+            event.state_key == self._client.user_id
             # Display name and avatar edits keep the membership, so the call roster cannot change.
             or event.membership == event.prev_membership
         ):
@@ -1102,6 +1101,8 @@ class CallManager:
         direct = self._ws_calls.get(room.room_id)
         if direct is not None and event.state_key == direct.requester_id and event.membership != "join":
             await self._close_ws_call(room.room_id, direct, reason="revoked")
+        if self._shutting_down:
+            return
         if not self._is_configured_call_room(room):
             if room.room_id in self._rooms:
                 self._schedule_unowned_eviction(room)
@@ -1115,18 +1116,19 @@ class CallManager:
         left_room_ids: AbstractSet[str],
     ) -> None:
         """Apply the bot's authoritative joined/left room sections from sync; leaving a room ends its call at once."""
-        if self._shutting_down:
-            return
-        self._departed_rooms.difference_update(joined_room_ids)
+        # Terminal drain has no future rejoins, but sync can still report departures of active calls.
+        if not self._shutting_down:
+            self._departed_rooms.difference_update(joined_room_ids)
         for room_id in left_room_ids:
             if watched := self._rooms.get(room_id):
                 watched.revoke_screen()
-            if (call := self._ws_calls.get(room_id)) is not None:
-                self._departed_rooms.add(room_id)
+            call = self._ws_calls.get(room_id)
+            if not self._shutting_down:
+                room = self._known_room(room_id)
+                if call is not None or (room is not None and self._is_configured_call_room(room)):
+                    self._departed_rooms.add(room_id)
+            if call is not None:
                 await self._close_ws_call(room_id, call, reason="revoked")
-            room = self._known_room(room_id)
-            if room is not None and self._is_configured_call_room(room):
-                self._departed_rooms.add(room_id)
             if room_id in self._rooms:
                 lock = self._locks.setdefault(room_id, asyncio.Lock())
                 async with lock:
@@ -1468,6 +1470,8 @@ class CallManager:
         The event that requests it settles at once, and requests arriving while a reconcile runs or
         within the minimum interval after it share one more state read.
         """
+        if self._shutting_down:
+            return
         room_id = room.room_id
         self._observe(room)
         self._reconcile_requests[room_id] = room
@@ -1487,7 +1491,7 @@ class CallManager:
         finally:
             self._reconcile_tasks.pop(room_id, None)
 
-    async def _reconcile(
+    async def _reconcile(  # noqa: C901, PLR0911 - recheck shutdown after reading the room roster.
         self,
         room: nio.MatrixRoom,
         *,
@@ -1517,6 +1521,8 @@ class CallManager:
                     room_call = self._observe(room)
                     revision = room_call.screen_revision
                     state = await self._fetch_room_call_state(room)
+                    if self._shutting_down:
+                        return
                     if state is None:
                         room_call.revoke_screen()
                         if self._roster_gap_expired(room, room_call):

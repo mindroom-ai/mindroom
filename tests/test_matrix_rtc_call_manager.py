@@ -191,6 +191,7 @@ class FakeBridge:
         self.agent_options: CallVoiceAgentOptions | None = None
         self.speaking_rates: list[float] = []
         self.closed = False
+        self.close_count = 0
         self.roster_vacated = False
 
     def set_participant_identities(self, participant_identities: frozenset[str]) -> None:
@@ -221,6 +222,7 @@ class FakeBridge:
     async def aclose(self) -> None:
         """Record the close."""
         self.closed = True
+        self.close_count += 1
 
 
 class FakeKeyTransport:
@@ -3421,6 +3423,46 @@ async def test_generation_shutdown_refuses_new_call_joins_but_allows_teardown(
     assert _call_state(manager).session is None
     assert _call_state(manager).retry_task is None
     await manager.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", ["realtime", "cascaded"])
+async def test_bot_departure_ends_active_rtc_call_during_early_shutdown(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    backend: str,
+) -> None:
+    """A durable bot departure drains the legacy bridge before the owner's final shutdown."""
+    post, _ = _patch_call_writeback(monkeypatch)
+    client, room, bridge = _client(), _room(), FakeBridge()
+    client.rooms[ROOM_ID] = room
+    config = _config() if backend == "realtime" else _cascaded_config()
+    manager = _manager(client, bridge, tmp_path, config, tool_support=_origin_tool_support())
+    await _reconcile_roster(manager, client, room, _remote_member_event(), _agent_call_state_event())
+    _record_two_minute_exchange(bridge)
+    assert manager.live_call(ROOM_ID) is not None
+    client.room_put_state.reset_mock()
+    client.room_get_state.reset_mock()
+
+    try:
+        manager.begin_shutdown()
+        assert not bridge.closed
+        await manager.on_sync_room_membership(joined_room_ids=set(), left_room_ids={ROOM_ID})
+        assert bridge.closed
+        assert manager.live_call(ROOM_ID) is None
+        assert not manager.watches(ROOM_ID)
+
+        await manager.on_sync_room_membership(joined_room_ids={ROOM_ID}, left_room_ids=set())
+        await _deliver(manager, manager.on_room_event(room, _member_unknown_event()))
+        client.room_get_state.assert_not_awaited()
+        assert not manager.watches(ROOM_ID)
+        await _drain_background_tasks(manager)
+        post.assert_not_awaited()
+    finally:
+        await manager.shutdown()
+
+    assert bridge.close_count == 1
+    assert [write.args[2] for write in client.room_put_state.await_args_list] == [{}]
 
 
 @pytest.mark.asyncio
@@ -8600,6 +8642,61 @@ async def test_direct_call_reserves_slot_and_releases_it_on_revocation(
         assert manager.live_call(room.room_id) is None
         assert not manager.active_call_requesters
     bridge.aclose.assert_awaited_once()
+
+
+@pytest.mark.usefixtures("enforce_turn_authorization")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("departure", ["leave", "ban", "bot_leave"])
+async def test_departure_ends_direct_call_during_early_shutdown(
+    direct_call: tuple[CallManager, nio.MatrixRoom, AsyncMock],
+    departure: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A membership loss revokes a direct call even when the requester still passes the reply policy."""
+    manager, room, client = direct_call
+    caller = "@alice:example.org"
+    bridge, end = AsyncMock(spec=WebSocketVoiceBridge), WsCallEnd()
+    send = AsyncMock(return_value=delivered_matrix_event("$posted"))
+    monkeypatch.setattr("mindroom.matrix_rtc.call_writeback.send_message_result", send)
+    call = partial(manager.open_ws_call, room_id=room.room_id, requester_id=caller, thread_id="$root", bridge=bridge)
+
+    async with call(end=end) as active:
+        active.transcript._started_monotonic -= 11
+        active.transcript.record("user", "Book the train", active.transcript.started_at.timestamp())
+        manager.begin_shutdown()
+        bridge.aclose.assert_not_awaited()
+        if departure == "bot_leave":
+            await manager.on_sync_room_membership(joined_room_ids=set(), left_room_ids={room.room_id})
+        else:
+            event = nio.RoomMemberEvent.from_dict(
+                {
+                    "type": "m.room.member",
+                    "event_id": "$departure",
+                    "origin_server_ts": 1,
+                    "sender": caller,
+                    "state_key": caller,
+                    "content": {"membership": departure},
+                    "unsigned": {"prev_content": {"membership": "join"}},
+                },
+            )
+            assert isinstance(event, nio.RoomMemberEvent)
+            room.remove_member(caller)
+            assert manager.is_authorized_call_member(caller, room.room_id)
+            await manager.on_room_membership_event(room, event)
+        assert end.reason == "revoked"
+        bridge.aclose.assert_awaited_once()
+        assert not manager.active_call_requesters
+        assert not active.will_writeback
+
+    with pytest.raises(CallUnavailableError):
+        async with call(end=WsCallEnd()):
+            pytest.fail("A new direct call started after the shutdown fence")
+    await _drain_background_tasks(manager)
+    await manager.shutdown()
+    bridge.aclose.assert_awaited_once()
+    bridge.start_agent.assert_awaited_once()
+    client.room_get_state.assert_not_awaited()
+    send.assert_not_awaited()
 
 
 @pytest.mark.usefixtures("enforce_turn_authorization")
