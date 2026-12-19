@@ -1913,6 +1913,13 @@ class AgentBot:
             if not config.calls.enabled or self.agent_name not in config.calls.agents:
                 await call_manager.shutdown()
                 return
+            profile = config.calls.resolve_agent_config(self.agent_name)
+            if profile.backend == "live" and profile.native_video:
+                initial_profile = initial_config.calls.resolve_agent_config(self.agent_name)
+                if initial_profile.backend != "live" or not initial_profile.native_video:
+                    # This build did not check the native transport's dependency.
+                    await call_manager.shutdown()
+                    return
             call_manager.update_config(config)
         self._call_manager = call_manager
         client.add_to_device_callback(

@@ -48,7 +48,8 @@ _REQUEST_MAX_AGE = 5.0
 _REQUEST_MAX_CHARS = 1800
 # These acknowledge a conversation, not a new independent request to the normal agent.
 _ACKNOWLEDGMENT = re.compile(
-    r"(?:yes|yeah|yep|sure|ok(?:ay)?|right|no)(?: please| thanks| go ahead| do (?:it|that)| that's (?:it|right|the window))?"
+    r"(?:yes|yeah|yep|sure|ok(?:ay)?|right|no)"
+    r"(?: please| thanks| go ahead| do (?:it|that)| that's (?:it|right|the window))*+"
     r"|go ahead|do (?:it|that)|please do|that's (?:it|right|the window)|thank you|thanks",
 )
 _OPUS_RATE = 48_000

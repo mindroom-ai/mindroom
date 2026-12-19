@@ -705,11 +705,17 @@ async def maybe_build_call_manager(
         return None
     if agent_name not in config.agents:
         return None
+    profile = config.calls.resolve_agent_config(agent_name)
+    modules = (
+        [*MATRIX_CALLS_MODULES, "aiortc"]
+        if profile.backend == "live" and profile.native_video
+        else MATRIX_CALLS_MODULES
+    )
     try:
         # Installing the extra can take minutes; a worker thread keeps the event loop serving other bots.
         installed = await asyncio.to_thread(
             ensure_optional_deps,
-            MATRIX_CALLS_MODULES,
+            modules,
             "matrix_calls",
             runtime_paths,
             missing_message="install mindroom with the [matrix_calls] extra",

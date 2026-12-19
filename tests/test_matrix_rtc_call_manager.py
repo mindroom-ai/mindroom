@@ -131,6 +131,7 @@ from mindroom.matrix_rtc.voice_agent import (
     RealtimeVoiceBridge,
     VoiceAgentOptions,
     _RealtimeResponseUsage,
+    matrix_calls_dependencies_available,
 )
 from mindroom.matrix_rtc.ws_bridge import WebSocketVoiceBridge
 from mindroom.model_defaults import LOCAL_OPENAI_API_KEY_DEFAULT
@@ -3775,6 +3776,34 @@ async def test_maybe_build_call_manager_respects_configuration(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("backend", ["realtime", "cascaded", "live", "native"])
+async def test_older_matrix_calls_extra_without_aiortc(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    backend: str,
+) -> None:
+    """With manual dependency management, only native opt-in needs WebRTC to build its manager."""
+    real_find_spec = importlib.util.find_spec
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name: None if name == "aiortc" else real_find_spec(name))
+    paths = replace(test_runtime_paths(tmp_path), process_env={"MINDROOM_NO_AUTO_INSTALL_TOOLS": "1"})
+    config = {"realtime": _config, "cascaded": _cascaded_config, "live": _live_config}.get(backend)
+    manager = await maybe_build_call_manager(
+        agent_name="helper",
+        config=config() if config else _live_config(native_video=True),
+        client=_client(),
+        runtime_paths=paths,
+        ssl_verify=True,
+        tool_support=object(),
+        get_invited_rooms_by_agent=dict,
+        agent_reply_memberships=AgentReplyMembershipIndex(),
+        **_admission(ResponseAdmissionGate(), _admission_available),
+    )
+
+    assert isinstance(manager, CallManager) is (backend != "native")
+    assert matrix_calls_dependencies_available()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", ["installed", "auto_install_disabled", "install_failed"])
 async def test_maybe_build_call_manager_auto_installs_missing_livekit_package(
     monkeypatch: pytest.MonkeyPatch,
@@ -4683,16 +4712,18 @@ def _incoming_mem0_call_config(config: Config, reload: str) -> Config | None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("reload", ["deny-speech", "disable-calls", "unassign-agent"])
+@pytest.mark.parametrize("reload", ["deny-speech", "disable-calls", "unassign-agent", "native-video"])
 async def test_bot_reconciles_call_manager_before_registering_callbacks(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     reload: str,
 ) -> None:
-    """A manager built before a reload is exposed only if still configured, and only with live speech policy."""
-    config = _config()
+    """A pending build can publish only under the updated policy and without new dependency requirements."""
+    config = _live_config() if reload == "native-video" else _config()
     incoming = config.model_copy(deep=True)
-    if reload == "deny-speech":
+    if reload == "native-video":
+        incoming.calls = _live_config(native_video=True).calls
+    elif reload == "deny-speech":
         incoming.ai_policy = AIPolicyConfig(default="any", purposes={"speech": []})
     elif reload == "disable-calls":
         incoming.calls.enabled = False

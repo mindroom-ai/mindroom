@@ -6656,13 +6656,14 @@ Do not share information you would not send to these services.
 
 #### Native viewing with GPT-Live 1.2
 
+If you manage call dependencies manually, refresh the `matrix_calls` extra before enabling native video.
 Use a profile with native video enabled and choose the separate OpenAI live viewing option in the Mac picker.
 Ask questions about the live view naturally.
 Ask for ordinary delegated work, such as research, memory, or a speaking-rate change, in your own words, including after Stop.
 Before you request screen sharing, ordinary spoken requests can also use the agent's usual paired Desktop and browser tools if configured and permitted.
 You can still explicitly choose still sharing instead of live viewing; a failed native share never falls back to stills.
 Use a [separate spoken request](#spoken-requests-for-paired-window-actions) for paired window control.
-This sends live video of the selected window to GPT-Live even during silence, so it can follow changes and comment without another spoken prompt.
+The OpenAI live viewing option sends live video of the selected window to GPT-Live even during silence, so it can follow changes and comment without another spoken prompt.
 Readiness only lets the Mac begin capture; the active sharing indicator waits until the agent admits the first fresh frame, not until the model sees or understands it.
 If native sharing cannot be confirmed, the Mac stops the attempt without switching to stills.
 Screen contents and the model's commentary do not authorize delegated work; ask for it explicitly aloud.

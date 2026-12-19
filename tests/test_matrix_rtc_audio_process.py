@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import importlib.util
 import json
 import os
 import socket
@@ -43,17 +42,13 @@ from mindroom.matrix_rtc.screen_share import (
 )
 from mindroom.matrix_rtc.screen_track import LatestScreenFrame
 from mindroom.matrix_rtc.voice_agent import (
-    MATRIX_CALLS_MODULES,
     CallAgentResponse,
     LiveVoiceAgentOptions,
     LiveVoiceUsage,
-    matrix_calls_dependencies_available,
 )
 from mindroom.providers.openai.responses import ResponsesAdapter
-from mindroom.tool_system import dependencies
 from tests.providers.bare_adapter import drain
 from tests.providers.openai_family_support import openai_family_adapter
-from tests.runtime_fixture_helpers import test_runtime_paths
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable
@@ -971,23 +966,6 @@ async def test_child_close_cancels_a_pending_agent_start_first() -> None:
         assert await channel.recv() == {"type": "Closed"}
         assert bridge.start_cancelled
         assert bridge.closed
-
-
-def test_older_matrix_calls_extra_without_aiortc_requires_installation(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """An existing LiveKit installation does not satisfy the upgraded extra without WebRTC."""
-    monkeypatch.setattr(importlib.util, "find_spec", lambda name: None if name == "aiortc" else object())
-    monkeypatch.setattr(dependencies, "_unsupported_extra_requirements", lambda _name: [])
-    assert not matrix_calls_dependencies_available()
-    with pytest.raises(ImportError, match=r"Missing dependencies.*aiortc"):
-        dependencies.ensure_optional_deps(
-            MATRIX_CALLS_MODULES,
-            "matrix_calls",
-            test_runtime_paths(tmp_path),
-            auto_install=False,
-        )
 
 
 def test_audio_child_imports_without_the_agent_stack() -> None:

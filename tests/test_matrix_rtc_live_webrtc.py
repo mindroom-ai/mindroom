@@ -1003,9 +1003,9 @@ async def test_native_voice_runner_keeps_sdk_greeting_rate_usage_and_caller_auth
             respond.assert_awaited_once_with(" Please find the train times but don't book anything.", None)
 
             await _quiet_hint(provider, "same_speech", offset_ms=3300)
-            provider.send("session.input_transcript.delta", delta="Yes, please.", start_ms=4200, end_ms=4500)
+            provider.send("session.input_transcript.delta", delta="Yes, please go ahead.", start_ms=4200, end_ms=4500)
             await _quiet_hint(provider, "confirmation", offset_ms=4600)
-            assert await finals.get() == "Yes, please."
+            assert await finals.get() == "Yes, please go ahead."
             respond.assert_awaited_once()
 
             provider.send(

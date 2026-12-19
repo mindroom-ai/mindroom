@@ -388,12 +388,12 @@ class _AuthorizedParticipantAudioInput:
             await asyncio.gather(*self._close_tasks, return_exceptions=True)
 
 
-#: Modules the optional ``matrix_calls`` extra provides; pyproject.toml owns its package requirements.
-MATRIX_CALLS_MODULES = ["aiortc", "livekit.rtc", "livekit.agents", "livekit.plugins.openai"]
+#: Base call modules; native-video profiles additionally require aiortc from the same extra.
+MATRIX_CALLS_MODULES = ["livekit.rtc", "livekit.agents", "livekit.plugins.openai"]
 
 
 def matrix_calls_dependencies_available() -> bool:
-    """Whether the optional ``matrix_calls`` extra is installed."""
+    """Whether the base call SDKs are available for preload."""
     return check_deps_installed(MATRIX_CALLS_MODULES)
 
 
