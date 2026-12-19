@@ -167,6 +167,7 @@ from tests.test_matrix_rtc_audio_process import FakeLiveBridge, _until, proxy_br
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
+    from collections.abc import Set as AbstractSet
     from pathlib import Path
 
     from starlette.types import Message
@@ -10105,13 +10106,24 @@ async def test_receive_loss_revokes_native_view_until_a_fresh_roster(  # noqa: P
                     stale = asyncio.create_task(manager.reconcile_joined_rooms())
                     await _wait_until(stale_started.is_set)
             bot.mark_sync_loop_started()
-            with patch.object(manager, "reconcile_joined_rooms", wraps=manager.reconcile_joined_rooms) as reconcile:
+            frame_task = asyncio.current_task()
+            reconcile_joined_rooms = manager.reconcile_joined_rooms
+            frame_reconciliations: list[AbstractSet[str] | None] = []
+
+            def reconcile(room_ids: AbstractSet[str] | None = None) -> Coroutine[Any, Any, None]:
+                # The frame schedules its coroutine directly; grant refresh can also reconcile from another task.
+                if asyncio.current_task() is frame_task:
+                    frame_reconciliations.append(room_ids)
+                return reconcile_joined_rooms(room_ids)
+
+            with patch.object(manager, "reconcile_joined_rooms", new=reconcile):
                 await bot._on_ingestion_frame_completion(False)
                 assert not bot.observes_room_members
-                reconcile.assert_not_called()
+                assert watched.screen_pair is None
+                assert not frame_reconciliations
                 await bot._on_ingestion_frame_completion(True)
                 assert bot.observes_room_members
-                reconcile.assert_called_once_with()
+                assert frame_reconciliations == [None]
             stale_release.set()
             assert stale is not None
             await asyncio.wait_for(stale, timeout=2)
