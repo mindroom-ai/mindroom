@@ -20,7 +20,7 @@ import pytest
 from structlog.testing import capture_logs
 from typer.testing import CliRunner
 
-from mindroom import __version__, constants, storage_format
+from mindroom import __version__, constants, path_confinement, storage_format
 from mindroom.cli.main import app
 from mindroom.config.agent import AgentConfig
 from mindroom.config.database import StoreDatabaseConfig
@@ -249,6 +249,41 @@ def test_session_volume_checks_descendant_mounts_in_both_trees(
         check_storage_format(paths)
     with pytest.raises(ValueError, match="overlap a worker mount by filesystem identity"):
         resolve_session_state_root(root / "agent_state/agents/code", paths)
+
+
+def test_session_volume_mount_check_reruns_only_for_a_changed_mount_table(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Repeated lookups reuse the comparison, and a mount that appears later is still caught."""
+    root = tmp_path / "storage"
+    worker = root / "agents/code/workspace"
+    project = tmp_path / "projects/code"
+    sessions = project / "session-state"
+    mounts = [LinuxMount("8:1", Path("/"), root), LinuxMount("8:2", Path("/"), project)]
+    comparisons = 0
+    real_mount_tree_backings = path_confinement.mount_tree_backings
+
+    def counting_mount_tree_backings(*args: object) -> list[tuple[str, Path]]:
+        nonlocal comparisons
+        comparisons += 1
+        return real_mount_tree_backings(*args)
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(constants, "linux_mounts", lambda: list(mounts))
+    # The overlap check calls the name constants imported, so patch it there.
+    monkeypatch.setattr("mindroom.constants.mount_tree_backings", counting_mount_tree_backings)
+    paths = _paths(root, sessions)
+    state = root / "agent_state/agents/code"
+
+    first = resolve_session_state_root(state, paths)
+    after_first = comparisons
+    assert resolve_session_state_root(state, paths) == first
+    assert comparisons == after_first
+
+    mounts.append(LinuxMount("8:2", Path("/"), worker))
+    with pytest.raises(ValueError, match="overlap a worker mount by filesystem identity"):
+        resolve_session_state_root(state, paths)
 
 
 def _set_floor(monkeypatch: pytest.MonkeyPatch, minimum: int = 1, *, current: int = 1) -> None:

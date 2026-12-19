@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import os
@@ -527,7 +528,18 @@ def _overlaps_worker_mount_backing(
     worker_mounts: tuple[Path, ...],
     mounts: list[LinuxMount],
 ) -> bool:
-    session_backings = mount_tree_backings(path.resolve(), mounts)
+    return _mount_tables_overlap(path.resolve(), storage_root, worker_mounts, tuple(mounts))
+
+
+@functools.lru_cache(maxsize=512)
+def _mount_tables_overlap(
+    resolved_path: Path,
+    storage_root: Path,
+    worker_mounts: tuple[Path, ...],
+    mounts: tuple[LinuxMount, ...],
+) -> bool:
+    # Pure in its arguments, and recomputed for every streamed delegation event without this cache.
+    session_backings = mount_tree_backings(resolved_path, mounts)
     return mount_backing(storage_root, mounts) in session_backings or mount_backings_overlap(
         session_backings,
         (backing for mount in worker_mounts for backing in mount_tree_backings(mount, mounts)),
