@@ -918,6 +918,7 @@ class WorkflowEngine:
             if room_turn_offers(config, run.agent_name, "workflow", include_code_mode_only=False)
             and (not recheck_membership or self.live_control_authorized(run, config))
             and access.current_config is config
+            and not self.shutting_down
             else unavailable
         )
 
