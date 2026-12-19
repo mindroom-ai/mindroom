@@ -485,3 +485,5 @@ _._only_one_body  # Pydantic model validator.
 _._validate_error  # Pydantic model validator.
 _._validate_response  # Pydantic model validator.
 _.polls  # Toolkit method discovered via @tool (src/mindroom/custom_tools/polls.py)
+
+_._validate_native_video_model  # Pydantic model validator (src/mindroom/config/calls.py)

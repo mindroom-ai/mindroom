@@ -80,6 +80,11 @@ class LiveCallProfile(_CallProfileBase):
     tags: AITags = Field(default_factory=list, description="AI policy tags for this live call backend")
     backend: Literal["live"] = Field(description="OpenAI Live voice session that delegates tasks to the agent")
     model: str = Field(description="OpenAI Live speech-to-speech model")
+    native_video: bool = Field(
+        default=False,
+        strict=True,
+        description="Enable native screen video on MatrixRTC with gpt-live-1.2; direct WebSocket calls stay voice-only",
+    )
     credentials_service: CredentialServiceName = Field(
         description="Named credential service containing the Live API key",
     )
@@ -98,6 +103,14 @@ class LiveCallProfile(_CallProfileBase):
         description="Configured LLM alias for delegated agent turns",
         json_schema_extra=dashboard_hint(reference="model"),
     )
+
+    @model_validator(mode="after")
+    def _validate_native_video_model(self) -> Self:
+        """Limit the native video transport to the verified model."""
+        if self.native_video and self.model != "gpt-live-1.2":
+            msg = "native_video requires model gpt-live-1.2"
+            raise ValueError(msg)
+        return self
 
 
 class CascadedCallProfile(_CallProfileBase):
