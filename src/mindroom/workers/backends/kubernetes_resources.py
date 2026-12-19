@@ -299,6 +299,7 @@ class _DeploymentSnapshot:
     metadata: _DeploymentMetadataSnapshot
     spec: _DeploymentSpecSnapshot
     status: _DeploymentStatusSnapshot
+    runner_token_hash: str | None
 
 
 class _KubernetesPodSpec(Protocol):
@@ -640,7 +641,7 @@ def _string_mapping(value: object, *, field_name: str) -> dict[str, str]:
     return dict(cast("Mapping[str, str]", value))
 
 
-def _deployment_snapshot(payload: object) -> KubernetesDeployment:
+def _deployment_snapshot(payload: object) -> _DeploymentSnapshot:
     """Project one raw Deployment payload onto fields used by maintenance."""
     if not isinstance(payload, Mapping):
         msg = "Kubernetes Deployment list returned a non-object item."
@@ -661,11 +662,16 @@ def _deployment_snapshot(payload: object) -> KubernetesDeployment:
         msg = "Kubernetes Deployment list returned invalid metadata.uid."
         raise WorkerBackendError(msg)
     annotations = _string_mapping(metadata.get("annotations"), field_name="metadata.annotations")
+    labels = _string_mapping(metadata.get("labels"), field_name="metadata.labels")
+    token_hash = None
+    if labels.get(SCRATCH_WORKER_LABEL) == "true":
+        pod_metadata = _optional_mapping(_optional_mapping(spec, "template"), "metadata")
+        token_hash = _optional_mapping(pod_metadata, "annotations").get(_ANNOTATION_RUNNER_TOKEN_HASH)
     return _DeploymentSnapshot(
         metadata=_DeploymentMetadataSnapshot(
             name=name,
             annotations=annotations,
-            labels=_string_mapping(metadata.get("labels"), field_name="metadata.labels"),
+            labels=labels,
             generation=_optional_int(metadata.get("generation"), field_name="metadata.generation"),
             uid=uid,
             deletion_timestamp=metadata.get("deletionTimestamp"),
@@ -680,6 +686,7 @@ def _deployment_snapshot(payload: object) -> KubernetesDeployment:
                 field_name="status.observedGeneration",
             ),
         ),
+        runner_token_hash=token_hash if isinstance(token_hash, str) else None,
     )
 
 
@@ -824,7 +831,7 @@ class KubernetesResourceManager:
         required = _discovery_labels(extra_labels=self._worker_labels)
         return all(labels.get(key) == value for key, value in required.items())
 
-    def list_deployments(self, *, request_timeout: float | None = None) -> list[KubernetesDeployment]:
+    def list_deployments(self, *, request_timeout: float | None = None) -> list[_DeploymentSnapshot]:
         """List lightweight worker snapshots for this backend's current mode."""
         deployments = self._list_deployment_snapshots(_list_selector(extra_labels=self._worker_labels), request_timeout)
         return [
@@ -833,7 +840,7 @@ class KubernetesResourceManager:
             if ((deployment.metadata.labels or {}).get(SCRATCH_WORKER_LABEL) == "true") == (self.config.scratch_only)
         ]
 
-    def list_legacy_mount_candidates(self, *, request_timeout: float) -> list[KubernetesDeployment]:
+    def list_legacy_mount_candidates(self, *, request_timeout: float) -> list[_DeploymentSnapshot]:
         """List Deployments in the startup retirement scope, regardless of the current worker mode."""
         return self._list_deployment_snapshots(_list_selector(extra_labels=self.config.extra_labels), request_timeout)
 
@@ -841,7 +848,7 @@ class KubernetesResourceManager:
         self,
         label_selector: str,
         request_timeout: float | None,
-    ) -> list[KubernetesDeployment]:
+    ) -> list[_DeploymentSnapshot]:
         response = self._apps.list_namespaced_deployment(
             self.config.namespace,
             label_selector=label_selector,
@@ -869,10 +876,17 @@ class KubernetesResourceManager:
                 return None
             raise
 
-    def has_stale_runner_auth(self, deployment: _KubernetesLiveDeployment, worker_key: str) -> bool:
+    def has_stale_runner_auth(
+        self,
+        deployment: _DeploymentSnapshot | _KubernetesLiveDeployment,
+        worker_key: str,
+    ) -> bool:
         """Check the token hash already stamped on the pod template, without reading the runner's Secret."""
-        metadata = deployment.spec.template.metadata
-        recorded = (metadata.annotations or {}).get(_ANNOTATION_RUNNER_TOKEN_HASH) if metadata is not None else None
+        if isinstance(deployment, _DeploymentSnapshot):
+            recorded = deployment.runner_token_hash
+        else:
+            metadata = deployment.spec.template.metadata
+            recorded = (metadata.annotations or {}).get(_ANNOTATION_RUNNER_TOKEN_HASH) if metadata is not None else None
         current = _worker_auth_token_hash(self.auth_token, worker_key)
         return recorded is not None and current is not None and recorded != current
 

@@ -83,7 +83,7 @@ from mindroom.workers.backends import kubernetes_config as kubernetes_config_mod
 from mindroom.workers.backends import kubernetes_resources as kubernetes_resources_module
 from mindroom.workers.backends import legacy_state_root_mounts
 from mindroom.workers.backends.kubernetes import _KubernetesWorkerBackend, configure_kubernetes_worker_backend
-from mindroom.workers.backends.kubernetes_config import KubernetesWorkerBackendConfig
+from mindroom.workers.backends.kubernetes_config import SCRATCH_WORKER_LABEL, KubernetesWorkerBackendConfig
 from mindroom.workers.backends.kubernetes_resources import (
     _ANNOTATION_PRIVATE_AGENT_NAMES,
     _ANNOTATION_RUNNER_TOKEN_HASH,
@@ -402,7 +402,14 @@ class _FakeAppsApi:
                         if deployment.metadata.name in self._active_delete_read_lag_by_name
                         else None,
                     },
-                    "spec": {"replicas": deployment.spec.replicas},
+                    "spec": {
+                        "replicas": deployment.spec.replicas,
+                        **(
+                            {"template": {"metadata": {"annotations": deployment.spec.template.metadata.annotations}}}
+                            if deployment.metadata.labels.get(SCRATCH_WORKER_LABEL) == "true"
+                            else {}
+                        ),
+                    },
                     "status": {
                         "readyReplicas": deployment.status.ready_replicas,
                         "observedGeneration": deployment.status.observed_generation,
@@ -6029,15 +6036,15 @@ def test_kubernetes_backend_reconcile_revalidates_live_state_before_recreating(t
     backend, apps_api, core_api = _backend(runtime_paths=runtime_paths)
     handle = backend.ensure_worker(_spec(_TEST_SCOPED_WORKER_KEY_A), now=0.0)
     backend.cleanup_idle_workers(now=80.0)
-    stale_deployment = deepcopy(apps_api.deployments[handle.worker_id])
+    stale_deployments = backend._resources.list_deployments()
 
     updated_backend, _, _ = _backend(runtime_paths=runtime_paths, resource_limits={"memory": "2Gi", "cpu": "1"})
     _wire_fake_apis(updated_backend, apps_api, core_api)
     updated_backend.ensure_worker(_spec(_TEST_SCOPED_WORKER_KEY_A), now=85.0)
 
-    def _stale_snapshot(*, request_timeout: float | None) -> list[object]:
+    def _stale_snapshot(*, request_timeout: float | None) -> list[kubernetes_resources_module._DeploymentSnapshot]:
         assert request_timeout is None
-        return [stale_deployment]
+        return stale_deployments
 
     updated_backend._resources.list_deployments = _stale_snapshot
 
@@ -6049,7 +6056,7 @@ def test_kubernetes_backend_reconcile_revalidates_live_state_before_recreating(t
     assert live_deployment.metadata.annotations[ANNOTATION_WORKER_KEY] == _TEST_SCOPED_WORKER_KEY_A
     assert (
         live_deployment.metadata.annotations[ANNOTATION_TEMPLATE_HASH]
-        != stale_deployment.metadata.annotations[ANNOTATION_TEMPLATE_HASH]
+        != (stale_deployments[0].metadata.annotations or {})[ANNOTATION_TEMPLATE_HASH]
     )
 
 

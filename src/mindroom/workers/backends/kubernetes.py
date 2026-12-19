@@ -87,7 +87,7 @@ from .kubernetes_config import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Callable, Iterator, Sequence
     from pathlib import Path
 
     import httpx
@@ -769,30 +769,31 @@ class _KubernetesWorkerBackend:
                 raise WorkerBackendError(msg)
             with _named_worker_admission_read() as timeout:
                 deployments = self._resources.list_deployments(request_timeout=timeout)
-            live = {
-                key: deployment.metadata.name
-                for deployment in deployments
-                if (key := self._is_ephemeral_sandbox_deployment(deployment)) is not None
-            }
-            counted = live.keys() | self._starting_ephemeral_workers
+            live = set()
+            for deployment in deployments:
+                if (key := self._is_ephemeral_sandbox_deployment(deployment)) is None:
+                    continue
+                # The namespace can run out of pods before MindRoom runs out of worker slots.
+                if (
+                    self.config.scratch_only
+                    and self._resources.has_stale_runner_auth(deployment, key)
+                    and self._retire_stale_scratch_worker(key, worker_id=deployment.metadata.name)
+                ):
+                    continue
+                live.add(key)
+            counted = live | self._starting_ephemeral_workers
             if worker_key not in counted and len(counted) >= self.named_workers_max:
-                if self.config.scratch_only:
-                    # A rotated root token changes scratch IDs, leaving the old pods unreachable by the primary.
-                    for key in live.keys() - self._starting_ephemeral_workers:
-                        if self._retire_stale_scratch_worker(key, worker_id=live[key]):
-                            counted.remove(key)
-                            if len(counted) < self.named_workers_max:
-                                break
-                if len(counted) >= self.named_workers_max:
-                    msg = (
-                        f"Cannot start {worker_label}: this deployment already has its limit of "
-                        f"{self.named_workers_max} ephemeral named/sandbox workers. Try again later."
-                    )
-                    raise WorkerBackendError(msg)
+                msg = (
+                    f"Cannot start {worker_label}: this deployment already has its limit of "
+                    f"{self.named_workers_max} ephemeral named/sandbox workers. Try again later."
+                )
+                raise WorkerBackendError(msg)
             self._starting_ephemeral_workers.add(worker_key)
 
     def _retire_stale_scratch_worker(self, worker_key: str, *, worker_id: str) -> bool:
         """Free a slot only when the worker is gone or its runner token no longer matches."""
+        if worker_id != self._worker_id(worker_key):
+            return False
         lock = self._worker_locks.for_key(worker_key)
         if not lock.acquire(blocking=False):
             return False
@@ -934,7 +935,7 @@ class _KubernetesWorkerBackend:
 
     def _cleanup_idle_deployments(
         self,
-        deployments: list[resources.KubernetesDeployment],
+        deployments: Sequence[resources.KubernetesDeployment],
         *,
         now: float,
     ) -> list[WorkerHandle]:
@@ -1022,7 +1023,7 @@ class _KubernetesWorkerBackend:
 
     def _retire_orphaned_pinned_workers(
         self,
-        deployments: list[resources.KubernetesDeployment],
+        deployments: Sequence[resources.KubernetesDeployment],
         *,
         now: float,
     ) -> None:
@@ -1092,7 +1093,7 @@ class _KubernetesWorkerBackend:
 
     def _reconcile_drifted_deployments(
         self,
-        deployments: list[resources.KubernetesDeployment],
+        deployments: Sequence[resources.KubernetesDeployment],
         *,
         launch: WorkerLaunchConfig,
         now: float,
