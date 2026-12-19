@@ -27758,6 +27758,8 @@ To list active and idle workers or run an idle-worker cleanup pass, use the dash
 Use this option to keep the primary outside the cluster and run only explicitly named shell workers and dedicated subagents in Kubernetes.
 This setting makes the entire primary's Kubernetes backend scratch-only; ordinary workspace workers and default Kubernetes script workers cannot launch on it.
 A workflow's Python interpreter is placed separately from the named shell workers or dedicated subagents its script calls.
+For trusted scripts only, explicitly setting `MINDROOM_SANDBOX_EXECUTION_MODE=local` runs the workflow interpreter on the primary host.
+This [local execution](https://docs.mindroom.chat/tools/background-scripts/#local-execution) setting is runtime-wide, also changes default tool placement, and provides no secret isolation.
 Disable `thread_workers` for every agent before enabling this backend, because conversation threads cannot automatically start scratch workers.
 
 Before changing the worker backend, Kubernetes namespace, or scratch mode, finish or cancel and drain background scripts and workflows under the old configuration.

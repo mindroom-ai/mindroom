@@ -52,7 +52,7 @@ def agent_reads_shares_in_worker(config: Config, runtime_paths: RuntimePaths, ag
     agent_tools = resolve_agent_tools(config, agent_name, tools)
     placement = tool_placement(runtime_paths, tools)
     return any(
-        agent_tools.runs_in_worker(tool_name, placement)
+        agent_tools.ordinary_tool_route(tool_name, placement) is True
         for tool_name in agent_tools.tool_names
         if tool_name in _SHARE_READING_TOOLS
     )
