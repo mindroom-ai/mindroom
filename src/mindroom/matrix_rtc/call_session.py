@@ -365,16 +365,28 @@ class CallSession:
         finally:
             self._key_distribution_wakeup_scheduled = False
 
-    async def stop(self) -> None:
-        """Leave the call through one cancellation-safe shared cleanup task."""
+    def fence_media(self) -> None:
+        """Signal process-owned media without waiting for cleanup."""
+        if self.deps.begin_bridge_close is not None:
+            try:
+                self.deps.begin_bridge_close()
+            except Exception:
+                logger.warning("call_process_shutdown_signal_failed", room_id=self.room_id, exc_info=True)
+
+    def begin_stop(self) -> None:
+        """Fence the session immediately and start its single owned cleanup task."""
         if self._stop_task is None:
             self._stopped = True
             self._stop_task = asyncio.create_task(
                 self._run_stop(),
                 name=f"matrix_rtc_stop_{self.room_id}",
             )
-            if self.deps.begin_bridge_close is not None:
-                self.deps.begin_bridge_close()
+            self.fence_media()
+
+    async def stop(self) -> None:
+        """Leave the call through one cancellation-safe shared cleanup task."""
+        self.begin_stop()
+        assert self._stop_task is not None
         await asyncio.shield(self._stop_task)
 
     async def _run_stop(self) -> None:
@@ -382,15 +394,15 @@ class CallSession:
         tasks = list(self._tasks)
         for task in tasks:
             task.cancel()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
-        # Media teardown and transcript finalization must run even when the
-        # homeserver is unreachable while leaving.
+        # Media must close even while Matrix is stalled, but membership clear must follow any in-flight refresh.
+        close = asyncio.create_task(self.deps.bridge.aclose())
         try:
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
             await self._clear_membership()
         finally:
             try:
-                await self.deps.bridge.aclose()
+                await close
             finally:
                 if self.deps.on_stopped is not None:
                     await self.deps.on_stopped()

@@ -28,7 +28,7 @@ import nio
 from nio import AuthenticatedToDeviceEvent
 
 from mindroom.authorization import is_sender_allowed_for_agent_reply_in_room
-from mindroom.background_tasks import wait_for_future_until_complete
+from mindroom.background_tasks import run_coroutine_until_complete, wait_for_future_until_complete
 from mindroom.config.calls import LiveCustomVoice
 from mindroom.contacts.store import contact_room_ids, is_contact_room
 from mindroom.custom_tools.attachment_helpers import room_access_allowed
@@ -588,11 +588,8 @@ class _RoomCall:
 
     def fence_media(self) -> None:
         """Signal terminal media shutdown without waiting for the room lock or final usage."""
-        if (session := self.current_session) is not None and session.deps.begin_bridge_close is not None:
-            try:
-                session.deps.begin_bridge_close()
-            except Exception:
-                logger.warning("call_process_shutdown_signal_failed", room_id=session.room_id, exc_info=True)
+        if (session := self.current_session) is not None:
+            session.fence_media()
 
     @property
     def requester_id(self) -> str | None:
@@ -1437,12 +1434,18 @@ class CallManager:
             )
 
     def begin_shutdown(self) -> None:
-        """Permanently refuse new calls and signal process-owned media before teardown can wait."""
+        """Permanently refuse new calls and start stopping MatrixRTC before the owner drains."""
         if self._shutting_down:
             return
         self._shutting_down = True
         for room_call in self._rooms.values():
-            room_call.fence_media()
+            if (starting := room_call.starting_call) is not None:
+                # Startup still owns the session; let its cancellation handoff stop it.
+                starting.session.fence_media()
+                if not starting.task.cancelling():
+                    starting.task.cancel()
+            elif room_call.session is not None:
+                room_call.session.begin_stop()
 
     async def shutdown(self) -> None:
         """Leave every active call."""
@@ -1470,8 +1473,6 @@ class CallManager:
             room_call.cancel_expiry()
         for task in background_tasks:
             task.cancel()
-        for starting_call in starting_calls:
-            starting_call.task.cancel()
         cancelled_tasks = [*background_tasks, *(starting_call.task for starting_call in starting_calls)]
         if cancelled_tasks:
             await asyncio.gather(*cancelled_tasks, return_exceptions=True)
@@ -2183,21 +2184,21 @@ class CallManager:
         room_call.starting_call = starting_call
         try:
             await start_task
+            if self._call_start_is_allowed(room_id, session.requester_id, logical_call):
+                return True
+            await _stop_session(session)
         except CallStartRevokedError:
             logger.info("call_join_aborted_authorization_revoked", room_id=room_id, agent=self._agent_name)
-            return False
         except asyncio.CancelledError:
+            # A task cancelled before its first step never ran CallSession's cleanup.
+            await run_coroutine_until_complete(_stop_session(session))
             if self._call_start_is_allowed(room_id, session.requester_id, logical_call):
                 raise
             logger.info("call_join_cancelled_authorization_revoked", room_id=room_id, agent=self._agent_name)
-            return False
         finally:
             if room_call.starting_call is starting_call:
                 room_call.starting_call = None
-        if not self._call_start_is_allowed(room_id, session.requester_id, logical_call):
-            await _stop_session(session)
-            return False
-        return True
+        return False
 
     def _call_start_is_allowed(
         self,

@@ -3621,6 +3621,86 @@ async def test_bot_departure_ends_active_rtc_call_during_early_shutdown(
 
 
 @pytest.mark.asyncio
+async def test_caller_ban_during_api_drain_cannot_leave_legacy_rtc_media_running(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Terminal RTC closes before final owner shutdown even if Matrix cannot clear our membership yet."""
+    post, _ = _patch_call_writeback(monkeypatch)
+    client, room, bridge = _client(), _room(), FakeBridge()
+    client.rooms[ROOM_ID] = room
+    caller = "@alice:example.org"
+    room.add_member(caller, "Alice", None)
+    manager = _manager(client, bridge, tmp_path, tool_support=_origin_tool_support())
+    await _reconcile_roster(manager, client, room, _remote_member_event(), _agent_call_state_event())
+    transcript = _record_two_minute_exchange(bridge)
+    finalize = AsyncMock(wraps=transcript.finalize)
+    monkeypatch.setattr(transcript, "finalize", finalize)
+    client.room_get_state.reset_mock()
+    client.room_put_state.reset_mock()
+    release_clear = asyncio.Event()
+
+    async def stalled_clear(*_args: object, **_kwargs: object) -> None:
+        await release_clear.wait()
+
+    client.room_put_state.side_effect = stalled_clear
+    ban = nio.RoomMemberEvent.from_dict(
+        {
+            **_room_member_event(caller, "ban"),
+            "event_id": "$ban",
+            "sender": BOT_USER,
+            "unsigned": {"prev_content": {"membership": "join"}},
+        },
+    )
+    assert isinstance(ban, nio.RoomMemberEvent)
+    shutdown = None
+    try:
+        manager.begin_shutdown()  # The owner has fenced calls, but the API is still draining.
+        room.remove_member(caller)
+        await manager.on_room_membership_event(room, ban)
+        await manager.on_room_event(room, _member_unknown_event())
+        await _wait_until(lambda: bridge.closed and client.room_put_state.await_count == 1)
+        assert manager.watches(ROOM_ID)
+        finalize.assert_not_awaited()
+
+        shutdown = asyncio.create_task(manager.shutdown())
+        await _wait_until(lambda: not manager.watches(ROOM_ID))
+        assert not shutdown.done()
+    finally:
+        release_clear.set()
+        await asyncio.wait_for(shutdown if shutdown is not None else manager.shutdown(), 2)
+
+    finalize.assert_awaited_once()
+    assert bridge.close_count == 1
+    assert [write.args[2] for write in client.room_put_state.await_args_list] == [{}]
+    client.room_get_state.assert_not_awaited()
+    post.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_terminal_fence_closes_a_bridge_whose_start_never_entered(tmp_path: Path) -> None:
+    """A tracked start cancelled before its first step still owns an allocated bridge."""
+    client, room, bridge = _client(), _room(), FakeBridge()
+
+    def allocate_bridge(_identity: str, _e2ee: bool) -> FakeBridge:
+        asyncio.get_running_loop().call_soon(manager.begin_shutdown)
+        return bridge
+
+    manager = _manager(client, bridge, tmp_path, bridge_factory=allocate_bridge)
+    try:
+        await _reconcile_roster(manager, client, room, _remote_member_event())
+        assert bridge.closed
+        assert bridge.participant_rosters == []  # The start coroutine never entered.
+        assert bridge.agent_options is None
+        assert _call_state(manager).current_session is None
+    finally:
+        await manager.shutdown()
+
+    assert bridge.close_count == 1
+    assert [write.args[2] for write in client.room_put_state.await_args_list] == [{}]
+
+
+@pytest.mark.asyncio
 async def test_manager_shutdown_continues_after_a_session_stop_failure(tmp_path: Path) -> None:
     """One broken call teardown cannot leak another active call."""
     client = _client()
@@ -6214,31 +6294,45 @@ async def test_staggered_call_member_expiries_share_the_reconcile_interval(
 
 @pytest.mark.asyncio
 async def test_shutdown_during_join_stops_the_new_session(tmp_path: Path) -> None:
-    """A join that completes while shutdown runs must not leak a live session."""
+    """The terminal fence cancels startup without clearing membership over an in-flight publish."""
     client = _client()
     bridge = FakeBridge()
     manager = _manager(client, bridge, tmp_path)
     client.room_get_state.return_value = _state_response(_remote_member_event())
 
+    publishing, cancelled = asyncio.Event(), asyncio.Event()
     release = asyncio.Event()
-    original_connect = bridge.connect
 
-    async def blocking_connect(grant: SfuGrant) -> None:
-        await release.wait()
-        await original_connect(grant)
+    async def publish(_room_id: str, _event_type: str, content: dict, **_kwargs: object) -> None:
+        if content:
+            publishing.set()
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                await release.wait()
+                raise
 
-    bridge.connect = blocking_connect  # type: ignore[method-assign]
+    client.room_put_state.side_effect = publish
+    join = asyncio.create_task(_deliver(manager, manager.on_room_event(_room(), _member_unknown_event())))
+    try:
+        await asyncio.wait_for(publishing.wait(), 2)
+        manager.begin_shutdown()
+        await _wait_until(cancelled.is_set)
+        assert not bridge.closed
+        assert client.room_put_state.await_count == 1
+    finally:
+        release.set()
+        try:
+            await asyncio.wait_for(join, 2)
+        finally:
+            await asyncio.wait_for(manager.shutdown(), 2)
 
-    join_task = asyncio.create_task(_deliver(manager, manager.on_room_event(_room(), _member_unknown_event())))
-    for _ in range(20):
-        await asyncio.sleep(0)
-    shutdown_task = asyncio.create_task(manager.shutdown())
-    for _ in range(5):
-        await asyncio.sleep(0)
-    release.set()
-    await join_task
-    await shutdown_task
-    assert bridge.closed
+    assert bridge.close_count == 1
+    assert bridge.agent_options is None
+    joined, cleared = client.room_put_state.await_args_list
+    assert joined.args[2]
+    assert cleared.args[2] == {}
 
 
 @pytest.mark.asyncio
