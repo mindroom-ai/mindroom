@@ -114,6 +114,15 @@ class ResolvedAgentStorage:
     state_root: Path
     session_state_root: Path
 
+    def workspace_is_reserved(self, runtime_paths: RuntimePaths) -> bool:
+        """Return whether primary tracking marks this workspace as mount-only."""
+        return (
+            self.execution.policy.private_workspace_enabled
+            and self.execution.execution_scope == "user"
+            and not runs_in_sandbox_runner(runtime_paths)
+            and workspace_is_reserved(shared_storage_root(runtime_paths.storage_root), self.scope_path)
+        )
+
     def with_workspace(self, workspace: ResolvedAgentWorkspace) -> ResolvedAgentRuntime:
         """Combine these storage roots with a resolved workspace."""
         return ResolvedAgentRuntime(
@@ -235,16 +244,7 @@ def resolve_agent_runtime(
         record_private_instance_owner(agent_name, resolved_execution, runtime_paths)
 
     workspace = resolved_storage.workspace(config, runtime_paths, create=create)
-    storage_root = shared_storage_root(runtime_paths.storage_root)
-    if create or (
-        workspace.root.exists()
-        and not (
-            resolved_execution.policy.private_workspace_enabled
-            and resolved_execution.execution_scope == "user"
-            and not runs_in_sandbox_runner(runtime_paths)
-            and workspace_is_reserved(storage_root, resolved_storage.scope_path)
-        )
-    ):
+    if create or (workspace.root.exists() and not resolved_storage.workspace_is_reserved(runtime_paths)):
         workspace_knowledge_root = resolve_workspace_relative_path(
             workspace.root,
             "knowledge",

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -55,6 +56,7 @@ __all__ = [
     "tailnet_ssh_marked",
     "validate_dedicated_worker_extra_env",
     "validate_unique_worker_visible_paths",
+    "workspace_source_inodes",
 ]
 
 logger = get_logger(__name__)
@@ -84,6 +86,11 @@ class ScopedWorkspaceMount:
     worker_visible_path: Path
     read_only: bool = False
     ino: int | None = None
+
+
+def workspace_source_inodes(mounts: Iterable[ScopedWorkspaceMount]) -> dict[str, int]:
+    """Identify pinned sources so a replacement directory at the same path changes the launch hash."""
+    return {str(mount.worker_visible_path): mount.ino for mount in mounts if mount.ino is not None}
 
 
 def resolve_state_scope_worker_key(worker_key: str, state_scope_worker_key: str | None) -> str:
@@ -294,6 +301,7 @@ def plan_scoped_workspace_mounts(
             raise WorkerBackendError(msg) from exc
     private_root = private_instances_root_path(storage_root)
     canonical_scope = private_instance_scope_root_path(storage_root, worker_key)
+    pin_private_sources = resolved_worker_key_scope(worker_key) == "user"
     mounts: list[ScopedWorkspaceMount] = []
     for workspace in workspaces:
         relative_path = workspace.relative_to(storage_root)
@@ -303,8 +311,13 @@ def plan_scoped_workspace_mounts(
         )
         create = create_shared and not workspace.is_relative_to(private_root)
         try:
-            with open_directory_within_root(storage_root, relative_path, create=create):
-                mounts.append(ScopedWorkspaceMount(workspace, worker_visible_shared_storage_root / relative_path))
+            with open_directory_within_root(storage_root, relative_path, create=create) as directory:
+                # Preparing a missing private user workspace can restore its pathname, not its old bind source.
+                pin_source = pin_private_sources and workspace.is_relative_to(canonical_scope)
+                ino = os.fstat(directory).st_ino if pin_source else None
+                mounts.append(
+                    ScopedWorkspaceMount(workspace, worker_visible_shared_storage_root / relative_path, ino=ino),
+                )
         except FileNotFoundError:
             logger.info(
                 "Not mounting a workspace that does not exist yet",
@@ -332,6 +345,7 @@ def plan_scoped_workspace_mounts(
                 worker_visible_shared_storage_root
                 / alias.relative_to(storage_root)
                 / mount.local_path.relative_to(canonical_scope),
+                ino=mount.ino,
             )
             for alias in aliases
             for mount in private_mounts

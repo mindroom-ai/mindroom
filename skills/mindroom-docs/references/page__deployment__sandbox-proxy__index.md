@@ -361,7 +361,9 @@ What a worker can see depends on the backend:
 
 `shell` and `filesystem` use the agent's workspace as their default working directory (`base_dir`); this is a convenience, not a boundary.
 
-A missing or linked workspace is not mounted.
+For a recorded requester with a dedicated `user` worker, the primary prepares missing authorized private workspaces before mounting them.
+That preparation does not initialize a private agent instance.
+A workspace that is still missing after preparation, or is reached through a link, is not mounted.
 Assigned knowledge that is missing, reached through a link, or inside another agent's workspace, a private instance, a shared directory the worker does not mount, or a worker root is not mounted either, and the worker sees an empty knowledge folder.
 Kubernetes knowledge mounts are described in [Knowledge Source Visibility](https://docs.mindroom.chat/deployment/kubernetes/#knowledge-source-visibility).
 Any change to a dedicated worker's launch configuration, mounts, environment, or tool and plugin config recreates the worker on its next use, which ends its tmux sessions, background shells, and computer sessions.

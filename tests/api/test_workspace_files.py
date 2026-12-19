@@ -31,9 +31,11 @@ from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.main import Config
 from mindroom.constants import resolve_runtime_paths
+from mindroom.requester_identity import agent_instances
+from mindroom.workers.backends._dedicated_worker_common import plan_scoped_workspace_mounts
 from mindroom.workspace_files import operations, raw, watch
 from tests.access_schema_support import joined_members_response
-from tests.api.test_plugin_room_agents import ALICE, BOB, CAROL, ROOM, _agents, _Room, _room, _turn_root
+from tests.api.test_plugin_room_agents import ALICE, BOB, CAROL, ROOM, _agents, _Room, _room, _turn_root, _turn_worker
 from tests.runtime_fixture_helpers import test_runtime_paths
 from tests.test_plugin_client_stream import _serving
 from tests.workspace_files.test_watch import broken_scan
@@ -176,6 +178,57 @@ def test_a_save_before_the_agent_s_first_turn_makes_the_workspace_a_turn_would(t
     assert saved.json()["etag"] == _etag(b"Dear diary\n")
     assert (root / "today" / "entry.md").read_text() == "Dear diary\n"
     assert _turn_root(client.room, "diary", ALICE) == root
+
+
+@pytest.mark.parametrize("first_write", ["file", "folder"])
+def test_first_write_to_a_reserved_workspace_materializes_it(tmp_path: Path, first_write: str) -> None:
+    """Mounting a sibling does not initialize it, but the first save or folder creation does."""
+    template = tmp_path / "template"
+    (template / "docs").mkdir(parents=True)
+    (template / "docs" / "starter.md").write_text("Starter", encoding="utf-8")
+    parent = AgentConfig(
+        display_name="Parent",
+        tools=["file"],
+        private=AgentPrivateConfig(per="user"),
+        access={"users": [ALICE]},
+    )
+    child = AgentConfig(
+        display_name="Child",
+        tools=["file"],
+        private=AgentPrivateConfig(per="user", template_dir="template", knowledge={"path": "docs"}),
+        access={"users": [ALICE]},
+    )
+    room = _room(tmp_path, {"parent": parent, "child": child})
+    client = _Client(room)
+    assert client.put(ALICE, "parent", "file", {"path": "parent.md", "content": "Parent"}).status_code == 200
+    worker_key = _turn_worker(room, "parent", ALICE)
+    assert worker_key is not None
+    root = _turn_root(room, "child", ALICE)
+    plan_scoped_workspace_mounts(
+        worker_key=worker_key,
+        local_shared_storage_root=room.paths.storage_root,
+        worker_visible_shared_storage_root=room.paths.storage_root,
+        private_agent_names=None,
+        resolved_agent_policies=room.config.get_agent_policies(),
+        create_shared=True,
+    )
+    assert root.is_dir()
+    assert client.get(ALICE, "child", "folder").json()["entries"] == []
+    assert agent_instances(room.config, room.paths, ["child"]) == []
+
+    if first_write == "file":
+        conflict = client.put(ALICE, "child", "file", {"path": "docs/starter.md", "content": "Wrong", "create": True})
+        assert conflict.status_code == 409
+        assert client.put(ALICE, "child", "file", {"path": "new.md", "content": "Saved"}).status_code == 200
+    else:
+        assert client.post(ALICE, "child", "folder", {"path": "new"}).status_code == 204
+        assert (root / "new").is_dir()
+
+    assert (root / "docs" / "starter.md").read_text(encoding="utf-8") == "Starter"
+    [knowledge_link] = (root / "knowledge").iterdir()
+    assert knowledge_link.is_symlink()
+    assert knowledge_link.resolve() == root / "docs"
+    assert agent_instances(room.config, room.paths, ["child"]) == [("child", ALICE)]
 
 
 def test_a_save_with_a_stale_etag_answers_409_with_the_current_one(client: _Client) -> None:

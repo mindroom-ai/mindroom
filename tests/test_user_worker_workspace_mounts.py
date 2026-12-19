@@ -72,11 +72,13 @@ def owner_backed_siblings(tmp_path: Path) -> tuple[RuntimePaths, Config, Resolve
 
 
 @pytest.mark.parametrize("backend_kind", ["docker", "kubernetes"])
+@pytest.mark.parametrize("link_replacement", [False, True], ids=["missing", "linked"])
 def test_owner_backed_user_worker_survives_private_sibling_first_use(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     owner_backed_siblings: tuple[RuntimePaths, Config, ResolvedAgentRuntime, ResolvedAgentRuntime],
     backend_kind: str,
+    link_replacement: bool,
 ) -> None:
     """The child's first primary materialization must not replace the worker running the parent."""
     paths, config, parent, child = owner_backed_siblings
@@ -117,14 +119,21 @@ def test_owner_backed_user_worker_survives_private_sibling_first_use(
         assert len(kube.created_bodies) == 1
         assert child_target in _storage_mounts(kube.created_bodies[0])
 
-    # Actual mount drift still replaces the worker; it must never follow the new link.
+    # Restoring a path after a rename must not leave the worker attached to the old directory.
     moved = child.workspace.root.rename(tmp_path / "moved")
-    child.workspace.root.symlink_to(moved, target_is_directory=True)
-    assert backend.ensure_worker(spec, now=30.0).startup_count == first.startup_count + 1
+    if link_replacement:
+        child.workspace.root.symlink_to(moved, target_is_directory=True)
+    replacement = backend.ensure_worker(spec, now=30.0)
+    assert replacement.startup_count == first.startup_count + 1
     if backend_kind == "docker":
-        assert all(child_target not in mount for mount in docker.containers.run_calls[-1]["volumes"])
+        assert len(docker.containers.run_calls) == 2
+        if link_replacement:
+            assert all(child_target not in mount for mount in docker.containers.run_calls[-1]["volumes"])
     else:
-        assert child_target not in _storage_mounts(kube.created_bodies[-1])
+        assert len(kube.created_bodies) == 2
+        if link_replacement:
+            assert child_target not in _storage_mounts(kube.created_bodies[-1])
+    assert backend.ensure_worker(spec, now=40.0).startup_count == replacement.startup_count
 
 
 @pytest.mark.parametrize("first", ["mount", "workspace-activation", "state-activation"])

@@ -60,6 +60,7 @@ from mindroom.workers.backends._dedicated_worker_common import (
     stable_json_digest,
     tailnet_ssh_marked,
     validate_unique_worker_visible_paths,
+    workspace_source_inodes,
 )
 from mindroom.workers.backends._lifecycle import WorkerLifecycleState
 from mindroom.workers.backends.dedicated_launch import (
@@ -488,8 +489,10 @@ def lifecycle_from_annotations(annotations: Mapping[str, str], *, now: float) ->
     )
 
 
-def _template_hash(template: dict[str, object]) -> str:
-    """Return a stable hash for one Deployment pod template."""
+def _template_hash(template: dict[str, object], workspace_mounts: tuple[ScopedWorkspaceMount, ...] = ()) -> str:
+    """Return a stable hash for a Deployment pod template and any pinned private workspace sources."""
+    if sources := workspace_source_inodes(workspace_mounts):
+        return stable_json_digest({"template": template, "workspace_sources": sources})
     return stable_json_digest(template)
 
 
@@ -1326,7 +1329,7 @@ class KubernetesResourceManager:
             workspace_mounts=workspace_mounts,
         )
         recorded_hash = dict(deployment.metadata.annotations or {}).get(ANNOTATION_TEMPLATE_HASH)
-        return recorded_hash != _template_hash(template)
+        return recorded_hash != _template_hash(template, workspace_mounts if sandbox is None else ())
 
     def _pod_template(
         self,
@@ -1519,7 +1522,10 @@ class KubernetesResourceManager:
         if owner_reference is not None:
             metadata["ownerReferences"] = [owner_reference]
         desired_annotations = dict(annotations)
-        desired_annotations[ANNOTATION_TEMPLATE_HASH] = _template_hash(template)
+        desired_annotations[ANNOTATION_TEMPLATE_HASH] = _template_hash(
+            template,
+            workspace_mounts if sandbox is None else (),
+        )
         desired_annotations[ANNOTATION_WORKSPACE_TEMPLATE_HASH] = desired_annotations[ANNOTATION_TEMPLATE_HASH]
         if private_agent_names is not None:
             desired_annotations[_ANNOTATION_PRIVATE_AGENT_NAMES] = json.dumps(

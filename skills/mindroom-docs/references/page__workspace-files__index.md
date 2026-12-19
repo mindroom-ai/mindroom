@@ -55,14 +55,16 @@ Each route below is under `/api/rooms/{room_id}`, and `{agent_user_id}` is the a
 
 An entry has `name`, `path`, `kind` (`file`, `folder`, or `link`), `size` (0 for a folder or link), `mtime` in milliseconds since the epoch, and for a link `target`, which is `file` or `folder`, or null when it leads outside, to a hidden credential, or nowhere.
 A listing takes in at most 5000 of a folder's entries, hidden ones included, and `truncated` says when there were more.
-Before the agent's first turn for this person its workspace does not exist yet, and the workspace itself lists empty.
+A missing workspace lists empty.
+In a recorded `user` scope, the workspace may already have been prepared for mounting and contain files written by a sibling worker before the agent's first turn for this person.
 A file's `content` is its text when it is valid UTF-8, with `encoding: "utf-8"`, and base64 otherwise, with `encoding: "base64"`; its `etag` is the SHA-256 of its content, in hex.
 Files over 5 MiB answer 413, to read and to save.
 
 A save sends `content` as text, or as base64 with `encoding: "base64"`.
 Without `etag` it overwrites the file; with the `etag` the client read, it saves only while the file still has that content, and otherwise answers 409 with `{"detail", "etag"}`, where `etag` is the file's current one, or null once it is gone.
 With `"create": true`, for a new file, it saves only where nothing is yet, not even a link leading nowhere, and otherwise answers 409 and changes nothing; it can't be combined with `etag`, which answers 422.
-A save is atomic, keeps an existing file's permissions, and makes the folders above a new file; the first save or new folder in a workspace not made yet makes it as the agent's first turn would.
+A save is atomic, keeps an existing file's permissions, and makes the folders above a new file.
+The first save or new folder materializes a workspace that is missing or has only been prepared for mounting, just as the agent's first turn would.
 Making a folder where something already is, or moving onto a taken name, answers 409, and moving a folder into itself answers 400.
 
 A missing, unknown, or expired session answers 401.
