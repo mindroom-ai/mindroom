@@ -12,6 +12,7 @@ The pinned LiveKit Agents OpenAI plugin uses WebSockets, and its delegation and 
 Keep that path for existing profiles and non-MatrixRTC transports rather than replacing it globally or patching the plugin's receive loop.
 
 Use an explicit, default-off `native_video` option for a `live` profile configured with `gpt-live-1.2`.
+MatrixRTC sessions using that opt-in put top-level `io.mindroom.native_video: true` on initial and refreshed `org.matrix.msc3401.call.member` events so the Mac can hide the native video option when unavailable; this hint grants no permission to share.
 Keep the media peer in the isolated audio process, using LiveKit's exported `DuplexModel` and `DuplexSession` extension point to retain `AgentSession`, authorized microphone selection, playout, and interruption handling.
 The plugin hooks are provisional even though the base types are exported, so exercise them against the pinned SDK rather than assuming forward compatibility.
 Map provider events and greetings explicitly, subscribing before startup rather than relying on the later agent entry hook to catch startup events.

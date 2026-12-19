@@ -154,6 +154,8 @@ class CallSession:
     requester_id: str
     e2ee_enabled: bool
     deps: CallSessionDeps
+    #: Client UI hint from the profile selected at join time, not sharing authorization.
+    native_video: bool = False
     _key_manager: FrameKeyManager = field(init=False)
     _tasks: set[asyncio.Task[None]] = field(default_factory=set, init=False)
     _refresh_iteration: int = field(default=1, init=False)
@@ -530,6 +532,7 @@ class CallSession:
             # "join", timestamped by the server); refreshes repeat the
             # original timestamp so the expiry window stays anchored.
             created_ts=None if initial else self._created_ts,
+            native_video=self.native_video,
         )
         response = await client.room_put_state(
             self.room_id,

@@ -791,6 +791,36 @@ async def test_manager_joins_call_when_remote_member_appears(tmp_path: Path) -> 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("profile", ["live-video", "live-audio", "realtime"])
+async def test_matrixrtc_membership_advertises_native_video_from_join_profile(tmp_path: Path, profile: str) -> None:
+    """Only the opted-in profile at join time advertises native video, even after a config reload."""
+    client = _client()
+    config = _config() if profile == "realtime" else _live_config(native_video=True)
+    if profile == "live-audio":
+        live = config.calls.profiles["live"]
+        assert live.backend == "live"
+        live.native_video = False
+    manager = _manager(client, FakeBridge(), tmp_path, config)
+
+    try:
+        await _reconcile_roster(manager, client, _room(), _remote_member_event())
+        session = _call_state(manager).session
+        assert session is not None
+        manager.update_config(_live_config(native_video=profile != "live-video"))
+        assert await session._publish_membership(initial=False, expires_iteration=2)
+
+        writes = client.room_put_state.await_args_list
+        assert [write.args[1] for write in writes] == [CALL_MEMBER_EVENT_TYPE, CALL_MEMBER_EVENT_TYPE]
+        hint = "io.mindroom.native_video"
+        if profile == "live-video":
+            assert [write.args[2].get(hint) is True for write in writes] == [True, True]
+        else:
+            assert all(hint not in write.args[2] for write in writes)
+    finally:
+        await manager.shutdown()
+
+
+@pytest.mark.asyncio
 @_BOTH_SDKS
 async def test_caller_on_the_trusted_service_starts_an_encrypted_call_under_either_sdk(
     tmp_path: Path,

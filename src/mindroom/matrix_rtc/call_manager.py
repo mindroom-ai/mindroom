@@ -1996,6 +1996,7 @@ class CallManager:
                     ),
                     begin_bridge_close=bridge.begin_close if isinstance(bridge, ProcessLiveVoiceBridge) else None,
                 ),
+                native_video=call_config.backend == "live" and call_config.native_video,
             )
         except BaseException:
             # Only a started session closes the bridge, and the live backend's bridge holds an audio process.
