@@ -1358,9 +1358,7 @@ class CallManager:
         await self.reconcile_joined_rooms()
 
     async def revoke_reply_authorization(self) -> None:
-        """End tracked calls whose requester no longer passes current reply access."""
-        if self._shutting_down:
-            return
+        """End calls whose requester loses reply access, including during terminal drain."""
         results = await asyncio.gather(
             *(self._reconcile_room_reply_authorization(room_id) for room_id in self._rooms),
             *(
@@ -1416,8 +1414,11 @@ class CallManager:
                 requester_ids=sorted(requester_ids),
             )
 
-    def _fence_process_bridges(self) -> None:
-        """Signal process-owned media before waiting on direct calls or startup cleanup."""
+    def begin_shutdown(self) -> None:
+        """Permanently refuse new calls and signal process-owned media before teardown can wait."""
+        if self._shutting_down:
+            return
+        self._shutting_down = True
         for room_call in self._rooms.values():
             if (session := room_call.current_session) is not None and session.deps.begin_bridge_close is not None:
                 try:
@@ -1427,8 +1428,7 @@ class CallManager:
 
     async def shutdown(self) -> None:
         """Leave every active call."""
-        self._shutting_down = True
-        self._fence_process_bridges()
+        self.begin_shutdown()
         results = await asyncio.gather(
             *(self._close_ws_call(room_id, call, reason="shutdown") for room_id, call in self._ws_calls.items()),
             return_exceptions=True,

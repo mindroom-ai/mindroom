@@ -299,7 +299,7 @@ class AgentBot:
     _request_payload_preparer: ResponsePayloadPreparer
     _hook_context_support: HookContextSupport
     _knowledge_access_support: KnowledgeAccessSupport
-    _call_manager: CallManager | None
+    _call_manager: CallManager | None = None
     _calls_full_reconcile_pending: bool
     _call_rooms_reconcile_pending: set[str]
     steward_duties: StewardDuties
@@ -363,7 +363,7 @@ class AgentBot:
         self._hook_registry_state = orchestrator.hook_registry_state.lifetime(self.agent_name)
         self._runtime_view = BotRuntimeState(orchestrator=orchestrator)
         self._sync_continuity_store = SyncContinuityStore(self.storage_path, self.agent_name)
-        self._call_manager: CallManager | None = None
+        self._calls_shutting_down = False
         self._calls_full_reconcile_pending = False
         self._call_rooms_reconcile_pending = set()
         self._local_membership_lock = asyncio.Lock()
@@ -1874,6 +1874,8 @@ class AgentBot:
 
     async def _register_call_manager_callbacks(self, client: nio.AsyncClient) -> None:
         """Build the optional call manager and wire its Matrix callbacks."""
+        if self._calls_shutting_down:
+            return
         initial_config = self.config
         call_manager = await maybe_build_call_manager(
             agent_name=self.agent_name,
@@ -1900,6 +1902,9 @@ class AgentBot:
         )
 
         if call_manager is None:
+            return
+        if self._calls_shutting_down:
+            await call_manager.shutdown()
             return
 
         # Installing the call extra may have yielded while a new config was published.
@@ -2183,6 +2188,7 @@ class AgentBot:
         shutdown_intent: RuntimeShutdownIntent = GENERIC_SHUTDOWN,
     ) -> None:
         """Stop the agent bot."""
+        self.begin_call_shutdown()
         self.invalidate_agent_reply_memberships(reason="observer_stopping")
         if shutdown_intent.stop_reason == "shutdown":
             self.begin_process_shutdown()
@@ -2340,8 +2346,15 @@ class AgentBot:
                 )
             failures.append(error)
 
+    def begin_call_shutdown(self) -> None:
+        """Signal terminal call shutdown and refuse late installation for this bot generation."""
+        self._calls_shutting_down = True
+        if self._call_manager is not None:
+            self._call_manager.begin_shutdown()
+
     def begin_process_shutdown(self) -> None:
         """Close response and callback admission, and this account's observation, before any teardown yields."""
+        self.begin_call_shutdown()
         self.invalidate_agent_reply_memberships(reason="observer_stopping")
         self._runtime_view.begin_process_shutdown()
         self._delivery_recovery_wake.set()

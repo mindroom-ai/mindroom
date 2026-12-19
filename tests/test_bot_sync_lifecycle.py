@@ -30,6 +30,7 @@ from mindroom.hooks.types import EVENT_AGENT_STARTED
 from mindroom.matrix.device_identity import PinnedMatrixDevice
 from mindroom.matrix.http_protocol import now_ms
 from mindroom.matrix.http_receiver import MatrixHttpTarget
+from mindroom.matrix_rtc.call_manager import _RoomCall
 from mindroom.plugin_http import ClientUser, RoomMessenger
 from mindroom.response_admission import ResponseAdmissionRefusedError
 from mindroom.runtime_shutdown import (
@@ -44,12 +45,15 @@ from tests.journal_helpers import admit_dispatch_event
 from tests.matrix.http_receiver_support import EPOCH, make_bot, mxc_request, unexpected_asgi
 from tests.runtime_fakes import ReadyRuntime
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
+from tests.test_matrix_rtc_audio_process import _until, proxy_bridge
+from tests.test_matrix_rtc_call_manager import FakeBridge, _client, _manager, _plain_session, _room
 from tests.threading_helpers import (
     ThreadingBehaviorTestBase,
     _make_client_mock,
 )
 
 if TYPE_CHECKING:
+    from pathlib import Path
     from unittest.mock import Mock
 
     from mindroom.bot import AgentBot
@@ -541,6 +545,58 @@ class TestBotSyncLifecycle(ThreadingBehaviorTestBase):
 
 class TestBotRunPhase(ThreadingBehaviorTestBase):
     """Which work a bot generation accepts during restart, removal, process shutdown, and ingestion quiesce."""
+
+    @pytest.mark.asyncio
+    async def test_bot_stop_sends_child_close_before_awaiting_stopped_hook(self, bot: AgentBot, tmp_path: Path) -> None:
+        """The real bot-to-manager-to-IPC path closes media even when the bot's lifecycle hook is blocked."""
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def hold_hook(*_args: object, **_kwargs: object) -> None:
+            entered.set()
+            await release.wait()
+
+        async with proxy_bridge() as (bridge, children, _processes):
+            client = _client()
+            call_manager = _manager(client, FakeBridge(), tmp_path)
+            session = _plain_session(client, FakeBridge())
+            session.deps.bridge = bridge
+            session.deps.begin_bridge_close = bridge.begin_close
+            call_manager._rooms[session.room_id] = _RoomCall(_room(room_id=session.room_id), session=session)
+            bot._call_manager = call_manager
+            with patch.object(bot, "_emit_agent_lifecycle_event", hold_hook):
+                stopping = asyncio.create_task(bot.stop())
+                try:
+                    await asyncio.wait_for(entered.wait(), 3)
+                    await _until(lambda: bool(children) and ("fence_shutdown",) in children[0].calls)
+                    assert not stopping.done()
+                    assert bot.call_manager is call_manager
+                finally:
+                    release.set()
+                    await asyncio.wait_for(stopping, 5)
+
+    @pytest.mark.asyncio
+    async def test_process_shutdown_rejects_a_call_manager_built_after_the_boundary(self, bot: AgentBot) -> None:
+        """An optional-dependency wait cannot install fresh MatrixRTC callbacks after process shutdown."""
+        entered, release = asyncio.Event(), asyncio.Event()
+        manager = MagicMock(shutdown=AsyncMock())
+        client = _make_client_mock()
+
+        async def build(**_kwargs: object) -> MagicMock:
+            entered.set()
+            await release.wait()
+            return manager
+
+        with patch("mindroom.bot.maybe_build_call_manager", build):
+            installing = asyncio.create_task(bot._register_call_manager_callbacks(client))
+            try:
+                await asyncio.wait_for(entered.wait(), 3)
+                bot.begin_process_shutdown()
+            finally:
+                release.set()
+                await asyncio.wait_for(installing, 3)
+        assert bot.call_manager is None
+        client.add_to_device_callback.assert_not_called()
+        manager.shutdown.assert_awaited_once()
 
     @staticmethod
     async def _accepts_waiting_responses(bot: AgentBot) -> bool:
