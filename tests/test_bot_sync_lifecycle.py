@@ -547,6 +547,56 @@ class TestBotRunPhase(ThreadingBehaviorTestBase):
     """Which work a bot generation accepts during restart, removal, process shutdown, and ingestion quiesce."""
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("poisoned", [False, True], ids=["restart", "poison"])
+    async def test_poison_fences_active_calls_before_ingestion_cleanup(
+        self,
+        bot: AgentBot,
+        tmp_path: Path,
+        poisoned: bool,
+    ) -> None:
+        """An active call is fenced while the pump is still joining, but survives an ordinary sync failure."""
+        waiting, cleaning, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        ingestion = create_autospec(DurableSync, instance=True)
+        ingestion.poisoned = False
+        ingestion.next_batch.return_value = None
+
+        async def run_source() -> None:
+            await waiting.wait()
+            ingestion.poisoned = poisoned
+            msg = "sync source failed"
+            raise RuntimeError(msg)
+
+        async def wait_for_work() -> None:
+            waiting.set()
+            try:
+                await release.wait()
+            finally:
+                cleaning.set()
+                await release.wait()
+
+        ingestion.run.side_effect = run_source
+        ingestion.wait_for_work.side_effect = wait_for_work
+        bot._ingestion_session = ingestion
+
+        client, bridge = _client(), FakeBridge()
+        call_manager = _manager(client, bridge, tmp_path)
+        session = _plain_session(client, bridge)
+        fence = MagicMock()
+        session.deps.begin_bridge_close = fence
+        call_manager._rooms[session.room_id] = _RoomCall(_room(room_id=session.room_id), session=session)
+        bot._call_manager = call_manager
+
+        syncing = asyncio.create_task(bot.sync_forever())
+        try:
+            await asyncio.wait_for(cleaning.wait(), 3)
+            assert not syncing.done()
+            assert fence.call_count == int(poisoned)
+        finally:
+            release.set()
+            with pytest.raises(RuntimeError, match="sync source failed"):
+                await asyncio.wait_for(syncing, 3)
+
+    @pytest.mark.asyncio
     async def test_bot_stop_sends_child_close_before_awaiting_stopped_hook(self, bot: AgentBot, tmp_path: Path) -> None:
         """The real bot-to-manager-to-IPC path closes media even when the bot's lifecycle hook is blocked."""
         entered, release = asyncio.Event(), asyncio.Event()

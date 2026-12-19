@@ -31,7 +31,12 @@ if TYPE_CHECKING:
 
     from livekit import rtc
     from livekit.agents import Agent, ErrorEvent
-    from livekit.agents.llm import ChatContext, InputSpeechStartedEvent, RealtimeSessionReconnectedEvent
+    from livekit.agents.llm import (
+        ChatContext,
+        InputSpeechStartedEvent,
+        RealtimeModelError,
+        RealtimeSessionReconnectedEvent,
+    )
     from livekit.plugins.openai.realtime import GPTLiveDelegation, GPTLiveSession
 
     from mindroom.matrix_rtc.live_webrtc import LiveWebRTCSession, SettledCallerRequest
@@ -417,6 +422,7 @@ def _build_live_agent(  # noqa: C901 - SDK class is defined lazily
                 session.on("delegation_created", self._on_delegation)
             else:
                 session.on("caller_delegation", self._delegations.submit_native)
+                session.on("error", self._on_native_error)
             session.on("session_reconnected", self._on_reconnected)
             session.on("openai_server_event_received", self._on_server_event)
             session.on("openai_client_event_queued", self._on_client_event)
@@ -451,6 +457,11 @@ def _build_live_agent(  # noqa: C901 - SDK class is defined lazily
         def _on_client_event(self, event: dict[str, Any]) -> None:
             if self._delegations is not None:
                 self._delegations.on_client_event(event)
+
+        def _on_native_error(self, error: RealtimeModelError) -> None:
+            if not error.recoverable:
+                # Fence the call now; the SDK still owns error reporting and teardown.
+                self.fence_shutdown()
 
         def _on_server_event(self, event: dict[str, Any]) -> None:
             event_type = event.get("type")
@@ -637,8 +648,10 @@ def _build_live_agent(  # noqa: C901 - SDK class is defined lazily
                 await asyncio.gather(self._live_session.aclose(), return_exceptions=True)
                 if isinstance(self._live_session, GPTLiveSession):
                     self._live_session.off("delegation_created", self._on_delegation)
-                elif self._delegations is not None:
-                    self._live_session.off("caller_delegation", self._delegations.submit_native)
+                else:
+                    self._live_session.off("error", self._on_native_error)
+                    if self._delegations is not None:
+                        self._live_session.off("caller_delegation", self._delegations.submit_native)
                 if self._delegations is not None:
                     self._live_session.off("input_speech_started", self._delegations.on_speech_started)
                 self._live_session.off("session_reconnected", self._on_reconnected)

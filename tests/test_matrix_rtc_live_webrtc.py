@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
 
     from aiortc import MediaStreamTrack, RTCDataChannel
+    from livekit.agents import ErrorEvent
     from livekit.agents.voice import SpeechHandle
     from numpy.typing import ArrayLike
 
@@ -1090,3 +1091,65 @@ async def test_provider_errors_fail_closed_on_startup_or_when_not_moderation(
         assert not failure.recoverable
         assert not session.video_ready
         assert not session.publish_video(_picture(220), lambda: True)
+
+
+@pytest.mark.parametrize("failure", ["provider-error", "invalid-event"])
+async def test_native_fatal_error_fences_delegate_and_playout_before_sdk_teardown(
+    provider: _Provider,
+    failure: str,
+) -> None:
+    """An ordinary delegation must already be cancelling when the SDK receives the fatal error."""
+    responding: asyncio.Queue[asyncio.Task[None]] = asyncio.Queue()
+
+    async def respond(_text: str, _on_tools: object) -> CallAgentResponse:
+        task = asyncio.current_task()
+        assert task is not None
+        responding.put_nowait(task)
+        return await asyncio.Future[CallAgentResponse]()
+
+    def caller_source() -> tuple[str, str]:
+        return "caller", "mic"
+
+    options = LiveVoiceAgentOptions(
+        get_instructions=AsyncMock(),
+        model="gpt-live-1.2",
+        api_key="synthetic",
+        voice="marin",
+        native_video=True,
+        respond=respond,
+        caller_speech_source=caller_source,
+    )
+    agent, _pace, attach, _invalidate, _fence = _build_live_agent(options, "Synthetic instructions", Mock())
+
+    def install(native: LiveWebRTCSession) -> None:
+        assert attach(native)
+
+    async with _model(install, caller_speech_source=caller_source) as model, AgentSession(llm=model) as session:
+        async with asyncio.timeout(10):
+            await session.start(agent, record=False)
+            await provider.opened.wait()
+            provider.send("session.started", session={"id": _ID})
+            provider.send("session.input_transcript.delta", delta="Find train times.", start_ms=100, end_ms=200)
+            await _quiet_hint(provider, "active", offset_ms=200)
+            task = await responding.get()
+            assert not task.cancelling()
+            assert session.output.audio_enabled
+
+            at_sdk_error: asyncio.Queue[tuple[bool, bool, bool]] = asyncio.Queue()
+            closed = asyncio.Event()
+
+            def snapshot(event: ErrorEvent) -> None:
+                at_sdk_error.put_nowait(
+                    (event.error.recoverable, bool(task.cancelling()), session.output.audio_enabled),
+                )
+
+            session.on("error", snapshot)
+            session.on("close", lambda _event: closed.set())
+            if failure == "provider-error":
+                provider.send("error", error={"code": "connection_lost"})
+            else:
+                assert provider.channel is not None
+                provider.channel.send("[]")
+
+            assert await at_sdk_error.get() == (False, True, False)
+            await closed.wait()

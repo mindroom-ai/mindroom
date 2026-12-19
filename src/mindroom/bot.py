@@ -2512,6 +2512,9 @@ class AgentBot:
                     return_when=asyncio.FIRST_COMPLETED,
                 )
             finally:
+                # Poison is terminal even while the other ingestion child is still unwinding.
+                if self.matrix_session_poisoned:
+                    self.begin_call_shutdown()
                 # A child ended or this loop was cancelled: its account stops observing before any cleanup is awaited.
                 self.invalidate_agent_reply_memberships(reason="receive_loop_ended")
             for task in pending:
