@@ -600,8 +600,22 @@ def _build_live_agent(  # noqa: C901 - SDK class is defined lazily
                 else:
                     self._saved_voice_usage[session_id] = usage
 
+        def _stop_native_playout(self) -> None:
+            try:
+                session = self.session
+            except RuntimeError:  # No SDK activity before startup or after exit.
+                return
+            session.output.set_audio_enabled(False)
+            if (output := session.output.audio) is not None:
+                output.clear_buffer()
+            # Interrupt local speech handles; the Duplex adapter cannot cancel the provider's own speech.
+            session.interrupt(force=True)
+
         def fence_shutdown(self) -> None:
+            stop_native_playout = options.native_video and not self._exiting
             self._exiting = True
+            if stop_native_playout:
+                self._stop_native_playout()
             self._cancel_recovery_deadline()
             if self._live_session is not None and not isinstance(self._live_session, GPTLiveSession):
                 self._live_session.stop()

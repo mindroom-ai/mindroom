@@ -618,13 +618,16 @@ class LiveWebRTCSession(llm.DuplexSession[_LiveEvent]):
             self._speech_timer.cancel()
             self._speech_timer = None
         speech, self._speech = self._speech, None
-        if not self._closing and speech is not None:
-            self._settled_speech = (
-                speech if settle and speech.verified and self._caller_source() == speech.source else None
-            )
+        if speech is None:
+            return
+        if self._closing:
+            # Preserve received text in the normal transcript path, without speech feedback or authority.
             self._emit_transcription(speech, final=True)
-            self.emit("input_speech_stopped", llm.InputSpeechStoppedEvent(user_transcription_enabled=False))
-            self._dispatch_caller_request()
+            return
+        self._settled_speech = speech if settle and speech.verified and self._caller_source() == speech.source else None
+        self._emit_transcription(speech, final=True)
+        self.emit("input_speech_stopped", llm.InputSpeechStoppedEvent(user_transcription_enabled=False))
+        self._dispatch_caller_request()
 
     def _caller_source(self) -> tuple[str, str] | None:
         source = self._model._caller_speech_source

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import socket
 import time
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, Mock
@@ -15,6 +16,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
 
     from aiortc import MediaStreamTrack, RTCDataChannel
+    from livekit.agents.voice import SpeechHandle
     from numpy.typing import ArrayLike
 
     from mindroom.matrix_rtc.live_webrtc import LiveWebRTCSession
@@ -38,9 +40,12 @@ from livekit.agents import Agent, AgentSession, llm
 
 from mindroom.matrix_rtc import live_webrtc
 from mindroom.matrix_rtc.audio_child import _AudioChild
+from mindroom.matrix_rtc.audio_process import ProcessLiveVoiceBridge
 from mindroom.matrix_rtc.audio_protocol import encode_frame, read_frame
+from mindroom.matrix_rtc.call_manager import _live_transcript_hooks, _LogicalCallState
 from mindroom.matrix_rtc.live_voice_agent import LiveVoiceBridge, _build_live_agent, _LiveDelegationRunner
 from mindroom.matrix_rtc.live_webrtc import LiveWebRTCModel
+from mindroom.matrix_rtc.transcript import CallTranscript
 from mindroom.matrix_rtc.voice_agent import CallAgentResponse, CallVoiceAgentOptions, LiveVoiceAgentOptions
 
 pytestmark = pytest.mark.asyncio
@@ -616,6 +621,223 @@ async def test_owner_fences_native_media_before_blocked_cleanup(  # noqa: PLR091
         assert session._mic.readyState == "ended"
         if owner == "child-close":
             assert await read_frame(outgoing) == {"type": "Closed"}
+
+
+class _LocalNativeVoice(LiveVoiceBridge):
+    def _caller_speech_source(self) -> tuple[str, str]:
+        return "caller", "mic"
+
+
+@pytest.mark.parametrize("pinned", [False, True], ids=["public", "pinned"])
+async def test_close_records_pending_input_once_through_ipc(  # noqa: PLR0915 - one synthetic call across both IPC ends.
+    provider: _Provider,
+    monkeypatch: pytest.MonkeyPatch,
+    pinned: bool,
+) -> None:
+    """The same final SDK item reaches the parent privacy hook, without settling a caller request."""
+    provider.confirm_close = False
+
+    async def headless_start(
+        self: LiveVoiceBridge,
+        session: AgentSession,
+        agent: Agent,
+        options: CallVoiceAgentOptions,
+    ) -> None:
+        self._session = session
+        self._register_session_listeners(session, options)
+        await session.start(agent, record=False)
+
+    monkeypatch.setattr(_LocalNativeVoice, "_start_session", headless_start)
+    voice = _LocalNativeVoice(local_identity="agent", e2ee_enabled=False)
+    voice._room = Mock(spec=rtc.Room, disconnect=AsyncMock())
+    child_sock, parent_sock = socket.socketpair()
+    reader, writer = await asyncio.open_unix_connection(sock=child_sock)
+    child = _AudioChild(reader, writer, bridge_factory=lambda *_args: voice)
+
+    async def serve() -> int:
+        try:
+            await child.serve()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+        return 0
+
+    serving = asyncio.create_task(serve())
+
+    async def wait_for_child() -> int:
+        return await serving
+
+    process = Mock(wait=AsyncMock(side_effect=wait_for_child))
+    parent = ProcessLiveVoiceBridge(
+        local_identity="agent",
+        e2ee_enabled=False,
+        start_child=lambda: (parent_sock, process),
+    )
+    logical = _LogicalCallState(requester_id="caller", agent_session_id="synthetic")
+    if pinned:
+        logical.pin_screen("caller-device", native=True)
+    transcript = Mock(spec=CallTranscript)
+    record_turn, _ = _live_transcript_hooks(logical, transcript)
+    responder, usage = AsyncMock(), AsyncMock()
+    options = LiveVoiceAgentOptions(
+        get_instructions=AsyncMock(return_value="Synthetic instructions"),
+        model="gpt-live-1.2",
+        api_key="synthetic",
+        voice="marin",
+        native_video=True,
+        respond=responder,
+        on_conversation_turn=record_turn,
+        record_usage=usage,
+    )
+    async with asyncio.timeout(9):
+        starting = asyncio.create_task(parent.start_agent(options))
+        try:
+            await provider.opened.wait()
+            provider.send("session.started", session={"id": _ID})
+            await starting
+            native = voice._native_session
+            assert native is not None
+            interim: asyncio.Queue[llm.InputTranscriptionCompleted] = asyncio.Queue()
+            sdk_items: list[llm.ChatMessage] = []
+            stopped, delegated = Mock(), Mock()
+            native.on("input_audio_transcription_completed", interim.put_nowait)
+            native.on("input_speech_stopped", stopped)
+            native.on("caller_delegation", delegated)
+            voice._session.on("conversation_item_added", lambda event: sdk_items.append(event.item))
+            provider.send("session.input_transcript.delta", delta="Check the clock.", start_ms=50, end_ms=100)
+            pending = await interim.get()
+            assert not pending.is_final
+            await _quiet_hint(provider, "unsettled", offset_ms=100)
+            parent.begin_close()
+            assert (await provider.commands.get())["type"] == "session.close"
+            provider.send("session.input_transcript.delta", delta=" Late.", start_ms=110, end_ms=200)
+            provider.send("session.closed", reason="close_requested", usage={"seconds": 7})
+        finally:
+            await parent.aclose()
+            await starting
+        assert not process.kill.called
+        assert len(sdk_items) == 1
+        [item] = sdk_items
+        assert (item.id, item.created_at, item.text_content) == (
+            pending.item_id,
+            pending.turn_started_at,
+            pending.transcript,
+        )
+        assert interim.qsize() == 1
+        assert interim.get_nowait().is_final
+        stopped.assert_not_called()
+        delegated.assert_not_called()
+        responder.assert_not_awaited()
+        if pinned:
+            transcript.record.assert_not_called()
+        else:
+            transcript.record.assert_called_once_with("user", pending.transcript, pending.turn_started_at)
+        [saved] = usage.await_args_list
+        assert (saved.args[0].duration_seconds, saved.args[0].finalized) == (7, True)
+
+
+@pytest.mark.parametrize("owner", ["bridge", "agent-exit"])
+async def test_native_close_interrupts_roomio_before_provider_receipt(  # noqa: PLR0915 - one downstream SDK playout from queue to receipt.
+    provider: _Provider,
+    monkeypatch: pytest.MonkeyPatch,
+    owner: str,
+) -> None:
+    """The real RoomIO drops buffered PCM and stops delivering while the peer still reports usage."""
+    provider.confirm_close = False
+    submissions: list[rtc.AudioFrame] = []
+    first_submitted, release_source, cleared = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    capture_frame, clear_queue = rtc.AudioSource.capture_frame, rtc.AudioSource.clear_queue
+
+    async def hold_first_submission(source: rtc.AudioSource, frame: rtc.AudioFrame) -> None:
+        await capture_frame(source, frame)
+        submissions.append(frame)
+        first_submitted.set()
+        await release_source.wait()
+
+    def observe_clear(source: rtc.AudioSource) -> None:
+        clear_queue(source)
+        cleared.set()
+
+    monkeypatch.setattr(rtc.AudioSource, "capture_frame", hold_first_submission)
+    monkeypatch.setattr(rtc.AudioSource, "clear_queue", observe_clear)
+    room = Mock(spec=rtc.Room, disconnect=AsyncMock())
+    room.isconnected.return_value = True
+    room.remote_participants = {
+        "caller": Mock(
+            spec=rtc.RemoteParticipant,
+            identity="caller",
+            kind=rtc.ParticipantKind.PARTICIPANT_KIND_STANDARD,
+            attributes={},
+            track_publications={},
+        ),
+    }
+    room.local_participant = Mock(
+        spec=rtc.LocalParticipant,
+        identity="agent",
+        kind=rtc.ParticipantKind.PARTICIPANT_KIND_AGENT,
+        sid="synthetic-agent",
+        attributes={},
+        track_publications={},
+    )
+    room.local_participant.publish_track = AsyncMock(return_value=Mock(spec=rtc.LocalTrackPublication))
+    voice = _LocalNativeVoice(local_identity="agent", e2ee_enabled=False)
+    voice._room = room
+    usage = AsyncMock()
+    options = LiveVoiceAgentOptions(
+        get_instructions=AsyncMock(return_value="Synthetic instructions"),
+        model="gpt-live-1.2",
+        api_key="synthetic",
+        voice="marin",
+        native_video=True,
+        respond=AsyncMock(),
+        record_usage=usage,
+    )
+    # Wait for the call to start, with no provider audio admitted until our listeners are in place.
+    async with asyncio.timeout(10):
+        starting = asyncio.create_task(voice.start_agent(options))
+        try:
+            await provider.opened.wait()
+            session: AgentSession = voice._session
+            speech: asyncio.Queue[SpeechHandle] = asyncio.Queue()
+            session.on("speech_created", lambda event: speech.put_nowait(event.speech_handle))
+            provider.send("session.started", session={"id": _ID})
+            await starting
+            output = session.output.audio
+            assert output is not None
+            handle = await speech.get()
+            await first_submitted.wait()
+            assert output.sample_rate is not None
+            rate = output.sample_rate
+            pcm = rtc.AudioFrame(_pcm(500, rate), rate, 1, rate // 50)
+            # RoomIO's forwarder cannot submit again yet, so these join its unflushed queue.
+            for _ in range(5):
+                await output.capture_frame(pcm)
+            assert not handle.done()
+            assert len(submissions) == 1
+            agent = voice._live_agent
+            assert agent is not None
+            closing = asyncio.create_task(voice.aclose() if owner == "bridge" else agent.on_exit())
+            try:
+                assert (await provider.commands.get())["type"] == "session.close"
+                assert handle.interrupted
+                await asyncio.wait_for(cleared.wait(), 1)
+                release_source.set()
+                assert (await asyncio.wait_for(output.wait_for_playout(), 1)).interrupted
+                await asyncio.wait_for(handle, 1)
+                await output.capture_frame(pcm)
+                assert len(submissions) == 1
+                assert not closing.done()
+            finally:
+                release_source.set()
+                provider.send("session.closed", reason="close_requested", usage={"seconds": 8})
+                await closing
+        finally:
+            release_source.set()
+            await voice.aclose()
+            await starting
+    assert len(submissions) == 1
+    [saved] = usage.await_args_list
+    assert (saved.args[0].duration_seconds, saved.args[0].finalized) == (8, True)
 
 
 async def test_agent_exit_before_native_attach_prevents_late_offer(provider: _Provider) -> None:
