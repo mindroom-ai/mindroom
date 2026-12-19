@@ -19,6 +19,8 @@ Open source under Apache 2.0 · Any model, local or cloud · Self-host the whole
 [![License](https://img.shields.io/github/license/mindroom-ai/mindroom)](https://github.com/mindroom-ai/mindroom/blob/main/LICENSE)
 [![Downloads](https://img.shields.io/pypi/dm/mindroom)](https://pypi.org/project/mindroom/)
 
+Supported by&ensp;<a href="https://allpurpose.com/"><picture><source media="(prefers-color-scheme: dark)" srcset="https://allpurpose.com/brand/wordmark-light.svg" /><img src="https://allpurpose.com/brand/wordmark-primary-green-xtrabold.svg" alt="All Purpose" width="144" align="top" /></picture></a>
+
 </div>
 
 https://github.com/user-attachments/assets/25e95014-53e3-413c-8258-e34632032165
