@@ -8,13 +8,14 @@ from typing import TYPE_CHECKING
 
 from mindroom.config.worker_backend import WorkerBackendError, WorkerBackendKind, worker_backend_kind
 from mindroom.logging_config import get_logger
-from mindroom.workers.backends import docker, kubernetes
+from mindroom.workers.backends import docker
 from mindroom.workers.backends._lifecycle import mark_worker_idle
 from mindroom.workers.backends.docker_config import LABEL_STORAGE_LAYOUT, LABEL_STORAGE_LAYOUT_VALUE
 from mindroom.workers.backends.kubernetes_resources import (
     ANNOTATION_TEMPLATE_HASH,
     ANNOTATION_WORKSPACE_TEMPLATE_HASH,
     LABEL_WORKER_ID,
+    standalone_resource_manager,
     with_lifecycle_transition,
 )
 
@@ -24,7 +25,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.workers.backends.kubernetes_resources import KubernetesResourceManager
 
-__all__ = ["retire_state_root_worker_mounts"]
+__all__ = ["retire_kubernetes_state_root_worker_mounts", "retire_state_root_worker_mounts"]
 
 logger = get_logger(__name__)
 
@@ -41,7 +42,7 @@ def retire_state_root_worker_mounts(runtime_paths: RuntimePaths) -> None:
     if kind is WorkerBackendKind.DOCKER:
         _remove_docker_workers_mounting_state_roots(runtime_paths)
     elif kind is WorkerBackendKind.KUBERNETES:
-        _stop_kubernetes_workers_mounting_state_roots(kubernetes.standalone_resource_manager(runtime_paths))
+        retire_kubernetes_state_root_worker_mounts(standalone_resource_manager(runtime_paths))
 
 
 def _warn_to_check_for_links(backend: WorkerBackendKind, workers: list[str]) -> None:
@@ -102,7 +103,7 @@ def _written_by_older_release(annotations: Mapping[str, str]) -> bool:
 #   tests/test_kubernetes_worker_backend.py::test_kubernetes_pod_wait_ignores_finished_pods;
 #   tests/test_legacy_state_root_mounts.py::test_unreachable_kubernetes_api_fails_retirement;
 #   tests/test_legacy_state_root_mounts.py::test_failed_retirement_fails_startup_before_anything_serves.
-def _stop_kubernetes_workers_mounting_state_roots(resources: KubernetesResourceManager) -> None:
+def retire_kubernetes_state_root_worker_mounts(resources: KubernetesResourceManager) -> None:
     """Scale to zero every worker whose pod template this release did not write, and wait for its pods to exit."""
     legacy = [
         deployment

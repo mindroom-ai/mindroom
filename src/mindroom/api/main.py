@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass
 from functools import partial
 from typing import TYPE_CHECKING, Annotated, Any, Literal
@@ -86,6 +86,7 @@ from mindroom.api.workflow_gateway import bind_workflow_engine
 from mindroom.api.workflow_gateway import router as workflow_gateway_router
 from mindroom.config.commit import ConfigCommit
 from mindroom.config.personal_agents import personal_agent_data
+from mindroom.config.worker_backend import auxiliary_scratch_selected
 from mindroom.embeddings.health_state import get_embedder_failure
 from mindroom.http_validation import validation_error_response
 from mindroom.integrations import integration_routers
@@ -332,9 +333,14 @@ def _cleanup_workers_once(
     *,
     touch_live_workers: Callable[[WorkerBackend], None],
     held_worker_keys: frozenset[str] = frozenset(),
+    auxiliary_scratch: bool = False,
 ) -> int:
     """Run one worker maintenance pass when a backend is configured; return how many idle workers it cleaned."""
-    worker_lease = lease_configured_primary_worker_manager(runtime_paths)
+    worker_lease = (
+        lease_configured_primary_worker_manager(runtime_paths, auxiliary_scratch=True)
+        if auxiliary_scratch
+        else lease_configured_primary_worker_manager(runtime_paths)
+    )
     if worker_lease is None:
         return 0
     with worker_lease as worker_manager:
@@ -364,13 +370,14 @@ async def _worker_cleanup_loop(
     *,
     touch_live_workers: Callable[[WorkerBackend], None],
     idle_poll_interval_seconds: float = 1.0,
+    auxiliary_scratch: bool = False,
 ) -> None:
     """Periodically clean idle workers using the app's current runtime paths, owning this process's cleanup meanwhile."""
     with idle_worker_cleanup_owner():
         while not stop_event.is_set():
             runtime_paths = _app_runtime_paths(api_app)
             interval_seconds = worker_cleanup_interval_seconds(runtime_paths)
-            if interval_seconds <= 0:
+            if interval_seconds <= 0 or (auxiliary_scratch and not auxiliary_scratch_selected(runtime_paths)):
                 try:
                     await asyncio.wait_for(stop_event.wait(), timeout=idle_poll_interval_seconds)
                     break
@@ -381,12 +388,21 @@ async def _worker_cleanup_loop(
                 break
             except TimeoutError:
                 try:
-                    await asyncio.to_thread(
-                        _cleanup_workers_once,
-                        _app_runtime_paths(api_app),
-                        touch_live_workers=touch_live_workers,
-                        held_worker_keys=active_computer_worker_keys(api_app) | active_tailnet_ssh_worker_keys(api_app),
-                    )
+                    if auxiliary_scratch:
+                        await asyncio.to_thread(
+                            _cleanup_workers_once,
+                            _app_runtime_paths(api_app),
+                            touch_live_workers=touch_live_workers,
+                            auxiliary_scratch=True,
+                        )
+                    else:
+                        await asyncio.to_thread(
+                            _cleanup_workers_once,
+                            _app_runtime_paths(api_app),
+                            touch_live_workers=touch_live_workers,
+                            held_worker_keys=active_computer_worker_keys(api_app)
+                            | active_tailnet_ssh_worker_keys(api_app),
+                        )
                 except Exception:
                     logger.exception("Background worker cleanup failed")
 
@@ -457,17 +473,22 @@ async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
         _worker_cleanup_loop(stop_event, _app, touch_live_workers=runtime.script_worker_keepalive),
     )
 
-    async with gateway_lifespan(_app):
-        yield
+    scratch_cleanup = asyncio.create_task(
+        _worker_cleanup_loop(stop_event, _app, touch_live_workers=lambda _: None, auxiliary_scratch=True),
+    )
 
-    app_state.connections_sessions = None
-    withdraw_computer_runtime(_app)
-    stop_event.set()
-    worker_cleanup.cancel()
-    with suppress(asyncio.CancelledError):
-        await worker_cleanup
-    close_usage_export_runner(_app)
-    await close_dictation_http_client(_app)
+    try:
+        async with gateway_lifespan(_app):
+            yield
+    finally:
+        app_state.connections_sessions = None
+        withdraw_computer_runtime(_app)
+        stop_event.set()
+        worker_cleanup.cancel()
+        scratch_cleanup.cancel()
+        await asyncio.gather(worker_cleanup, scratch_cleanup, return_exceptions=True)
+        close_usage_export_runner(_app)
+        await close_dictation_http_client(_app)
 
 
 def bind_external_trigger_runtime(

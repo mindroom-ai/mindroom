@@ -91,24 +91,24 @@ def test_duplicate_worker_manager_build_is_immediately_disposable() -> None:
     active_manager = MagicMock()
     duplicate_manager = MagicMock()
     active = workers_runtime_module._WorkerManagerEntry(active_manager, signature)
-    previous_active = workers_runtime_module._PRIMARY_WORKER_MANAGER_ENTRY
+    previous_active = workers_runtime_module._PRIMARY_WORKER_MANAGER_ENTRIES
     previous_retired = workers_runtime_module._RETIRED_PRIMARY_WORKER_MANAGER_ENTRIES
     previous_building = workers_runtime_module._PRIMARY_WORKER_MANAGER_BUILDING_SIGNATURES
     try:
-        workers_runtime_module._PRIMARY_WORKER_MANAGER_ENTRY = active
+        workers_runtime_module._PRIMARY_WORKER_MANAGER_ENTRIES = {False: active}
         workers_runtime_module._RETIRED_PRIMARY_WORKER_MANAGER_ENTRIES = []
-        workers_runtime_module._PRIMARY_WORKER_MANAGER_BUILDING_SIGNATURES = {signature}
+        workers_runtime_module._PRIMARY_WORKER_MANAGER_BUILDING_SIGNATURES = {(False, signature)}
 
         published = workers_runtime_module._publish_primary_worker_manager_build(
             duplicate_manager,
-            signature,
+            (False, signature),
             acquisition_epoch=workers_runtime_module._PRIMARY_WORKER_MANAGER_EPOCH,
         )
 
         assert published == (active, [duplicate_manager])
         assert workers_runtime_module._RETIRED_PRIMARY_WORKER_MANAGER_ENTRIES == []
     finally:
-        workers_runtime_module._PRIMARY_WORKER_MANAGER_ENTRY = previous_active
+        workers_runtime_module._PRIMARY_WORKER_MANAGER_ENTRIES = previous_active
         workers_runtime_module._RETIRED_PRIMARY_WORKER_MANAGER_ENTRIES = previous_retired
         workers_runtime_module._PRIMARY_WORKER_MANAGER_BUILDING_SIGNATURES = previous_building
 
@@ -442,3 +442,54 @@ def test_primary_worker_manager_identity_ignores_the_applied_config(
     assert managers[0] is managers[1]
     assert identities[0] == identities[1] is not None
     assert launches[0] != launches[1]
+
+
+@pytest.mark.usefixtures("_fresh_primary_worker_manager")
+def test_auxiliary_scratch_leases_do_not_replace_docker(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Both managers stay cached, and shutdown waits for each outstanding lease."""
+    paths = replace(
+        _runtime_paths(tmp_path),
+        process_env={
+            "MINDROOM_WORKER_BACKEND": "docker",
+            "MINDROOM_SANDBOX_PROXY_TOKEN": "test-docker",
+            "MINDROOM_SCRATCH_WORKER_BACKEND": "kubernetes",
+            "MINDROOM_SCRATCH_WORKER_AUTH_TOKEN": "test-scratch",
+            "MINDROOM_KUBERNETES_SCRATCH_WORKER_URL_TEMPLATE": "https://{worker}.scratch.example.org",
+        },
+    )
+    docker, scratch = MagicMock(), MagicMock()
+    _configure_once(monkeypatch, MagicMock(return_value=docker))
+    configure_scratch = MagicMock(
+        return_value=ConfiguredWorkerBackend(
+            signature=("scratch",),
+            cleanup_signature=("cluster",),
+            build=lambda _: scratch,
+        ),
+    )
+    monkeypatch.setattr(workers_runtime_module, "configure_kubernetes_worker_backend", configure_scratch)
+
+    primary_lease = workers_runtime_module.lease_configured_primary_worker_manager(paths)
+    assert primary_lease is not None
+    with primary_lease as primary:
+        lease = workers_runtime_module.lease_primary_worker_manager(
+            paths,
+            proxy_url=None,
+            proxy_token="test-docker",  # noqa: S106
+            auxiliary_scratch=True,
+        )
+        same_primary = workers_runtime_module.lease_configured_primary_worker_manager(paths)
+        assert same_primary is not None
+        with same_primary as manager:
+            assert manager is primary is docker
+        assert lease.manager is scratch
+        assert configure_scratch.call_args.kwargs["auth_token"] == "test-scratch"  # noqa: S105
+        workers_runtime_module.begin_primary_worker_manager_shutdown()
+        workers_runtime_module.shutdown_primary_worker_manager(timeout_seconds=0)
+        docker.shutdown.assert_not_called()
+        scratch.shutdown.assert_not_called()
+        lease.release()
+        scratch.shutdown.assert_called_once()
+    docker.shutdown.assert_called_once()

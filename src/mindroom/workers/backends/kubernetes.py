@@ -87,7 +87,6 @@ if TYPE_CHECKING:
 __all__ = [
     "check_kubernetes_workers_absent_for_storage_upgrade",
     "configure_kubernetes_worker_backend",
-    "standalone_resource_manager",
 ]
 
 _READY_WORKER_REVALIDATE_SECONDS = 300.0
@@ -153,23 +152,13 @@ class _ReadyWorkerCacheEntry:
     shared_directory_mounts: tuple[SharedDirectoryMount, ...]
 
 
-def standalone_resource_manager(runtime_paths: RuntimePaths) -> resources.KubernetesResourceManager:
-    """Build a resource manager for startup maintenance without constructing a worker backend."""
-    return resources.KubernetesResourceManager(
-        runtime_paths=runtime_paths,
-        config=KubernetesWorkerBackendConfig.from_runtime(runtime_paths),
-        auth_token=None,
-        storage_root=runtime_paths.storage_root,
-    )
-
-
 def check_kubernetes_workers_absent_for_storage_upgrade(
     runtime_paths: RuntimePaths,
     *,
     timeout_seconds: float,
 ) -> None:
     """Verify Kubernetes worker absence without constructing a worker backend."""
-    standalone_resource_manager(runtime_paths).check_workers_absent_for_storage_upgrade(
+    resources.standalone_resource_manager(runtime_paths).check_workers_absent_for_storage_upgrade(
         timeout_seconds=timeout_seconds,
     )
 
@@ -179,10 +168,29 @@ def configure_kubernetes_worker_backend(
     *,
     auth_token: str | None,
     storage_root: Path,
+    auxiliary_scratch: bool = False,
 ) -> ConfiguredWorkerBackend:
     """Read the Kubernetes backend's settings once: the manager they identify, the workers it owns, and its build."""
     config = KubernetesWorkerBackendConfig.from_runtime(runtime_paths)
     storage_root = storage_root.expanduser().resolve()
+
+    def build(current_launch: Callable[[], WorkerLaunchConfig]) -> _KubernetesWorkerBackend:
+        manager = _KubernetesWorkerBackend(
+            runtime_paths=runtime_paths,
+            config=config,
+            auth_token=auth_token,
+            storage_root=storage_root,
+            current_launch=current_launch,
+        )
+        if auxiliary_scratch:
+            # This lane is never part of Docker startup; fence legacy mounts before publishing it on first use.
+            from mindroom.workers.backends.legacy_state_root_mounts import (  # noqa: PLC0415
+                retire_kubernetes_state_root_worker_mounts,
+            )
+
+            retire_kubernetes_state_root_worker_mounts(manager._resources)
+        return manager
+
     return ConfiguredWorkerBackend(
         signature=kubernetes_backend_config_signature(
             config,
@@ -191,13 +199,7 @@ def configure_kubernetes_worker_backend(
             storage_root=storage_root,
         ),
         cleanup_signature=kubernetes_backend_cleanup_signature(config, runtime_paths, storage_root=storage_root),
-        build=lambda current_launch: _KubernetesWorkerBackend(
-            runtime_paths=runtime_paths,
-            config=config,
-            auth_token=auth_token,
-            storage_root=storage_root,
-            current_launch=current_launch,
-        ),
+        build=build,
     )
 
 

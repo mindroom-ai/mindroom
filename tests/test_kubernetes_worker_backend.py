@@ -1808,7 +1808,7 @@ def test_kubernetes_state_root_retirement_goes_through_the_installed_client(monk
         "spec": {"replicas": 1, "selector": {}, "template": {}},
     }
     with _installed_kubernetes_client(backend, {f"{_DEPLOYMENTS_PATH}/mindroom-worker-old": old_worker}) as server:
-        legacy_state_root_mounts._stop_kubernetes_workers_mounting_state_roots(backend._resources)
+        legacy_state_root_mounts.retire_kubernetes_state_root_worker_mounts(backend._resources)
 
     assert [(request.method, request.path) for request in server.sent] == [
         ("GET", _DEPLOYMENTS_PATH),
@@ -8226,7 +8226,7 @@ def test_kubernetes_startup_stops_workers_whose_template_mounts_state_roots(
         capture_logs() as logs,
         pytest.raises(WorkerBackendError, match=handles["broken"].worker_id),
     ):
-        legacy_state_root_mounts._stop_kubernetes_workers_mounting_state_roots(backend._resources)
+        legacy_state_root_mounts.retire_kubernetes_state_root_worker_mounts(backend._resources)
     inventory.assert_called_once_with(
         "chat",
         label_selector=selector,
@@ -8248,7 +8248,7 @@ def test_kubernetes_startup_stops_workers_whose_template_mounts_state_roots(
 
     # The restarted primary stops what failed and waits for every old worker's pods, including scaled-down ones.
     handles["broken"] = handles["current"]
-    legacy_state_root_mounts._stop_kubernetes_workers_mounting_state_roots(backend._resources)
+    legacy_state_root_mounts.retire_kubernetes_state_root_worker_mounts(backend._resources)
     assert len(pod_lists) == 2
     assert all(pod_lists)
 
@@ -8256,7 +8256,7 @@ def test_kubernetes_startup_stops_workers_whose_template_mounts_state_roots(
     monkeypatch.setattr(legacy_state_root_mounts, "_POD_EXIT_TIMEOUT_SECONDS", 0)
     pod_lists.clear()
     with pytest.raises(WorkerBackendError, match="did not stop"):
-        legacy_state_root_mounts._stop_kubernetes_workers_mounting_state_roots(backend._resources)
+        legacy_state_root_mounts.retire_kubernetes_state_root_worker_mounts(backend._resources)
 
 
 def _shared_directory_backend(tmp_path: Path) -> tuple[_KubernetesWorkerBackend, _FakeAppsApi, RuntimePaths]:

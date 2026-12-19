@@ -5753,7 +5753,7 @@ def test_shutdown_primary_worker_manager_resets_cached_runtime_manager() -> None
     workers_runtime_module.shutdown_primary_worker_manager(timeout_seconds=0.0)
 
     assert shutdown_calls == ["cached"]
-    assert workers_runtime_module._PRIMARY_WORKER_MANAGER_ENTRY is None
+    assert not workers_runtime_module._PRIMARY_WORKER_MANAGER_ENTRIES
     assert workers_runtime_module._RETIRED_PRIMARY_WORKER_MANAGER_ENTRIES == []
 
 
@@ -5918,7 +5918,7 @@ def test_shutdown_primary_worker_manager_keeps_leased_retired_manager_tracked_un
 
     workers_runtime_module.shutdown_primary_worker_manager(timeout_seconds=0.0)
 
-    assert workers_runtime_module._PRIMARY_WORKER_MANAGER_ENTRY is None
+    assert not workers_runtime_module._PRIMARY_WORKER_MANAGER_ENTRIES
     assert [lease._entry] == workers_runtime_module._RETIRED_PRIMARY_WORKER_MANAGER_ENTRIES
     assert manager.shutdown_calls == 0
 

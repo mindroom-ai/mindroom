@@ -3711,6 +3711,7 @@ depends_on = [
     "mindroom.api.usage_export",
     "mindroom.http_validation",
     "mindroom.api.workers",
+    "mindroom.config.worker_backend",
     "mindroom.constants",
     "mindroom.matrix.decrypt_failure",
     "mindroom.orchestration.runtime",
@@ -14056,6 +14057,7 @@ depends_on = [
     "mindroom.workers.backends._lifecycle",
     "mindroom.workers.backends.kubernetes_config",
     "mindroom.workers.backends.kubernetes_resources",
+    "mindroom.workers.backends.legacy_state_root_mounts",
     "mindroom.workers.compatibility",
     "mindroom.workers.models",
     "mindroom.workers.progress",
@@ -14189,11 +14191,10 @@ depends_on = [
     "mindroom.workers.backends._lifecycle",
     "mindroom.workers.backends.docker",
     "mindroom.workers.backends.docker_config",
-    "mindroom.workers.backends.kubernetes",
     "mindroom.workers.backends.kubernetes_resources",
     "mindroom.logging_config",
 ]
-visibility = ["mindroom.orchestration.storage_preparation"]
+visibility = ["mindroom.orchestration.storage_preparation", "mindroom.workers.backends.kubernetes"]
 
 [[modules]]
 path = "mindroom.workers.backend_kinds"
