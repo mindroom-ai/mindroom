@@ -856,18 +856,28 @@ class KubernetesResourceManager:
                 return None
             raise
 
-    def adopt_legacy_workspace_sources(self, deployment: _KubernetesLiveDeployment) -> None:
-        """Fingerprint an ordinary user Deployment's applied workspace sources before preparing any missing ones."""
-        # LEGACY_COMPAT: Adopt a user Deployment without a mount-source fingerprint.
-        # Legacy format: Deployment metadata has template hashes but no separate workspace-source fingerprint.
-        # Last legacy release: Unstamped Deployments were written through at least v2026.12.561; replacement unreleased.
-        # Handling: Fingerprint live template mounts before preparation, even when the requested template differs.
-        # Coverage: tests/test_user_worker_workspace_mounts.py::test_kubernetes_manager_adopts_a_legacy_user_deployment.
-        annotations = deployment.metadata.annotations or {}
-        if _ANNOTATION_WORKSPACE_SOURCES_HASH in annotations or _ANNOTATION_SANDBOX in annotations:
+    def baseline_legacy_workspace_sources(self, snapshot: KubernetesDeployment, *, request_timeout: float) -> None:
+        """Record the applied workspace sources of a running, unstamped user Deployment."""
+        annotations = snapshot.metadata.annotations or {}
+        if (
+            not snapshot.spec.replicas
+            or snapshot.metadata.deletion_timestamp is not None
+            or (snapshot.metadata.labels or {}).get(SCRATCH_WORKER_LABEL) == "true"
+            or _ANNOTATION_WORKSPACE_SOURCES_HASH in annotations
+            or _ANNOTATION_SANDBOX in annotations
+        ):
             return
         scope_key = parse_state_scope_worker_key_annotation(annotations) or annotations.get(ANNOTATION_WORKER_KEY, "")
         if resolved_worker_key_scope(scope_key) != "user":
+            return
+        deployment = self.read_deployment(snapshot.metadata.name, request_timeout=request_timeout)
+        if (
+            deployment is None
+            or deployment.metadata.uid != snapshot.metadata.uid
+            or not deployment.spec.replicas
+            or deployment.metadata.deletion_timestamp is not None
+            or _ANNOTATION_WORKSPACE_SOURCES_HASH in (deployment.metadata.annotations or {})
+        ):
             return
         pod_spec = deployment.spec.template.spec
         if pod_spec is None:
@@ -893,6 +903,7 @@ class KubernetesResourceManager:
         self.patch_deployment_annotations(
             deployment.metadata.name,
             annotations={_ANNOTATION_WORKSPACE_SOURCES_HASH: stable_json_digest(sources)},
+            request_timeout=request_timeout,
         )
 
     def apply_service(self, worker_id: str, *, ssh: bool) -> None:
@@ -971,10 +982,21 @@ class KubernetesResourceManager:
         if existing is not None:
             existing_annotations = existing.metadata.annotations or {}
             desired_annotations = cast("dict[str, str]", desired_metadata.get("annotations", {}))
-            if recreate or _launch_drifted(
-                existing_annotations,
-                desired_annotations[ANNOTATION_TEMPLATE_HASH],
-                desired_annotations.get(_ANNOTATION_WORKSPACE_SOURCES_HASH) if sandbox is None else None,
+            sources_hash = desired_annotations.get(_ANNOTATION_WORKSPACE_SOURCES_HASH) if sandbox is None else None
+            # Startup stamps eligible live Deployments. Do not adopt an unknown live bind during provisioning.
+            unstamped_live = (
+                sources_hash is not None
+                and bool(existing.spec.replicas)
+                and _ANNOTATION_WORKSPACE_SOURCES_HASH not in existing_annotations
+            )
+            if (
+                recreate
+                or unstamped_live
+                or _launch_drifted(
+                    existing_annotations,
+                    desired_annotations[ANNOTATION_TEMPLATE_HASH],
+                    sources_hash,
+                )
             ):
                 self._recreate_deployment(worker_id, manifest, timeout_seconds=self.config.ready_timeout_seconds)
                 return True, ssh
@@ -1005,13 +1027,20 @@ class KubernetesResourceManager:
             body["spec"] = {"replicas": replicas}
         self._apps.patch_namespaced_deployment(deployment_name, self.config.namespace, body)
 
-    def patch_deployment_annotations(self, deployment_name: str, *, annotations: dict[str, str]) -> bool:
+    def patch_deployment_annotations(
+        self,
+        deployment_name: str,
+        *,
+        annotations: dict[str, str],
+        request_timeout: float | None = None,
+    ) -> bool:
         """Merge selected Deployment annotations, returning false when it disappeared."""
         try:
             self._apps.patch_namespaced_deployment(
                 deployment_name,
                 self.config.namespace,
                 {"metadata": {"annotations": annotations}},
+                _request_timeout=request_timeout,
             )
         except self.api_exception as exc:
             if exc.status == 404:

@@ -406,8 +406,6 @@ class _KubernetesWorkerBackend:
                     self._prepare_pinned_state(worker_key, state_subpath, launch, sandbox=spec.sandbox)
                 # kubelet binds read-only mirror subPaths during pod startup.
                 get_runtime_credentials_manager(self.runtime_paths).for_worker(worker_key)
-                if existing is not None and spec.sandbox is None:
-                    self._resources.adopt_legacy_workspace_sources(existing)
             # kubelet creates missing subPath sources as root, so shared workspaces exist first;
             # the cache keeps these mounts to notice a workspace that appears after planning.
             workspace_mounts = self._plan_workspace_mounts(spec, launch, create_shared=True)

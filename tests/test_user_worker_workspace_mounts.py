@@ -21,7 +21,12 @@ from mindroom.private_storage.private_instance_identity_store import private_ins
 from mindroom.requester_identity import agent_instances
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.session_storage.agent_storage import create_session_storage, probe_agent_storage
-from mindroom.tool_system.worker_routing import build_requester_execution_identity, private_instance_scope_root_path
+from mindroom.tool_system.worker_routing import (
+    build_requester_execution_identity,
+    private_instance_scope_root_path,
+    thread_worker_key,
+)
+from mindroom.workers.backends import kubernetes, legacy_state_root_mounts
 from mindroom.workers.backends._dedicated_worker_common import plan_scoped_workspace_mounts, stable_json_digest
 from mindroom.workers.backends.kubernetes_resources import (
     _ANNOTATION_WORKSPACE_SOURCES_HASH,
@@ -39,6 +44,7 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.runtime_resolution import ResolvedAgentRuntime
+    from mindroom.workers.backends.kubernetes import _KubernetesWorkerBackend
 
 _REQUESTER = "@alice:example.org"
 
@@ -193,6 +199,115 @@ def test_uncreatable_private_workspace_does_not_block_a_sibling(
     assert not child_root.exists()
 
 
+def _startup_mount_inventory(
+    paths: RuntimePaths,
+    monkeypatch: pytest.MonkeyPatch,
+    backend: _KubernetesWorkerBackend,
+) -> None:
+    startup_paths = replace(paths, process_env={**paths.process_env, "MINDROOM_WORKER_BACKEND": "kubernetes"})
+    monkeypatch.setattr(
+        kubernetes,
+        "standalone_resource_manager",
+        lambda _: backend._resources,
+    )
+    legacy_state_root_mounts.retire_state_root_worker_mounts(startup_paths)
+
+
+@pytest.mark.parametrize("restored_by", ["thread-worker", "primary"])
+def test_startup_preserves_drift_when_a_shared_source_is_restored(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    owner_backed_siblings: tuple[RuntimePaths, Config, ResolvedAgentRuntime, ResolvedAgentRuntime],
+    restored_by: str,
+) -> None:
+    """A new thread worker or first Files write must not mask drift on a surviving legacy pod."""
+    paths, config, parent, child = owner_backed_siblings
+    scope_key = parent.execution.worker_key
+    assert scope_key is not None
+    thread = WorkerSpec(thread_worker_key(scope_key, "!room:example.org", "$thread"), state_scope_worker_key=scope_key)
+    spec = WorkerSpec(scope_key) if restored_by == "thread-worker" else thread
+    old_manager, kube, core = _kubernetes_backend(runtime_paths=paths)
+    first = old_manager.ensure_worker(spec, now=10.0)
+    kube.deployments[first.worker_id].metadata.annotations.pop(_ANNOTATION_WORKSPACE_SOURCES_HASH)
+    old_manager.shutdown()
+    child.workspace.root.rename(tmp_path / "moved")
+
+    new_manager, _, _ = _kubernetes_backend(runtime_paths=paths)
+    _wire_fake_apis(new_manager, kube, core)
+    kube.read_names.clear()
+    kube.patched_bodies.clear()
+    _startup_mount_inventory(paths, monkeypatch, new_manager)
+    assert kube.read_names == [first.worker_id]
+    [(patched_id, patch_body)] = kube.patched_bodies
+    assert patched_id == first.worker_id
+    assert set(patch_body) == {"metadata"}
+    assert not child.workspace.root.exists()
+    if restored_by == "thread-worker":
+        assert new_manager.ensure_worker(thread, now=15.0).status == "ready"
+    else:
+        resolve_agent_runtime("child", config, paths, child.execution.execution_identity, create=True)
+    assert child.workspace.root.is_dir()
+
+    reapplied = new_manager.ensure_worker(spec, now=20.0)
+    assert reapplied.incarnation != first.incarnation
+    assert reapplied.startup_count == first.startup_count + 1
+    assert kube.deleted_names == [first.worker_id]
+
+
+@pytest.mark.parametrize("method", ["read_namespaced_deployment", "patch_namespaced_deployment"])
+def test_startup_workspace_baseline_fails_closed_on_kubernetes_errors(
+    monkeypatch: pytest.MonkeyPatch,
+    owner_backed_siblings: tuple[RuntimePaths, Config, ResolvedAgentRuntime, ResolvedAgentRuntime],
+    method: str,
+) -> None:
+    """An inventory that cannot fingerprint an eligible running Deployment must fail startup."""
+    paths, _, parent, _ = owner_backed_siblings
+    assert parent.execution.worker_key is not None
+    backend, kube, _ = _kubernetes_backend(runtime_paths=paths)
+    first = backend.ensure_worker(WorkerSpec(parent.execution.worker_key), now=10.0)
+    kube.deployments[first.worker_id].metadata.annotations.pop(_ANNOTATION_WORKSPACE_SOURCES_HASH)
+
+    def unavailable(*_args: object, **kwargs: object) -> None:
+        assert kwargs["_request_timeout"] == legacy_state_root_mounts._REQUEST_TIMEOUT_SECONDS
+        raise _FakeApiError(503)
+
+    monkeypatch.setattr(kube, method, unavailable)
+    with pytest.raises(_FakeApiError, match="503"):
+        _startup_mount_inventory(paths, monkeypatch, backend)
+
+
+@pytest.mark.parametrize("stopped", [False, True], ids=["unexpected-live", "stopped"])
+def test_ensure_does_not_adopt_an_unstamped_live_bind(
+    monkeypatch: pytest.MonkeyPatch,
+    owner_backed_siblings: tuple[RuntimePaths, Config, ResolvedAgentRuntime, ResolvedAgentRuntime],
+    *,
+    stopped: bool,
+) -> None:
+    """A stopped Deployment has no live bind to adopt, unlike an unexpectedly unstamped running one."""
+    paths, _, parent, _ = owner_backed_siblings
+    assert parent.execution.worker_key is not None
+    spec = WorkerSpec(parent.execution.worker_key)
+    old_manager, kube, core = _kubernetes_backend(runtime_paths=paths)
+    first = old_manager.ensure_worker(spec, now=10.0)
+    deployment = kube.deployments[first.worker_id]
+    deployment.metadata.annotations.pop(_ANNOTATION_WORKSPACE_SOURCES_HASH)
+    old_manager.shutdown()
+
+    new_manager, _, _ = _kubernetes_backend(runtime_paths=paths)
+    _wire_fake_apis(new_manager, kube, core)
+    if stopped:
+        deployment.spec.replicas = deployment.status.ready_replicas = 0
+        kube.read_names.clear()
+        kube.patched_bodies.clear()
+        _startup_mount_inventory(paths, monkeypatch, new_manager)
+        assert not kube.read_names
+        assert not kube.patched_bodies
+
+    reapplied = new_manager.ensure_worker(spec, now=20.0)
+    assert (reapplied.incarnation == first.incarnation) is stopped
+    assert kube.deleted_names == ([] if stopped else [first.worker_id])
+
+
 @pytest.mark.parametrize("source", ["unchanged", "missing", "missing-retry", "changed-root-revert"])
 def test_kubernetes_manager_adopts_a_legacy_user_deployment(
     tmp_path: Path,
@@ -222,6 +337,7 @@ def test_kubernetes_manager_adopts_a_legacy_user_deployment(
         paths.config_path.write_text(_CONFIG.replace("data/workspace", "changed/workspace"), encoding="utf-8")
     new_manager, _, _ = _kubernetes_backend(runtime_paths=paths)
     _wire_fake_apis(new_manager, kube, core)
+    _startup_mount_inventory(paths, monkeypatch, new_manager)
     if source in {"missing-retry", "changed-root-revert"}:
 
         def fail_delete(*_args: object, **_kwargs: object) -> None:
@@ -238,6 +354,11 @@ def test_kubernetes_manager_adopts_a_legacy_user_deployment(
         new_manager.shutdown()
         new_manager, _, _ = _kubernetes_backend(runtime_paths=paths)
         _wire_fake_apis(new_manager, kube, core)
+        kube.read_names.clear()
+        kube.patched_bodies.clear()
+        _startup_mount_inventory(paths, monkeypatch, new_manager)
+        assert not kube.read_names
+        assert not kube.patched_bodies
     reapplied = new_manager.ensure_worker(spec, now=20.0)
 
     assert reapplied.startup_count == first.startup_count + int(missing)
