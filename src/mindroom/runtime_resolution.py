@@ -20,9 +20,11 @@ from mindroom.constants import (
 )
 from mindroom.private_storage.private_instance_identity_store import (
     PrivateInstanceIdentityError,
+    activate_private_instance_workspace,
     ensure_private_instance_identity,
     is_recorded_private_instance,
 )
+from mindroom.private_storage.workspace_reservations import workspace_is_reserved
 from mindroom.requester_identity import is_access_checked_requester_id
 from mindroom.tool_system.worker_routing import (
     agent_scope_root_path,
@@ -187,11 +189,13 @@ def record_private_instance_owner(
     agent_name: str,
     resolved_execution: ResolvedAgentExecution,
     runtime_paths: RuntimePaths,
+    *,
+    state_only: bool = False,
 ) -> None:
     """Record who owns a private instance before the primary stores its first data there.
 
-    A scope that already holds data when its record is first written stays undiscoverable, so every primary path
-    that creates private state calls this first.
+    A preexisting scope without owner provenance stays undiscoverable.
+    For a recorded user scope, real use activates any mount-only workspace; state-only users need no workspace root.
     """
     # An identity record in primary-only tracking is never written by a runner.
     if not resolved_execution.policy.private_workspace_enabled or runs_in_sandbox_runner(runtime_paths):
@@ -201,11 +205,13 @@ def record_private_instance_owner(
     if execution_identity is None or worker_key is None or execution_identity.requester_id is None:
         msg = f"Private agent '{agent_name}' has unresolved private execution state"
         raise ValueError(msg)
-    ensure_private_instance_identity(
+    identity = ensure_private_instance_identity(
         runtime_paths.storage_root,
         worker_key=worker_key,
         requester_id=execution_identity.requester_id,
     )
+    if identity is not None:
+        activate_private_instance_workspace(runtime_paths.storage_root, identity, agent_name, state_only=state_only)
 
 
 def resolve_agent_runtime(
@@ -229,7 +235,16 @@ def resolve_agent_runtime(
         record_private_instance_owner(agent_name, resolved_execution, runtime_paths)
 
     workspace = resolved_storage.workspace(config, runtime_paths, create=create)
-    if create or workspace.root.exists():
+    storage_root = shared_storage_root(runtime_paths.storage_root)
+    if create or (
+        workspace.root.exists()
+        and not (
+            resolved_execution.policy.private_workspace_enabled
+            and resolved_execution.execution_scope == "user"
+            and not runs_in_sandbox_runner(runtime_paths)
+            and workspace_is_reserved(storage_root, resolved_storage.scope_path)
+        )
+    ):
         workspace_knowledge_root = resolve_workspace_relative_path(
             workspace.root,
             "knowledge",

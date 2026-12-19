@@ -18,17 +18,24 @@ from mindroom.path_confinement import (
     open_durable_directory_within_root,
     read_regular_file_within_root,
 )
+from mindroom.private_storage.workspace_reservations import (
+    activate_workspace,
+    directory_is_missing,
+    prepare_workspace,
+    workspace_is_reserved,
+)
 from mindroom.tool_system.worker_routing import (
     ToolExecutionIdentity,
     WorkerScope,
     agent_scope_root_path,
     private_instance_scope_root_path,
     resolve_worker_key,
+    resolved_worker_key_scope,
     shared_storage_root,
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Iterator, Sequence
 
 __all__ = [
     "PRIVATE_INSTANCE_RECORD_FILENAME",
@@ -36,12 +43,14 @@ __all__ = [
     "PrivateInstanceIdentity",
     "PrivateInstanceIdentityError",
     "PrivateInstanceListing",
+    "activate_private_instance_workspace",
     "ensure_private_instance_identity",
     "is_recorded_private_instance",
     "load_private_instance_identity",
     "load_private_instance_record_payload",
     "load_private_instance_tracking_payload",
     "parse_private_instance_identity_payload",
+    "prepare_private_user_workspaces",
     "private_instance_identity_payload",
     "private_instance_record_path",
     "private_instances_for_agent",
@@ -127,21 +136,28 @@ def scan_private_instances_for_agent(
     owner_errors: list[PrivateInstanceIdentityError | OSError] = []
     uncertain_scopes: set[Path | None] = set()
     # Workspace-only and state-only instances both count, but only tracking can identify an owner.
-    scopes: set[Path] = set()
+    scopes: dict[Path, bool] = {}  # Whether an agent root exists on the state volume.
     for namespace in (Path("private_instances"), Path("agent_state/private_instances")):
         for scope, path in _instance_scope_paths(trusted_base_path / namespace, names):
             if isinstance(path, OSError):
                 directory_errors.append(path)
                 uncertain_scopes.add(trusted_base_path / "private_instances" / scope if scope is not None else None)
             else:
-                scopes.add(path.relative_to(trusted_base_path / namespace))
-    for relative in sorted(scopes):
+                scopes[path.relative_to(trusted_base_path / namespace)] = namespace.parts[0] == "agent_state"
+    for relative, has_state in sorted(scopes.items()):
         logical_path = trusted_base_path / "private_instances" / relative
+        try:
+            if not has_state and workspace_is_reserved(trusted_base_path, logical_path.relative_to(trusted_base_path)):
+                continue
+        except OSError as exc:
+            owner_errors.append(exc)
+            uncertain_scopes.add(logical_path.parent)
+            continue
         try:
             identity = load_private_instance_identity(trusted_base_path, logical_path.parent)
             requester_id = (
                 identity.requester_id
-                if identity is not None and _worker_key_scope(identity.worker_key) == worker_scope
+                if identity is not None and resolved_worker_key_scope(identity.worker_key) == worker_scope
                 else None
             )
         except (PrivateInstanceIdentityError, OSError) as exc:
@@ -214,11 +230,6 @@ def _is_record_io_error(error: PrivateInstanceIdentityError | OSError) -> bool:
     return isinstance(error, OSError) or isinstance(error.__cause__, OSError)
 
 
-def _worker_key_scope(worker_key: str) -> str:
-    """Return the worker-scope segment of a validated ``v1:<tenant>:<scope>:...`` key."""
-    return worker_key.split(":")[2]
-
-
 def load_private_instance_tracking_payload(base: Path, scope_root: Path) -> object | None:
     """Read the primary-owned record for a scope without yet interpreting its payload."""
     record_path = private_instance_record_path(base, scope_root)
@@ -241,6 +252,58 @@ def private_instance_record_path(base: Path, scope_root: Path) -> Path:
     if scope_root.parent != base / "private_instances" or scope_root.name == "..":
         _raise_invalid_record("is outside the trusted private-instance namespace")
     return base / "tracking" / scope_root.relative_to(base) / PRIVATE_INSTANCE_RECORD_FILENAME
+
+
+def prepare_private_user_workspaces(base: Path, worker_key: str, visible_workspaces: Sequence[Path]) -> None:
+    """Prepare mount sources for an existing, exact user owner without activating new agent instances."""
+    if resolved_worker_key_scope(worker_key) != "user":
+        return
+    scope = private_instance_scope_root_path(base, worker_key)
+    relative_scope = scope.relative_to(base)
+    missing = [
+        workspace.relative_to(scope)
+        for workspace in visible_workspaces
+        if workspace.is_relative_to(scope)
+        and len(workspace.relative_to(scope).parts) >= 2
+        and directory_is_missing(base, workspace.relative_to(base))
+    ]
+    if not missing or not _scope_has_exact_owner(base, scope, worker_key):
+        return
+    with advisory_file_lock(base / "tracking" / _LOCK_FILENAME):
+        if not _scope_has_exact_owner(base, scope, worker_key):
+            return
+        for workspace in missing:
+            prepare_workspace(base, relative_scope / workspace.parts[0], relative_scope / workspace)
+
+
+def _scope_has_exact_owner(base: Path, scope: Path, worker_key: str) -> bool:
+    try:
+        identity = load_private_instance_identity(base, scope)
+    except (PrivateInstanceIdentityError, OSError):
+        # A mount request cannot repair or adopt a missing or unverifiable owner.
+        return False
+    return identity is not None and identity.worker_key == worker_key
+
+
+def activate_private_instance_workspace(
+    base: Path,
+    identity: PrivateInstanceIdentity,
+    agent_name: str,
+    *,
+    state_only: bool,
+) -> None:
+    """Activate one real primary use after the requester and worker key have been verified."""
+    if resolved_worker_key_scope(identity.worker_key) != "user":
+        return
+    base = shared_storage_root(base)
+    agent_root = private_instance_scope_root_path(base, identity.worker_key).relative_to(base) / agent_name
+    anchor = Path("agent_state") / agent_root if state_only else agent_root
+    # Check the directory first: a concurrent preparation publishes the reservation before the directory.
+    if not directory_is_missing(base, anchor) and not workspace_is_reserved(base, agent_root):
+        return
+    with advisory_file_lock(base / "tracking" / _LOCK_FILENAME):
+        # Establish the normal agent root before releasing the lock, even if activation beat preparation.
+        activate_workspace(base, agent_root, anchor)
 
 
 def ensure_private_instance_identity(
@@ -403,7 +466,7 @@ def reconstruct_private_instance_worker_key(worker_key: str, requester_id: str) 
     parts = worker_key.split(":")
     if len(parts) < 4 or parts[0] != "v1" or not parts[1]:
         _raise_invalid_record("has an invalid worker key")
-    tenant_id, scope = parts[1], _worker_key_scope(worker_key)
+    tenant_id, scope = parts[1:3]
     if scope == "user":
         worker_scope: WorkerScope = "user"
         agent_name = "private-instance"

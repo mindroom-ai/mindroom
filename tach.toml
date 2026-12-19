@@ -158,6 +158,7 @@ depends_on = [
     "mindroom.atomic_file",
     "mindroom.json_utils",
     "mindroom.path_confinement",
+    "mindroom.private_storage.workspace_reservations",
     "mindroom.session_storage.activity",
     "mindroom.tool_system.worker_routing",
     "mindroom.file_locks",
@@ -168,11 +169,17 @@ visibility = [
     "mindroom.private_storage.legacy_private_storage",
     "mindroom.memory.auto_flush",
     "mindroom.runtime_resolution",
+    "mindroom.workers.backends._dedicated_worker_common",
     "mindroom.workers.backends.kubernetes_config",
     "mindroom.requester_identity",
     "mindroom.thread_export.workspace_sync",
     "mindroom.usage.stats_storage",
 ]
+
+[[modules]]
+path = "mindroom.private_storage.workspace_reservations"
+depends_on = ["mindroom.atomic_file", "mindroom.path_confinement"]
+visibility = ["mindroom.private_storage.private_instance_identity_store", "mindroom.runtime_resolution"]
 
 [[modules]]
 path = "mindroom.dispatch_callback_outcome"
@@ -2864,6 +2871,7 @@ depends_on = [
     "mindroom.constants",
     "mindroom.config.resolution",
     "mindroom.private_storage.private_instance_identity_store",
+    "mindroom.private_storage.workspace_reservations",
     "mindroom.tool_system.worker_routing",
     "mindroom.requester_identity",
     "mindroom.workspaces",
@@ -13912,6 +13920,7 @@ depends_on = [
     "mindroom.constants",
     "mindroom.path_confinement",
     "mindroom.private_storage.alias_paths",
+    "mindroom.private_storage.private_instance_identity_store",
     "mindroom.shared_directories.store",
     "mindroom.tool_system.worker_routing",
     "mindroom.workers.backend",

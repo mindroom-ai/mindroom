@@ -173,7 +173,7 @@ def create_session_storage(
     resolved = resolve_agent_storage(agent_name, config, runtime_paths, execution_identity=execution_identity)
     settings = session_database_settings(runtime_paths, config)
     # Local owner records are also needed for workspace/worker discovery; read-only probes skip this path.
-    record_private_instance_owner(agent_name, resolved.execution, runtime_paths)
+    record_private_instance_owner(agent_name, resolved.execution, runtime_paths, state_only=True)
     identity = resolved.execution.execution_identity
     scope = SessionActivityScope(
         storage_root=runtime_paths.storage_root.expanduser().resolve(),

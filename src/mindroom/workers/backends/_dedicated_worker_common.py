@@ -11,6 +11,7 @@ from mindroom.constants import serialize_public_runtime_paths
 from mindroom.logging_config import get_logger
 from mindroom.path_confinement import open_directory_within_root
 from mindroom.private_storage.alias_paths import private_scope_alias_paths
+from mindroom.private_storage.private_instance_identity_store import prepare_private_user_workspaces
 from mindroom.runtime_env_policy import CONTROL_STATE_PATH_ENV, SANDBOX_RUNTIME_ENV_BY_KEY, SHARED_CREDENTIALS_PATH_ENV
 from mindroom.shared_directories.store import (
     load_shared_directories,
@@ -264,8 +265,8 @@ def plan_scoped_workspace_mounts(
 
     A workspace is mounted only when it is a real directory reached without links
     from the storage root, because container runtimes create missing sources as
-    root. ``create_shared`` first creates missing shared workspaces that way; private
-    workspaces appear only after the primary writes their scope's identity record.
+    root. ``create_shared`` first creates missing shared workspaces and prepares private
+    workspaces for a user scope with an exact primary owner record.
     Private mounts repeat at the verified legacy spellings of their scope.
     When ``sandbox`` is set, either no workspace or only one validated directory is mounted.
     """
@@ -285,6 +286,12 @@ def plan_scoped_workspace_mounts(
             workspaces=workspaces,
             sandbox=sandbox,
         )
+    if create_shared:
+        try:
+            prepare_private_user_workspaces(storage_root, worker_key, workspaces)
+        except OSError as exc:
+            msg = f"Could not prepare private workspace mounts for {worker_log_id(worker_key)}"
+            raise WorkerBackendError(msg) from exc
     private_root = private_instances_root_path(storage_root)
     canonical_scope = private_instance_scope_root_path(storage_root, worker_key)
     mounts: list[ScopedWorkspaceMount] = []
