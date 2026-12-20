@@ -4,14 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import gc
-import json
 import threading
 import time
 import weakref
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-import httpx2
 import numpy as np
 import pytest
 
@@ -434,78 +432,3 @@ async def test_local_embedding_does_not_need_the_shared_default_executor() -> No
         release.set()
         await blocked
         busy.shutdown()
-
-
-@pytest.mark.asyncio
-async def test_pinned_openai_embedder_preserves_prefixes_and_orders_vectors(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Only the pinned endpoint receives text, and batch positions are taken from validated indices."""
-    sent: list[dict[str, object]] = []
-
-    async def upstream(_transport: httpx2.AsyncHTTPTransport, request: httpx2.Request) -> httpx2.Response:
-        assert str(request.url) == "https://embed.example/v1/embeddings"
-        assert "authorization" not in request.headers
-        payload = json.loads(request.content)
-        sent.append(payload)
-        vectors = [{"index": 0, "embedding": [1, 0]}]
-        if isinstance(payload["input"], list):
-            vectors.insert(0, {"index": 1, "embedding": [0, 2]})
-        return httpx2.Response(200, json={"data": vectors})
-
-    monkeypatch.setattr(httpx2.AsyncHTTPTransport, "handle_async_request", upstream)
-    embedder = OpenAIEmbedder(
-        model="fixture-embedding",
-        base_url="https://embed.example/v1/",
-        query_prefix="q: ",
-        document_prefix="d: ",
-        health_recorder=capture_embedder_health_recorder(),
-        pinned_destination=True,
-    )
-    assert await embedder.aembed(["lookup"], purpose="query") == [[1, 0]]
-    assert await embedder.aembed(["one", "two"], purpose="document") == [[1, 0], [0, 2]]
-    assert [payload["input"] for payload in sent] == ["q: lookup", ["d: one", "d: two"]]
-
-
-@pytest.mark.asyncio
-async def test_pinned_openai_embedder_never_retries_or_follows_redirects(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A keyed hosted server cannot move the request to another endpoint, even with a body-preserving redirect."""
-    requests: list[httpx2.Request] = []
-
-    async def redirect(_transport: httpx2.AsyncHTTPTransport, request: httpx2.Request) -> httpx2.Response:
-        requests.append(request)
-        return httpx2.Response(307, headers={"Location": "https://other.example/embeddings"})
-
-    monkeypatch.setattr(httpx2.AsyncHTTPTransport, "handle_async_request", redirect)
-    embedder = OpenAIEmbedder(
-        model="fixture-embedding",
-        api_key="synthetic",
-        base_url="https://embed.example/v1/",
-        health_recorder=capture_embedder_health_recorder(),
-        pinned_destination=True,
-    )
-    with pytest.raises(EmbedderRequestError, match=r"HTTP 307"):
-        await embedder.aembed(["lookup"], purpose="query")
-    [sent] = requests
-    assert str(sent.url) == "https://embed.example/v1/embeddings"
-    assert sent.headers["authorization"] == "Bearer synthetic"
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("indices", [(0, 0), (1, 2), (True, 0), (0,)])
-async def test_pinned_openai_embedder_rejects_invalid_indices(
-    monkeypatch: pytest.MonkeyPatch,
-    indices: tuple[int, ...],
-) -> None:
-    """Accept no missing, duplicate, non-integer, or out-of-range input positions."""
-
-    async def reply(_transport: httpx2.AsyncHTTPTransport, _request: httpx2.Request) -> httpx2.Response:
-        return httpx2.Response(200, json={"data": [{"index": i, "embedding": [1.0]} for i in indices]})
-
-    monkeypatch.setattr(httpx2.AsyncHTTPTransport, "handle_async_request", reply)
-    embedder = OpenAIEmbedder(
-        model="fixture-embedding",
-        base_url="http://embed.example/v1/",
-        health_recorder=capture_embedder_health_recorder(),
-        pinned_destination=True,
-    )
-    with pytest.raises(EmbedderRequestError):
-        await embedder.aembed(["one", "two"], purpose="document")

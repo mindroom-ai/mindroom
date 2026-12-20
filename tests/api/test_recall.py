@@ -32,6 +32,8 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable
     from pathlib import Path
 
+    from starlette.types import Message, Receive, Scope, Send
+
 pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures("enforce_turn_authorization")]
 
 _CHAT = "https://chat.example.org"
@@ -398,6 +400,57 @@ async def test_document_concurrency_preserves_query_slot_and_cancellation_releas
         for doc in docs:
             doc.cancel()
     assert (await api.embed(signature, user=users[0], purpose="document")).status_code == 200
+
+
+async def test_http_disconnect_releases_both_query_slots(api: _Api) -> None:
+    """Superseded requests abandon the connection, not the ASGI handler task."""
+    headers = api.headers()
+    signature = (await api.status(headers=headers)).json()["signature"]
+    disconnected = asyncio.Event()
+    started = asyncio.Queue[None]()
+    cancelled = 0
+
+    async def stall(_request: httpx2.Request) -> httpx2.Response:
+        nonlocal cancelled
+        started.put_nowait(None)
+        try:
+            await asyncio.Future[None]()
+        finally:
+            cancelled += 1
+        raise AssertionError
+
+    async def disconnectable_app(scope: Scope, receive: Receive, send: Send) -> None:
+        body_read = False
+
+        async def receive_then_disconnect() -> Message:
+            nonlocal body_read
+            if body_read:
+                await disconnected.wait()
+                return {"type": "http.disconnect"}
+            message = await receive()
+            body_read = message["type"] == "http.request" and not message.get("more_body", False)
+            return message
+
+        await main.app(scope, receive_then_disconnect, send)
+
+    api.upstream = stall
+    transport = httpx.ASGITransport(app=disconnectable_app)
+    payload = {"purpose": "query", "texts": [_TEXT], "expectedSignature": signature}
+    async with (
+        httpx.AsyncClient(transport=transport, base_url="https://mindroom.example", headers=headers) as client,
+        asyncio.TaskGroup() as tasks,
+        asyncio.timeout(5),
+    ):
+        abandoned = [tasks.create_task(client.post(f"{_PREFIX}/embed", json=payload)) for _ in range(2)]
+        for _ in abandoned:
+            await started.get()
+        assert (await api.client.post(f"{_PREFIX}/embed", json=payload, headers=headers)).status_code == 429
+        disconnected.set()
+        _, pending = await asyncio.wait(abandoned, timeout=2)
+        assert not pending, "ASGI disconnect did not stop stalled provider calls"
+        assert cancelled == 2
+    api.upstream = None
+    assert (await api.client.post(f"{_PREFIX}/embed", json=payload, headers=headers)).status_code == 200
 
 
 async def test_timeout_releases_inference_slot(api: _Api, monkeypatch: pytest.MonkeyPatch) -> None:

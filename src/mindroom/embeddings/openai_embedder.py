@@ -235,7 +235,13 @@ class OpenAIEmbedder:
         base = self.base_url if self.base_url.endswith("/") else f"{self.base_url}/"
         try:
             async with (
-                httpx2.AsyncClient(trust_env=False, follow_redirects=False, timeout=25.0) as client,
+                httpx2.AsyncClient(
+                    # Honor the runtime's CA options without adopting any environment proxy routes.
+                    verify=httpx2.create_ssl_context(trust_env=True),
+                    trust_env=False,
+                    follow_redirects=False,
+                    timeout=25.0,
+                ) as client,
                 client.stream(
                     "POST",
                     f"{base}embeddings",
@@ -244,6 +250,6 @@ class OpenAIEmbedder:
                 ) as response,
             ):
                 return await _read_pinned_response(response, len(texts))
-        except (httpx2.HTTPError, ValueError):
+        except (httpx2.HTTPError, OSError, ValueError):
             detail = "embedder endpoint unavailable"
             raise EmbedderRequestError(detail) from None

@@ -181,6 +181,14 @@ async def _read_body(request: Request) -> _EmbedRequest:
     return body
 
 
+async def _expire_on_disconnect(request: Request, deadline: asyncio.Timeout) -> None:
+    """End inference early when the client hangs up after sending the body."""
+    while (await request.receive())["type"] != "http.disconnect":
+        pass
+    if not deadline.expired():
+        deadline.reschedule(asyncio.get_running_loop().time())
+
+
 def _wire_body(signature: str, dimensions: int, vectors: list[str]) -> dict[str, object]:
     return {"signature": signature, "dimensions": dimensions, "vectors": vectors}
 
@@ -261,8 +269,13 @@ async def _embed(request: Request, room_id: str | None = None) -> JSONResponse:
     try:
         with state.recall_limiter.slot(user_id, body.purpose, count):
             client = prepared.create_embedder()
-            async with asyncio.timeout(_EMBED_TIMEOUT_SECONDS):
-                vectors = await client.aembed(body.texts, purpose=body.purpose)
+            async with asyncio.timeout(_EMBED_TIMEOUT_SECONDS) as deadline:
+                watcher = asyncio.create_task(_expire_on_disconnect(request, deadline))
+                try:
+                    vectors = await client.aembed(body.texts, purpose=body.purpose)
+                finally:
+                    watcher.cancel()
+                    await asyncio.gather(watcher, return_exceptions=True)
     except TimeoutError:
         raise HTTPException(503, _UNAVAILABLE) from None
     except EmbedderRequestError as exc:

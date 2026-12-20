@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import json
+import ssl
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, Mock
 
 import httpx
+import httpx2
 import pytest
 from openai import AuthenticationError
 
@@ -16,9 +19,11 @@ from mindroom.embeddings.errors import (
 )
 from mindroom.embeddings.health_state import capture_embedder_health_recorder, get_embedder_failure
 from mindroom.embeddings.openai_embedder import OpenAIEmbedder
+from tests.test_helpers import make_test_ca_pem
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+    from pathlib import Path
 
 SECRET = "sk-rotted-litellm-key"  # noqa: S105
 EMBEDDER_AUTH_FAILED_DETAIL = "embedder authentication failed (HTTP 401)"
@@ -323,3 +328,137 @@ async def test_prefixes_mark_async_queries_and_documents() -> None:
         [f"{DOCUMENT_PREFIX}d1", f"{DOCUMENT_PREFIX}d2"],
         [f"{QUERY_PREFIX}q1", f"{QUERY_PREFIX}q2"],
     ]
+
+
+@pytest.mark.asyncio
+async def test_pinned_openai_embedder_preserves_prefixes_and_orders_vectors(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only the pinned endpoint receives text, and batch positions are taken from validated indices."""
+    sent: list[dict[str, object]] = []
+
+    async def upstream(_transport: httpx2.AsyncHTTPTransport, request: httpx2.Request) -> httpx2.Response:
+        assert str(request.url) == "https://embed.example/v1/embeddings"
+        assert "authorization" not in request.headers
+        payload = json.loads(request.content)
+        sent.append(payload)
+        vectors = [{"index": 0, "embedding": [1, 0]}]
+        if isinstance(payload["input"], list):
+            vectors.insert(0, {"index": 1, "embedding": [0, 2]})
+        return httpx2.Response(200, json={"data": vectors})
+
+    monkeypatch.setattr(httpx2.AsyncHTTPTransport, "handle_async_request", upstream)
+    embedder = OpenAIEmbedder(
+        model="fixture-embedding",
+        base_url="https://embed.example/v1/",
+        query_prefix="q: ",
+        document_prefix="d: ",
+        health_recorder=capture_embedder_health_recorder(),
+        pinned_destination=True,
+    )
+    assert await embedder.aembed(["lookup"], purpose="query") == [[1, 0]]
+    assert await embedder.aembed(["one", "two"], purpose="document") == [[1, 0], [0, 2]]
+    assert [payload["input"] for payload in sent] == ["q: lookup", ["d: one", "d: two"]]
+
+
+@pytest.mark.asyncio
+async def test_pinned_openai_embedder_never_retries_or_follows_redirects(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A keyed hosted server cannot move the request to another endpoint, even with a body-preserving redirect."""
+    requests: list[httpx2.Request] = []
+
+    async def redirect(_transport: httpx2.AsyncHTTPTransport, request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        return httpx2.Response(307, headers={"Location": "https://other.example/embeddings"})
+
+    monkeypatch.setattr(httpx2.AsyncHTTPTransport, "handle_async_request", redirect)
+    embedder = OpenAIEmbedder(
+        model="fixture-embedding",
+        api_key="synthetic",
+        base_url="https://embed.example/v1/",
+        health_recorder=capture_embedder_health_recorder(),
+        pinned_destination=True,
+    )
+    with pytest.raises(EmbedderRequestError, match=r"HTTP 307"):
+        await embedder.aembed(["lookup"], purpose="query")
+    [sent] = requests
+    assert str(sent.url) == "https://embed.example/v1/embeddings"
+    assert sent.headers["authorization"] == "Bearer synthetic"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("indices", [(0, 0), (1, 2), (True, 0), (0,)])
+async def test_pinned_openai_embedder_rejects_invalid_indices(
+    monkeypatch: pytest.MonkeyPatch,
+    indices: tuple[int, ...],
+) -> None:
+    """Accept no missing, duplicate, non-integer, or out-of-range input positions."""
+
+    async def reply(_transport: httpx2.AsyncHTTPTransport, _request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200, json={"data": [{"index": i, "embedding": [1.0]} for i in indices]})
+
+    monkeypatch.setattr(httpx2.AsyncHTTPTransport, "handle_async_request", reply)
+    embedder = OpenAIEmbedder(
+        model="fixture-embedding",
+        base_url="http://embed.example/v1/",
+        health_recorder=capture_embedder_health_recorder(),
+        pinned_destination=True,
+    )
+    with pytest.raises(EmbedderRequestError):
+        await embedder.aembed(["one", "two"], purpose="document")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ca_source", ["file", "directory"])
+async def test_pinned_openai_embedder_honors_runtime_ca_without_proxy_discovery(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    ca_source: str,
+) -> None:
+    """Pinned HTTPS honors CA configuration without adopting the environment's proxy routes."""
+    ca_pem = make_test_ca_pem()
+    cafile = tmp_path / "ca.pem"
+    cafile.write_text(ca_pem)
+    if ca_source == "file":
+        monkeypatch.setenv("SSL_CERT_FILE", str(cafile))
+    else:
+        monkeypatch.setenv("SSL_CERT_DIR", str(tmp_path))
+    create_context = Mock(wraps=ssl.create_default_context)
+    monkeypatch.setattr(ssl, "create_default_context", create_context)
+    create_client = Mock(wraps=httpx2.AsyncClient)
+    monkeypatch.setattr(httpx2, "AsyncClient", create_client)
+
+    async def upstream(_transport: httpx2.AsyncHTTPTransport, _request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200, json={"data": [{"index": 0, "embedding": [1.0]}]})
+
+    monkeypatch.setattr(httpx2.AsyncHTTPTransport, "handle_async_request", upstream)
+    embedder = OpenAIEmbedder(
+        model="fixture-embedding",
+        base_url="https://embed.example/v1/",
+        health_recorder=capture_embedder_health_recorder(),
+        pinned_destination=True,
+    )
+    assert await embedder.aembed(["lookup"], purpose="query") == [[1.0]]
+    options = create_client.call_args.kwargs
+    assert options["trust_env"] is False
+    if ca_source == "file":
+        create_context.assert_called_once_with(cafile=str(cafile))
+        assert options["verify"].get_ca_certs(binary_form=True) == [ssl.PEM_cert_to_DER_cert(ca_pem)]
+    else:
+        create_context.assert_called_once_with(capath=str(tmp_path))
+    assert options["verify"].verify_mode == ssl.CERT_REQUIRED
+    assert options["verify"].check_hostname
+
+
+@pytest.mark.asyncio
+async def test_pinned_openai_embedder_classifies_unreadable_ca_bundle(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A broken CA override fails closed without exposing the local path."""
+    monkeypatch.setenv("SSL_CERT_FILE", str(tmp_path / "missing.pem"))
+    embedder = OpenAIEmbedder(
+        model="fixture-embedding",
+        base_url="https://embed.example/v1/",
+        health_recorder=capture_embedder_health_recorder(),
+        pinned_destination=True,
+    )
+    with pytest.raises(EmbedderRequestError, match=r"^embedder endpoint unavailable$"):
+        await embedder.aembed(["lookup"], purpose="query")
