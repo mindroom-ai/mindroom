@@ -617,12 +617,8 @@ def _admit_call(
             nullable = binding.function.nullable_optional_parameters
             validate_tool_arguments(validation_parameters, arguments, nullable_optional_parameters=nullable)
     except InvalidToolArgumentsError as exc:
-        # Only the offered environment choice can be a known placement refusal at schema admission.
-        if (
-            binding.key == ToolKey("shell", WORKER_SHELL_FUNCTION)
-            and exc.constraint == ("oneOf", ("environment",))
-            and isinstance(arguments.get("environment"), str)
-        ):
+        # This canonical worker command cannot have dispatched when its arguments fail admission.
+        if binding.key == ToolKey("shell", WORKER_SHELL_FUNCTION):
             note_call_refusal()
         return _failure(binding, call_id, arguments, str(exc))
     limit = catalog.max_tool_calls_per_turn

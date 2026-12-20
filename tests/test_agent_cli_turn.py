@@ -458,6 +458,7 @@ async def test_cli_keyword_hint_preserves_job_and_output_arguments(tmp_path: Pat
             typo = await _start_call(owner, "calls", "room_info", roomd="room", raw_result=raw_result)
             failed = await owner.get_call(str(typo["call_id"]), wait=SETTLE_TIMEOUT_SECONDS, window=cli_window())
             assert failed["status"] == "failed"
+            assert failed["error_kind"] is None
             assert (
                 failed["outcome"] == 'Invalid tool arguments: Unexpected property "roomd" at $; did you mean "room_id"?'
             )

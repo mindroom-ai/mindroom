@@ -2651,7 +2651,7 @@ async def test_named_scratch_reclaims_its_quota_after_upgrade_or_rotation(
     assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS)
 
 
-def _scratch_shell(paths: RuntimePaths, *, named_workers: int = 2) -> tuple[Toolkit, Config]:
+def _scratch_shell(paths: RuntimePaths, *, named_workers: int = 2, read_only: bool = False) -> tuple[Toolkit, Config]:
     config = _CONFIG.model_copy(deep=True)
     config.agents["code"].worker_tools = []
     config.agents["code"].named_workers = named_workers
@@ -2663,7 +2663,10 @@ def _scratch_shell(paths: RuntimePaths, *, named_workers: int = 2) -> tuple[Tool
         tools=builtin_tool_registry(),
         runs_in_worker=False,
         runtime_config=config,
-        tool_config_overrides={"shell_path_prepend": "/local-only/bin"},
+        tool_config_overrides={
+            "shell_path_prepend": "/local-only/bin",
+            **({"local_sandbox": "read_only"} if read_only else {}),
+        },
         worker_target=target,
     )
     return shell, config
@@ -3263,16 +3266,24 @@ async def test_scheduled_worker_card_does_not_inherit_the_scheduling_reply_worke
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("alias", "expected_code", "diagnostic"),
-    [("missing", 125, b"environment"), ("other", 125, b"locked"), ("tools", 255, b"stream failed")],
-    ids=["unknown-alias", "conflicting-alias", "no-runner-exit"],
+    ("flags", "lane", "expected_code", "diagnostic"),
+    [
+        (("--environment", "missing"), "configured", 125, b"environment"),
+        (("--environment", "missing"), "empty", 125, b"environment"),
+        (("--environment", "other"), "configured", 125, b"locked"),
+        (("--output", "never.txt"), "read-only", 125, b"outputs"),
+        (("--environment", "tools"), "configured", 255, b"stream failed"),
+    ],
+    ids=["unknown-alias", "empty-catalog", "conflicting-alias", "read-only-output", "no-runner-exit"],
 )
-async def test_cli_stream_distinguishes_environment_refusal_from_runner_failure(
+async def test_cli_stream_distinguishes_admission_refusal_from_runner_failure(  # noqa: PLR0915 - one real CLI flow
+    scratch_paths: RuntimePaths,
     runtime_paths: RuntimePaths,
     backend: _FakeBackend,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
-    alias: str,
+    flags: tuple[str, str],
+    lane: str,
     expected_code: int,
     diagnostic: bytes,
 ) -> None:
@@ -3288,22 +3299,29 @@ async def test_cli_stream_distinguishes_environment_refusal_from_runner_failure(
     from tests.test_agent_tool_calls import _catalog  # noqa: PLC0415
     from tests.test_workers_run_stream import _serve, _Stack  # noqa: PLC0415
 
-    paths = replace(
-        runtime_paths,
-        process_env={
-            **runtime_paths.process_env,
-            "MINDROOM_KUBERNETES_WORKER_ENVIRONMENTS_JSON": json.dumps(
-                {
-                    "tools": {"image": "runner/tools@sha256:" + "a" * 64, "description": "Extra tools"},
-                    "other": {"image": "runner/other@sha256:" + "b" * 64, "description": "Other tools"},
-                },
-            ),
-        },
-    )
-    shell, _target = _worker_shell(paths)
+    paths = runtime_paths
+    if lane == "configured":
+        paths = replace(
+            runtime_paths,
+            process_env={
+                **runtime_paths.process_env,
+                "MINDROOM_KUBERNETES_WORKER_ENVIRONMENTS_JSON": json.dumps(
+                    {
+                        "tools": {"image": "runner/tools@sha256:" + "a" * 64, "description": "Extra tools"},
+                        "other": {"image": "runner/other@sha256:" + "b" * 64, "description": "Other tools"},
+                    },
+                ),
+            },
+        )
+    if lane == "read-only":
+        paths = scratch_paths
+        shell, config = _scratch_shell(paths, read_only=True)
+    else:
+        config = _CONFIG
+        shell, _target = _worker_shell(paths, config)
     worker = _offered_entrypoint(shell, "run_worker_command")
     catalog = await _catalog(tmp_path, [replace(adapt_toolkit(shell, key="shell"), name="shell")])
-    catalog.authority = _tool_context(paths)
+    catalog.authority = _tool_context(paths, config=config)
 
     async def authorize(_key: object, _args: object) -> None:
         pass
@@ -3328,7 +3346,7 @@ async def test_cli_stream_distinguishes_environment_refusal_from_runner_failure(
         assert shell_env is not None
         assert shell_env.window is not None
         stack = _Stack(url, grant.raw_token, owner, shell_env.window, registry)
-        code, stdout, stderr = await stack.run("--environment", alias, "--", "touch", "never.txt")
+        code, stdout, stderr = await stack.run(*flags, "--", "touch", "never.txt")
         assert (code, stdout) == (expected_code, b""), stderr
         assert diagnostic in stderr
 
@@ -3341,11 +3359,12 @@ async def test_cli_stream_distinguishes_environment_refusal_from_runner_failure(
     try:
         with catalog.tool_scope():
             async with execution_resources(response=True, jobs_enabled=False), response_cli_lifetime():
-                if alias == "other":
+                if flags == ("--environment", "other"):
                     await worker("w", "true", environment="tools")
-                existing_requests = len(posts)
+                before = (len(backend.specs), len(posts))
                 await owner.run_native_shell(run_cli)
-                assert len(posts) == existing_requests + (expected_code == 255)
+                expected_dispatches = int(expected_code == 255)
+                assert (len(backend.specs), len(posts)) == tuple(n + expected_dispatches for n in before)
     finally:
         await owner.close()
         primary.should_exit = True
