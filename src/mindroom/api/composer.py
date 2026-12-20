@@ -21,10 +21,10 @@ from mindroom.api.app_state import app_state
 from mindroom.api.composer_access import authorize_composer_user
 from mindroom.api.config_lifecycle import bind_current_request_snapshot
 from mindroom.budgets.monitor import budget_model
-from mindroom.budgets.pricing import is_priced_model, model_prices
+from mindroom.budgets.pricing import is_priced_model
 from mindroom.config.models import fallback_references
 from mindroom.credentials.manager import get_runtime_credentials_manager
-from mindroom.helper_usage import record_system_usage
+from mindroom.helper_usage import record_budgeted_system_usage
 from mindroom.llm.errors import PROVIDER_LOGIN_REQUIRED, ModelSafeguardRefusal, ProviderError
 from mindroom.llm.provider import RequestOverrides
 from mindroom.logging_config import get_logger
@@ -41,7 +41,6 @@ from mindroom.providers.openai.codex_auth import (
 from mindroom.providers.openai.codex_login import CODEX_LOGINS
 from mindroom.requester_identity import canonical_human_requester_id
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
-from mindroom.usage.settlement import price_run_usage
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -219,21 +218,15 @@ class _Editor:
         return budget_model(self.config, self.paths, self.monitor, self.requester_id, name, log_fallback=log_fallback)
 
     async def record_usage(self, usage: HelperUsage, started_at: datetime) -> None:
-        await record_system_usage(usage, runtime_paths=self.paths, kind="composer_edit", requester_id=self.requester_id)
-        if self.monitor is not None and self.config.budgets is not None:
-            cost, unknown, calls = price_run_usage(
-                usage.metrics,
-                usage.provider_calls,
-                model_provider=usage.provider,
-                model_id=usage.model,
-                prices=model_prices(self.config),
-                requests=usage.requests,
-            )
-            self.monitor.response_finished(
-                self.requester_id,
-                0.0 if cost is None and calls and not unknown else cost,
-                started_at,
-            )
+        await record_budgeted_system_usage(
+            usage,
+            config=self.config,
+            runtime_paths=self.paths,
+            kind="composer_edit",
+            requester_id=self.requester_id,
+            monitor=self.monitor,
+            started_at=started_at,
+        )
 
 
 async def _authorize(request: Request, user: ClientUser, room_id: str | None) -> _Editor:

@@ -7,16 +7,20 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from mindroom.budgets.pricing import model_prices
 from mindroom.constants import resolve_session_state_root
 from mindroom.history.storage import new_scope_session
 from mindroom.logging_config import get_logger
 from mindroom.session_storage.agent_storage import create_state_storage
 from mindroom.session_storage.lanes import run_session_storage_operation
+from mindroom.usage.settlement import price_run_usage
 from mindroom.usage.storage import SYSTEM_USAGE_OWNER, SYSTEM_USAGE_STORAGE_NAME
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
+    from datetime import datetime
 
+    from mindroom.budgets.monitor import BudgetMonitor
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.history.session_context import ScopeSessionContext
@@ -31,6 +35,7 @@ __all__ = [
     "get_helper_usage_owner",
     "helper_usage_context",
     "helper_usage_owner_context",
+    "record_budgeted_system_usage",
     "record_helper_usage",
     "record_system_usage",
 ]
@@ -125,3 +130,27 @@ async def record_system_usage(
         await record_helper_usage(usage, owner=owner, kind=kind, requester_id=requester_id)
     except Exception as exc:
         logger.warning("system_usage_recording_failed", kind=kind, error_type=type(exc).__name__)
+
+
+async def record_budgeted_system_usage(
+    usage: HelperUsage,
+    *,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    kind: IndependentUsageKind,
+    requester_id: str | None,
+    monitor: BudgetMonitor | None,
+    started_at: datetime,
+) -> None:
+    """Persist independent usage and charge the live budget without attributing it to a reply."""
+    await record_system_usage(usage, runtime_paths=runtime_paths, kind=kind, requester_id=requester_id)
+    if monitor is not None and config.budgets is not None:
+        cost, unknown, calls = price_run_usage(
+            usage.metrics,
+            usage.provider_calls,
+            model_provider=usage.provider,
+            model_id=usage.model,
+            prices=model_prices(config),
+            requests=usage.requests,
+        )
+        monitor.response_finished(requester_id, 0.0 if cost is None and calls and not unknown else cost, started_at)

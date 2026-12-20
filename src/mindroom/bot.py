@@ -1782,6 +1782,8 @@ class AgentBot:
         event = admission.event
         if event is None:
             return
+        if facts.semantic_event_new and timeline_provenance is nio.TimelineEventProvenance.LIVE:
+            self._journal_dispatcher.note_live_admission(event.event_id, event.kind)
         if (
             event.kind is EventKind.ROOM_LIFECYCLE
             and timeline_provenance is None

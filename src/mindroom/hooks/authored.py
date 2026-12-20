@@ -5,13 +5,14 @@ from __future__ import annotations
 import asyncio
 import time
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 from mindroom.agent_loop.helper import complete_prompt_with_failed_usage
 from mindroom.ai_policy import entity_ai_policy_scope, is_model_allowed
 from mindroom.dispatch_recovery_context import turn_dispatch_recovery_active
 from mindroom.dispatch_source import MESSAGE_SOURCE_KIND
-from mindroom.helper_usage import record_system_usage
+from mindroom.helper_usage import record_budgeted_system_usage
 from mindroom.hooks.authored_types import AuthoredReply, AuthoredTurn, IsolatedCompletionError
 from mindroom.hooks.context import AuthoredTurnContext
 from mindroom.hooks.execution import emit_authored_turn
@@ -20,7 +21,7 @@ from mindroom.matrix.agent_authored import carries_agent_authored_marker
 from mindroom.matrix.client_visible_messages import latest_visible_sources
 from mindroom.matrix.visible_body import strip_matrix_rich_reply_fallback
 from mindroom.providers.isolated import IsolatedHttpClient, isolated_model_logging
-from mindroom.providers.registry import build_isolated_model_provider, isolated_model_route
+from mindroom.providers.registry import build_isolated_model_provider, isolated_route
 from mindroom.reply_lifecycle import SpanKind
 from mindroom.reply_scope import current_span
 from mindroom.reply_turn.request import correlation_id_for_request
@@ -31,6 +32,7 @@ from mindroom.turn_origin import TurnIntent
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
 
+    from mindroom.bot_runtime_view import BotRuntimeView
     from mindroom.hooks.context import HookContextSupport
     from mindroom.llm.usage import HelperUsage
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
@@ -111,13 +113,14 @@ def _authored_text(source: ResolvedVisibleMessage, author: str) -> str | None:
 class _Access:
     request: ResponseRequest
     hooks: HookContextSupport
+    runtime: BotRuntimeView
     model_scope: ModelScope
     budget: TurnBudget
     model_name: str
     source_current: Callable[[], Awaitable[bool]]
 
     def route(self) -> IsolatedModelRoute | None:
-        live = self.hooks.runtime.config
+        live = self.runtime.config
         if self.model_scope.entity not in live.agents:
             return None
         if (
@@ -125,21 +128,34 @@ class _Access:
             != self.model_name
         ):
             return None
-        return isolated_model_route(live, self.hooks.runtime_paths, self.model_name)
+        return isolated_route(live, self.hooks.runtime_paths, self.model_name)
 
-    async def complete(self, route: IsolatedModelRoute, prompt: str, instructions: Sequence[str]) -> str:
+    async def complete(
+        self,
+        route: IsolatedModelRoute,
+        prompt: str,
+        instructions: Sequence[str],
+        authorize: Callable[[], Awaitable[bool]],
+    ) -> str:
         """Run the configured chat policy and retain only metadata, including for failed or cancelled calls."""
         usage: list[HelperUsage] = []
         paths = self.hooks.runtime_paths
-        config = self.hooks.runtime.config
+        runtime = self.runtime
+        config, registry = runtime.config, self.hooks.registry
+        started_at = datetime.now(UTC)
 
         async def validate() -> bool:
-            if not await self.source_current():
+            if not await self.source_current() or await authorize() is not True:
                 return False
-            live = self.hooks.runtime.config
+            task = asyncio.current_task()
+            if task is not None and task.cancelling():
+                raise asyncio.CancelledError
+            live = runtime.config
             with entity_ai_policy_scope(live, self.hooks.agent_name):
                 return (
                     live is config
+                    and self.hooks.registry is registry
+                    and runtime.accepting_work
                     and self.route() == route
                     and is_model_allowed(
                         live.ai_policy,
@@ -168,14 +184,28 @@ class _Access:
             pass
         finally:
             for entry in usage:
-                await record_system_usage(
+                await record_budgeted_system_usage(
                     entry,
+                    config=config,
                     runtime_paths=paths,
                     kind="authored_completion",
                     requester_id=self.request.user_id,
+                    monitor=self.budget.monitor,
+                    started_at=started_at,
                 )
         msg = "Isolated completion refused or unavailable."
         raise IsolatedCompletionError(msg)
+
+
+async def _read_unedited_source(locked: LockedTurns, room_id: str, event_id: str) -> ResolvedVisibleMessage | None:
+    """Verify the visible original against the live replacement relations, not a cached transcript."""
+    async with asyncio.timeout(10):
+        sources = await latest_visible_sources(locked.deps.runtime.client, room_id, (event_id,), ())
+        source = sources.get(event_id)
+        if source is None or source.latest_event_id != event_id:
+            return None
+        hydrator = locked.deps.resolver.deps.conversation_reader.hydrator
+        return source if await hydrator.source_is_unedited(room_id, source) else None
 
 
 async def offer_authored_turn(
@@ -185,7 +215,6 @@ async def offer_authored_turn(
     *,
     model_scope: ModelScope,
     budget: TurnBudget,
-    model_name: str,
     participation: ParticipationGate | None,
 ) -> AuthoredAdmission | None:
     """Prove one fresh source and invoke only the hooks that can run for this admitted agent."""
@@ -221,9 +250,7 @@ async def offer_authored_turn(
             or await locked.deps.replies.store.deleted_event_ids(request.room_id, (event_id,))
         ):
             return None
-        # Never take a cached history entry as proof that a revision is still current.
-        sources = await latest_visible_sources(runtime.client, request.room_id, (event_id,), ())
-        return sources.get(event_id)
+        return await _read_unedited_source(locked, request.room_id, event_id)
 
     try:
         source = await read_source()
@@ -258,7 +285,8 @@ async def offer_authored_turn(
             # Optional proof must not turn a transient membership or event-read failure into an answer.
             return False
 
-    access = _Access(request, hooks, model_scope, budget, model_name, current)
+    model_name = resolve_turn_model(runtime.config, hooks.runtime_paths, model_scope, budget).model_name
+    access = _Access(request, hooks, runtime, model_scope, budget, model_name, current)
     turn = AuthoredTurn(
         turn_id=request.turn_id,
         author_id=author,

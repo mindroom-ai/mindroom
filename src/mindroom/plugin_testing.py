@@ -125,6 +125,7 @@ if TYPE_CHECKING:
     from mindroom.hooks.context import HookContext
     from mindroom.matrix.conversation_reads import ConversationReader
     from mindroom.matrix.relation_lookup import RelationLookup
+    from mindroom.providers.isolated import IsolatedModelRoute
     from mindroom.tool_system.authoring import Toolkit
 
 __all__ = ["LoadedPlugin", "Room", "SentMessage", "TurnRefused", "load_plugin"]
@@ -545,6 +546,23 @@ class LoadedPlugin:
             msg = "Provide an explicit completion fake when firing turn:authored."
             raise IsolatedCompletionError(msg)
 
+        completion = fields.get("complete", unavailable)
+
+        async def complete(
+            route: IsolatedModelRoute,
+            prompt: str,
+            instructions: Sequence[str],
+            authorize: Callable[[], Awaitable[bool]],
+        ) -> str:
+            try:
+                allowed = await authorize()
+            except Exception:
+                allowed = False
+            if allowed is not True:
+                msg = "Isolated completion refused or unavailable."
+                raise IsolatedCompletionError(msg)
+            return await completion(route, prompt, instructions)
+
         turn = AuthoredTurn(
             turn_id=event_id,
             author_id=sender,
@@ -559,7 +577,7 @@ class LoadedPlugin:
             thread_id=context.target.resolved_thread_id,
             _check=current,
             _route=lambda: fields.get("model_route"),
-            _complete=fields.get("complete", unavailable),
+            _complete=complete,
         )
         _, reply = await emit_authored_turn(
             context.hooks.registry,

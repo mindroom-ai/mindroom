@@ -87,6 +87,7 @@ if TYPE_CHECKING:
     from mindroom.event_journal.history_recovery import RoomHistoryRecovery
     from mindroom.event_journal.models import RefreshRequest
     from mindroom.event_journal.views import HydrationView
+    from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 
 __all__ = ["HYDRATED_PROMPT_WINDOW_MESSAGES", "ConversationHydrator", "ConversationReadError", "readable_event"]
 
@@ -1531,6 +1532,20 @@ class ConversationHydrator:
                 prompt_window_messages=self.prompt_window_messages,
             )
         return _Walk(events=tuple(events), complete=complete, unreadable=unreadable)
+
+    async def source_is_unedited(self, room_id: str, source: ResolvedVisibleMessage) -> bool:
+        """Require a complete direct replacement read without a same-sender edit or an unreadable page."""
+        relations = await self._fetch_relations(
+            room_id,
+            source.event_id,
+            window_messages=None,
+            unreadable=_UnreadableHistory(),
+            edits_only=True,
+            edit_event_type=source.event_type,
+        )
+        return relations.complete and not any(
+            event.replaces_event_id == source.event_id and event.sender == source.sender for event in relations.events
+        )
 
     async def refresh(self, request: RefreshRequest) -> int | None:
         """Refetch one logical message whose visible revision was redacted.

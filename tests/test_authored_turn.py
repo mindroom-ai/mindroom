@@ -16,7 +16,8 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 
 from mindroom.config.ai_policy import AIPolicyConfig
-from mindroom.config.models import ModelConfig
+from mindroom.config.budgets import BudgetsConfig
+from mindroom.config.models import ModelConfig, ModelPricing
 from mindroom.dispatch_recovery_context import turn_dispatch_recovery_scope
 from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND
 from mindroom.hooks.registry import HookRegistry
@@ -27,6 +28,7 @@ from mindroom.plugin_api import (
     AuthoredReply,
     IsolatedCompletionError,
     hook,
+    isolated_route,
 )
 from mindroom.providers.isolated import IsolatedHttpClient
 from mindroom.reply_turn.locked_turn import LockedTurns
@@ -41,6 +43,7 @@ from tests.support.turn_mocks import install_model_providers, patch_response_run
 from tests.test_response_payload_preparation import _preparation
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
     from pathlib import Path
 
     import httpx2
@@ -50,6 +53,19 @@ if TYPE_CHECKING:
     from mindroom.reply_turn.request import ResponseRequest
 
 
+def _human_event(event_id: str, content: dict[str, object], *, room_id: str = "!room:localhost") -> nio.RoomMessageText:
+    return nio.RoomMessageText.from_dict(
+        {
+            "type": "m.room.message",
+            "room_id": room_id,
+            "event_id": event_id,
+            "sender": "@user:localhost",
+            "origin_server_ts": time.time_ns() // 1_000_000 + 1,
+            "content": {"msgtype": "m.text", "body": "A standalone help question", **content},
+        },
+    )
+
+
 def _human_request(bot: AgentBot, **extra_content: object) -> tuple[ResponseRequest, int]:
     request = _plain_request(_target())
     envelope = request.response_envelope
@@ -57,20 +73,10 @@ def _human_request(bot: AgentBot, **extra_content: object) -> tuple[ResponseRequ
         request,
         response_envelope=replace(envelope, origin=replace(envelope.origin, _human_authored=True)),
     )
-    timestamp = time.time_ns() // 1_000_000 + 1
-    source = nio.Event.parse_event(
-        {
-            "type": "m.room.message",
-            "room_id": request.room_id,
-            "event_id": "$event",
-            "sender": "@user:localhost",
-            "origin_server_ts": timestamp,
-            "content": {"msgtype": "m.text", "body": "A standalone help question", **extra_content},
-        },
-    )
+    source = _human_event("$event", extra_content, room_id=request.room_id)
     assert bot.client is not None
     bot.client._send = AsyncMock(return_value=RawRoomEventResponse(source))
-    return request, timestamp
+    return request, source.server_timestamp
 
 
 @pytest.mark.asyncio
@@ -221,7 +227,22 @@ def _chat_stream(model: str) -> str:
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "case",
-    ["success", "error", "redirect", "changed_endpoint", "revoked", "changed_source", "policy", "reload", "cancel"],
+    [
+        "success",
+        "error",
+        "redirect",
+        "changed_endpoint",
+        "revoked",
+        "changed_source",
+        "relations_unavailable",
+        "policy",
+        "reload",
+        "cancel",
+        "plugin_revoked",
+        "plugin_error",
+        "plugin_cancel",
+        "budget",
+    ],
 )
 async def test_isolated_completion_wire(  # noqa: C901, PLR0915 - one wire flow, including dispatch-time races
     tmp_path: Path,
@@ -262,6 +283,24 @@ async def test_isolated_completion_wire(  # noqa: C901, PLR0915 - one wire flow,
     send = IsolatedHttpClient.send
     authorized = runner.locked.request_remains_authorized
     revoked = False
+    plugin_consent = True
+    edit_seen = False
+
+    async def replacements(*_args: object, **_kwargs: object) -> AsyncIterator[nio.RoomMessageText]:
+        if edit_seen:
+            if case == "relations_unavailable":
+                raise nio.RemoteProtocolError
+            yield _human_event(
+                "$edit",
+                {
+                    "body": "* Edited question",
+                    "m.new_content": {"msgtype": "m.text", "body": "Edited question"},
+                    "m.relates_to": {"rel_type": "m.replace", "event_id": "$event"},
+                },
+            )
+
+    assert bot.client is not None
+    bot.client.room_get_event_relations = replacements
 
     async def live_authorized(
         _owner: LockedTurns,
@@ -274,13 +313,15 @@ async def test_isolated_completion_wire(  # noqa: C901, PLR0915 - one wire flow,
     monkeypatch.setattr(LockedTurns, "request_remains_authorized", live_authorized)
 
     async def change_at_dispatch(client: IsolatedHttpClient, req: httpx2.Request, *, stream: bool) -> httpx2.Response:
-        nonlocal revoked
+        nonlocal revoked, plugin_consent, edit_seen
         if case == "changed_endpoint":
             config.models["default"].extra_kwargs = {"base_url": "http://127.0.0.1:1/v1"}
         if case == "revoked":
             revoked = True
-        if case == "changed_source":
-            _human_request(bot, body="Changed question")
+        if case in {"changed_source", "relations_unavailable"}:
+            edit_seen = True
+        if case in {"plugin_revoked", "plugin_error"}:
+            plugin_consent = False
         if case == "reload":
             bot.orchestrator.hook_registry_state.registry = HookRegistry.from_plugins([])
         return await send(client, req, stream=stream)
@@ -291,11 +332,29 @@ async def test_isolated_completion_wire(  # noqa: C901, PLR0915 - one wire flow,
     async def authored(ctx: AuthoredTurnContext) -> AuthoredReply:
         nonlocal active_hook, cancelled
         active_hook = asyncio.current_task()
-        route = ctx.turn.model_route()
         assert route is not None
+        assert ctx.turn.model_route() == route
         assert route.endpoint == f"{endpoint}/chat/completions"
+
+        async def authorize() -> bool:
+            if case == "plugin_cancel":
+                raise asyncio.CancelledError
+            if not plugin_consent and case == "plugin_error":
+                raise RuntimeError(sentinel)
+            return plugin_consent
+
+        if case in {"plugin_revoked", "plugin_error"}:
+            assert await authorize()
         try:
-            successes.append(await ctx.turn.complete(sentinel, route=route, instructions=("Translate this text",)))
+            completion = await ctx.turn.complete(
+                sentinel,
+                route=route,
+                authorize=authorize,
+                instructions=("Translate this text",),
+            )
+            successes.append(completion)
+            if case == "budget":
+                successes.append(await ctx.turn.complete(sentinel, route=route, authorize=authorize))
         except IsolatedCompletionError as error:
             refused.append(error)
         except asyncio.CancelledError:
@@ -313,16 +372,21 @@ async def test_isolated_completion_wire(  # noqa: C901, PLR0915 - one wire flow,
             fallbacks=["fallback"],
         )
         config.models["fallback"] = ModelConfig(provider="llama_cpp", id="other", extra_kwargs={"base_url": endpoint})
+        if case == "budget":
+            config.models["default"].pricing = ModelPricing(input=10, output=10)
+            config.budgets = BudgetsConfig(fallback_model="fallback", monthly_limit_usd=0.0001)
+            await bot.orchestrator.budgets._scan(requested=True)
         if case == "policy":
             config.ai_policy = AIPolicyConfig(default=["blocked"])
+        route = isolated_route(config, runner.deps.runtime_paths, "default")
         with patch_response_runner_module(typing_indicator=_noop_typing):
             await runner.generate_response(request)
 
-    assert successes == (["Isolated answer"] if case == "success" else [])
-    assert cancelled is (case == "cancel")
-    assert len(refused) == (case not in {"success", "cancel"})
+    assert successes == (["Isolated answer"] if case in {"success", "budget"} else [])
+    assert cancelled is (case in {"cancel", "plugin_cancel"})
+    assert len(refused) == (case not in {"success", "cancel", "plugin_cancel"})
     assert all(error.__context__ is None and sentinel not in str(error) for error in refused)
-    if case in {"success", "redirect", "error", "cancel"}:
+    if case in {"success", "redirect", "error", "cancel", "budget"}:
         [body] = received
         assert body["model"] == "fixture"
         assert "tools" not in body
@@ -378,6 +442,9 @@ async def test_openai_responses_wire_is_stateless(tmp_path: Path) -> None:
     async def authored(_ctx: AuthoredTurnContext) -> AuthoredReply:
         return AuthoredReply("Public answer")
 
+    async def authorize() -> bool:
+        return True
+
     @hook(EVENT_MESSAGE_AFTER_RESPONSE)
     async def after(ctx: AfterResponseContext) -> None:
         turn = ctx.authored_turn
@@ -385,7 +452,13 @@ async def test_openai_responses_wire_is_stateless(tmp_path: Path) -> None:
         route = turn.model_route()
         assert route is not None
         assert route.api == "responses"
-        completions.append(await turn.complete(ctx.result.response_text, route=route, instructions=("Translate",)))
+        translated = await turn.complete(
+            ctx.result.response_text,
+            route=route,
+            authorize=authorize,
+            instructions=("Translate",),
+        )
+        completions.append(translated)
 
     bot.orchestrator.hook_registry_state.registry = HookRegistry.from_plugins([_hook_plugin("aid", [authored, after])])
     app = web.Application()

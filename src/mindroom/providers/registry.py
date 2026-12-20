@@ -40,7 +40,12 @@ from mindroom.providers.extra_kwargs import reject_unsupported_extra_kwargs, set
 from mindroom.providers.gemini.settings import GeminiSettings
 from mindroom.providers.github_copilot.settings import GitHubCopilotSettings
 from mindroom.providers.identity import model_identity
-from mindroom.providers.isolated import IsolatedHttpClient, IsolatedModelRoute, isolated_route, stateless_config
+from mindroom.providers.isolated import (
+    IsolatedHttpClient,
+    IsolatedModelRoute,
+    resolve_isolated_model_route,
+    stateless_config,
+)
 from mindroom.providers.names import provider_route
 from mindroom.providers.ollama.settings import OllamaSettings
 from mindroom.providers.openai.build import ENDPOINT_VARIABLES as OPENAI_ENDPOINT_VARIABLES
@@ -95,7 +100,7 @@ __all__ = [
     "check_extra_kwargs",
     "configured_model",
     "fallback_eligibility",
-    "isolated_model_route",
+    "isolated_route",
     "model_token_counter",
     "supports_tool_free_requests",
 ]
@@ -259,10 +264,12 @@ def _policy_guard_stage(
     return stream_in_scope
 
 
-def isolated_model_route(config: Config, paths: RuntimePaths, model_name: str) -> IsolatedModelRoute | None:
-    """Describe a supported one-shot route without loading authentication."""
+def isolated_route(config: Config, runtime_paths: RuntimePaths, model_name: str) -> IsolatedModelRoute | None:
+    """Describe a supported one-shot route without loading authentication or opening a connection."""
     model = config.models.get(model_name)
-    return isolated_route(model_name, apply_reasoning_level(model), paths) if model is not None else None
+    if model is None:
+        return None
+    return resolve_isolated_model_route(model_name, apply_reasoning_level(model), runtime_paths)
 
 
 def build_isolated_model_provider(
@@ -273,7 +280,7 @@ def build_isolated_model_provider(
 ) -> ModelProvider:
     """Build an isolated adapter with the normal chat policy and usage stage, without retries or body logging."""
     model = configured_model(config, paths, route.model_name)
-    if isolated_route(route.model_name, model, paths) != route or api_key_env_reference(model):
+    if resolve_isolated_model_route(route.model_name, model, paths) != route or api_key_env_reference(model):
         msg = "Isolated model route unavailable."
         raise ValueError(msg)
     guard = _policy_guard_stage(config, route.model_name, "chat", current_ai_policy_scope())

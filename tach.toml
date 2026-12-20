@@ -1339,6 +1339,8 @@ visibility = [
 [[modules]]
 path = "mindroom.helper_usage"
 depends_on = [
+    "mindroom.budgets.pricing",
+    "mindroom.usage.settlement",
     "mindroom.session_storage.agent_storage",
     "mindroom.constants",
     "mindroom.history.storage",
@@ -18652,7 +18654,6 @@ depends_on = [
     "mindroom.api.config_lifecycle",
     "mindroom.budgets.monitor",
     "mindroom.budgets.pricing",
-    "mindroom.usage.settlement",
     "mindroom.config.models",
     "mindroom.helper_usage",
     "mindroom.llm",
