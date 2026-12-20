@@ -20,11 +20,7 @@ from mindroom.config.models import CompactionConfig, ModelConfig
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.history.policy import resolve_history_preparation_inputs
 from mindroom.history.summarizer import SummaryModel, summarize_chunk
-from mindroom.history.summary_call import (
-    CompactionDeadline,
-    CompactionDeadlineExceededError,
-    generate_compaction_summary,
-)
+from mindroom.history.summary_call import CompactionDeadline, generate_compaction_summary
 from mindroom.history.summary_fork import compaction_fork_request
 from mindroom.llm.errors import (
     CODEX_INCLUDED_USAGE_BLOCKED,
@@ -480,14 +476,10 @@ async def test_model_deadline_does_not_restart_allowance_check(
         ]
         operation = summarize_chunk(_summarizer(provider, timeout_seconds=deadline_seconds), None, runs)
 
-    expected = (ProviderError, CompactionDeadlineExceededError) if owner == "compaction" else ProviderError
-    with pytest.raises(expected) as error:
+    with pytest.raises(ProviderError) as error:
         await operation
 
-    # Either the provider's idle bound or the operation deadline can win; both preserve the admission error.
-    blocked = error.value.__cause__ if isinstance(error.value, CompactionDeadlineExceededError) else error.value
-    assert isinstance(blocked, ProviderError)
-    assert blocked.code == CODEX_INCLUDED_USAGE_BLOCKED
+    assert error.value.code == CODEX_INCLUDED_USAGE_BLOCKED
     assert len(traffic.checks) == checks
     assert traffic.sends == []
 

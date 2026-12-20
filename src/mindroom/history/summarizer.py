@@ -444,7 +444,7 @@ async def _try_fork_summary(  # noqa: C901 - keep the fork outcome and downgrade
         )
         await _validate_summary(summary, max_summary_tokens, model, validate_final_summary)
     except Exception as exc:
-        if committed_work.is_set() or isinstance(exc, CompactionDeadlineExceededError):
+        if committed_work.is_set() or isinstance(exc, CompactionDeadlineExceededError) or _terminal_summary_error(exc):
             raise
         deadline.remaining()
         if isinstance(exc, WarmCacheUnavailableError):
@@ -453,9 +453,8 @@ async def _try_fork_summary(  # noqa: C901 - keep the fork outcome and downgrade
         if isinstance(exc, CodexIncludedUsageExhausted):
             # A separate compaction alias can list the provider that just ran the fork as a bound backup.
             state.fallbacks = tuple(fb for fb in state.fallbacks if fb.model is not fork.sizer.model)
-        if _terminal_summary_error(exc) or (
-            isinstance(exc, _FORK_ALTERNATE_ROUTE_ERRORS)
-            and (state.fork_only or not any(fb.eligible is None or fb.eligible() for fb in state.fallbacks))
+        if isinstance(exc, _FORK_ALTERNATE_ROUTE_ERRORS) and (
+            state.fork_only or not any(fb.eligible is None or fb.eligible() for fb in state.fallbacks)
         ):
             raise
         if state.fork_only:
@@ -635,11 +634,9 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
                 logger.warning("Compaction summary chunk failed", **fields, error=failure_text(exc))
                 if isinstance(exc, AIPolicyError) and candidate.eligible is not None:
                     break
-                if isinstance(exc, CompactionDeadlineExceededError):
+                if isinstance(exc, CompactionDeadlineExceededError) or _terminal_summary_error(exc):
                     raise
                 deadline.remaining()
-                if _terminal_summary_error(exc):
-                    raise
                 last_error = exc
                 decision = retry.retry_budget(
                     attempt=attempt,

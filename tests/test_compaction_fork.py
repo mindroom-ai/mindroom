@@ -60,6 +60,7 @@ from mindroom.history.warm_frames import (
 )
 from mindroom.hooks.enrichment import is_transient_context
 from mindroom.llm.errors import (
+    CODEX_INCLUDED_USAGE_BLOCKED,
     MALFORMED_TOOL_CALL,
     QUOTA_EXHAUSTED,
     TRANSPORT_TIMEOUT,
@@ -2064,6 +2065,30 @@ async def test_warm_fork_exhausting_the_operation_deadline_does_not_downgrade() 
     assert not primary.requests
     assert not fallback.requests
     assert not any("fork_fallback_reason" in entry for entry in logs)
+
+
+@pytest.mark.asyncio
+async def test_warm_fork_preserves_terminal_provider_error_at_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = 0.0
+    monkeypatch.setattr("mindroom.history.summary_call.monotonic", lambda: now)
+    blocked = ProviderError("Allowance unverified", provider="codex", code=CODEX_INCLUDED_USAGE_BLOCKED)
+
+    async def expire_and_block() -> None:
+        nonlocal now
+        now = 10.0
+        raise blocked
+
+    primary = summary_model("Unexpected cold retry", model_id=_ID.id, provider=_ID.provider)
+    fallback = summary_model("Unexpected fallback")
+    warm, summarizer, fork, runs = _fork_case([Await(expire_and_block)], primary, xml_fallback=fallback, timeout_s=10)
+
+    with pytest.raises(ProviderError) as raised:
+        await summarize_runs(summarizer, None, runs, fork=fork)
+
+    assert raised.value is blocked
+    assert len(warm.requests) == 1
+    assert not primary.requests
+    assert not fallback.requests
 
 
 @pytest.mark.asyncio

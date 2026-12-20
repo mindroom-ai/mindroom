@@ -1988,14 +1988,19 @@ def test_incomplete_checkpoint_suppresses_earlier_checkpoint_in_claude_and_respo
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("notices", [True, False])
+@pytest.mark.parametrize(
+    ("notices", "fork_spends_budget"),
+    [(True, False), (False, False), (True, True)],
+    ids=["notices", "no-notices", "expiry-during-fork-preparation"],
+)
 async def test_foreground_native_provider_failure_reports_the_error_and_falls_back(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     *,
     notices: bool,
+    fork_spends_budget: bool,
 ) -> None:
-    """A failed native call falls back whether or not the reply can show compaction notices."""
+    """A failed native call falls back only with time left, whether or not the reply shows notices."""
     wire = Wire(
         httpx.Response(
             529,
@@ -2012,16 +2017,31 @@ async def test_foreground_native_provider_failure_reports_the_error_and_falls_ba
     lifecycle = RecordingCompactionLifecycle() if notices else None
     portable = summary_model("Portable fallback.")
     install_model_providers(monkeypatch, {"default": portable})
+    if fork_spends_budget:
+        now = 0.0
+        timeout = _inputs(config).execution_plan.compaction_timeout_seconds
+
+        async def expire_during_fork(*_args: object) -> None:
+            nonlocal now
+            now = timeout
+
+        monkeypatch.setattr("mindroom.history.summary_call.monotonic", lambda: now)
+        monkeypatch.setattr("mindroom.history.runtime._build_scope_fork", expire_during_fork)
 
     prepared = await _prepare(model, config, context, lifecycle=lifecycle)
 
-    assert prepared.compaction_reply_outcome == "success"
-    assert len(wire.requests) == len(portable.requests) == 1
+    assert len(wire.requests) == 1
+    assert len(portable.requests) == int(not fork_spends_budget)
+    assert prepared.compaction_reply_outcome == ("timeout" if fork_spends_budget else "success")
     if lifecycle is not None:
+        if fork_spends_budget:
+            assert [type(event) for event in lifecycle.events] == [CompactionLifecycleStart, CompactionLifecycleFailure]
+            assert _finalize(prepared).replays_persisted_history
+        else:
+            assert completed_outcome(lifecycle).summary == "Portable fallback."
         (failure,) = [event for event in lifecycle.events if isinstance(event, CompactionLifecycleFailure)]
         assert failure.status == "failed"
         assert "compaction endpoint is overloaded" in failure.failure_reason
-        assert completed_outcome(lifecycle).summary == "Portable fallback."
 
 
 @pytest.mark.asyncio

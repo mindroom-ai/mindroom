@@ -342,7 +342,7 @@ async def _request_compaction_turn(
         if provider_done not in done:
             error = attempt_deadline.error
             _cancel_and_detach(response_task, reason="timeout")
-            raise deadline._timeout_error() from error
+            raise error if error is not None else deadline._timeout_error()
         turn = await asyncio.shield(response_task)
     except asyncio.CancelledError:
         _cancel_and_detach(response_task, reason="outer_cancellation")

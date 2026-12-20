@@ -704,19 +704,14 @@ async def prepare_scope_history(
         )
 
     required = compaction_decision.mode == "required"
-    # Portable compaction and fitted replay after its failure use canonical history and counts.
-    if required and native_history is not None and native_history.native_compaction is not None:
-        native_history = native_history.without_native_compaction()
-        request_size = await asyncio.to_thread(sizer.size, with_native_history(sized.request, native_history))
-    # After a native attempt, don't start a second notice if no time remains for portable compaction.
-    native_budget_spent = deadline is not None and deadline.expired and compaction_reply_outcome != "none"
-    if required and not native_budget_spent:
+    if required:
+        # Portable compaction and fitted replay after its failure use canonical history and counts.
+        if native_history is not None and native_history.native_compaction is not None:
+            native_history = native_history.without_native_compaction()
+            request_size = await asyncio.to_thread(sizer.size, with_native_history(sized.request, native_history))
         deadline = deadline or CompactionDeadline(execution_plan.compaction_timeout_seconds)
         if pipeline_timing is not None:
             pipeline_timing.mark("required_compaction_start")
-        # Notices show the history's share of the decision's target (trigger or limit).
-        history_budget = _history_share(compaction_decision.target_tokens, static_tokens)
-        history_tokens = max(0, request_size.tokens - static_tokens)
         fork = (
             None
             if deadline.expired
@@ -729,25 +724,29 @@ async def prepare_scope_history(
                 visible_runs,
             )
         )
-        compaction_result = await _compact_stored_scope(
-            scope_context,
-            resolved_inputs,
-            model,
-            config,
-            runtime_paths,
-            state=state,
-            history_budget=history_budget,
-            # A trigger-level pass may store a summary above its target, but never one the reply cannot replay.
-            max_summary_tokens=_history_share(execution_plan.limit_tokens, static_tokens),
-            before_tokens=history_tokens,
-            runs_before=len(visible_runs),
-            lifecycle=compaction_lifecycle,
-            fork=fork,
-            deadline=deadline,
+        # Fork preparation can spend the remaining budget after a native attempt; don't start a second notice.
+        compaction_result = (
+            _ScopeCompactionLifecycleResult(outcome=None, reply_outcome="timeout")
+            if deadline.expired and compaction_reply_outcome != "none"
+            else await _compact_stored_scope(
+                scope_context,
+                resolved_inputs,
+                model,
+                config,
+                runtime_paths,
+                state=state,
+                history_budget=_history_share(compaction_decision.target_tokens, static_tokens),
+                # A trigger-level pass may store a summary above its target, but never one the reply cannot replay.
+                max_summary_tokens=_history_share(execution_plan.limit_tokens, static_tokens),
+                before_tokens=max(0, request_size.tokens - static_tokens),
+                runs_before=len(visible_runs),
+                lifecycle=compaction_lifecycle,
+                fork=fork,
+                deadline=deadline,
+            )
         )
-        outcome = compaction_result.outcome
         compaction_reply_outcome = compaction_result.reply_outcome
-        if outcome is not None:
+        if (outcome := compaction_result.outcome) is not None:
             logger.info(
                 "Compaction completed",
                 scope=scope_context.scope.key,
@@ -763,7 +762,7 @@ async def prepare_scope_history(
         session=scope_context.session,
         resolved_inputs=resolved_inputs,
         compaction_decision=compaction_decision,
-        compaction_reply_outcome="timeout" if required and native_budget_spent else compaction_reply_outcome,
+        compaction_reply_outcome=compaction_reply_outcome,
         native_history=native_history,
         model=model,
         static_tokens=static_tokens,
