@@ -460,9 +460,13 @@ async def test_only_semantic_openai_frames_keep_the_idle_deadline_from_expiring(
         body = PacedBytes([frame] * 24 + [spec.reply().content], pause_seconds=0.04)
         return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=body)
 
-    wire = Wire(respond)
-    provider = pipeline_provider(spec.adapter(tmp_path, wire), idle_timeout_seconds=0.5)
+    wire = Wire(spec.reply(), respond)
+    adapter = spec.adapter(tmp_path, wire)
     request = ModelRequest(messages=[_user()])
+    # Build and cache the SDK client and worker thread outside the short idle limit.
+    await complete(adapter, request)
+    wire.requests.clear()
+    provider = pipeline_provider(adapter, idle_timeout_seconds=0.5)
 
     if keeps_alive:
         turn = await complete(provider, request)
