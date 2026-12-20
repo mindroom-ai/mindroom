@@ -55,6 +55,21 @@ Conversation history is separate and stays in the session; see [History & Compac
 Memories retrieved for a reply [stay in that conversation's history](configuration/history.md#history-settings), so its later replies can still see them after the memory is deleted.
 OpenClaw-compatible agents use this same backend selection.
 
+## Find Anything Embeddings
+
+Set `recall.enabled: true` to let eligible signed-in MindRoom Chat users opt into meaning search using this instance's `memory.embedder`.
+The setting is a boolean and defaults to `false`; you can enable it with `memory.backend: none`.
+This service supports the `openai` embedder with either a local or hosted OpenAI-compatible endpoint and requires an explicit model and base URL.
+Set the base URL in `memory.embedder.config.host` or `OPENAI_BASE_URL`; for a keyed endpoint set an explicit `api_key` or `credentials_service` on that embedder.
+An unavailable named credential does not fall back to another key, and other embedder providers are unavailable through this service.
+Keep `query_prefix` and `document_prefix` exactly as your model expects, including any trailing spaces.
+
+Serve the instance API over trusted HTTPS and list the Chat origin in `MINDROOM_COMPUTER_ALLOWED_ORIGINS`.
+Client-session and composer eligibility rules apply, as do the [embedding policy and tags](ai-policy.md#tagging-destinations).
+If a Chat user opts in, the configured provider receives their search text and eligible passages supplied by Chat; a hosted provider may charge or retain text.
+MindRoom does not fetch or store the client's history or search index for this feature, and it does not offer the service over Matrix HTTP.
+Set `recall.enabled: false` to stop new embedding requests without affecting text search or agent memory.
+
 ## Memory Scopes
 
 The built-in backends use these scopes:

@@ -3661,6 +3661,7 @@ depends_on = [
     "mindroom.api.dictation",
     "mindroom.api.github_requests",
     "mindroom.api.plugin_routes",
+    "mindroom.api.recall",
     "mindroom.api.reminders",
     "mindroom.api.request_body_limit",
     "mindroom.api.room_triggers",
@@ -18616,7 +18617,23 @@ depends_on = [
     "mindroom.logging_config",
     "mindroom.requester_identity",
 ]
-visibility = ["mindroom.api.composer", "mindroom.api.dictation"]
+visibility = ["mindroom.api.composer", "mindroom.api.dictation", "mindroom.api.recall"]
+
+[[modules]]
+path = "mindroom.api.recall"
+depends_on = [
+    "mindroom.ai_policy",
+    "mindroom.api.app_state",
+    "mindroom.api.client_sessions",
+    "mindroom.api.composer_access",
+    "mindroom.api.config_lifecycle",
+    "mindroom.embeddings.base",
+    "mindroom.embeddings.errors",
+    "mindroom.embeddings.factory",
+    "mindroom.origins",
+    "mindroom.runtime_env_policy",
+]
+visibility = ["mindroom.api.client_api"]
 
 [[modules]]
 path = "mindroom.api.dictation"

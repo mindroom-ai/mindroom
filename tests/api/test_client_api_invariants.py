@@ -83,6 +83,9 @@ EXPECTED_CLIENT_API_OPERATIONS = frozenset(
 )
 
 
+_RECALL_OPERATIONS = {("GET", "/api/recall/v1/status"), ("POST", "/api/recall/v1/embed")}
+
+
 def _operations(app: FastAPI) -> set[tuple[str, str]]:
     return {
         (method, route.path)
@@ -108,6 +111,10 @@ def test_exact_client_http_surface() -> None:
     assert len(routes) == len(http_routes) + 1
     direct_operations = _operations(main.app)
     assert _operations(client_app) == EXPECTED_CLIENT_API_OPERATIONS <= direct_operations
+    assert {
+        operation for operation in direct_operations if operation[1].startswith("/api/recall/")
+    } == _RECALL_OPERATIONS
+    assert _operations(client_app).isdisjoint(_RECALL_OPERATIONS)
     assert not any(path.startswith((f"{_ROOM}/files", "/api/sharing")) for _, path in direct_operations)
     assert not any(_uses_dashboard_auth(route.dependant) for route in http_routes)
     assert app_state(client_app) is app_state(main.app)
@@ -198,6 +205,8 @@ def test_matrix_http_contract_subtracts_operations_not_paths() -> None:
         ("GET", "/api/oauth"),
         ("GET", "/api/health"),
         ("GET", "/api/ready"),
+        ("GET", "/api/recall/v1/status"),
+        ("POST", "/api/recall/v1/embed"),
         ("GET", "/api/client/ping"),
         ("GET", f"/api/rooms/{ROOM}/files/status"),
         ("POST", f"/api/rooms/{ROOM}/files/entries"),
