@@ -307,10 +307,18 @@ async def compact_idle_scope(  # noqa: C901 - share completion for native checkp
     started_wall, started_mono = clock(), time.monotonic()
     timing = _idle_timing(session.updated_at, answer, started_wall)
     idle_elapsed_s, cache_age_s = timing
-    fork = await scope_fork_from_warm_frame(context, inputs, model=model, config=config, runs=runs, fork_only=True)
+    fork = await scope_fork_from_warm_frame(
+        context,
+        inputs,
+        model=model,
+        config=config,
+        runs=runs,
+        deadline=deadline,
+        fork_only=True,
+    )
+    deadline.remaining()
     if fork is None:
         return None
-    deadline.remaining()
     budget = await asyncio.to_thread(
         _idle_replay_budget,
         fork,

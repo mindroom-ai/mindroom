@@ -518,11 +518,12 @@ async def _maybe_run_on_demand_native_compaction(
     configure_native: Callable[..., NativeHistory | None],
     size_replay: Callable[..., Awaitable[_SizedScopeReplay]],
     compaction_lifecycle: CompactionLifecycle | None,
+    deadline: CompactionDeadline | None,
 ) -> tuple[list[AnyRunRecord], _SizedScopeReplay, CompactionReplyOutcome, CompactionDeadline | None]:
     """Attempt native compaction when due, keeping its deadline for any portable handoff."""
     if not client_compaction_due(sizer.model, sized.request, sized.size.tokens, sized.decision.trigger_tokens):
-        return visible_runs, sized, "none", None
-    deadline = CompactionDeadline(execution_plan.compaction_timeout_seconds)
+        return visible_runs, sized, "none", deadline
+    deadline = deadline or CompactionDeadline(execution_plan.compaction_timeout_seconds)
     attempt = await prepare_native_before_reply(
         scope_context,
         sizer,
@@ -644,6 +645,9 @@ async def prepare_scope_history(
         partial(_prepare_scope_state_for_run, session=session, execution_plan=execution_plan),
         session_id=session.session_id,
     )
+    deadline = (
+        CompactionDeadline(execution_plan.compaction_timeout_seconds) if state.force_compact_before_next_run else None
+    )
     _record_pending_idle_compaction(scope_context.storage, session, state.pending_idle_compaction, compaction_lifecycle)
     visible_runs = scope_visible_runs(session)
     configure_native = partial(
@@ -674,6 +678,7 @@ async def prepare_scope_history(
         configure_native=configure_native,
         size_replay=size_replay,
         compaction_lifecycle=compaction_lifecycle,
+        deadline=deadline,
     )
     native_history, request_size, compaction_decision = sized.native_history, sized.size, sized.decision
     _remember_scope_frame(scope_context, frame, native_history)
@@ -836,11 +841,7 @@ async def compact_scope_now(
             model=model,
         )
     )
-    fork = (
-        None
-        if deadline.expired
-        else await scope_fork_from_warm_frame(context, inputs, model=model, config=config, runs=runs)
-    )
+    fork = await scope_fork_from_warm_frame(context, inputs, model=model, config=config, runs=runs, deadline=deadline)
     await _compact_stored_scope(
         context,
         inputs,
@@ -866,6 +867,7 @@ async def scope_fork_from_warm_frame(
     model: ModelProvider,
     config: Config,
     runs: Sequence[AnyRunRecord],
+    deadline: CompactionDeadline,
     fork_only: bool = False,
 ) -> SummaryFork | None:
     """Build the same stored-history fork for manual and idle compaction when a recent frame exists."""
@@ -892,6 +894,8 @@ async def scope_fork_from_warm_frame(
                 runs,
                 inputs,
             )
+    if deadline.expired:
+        return None
     return await _build_scope_fork(
         request_sizer(model, config, plan.active_model_name),
         template,
