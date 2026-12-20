@@ -17,15 +17,21 @@ import pytest
 
 from mindroom.agent_cli.minimal_agent import minimal_turn
 from mindroom.approval.placement import approval_arguments, approval_tool_digest
+from mindroom.config.agent import AgentPrivateConfig
 from mindroom.config.worker_backend import WorkerBackendError, scratch_workers_enabled
 from mindroom.llm.messages import system_text
 from mindroom.tool_jobs.instances import background_runtime_scope
 from mindroom.tool_jobs.resources import execution_resources
 from mindroom.tool_system import sandbox_proxy
+from mindroom.tool_system.dedicated_threads import JOB_CALL_EXECUTOR
+from mindroom.tool_system.invocation import ToolCallContext, run_tool_call
 from mindroom.tool_system.runtime_context import CallOutputStream, call_progress_sink_scope, tool_runtime_context
+from mindroom.tool_system.tool_hooks import owned_sync_tool_completion
 from mindroom.tool_system.toolkits import toolkit_function
 from mindroom.workers import named
 from mindroom.workers import runtime as worker_runtime
+from mindroom.workers.command_files import publish_workspace_files
+from mindroom.workers.protocol import WorkerFileSelection
 from mindroom.workers.runtime import idle_worker_cleanup_owner, lease_primary_worker_manager
 from tests.auxiliary_shell_helpers import (  # noqa: F401 - pytest fixtures
     _shell,
@@ -404,6 +410,79 @@ async def test_managed_auxiliary_shell_quiescence(  # noqa: C901, PLR0915 - one 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("during_provisioning", [False, True], ids=["publishing", "provisioning"])
+async def test_stop_retains_an_auxiliary_command_that_requested_output(
+    paths: RuntimePaths,
+    config: Config,
+    reply: ToolRuntimeContext,
+    monkeypatch: pytest.MonkeyPatch,
+    during_provisioning: bool,
+) -> None:
+    """The completion owner keeps the primary writer; an earlier Stop still fences runner dispatch."""
+    backend = _FakeBackend()
+    route_scratch(monkeypatch, backend)
+    started, release, published = threading.Event(), threading.Event(), threading.Event()
+    never_ran = Mock()
+    posts: list[tuple[str, dict[str, object]]] = []
+    result = {"ok": True, "result": "ran", "files": {"files": [{"path": "result", "data": "b3V0"}]}}
+    monkeypatch.setattr(httpx, "Client", _recording_client_class(captured_calls=posts, responder=lambda *_: result))
+    if during_provisioning:
+        backend.hold_starts = release
+
+    def hold_publication(workspace: int, files: dict[str, bytes]) -> None:
+        started.set()
+        try:
+            assert release.wait(JOB_TEST_TIMEOUT)
+            publish_workspace_files(workspace, files)
+        finally:
+            published.set()
+
+    monkeypatch.setattr(sandbox_proxy, "publish_workspace_files", hold_publication)
+    output = reply.agent_workspace_root(create=True) / "result"
+
+    with (
+        idle_worker_cleanup_owner(auxiliary_scratch=True),
+        tool_runtime_context(reply),
+        call_progress_sink_scope(None, on_cancelled_never_ran=never_ran),
+    ):
+        function = toolkit_function(_shell(paths, config), "run_worker_command")
+        assert function is not None
+        context = ToolCallContext(run_id="run", session_id="session", user_id=reply.requester_id, reauthorize=Mock())
+
+        async def owned_call() -> None:
+            async with owned_sync_tool_completion(JOB_CALL_EXECUTOR):
+                call_result = await run_tool_call(
+                    function,
+                    {"args": "printf out > result", "worker": "build", "outputs": ["result"]},
+                    context,
+                    middleware=(),
+                )
+                assert call_result.succeeded, call_result.failure_text
+
+        async with execution_resources(response=True):
+            call = asyncio.create_task(owned_call())
+            try:
+                entered = backend.entered.acquire if during_provisioning else started.wait
+                assert await asyncio.to_thread(entered, timeout=5)
+                call.cancel()
+                assert not (await asyncio.wait({call}, timeout=0.25))[0], "owner released the blocking call"
+            finally:
+                release.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(call, JOB_TEST_TIMEOUT)
+                if started.is_set():
+                    assert await asyncio.to_thread(published.wait, JOB_TEST_TIMEOUT)
+
+    if during_provisioning:
+        never_ran.assert_called_once_with()
+        assert not posts
+        assert not output.exists()
+    else:
+        never_ran.assert_not_called()
+        assert output.read_bytes() == b"out"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("unavailable", ["auth", "cleanup", "non-interactive"])
 async def test_unavailable_auxiliary_selectors_do_not_become_local_commands(
     paths: RuntimePaths,
@@ -626,3 +705,33 @@ async def test_explicit_files_use_the_authorized_workspace_and_require_success(
     assert not (workspace / "absent").exists()
     assert not (workspace / "requested").exists()
     assert not (workspace / "unexpected").exists()
+
+
+def test_explicit_inputs_resolve_the_workspace_after_live_authorization(
+    config: Config,
+    reply: ToolRuntimeContext,
+) -> None:
+    """Input staging reads the workspace authorized now, not the reply's older private root."""
+    config.agents["code"].worker_scope = None
+    config.agents["code"].private = AgentPrivateConfig(per="user", root="before")
+    live = config.model_copy(deep=True)
+    live.agents["code"].private = AgentPrivateConfig(per="user", root="after")
+    old_root = reply.agent_workspace_root(create=True)
+    new_root = replace(reply, config=live).agent_workspace_root(create=True)
+    (old_root / "sample").write_bytes(b"old")
+    (new_root / "sample").write_bytes(b"current")
+    applied = config
+
+    def authorize() -> None:
+        nonlocal applied
+        applied = live
+
+    with tool_runtime_context(replace(reply, config_provider=lambda: applied)):
+        request, _ = sandbox_proxy._prepare_command_files(
+            WorkerFileSelection(inputs=["sample"]),
+            allow_write=False,
+            authorize=authorize,
+            cancellation=None,
+        )
+
+    assert request.inputs.decode() == {"sample": b"current"}

@@ -1065,7 +1065,8 @@ def _prepare_command_files(
         raise NamedWorkerError(msg)
     try:
         authorize()
-        root = context.agent_workspace_root(create=bool(files.outputs and not files.inputs))
+        live = replace(context, config=context.current_config)
+        root = live.agent_workspace_root(create=bool(files.outputs and not files.inputs))
         with command_workspace(root) as workspace:
             info = os.fstat(workspace)
             require_new_files(workspace, files.outputs)
@@ -1603,11 +1604,13 @@ class WorkerStandIns:
             if self._requires_sandbox:
                 report_tool_metadata(not_started=True)
                 required_placement = self._resolve_placement()
+            # Output publication can write after the runner settles, so its owner must retain the full call.
             separate_runner_completion = (
                 local_is_async
                 and self.tool_name == "shell"
                 and function_name == "run_worker_command"
                 and auxiliary_scratch_selected(self.runtime_paths)
+                and not kwargs.get("outputs")
             )
             cancellation = WorkerCallCancellation(separate_runner_completion=separate_runner_completion)
             try:
