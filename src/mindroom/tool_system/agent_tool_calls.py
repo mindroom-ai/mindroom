@@ -16,7 +16,7 @@ from dataclasses import dataclass, field, replace
 from functools import wraps
 from typing import TYPE_CHECKING, Literal
 
-from mindroom.agent_cli.shell_contract import SHELL_FUNCTION
+from mindroom.agent_cli.shell_contract import SHELL_FUNCTION, WORKER_SHELL_FUNCTION
 from mindroom.agent_loop.spec import UnstoredSession
 from mindroom.ai_policy import current_ai_policy_scope, rebind_ai_policy_scope
 from mindroom.llm.events import ReportedCall
@@ -27,6 +27,7 @@ from mindroom.tool_system.invocation import CallResult, model_tool_outcome, run_
 from mindroom.tool_system.progress import structured_result_requested
 from mindroom.tool_system.runtime_context import (
     DetachedToolRuntime,
+    note_call_refusal,
     tool_execution_scope,
 )
 from mindroom.tool_system.tool_access import (
@@ -616,6 +617,13 @@ def _admit_call(
             nullable = binding.function.nullable_optional_parameters
             validate_tool_arguments(validation_parameters, arguments, nullable_optional_parameters=nullable)
     except InvalidToolArgumentsError as exc:
+        # Only the offered environment choice can be a known placement refusal at schema admission.
+        if (
+            binding.key == ToolKey("shell", WORKER_SHELL_FUNCTION)
+            and exc.constraint == ("oneOf", ("environment",))
+            and isinstance(arguments.get("environment"), str)
+        ):
+            note_call_refusal()
         return _failure(binding, call_id, arguments, str(exc))
     limit = catalog.max_tool_calls_per_turn
     if limit is not None and catalog._call_count >= limit:

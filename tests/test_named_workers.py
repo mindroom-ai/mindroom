@@ -3262,6 +3262,97 @@ async def test_scheduled_worker_card_does_not_inherit_the_scheduling_reply_worke
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("alias", "expected_code", "diagnostic"),
+    [("missing", 125, b"environment"), ("other", 125, b"locked"), ("tools", 255, b"stream failed")],
+    ids=["unknown-alias", "conflicting-alias", "no-runner-exit"],
+)
+async def test_cli_stream_distinguishes_environment_refusal_from_runner_failure(
+    runtime_paths: RuntimePaths,
+    backend: _FakeBackend,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    alias: str,
+    expected_code: int,
+    diagnostic: bytes,
+) -> None:
+    """A streaming CLI call distinguishes invalid placement from a missing runner exit after dispatch."""
+    from fastapi import FastAPI  # noqa: PLC0415
+
+    from mindroom.agent_cli.lifetime import response_cli_lifetime  # noqa: PLC0415
+    from mindroom.agent_cli.session import CliTurnOwner, TurnToolRegistry  # noqa: PLC0415
+    from mindroom.agent_cli.shell_contract import AgentCliShellEnv, current_agent_cli_shell_env  # noqa: PLC0415
+    from mindroom.api.agent_cli import bind_agent_cli_registry, router  # noqa: PLC0415
+    from mindroom.tool_system.output_files import ToolOutputFilePolicy  # noqa: PLC0415
+    from tests.support.turn_inputs import live_turn_tools_for_test  # noqa: PLC0415
+    from tests.test_agent_tool_calls import _catalog  # noqa: PLC0415
+    from tests.test_workers_run_stream import _serve, _Stack  # noqa: PLC0415
+
+    paths = replace(
+        runtime_paths,
+        process_env={
+            **runtime_paths.process_env,
+            "MINDROOM_KUBERNETES_WORKER_ENVIRONMENTS_JSON": json.dumps(
+                {
+                    "tools": {"image": "runner/tools@sha256:" + "a" * 64, "description": "Extra tools"},
+                    "other": {"image": "runner/other@sha256:" + "b" * 64, "description": "Other tools"},
+                },
+            ),
+        },
+    )
+    shell, _target = _worker_shell(paths)
+    worker = _offered_entrypoint(shell, "run_worker_command")
+    catalog = await _catalog(tmp_path, [replace(adapt_toolkit(shell, key="shell"), name="shell")])
+    catalog.authority = _tool_context(paths)
+
+    async def authorize(_key: object, _args: object) -> None:
+        pass
+
+    owner = live_turn_tools_for_test(
+        CliTurnOwner(catalog.effective_execution_identity, _TURN, "run"),
+        catalog=catalog,
+        authorize=authorize,
+        output_file_policy=ToolOutputFilePolicy(tmp_path),
+    )
+    registry = TurnToolRegistry()
+    registry.register(owner)
+    app = FastAPI()
+    app.include_router(router)
+    bind_agent_cli_registry(app, registry)
+    primary, serving, url = await _serve(app)
+    grant = owner.issue(now_ns=time.time_ns(), expires_at_ns=time.time_ns() + 10**12)
+    owner.shell_env = AgentCliShellEnv(url, grant.raw_token)
+
+    async def run_cli() -> None:
+        shell_env = current_agent_cli_shell_env()
+        assert shell_env is not None
+        assert shell_env.window is not None
+        stack = _Stack(url, grant.raw_token, owner, shell_env.window, registry)
+        code, stdout, stderr = await stack.run("--environment", alias, "--", "touch", "never.txt")
+        assert (code, stdout) == (expected_code, b""), stderr
+        assert diagnostic in stderr
+
+    def respond(_url: str, request: dict[str, Any]) -> dict[str, object]:
+        if request["kwargs"]["args"] == "true":
+            return {"ok": True, "result": "seeded"}
+        return {"ok": False, "error": "Runner stream failed", "failure_kind": "tool"}
+
+    posts = _route_through(monkeypatch, backend, respond)
+    try:
+        with catalog.tool_scope():
+            async with execution_resources(response=True, jobs_enabled=False), response_cli_lifetime():
+                if alias == "other":
+                    await worker("w", "true", environment="tools")
+                existing_requests = len(posts)
+                await owner.run_native_shell(run_cli)
+                assert len(posts) == existing_requests + (expected_code == 255)
+    finally:
+        await owner.close()
+        primary.should_exit = True
+        await serving
+
+
+@pytest.mark.asyncio
 async def test_environment_selection_is_isolated_locked_and_approval_bound(
     runtime_paths: RuntimePaths,
     backend: _FakeBackend,

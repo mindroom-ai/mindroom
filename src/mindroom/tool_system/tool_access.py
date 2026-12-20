@@ -49,7 +49,13 @@ _PROPERTY_PREVIEW_LIMIT = 48
 class InvalidToolArgumentsError(ValueError):
     """An argument validation failure with a bounded, caller-safe message."""
 
-    def __init__(self, detail: str = "") -> None:
+    def __init__(
+        self,
+        detail: str = "",
+        *,
+        constraint: tuple[str, tuple[str | int, ...]] | None = None,
+    ) -> None:
+        self.constraint = constraint
         message = f"{_VALIDATION_MESSAGE_PREFIX}{detail}" if detail else "Invalid tool arguments"
         if len(message) > _VALIDATION_MESSAGE_LIMIT:
             message = f"{message[: _VALIDATION_MESSAGE_LIMIT - 3]}..."
@@ -247,7 +253,10 @@ def validate_tool_arguments(
     try:
         Draft202012Validator(validation_schema, registry=Registry()).validate(arguments)
     except ValidationError as exc:
-        raise InvalidToolArgumentsError(_validation_detail(exc)) from None
+        raise InvalidToolArgumentsError(
+            _validation_detail(exc),
+            constraint=(str(exc.validator), tuple(exc.absolute_path)),
+        ) from None
     except Exception as exc:  # Malformed schemas and blocked references must remain opaque to callers.
         logger.warning("tool_argument_schema_error", error_type=type(exc).__name__)
         raise InvalidToolArgumentsError from exc
