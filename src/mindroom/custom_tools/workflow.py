@@ -188,7 +188,7 @@ def main(args):
 
 Advanced workflow reference
 
-- Fresh copies from agent(task, ...) do not inherit the conversation. Supply context in task. system_prompt replaces the role; tools/skills/knowledge narrow access (require system_prompt). A saved subagents/<profile>.md provides persona options. timeout is seconds; worker/sandbox options match run_subagent. spawn(name, **agent_opts) creates a conversation; use sequential s.ask(message, *, schema=None, timeout=None). Use separate sessions for concurrent asks.
+- Fresh copies from agent(task, ...) do not inherit the conversation. Supply context in task. system_prompt replaces the role; tools/skills/knowledge narrow access (require system_prompt). A saved subagents/<profile>.md provides persona options. timeout is seconds; worker/sandbox options match run_subagent. spawn(name, **agent_opts) creates a conversation; use sequential s.ask(message, *, schema=None, timeout=None). Use separate sessions for concurrent asks. Use s.fork() to branch at a settled turn with its tool-bearing history.
 - agent() and s.ask() accept include_stop_reason=True to return AgentResult(answer, stop_reason). tool("delegate", "run_subagent", ...) returns only the answer. For example, 'cost_limit' can accompany a usable budget wrap-up; None means no persisted reason is available, not a guarantee of exhaustive completion. Return its fields, not the object itself, in a JSON report.
 - agent and ask return parsed JSON with schema (JSON Schema dict); up to 5 turns to match, then AgentError kind "schema", or "indeterminate" if the agent used tools. schema excludes output_path, which saves the answer in the caller workspace.
   To persist validated JSON, get the value first, then call tool("filesystem.write_file", path=..., content=json.dumps(value, indent=2)). Avoid script-level open() for writes, which repeat on replay. Check for a "Wrote ..." confirmation: errors are returned as text. This requires the owner's filesystem toolkit (use shell() if unavailable), and the node request must fit within 1 MiB. Resume reuses the cached write receipt; rerun the node to recreate a manually deleted file.
@@ -550,7 +550,7 @@ class WorkflowTools(Toolkit, ManagedWorkflowToolkit):
             "nodes": [
                 _node_metadata(node)
                 | {"status": node.state.value, "error": node.error}
-                | ({"links": node.links} if node.links else {})
+                | ({"links": _public_links(node)} if node.links else {})
                 | ({"preview": previews[node.key]} if node.key in previews else {})
                 | ({"usage": used[node.key]} if node.key in used else {})
                 | {"runtime": node_runtime_facts(node, used.get(node.key, {}))}
@@ -1421,12 +1421,19 @@ def _node_metadata(node: WorkflowNode) -> dict[str, object]:
     }
 
 
+def _public_links(node: WorkflowNode) -> dict[str, str]:
+    """Exclude internal replay evidence from workflow inspection results."""
+    return {key: value for key, value in node.links.items() if not key.startswith("_")}
+
+
 def _node_detail(store: WorkflowRunStore, node: WorkflowNode) -> dict[str, object]:
     usage = store.node_usage(node.run_id, node.key, node.generation)
     detail = _node_metadata(node) | {
         "state": node.state.value,
-        "request": node.request,
-        "links": node.links,
+        "request": {
+            key: value for key, value in node.request.items() if not (node.kind == "session" and key == "fork")
+        },
+        "links": _public_links(node),
         "runtime": node_runtime_facts(node, usage),
     }
     if (branch := fanout_branch(node, store.get_node)) is not None:

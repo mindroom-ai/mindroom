@@ -52,6 +52,7 @@ from mindroom.workflow_runs.agent_nodes import (
     dispatch_agent,
     load_follow_up_child,
     node_waits,
+    register_fork,
     schema_failure,
     settle_agent,
     unreadable_turn_usage,
@@ -102,6 +103,7 @@ from mindroom.workflow_runs.replay import (
     wire_digest,
 )
 from mindroom.workflow_runs.saved import WORKFLOWS_DIR, validate_workflow_name
+from mindroom.workflow_runs.session_forks import ForkHistoryError, fork_cut
 from mindroom.workflow_runs.store import (
     SupersededAttemptError,
     WorkflowRunNotFoundError,
@@ -187,6 +189,27 @@ class _TurnContext:
     earlier: list[WorkflowNode]
     prev: WorkflowNode | None
     digest: str
+
+
+@dataclass(frozen=True, slots=True)
+class _ForkContext:
+    parent: WorkflowNode
+    earlier: list[WorkflowNode]
+    newer: bool
+    digest: str
+
+
+async def _lineage_context(
+    engine: WorkflowEngine,
+    run: WorkflowRun,
+    request: NodeRequest,
+) -> _TurnContext | _ForkContext | None:
+    """Resolve replay identity from server-owned lineage, separately from exact wire evidence."""
+    if request.kind == "turn":
+        return await run_blocking_until_complete(_turn_context, engine, run, request.key, request.args)
+    if request.kind == "session" and "fork" in request.args:
+        return await run_blocking_until_complete(_fork_context, engine, run, request.key, request.args)
+    return None
 
 
 def _broker_call_id(node: WorkflowNode) -> str:
@@ -627,7 +650,7 @@ async def _admit_live(
     members = _live_members(prefix, request, protected)
     wire = wire_digest(request)
     ordinary = _ordinary_request(run, request)
-    action, saved, turn_ctx, prior_live = await _live_replay(engine, run, ordinary, saved, prefix, members, wire)
+    action, saved, lineage, prior_live = await _live_replay(engine, run, ordinary, saved, prefix, members, wire)
     if saved is not None and action != "run":
         amendments.write_fence(engine, run)
         if action == "current":
@@ -646,9 +669,9 @@ async def _admit_live(
         _, sha256 = await _snapshot_saved_source(engine, run, *snapshot)
         ordinary = replace(ordinary, args=ordinary.args | {"source_sha256": sha256})
         wire = wire_digest(ordinary)
-    if request.kind == "turn" and turn_ctx is None:
-        turn_ctx = await run_blocking_until_complete(_turn_context, engine, run, request.key, request.args)
-    digest = node_digest(ordinary.kind, ordinary.args) if turn_ctx is None else turn_ctx.digest
+    if lineage is None:
+        lineage = await _lineage_context(engine, run, ordinary)
+    digest = node_digest(ordinary.kind, ordinary.args) if lineage is None else lineage.digest
     previous = (
         saved
         if saved is not None
@@ -660,7 +683,7 @@ async def _admit_live(
     if (
         previous is not None
         and request.meta.get("cached") is not False
-        and not (turn_ctx and any(not turn.cached for turn in turn_ctx.earlier))
+        and not (lineage and any(not turn.cached for turn in lineage.earlier))
         and run.source_digest == run.previous_source_digest
     ):
         await asyncio.to_thread(
@@ -674,7 +697,7 @@ async def _admit_live(
         run,
         attempt,
         ordinary,
-        turn_ctx,
+        lineage,
         digest,
         members,
         saved=saved,
@@ -706,11 +729,11 @@ async def _live_replay(
     prefix: Prefix,
     members: tuple[str, ...] | None,
     wire: str,
-) -> tuple[Action, WorkflowNode | None, _TurnContext | None, WorkflowNode | None]:
+) -> tuple[Action, WorkflowNode | None, _TurnContext | _ForkContext | None, WorkflowNode | None]:
     """Reclassify from the reread row, keeping any call reconciliation found still live."""
     cached = request.meta.get("cached") is not False
     digest = None
-    turn_ctx = None
+    lineage = None
     prior_live = None
     reconciled = False
     while True:
@@ -724,9 +747,8 @@ async def _live_replay(
             reconciled=reconciled,
         )
         if action == "identity" or (action == "reconcile" and digest is None and _protected_history(saved) is None):
-            if request.kind == "turn":
-                turn_ctx = await run_blocking_until_complete(_turn_context, engine, run, request.key, request.args)
-            digest = ordinary_digest(request, saved) if turn_ctx is None else turn_ctx.digest
+            lineage = await _lineage_context(engine, run, request)
+            digest = ordinary_digest(request, saved) if lineage is None else lineage.digest
         elif action == "reconcile":
             assert saved is not None
             # Reconciliation can start a schema-correction job before the matching agent is restamped.
@@ -743,7 +765,27 @@ async def _live_replay(
     if action == "mismatch":
         assert saved is not None
         _unverified_recovery(prefix, saved)
-    return action, saved, turn_ctx, prior_live
+    if saved is not None and saved.kind == "session" and ("fork" in saved.request or "fork" in request.args):
+        await _prove_fork_replay(engine, run, request, saved, action, prefix, wire)
+    return action, saved, lineage, prior_live
+
+
+async def _prove_fork_replay(
+    engine: WorkflowEngine,
+    run: WorkflowRun,
+    request: NodeRequest,
+    saved: WorkflowNode,
+    action: Action,
+    prefix: Prefix,
+    wire: str,
+) -> None:
+    if action == "current" and saved.wire_digest != wire:
+        msg = "This workflow call already registered a different session."
+        raise WorkflowRunStoreError(msg)
+    if action == "recorded":
+        fork = await _lineage_context(engine, run, request)
+        if not isinstance(fork, _ForkContext) or fork.digest != saved.digest:
+            _unverified_recovery(prefix, saved)
 
 
 async def _retire_live_call(
@@ -992,12 +1034,12 @@ async def _new_call_error(  # noqa: C901, PLR0911 - pre-dispatch refusals
     return None
 
 
-async def _dispatch_new(  # noqa: C901, PLR0912 - dispatch by node kind
+async def _dispatch_new(  # noqa: C901, PLR0911, PLR0912 - dispatch by node kind
     engine: WorkflowEngine,
     run: WorkflowRun,
     attempt: ScriptRunRecord,
     request: NodeRequest,
-    turn_ctx: _TurnContext | None,
+    lineage: _TurnContext | _ForkContext | None,
     digest: str,
     members: tuple[str, ...] | None,
     *,
@@ -1007,6 +1049,7 @@ async def _dispatch_new(  # noqa: C901, PLR0912 - dispatch by node kind
 ) -> NodeReceipt:
     """Create and dispatch (or save as settled/failed) a new generation of `request.key`."""
     key, kind, meta = request.key, request.kind, request.meta
+    turn_ctx = lineage if isinstance(lineage, _TurnContext) else None
     lane, index = split_key(key)
     generation = 1 if saved is None else saved.generation + 1
     grant, arguments = _parse_tool_call(kind, request.args)
@@ -1057,6 +1100,8 @@ async def _dispatch_new(  # noqa: C901, PLR0912 - dispatch by node kind
         session_key=None if turn_ctx is None else turn_ctx.session.key,
         started_at=utc_timestamp(),
     )
+    if isinstance(lineage, _ForkContext):
+        return await _save_fork(engine, run, node, lineage)
     if (error := await _new_call_error(engine, run, attempt, node, grant, arguments, turn_ctx)) is not None:
         failed = replace(node, state=WorkflowNodeState.FAILED, error=error, ended_at=node.started_at)
         return receipt(
@@ -1090,6 +1135,9 @@ async def _dispatch_new(  # noqa: C901, PLR0912 - dispatch by node kind
             timeout=_timeout(meta),
             follow_up=follow_up,
             session=None if turn_ctx is None else turn_ctx.session,
+            earlier_turns=()
+            if turn_ctx is None or fork_cut(turn_ctx.session) is None
+            else tuple(t for t in turn_ctx.earlier if t.state is WorkflowNodeState.COMPLETED),
         )
         return await engine.enter(run, node, start, prepare=prepare)
     if grant is not None:
@@ -1102,6 +1150,21 @@ async def _dispatch_new(  # noqa: C901, PLR0912 - dispatch by node kind
         start = partial(_dispatch_tool, engine, run, attempt, tool_call=(grant, arguments), same_as=same_as)
         return await engine.enter(run, node, start, dirty_after=same_as is None)
     return await _save_immediate(engine, run, node)
+
+
+async def _save_fork(engine: WorkflowEngine, run: WorkflowRun, node: WorkflowNode, fork: _ForkContext) -> NodeReceipt:
+    if fork.newer:
+        msg = "Cannot fork a stale session turn boundary."
+        raise WorkflowRunStoreError(msg)
+    peers = await asyncio.to_thread(engine.store.nodes, run.run_id, light=True)
+    if any(peer.key != node.key and peer.kind in ("agent", "session") and peer.name == node.name for peer in peers):
+        msg = "A session fork needs its own peer name."
+        raise WorkflowRunStoreError(msg)
+    try:
+        registered = await register_fork(engine, run, node, fork.parent, fork.earlier)
+    except (AgentNodeError, ForkHistoryError) as exc:
+        raise WorkflowRunStoreError(str(exc)) from exc
+    return await _save_immediate(engine, run, registered)
 
 
 def _validate_wait(kind: str, args: dict[str, object], *, started_at: str) -> datetime | None:
@@ -1226,6 +1289,9 @@ def _turn_context(engine: WorkflowEngine, run: WorkflowRun, key: str, args: dict
     if session.state is not WorkflowNodeState.COMPLETED:
         msg = f"Session '{session_key}' did not register ({session.state.value})."
         raise WorkflowRunStoreError(msg)
+    if fork_cut(session) is not None and (session.attempt != run.attempt or session.stale):
+        msg = "This session fork must be registered in the current workflow attempt."
+        raise WorkflowRunStoreError(msg)
     if type(turn_num) is not int or turn_num < 1:
         msg = "Session turn number must be a whole number of at least 1."
         raise WorkflowRunStoreError(msg)
@@ -1242,6 +1308,47 @@ def _turn_context(engine: WorkflowEngine, run: WorkflowRun, key: str, args: dict
     lineage = [(session.digest, session.generation), *((t.key, t.digest, t.generation) for t in earlier)]
     digest = result_digest({"kind": "turn", "args": args, "lineage": lineage})
     return _TurnContext(session, in_attempt, earlier, prev, digest)
+
+
+def _fork_context(engine: WorkflowEngine, run: WorkflowRun, key: str, args: dict[str, object]) -> _ForkContext:
+    parent_key, boundary, name = args.get("fork"), args.get("turn"), args.get("name")
+    if (
+        args.keys() != {"fork", "turn", "name"}
+        or not isinstance(parent_key, str)
+        or parent_key == key
+        or type(boundary) is not int
+        or boundary < 0
+        or not isinstance(name, str)
+        or name.strip() in ("", "*", "script")
+    ):
+        msg = "A session fork needs a source session key, a settled turn number and a distinct name."
+        raise WorkflowRunStoreError(msg)
+    parent = engine.store.get_node(run.run_id, parent_key)
+    if (
+        parent is None
+        or parent.kind != "session"
+        or parent.state is not WorkflowNodeState.COMPLETED
+        or parent.attempt != run.attempt
+        or parent.stale
+    ):
+        msg = "Cannot fork an unknown or stale session."
+        raise WorkflowRunStoreError(msg)
+    if name.strip() == (parent.name or "").strip():
+        msg = "A session fork must have a different name from its parent."
+        raise WorkflowRunStoreError(msg)
+    turns = [t for t in engine.store.session_turns(run.run_id, parent_key) if t.attempt == run.attempt and not t.stale]
+    if any(t.state in LIVE_NODE_STATES for t in turns):
+        raise WorkflowRunStoreError(_SESSION_BUSY.format(name=parent.name or parent_key))
+    earlier = sorted((t for t in turns if _turn_number(t) <= boundary), key=_turn_number)
+    if len(earlier) != boundary or any(
+        _turn_number(turn) != number or turn.state is not WorkflowNodeState.COMPLETED
+        for number, turn in enumerate(earlier, 1)
+    ):
+        msg = "Cannot fork a session without a consecutive, settled turn history."
+        raise WorkflowRunStoreError(msg)
+    lineage = [(parent.key, parent.digest, parent.generation), *((t.key, t.digest, t.generation) for t in earlier)]
+    digest = result_digest({"kind": "session", "args": args, "lineage": lineage})
+    return _ForkContext(parent, earlier, len(turns) > len(earlier), digest)
 
 
 async def _prepare_turn(
@@ -1275,7 +1382,7 @@ async def _prepare_turn(
             )
             if child is not None and (child.workflow_node_key, child.workflow_generation) in allowed and fits:
                 return child, ""
-    if not completed:
+    if not completed or fork_cut(turn_ctx.session) is not None:
         return None, ""
     sandboxed_session = is_sandboxed_workflow_request(turn_ctx.session.request)
     history = [
