@@ -57,6 +57,7 @@ from mindroom.history.runtime import compact_scope_now
 from mindroom.history.session_context import load_scope_session, load_scrubbed_scope_session
 from mindroom.history.storage import has_queued_force_compaction, read_scope_state
 from mindroom.history.turn_recorder import TurnRecorder
+from mindroom.hooks.authored import offer_authored_turn
 from mindroom.hooks.execution import bot_judgment_observation
 from mindroom.judgment.cold_cache import idle_seconds_before_turn, select_cold_cache_model
 from mindroom.llm.message_meta import EMPTY_META, MessageMeta
@@ -198,6 +199,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.event_journal.models import JournalEvent
     from mindroom.history.types import CompactionLifecycle, HistoryScope
+    from mindroom.hooks.authored_types import AuthoredTurn
     from mindroom.hooks.types import EnrichmentItem
     from mindroom.knowledge.search import AgentKnowledge
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
@@ -475,6 +477,15 @@ class _LockedTurn:
     team_member_names: tuple[str, ...] = ()
     team_mode: str | None = None
     collect_only: bool = False
+    authored_turn: AuthoredTurn | None = None
+    planned_model_name: str | None = None
+
+
+@dataclass(frozen=True)
+class _AuthoredFixed:
+    request: ResponseRequest
+    reply: FixedReply
+    turn: AuthoredTurn
 
 
 def _skill_learning_enabled(config: Config, agent_name: str) -> bool:
@@ -1987,6 +1998,14 @@ class ResponseRunner:
                     raise
                 participation.decline("preparation_failed")
                 return await self._end_unprepared_turn(request, error, participation)
+            if isinstance(prepared, _AuthoredFixed):
+                await self._settle_fixed_reply(
+                    prepared.request,
+                    prepared.reply,
+                    response_kind="ai",
+                    authored_turn=prepared.turn,
+                )
+                return Owned()
             if not isinstance(prepared, _LockedTurn):
                 return prepared
             await self._generate_and_settle(prepared)
@@ -2034,7 +2053,7 @@ class ResponseRunner:
         participation: ParticipationGate | None,
         activate_run: Callable[[ParticipationGate | None], None] = _noop_activate_run,
         fixed_reply: FixedReply | None = None,
-    ) -> _LockedTurn | SourceFate:
+    ) -> _LockedTurn | _AuthoredFixed | SourceFate:
         """Admit and prepare one turn: what its generation and settlement read, or what became of its sources.
 
         With a placeholder or a direct visible automation, a terminal preparation failure is a dispatch failure the
@@ -2152,7 +2171,7 @@ class ResponseRunner:
         )
         self.locked.start_stop_button(request, new_placeholder_event_id or existing_event_id(request))
 
-        async def prepare_turn() -> _LockedTurn | SourceFate | _TerminalClaimedSource:
+        async def prepare_turn() -> _LockedTurn | _AuthoredFixed | SourceFate | _TerminalClaimedSource:
             try:
                 prepared = await self._prepare_claimed_request(
                     request,
@@ -2181,13 +2200,14 @@ class ResponseRunner:
                 )
                 if team is None:
                     assert runtime_model is not None
-                    return await self._prepare_agent_turn(
+                    agent_turn = await self._prepare_agent_turn(
                         prepared,
                         runtime_model=runtime_model,
                         history_scope=history_scope,
                         execution_identity=execution_identity,
                         participation=participation,
                     )
+                    return await self._offer_authored_turn(request, agent_turn) if response_kind == "ai" else agent_turn
                 assert team_models is not None
                 return await self._prepare_team_turn(
                     prepared,
@@ -2247,13 +2267,52 @@ class ResponseRunner:
             return replace(team, team_mode=mode.value)
         return team
 
-    async def _settle_fixed_reply(self, request: ResponseRequest, reply: FixedReply, *, response_kind: str) -> None:
-        """Settle a claimed turn with one final delivery and no model preparation."""
+    async def _offer_authored_turn(
+        self,
+        source_request: ResponseRequest,
+        turn: _LockedTurn,
+    ) -> _LockedTurn | _AuthoredFixed:
+        if turn.collect_only:
+            return turn
+        request = turn.request
         target = request.response_envelope.target
-        lifecycle = self.locked.build_lifecycle(request, response_kind=response_kind)
+        admission = await offer_authored_turn(
+            self.locked,
+            source_request,
+            request,
+            model_scope=ModelScope(
+                entity=self.deps.agent_name,
+                room_id=target.room_id,
+                thread_id=target.resolved_thread_id,
+                explicit=request.scheduled_model,
+                planned=turn.planned_model_name,
+            ),
+            budget=replace(self._turn_budget(request), log_fallback=False),
+            model_name=turn.runtime.active_model_name,
+            participation=turn.runtime.participation,
+        )
+        if admission is None:
+            return turn
+        if admission.reply is not None:
+            return _AuthoredFixed(request, FixedReply(admission.reply.text), admission.turn)
+        return replace(turn, authored_turn=admission.turn)
+
+    async def _settle_fixed_reply(
+        self,
+        request: ResponseRequest,
+        reply: FixedReply,
+        *,
+        response_kind: str,
+        authored_turn: AuthoredTurn | None = None,
+    ) -> None:
+        """Settle a claimed turn with one final delivery and no model execution."""
+        target = request.response_envelope.target
+        lifecycle = self.locked.build_lifecycle(request, response_kind=response_kind, authored_turn=authored_turn)
         progress = TurnProgress()
 
         async def deliver_fixed(message_id: str | None) -> FinalDeliveryOutcome:
+            if authored_turn is not None and not await authored_turn._check():
+                return FinalDeliveryOutcome(ending=Suppressed(Suppression.HOOK))
             delivery = await self.deps.delivery_gateway.deliver_final(
                 FinalDeliveryRequest(
                     target=target,
@@ -2495,6 +2554,7 @@ class ResponseRunner:
             response_kind=turn.response_kind,
             telemetry=telemetry,
             memory_exposures=turn.runtime.tool_context._memory_exposures,
+            authored_turn=turn.authored_turn,
         )
 
         # Set once the turn's generation returned a delivery; a turn cut short later, such as by a Stop during
@@ -3201,6 +3261,7 @@ class ResponseRunner:
                 storage=partial(self.deps.state_writer.create_storage, execution_identity, scope=history_scope),
             ),
             collect_only=selection is not None,
+            planned_model_name=plan.model_name if plan else None,
             post_response_deps=lambda: self.locked.post_response_deps(
                 request,
                 queue_memory_persistence=queue_memory_persistence,

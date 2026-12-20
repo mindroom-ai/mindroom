@@ -201,6 +201,7 @@ visibility = [
 path = "mindroom.dispatch_recovery_context"
 depends_on = []
 visibility = [
+    "mindroom.hooks.authored",
     "mindroom.journal_dispatch",
     "mindroom.turns.ingress",
     "mindroom.voice.ingress",
@@ -808,6 +809,7 @@ visibility = [
 path = "mindroom.matrix.agent_authored"
 depends_on = ["mindroom.constants"]
 visibility = [
+    "mindroom.hooks.authored",
     "mindroom.listening.service",
     "mindroom.matrix.journal_ingress",
     "mindroom.orchestration.todo_poke_runtime",
@@ -1345,6 +1347,7 @@ depends_on = [
     "mindroom.logging_config",
 ]
 visibility = [
+    "mindroom.hooks.authored",
     "mindroom.api.composer",
     "mindroom.api.dictation",
     "mindroom.call_transcripts",
@@ -6231,6 +6234,7 @@ depends_on = [
     "mindroom.hooks.context",
     "mindroom.hooks.registry",
     "mindroom.hooks.types",
+    "mindroom.hooks.authored_types",
     "mindroom.tool_system.tool_environment",
     "mindroom.logging_config",
     "mindroom.timing",
@@ -6778,6 +6782,7 @@ depends_on = [
     "mindroom.authorization",
 ]
 visibility = [
+    "mindroom.hooks.authored",
     "mindroom.turn_rerun",
     "mindroom.approval.continuation_runner",
     "mindroom.edit_regenerator",
@@ -6929,6 +6934,7 @@ depends_on = [
     "mindroom.timing",
     "mindroom.turn_origin",
     "mindroom.hooks.execution",
+    "mindroom.hooks.authored",
     "mindroom.run_telemetry",
     "mindroom.turn_plan",
     "mindroom.reply_turn.workflow",
@@ -8959,6 +8965,7 @@ depends_on = [
     "mindroom.tool_system.events",
 ]
 visibility = [
+    "mindroom.hooks.authored",
     "mindroom.scheduling.tasks",
     "mindroom.custom_tools.poll_snapshot",
     "mindroom.response_payload_preparation",
@@ -8993,6 +9000,7 @@ depends_on = [
     "mindroom.matrix_content_keys",
 ]
 visibility = [
+    "mindroom.hooks.authored",
     "mindroom.dispatch_handoff",
     "mindroom.approval.inbound",
     "mindroom.custom_tools.matrix_user_reads",
@@ -10355,6 +10363,35 @@ depends_on = [
 ]
 
 [[modules]]
+path = "mindroom.hooks.authored_types"
+depends_on = []
+
+[[modules]]
+path = "mindroom.hooks.authored"
+depends_on = [
+    "mindroom.agent_loop.helper",
+    "mindroom.ai_policy",
+    "mindroom.dispatch_recovery_context",
+    "mindroom.dispatch_source",
+    "mindroom.helper_usage",
+    "mindroom.hooks.authored_types",
+    "mindroom.hooks.context",
+    "mindroom.hooks.execution",
+    "mindroom.hooks.types",
+    "mindroom.matrix.agent_authored",
+    "mindroom.matrix.client_visible_messages",
+    "mindroom.matrix.visible_body",
+    "mindroom.providers.isolated",
+    "mindroom.providers.registry",
+    "mindroom.reply_lifecycle",
+    "mindroom.reply_scope",
+    "mindroom.reply_turn.request",
+    "mindroom.requester_identity",
+    "mindroom.turn_model",
+    "mindroom.turn_origin",
+]
+
+[[modules]]
 path = "mindroom.hooks.context"
 depends_on = [
     "mindroom.constants",
@@ -10757,6 +10794,7 @@ depends_on = [
     "mindroom.plugin_lifecycle",
     "mindroom.plugin_worker_services",
     "mindroom.providers.registry",
+    "mindroom.providers.isolated",
     "mindroom.event_sources",
     "mindroom.tool_system.atlassian_connections",
     "mindroom.tool_system.authoring",
@@ -10792,6 +10830,7 @@ depends_on = [
     "mindroom.hooks.context",
     "mindroom.hooks.decorators",
     "mindroom.hooks.types",
+    "mindroom.hooks.authored_types",
     "mindroom.judgment.observation",
     "mindroom.run_telemetry",
     "mindroom.turn_origin",
@@ -10836,6 +10875,7 @@ depends_on = [
     "mindroom.hooks.registry",
     "mindroom.hooks.state",
     "mindroom.hooks.types",
+    "mindroom.hooks.authored_types",
 ]
 # Plugins' own test suites import it; MindRoom never does.
 visibility = []
@@ -14974,6 +15014,14 @@ visibility = ["mindroom.providers.anthropic.prompt_cache", "mindroom.providers.c
 
 # Owned provider adapters (stream-only, over mindroom.llm); the provider registry wires them in.
 [[modules]]
+path = "mindroom.providers.isolated"
+depends_on = [
+    "mindroom.providers.identity",
+    "mindroom.providers.names",
+    "mindroom.providers.openai",
+]
+
+[[modules]]
 path = "mindroom.providers.registry"
 depends_on = [
     "mindroom.requester_identity",
@@ -15001,6 +15049,7 @@ depends_on = [
     "mindroom.budgets.monitor",
     "mindroom.logging_config",
     "mindroom.providers.reasoning",
+    "mindroom.providers.isolated",
 ]
 
 [[modules]]

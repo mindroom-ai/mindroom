@@ -35,6 +35,7 @@ __all__ = [
 COMPACTED_REQUESTS_METADATA_KEY = "mindroom_compacted_requests"
 
 type IndependentUsageKind = Literal[
+    "authored_completion",
     "call_transcript",
     "claude_agent",
     "compaction_summary",

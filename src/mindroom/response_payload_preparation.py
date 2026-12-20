@@ -121,6 +121,7 @@ class ResponsePayloadPreparation:
     # A route's ``ROUTE_REVISION_KEY`` as it arrived: which edit of its lone message its prompt is.
     routed_revision: Any = None
     human_route: bool = False
+    authored_route_sender: str | None = None
     commit_routed_edit: _CommitRoutedEdit | None = None
     on_model_response_selected: Callable[[], Awaitable[None]] | None = None
     select_team_mode: bool = False

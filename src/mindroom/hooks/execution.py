@@ -24,10 +24,13 @@ from mindroom.script_runs.launch_contract import MAX_SCRIPT_TOOL_REQUEST_BYTES
 from mindroom.timing import elapsed_ms_since
 from mindroom.tool_system.tool_environment import ToolEnvironment
 
+from .authored_types import AuthoredReply, authored_callback
 from .context import (
+    AfterResponseContext,
     AgentLifecycleContext,
     ApprovalDecidedContext,
     ApprovalRequestedContext,
+    AuthoredTurnContext,
     BeforeResponseContext,
     CallHookContext,
     CompactionHookContext,
@@ -62,6 +65,7 @@ from .types import (
     EVENT_TOOL_BEFORE_BATCH,
     EVENT_TOOL_ENVIRONMENT,
     EVENT_TOOL_RESULT_TRANSFORM,
+    EVENT_TURN_AUTHORED,
     EVENT_TURN_RESOLVE_PLAN,
     EnrichmentItem,
     RegisteredHook,
@@ -85,6 +89,7 @@ if TYPE_CHECKING:
 __all__ = [
     "bot_judgment_observation",
     "emit",
+    "emit_authored_turn",
     "emit_collect",
     "emit_collect_environment",
     "emit_final_response_transform",
@@ -135,6 +140,8 @@ def _scope_agent_name(context: HookContext) -> str | None:
         | RoomMemberLeftContext,
     ):
         return context.agent_name
+    if isinstance(context, AuthoredTurnContext):
+        return context.turn.agent_name
     envelope = message_envelope_for_hook_context(context)
     if envelope is not None:
         return envelope.agent_name
@@ -144,8 +151,9 @@ def _scope_agent_name(context: HookContext) -> str | None:
 
 
 def _scope_room_ids(context: HookContext) -> tuple[str, ...]:
-    if isinstance(context, CallHookContext | JudgmentCompletedContext | _ApprovalContext):
-        return (context.room_id,) if context.room_id else ()
+    if isinstance(context, AuthoredTurnContext | CallHookContext | JudgmentCompletedContext | _ApprovalContext):
+        room_id = context.turn.room_id if isinstance(context, AuthoredTurnContext) else context.room_id
+        return (room_id,) if room_id else ()
     envelope = message_envelope_for_hook_context(context)
     if envelope is not None:
         return (envelope.room_id,)
@@ -290,9 +298,17 @@ def _effective_timeout_ms(hook: RegisteredHook) -> int:
 async def _invoke_hook(hook: RegisteredHook, context: HookContext) -> _HookInvocationResult:
     timeout_seconds = _effective_timeout_ms(hook) / 1000
     started_at = time.monotonic()
+    authored_turn = (
+        context.turn
+        if isinstance(context, AuthoredTurnContext)
+        else context.authored_turn
+        if isinstance(context, AfterResponseContext)
+        else None
+    )
     try:
-        async with asyncio.timeout(timeout_seconds) as deadline:
-            result = await hook.callback(context)
+        with authored_callback(authored_turn):
+            async with asyncio.timeout(timeout_seconds) as deadline:
+                result = await hook.callback(context)
         if deadline.expired():
             # The hook caught the cancellation its deadline sent and returned anyway, so it timed out.
             raise TimeoutError  # noqa: TRY301
@@ -301,7 +317,7 @@ async def _invoke_hook(hook: RegisteredHook, context: HookContext) -> _HookInvoc
     except (Exception, SystemExit) as error:
         duration_ms = elapsed_ms_since(started_at, ndigits=2)
         # A batch planner can see every call's arguments; do not log its exception payload.
-        if hook.event_name == EVENT_TOOL_BEFORE_BATCH:
+        if hook.event_name == EVENT_TOOL_BEFORE_BATCH or authored_turn is not None:
             log_failure = context.logger.bind(
                 error_type=type(error).__name__,
                 timed_out=isinstance(error, TimeoutError),
@@ -424,6 +440,26 @@ def _snapshot_workflow(plan: TurnPlan, context: TurnPlanContext) -> WorkflowPlan
         raise ValueError(msg)
     args = _json_snapshot(workflow.args, MAX_SCRIPT_TOOL_REQUEST_BYTES)
     return replace(workflow, args=args, max_cost_usd=validate_max_cost_usd(workflow.max_cost_usd))
+
+
+async def emit_authored_turn(registry: HookRegistry, context: AuthoredTurnContext) -> tuple[bool, AuthoredReply | None]:
+    """Offer the turn in hook priority order and accept the first public reply."""
+    depth = _EMIT_DEPTH.get()
+    if depth >= _MAX_EMIT_DEPTH:
+        return False, None
+    token = _EMIT_DEPTH.set(depth + 1)
+    try:
+        offered = False
+        for hook in await _eligible_hooks(registry, EVENT_TURN_AUTHORED, context):
+            if not await context.turn._check():
+                break
+            offered = True
+            invocation = await _invoke_hook(hook, _bind_hook_context(registry, hook, context))
+            if isinstance(reply := invocation.value, AuthoredReply) and isinstance(reply.text, str) and reply.text.strip():
+                return offered, reply
+        return offered, None
+    finally:
+        _EMIT_DEPTH.reset(token)
 
 
 async def emit_turn_plan(registry: HookRegistry, context: TurnPlanContext) -> tuple[TurnPlan, str] | None:

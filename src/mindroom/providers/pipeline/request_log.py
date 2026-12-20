@@ -65,6 +65,7 @@ class RequestLog:
     debug: DebugConfig
     storage_root: Path
     codex_usage_scope: str | None = None
+    usage_only: bool = False
 
 
 def _attribution(context: Mapping[str, Any]) -> dict[str, Any]:
@@ -432,16 +433,17 @@ class _RequestAttempt:
                     logger.exception("Failed to record provider call", provider_attempt_id=call.provider_attempt_id)
             # Preserve the request log's historical no-usage marker for all-zero reports.
             usage = received if received is not None and received.reported else None
-            _log_usage(
-                inner,
-                log,
-                usage,
-                self.served_provider,
-                self.stop_reason,
-                self.raw_stop_reason,
-                context,
-                self.provider_attempt_id,
-            )
+            if not log.usage_only:
+                _log_usage(
+                    inner,
+                    log,
+                    usage,
+                    self.served_provider,
+                    self.stop_reason,
+                    self.raw_stop_reason,
+                    context,
+                    self.provider_attempt_id,
+                )
             if active_log_path is not None and usage is not None:
                 response: dict[str, Any] = {
                     "timestamp": datetime.now().astimezone().isoformat(),
@@ -487,7 +489,7 @@ async def logged_stream(inner: ModelProvider, request: ModelRequest, *, log: Req
         attempt.provider_attempt_id = request_log_id = uuid4().hex
         attempt.started_at = time()
         attempt.started_monotonic = monotonic()
-        if not log.debug.log_llm_requests:
+        if log.usage_only or not log.debug.log_llm_requests:
             return
         current_attempt = attempt
 

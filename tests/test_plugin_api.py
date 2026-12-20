@@ -70,6 +70,7 @@ _EXPORTS = [
     "EVENT_TOOL_BEFORE_CALL",
     "EVENT_TOOL_ENVIRONMENT",
     "EVENT_TOOL_RESULT_TRANSFORM",
+    "EVENT_TURN_AUTHORED",
     "EVENT_TURN_ENDED",
     "EVENT_TURN_PAUSED",
     "EVENT_TURN_RESOLVE_PLAN",
@@ -90,6 +91,9 @@ _EXPORTS = [
     "Ask",
     "AtlassianConnectionConfig",
     "Audio",
+    "AuthoredReply",
+    "AuthoredTurn",
+    "AuthoredTurnContext",
     "AutomationContext",
     "BeforeResponseContext",
     "BoundTurnRerunner",
@@ -132,6 +136,8 @@ _EXPORTS = [
     "HookRoomStateEventsQuerier",
     "HookRoomStateSnapshotQuerier",
     "Image",
+    "IsolatedCompletionError",
+    "IsolatedModelRoute",
     "JudgmentCompletedContext",
     "JudgmentSummary",
     "ManagedEntity",
@@ -281,7 +287,11 @@ _TOOL_HOOK = f"config, runtime_paths, correlation_id, *, event_name, {_HOOK_HELP
 # Each callable's parameter names and kinds, written as a signature without annotations or defaults.
 # A class lists its constructor parameters; underscore-prefixed ones are MindRoom's own wiring and are left out.
 _SIGNATURES = {
-    "AfterResponseContext": f"({_HOOK}, result, *, {_HOOK_HELPERS}, run, memory_exposures)",
+    "AfterResponseContext": f"({_HOOK}, result, *, {_HOOK_HELPERS}, authored_turn, run, memory_exposures)",
+    "AuthoredReply": "(text)",
+    "AuthoredTurn": "(*, turn_id, author_id, source_event_id, server_timestamp_ms, revision, text, agent_name, agent_user_id, model_name, room_id, thread_id)",
+    "AuthoredTurnContext": f"({_HOOK}, turn, *, {_HOOK_HELPERS})",
+    "IsolatedModelRoute": "(*, model_name, provider, model_id, api, endpoint)",
     "AgentLifecycleContext": (
         f"({_HOOK}, entity_name, entity_type, rooms, matrix_user_id, joined_room_ids, stop_reason, *, {_HOOK_HELPERS})"
     ),
@@ -564,6 +574,7 @@ _ANNOTATION_TYPES = [
     "Config",
     "EventSourceInactiveError",
     "EventSourceReceiptReadError",
+    "IsolatedCompletionError",
     "MemoryCallContext",
     "MemoryResult",
     "OAuthConnectionRequired",
@@ -631,6 +642,11 @@ _SEND_MESSAGE = (
     "(self, room_id, text, *, thread_id, extra_content, trigger_dispatch, mentions, wake_mentioned, requester_id)"
 )
 _MEMBERS = {
+    "mindroom.plugin_api.AuthoredTurn": {
+        "source_is_current": "(self)",
+        "model_route": "(self)",
+        "complete": "(self, prompt, *, route, instructions)",
+    },
     "mindroom.plugin_api.MemoryProvider": {
         "context_label": "property",
         "capabilities": "property",
@@ -832,6 +848,7 @@ _CONSTANTS = {
     "EVENT_TOOL_BEFORE_CALL": "tool:before_call",
     "EVENT_TOOL_ENVIRONMENT": "tool:environment",
     "EVENT_TOOL_RESULT_TRANSFORM": "tool:result_transform",
+    "EVENT_TURN_AUTHORED": "turn:authored",
     "EVENT_TURN_ENDED": "turn:ended",
     "EVENT_TURN_PAUSED": "turn:paused",
     "EVENT_TURN_RESOLVE_PLAN": "turn:resolve_plan",
@@ -932,7 +949,7 @@ _ELSEWHERE_SIGNATURES = {
 }
 
 # The plugin API version these pins describe, and their digest.
-_PINNED_VERSION = ((1, 71), "cf9d9a436dd88804ec9353132bc62ebc17f5679a3cc997751cfefb5088657bfc")
+_PINNED_VERSION = ((1, 72), "d23123b67ef4b3e5970100680c1b7f299bb4c1a7af9034fdb6b31db44b0138ec")
 
 
 def _is_enum(obj: object) -> bool:

@@ -157,6 +157,7 @@ if TYPE_CHECKING:
         CompactionOutcome,
         PendingIdleCompaction,
     )
+    from mindroom.hooks.authored_types import AuthoredTurn
     from mindroom.hooks.context import MessageEnvelope, ResponseDraft
     from mindroom.matrix.provenance import OutboundProvenance
     from mindroom.memory.contracts import MemoryExposure
@@ -506,6 +507,7 @@ class ResponseIdentity:
     # Audit attribution; only a genuinely silent wake also carries it on any visible reply.
     silent_schedule: dict[str, str] | None = None
     _memory_exposures: list[MemoryExposure] = field(default_factory=list, compare=False, hash=False, repr=False)
+    _authored_turn: AuthoredTurn | None = field(default=None, compare=False, hash=False, repr=False)
 
 
 @dataclass(frozen=True)

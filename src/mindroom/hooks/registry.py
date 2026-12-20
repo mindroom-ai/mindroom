@@ -13,7 +13,14 @@ from mindroom.logging_config import get_logger
 from mindroom.tool_system.plugin_identity import LOCAL_HOOK_PLUGIN_NAME
 
 from .decorators import get_hook_metadata
-from .types import EVENT_BOT_READY, EVENT_CONFIG_RELOADED, EVENT_TURN_RESOLVE_PLAN, HookCallback, RegisteredHook
+from .types import (
+    EVENT_BOT_READY,
+    EVENT_CONFIG_RELOADED,
+    EVENT_TURN_AUTHORED,
+    EVENT_TURN_RESOLVE_PLAN,
+    HookCallback,
+    RegisteredHook,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable
@@ -130,7 +137,7 @@ class HookRegistry:
                         hook_name=metadata.hook_name,
                         scope=scope,
                     )
-                if metadata.event_name == EVENT_TURN_RESOLVE_PLAN and scope != "agent":
+                if metadata.event_name in {EVENT_TURN_AUTHORED, EVENT_TURN_RESOLVE_PLAN} and scope != "agent":
                     logger.warning(
                         "Skipping non-agent turn plan hook",
                         plugin_name=plugin.name,

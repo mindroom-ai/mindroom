@@ -44,6 +44,7 @@ from mindroom.event_sources import (
     ValidatedSubscription,
 )
 from mindroom.file_access import resolve_agent_file, write_agent_file
+from mindroom.hooks.authored_types import AuthoredReply, AuthoredTurn, IsolatedCompletionError
 from mindroom.hooks.context import (
     AfterResponseContext,
     AgentLifecycleContext,
@@ -51,6 +52,7 @@ from mindroom.hooks.context import (
     ApprovalDecisionInfo,
     ApprovalRequestedContext,
     ApprovalRequestInfo,
+    AuthoredTurnContext,
     BeforeResponseContext,
     CancelledResponseContext,
     CompactionHookContext,
@@ -113,6 +115,7 @@ from mindroom.hooks.types import (
     EVENT_TOOL_BEFORE_CALL,
     EVENT_TOOL_ENVIRONMENT,
     EVENT_TOOL_RESULT_TRANSFORM,
+    EVENT_TURN_AUTHORED,
     EVENT_TURN_ENDED,
     EVENT_TURN_PAUSED,
     EVENT_TURN_RESOLVE_PLAN,
@@ -171,6 +174,7 @@ from mindroom.plugin_worker_services import (
     ensure_worker_service,
     stop_worker_service,
 )
+from mindroom.providers.isolated import IsolatedModelRoute
 from mindroom.providers.registry import build_model_provider
 from mindroom.public_fetch import PublicFetchError, PublicFetchResult, fetch_public_url, fetch_public_url_sync
 from mindroom.redaction import redact_sensitive_text
@@ -257,6 +261,7 @@ __all__ = [
     "EVENT_TOOL_BEFORE_CALL",
     "EVENT_TOOL_ENVIRONMENT",
     "EVENT_TOOL_RESULT_TRANSFORM",
+    "EVENT_TURN_AUTHORED",
     "EVENT_TURN_ENDED",
     "EVENT_TURN_PAUSED",
     "EVENT_TURN_RESOLVE_PLAN",
@@ -277,6 +282,9 @@ __all__ = [
     "Ask",
     "AtlassianConnectionConfig",
     "Audio",
+    "AuthoredReply",
+    "AuthoredTurn",
+    "AuthoredTurnContext",
     "AutomationContext",
     "BeforeResponseContext",
     "BoundTurnRerunner",
@@ -319,6 +327,8 @@ __all__ = [
     "HookRoomStateEventsQuerier",
     "HookRoomStateSnapshotQuerier",
     "Image",
+    "IsolatedCompletionError",
+    "IsolatedModelRoute",
     "JudgmentCompletedContext",
     "JudgmentSummary",
     "ManagedEntity",

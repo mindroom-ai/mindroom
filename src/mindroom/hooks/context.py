@@ -67,6 +67,7 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.history.types import HistoryScope
+    from mindroom.hooks.authored_types import AuthoredTurn
     from mindroom.hooks.types import HookMessageSender
     from mindroom.judgment.observation import JudgmentSummary
     from mindroom.llm.prompt_cache import PromptCacheStatus
@@ -112,6 +113,7 @@ __all__ = [
     "ApprovalDecisionInfo",
     "ApprovalRequestInfo",
     "ApprovalRequestedContext",
+    "AuthoredTurnContext",
     "BeforeResponseContext",
     "CallHookContext",
     "CancelledResponseContext",
@@ -730,10 +732,18 @@ class FinalResponseTransformContext(HookContext):
 
 
 @dataclass(slots=True)
+class AuthoredTurnContext(HookContext):
+    """Context for turn:authored hooks, before model or tool execution."""
+
+    turn: AuthoredTurn
+
+
+@dataclass(slots=True)
 class AfterResponseContext(HookContext):
     """Context for message:after_response hooks."""
 
     result: ResponseResult
+    authored_turn: AuthoredTurn | None = field(default=None, kw_only=True, repr=False)
     run: RunTelemetry | None = field(default=None, kw_only=True)
     memory_exposures: tuple[MemoryExposure, ...] = field(default=(), kw_only=True)
 

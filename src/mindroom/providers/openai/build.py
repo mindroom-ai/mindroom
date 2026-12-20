@@ -106,6 +106,7 @@ __all__ = [
     "build_provider",
     "check_extra_kwargs_values",
     "configured_openai_local_tokenizer",
+    "configured_openai_operation",
     "supports_tool_free_requests",
 ]
 
@@ -838,6 +839,13 @@ def _responses_route(model_config: ModelConfig, runtime_paths: RuntimePaths) -> 
     extra_kwargs = model_config.extra_kwargs or {}
     base_url = _route_base_url("openai", extra_kwargs.get("client_params"), extra_kwargs.get("base_url"), runtime_paths)
     return "openai" if openai_native_tool_search_supported("openai", model_config.id, base_url=base_url) else None
+
+
+def configured_openai_operation(model: ModelConfig, paths: RuntimePaths) -> tuple[str, bool]:
+    """Resolve the OpenAI-family endpoint and whether it selects the Responses API, without credentials."""
+    extra = model.extra_kwargs or {}
+    endpoint = _route_base_url(provider_route(model.provider), extra.get("client_params"), extra.get("base_url"), paths)
+    return endpoint, _responses_route(model, paths) is not None
 
 
 def accepted_extra_kwargs(model_config: ModelConfig, runtime_paths: RuntimePaths) -> frozenset[str]:

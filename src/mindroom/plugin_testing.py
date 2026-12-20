@@ -36,8 +36,10 @@ from mindroom.config.tool_aliases import canonical_tool_name
 from mindroom.constants import resolve_runtime_paths
 from mindroom.dispatch_source import MESSAGE_SOURCE_KIND
 from mindroom.entity_resolution import persist_offline_entity_accounts, prepared_entity_names_by_user_id
+from mindroom.hooks.authored_types import AuthoredTurn, IsolatedCompletionError
 from mindroom.hooks.context import (
     AfterResponseContext,
+    AuthoredTurnContext,
     BeforeResponseContext,
     CancelledResponseContext,
     CancelledResponseInfo,
@@ -51,7 +53,13 @@ from mindroom.hooks.context import (
     ResponseResult,
     SystemEnrichContext,
 )
-from mindroom.hooks.execution import emit, emit_collect, emit_final_response_transform, emit_transform
+from mindroom.hooks.execution import (
+    emit,
+    emit_authored_turn,
+    emit_collect,
+    emit_final_response_transform,
+    emit_transform,
+)
 from mindroom.hooks.registry import HookRegistryState
 from mindroom.hooks.state import (
     build_hook_room_state_events_querier,
@@ -67,6 +75,7 @@ from mindroom.hooks.types import (
     EVENT_MESSAGE_FINAL_RESPONSE_TRANSFORM,
     EVENT_MESSAGE_RECEIVED,
     EVENT_SYSTEM_ENRICH,
+    EVENT_TURN_AUTHORED,
     validate_event_name,
 )
 from mindroom.matrix.rooms import is_dm_room
@@ -76,7 +85,11 @@ from mindroom.mcp_gateway.tools import may_need_approval
 from mindroom.memory.runtime import bind_memory, retire_memory
 from mindroom.message_target import MessageTarget
 from mindroom.orchestration.plugin_http_runtime import bind_room_members
-from mindroom.requester_identity import is_human_requester_id, resolve_human_requester_alias
+from mindroom.requester_identity import (
+    canonical_human_requester_id,
+    is_human_requester_id,
+    resolve_human_requester_alias,
+)
 from mindroom.room_steward import membership_observers
 from mindroom.runtime_env_policy import COMPUTER_ALLOWED_ORIGINS_ENV
 from mindroom.tool_system.agent_tools import resolve_agent_tools
@@ -492,22 +505,67 @@ class LoadedPlugin:
         custom event its ``payload`` and ``source_plugin``. It raises ``TurnRefused`` when the agent would not answer
         the sender there, and returns what the event's hooks returned to MindRoom: the enrichment items, the
         transformed draft, the context the hooks changed, or None for a custom event.
+        ``turn:authored`` returns the first public reply or None; ``fields`` may supply a synthetic server timestamp,
+        ``model_route``, and an async ``complete(route, prompt, instructions)`` fake, never a real provider.
+        An after-response fixture can pass the captured ``authored_turn`` from its authored hook.
         """
         event = validate_event_name(event)
-        if event in BUILTIN_EVENT_NAMES and event not in _TURN_EVENTS:
+        if event in BUILTIN_EVENT_NAMES and event not in _TURN_EVENTS and event != EVENT_TURN_AUTHORED:
             msg = f"mindroom.plugin_testing fires message, system:enrich and custom events, not {event}"
             raise ValueError(msg)
 
         async def run() -> object:
             event_id = f"$message{next(self._event_ids)}"
             context = await self._turn_context(agent, sender, room, event_id)
-            if event not in _TURN_EVENTS:
+            if event not in _TURN_EVENTS and event != EVENT_TURN_AUTHORED:
                 # A custom event runs in the conversation of the tool call that emits it.
                 with tool_runtime_context(context), custom_event_scope():
                     return await emit_custom_event(fields["source_plugin"], event, fields["payload"])
             return await self._fire_turn(context, event, event_id, sender, body, fields)
 
         return await self._run_on_portal(run)
+
+    async def _fire_authored(
+        self,
+        context: ToolRuntimeContext,
+        base: dict[str, Any],
+        event_id: str,
+        sender: str,
+        body: str,
+        fields: dict[str, Any],
+    ) -> object:
+        if canonical_human_requester_id(sender, self.config, self.runtime_paths) is None:
+            msg = "An authored turn needs a human sender."
+            raise TurnRefused(msg)
+
+        async def current() -> bool:
+            return True
+
+        async def unavailable(*_args: object) -> str:
+            msg = "Provide an explicit completion fake when firing turn:authored."
+            raise IsolatedCompletionError(msg)
+
+        turn = AuthoredTurn(
+            turn_id=event_id,
+            author_id=sender,
+            source_event_id=event_id,
+            revision=(0, event_id),
+            text=body,
+            server_timestamp_ms=fields.get("server_timestamp_ms", 1),
+            agent_name=context.agent_name,
+            agent_user_id=self._turn_client(context.agent_name).user_id,
+            model_name=context.active_model_name or self.config.agents[context.agent_name].model,
+            room_id=context.target.room_id,
+            thread_id=context.target.resolved_thread_id,
+            _check=current,
+            _route=lambda: fields.get("model_route"),
+            _complete=fields.get("complete", unavailable),
+        )
+        _, reply = await emit_authored_turn(
+            context.hooks.registry,
+            AuthoredTurnContext(**base, turn=turn, turn_id=turn.turn_id),
+        )
+        return reply
 
     async def _fire_turn(
         self,
@@ -524,6 +582,8 @@ class LoadedPlugin:
             runtime_paths=self.runtime_paths,
             correlation_id=event_id,
         )
+        if event == EVENT_TURN_AUTHORED:
+            return await self._fire_authored(context, base, event_id, sender, body, fields)
         origin = classify_turn_origin(
             transport_sender_id=sender,
             requester_id=context.requester_id,
@@ -542,6 +602,9 @@ class LoadedPlugin:
             context.agent_name,
             origin=origin,
         )
+        authored = fields.pop("authored_turn", None) if event == EVENT_MESSAGE_AFTER_RESPONSE else None
+        if isinstance(authored, AuthoredTurn):
+            base.update(authored_turn=authored, turn_id=authored.turn_id)
         context_type, holder = _TURN_EVENTS[event]
         if holder is None:
             hook_context = context_type(**base, envelope=envelope, **fields)

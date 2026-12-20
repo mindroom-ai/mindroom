@@ -20,6 +20,7 @@ from mindroom.ai_policy import (
     refresh_active_ai_policy_scope,
 )
 from mindroom.config.models import (
+    DebugConfig,
     fallback_references,
     split_model_reference,
     unsupported_level_message,
@@ -39,6 +40,7 @@ from mindroom.providers.extra_kwargs import reject_unsupported_extra_kwargs, set
 from mindroom.providers.gemini.settings import GeminiSettings
 from mindroom.providers.github_copilot.settings import GitHubCopilotSettings
 from mindroom.providers.identity import model_identity
+from mindroom.providers.isolated import IsolatedHttpClient, IsolatedModelRoute, isolated_route, stateless_config
 from mindroom.providers.names import provider_route
 from mindroom.providers.ollama.settings import OllamaSettings
 from mindroom.providers.openai.build import ENDPOINT_VARIABLES as OPENAI_ENDPOINT_VARIABLES
@@ -61,7 +63,7 @@ from mindroom.providers.openai.codex_auth import (
 from mindroom.providers.pipeline.compose import wrap_provider
 from mindroom.providers.pipeline.connectivity import connectivity_retry_stream
 from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
-from mindroom.providers.pipeline.request_log import RequestLog
+from mindroom.providers.pipeline.request_log import RequestLog, logged_stream
 from mindroom.providers.pipeline.wrapped import WrappedProvider
 from mindroom.providers.reasoning import apply_reasoning_level
 from mindroom.providers.synthetic_adapter import SyntheticSettings
@@ -87,11 +89,13 @@ if TYPE_CHECKING:
 __all__ = [
     "abuild_composer_model_provider",
     "abuild_model_provider",
+    "build_isolated_model_provider",
     "build_model_provider",
     "build_single_model_provider",
     "check_extra_kwargs",
     "configured_model",
     "fallback_eligibility",
+    "isolated_model_route",
     "model_token_counter",
     "supports_tool_free_requests",
 ]
@@ -253,6 +257,46 @@ def _policy_guard_stage(
         return inner.stream(request)
 
     return stream_in_scope
+
+
+def isolated_model_route(config: Config, paths: RuntimePaths, model_name: str) -> IsolatedModelRoute | None:
+    """Describe a supported one-shot route without loading authentication."""
+    model = config.models.get(model_name)
+    return isolated_route(model_name, apply_reasoning_level(model), paths) if model is not None else None
+
+
+def build_isolated_model_provider(
+    config: Config,
+    paths: RuntimePaths,
+    route: IsolatedModelRoute,
+    client: IsolatedHttpClient,
+) -> ModelProvider:
+    """Build an isolated adapter with the normal chat policy and usage stage, without retries or body logging."""
+    model = configured_model(config, paths, route.model_name)
+    if isolated_route(route.model_name, model, paths) != route or api_key_env_reference(model):
+        msg = "Isolated model route unavailable."
+        raise ValueError(msg)
+    guard = _policy_guard_stage(config, route.model_name, "chat", current_ai_policy_scope())
+    adapter = build_openai_provider(
+        stateless_config(model, route),
+        ProviderRuntime(
+            runtime_paths=paths,
+            execution_identity=None,
+            codex_default_instructions="",
+            http_client=client,
+        ),
+    )
+    log = RequestLog(
+        model_name=route.model_name,
+        configured_provider=route.provider,
+        debug=DebugConfig(),
+        storage_root=paths.storage_root,
+        usage_only=True,
+    )
+    return WrappedProvider(
+        WrappedProvider(WrappedProvider(adapter, client.stream_once), partial(logged_stream, log=log)),
+        guard,
+    )
 
 
 def build_model_provider(

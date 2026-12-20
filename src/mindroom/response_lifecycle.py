@@ -1113,7 +1113,11 @@ class ResponseHookService:
                 )
         if not self.hook_context.registry.has_hooks(EVENT_MESSAGE_AFTER_RESPONSE):
             return
+        authored_turn = identity._authored_turn
+        if authored_turn is not None and not await authored_turn._check():
+            authored_turn = None
         context = AfterResponseContext(
+            authored_turn=authored_turn,
             **self.hook_context.base_kwargs(EVENT_MESSAGE_AFTER_RESPONSE, identity.correlation_id),
             turn_id=identity.turn_id,
             memory_exposures=tuple(identity._memory_exposures),

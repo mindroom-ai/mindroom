@@ -98,6 +98,7 @@ if TYPE_CHECKING:
     from mindroom.final_delivery import TurnEnd
     from mindroom.history.turn_recorder import TurnRecorder
     from mindroom.history.types import HistoryScope
+    from mindroom.hooks.authored_types import AuthoredTurn
     from mindroom.hooks.context import HookBindings
     from mindroom.judgment.state import JudgmentMessage
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
@@ -818,6 +819,7 @@ class LockedTurns:
         response_kind: str,
         telemetry: TurnTelemetry | None = None,
         memory_exposures: list[MemoryExposure] | None = None,
+        authored_turn: AuthoredTurn | None = None,
     ) -> ResponseLifecycle:
         """Build one request's response lifecycle, with the identity its hooks and delivery carry."""
         if (handle := current_span()) is not None:
@@ -838,6 +840,7 @@ class LockedTurns:
                 contact_turn=request.contact is not None,
                 silent_schedule=request.silent_schedule,
                 _memory_exposures=[] if memory_exposures is None else memory_exposures,
+                _authored_turn=authored_turn,
             ),
             pipeline_timing=request.pipeline_timing,
             telemetry=telemetry,

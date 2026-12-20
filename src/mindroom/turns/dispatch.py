@@ -1062,6 +1062,7 @@ class TurnDispatcher:
                 on_lifecycle_lock_acquired=None if handoff_on_reservation else handed_off.set,
                 on_participation_approved=publish_voice if response_action.participation is not None else None,
                 human_route=turn.facts.human_route,
+                authored_route_sender=turn.facts.original_sender if turn.facts.human_route else None,
                 mention_names=turn.facts.mention_names,
                 on_model_response_selected=on_model_response_selected
                 if routed and response_action.kind in {"individual", "team"}
@@ -1488,6 +1489,7 @@ class TurnDispatcher:
         on_lifecycle_lock_acquired: Callable[[], None] | None = None,
         on_participation_approved: Callable[[], Awaitable[None]] | None = None,
         human_route: bool = False,
+        authored_route_sender: str | None = None,
         mention_names: tuple[str, ...] = (),
         on_model_response_selected: Callable[[], Awaitable[None]] | None = None,
         notices: tuple[QueuedHumanNoticeReservation, ...] = (),
@@ -1543,6 +1545,7 @@ class TurnDispatcher:
                     context_ready_monotonic=context_ready_monotonic,
                     routed_revision=routed_revision,
                     human_route=human_route,
+                    authored_route_sender=authored_route_sender,
                     commit_routed_edit=commit_routed_edit,
                     on_model_response_selected=on_model_response_selected,
                     select_team_mode=team is not None and team.intent is not TeamIntent.CONFIGURED_TEAM,

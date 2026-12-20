@@ -278,6 +278,7 @@ async def keep_prices_private(ctx):
 | `turn:paused` | Observer | `TurnLifecycleContext` | When the turn's reply pauses for a tool approval | None | 3000 |
 | `turn:resumed` | Observer | `TurnLifecycleContext` | When the decided approval resumes the paused turn | None | 2000 |
 | `turn:resolve_plan` | Proposal | `TurnPlanContext` | Before one agent turn runs | First valid `TurnPlan` | 250 |
+| `turn:authored` | Proposal | `AuthoredTurnContext` | After one fresh human text turn is admitted and before the ordinary response | First valid `AuthoredReply` | 30000 |
 | `turn:ended` | Observer | `TurnLifecycleContext` | Once per turn, after its reply's other hooks, with how it ended | None | 3000 |
 | `approval:requested` | Observer | `ApprovalRequestedContext` | Once per tool-approval card, when it first shows in Matrix; dispatched in the background | None | 3000 |
 | `approval:decided` | Observer | `ApprovalDecidedContext` | Once per shown tool-approval card when it is approved, denied, expires, or is cancelled; dispatched in the background | None | 3000 |
@@ -294,6 +295,10 @@ Custom events default to 1000 ms.
   A before-response hook registered when the silent resume starts keeps the resumed draft from streaming, and registering one after it starts streaming does not give it the draft.
   For other approval resumes, `message:before_response` handles the final text even if progress was shown.
 - **`message:cancelled`**: `ctx.info.failure_reason` is `cancelled_by_user`, `sync_restart_cancelled`, or `interrupted` for a cancellation; `suppressed_by_hook`, `silent_no_report`, `empty_prompt`, or `contact_turn` for an answer withheld on purpose; and `error`, `hook_failed`, `delivery_failed`, `nothing_to_show`, `reply_write_refused`, or `approval_not_started` for a failure.
+- **Authored turns**: Return an `AuthoredReply` from an agent-scoped `turn:authored` hook to settle a public reply or return `None` to let normal generation proceed.
+  `message:after_response` can carry the same `ctx.authored_turn` bound to the delivered Matrix reply.
+  The [authored-turn contract](dev/2026-12-19-authored-turn.md) lists the public types, supported isolated completion routes, and fail-closed cases.
+  Plugins using this contract need at least `"mindroom_plugin_api": "1.72"`.
 - **Per-turn plans**: Return a `TurnPlan` from an agent-scoped `turn:resolve_plan` hook to propose a model alias (optionally `name@level`) or `standard`/`minimal` mode for this turn only.
   The first valid proposal wins as a whole; explicit models, saved model choices, and explicit `/mode` pins take precedence, and budget fallback still applies.
   The context describes the unplanned choices, configured toolkits and models, whether minimal mode is available, and an idle-time estimate for the default model (not proof of a cache hit).

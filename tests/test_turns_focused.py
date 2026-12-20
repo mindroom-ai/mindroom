@@ -9685,6 +9685,11 @@ async def test_a_routed_responder_answers_the_persons_own_event_for_that_person(
     assert len(harness.runner.requests) == 1
     request = harness.runner.requests[0]
     assert request.user_id == _SENDER
+    assert request.prompt_source_event_ids == ("$question:localhost",)
+    assert request.sources.logical_source_event_ids == request.sources.pending_event_ids == ("$route:localhost",)
+    assert "$question:localhost" in request.sources.discovery_event_ids
+    assert request.payload_preparation is not None
+    assert request.payload_preparation.authored_route_sender == _SENDER
     envelope = request.response_envelope
     assert envelope.origin.intent is TurnIntent.ROUTER_HANDOFF
     # The route is hidden, so the answer replies to the message the person wrote.

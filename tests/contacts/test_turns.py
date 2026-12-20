@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+import time
 from contextvars import Context
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
@@ -67,9 +68,11 @@ from mindroom.hooks.types import (
     EVENT_MESSAGE_RECEIVED,
     EVENT_REACTION_RECEIVED,
     EVENT_TOOL_BEFORE_CALL,
+    EVENT_TURN_AUTHORED,
 )
 from mindroom.llm.media import Audio
 from mindroom.logging_config import get_logger
+from mindroom.matrix.client_visible_messages import RawRoomEventResponse
 from mindroom.matrix.guarded_rooms import guarded_room, send_refused
 from mindroom.matrix.personal_room_store import PersonalRoomRecord, personal_room_record_path, write_personal_room
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
@@ -78,6 +81,7 @@ from mindroom.matrix.users import AgentMatrixUser
 from mindroom.message_target import MessageTarget
 from mindroom.mid_turn_judgment import create_mid_turn_gate
 from mindroom.participation import ParticipationDecision, ParticipationGate
+from mindroom.plugin_api import AuthoredReply
 from mindroom.reply_turn.enrichment import absent_mentioned_entities_items
 from mindroom.reply_turn.locked_turn import LockedTurns
 from mindroom.reply_turn.request import ResponseRequest, response_typing_indicator
@@ -116,6 +120,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.contacts.store import ContactStatus
     from mindroom.final_delivery import FinalDeliveryOutcome
+    from mindroom.hooks.context import AuthoredTurnContext
     from mindroom.hooks.types import EnrichmentItem
     from mindroom.response_turn import ResponseTurnContext
 
@@ -1223,6 +1228,44 @@ async def test_the_same_agent_answers_visibly_outside_its_contact_room(
     assert [on_defer is not None for on_defer in turn.on_defer] == [True]
     assert context.tool_names is None
     assert (context.supports_native_tool_approval, context.include_interactive_questions) == (True, True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("room_id", [CONTACT_ROOM, OTHER_ROOM])
+async def test_a_contact_turn_cannot_offer_a_plugin_authored_reply(tmp_path: Path, room_id: str) -> None:
+    """The same readable human text does not give the plugin a reply in an active contact room."""
+    config, paths = _setup(tmp_path)
+    _contact(paths)
+    bot = _bot(config, paths)
+    offered: list[str] = []
+
+    @hook(EVENT_TURN_AUTHORED)
+    async def authored(ctx: AuthoredTurnContext) -> AuthoredReply:
+        offered.append(ctx.turn.room_id)
+        return AuthoredReply("Public reply")
+
+    bot.orchestrator.hook_registry_state.registry = HookRegistry.from_plugins([_hook_plugin("aid", [authored])])
+    request = _request(room_id)
+    origin = replace(message_origin(sender_id=CO_OWNER), _human_authored=True)
+    request = replace(request, response_envelope=replace(request.response_envelope, origin=origin))
+    event = nio.RoomMessageText.from_dict(
+        {
+            "content": {"body": request.prompt, "msgtype": "m.text"},
+            "event_id": EVENT_ID,
+            "sender": CO_OWNER,
+            "origin_server_ts": time.time_ns() // 1_000_000 + 1,
+            "room_id": room_id,
+            "type": "m.room.message",
+        },
+    )
+    bot.client._send = AsyncMock(return_value=RawRoomEventResponse(event))
+    with patch_response_runner_module(
+        should_use_streaming=AsyncMock(return_value=False),
+        stream_agent_response=streamed_answer(AsyncMock(return_value="Friday works.")),
+    ):
+        await bot._response_runner.generate_response(request)
+
+    assert offered == ([OTHER_ROOM] if room_id == OTHER_ROOM else [])
 
 
 @pytest.mark.asyncio
