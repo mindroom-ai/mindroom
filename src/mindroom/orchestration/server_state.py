@@ -38,7 +38,8 @@ def server_state_content(
 
     Without a usable origin, or with the API off (`mindroom run --no-api`), the content has no origin, which also clears
     what an earlier process published.
-    An active Olm device provides an independent, untrusted discovery hint even without an origin.
+    An active Olm device provides an independent, untrusted discovery hint even without an origin, but the hint is
+    omitted when the API or `MINDROOM_MATRIX_HTTP_ENABLED` is off.
     The configured role of an agent or team, which Chat shows under its name, is there whenever it is set.
     """
     content: dict[str, object] = {}

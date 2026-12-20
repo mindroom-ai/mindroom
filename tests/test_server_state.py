@@ -385,12 +385,29 @@ def test_p1_server_state_advertises_matrix_http_independently_of_origin(
     }
 
 
-@pytest.mark.parametrize(("value", "advertised"), [("false", False), ("0", False), ("true", True)])
-def test_server_state_omits_matrix_http_when_disabled(tmp_path: Path, value: str, advertised: bool) -> None:
-    """Turning Matrix HTTP off removes the hint Chat uses to pick the Matrix carrier."""
-    paths = _paths(tmp_path, MINDROOM_MATRIX_HTTP_ENABLED=value)
-    content = server_state_content("helper", CONFIG, paths, api_enabled=True, matrix_http_device_id="DEV1234567")
-    assert ("matrix_http" in content) is advertised
+@pytest.mark.parametrize(
+    ("value", "advertised"),
+    [(None, True), ("", True), ("true", True), ("false", False), ("0", False)],
+    ids=["unset", "blank", "true", "false", "zero"],
+)
+def test_server_state_omits_matrix_http_when_disabled(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    value: str | None,
+    advertised: bool,
+) -> None:
+    """Turning Matrix HTTP off removes only the hint Chat uses to pick the Matrix carrier."""
+    origin = "https://mindroom.example.org"
+    env = {} if value is None else {"MINDROOM_MATRIX_HTTP_ENABLED": value}
+    paths = _paths(tmp_path, MINDROOM_PUBLIC_URL=origin, **env)
+    monkeypatch.setattr(server_state, "worker_computer_provider", lambda *_args: "browser")
+    config = Config(agents={"helper": AgentConfig(display_name="Helper", role=ROLE)})
+    expected: dict[str, object] = {"api_origin": origin, "computer": True, "role": ROLE}
+    if advertised:
+        expected["matrix_http"] = {"v": 1, "device_id": "DEV1234567"}
+    assert (
+        server_state_content("helper", config, paths, api_enabled=True, matrix_http_device_id="DEV1234567") == expected
+    )
 
 
 @pytest.mark.parametrize(
