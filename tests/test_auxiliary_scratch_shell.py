@@ -61,6 +61,7 @@ from tests.tool_job_helpers import (
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+    from concurrent.futures import Executor
     from pathlib import Path
     from typing import Any
 
@@ -410,18 +411,28 @@ async def test_managed_auxiliary_shell_quiescence(  # noqa: C901, PLR0915 - one 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("executor", "streamed"),
+    [
+        pytest.param(None, False, id="inline"),
+        pytest.param(None, True, id="streamed"),
+        pytest.param(JOB_CALL_EXECUTOR, False, id="job"),
+    ],
+)
 @pytest.mark.parametrize("during_provisioning", [False, True], ids=["publishing", "provisioning"])
-async def test_stop_retains_an_auxiliary_command_that_requested_output(
+async def test_stop_retains_an_auxiliary_command_that_requested_output(  # noqa: PLR0915 - one completion race in two phases
     paths: RuntimePaths,
     config: Config,
     reply: ToolRuntimeContext,
     monkeypatch: pytest.MonkeyPatch,
     during_provisioning: bool,
+    executor: Executor | None,
+    streamed: bool,
 ) -> None:
     """The completion owner keeps the primary writer; an earlier Stop still fences runner dispatch."""
     backend = _FakeBackend()
     route_scratch(monkeypatch, backend)
-    started, release, published = threading.Event(), threading.Event(), threading.Event()
+    started, release, published = (threading.Event() for _ in range(3))
     never_ran = Mock()
     posts: list[tuple[str, dict[str, object]]] = []
     result = {"ok": True, "result": "ran", "files": {"files": [{"path": "result", "data": "b3V0"}]}}
@@ -438,19 +449,21 @@ async def test_stop_retains_an_auxiliary_command_that_requested_output(
             published.set()
 
     monkeypatch.setattr(sandbox_proxy, "publish_workspace_files", hold_publication)
+    monkeypatch.setattr(sandbox_proxy, "STOP_CONFIRMATION_SECONDS", 0.05)
     output = reply.agent_workspace_root(create=True) / "result"
+    stream = CallOutputStream(asyncio.get_running_loop()) if streamed else None
 
     with (
         idle_worker_cleanup_owner(auxiliary_scratch=True),
         tool_runtime_context(reply),
-        call_progress_sink_scope(None, on_cancelled_never_ran=never_ran),
+        call_progress_sink_scope(None, on_cancelled_never_ran=never_ran, stream=stream),
     ):
         function = toolkit_function(_shell(paths, config), "run_worker_command")
         assert function is not None
         context = ToolCallContext(run_id="run", session_id="session", user_id=reply.requester_id, reauthorize=Mock())
 
         async def owned_call() -> None:
-            async with owned_sync_tool_completion(JOB_CALL_EXECUTOR):
+            async with owned_sync_tool_completion(executor):
                 call_result = await run_tool_call(
                     function,
                     {"args": "printf out > result", "worker": "build", "outputs": ["result"]},
@@ -466,6 +479,7 @@ async def test_stop_retains_an_auxiliary_command_that_requested_output(
                 assert await asyncio.to_thread(entered, timeout=5)
                 call.cancel()
                 assert not (await asyncio.wait({call}, timeout=0.25))[0], "owner released the blocking call"
+                assert stream is None or during_provisioning or stream.closed
             finally:
                 release.set()
                 with pytest.raises(asyncio.CancelledError):
@@ -480,6 +494,7 @@ async def test_stop_retains_an_auxiliary_command_that_requested_output(
     else:
         never_ran.assert_not_called()
         assert output.read_bytes() == b"out"
+        assert posts[0][1].get("stream_io", False) is streamed
 
 
 @pytest.mark.asyncio

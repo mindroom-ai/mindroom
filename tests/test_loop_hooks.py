@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -12,13 +12,14 @@ from mindroom import loop_hooks
 from mindroom.agent_loop.build import AgentBuild, AgentSurface
 from mindroom.agent_loop.model_loop import ContinueText, LoopEnded, LoopHooks, ModelCallBudget, PassText, StopText
 from mindroom.agent_loop.prompt import PromptSpec
-from mindroom.agent_loop.spec import AgentSpec
+from mindroom.agent_loop.spec import AgentSpec, RunContext, UnstoredSession
 from mindroom.ai_policy import agent_ai_policy_scope
 from mindroom.ai_runtime import (
     queued_message_signal_context,
     queued_notice_on_text_continuation,
     reply_ended_for_follow_up,
 )
+from mindroom.approval.placement import freeze_worker_approval_options
 from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.main import Config
 from mindroom.config.participation import ParticipationConfig
@@ -46,7 +47,7 @@ from mindroom.llm.errors import AuthenticationFailed
 from mindroom.llm.events import ToolCompleted, ToolStarted
 from mindroom.llm.messages import Message, is_continuation_notice, is_queued_notice_message
 from mindroom.llm.provider import DeferredTools, ModelRequest
-from mindroom.llm.runs import FailingTool, RunRecord
+from mindroom.llm.runs import FailingTool, RunRecord, ToolExecution
 from mindroom.llm.tool_search import resolve_call_tool_calls
 from mindroom.loop_hooks import HookTurn, agent_loop_hooks, leader_loop_hooks
 from mindroom.mid_turn import MidTurnGate, MidTurnMode
@@ -141,7 +142,7 @@ def _hook_turn(config: Config, paths: RuntimePaths, *, storage: RunStorage | Non
     )
 
 
-def test_agent_and_leader_runs_install_their_hooks_in_order(tmp_path: Path) -> None:
+def test_agent_and_leader_runs_install_their_hooks_in_order(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Both runs share one policy; the leader has no gate, job definitions, or tool search.
 
     The job definitions project first, so the participation decision and mid-turn compaction see the definitions the
@@ -156,6 +157,11 @@ def test_agent_and_leader_runs_install_their_hooks_in_order(tmp_path: Path) -> N
     model = ScriptedModel([])
     build = _agent_build(model)
     turn = _hook_turn(config, runtime_paths)
+    settled = Mock()
+    settled.attach_mock(Mock(wraps=freeze_worker_approval_options), "freeze")
+    settled.attach_mock(Mock(wraps=settle_compaction_at_loop_end), "compact")
+    monkeypatch.setattr(loop_hooks, "freeze_worker_approval_options", settled.freeze)
+    monkeypatch.setattr(loop_hooks, "settle_compaction_at_loop_end", settled.compact)
 
     agent = agent_loop_hooks(
         build,
@@ -193,7 +199,15 @@ def test_agent_and_leader_runs_install_their_hooks_in_order(tmp_path: Path) -> N
         assert _stages(hooks.after_turn) == ["unread_tool_result_hooks", "native_compaction_after_turn_hook"]
         assert _stages(hooks.after_tool_batch) == ["queued_notice_after_tool_batch", "job_notice_hook"]
         assert _stages(hooks.on_resume_entry) == ["queued_notice_on_resume_entry"]
-        assert hooks.on_loop_end is settle_compaction_at_loop_end
+        record = run_record()
+        tool = ToolExecution(tool_call_id="worker", tool_name="run_worker_command", requires_confirmation=True)
+        record.tools = [tool]
+        run = RunContext(run_id=record.run_id, session=UnstoredSession("session"))
+        assert hooks.on_loop_end is not None
+        settled.reset_mock()
+        hooks.on_loop_end([], record, run, paused=True, interrupted=False, results_unsent=True)
+        assert tool.worker_approval_options == {}
+        assert [entry[0] for entry in settled.mock_calls] == ["freeze", "compact"]
 
 
 @pytest.mark.asyncio

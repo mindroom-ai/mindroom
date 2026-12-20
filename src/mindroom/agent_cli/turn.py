@@ -51,6 +51,7 @@ from mindroom.agent_cli.session import (
     TurnToolBridge,
 )
 from mindroom.agent_cli.shell_contract import WORKER_SHELL_FUNCTION, bound_agent_cli_shell_env, is_shell_command
+from mindroom.approval.placement import freeze_worker_approval_options
 from mindroom.background_tasks import wait_for_future_until_complete
 from mindroom.cancellation import current_task_is_process_shutdown, request_task_cancel, task_is_process_shutdown
 from mindroom.config.tool_aliases import canonical_tool_name
@@ -948,6 +949,8 @@ class LiveTurnTools(TurnToolBridge):
                 msg = "CLI approval requires its response owner"
                 raise RuntimeError(msg)
             # Native iterator has closed; no catalog mutation lock spans human time.
+            with self.catalog.tool_scope():
+                freeze_worker_approval_options((waiting,), runtime.runtime_paths, self.catalog.agent_name)
             await self.checkpoint.persist_approval(parent)
             presentation = CollectedStreamPresentation(
                 show_tool_calls=True,

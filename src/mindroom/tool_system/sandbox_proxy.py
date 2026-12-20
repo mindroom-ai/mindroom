@@ -1492,6 +1492,7 @@ async def _run_in_worker_proxy_executor(
     call: Callable[[], object],
     *,
     cancellation_boundary: Callable[[], asyncio.Future[None] | None] | None = None,
+    retain_completion: bool = False,
 ) -> object:
     """Run one blocking worker proxy call outside asyncio's default executor."""
     # Deferred: the tool hook bridge loads OAuth and the job runtime, which the slim tool registry must not import.
@@ -1501,6 +1502,7 @@ async def _run_in_worker_proxy_executor(
         call,
         executor=WORKER_PROXY_CALL_EXECUTOR,
         cancellation_boundary=cancellation_boundary,
+        retain_completion=retain_completion,
     )
 
 
@@ -1610,13 +1612,14 @@ class WorkerStandIns:
             if self._requires_sandbox:
                 report_tool_metadata(not_started=True)
                 required_placement = self._resolve_placement()
+            named_shell = self.tool_name == "shell" and function_name == "run_worker_command"
             # Output publication can write after the runner settles, so its owner must retain the full call.
+            publishes_outputs = named_shell and bool(kwargs.get("outputs"))
             separate_runner_completion = (
                 local_is_async
-                and self.tool_name == "shell"
-                and function_name == "run_worker_command"
+                and named_shell
+                and not publishes_outputs
                 and auxiliary_scratch_selected(self.runtime_paths)
-                and not kwargs.get("outputs")
             )
             cancellation = WorkerCallCancellation(separate_runner_completion=separate_runner_completion)
             try:
@@ -1637,6 +1640,7 @@ class WorkerStandIns:
                     cancellation_boundary=cancellation.runner_completion_after_cancel
                     if separate_runner_completion
                     else None,
+                    retain_completion=publishes_outputs,
                 )
             except NamedWorkerError:
                 report_tool_metadata(not_started=True)
@@ -1647,6 +1651,8 @@ class WorkerStandIns:
                 if cancellation.cancel():
                     note_call_cancelled_never_ran()
                 elif self.tool_name == "shell" and (stream := get_call_output_stream()) is not None:
+                    # Stop can come from the response instead of the reader; unblock the writer either way.
+                    stream.close()
                     # The exit of a streamed command says its stop took effect, which its caller's cancel reports.
                     with suppress(TimeoutError):
                         await asyncio.wait_for(stream.ended.wait(), STOP_CONFIRMATION_SECONDS)

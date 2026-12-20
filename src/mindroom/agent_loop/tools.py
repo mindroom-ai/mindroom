@@ -539,12 +539,7 @@ async def _run_call(
 ) -> None:
     """Run one call, hand over its progress while it runs, record its outcome, and hand it over with its result."""
     execution = call.execution
-    context = run.call_context(
-        execution.tool_call_id,
-        human_approved=execution.human_approved,
-        approved_worker_digest=execution.approved_worker_digest,
-        worker_approval_options=execution.worker_approval_options,
-    )
+    context = run.call_context(execution.tool_call_id, execution=execution)
     read_only = call.function.is_read_only_call(execution.tool_args)
     async with display_progress(
         lambda text: emit(ToolProgress(execution.tool_call_id, text)),

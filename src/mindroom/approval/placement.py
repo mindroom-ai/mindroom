@@ -17,11 +17,11 @@ from mindroom.workers.named import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Iterable, Mapping
 
     from mindroom.constants import RuntimePaths
     from mindroom.event_journal.approval_calls import ApprovalCall
-    from mindroom.llm.runs import AnyRunRecord, ToolExecution
+    from mindroom.llm.runs import RunRequirement, ToolExecution
 
 __all__ = [
     "approval_arguments",
@@ -132,9 +132,13 @@ def pending_worker_options(
     }
 
 
-def freeze_worker_approval_options(record: AnyRunRecord, runtime_paths: RuntimePaths, agent_name: str) -> None:
-    """Capture the selection before the run persists and its response releases the named workers."""
-    for requirement in record.requirements:
+def freeze_worker_approval_options(
+    requirements: Iterable[RunRequirement],
+    runtime_paths: RuntimePaths,
+    agent_name: str,
+) -> None:
+    """Capture omitted options before the pause persists and can outlive its named workers."""
+    for requirement in requirements:
         tool = requirement.tool_execution
         if requirement.needs_confirmation and tool.worker_approval_options is None:
             tool.worker_approval_options = pending_worker_options(

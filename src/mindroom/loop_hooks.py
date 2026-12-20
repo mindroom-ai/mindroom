@@ -409,7 +409,11 @@ def _loop_hooks(  # noqa: C901 - composes independent optional hooks
         results_unsent: bool,
     ) -> None:
         if paused:
-            freeze_worker_approval_options(record, turn.runtime_paths, batch_hook_agent_name or scope.scope_id)
+            freeze_worker_approval_options(
+                record.requirements,
+                turn.runtime_paths,
+                batch_hook_agent_name or scope.scope_id,
+            )
         settle_compaction_at_loop_end(
             messages,
             record,

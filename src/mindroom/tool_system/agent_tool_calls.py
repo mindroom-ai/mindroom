@@ -713,10 +713,7 @@ async def _execute_agent_tool_call(
                 with cli_dispatch_scope():
                     context = catalog.run.call_context(
                         call_id,
-                        human_approved=requirement is not None and requirement.tool_execution.human_approved,
-                        approved_worker_digest=(
-                            requirement.tool_execution.approved_worker_digest if requirement is not None else None
-                        ),
+                        execution=requirement.tool_execution if requirement is not None else None,
                     )
                     if authorize is not None and binding.key in {
                         ToolKey("shell", SHELL_FUNCTION),

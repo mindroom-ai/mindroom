@@ -497,6 +497,7 @@ expose = [
 [[modules]]
 path = "mindroom.agent_cli.turn"
 depends_on = [
+    "mindroom.approval.placement",
     "mindroom.workers.named",
     "mindroom.config.tool_aliases",
     "mindroom.config.worker_backend",
