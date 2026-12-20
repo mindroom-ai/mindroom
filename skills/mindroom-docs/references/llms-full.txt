@@ -25533,7 +25533,8 @@ It is `None` when MindRoom splits the answer across multiple events or cannot pr
 
 **`await ctx.send_message(room_id, text, *, thread_id=None, extra_content=None, trigger_dispatch=False, mentions=None, wake_mentioned=True, requester_id=None)`** sends a Matrix message and returns its event ID, or `None` when no sender is available.
 
-- Message, tool, schedule, reaction, approval, and compaction hooks preserve the requester already attached to their context, when present, so routing, permissions, and memory attribution use that requester rather than the relaying bot.
+- Message, authored-turn, tool, schedule, reaction, approval, and compaction hooks preserve the requester already attached to their context, when present, so routing, permissions, and memory attribution use that requester rather than the relaying bot.
+  For `turn:authored`, sends use the canonical requester admitted to the turn, while `ctx.turn.author_id` still identifies the physical Matrix sender.
 - A hook without an existing requester can pass the Matrix user ID of a human or configured bot account as `requester_id`, for example when resuming work for a requester it previously authenticated.
   Passing a different requester when the context already has one raises `ValueError`.
   Caller-supplied `ORIGINAL_SENDER_KEY` (`com.mindroom.original_sender`) is ignored both in `extra_content` and in a Matrix edit's `m.new_content`.

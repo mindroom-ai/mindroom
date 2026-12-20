@@ -23,6 +23,7 @@ from mindroom.api.client_sessions import client_session_store
 from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.budgets import BudgetsConfig
 from mindroom.config.models import ModelConfig, ModelPricing, ReasoningConfig
+from mindroom.constants import ORIGINAL_SENDER_KEY, SOURCE_KIND_KEY
 from mindroom.dispatch_recovery_context import turn_dispatch_recovery_scope
 from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND
 from mindroom.hooks import authored as authored_hooks
@@ -113,7 +114,7 @@ def _routed_request(request: ResponseRequest) -> ResponseRequest:
         payload_preparation=replace(
             preparation,
             dispatch=replace(preparation.dispatch, envelope=envelope),
-            authored_route_sender="@user:localhost",
+            authored_route_sender=request.response_envelope.sender_id,
         ),
     )
 
@@ -256,6 +257,40 @@ async def test_authored_turn_binds_to_the_acknowledged_final_reply(
     assert final.result.response_event_revision_id == "$sent2"
     assert len(model.requests) == (0 if handled else 1)
     assert not await seen.turn.source_is_current()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("routed", [False, True], ids=["direct", "steward"])
+async def test_authored_hook_send_uses_admitted_requester(tmp_path: Path, routed: bool) -> None:
+    """The real hook sender acts for the admitted human, not the source alias or the steward."""
+    bot = _authored_bot(tmp_path)
+    assert bot.client is not None
+    unique_room_send_responses(bot.client)
+    alias = "@bridge:localhost"
+    bot.config.authorization.aliases = {"@user:localhost": [alias]}
+    request, _ = _human_request(bot, author_id=alias)
+    if routed:
+        request = _routed_request(request)
+    authors = []
+
+    @hook(EVENT_TURN_AUTHORED)
+    async def authored(ctx: AuthoredTurnContext) -> AuthoredReply:
+        authors.append(ctx.turn.author_id)
+        await ctx.send_message(ctx.turn.room_id, "Out of band", trigger_dispatch=True)
+        return AuthoredReply("Fixed answer")
+
+    install_authored_hooks(bot, [authored])
+    runner = unwrap_extracted_collaborator(bot._response_runner)
+    with _live_request(request), patch_response_runner_module(typing_indicator=_noop_typing):
+        await runner.generate_response(request)
+
+    assert authors == [alias]
+    [sent] = [
+        call.kwargs["content"]
+        for call in bot.client.room_send.await_args_list
+        if call.kwargs["content"].get(SOURCE_KIND_KEY) == "hook_dispatch"
+    ]
+    assert sent[ORIGINAL_SENDER_KEY] == request.user_id
 
 
 @pytest.mark.asyncio

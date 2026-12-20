@@ -599,7 +599,7 @@ class LoadedPlugin:
         )
         _, reply = await emit_authored_turn(
             context.hooks.registry,
-            AuthoredTurnContext(**base, turn=turn, turn_id=turn.turn_id),
+            AuthoredTurnContext(**base, turn=turn, turn_id=turn.turn_id, _requester_id=context.requester_id),
         )
         return reply
 

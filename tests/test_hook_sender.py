@@ -36,6 +36,7 @@ from mindroom.hooks.context import (
     ApprovalDecisionInfo,
     ApprovalRequestedContext,
     ApprovalRequestInfo,
+    AuthoredTurnContext,
     BeforeResponseContext,
     CompactionHookContext,
     HookContext,
@@ -61,6 +62,7 @@ from mindroom.hooks.types import (
     EVENT_MESSAGE_RECEIVED,
     EVENT_SCHEDULE_FIRED,
     EVENT_SYSTEM_ENRICH,
+    EVENT_TURN_AUTHORED,
     ApprovalOutcome,
     EnrichmentItem,
     HookMessageSender,
@@ -74,6 +76,7 @@ from mindroom.matrix.provenance import stamped
 from mindroom.matrix.state import MatrixState
 from mindroom.matrix.users import INTERNAL_USER_ACCOUNT_KEY, AgentMatrixUser
 from mindroom.message_target import MessageTarget
+from mindroom.plugin_testing import load_plugin
 from mindroom.requester_identity import mindroom_user_id
 from mindroom.response_payload_preparation import DispatchPayloadInputs
 from mindroom.run_metadata_keys import MATRIX_MESSAGE_TARGET_ENRICHMENT_KEY
@@ -83,6 +86,7 @@ from mindroom.turn_policy import DispatchPlan, PreparedDispatch, ResponseAction
 from mindroom.turn_record import TurnRecord
 from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, GitHubPRScope, TurnRestrictions
 from mindroom.turns.dispatch import TurnDispatcher
+from tests import test_plugin_testing as harness
 from tests.access_schema_support import (
     refresh_memberships,
     with_current_room_member_access,
@@ -494,6 +498,58 @@ async def test_hook_send_cannot_override_context_requester(tmp_path: Path) -> No
     assert await ctx.send_message(room_id, "continue", requester_id=requester, extra_content=extra) == "$hook"
     assert sender.await_args.args[4][ORIGINAL_SENDER_KEY] == requester
     assert extra == {ORIGINAL_SENDER_KEY: "@different:localhost"}
+
+
+@pytest.mark.asyncio
+async def test_authored_hook_edit_and_dispatch_pin_the_admitted_requester(tmp_path: Path) -> None:
+    """Both wire layers keep the admitted human after an alias change, and explicit overrides cannot redirect it."""
+    requester, alias, other = harness.ALICE, "@bridge:example.org", "@other:example.org"
+    config = {**harness.CONFIG, "authorization": {"aliases": {requester: [alias]}}}
+    capture = AsyncMock(return_value=(True, None))
+    with (
+        load_plugin(harness.EXAMPLE, tmp_path, config=config, settings=harness.SETTINGS) as plugin,
+        patch("mindroom.plugin_testing.emit_authored_turn", capture),
+    ):
+        plugin.add_room(harness.ROOM, members={alias: "Bridge"})
+        await plugin.fire(EVENT_TURN_AUTHORED, agent="helper", sender=alias, room=harness.ROOM, body="hello")
+        capture.assert_awaited_once()
+        ctx = capture.await_args.args[1]
+        assert isinstance(ctx, AuthoredTurnContext)
+        assert ctx.turn.author_id == alias
+        ctx.config.authorization.aliases = {other: [alias]}
+        ctx.message_sender = build_hook_message_sender(
+            make_matrix_client_mock(),
+            ctx.config,
+            ctx.runtime_paths,
+            conversation_reader=make_conversation_reader_mock(),
+        )
+        send = AsyncMock(return_value=delivered_matrix_event("$hook"))
+        extra = {
+            ORIGINAL_SENDER_KEY: other,
+            "m.new_content": {"body": "updated", ORIGINAL_SENDER_KEY: alias},
+            "m.relates_to": {"rel_type": "m.replace", "event_id": "$old"},
+        }
+        with patch("mindroom.hooks.sender.send_matrix_message", send):
+            assert await ctx.send_message(harness.ROOM, "Notice", extra_content=extra) == "$hook"
+            assert (
+                await ctx.send_message(
+                    harness.ROOM,
+                    "Follow-up",
+                    requester_id=requester,
+                    trigger_dispatch=True,
+                    extra_content=extra,
+                )
+                == "$hook"
+            )
+            for invalid in (alias, other):
+                with pytest.raises(ValueError, match="Cannot override hook context requester_id"):
+                    await ctx.send_message(harness.ROOM, "Wrong requester", requester_id=invalid, trigger_dispatch=True)
+
+        assert send.await_count == 2
+        for call, source_kind in zip(send.await_args_list, ("hook", "hook_dispatch"), strict=True):
+            wire = stamped(call.args[2], call.kwargs["provenance"])
+            assert wire[SOURCE_KIND_KEY] == source_kind
+            assert wire[ORIGINAL_SENDER_KEY] == wire["m.new_content"][ORIGINAL_SENDER_KEY] == requester
 
 
 @pytest.mark.asyncio

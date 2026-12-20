@@ -737,6 +737,7 @@ class AuthoredTurnContext(HookContext):
     """Context for turn:authored hooks, before model or tool execution."""
 
     turn: AuthoredTurn
+    _requester_id: str = field(kw_only=True, repr=False)
 
 
 @dataclass(slots=True)
@@ -1289,11 +1290,13 @@ def _check_env_name(name: str) -> None:
         raise ValueError(msg)
 
 
-def _intrinsic_hook_requester_id(context: HookContext) -> str | None:
+def _intrinsic_hook_requester_id(context: HookContext) -> str | None:  # noqa: PLR0911 - one branch per requester shape
     """Read the requester carried by the hook's triggering event, if any."""
     envelope = message_envelope_for_hook_context(context)
     if envelope is not None:
         return envelope.requester_id
+    if isinstance(context, AuthoredTurnContext):
+        return context._requester_id
     if isinstance(context, ScheduleFiredContext):
         return context.created_by
     if isinstance(context, ReactionReceivedContext | CustomEventContext):

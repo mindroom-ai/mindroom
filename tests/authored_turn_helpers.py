@@ -34,13 +34,19 @@ def _authored_bot(tmp_path: Path, *, journal_store: EventJournalStore | None = N
     return bot
 
 
-def _human_event(event_id: str, content: dict[str, object], *, room_id: str = "!room:localhost") -> nio.RoomMessageText:
+def _human_event(
+    event_id: str,
+    content: dict[str, object],
+    *,
+    room_id: str = "!room:localhost",
+    author_id: str = "@user:localhost",
+) -> nio.RoomMessageText:
     return nio.RoomMessageText.from_dict(
         {
             "type": "m.room.message",
             "room_id": room_id,
             "event_id": event_id,
-            "sender": "@user:localhost",
+            "sender": author_id,
             "origin_server_ts": time.time_ns() // 1_000_000 + 1,
             "content": {"msgtype": "m.text", "body": "A standalone help question", **content},
         },
@@ -62,15 +68,19 @@ def _human_request(
     bot: AgentBot,
     *,
     thread_id: str | None = None,
+    author_id: str = "@user:localhost",
     **extra_content: object,
 ) -> tuple[ResponseRequest, int]:
     request = _plain_request(_target(thread_id=thread_id))
     envelope = request.response_envelope
     request = replace(
         request,
-        response_envelope=replace(envelope, origin=replace(envelope.origin, _human_authored=True)),
+        response_envelope=replace(
+            envelope,
+            origin=replace(envelope.origin, _human_authored=True, transport_sender_id=author_id),
+        ),
     )
-    source = _human_event("$event", extra_content, room_id=request.room_id)
+    source = _human_event("$event", extra_content, room_id=request.room_id, author_id=author_id)
     assert bot.client is not None
     bot.client._send = AsyncMock(return_value=RawRoomEventResponse(source))
     return request, source.server_timestamp

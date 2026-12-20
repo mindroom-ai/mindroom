@@ -385,7 +385,8 @@ async def offer_authored_turn(
     """Prove one fresh source and invoke only the hooks that can run for this admitted agent."""
     hooks = locked.deps.tool_runtime.hook_context
     if (
-        authored_offer_registry(locked, request, source_request=source_request) is not registry
+        (requester_id := request.user_id) is None
+        or authored_offer_registry(locked, request, source_request=source_request) is not registry
         or (participation is not None and not participation.approved)
         or (proof := _origin(source_request)) is None
     ):
@@ -412,7 +413,7 @@ async def offer_authored_turn(
         if (
             not authority()
             or not await locked.request_remains_authorized(request)
-            or canonical_human_requester_id(author, runtime.config, hooks.runtime_paths) != request.user_id
+            or canonical_human_requester_id(author, runtime.config, hooks.runtime_paths) != requester_id
         ):
             return None
         return await _read_unedited_source(locked, request.room_id, event_id)
@@ -450,7 +451,7 @@ async def offer_authored_turn(
             return False
 
     model_name = resolve_turn_model(runtime.config, hooks.runtime_paths, model_scope, budget).model_name
-    access = _Access(request.user_id, hooks, runtime, model_scope, budget, model_name, current, authority)
+    access = _Access(requester_id, hooks, runtime, model_scope, budget, model_name, current, authority)
     turn = AuthoredTurn(
         turn_id=request.turn_id,
         span_id=span_id,
@@ -474,6 +475,7 @@ async def offer_authored_turn(
         **hooks.base_kwargs(EVENT_TURN_AUTHORED, correlation_id_for_request(request)),
         turn=turn,
         turn_id=turn.turn_id,
+        _requester_id=requester_id,
     )
     offered, reply = await emit_authored_turn(registry, context)
     return AuthoredAdmission(turn, reply, config) if offered else None
