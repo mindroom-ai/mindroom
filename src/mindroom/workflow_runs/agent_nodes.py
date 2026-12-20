@@ -1454,7 +1454,6 @@ def _turn_outcome(
         cause = "timeout" if kind == "timeout" else outcome.cause
         return indeterminate(node, text or None, cause=cause)
     state = WorkflowNodeState.CANCELLED if kind == "cancelled" else WorkflowNodeState.FAILED
-    # Keep kind first: the store uses that JSON prefix to preserve skips without parsing diagnostics.
     return state, None, {"kind": kind, "message": text}
 
 

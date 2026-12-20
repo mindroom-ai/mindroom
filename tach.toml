@@ -4387,6 +4387,7 @@ depends_on = ["mindroom.workflow_runs.models", "mindroom.script_runs.models", "m
 from = ["mindroom.workflow_runs.replay"]
 expose = [
     "CALLING_NODE",
+    "DIRTY_AGENT_PREFIX",
     "DIRTY_DIGEST",
     "INTERRUPTED",
     "NO_AGENTS",
@@ -4404,6 +4405,7 @@ expose = [
     "fanout_branch",
     "indeterminate",
     "is_direct_agent",
+    "is_dirty_digest",
     "has_amendment_proof",
     "mandatory_history",
     "may_have_written",

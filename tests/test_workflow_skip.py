@@ -817,3 +817,69 @@ def main(args):
     assert "AgentError(skipped)" in (done.error or "")
     assert len(model.requests) == 1
     assert stack.counting_tool.calls == (2 if uncached else 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("workflow_database", ["sqlite", "postgres"], indirect=True)
+async def test_changed_prefix_keeps_a_skip_that_drained_during_shutdown(
+    parity_stack: LocalWorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ordinary recovery must keep a clean skip even if its job outlived the old workflow watcher."""
+    stack = parity_stack
+    stack.engine.agents = stack._agents
+    entered, draining, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def hang() -> None:
+        entered.set()
+        try:
+            await asyncio.Future()
+        finally:
+            draining.set()
+            await release.wait()
+
+    model = stack.child_script([Await(hang), *answer("never")], answer("accidental retry"))
+    stack.script_agents(monkeypatch)
+    source = """\
+from mindroom.workflow import AgentError, PartialFailure, agent, parallel, tool
+
+
+def review():
+    tool("counter", "count", cached=False)
+    return agent("Review")
+
+
+def main(args):
+    try:
+        return parallel(review, lambda: tool("counter", "append", line="peer report"))
+    except PartialFailure as exc:
+        error = exc.errors.get(0)
+        if set(exc.errors) != {0} or not isinstance(error, AgentError) or error.kind != "skipped":
+            raise
+        return exc.results
+"""
+    handle = await _start_job(stack, source)
+    run_id = handle["run_id"]
+    await stack.until(entered.is_set)
+    reviewer = await _working_review(stack)
+    assert reviewer.handle is not None
+    await stack.until(lambda: any(n.result == "appended" for n in stack.store.nodes(run_id)))
+    try:
+        await stack.call("workflow_write", action="skip", run_id=run_id, node_id=f"n{reviewer.seq}", reason="Enough")
+        await stack.until(draining.is_set)
+        await stack.engine.close()
+    finally:
+        release.set()
+    await wait_for_status(stack.jobs, reviewer.handle.ref, "cancelled")
+    saved = stack.store.get_node(run_id, reviewer.key)
+    assert saved is not None
+    assert (saved.state, saved.digest) == (WorkflowNodeState.RUNNING, reviewer.digest)
+    assert stack.store.amendments(run_id) == []
+
+    await stack.restart()
+    stack.engine.agents = stack._agents
+    await stack.next_primary()
+    done = await stack.engine.wait(run_id)
+    assert (done.state, done.attempt) == (WorkflowRunState.COMPLETED, 2)
+    assert (stack.counting_tool.calls, stack.counting_tool.lines) == (3, ["peer report"])
+    assert (done.result, len(model.requests)) == ([None, "appended"], 1)

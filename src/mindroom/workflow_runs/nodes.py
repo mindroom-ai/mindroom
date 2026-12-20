@@ -77,7 +77,6 @@ from mindroom.workflow_runs.models import (
 from mindroom.workflow_runs.peers import finish_inbox, prepare_script_peer, session_turn_message, valid_wait_seconds
 from mindroom.workflow_runs.replay import (
     CALLING_NODE,
-    DIRTY_DIGEST,
     INTERRUPTED,
     NO_AGENTS,
     OWNER_NOT_READY,
@@ -90,6 +89,7 @@ from mindroom.workflow_runs.replay import (
     decide,
     indeterminate,
     is_direct_agent,
+    is_dirty_digest,
     mandatory_history,
     nested_key,
     node_digest,
@@ -651,7 +651,10 @@ async def _admit_live(
     digest = node_digest(ordinary.kind, ordinary.args) if turn_ctx is None else turn_ctx.digest
     previous = (
         saved
-        if saved is not None and saved.state is WorkflowNodeState.COMPLETED and saved.digest not in ("", DIRTY_DIGEST)
+        if saved is not None
+        and saved.state is WorkflowNodeState.COMPLETED
+        and saved.digest
+        and not is_dirty_digest(saved.digest)
         else None
     )
     if (

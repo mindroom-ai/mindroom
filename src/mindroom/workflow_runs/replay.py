@@ -27,6 +27,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "CALLING_NODE",
+    "DIRTY_AGENT_PREFIX",
     "DIRTY_DIGEST",
     "INTERRUPTED",
     "NO_AGENTS",
@@ -45,6 +46,7 @@ __all__ = [
     "has_amendment_proof",
     "indeterminate",
     "is_direct_agent",
+    "is_dirty_digest",
     "mandatory_history",
     "may_have_written",
     "nested_key",
@@ -77,6 +79,7 @@ type Outcome = tuple[WorkflowNodeState, object, dict[str, object] | None]
 
 # Written onto earlier-attempt rows after a node that ran, so they rerun without colliding with explicit reruns ('').
 DIRTY_DIGEST = "dirty"
+DIRTY_AGENT_PREFIX = f"{DIRTY_DIGEST}:"
 _UNPROVEN = "unproven:"
 _WIRE = "wire-v1:"
 INTERRUPTED: dict[str, object] = {"kind": "interrupted", "message": "The call was interrupted before its tool ran."}
@@ -147,17 +150,23 @@ def wire_digest(request: NodeRequest, *, reused: WorkflowNode | None = None) -> 
     return digest
 
 
+def is_dirty_digest(digest: str) -> bool:
+    """A dirty agent retains its original digest, but its result is still invalidated."""
+    return digest == DIRTY_DIGEST or digest.startswith(DIRTY_AGENT_PREFIX)
+
+
 def is_direct_agent(node: WorkflowNode) -> bool:
     """A broker-gated delegation displays as an agent but retains the original tool identity."""
     if node.kind != "agent":
         return False
-    if node.digest == node_digest("agent", node.request):
+    digest = node.digest.removeprefix(DIRTY_AGENT_PREFIX)
+    if digest == node_digest("agent", node.request):
         return True
     if node.request.get("sandbox") is not True:
         return False
     # Scratch placement may have made an implied sandbox explicit only in the stored request.
     unprojected = {key: value for key, value in node.request.items() if key != "sandbox"}
-    return requests_dedicated_worker(unprojected) and node.digest == node_digest("agent", unprojected)
+    return requests_dedicated_worker(unprojected) and digest == node_digest("agent", unprojected)
 
 
 def _unstarted_wait(node: WorkflowNode) -> bool:
@@ -193,7 +202,7 @@ def ordinary_digest(request: NodeRequest, saved: WorkflowNode | None) -> str:
     """Compare a bare tool to its saved owner without resolving today's catalog."""
     digest = node_digest(request.kind, request.args)
     if saved is not None and request.kind == "tool" and "toolkit" not in request.args:
-        if saved.kind == "tool" and saved.digest not in ("", DIRTY_DIGEST):
+        if saved.kind == "tool" and saved.digest and not is_dirty_digest(saved.digest):
             bare = {k: v for k, v in saved.request.items() if k != "toolkit"}
             if node_digest("tool", bare) == digest:
                 return saved.digest
@@ -395,17 +404,18 @@ def decide(  # noqa: C901, PLR0911, PLR0912 - one outcome classification across 
         return "attach"
     if digest is None:
         return "identity"
+    if (
+        saved.state is WorkflowNodeState.FAILED
+        and (saved.error or {}).get("kind") == "skipped"
+        and saved.digest.removeprefix(DIRTY_AGENT_PREFIX) == digest
+        and is_direct_agent(saved)
+    ):
+        # Only a settled skip may reuse the original identity of a dirty call, never as amendment proof.
+        return "hit"
     if saved.digest != digest:
         return "run"
     if live:
         return "attach"
-    if (
-        saved.state is WorkflowNodeState.FAILED
-        and saved.kind == "agent"
-        and (saved.error or {}).get("kind") == "skipped"
-    ):
-        # An intentional skip is reused, but loose identity is no more proof than any other cache hit.
-        return "hit"
     return "hit" if saved.state is WorkflowNodeState.COMPLETED and cached else "run"
 
 

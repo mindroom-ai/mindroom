@@ -50,6 +50,7 @@ from mindroom.workflow_runs.postgres_backend import (
     PostgresSchemaError,
 )
 from mindroom.workflow_runs.replay import (
+    DIRTY_AGENT_PREFIX,
     DIRTY_DIGEST,
     has_amendment_proof,
     mandatory_history,
@@ -2244,15 +2245,14 @@ def _forget_after(connection: WorkflowConnection, run_id: str, key: str, attempt
     """Mark each earlier-attempt call after *key* dirty so it runs again when reached.
 
     What follows the node in its lane or in a lane opened there, and the same after each group around it, gets
-    `DIRTY_DIGEST` (including live rows from earlier attempts). Explicit reruns (`digest = ''`) and indeterminate
-    rows keep their own digests and rules, as do settled reviewer skips, which persist for the same call.
+    a dirty marker (including live rows from earlier attempts). Agents keep their original identity in the marker
+    so a clean skip can still be replayed after its job settles. Explicit reruns (`digest = ''`) and indeterminate
+    rows keep their own digests and rules.
     No row of the node's own attempt or a later one is touched.
     """
     # A reservation is attempt zero; the engine creates nodes only after the first attempt starts.
     if attempt <= 1:
         return
-    # Agent outcomes write kind first. Read only that prefix: PostgreSQL jsonb rejects even an escaped NUL.
-    skip_prefix = _dumps({"kind": "skipped"})[:-1]
     if isinstance(connection, PostgresConnection):
         lanes: list[str] = []
         indices: list[int] = []
@@ -2264,9 +2264,9 @@ def _forget_after(connection: WorkflowConnection, run_id: str, key: str, attempt
             group = parent_group(lane)
         connection.execute(
             """
-            UPDATE workflow_nodes n SET digest = ? WHERE run_id = ?
-            AND state != 'indeterminate' AND digest != '' AND attempt < ? AND protected = 0
-            AND (state != 'failed' OR kind != 'agent' OR substr(error_json, 1, ?) != ?)
+            UPDATE workflow_nodes n SET digest = CASE WHEN kind = 'agent' THEN ? || digest ELSE ? END
+            WHERE run_id = ? AND state != 'indeterminate' AND attempt < ? AND protected = 0
+            AND digest NOT IN ('', ?) AND substr(digest, 1, ?) != ?
             AND EXISTS (
                 SELECT 1 FROM unnest(?::text[], ?::bigint[]) AS g(lane, idx)
                 WHERE (n.lane = g.lane AND n.idx > g.idx)
@@ -2274,16 +2274,26 @@ def _forget_after(connection: WorkflowConnection, run_id: str, key: str, attempt
                       AND COALESCE(substring(substr(n.lane, char_length(g.lane) + 2) FROM '^[+-]{0,1}[0-9]+')::bigint, 0) > g.idx)
             )
             """,
-            (DIRTY_DIGEST, run_id, attempt, len(skip_prefix), skip_prefix, lanes, indices),
+            (
+                DIRTY_AGENT_PREFIX,
+                DIRTY_DIGEST,
+                run_id,
+                attempt,
+                DIRTY_DIGEST,
+                len(DIRTY_AGENT_PREFIX),
+                DIRTY_AGENT_PREFIX,
+                lanes,
+                indices,
+            ),
         )
         return
     group = key
     while group is not None:
         lane, index = split_key(group)
         connection.execute(
-            "UPDATE workflow_nodes SET digest = :dirty WHERE run_id = :run "
-            "AND state != 'indeterminate' AND digest != '' "
-            "AND (state != 'failed' OR kind != 'agent' OR substr(error_json, 1, :skip_size) != :skip) "
+            "UPDATE workflow_nodes SET digest = CASE WHEN kind = 'agent' THEN :prefix || digest ELSE :dirty END "
+            "WHERE run_id = :run AND state != 'indeterminate' "
+            "AND digest NOT IN ('', :dirty) AND substr(digest, 1, :prefix_size) != :prefix "
             "AND attempt < :attempt AND protected = 0 "
             "AND ((lane = :lane AND idx > :idx) "
             "OR (substr(lane, 1, :size + 1) = :lane || '/' AND CAST(substr(lane, :size + 2) AS INTEGER) > :idx))",
@@ -2294,8 +2304,8 @@ def _forget_after(connection: WorkflowConnection, run_id: str, key: str, attempt
                 "lane": lane,
                 "idx": index,
                 "size": len(lane),
-                "skip_size": len(skip_prefix),
-                "skip": skip_prefix,
+                "prefix_size": len(DIRTY_AGENT_PREFIX),
+                "prefix": DIRTY_AGENT_PREFIX,
             },
         )
         group = parent_group(lane)
