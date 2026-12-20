@@ -11,6 +11,7 @@ from unittest.mock import DEFAULT, Mock
 import pytest
 
 import mindroom.workflow as sdk
+from mindroom.config.models import ToolConfigEntry
 from mindroom.delegation.background import delegation_child
 from mindroom.delegation.state import SPENT_RUNS_KEY, child_execution_identity
 from mindroom.delegation.storage import open_child_storage
@@ -20,11 +21,14 @@ from mindroom.script_runs.models import ScriptRunState
 from mindroom.script_runs.reasons import PLUGIN_TOOLS_CHANGED
 from mindroom.session_storage import store as conversation_store
 from mindroom.session_storage.store import delete_runs_in_transaction
+from mindroom.tool_system.authoring import Toolkit, tool
 from mindroom.workflow_runs.models import NodeProtection
 from mindroom.workflow_runs.session_forks import FORK_SEED
 from mindroom.workflow_runs.store import WorkflowRunStoreError
+from mindroom.workflow_runs.structured import SCHEMA_TURNS
 from tests.fakes.scripted_model import Await, answer, calls, tool_call, usage
 from tests.minimal_agent_fixtures import agent_cli_api, install_scripted_shell  # noqa: F401 - shared fixture
+from tests.scripted_agent_helpers import registered_toolkit
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.workflow_fork_helpers import ask, assert_tool_history, configure_model_switch, fork
 from tests.workflow_fork_helpers import stack as stack  # noqa: PLC0414 - pytest registers the imported fixture
@@ -508,6 +512,49 @@ async def test_fork_after_restart_keeps_only_verified_replay_history(stack: Work
         [("branch-evidence", "invented-mint-5162")] if after_tool else []
     )
     assert stack.counting_tool.calls == int(after_tool)
+
+
+@pytest.mark.asyncio
+async def test_fork_refuses_unpinned_history_replayed_by_a_successful_retry(stack: WorkflowStack) -> None:
+    """A same-child retry can see a failed turn's tool result even though its new generation doesn't pin it."""
+    sentinel = "invented-earlier-tool-result"
+
+    class EvidenceTools(Toolkit):
+        name = "evidence"
+
+        @tool(read_only=True)
+        def read_evidence(self) -> str:
+            """Read the evidence for this inquiry."""
+            return sentinel
+
+    with registered_toolkit("evidence", EvidenceTools, function_names=("read_evidence",)):
+        stack.context.config.agents[stack.context.agent_name].tools.append(ToolConfigEntry(name="evidence"))
+        read = tool_call("read_evidence", "earlier-read")
+        stack.child_script(answer("First answer"), calls(read), *(answer("not JSON") for _ in range(SCHEMA_TURNS)))
+        source = {"name": "root"}
+        first = ask("@0", 1, "Start investigating")
+        second = ask("@0", 2, "Is the finding confirmed?") | {"schema": {"type": "boolean"}}
+        await stack.result("@0", "session", source)
+        await stack.result("@1", "turn", first)
+        with pytest.raises(NodeFailed) as failure:
+            await stack.result("@2", "turn", second)
+        assert failure.value.kind == "schema"
+        failed = _node(stack, "@2")
+        assert not failed.links.get("made")
+        old = delegation_child(stack.node_job("@2"))
+
+        await stack.end_attempt(ScriptRunState.FAILED)
+        await stack.resume(stack.run_id)
+        assert (await stack.submit("@0", "session", source)).cached
+        assert (await stack.submit("@1", "turn", first)).cached
+        model = stack.child_script(answer("true"))
+        assert await stack.result("@2", "turn", second) is True
+        assert _node(stack, "@2").generation > failed.generation
+        assert delegation_child(stack.node_job("@2")).session_id == old.session_id
+        assert any(msg.role == "tool" and msg.content == sentinel for msg in model.requests[0].messages)
+
+        with pytest.raises(WorkflowRunStoreError, match="exact session history is unavailable"):
+            await stack.result("@3", "session", fork("@0", 2, "branch"))
 
 
 @pytest.mark.asyncio

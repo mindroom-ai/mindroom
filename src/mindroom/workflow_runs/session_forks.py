@@ -17,7 +17,8 @@ from mindroom.delegation.storage import (
     probe_child_storage,
     read_child_record,
 )
-from mindroom.history.types import history_scope_state_from_metadata
+from mindroom.history.run_visibility import replays_in_scope
+from mindroom.history.types import history_scope_state_from_metadata, owner_scope
 from mindroom.llm.message_meta import UNSET
 from mindroom.llm.messages import media_items
 from mindroom.llm.runs import RunRecord, RunStatus
@@ -271,6 +272,9 @@ def _read_fork_history(
     # Local compaction hides covered runs without deleting them. Check the stored prefix, but let normal
     # continuation use only the live replay view (including its summary and tool-output pruning).
     rows = store.list_runs(session_id) if session.summary is not None else session.runs
+    if not local:
+        scope = owner_scope(session)
+        rows = [run for run in rows if replays_in_scope(run, scope)]
     pruned = history_scope_state_from_metadata(session.metadata).pruned_tool_output_map()
     index = {run.run_id: pos for pos, run in enumerate(rows)}
     records = []
@@ -278,7 +282,8 @@ def _read_fork_history(
     for part in history:
         for run_id, digest in part["runs"]:
             pos = index.get(run_id, -1)
-            if pos <= last_index:
+            # Copy every visible row through the cut, but ignore later advances in the source.
+            if pos <= last_index or (not local and pos != last_index + 1):
                 raise SessionForkError(_HISTORY_UNAVAILABLE)
             last_index = pos
             run = rows[pos]
