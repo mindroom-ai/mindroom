@@ -187,6 +187,7 @@ Even `git diff` through a general shell tool can count as a possible write and p
 The skip-specific cut opens only after the group has settled and the original would fail from the skip alone.
 An uncaught failure without an accepted replacement still fails the run, with the other results retained at their original positions.
 Ordinary resume of the same call reuses a clean skip; use explicit `rerun` to retry it deliberately.
+Keep a skip-capable backend throughout recovery: do not downgrade while a skipped workflow is unfinished, because an older server does not preserve the skip or offer its amendment cut.
 
 ## What The Script Can Call
 
@@ -355,7 +356,8 @@ It needs no special tool, so it works with every model, in standard and in minim
 - An answer without a JSON value, or with one that does not match, is corrected by the same agent in a further turn: `Your answer did not match the schema: <error>. Reply with only the corrected fenced json block.`
   The agent keeps its conversation, each turn is a job and a [cost](#cost) entry of its own, and the turns share the call's `timeout`.
 - After 5 turns the call raises `AgentError` with kind `schema`: `Agent '<name>' did not return JSON matching the schema after 5 attempts. Last error: <error>.`
-  A resume runs it again, unless one of its turns started a tool call: then the call is `indeterminate`, as any call that may have written.
+  A resume runs it again unless a tool call in any turn may have written, in which case it is `indeterminate` and must be named in `rerun` to run again.
+  A recorded read-only tool call does not by itself prevent replay.
   The same holds when a further turn fails, is cancelled, times out or is cut off by a restart: what an earlier turn did still counts.
 - `schema` and `output_path` cannot be used together, since the file would hold an answer before it is checked.
   Such a call fails with kind `schema` before any agent starts.

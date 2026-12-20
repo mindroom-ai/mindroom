@@ -134,11 +134,34 @@ def _hold_one_reviewer(
 
     model = stack.child_script(
         [Await(hang), *answer("never")],
-        *(answer("usable") for _ in range(peer_count)),
+        *(answer(f"Peer review {index + 1}") for index in range(peer_count)),
         answer("review summary"),
     )
     stack.script_agents(monkeypatch)
     return model, entered, stopped
+
+
+def _expected_reviews(
+    stack: LocalWorkflowStack,
+    group_id: str,
+    skipped_index: int,
+    *,
+    fallback: bool,
+) -> list[object]:
+    group = stack.store.node_by_id(stack.run_id, group_id)
+    assert group is not None
+    assert group.request["op"] == "parallel"
+    assert group.members is not None
+    # Match the settled results by lane, not by the order the model started its turns.
+    results = {
+        node.lane: node.result
+        for node in stack.store.nodes(group.run_id)
+        if node.kind == "agent" and node.state is WorkflowNodeState.COMPLETED
+    }
+    if fallback:
+        results[group.members[0]] = "appended"
+    results[group.members[skipped_index]] = None
+    return [results[lane] for lane in group.members]
 
 
 @pytest.mark.asyncio
@@ -169,8 +192,7 @@ async def test_live_skip_keeps_nine_reviews_and_continues(
     [straggler] = [node["id"] for node in listed if node["kind"] == "agent" and node["status"] == "running"]
     detail = json.loads(await stack.call("workflow_read", action="node", run_id=run_id, node_id=straggler))
     branch = detail["branch"]
-    group = json.loads(await stack.call("workflow_read", action="node", run_id=run_id, node_id=branch["group_id"]))
-    assert group["request"]["op"] == "parallel"
+    expected = _expected_reviews(stack, branch["group_id"], branch["index"], fallback=mode == "handled-peer")
     arguments = {"action": "skip", "run_id": run_id, "node_id": straggler, "reason": "Nine reviews suffice"}
     if candidate is not None:
         if mode in {"saved", "changed-saved-args"}:
@@ -201,9 +223,6 @@ async def test_live_skip_keeps_nine_reviews_and_continues(
         assert (len(model.requests), stack.counting_tool.lines) == (10, ["review cleanup"])
         return
     assert done.state is WorkflowRunState.COMPLETED, done.error
-    expected: list[str | None] = ["usable"] * 10
-    expected[0] = "appended" if mode == "handled-peer" else "usable"
-    expected[branch["index"]] = None
     assert done.result == {"reviews": expected, "summary": "review summary"}
     assert (len(model.requests), stack.counting_tool.lines) == (
         peer_agents + 2,
