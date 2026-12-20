@@ -135,7 +135,7 @@ class _Access:
         route: IsolatedModelRoute,
         prompt: str,
         instructions: Sequence[str],
-        authorize: Callable[[], Awaitable[bool]],
+        authorize: Callable[[], Awaitable[Callable[[], bool] | None]],
     ) -> str:
         """Run the configured chat policy and retain only metadata, including for failed or cancelled calls."""
         usage: list[HelperUsage] = []
@@ -144,33 +144,38 @@ class _Access:
         config, registry = runtime.config, self.hooks.registry
         started_at = datetime.now(UTC)
 
-        async def validate() -> bool:
-            allowed = await authorize()
+        async def prepare_dispatch() -> Callable[[], bool] | None:
+            still_authorized = await authorize()
             task = asyncio.current_task()
             if task is not None and task.cancelling():
                 raise asyncio.CancelledError
             # A plugin's live room lookup can outlast the source and requester proof from preflight.
-            if allowed is not True or not await self.source_current():
-                return False
-            live = runtime.config
-            with entity_ai_policy_scope(live, self.hooks.agent_name):
-                return (
-                    live is config
-                    and self.hooks.registry is registry
-                    and runtime.accepting_work
-                    and self.route() == route
-                    and is_model_allowed(
-                        live.ai_policy,
-                        live.models,
-                        route.model_name,
-                        purpose="chat",
+            if still_authorized is None or not await self.source_current():
+                return None
+
+            def validate() -> bool:
+                live = runtime.config
+                with entity_ai_policy_scope(live, self.hooks.agent_name):
+                    return (
+                        live is config
+                        and self.hooks.registry is registry
+                        and runtime.accepting_work
+                        and self.route() == route
+                        and is_model_allowed(
+                            live.ai_policy,
+                            live.models,
+                            route.model_name,
+                            purpose="chat",
+                        )
+                        and still_authorized()
                     )
-                )
+
+            return validate
 
         try:
             if self.route() == route and await self.source_current():
                 with isolated_model_logging():
-                    async with IsolatedHttpClient(route, validate) as client:
+                    async with IsolatedHttpClient(route, prepare_dispatch) as client:
                         provider = await asyncio.to_thread(build_isolated_model_provider, config, paths, route, client)
                         result = await complete_prompt_with_failed_usage(
                             provider,
