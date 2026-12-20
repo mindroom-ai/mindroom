@@ -254,6 +254,7 @@ Matrix sync callback
 | `tool_jobs/wait_note.py` | Generated wait guidance and exact recognition for size-limited tool previews |
 | `tool_jobs/detached.py` | `DetachedSessionJobs` owns the private headless session journal and coalesced notices; `DetachedJobTurn` gates admission and drains active jobs for one send |
 | `delegation/background.py` | A subagent call's job: the child it is known by, its saved snapshot, its outcome, and its cleanup inside the generic execution owner |
+| `delegation/fork_policy.py` | Pinned execution policy for delegated jobs that inherit a workflow session fork |
 | `delegation/steering.py` | Parent-owned in-process mailbox for updates to a running managed subagent turn |
 | `delegation/job_approvals.py` | A child's approval requests, asked through the cards of the job that runs it |
 | `tool_jobs/instances.py` | Per-storage-root settings and lookup of the scoped or published runtime |
@@ -314,6 +315,7 @@ Matrix sync callback
 | `workflow_runs/nodes.py` | Script gateway calls and node dispatch: admitting and replaying saved calls on resume, tool nodes and delegated gates on the broker with their dispatch handles, reconciling unsettled nodes from their handles, and observing script exit after finish |
 | `workflow_runs/interactions.py` | Human questions and peer waits on the engine: posting and closing question cards, child agent `ask_user` waits and requester answers, and peer message send/wait and script `inbox()` waits |
 | `workflow_runs/agent_nodes.py` | The agents of a workflow run: an `agent()` or session turn call started as a subagent job under the rules of `run_subagent`, the wait for that job with working time and approval waits, schema correction retries, settling the node from the child's own runs, and live node prompts |
+| `workflow_runs/session_forks.py` | Workflow session cuts, pinned replay rows, and history-only seeding of isolated child sessions |
 | `workflow_runs/recovery.py` | Which interruptions of an attempt resume its run on its own, and the pass that deletes intents no job holds, records how ended attempts left their runs, and replays the runs that no unfinished job owns |
 | `workflow_runs/answers.py` | What a run posts in its thread and how people answer it: signable thread notices measured as edits and sent with retries, question IDs and cards posted idempotently and edited when closed, which answers count and why one does not, the client's answer event with its rejection, and `!answer` |
 | `workflow_runs/structured.py` | Structured agent output: checks a call's JSON Schema, builds the prompt that asks for a matching value, reads the value from an answer, and says what is wrong with it |

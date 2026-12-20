@@ -35,6 +35,15 @@ Do not downgrade in place or allow automatic rollback to a backend without skip 
 If rollback is required, stop all writers and restore the coordinated offline pre-upgrade backup of configuration and persistent storage before starting the older backend.
 Restoring storage does not undo external effects.
 
+## Workflow session forks
+
+New delegation snapshots include a fork policy field even when its value is `null`.
+Older backends cannot read those snapshots, even for ordinary jobs paused for approval, and cannot enforce fork policy pins.
+Do not mix backend versions, downgrade in place, or allow automatic rollback, even if no workflow has used a fork.
+Before upgrading, stop all writers and take a coordinated offline backup of configuration and persistent storage.
+If rollback is required, stop all writers and restore that backup before starting the older backend.
+Restoring storage does not undo external effects.
+
 ## Room Files, share queue, and standing sharing rules removal
 
 Before upgrading or recovering data, stop all writers and make offline copies of the full `tracking/room_files/` and `sharing/` directories from the storage root, including the index, blobs, and any SQLite companion files.

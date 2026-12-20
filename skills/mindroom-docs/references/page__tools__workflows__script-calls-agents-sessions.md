@@ -225,5 +225,41 @@ def review_loop(task, test_command):
 - Each turn is its own background job and usage entry, and the graph shows turn nodes linked to their session node with a turn count.
 - A session handles one turn at a time: calling `s.ask(...)` while `s` is already in a turn fails with `Session '<name>' is already in a turn. Wait for it or spawn another agent.`.
 - Different sessions can run concurrently, for example `parallel([lambda: a.ask(x), lambda: b.ask(y)])`.
-- On resume, a turn whose message and earlier session history match its saved turn is reused from cache. A new turn after the last saved turn continues the saved child. If an earlier turn changed or reran as a new generation (in any lane), later turns of that session miss too; the first changed turn after saved turns starts a fresh child with an `Earlier conversation:` transcript of the saved turns before it, and later turns continue that fresh child.
+- On resume, a turn whose message and earlier session history match its saved turn is reused from cache.
+  A new turn after the last saved turn continues the saved child.
+  If an earlier turn changed or reran as a new generation (in any lane), later turns of that session miss too.
+  The first changed turn after saved turns starts a fresh child with an `Earlier conversation:` transcript for ordinary sessions or the verified message history for forks.
 - Peer messages queued for a session between turns are placed in front of its next `s.ask(...)` message under `Messages received since your last turn:`.
+
+### Branch a conversation
+
+```python
+from mindroom.workflow import parallel, spawn
+
+
+def main(args):
+    researcher = spawn("researcher")
+    researcher.ask("Investigate the cause of the slow build.")
+    a = researcher.fork("quick-fix")
+    b = researcher.fork("long-term-fix")
+    researcher.ask("Write a short status update for the team.")
+    return parallel([lambda: a.ask("Propose a quick fix."), lambda: b.ask("Propose a long-term fix.")])
+```
+
+`fork(name=None)` branches the conversation through the source's latest `ask()`, including stored tool calls and results, without calling the model or running those tools again.
+Every `ask()` through that point must have succeeded; a fork cannot skip a failed ask.
+An ordinary session can finish a turn after resuming under a different policy or switching to a newly granted, already configured model mid-turn, but that turn cannot be included in a fork.
+A pinned branch instead fails to resume after approval if its policy changed and refuses mid-turn switches to newly granted models.
+You can fork before the first `ask()` or fork an existing branch.
+The branch registers under its own peer name, but regular named `spawn()` and `agent()` calls can still share a name and receive the same peer messages.
+The branch retains the source's agent options except `output_path` and does not see later turns in the source or other branches.
+Normal history limits still apply.
+Wait for a busy session to finish before forking: a fork needs a settled history that can still be replayed, and refuses rather than substituting a transcript if history was lost or compacted.
+The source rows must still be available until the branch's first successful `ask()`.
+Once a branch `ask()` succeeds, even rerunning its first `ask()` uses the branch's own inherited rows instead of rereading the source.
+A rerun cannot restore inherited history that was pruned or compacted in the branch.
+Continue a branch with its workflow's `ask()`, not `continue_subagent`.
+A branch needs a compatible agent, model, persona, tool, and worker policy to do new work.
+The model check covers settings authored in config, such as a saved Ollama `host`, not the primary operator's routing, credentials, network, or environment settings such as `OPENAI_BASE_URL`.
+For MCP, fork policy compatibility covers function filters, not endpoints or credentials.
+For files in scratch space, the branch can replay a stored receipt but does not copy the file bytes.

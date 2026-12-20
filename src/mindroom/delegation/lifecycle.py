@@ -1562,6 +1562,7 @@ def prepare_child_turn(
         dedicated_worker=dedicated_worker,
         worker_resource_profile=worker_resource_profile,
         worker_sandbox=worker_sandbox,
+        workflow_fork_policy=previous.workflow_fork_policy if previous is not None else None,
         max_cost_usd=max_cost_usd,
     )
 

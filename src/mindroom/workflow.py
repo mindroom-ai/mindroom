@@ -725,6 +725,15 @@ class Session:
     def __init__(self, key: str, name: str) -> None:
         self._key, self._name, self._turn, self._lock = key, name, 0, threading.Lock()
 
+    def fork(self, name: str | None = None) -> Session:
+        """Branch at the current settled turn without running the agent or copying its output path."""
+        _current_lane("fork")
+        key = _next_key()
+        label = f"{self._name}-fork-{key}" if name is None else str(name)
+        with self._lock:
+            _call("session", {"fork": self._key, "turn": self._turn, "name": label}, key=key, name=label)
+        return Session(key, label)
+
     @overload
     def ask(
         self,
