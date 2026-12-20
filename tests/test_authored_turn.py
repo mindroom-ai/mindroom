@@ -18,6 +18,7 @@ from aiohttp.test_utils import TestServer
 from fastapi import FastAPI, HTTPException, Request
 from nio.durable import RecordKind, SyncRecord
 
+from mindroom import authored_turn as authored_hooks
 from mindroom import plugin_http
 from mindroom.ai import stream_agent_response
 from mindroom.api import room_reads
@@ -30,7 +31,6 @@ from mindroom.config.models import ModelConfig, ModelPricing, ReasoningConfig
 from mindroom.constants import ORIGINAL_SENDER_KEY, SOURCE_KIND_KEY
 from mindroom.dispatch_handoff import PreparedIngress
 from mindroom.dispatch_recovery_context import turn_dispatch_recovery_scope
-from mindroom.hooks import authored as authored_hooks
 from mindroom.hooks.registry import HookRegistry
 from mindroom.journal_dispatch import _route_as_message
 from mindroom.matrix.client_visible_messages import RawRoomEventResponse

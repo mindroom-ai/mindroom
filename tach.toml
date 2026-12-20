@@ -201,7 +201,7 @@ visibility = [
 path = "mindroom.dispatch_recovery_context"
 depends_on = []
 visibility = [
-    "mindroom.hooks.authored",
+    "mindroom.authored_turn",
     "mindroom.journal_dispatch",
     "mindroom.turns.ingress",
     "mindroom.voice.ingress",
@@ -816,7 +816,7 @@ visibility = [
 path = "mindroom.matrix.agent_authored"
 depends_on = ["mindroom.constants"]
 visibility = [
-    "mindroom.hooks.authored",
+    "mindroom.authored_turn",
     "mindroom.listening.service",
     "mindroom.matrix.journal_ingress",
     "mindroom.orchestration.todo_poke_runtime",
@@ -1359,7 +1359,7 @@ depends_on = [
     "mindroom.logging_config",
 ]
 visibility = [
-    "mindroom.hooks.authored",
+    "mindroom.authored_turn",
     "mindroom.api.composer",
     "mindroom.api.dictation",
     "mindroom.call_transcripts",
@@ -6831,7 +6831,7 @@ depends_on = [
     "mindroom.authorization",
 ]
 visibility = [
-    "mindroom.hooks.authored",
+    "mindroom.authored_turn",
     "mindroom.turn_rerun",
     "mindroom.approval.continuation_runner",
     "mindroom.edit_regenerator",
@@ -6983,7 +6983,7 @@ depends_on = [
     "mindroom.timing",
     "mindroom.turn_origin",
     "mindroom.hooks.execution",
-    "mindroom.hooks.authored",
+    "mindroom.authored_turn",
     "mindroom.run_telemetry",
     "mindroom.turn_plan",
     "mindroom.reply_turn.workflow",
@@ -9016,7 +9016,7 @@ depends_on = [
     "mindroom.tool_system.events",
 ]
 visibility = [
-    "mindroom.hooks.authored",
+    "mindroom.authored_turn",
     "mindroom.plugin_http",
     "mindroom.scheduling.tasks",
     "mindroom.custom_tools.poll_snapshot",
@@ -10419,7 +10419,7 @@ path = "mindroom.hooks.authored_types"
 depends_on = []
 
 [[modules]]
-path = "mindroom.hooks.authored"
+path = "mindroom.authored_turn"
 depends_on = [
     "mindroom.agent_loop.helper",
     "mindroom.ai_policy",
@@ -10446,6 +10446,7 @@ depends_on = [
     "mindroom.turn_model",
     "mindroom.turn_origin",
 ]
+visibility = ["mindroom.response_runner"]
 
 [[modules]]
 path = "mindroom.hooks.context"
@@ -17639,7 +17640,7 @@ depends_on = [
 ]
 visibility = [
     "mindroom.ai_runtime",
-    "mindroom.hooks.authored",
+    "mindroom.authored_turn",
     "mindroom.mid_turn_judgment",
     "mindroom.reply_turn.request",
     "mindroom.response_lifecycle",

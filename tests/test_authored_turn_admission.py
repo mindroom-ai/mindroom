@@ -11,6 +11,7 @@ from uuid import uuid4
 import nio
 import pytest
 
+from mindroom import authored_turn as authored_hooks
 from mindroom import plugin_api
 from mindroom.authorization import ReplyMembershipPendingError
 from mindroom.cancellation import classify_cancel_source, request_task_cancel
@@ -24,7 +25,6 @@ from mindroom.event_journal.models import (
     IngestionRecordAdmission,
     IngestionRecordDisposition,
 )
-from mindroom.hooks import authored as authored_hooks
 from mindroom.matrix.client_visible_messages import RawRoomEventResponse
 from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
 from mindroom.matrix.room_membership import capture_room_dispatch_evidence, observe_sync_room_changes
