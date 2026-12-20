@@ -20,22 +20,26 @@ from mindroom import plugin_http
 from mindroom.ai import stream_agent_response
 from mindroom.api.app_state import EmbeddedRuntime, ensure_app_state
 from mindroom.api.client_sessions import client_session_store
+from mindroom.config.agent import AgentConfig
 from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.budgets import BudgetsConfig
 from mindroom.config.models import ModelConfig, ModelPricing, ReasoningConfig
 from mindroom.constants import ORIGINAL_SENDER_KEY, SOURCE_KIND_KEY
+from mindroom.dispatch_handoff import PreparedIngress
 from mindroom.dispatch_recovery_context import turn_dispatch_recovery_scope
-from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND
 from mindroom.hooks import authored as authored_hooks
 from mindroom.hooks.registry import HookRegistry
+from mindroom.journal_dispatch import _route_as_message
+from mindroom.matrix.client_visible_messages import RawRoomEventResponse
 from mindroom.matrix.room_membership import invalidate_membership_lookups
-from mindroom.matrix_content_keys import STREAM_STATUS_KEY
+from mindroom.matrix_content_keys import ROUTE_EVENT_TYPE, STREAM_STATUS_KEY
 from mindroom.plugin_api import (
     EVENT_MESSAGE_AFTER_RESPONSE,
     EVENT_MESSAGE_BEFORE_RESPONSE,
     EVENT_TURN_AUTHORED,
     EVENT_TURN_ENDED,
     EVENT_TURN_RESOLVE_PLAN,
+    EVENT_TURN_STARTED,
     AuthoredReply,
     IsolatedCompletionError,
     TurnPlan,
@@ -45,6 +49,7 @@ from mindroom.plugin_api import (
 from mindroom.providers.isolated import IsolatedHttpClient
 from mindroom.reply_lifecycle import WriteStage
 from mindroom.reply_scope import current_span
+from mindroom.router.relay import _router_handoff_extra_content
 from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.turn_origin import TurnIntent
 from mindroom.turn_record import SourceDisposition
@@ -54,6 +59,7 @@ from tests.access_schema_support import joined_members_response, refresh_members
 from tests.authored_turn_helpers import (
     _authored_bot,
     _chat_stream,
+    _human_event,
     _human_inbound_event,
     _human_request,
     _live_request,
@@ -62,8 +68,10 @@ from tests.authored_turn_helpers import (
 )
 from tests.bot_helpers import unique_room_send_responses
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
+from tests.identity_helpers import entity_ids
 from tests.response_runner_helpers import _noop_typing, _target
 from tests.runtime_fixture_helpers import readable_text_sidecar
+from tests.support.delivery import parsed_route
 from tests.support.turn_deps import unwrap_extracted_collaborator
 from tests.support.turn_mocks import install_model_providers, patch_response_runner_module
 from tests.test_response_payload_preparation import _preparation
@@ -89,32 +97,58 @@ if TYPE_CHECKING:
     from mindroom.reply_turn.request import ResponseRequest
 
 
-def _routed_request(request: ResponseRequest) -> ResponseRequest:
+def _routed_request(bot: AgentBot, request: ResponseRequest) -> ResponseRequest:
     steward_text = "The steward's distinct prompt"
-    origin = replace(
-        request.response_envelope.origin,
-        intent=TurnIntent.ROUTER_HANDOFF,
-        _human_authored=False,
-        source_kind=TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
-        transport_sender_id="@steward:localhost",
+    bot.config.agents["steward"] = AgentConfig(display_name="Steward")
+    steward = entity_ids(bot.config, bot.runtime_paths)["steward"]
+    original = _human_event(
+        request.response_envelope.source_event_id,
+        {},
+        room_id=request.room_id,
+        author_id=request.response_envelope.origin.transport_sender_id,
     )
-    envelope = replace(request.response_envelope, origin=origin, body=steward_text, source_event_id="$route")
+    requester = request.response_envelope.requester_id
+    metadata = _router_handoff_extra_content(
+        unwrap_extracted_collaborator(bot._turn_dispatcher).deps,
+        event=PreparedIngress(original.sender, original.event_id, original.body, original.source),
+        extra_content=None,
+        requester_user_id=requester,
+        thread_event_id=None,
+    )
+    assert metadata[ORIGINAL_SENDER_KEY] == requester
+    route = parsed_route(
+        {
+            **metadata,
+            "body": steward_text,
+            ROUTE_EVENT_TYPE: {"entity": bot.matrix_id.full_id, "event_ids": [original.event_id], "has_media": False},
+        },
+        sender=steward.full_id,
+    )
+    facts = bot._ingress_validator.classify(_route_as_message(route), room_id=request.room_id)
+    assert facts.human_route
+    assert facts.run_requester_id == requester
+    envelope = replace(
+        request.response_envelope,
+        origin=facts.origin,
+        body=steward_text,
+        source_event_id=route.event_id,
+    )
     preparation = _preparation(_target(), prompt=steward_text)
     return replace(
         request,
         response_envelope=envelope,
         sources=replace(
             request.sources,
-            pending_event_ids=("$route",),
-            logical_source_event_ids=("$route",),
-            discovery_event_ids=("$event",),
+            pending_event_ids=(route.event_id,),
+            logical_source_event_ids=(route.event_id,),
+            discovery_event_ids=facts.discovery_event_ids,
         ),
         prompt=steward_text,
-        prompt_source_event_ids=("$event",),
+        prompt_source_event_ids=facts.routed_event_ids,
         payload_preparation=replace(
             preparation,
             dispatch=replace(preparation.dispatch, envelope=envelope),
-            authored_route_sender=request.response_envelope.sender_id,
+            authored_route_sender=facts.original_sender,
         ),
     )
 
@@ -208,7 +242,7 @@ async def test_authored_turn_binds_to_the_acknowledged_final_reply(
         }
     request, timestamp = _human_request(bot, thread_id=thread_id, **content)
     if routed:
-        request = _routed_request(request)
+        request = _routed_request(bot, request)
     queued_titles: list[bool] = []
     request = replace(request, queue_prompt_title=lambda: queued_titles.append(True))
     model = ScriptedModel([answer("Normal answer")])
@@ -270,7 +304,7 @@ async def test_authored_hook_send_uses_admitted_requester(tmp_path: Path, routed
     bot.config.authorization.aliases = {"@user:localhost": [alias]}
     request, _ = _human_request(bot, author_id=alias)
     if routed:
-        request = _routed_request(request)
+        request = _routed_request(bot, request)
     authors = []
 
     @hook(EVENT_TURN_AUTHORED)
@@ -291,6 +325,79 @@ async def test_authored_hook_send_uses_admitted_requester(tmp_path: Path, routed
         if call.kwargs["content"].get(SOURCE_KIND_KEY) == "hook_dispatch"
     ]
     assert sent[ORIGINAL_SENDER_KEY] == request.user_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["different-requester", "alias-swap", "alias-remap"])
+async def test_steward_authored_proof_keeps_the_exact_human_source(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+) -> None:
+    """Trust neither a different requester nor a later change to the verified author or alias mapping."""
+    bot = _authored_bot(tmp_path)
+    assert bot.client is not None
+    unique_room_send_responses(bot.client)
+    alias, second_alias, other = "@bridge:localhost", "@second_bridge:localhost", "@other:localhost"
+    bot.config.authorization.aliases = {"@user:localhost": [alias, second_alias]}
+    original, _ = _human_request(bot, author_id=alias)
+    request = _routed_request(bot, original)
+    raw_read = bot.client._send
+    source = raw_read.return_value.event
+    assert isinstance(source, nio.RoomMessageText)
+    if change == "different-requester":
+        raw_read.return_value = RawRoomEventResponse(nio.RoomMessageText.from_dict({**source.source, "sender": other}))
+    model = ScriptedModel([answer("Ordinary answer")])
+    install_model_providers(monkeypatch, {"default": model})
+    offered: list[str] = []
+    completed: list[str] = []
+    claimed_reads: list[int] = []
+
+    @hook(EVENT_TURN_AUTHORED)
+    async def authored(ctx: AuthoredTurnContext) -> AuthoredReply:
+        assert await ctx.turn.source_is_current()
+        offered.append(ctx.turn.author_id)
+        return AuthoredReply("Fixed answer")
+
+    @hook(EVENT_TURN_STARTED)
+    async def started(_ctx: TurnLifecycleContext) -> None:
+        span = current_span()
+        if span is not None and span.span.authored_claimed:
+            claimed_reads.append(raw_read.await_count)
+        if change == "alias-swap":
+            replacement = nio.RoomMessageText.from_dict({**source.source, "sender": second_alias})
+            raw_read.return_value = RawRoomEventResponse(replacement)
+        if change == "alias-remap":
+
+            def remap(*_args: object, **_kwargs: object) -> RawRoomEventResponse:
+                bot.config.authorization.aliases = {other: [alias]}
+                return RawRoomEventResponse(source)
+
+            raw_read.side_effect = remap
+
+    @hook(EVENT_MESSAGE_AFTER_RESPONSE)
+    async def after(ctx: AfterResponseContext) -> None:
+        completed.append(ctx.result.response_text)
+
+    install_authored_hooks(bot, [authored, started, after])
+    runner = unwrap_extracted_collaborator(bot._response_runner)
+    with _live_request(request), patch_response_runner_module(typing_indicator=_noop_typing):
+        await runner.generate_response(request)
+
+    if change == "different-requester":
+        assert offered == []
+        assert completed == ["Ordinary answer"]
+        assert len(model.requests) == 1
+    else:
+        assert offered == [alias]
+        [reads_before_delivery] = claimed_reads
+        assert raw_read.await_count > reads_before_delivery
+        assert completed == []
+        assert model.requests == []
+        assert not any(
+            call.kwargs["content"].get(STREAM_STATUS_KEY) == "completed"
+            for call in bot.client.room_send.await_args_list
+        )
 
 
 @pytest.mark.asyncio

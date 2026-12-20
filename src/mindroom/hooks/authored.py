@@ -7,6 +7,7 @@ import re
 import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import partial
 from html import unescape
 from typing import TYPE_CHECKING
 from urllib.parse import quote
@@ -67,8 +68,8 @@ class AuthoredAdmission:
     config: Config
 
 
-def _origin(request: ResponseRequest) -> tuple[str, str] | None:
-    """Select the physical human source, never a relay's content, command, or delegated requester."""
+def _origin(request: ResponseRequest, requester_id: str) -> tuple[str, str | None] | None:
+    """Select the original event and, for direct ingress, its independently known sender."""
     source = request.response_envelope
     origin = source.origin
     if (
@@ -91,12 +92,13 @@ def _origin(request: ResponseRequest) -> tuple[str, str] | None:
     if (
         origin.intent is TurnIntent.ROUTER_HANDOFF
         and preparation is not None
-        and preparation.authored_route_sender is not None
+        and preparation.authored_route_sender == requester_id
         and len(route) == 1
         and preparation.routed_revision in (None, [0, route[0]])
         and route[0] in request.sources.discovery_event_ids
     ):
-        return route[0], preparation.authored_route_sender
+        # The steward attests to the requester, not the original event's physical sender.
+        return route[0], None
     return None
 
 
@@ -388,10 +390,10 @@ async def offer_authored_turn(
         (requester_id := request.user_id) is None
         or authored_offer_registry(locked, request, source_request=source_request) is not registry
         or (participation is not None and not participation.approved)
-        or (proof := _origin(source_request)) is None
+        or (proof := _origin(source_request, requester_id)) is None
     ):
         return None
-    event_id, author = proof
+    event_id, expected_author = proof
     runtime = locked.deps.runtime
     config, client = runtime.config, runtime.client
     target = request.response_envelope.target
@@ -399,7 +401,7 @@ async def offer_authored_turn(
     # Retain the original evidence through both dispatch vetoes and fixed reply settlement.
     observed = capture_room_dispatch_evidence(client, request.room_id, source_event_id=event_id) if client else None
 
-    def authority() -> bool:
+    def authority(sender: str | None = None) -> bool:
         return (
             observed is not None
             and runtime.client is client
@@ -407,43 +409,45 @@ async def offer_authored_turn(
             and hooks.registry is registry
             and runtime.accepting_work
             and observed()
+            and (
+                sender is None
+                or canonical_human_requester_id(sender, runtime.config, hooks.runtime_paths) == requester_id
+            )
         )
 
-    async def read_source() -> ResolvedVisibleMessage | None:
-        if (
-            not authority()
-            or not await locked.request_remains_authorized(request)
-            or canonical_human_requester_id(author, runtime.config, hooks.runtime_paths) != requester_id
-        ):
+    async def read_source(sender: str | None) -> ResolvedVisibleMessage | None:
+        if not authority() or not await locked.request_remains_authorized(request) or not authority(sender):
             return None
         return await _read_unedited_source(locked, request.room_id, event_id)
 
     try:
-        source = await read_source()
+        source = await read_source(expected_author)
     except Exception:
         # An unavailable optional proof must not postpone an otherwise admissible ordinary response.
         return None
     if (
         source is None
-        or not authority()
+        or (expected_author is not None and source.sender != expected_author)
+        or not authority(author := source.sender)
         or not _fresh_original(source, request, runtime)
         or (authored := _authored_source(source, author, responder_id)) is None
     ):
         return None
     text, mention_user_ids = authored
+    source_authority = partial(authority, author)
 
     async def current() -> bool:
         task = asyncio.current_task()
         if task is not None and task.cancelling():
             return False
         try:
-            live = await read_source()
+            live = await read_source(author)
             return (
                 live is not None
                 and live.timestamp == source.timestamp
                 and _authored_source(live, author, responder_id) == authored
                 and await locked.request_remains_authorized(request)
-                and authority()
+                and source_authority()
                 and (task is None or not task.cancelling())
             )
         except Exception:
@@ -451,7 +455,7 @@ async def offer_authored_turn(
             return False
 
     model_name = resolve_turn_model(runtime.config, hooks.runtime_paths, model_scope, budget).model_name
-    access = _Access(requester_id, hooks, runtime, model_scope, budget, model_name, current, authority)
+    access = _Access(requester_id, hooks, runtime, model_scope, budget, model_name, current, source_authority)
     turn = AuthoredTurn(
         turn_id=request.turn_id,
         span_id=span_id,
@@ -467,7 +471,7 @@ async def offer_authored_turn(
         thread_id=target.resolved_thread_id,
         mention_user_ids=mention_user_ids,
         _check=current,
-        _authority=authority,
+        _authority=source_authority,
         _route=access.route,
         _complete=access.complete,
     )
