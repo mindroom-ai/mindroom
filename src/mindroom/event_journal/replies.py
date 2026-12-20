@@ -456,6 +456,31 @@ def _memory_answers(
     return answers, waiting
 
 
+def _stamp_first_memory_scope(
+    transaction: Transaction,
+    principal_id: str,
+    room_id: str,
+    span: Span,
+    memory_claim: tuple[str, frozenset[str]] | None,
+) -> None:
+    """Record the initial memory disposition of the span's logical and discovery sources."""
+    scope, eligible = memory_claim or ("-", frozenset())
+    for event_id in sorted(set(span.sources.logical_source_event_ids) | set(span.sources.discovery_event_ids)):
+        transaction.execute(
+            """
+            UPDATE journal_events SET first_memory_scope = ?
+            WHERE principal_id = ? AND room_id = ? AND event_id = ? AND first_memory_scope = ''
+              AND kind IN ('message', 'media')
+              AND NOT EXISTS (
+                SELECT 1 FROM reply_span_sources AS prior
+                WHERE prior.principal_id = journal_events.principal_id AND prior.event_id = journal_events.event_id
+                  AND prior.role IN ('logical', 'discovery') AND prior.span_id <> ?
+              )
+            """,
+            (scope if event_id in eligible else "-", principal_id, room_id, event_id, span.span_id),
+        )
+
+
 def claim(
     transaction: Transaction,
     principal_id: str,
@@ -527,21 +552,7 @@ def claim(
             request = replace(request, membership_epoch=admitted[1])
     applied = apply(transaction, principal_id, rl.claim(request, context))
     if (span := applied.transition.claimed) is not None:
-        scope, eligible = memory_claim or ("-", frozenset())
-        for event_id in sorted(set(span.sources.logical_source_event_ids) | set(span.sources.discovery_event_ids)):
-            transaction.execute(
-                """
-                UPDATE journal_events SET first_memory_scope = ?
-                WHERE principal_id = ? AND room_id = ? AND event_id = ? AND first_memory_scope = ''
-                  AND kind IN ('message', 'media')
-                  AND NOT EXISTS (
-                    SELECT 1 FROM reply_span_sources AS prior
-                    WHERE prior.principal_id = journal_events.principal_id AND prior.event_id = journal_events.event_id
-                      AND prior.role IN ('logical', 'discovery') AND prior.span_id <> ?
-                  )
-                """,
-                (scope if event_id in eligible else "-", principal_id, request.room_id, event_id, span.span_id),
-            )
+        _stamp_first_memory_scope(transaction, principal_id, request.room_id, span, memory_claim)
     return applied
 
 
