@@ -426,7 +426,9 @@ _SIGNATURES = {
         "placement)"
     ),
     "ResponseDraft": "(response_text, response_kind, tool_trace, extra_content, envelope, suppress)",
-    "ResponseResult": "(response_text, response_event_id, delivery_kind, response_kind, envelope)",
+    "ResponseResult": (
+        "(response_text, response_event_id, delivery_kind, response_kind, envelope, *, response_event_revision_id)"
+    ),
     "RoomMemberJoinedContext": (
         f"({_HOOK}, agent_name, room_id, event_id, user_id, sender_id, display_name, avatar_url, membership, "
         f"prev_membership, *, {_HOOK_HELPERS})"
@@ -949,7 +951,7 @@ _ELSEWHERE_SIGNATURES = {
 }
 
 # The plugin API version these pins describe, and their digest.
-_PINNED_VERSION = ((1, 72), "d23123b67ef4b3e5970100680c1b7f299bb4c1a7af9034fdb6b31db44b0138ec")
+_PINNED_VERSION = ((1, 72), "6c26aaebe20d874ac7a64b6c914167edec9a8b37b11b040865c2f1f918caed1e")
 
 
 def _is_enum(obj: object) -> bool:
@@ -1114,6 +1116,7 @@ def test_observability_fields_preserve_positional_hook_construction() -> None:
     config, paths = MagicMock(), MagicMock()
     envelope = MagicMock(spec=plugin_api.MessageEnvelope)
     result = plugin_api.ResponseResult("Reply", "$reply", "sent", "ai", envelope)
+    assert result.response_event_revision_id is None
     after = plugin_api.AfterResponseContext(plugin_api.EVENT_MESSAGE_AFTER_RESPONSE, config, paths, "corr", result)
     before = plugin_api.BeforeResponseContext(
         plugin_api.EVENT_MESSAGE_BEFORE_RESPONSE,

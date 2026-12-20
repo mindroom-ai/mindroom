@@ -20,7 +20,8 @@ The revision of an original event is `(0, source_event_id)` and the IDs on the t
 `IsolatedModelRoute` exposes `model_name: str`, `provider: str`, `model_id: str`, `api: Literal["chat_completions", "responses"]`, and `endpoint: str`, with `endpoint` giving the complete credential-free HTTP operation URL.
 After checking the route, call `await turn.complete(prompt: str, *, route: IsolatedModelRoute, instructions: Sequence[str] = ()) -> str`.
 `IsolatedCompletionError` is the payload-free refusal or failure, and cancellation still propagates as `asyncio.CancelledError`.
-`AfterResponseContext.authored_turn: AuthoredTurn | None` identifies the same turn after verified delivery, and `ctx.result.response_event_id` is the actual Matrix reply ID to bind a result to.
+`AfterResponseContext.authored_turn: AuthoredTurn | None` identifies the same turn after verified delivery.
+Use the [reply revision ID](../hooks.md#message-objects) to bind a result to the completed answer without treating a later edit of the same Matrix reply as that answer.
 The same capability can be used in the after-response callback without changing the delivered answer or creating a conversation session.
 Each call makes at most one provider request and uses the normal chat policy and budgeted model selection, retaining only usage metadata attributed to the requester.
 Callbacks use the normal hook timeout and can be cancelled by the host, so plugins must not rely on a completion callback after a failure, Stop, reload, approval pause, or recovery.

@@ -492,13 +492,14 @@ class FinalResponseDraft:
 
 @dataclass(frozen=True, slots=True)
 class ResponseResult:
-    """Final outcome after send or edit."""
+    """Final outcome with the visible root and, when proven, the exact Matrix write."""
 
     response_text: str
     response_event_id: str
     delivery_kind: str
     response_kind: str
     envelope: MessageEnvelope
+    response_event_revision_id: str | None = field(default=None, kw_only=True)
 
 
 @dataclass(slots=True)

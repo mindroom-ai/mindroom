@@ -177,6 +177,8 @@ class FinalDeliveryOutcome:
     interactive_metadata: InteractiveMetadata | None = None
     # Best-effort follow-up for a live reply; never part of its Matrix payload or durable delivery.
     login_fallback: FallbackLoginNotice | None = None
+    # Acknowledged ID of the terminal answer write, not the reply's visible root when it was edited.
+    event_revision_id: str | None = None
 
     def __post_init__(self) -> None:  # noqa: D105
         object.__setattr__(self, "tool_trace", tuple(self.tool_trace or ()))

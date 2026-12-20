@@ -580,11 +580,19 @@ class _PreparedAnswer:
 
 
 @dataclass(frozen=True, slots=True)
+class _DeliveredReplyEvent(DeliveredMatrixEvent):
+    """A durable reply row: event_id remains the visible root, distinct from the write's receipt."""
+
+    event_revision_id: str
+
+
+@dataclass(frozen=True, slots=True)
 class _DeliveredText:
     """The reply event and its formatted body, before Matrix edit wrapping or long-text extraction."""
 
     event_id: str
     body: str
+    event_revision_id: str
 
 
 @dataclass(frozen=True)
@@ -757,14 +765,13 @@ class DeliveryGateway:
         if not isinstance(result, nio.RoomSendResponse):
             self.deps.logger.warning("Judgment reaction failed", kind=kind, room_id=room_id, event_id=event_id)
 
-    async def _acknowledged_delivery(
+    async def _acknowledged_content(
         self,
         turn_id: str,
         stage: DeliveryStage,
-        event_id: str,
         fallback: dict[str, Any],
-    ) -> DeliveredMatrixEvent:
-        """Return what was actually delivered for an already-acknowledged row.
+    ) -> dict[str, Any]:
+        """Return the content of an already-acknowledged row.
 
         The payload comes from the row, not from this caller. A rerun turn can
         arrive with regenerated text, and reporting that as what is in the room
@@ -773,10 +780,9 @@ class DeliveryGateway:
         """
         row = await self.deps.outbox.load_matrix_delivery(delivery_id=turn_id, stage=stage)
         if row is None:
-            return DeliveredMatrixEvent(event_id=event_id, content_sent=fallback)
+            return fallback
         assert row.payload is not None, "an acknowledged delivery has a wire payload"
-        content = dict(row.payload)
-        return DeliveredMatrixEvent(event_id=event_id, content_sent=content)
+        return dict(row.payload)
 
     async def _send_claimed(
         self,
@@ -1148,7 +1154,10 @@ class DeliveryGateway:
         # callback never ran. That is a turn re-running after its answer
         # reached the room; reporting it as a failed send would make a
         # delivered answer look lost and invite a duplicate.
-        return await self._acknowledged_delivery(request.delivery_turn_id, DeliveryStage.FINAL, event_id, content)
+        return DeliveredMatrixEvent(
+            event_id,
+            await self._acknowledged_content(request.delivery_turn_id, DeliveryStage.FINAL, content),
+        )
 
     async def _capture_reply_row(
         self,
@@ -1275,11 +1284,10 @@ class DeliveryGateway:
             captured = dict(prepared.payload)
         else:
             captured = cast("_ResponseIntent", prepared.response_intent)["content"]
-        return await self._acknowledged_delivery(
-            delivery.enqueue.delivery_id,
-            delivery.enqueue.stage,
+        return _DeliveredReplyEvent(
             event_id,
-            captured,
+            await self._acknowledged_content(delivery.enqueue.delivery_id, delivery.enqueue.stage, captured),
+            delivery.event_id,
         )
 
     async def _acknowledge_reply_compactions(self, recorder: ReplyCompactions, row: ReplyRowEnqueue) -> None:
@@ -1951,7 +1959,8 @@ class DeliveryGateway:
         outcome = await self._send_content(request, resolved_target.room_id, content)
         if isinstance(outcome, DeliveredMatrixEvent):
             self.deps.logger.info("Sent response", event_id=outcome.event_id, **resolved_target.log_context)
-            return _DeliveredText(outcome.event_id, content["body"])
+            revision_id = outcome.event_revision_id if isinstance(outcome, _DeliveredReplyEvent) else outcome.event_id
+            return _DeliveredText(outcome.event_id, content["body"], revision_id)
         self._log_delivery_failure(
             outcome,
             durable=request.delivery_turn_id is not None or request.reply_write is not None,
@@ -2035,7 +2044,8 @@ class DeliveryGateway:
         outcome = await self._edit_content(request, target.room_id, content)
         if isinstance(outcome, DeliveredMatrixEvent):
             self.deps.logger.info("Edited message", event_id=request.event_id, **target.log_context)
-            return _DeliveredText(request.event_id, content["body"])
+            revision_id = outcome.event_revision_id if isinstance(outcome, _DeliveredReplyEvent) else outcome.event_id
+            return _DeliveredText(request.event_id, content["body"], revision_id)
         self._log_delivery_failure(
             outcome,
             durable=request.reply_write is not None,
@@ -2315,6 +2325,7 @@ class DeliveryGateway:
         return FinalDeliveryOutcome(
             ending=Completed(),
             event_id=delivered.event_id,
+            event_revision_id=delivered.event_revision_id,
             is_visible_response=True,
             final_visible_body=delivered.body if streamed_answer else answer.body,
             delivery_kind="sent" if prior_event_id is None else "edited",

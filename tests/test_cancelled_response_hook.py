@@ -1283,7 +1283,7 @@ async def test_a_paused_reply_reports_its_timing_as_suspended() -> None:
 @pytest.mark.asyncio
 async def test_one_cancelled_after_response_observer_does_not_hide_the_answer_from_the_rest(tmp_path: Path) -> None:
     """Every message:after_response observer sees a delivered answer, also when one before it is cancelled."""
-    seen: list[str] = []
+    seen: list[tuple[str, str | None]] = []
 
     @hook(EVENT_MESSAGE_AFTER_RESPONSE, name="cancelled-first", priority=10)
     async def cancelled_first(ctx: AfterResponseContext) -> None:
@@ -1292,7 +1292,7 @@ async def test_one_cancelled_after_response_observer_does_not_hide_the_answer_fr
 
     @hook(EVENT_MESSAGE_AFTER_RESPONSE, name="sees-second", priority=20)
     async def sees_second(ctx: AfterResponseContext) -> None:
-        seen.append(ctx.result.response_event_id)
+        seen.append((ctx.result.response_event_id, ctx.result.response_event_revision_id))
 
     registry = HookRegistry.from_plugins([_plugin("test-observers", [cancelled_first, sees_second])])
     _, response_hooks = _response_hook_service(tmp_path, registry)
@@ -1310,4 +1310,5 @@ async def test_one_cancelled_after_response_observer_does_not_hide_the_answer_fr
         post_response_deps=_no_effects,
     )
 
-    assert seen == ["$answer"]
+    # A visible root alone is not evidence of the revision this turn delivered.
+    assert seen == [("$answer", None)]

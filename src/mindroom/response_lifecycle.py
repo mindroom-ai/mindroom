@@ -1092,6 +1092,7 @@ class ResponseHookService:
         response_text: str,
         response_event_id: str,
         delivery_kind: Literal["sent", "edited"],
+        response_event_revision_id: str | None = None,
         run: RunTelemetry | None = None,
     ) -> None:
         if identity.response_kind == "ai" and self.reply_mirror is not None:
@@ -1124,6 +1125,7 @@ class ResponseHookService:
             result=ResponseResult(
                 response_text=response_text,
                 response_event_id=response_event_id,
+                response_event_revision_id=response_event_revision_id,
                 delivery_kind=delivery_kind,
                 response_kind=identity.response_kind,
                 envelope=identity.response_envelope,
@@ -1375,6 +1377,7 @@ class ResponseLifecycle:
                         identity=self.identity,
                         response_text=final_delivery_outcome.final_visible_body,
                         response_event_id=response_event_id,
+                        response_event_revision_id=final_delivery_outcome.event_revision_id,
                         delivery_kind=final_delivery_outcome.delivery_kind,
                         run=run,
                     )

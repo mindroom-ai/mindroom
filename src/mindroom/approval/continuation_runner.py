@@ -1259,10 +1259,12 @@ class ApprovalContinuationRunner:
             raise RuntimeError(msg)
         # What the FINAL showed: the final transform's display when it reshaped the answer.
         body, _trace = render_body(decode_presentation(reply.possibly_shown or reply.presentation))
+        # A frozen FINAL may be the failure or cancellation its span ended with.
+        ending = _ending_of_span(span)
         return FinalDeliveryOutcome(
-            # A frozen FINAL may be the failure or cancellation its span ended with.
-            ending=_ending_of_span(span),
+            ending=ending,
             event_id=event_id,
+            event_revision_id=acknowledged_event_id if isinstance(ending, Completed) else None,
             is_visible_response=True,
             final_visible_body=body,
             delivery_kind="edited" if delivery.edits_event_id is not None else "sent",

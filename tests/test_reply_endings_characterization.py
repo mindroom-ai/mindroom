@@ -408,6 +408,7 @@ def _hook_registry(
                 {
                     "text": result.response_text,
                     "event_id": result.response_event_id,
+                    "revision_id": result.response_event_revision_id,
                     "delivery_kind": result.delivery_kind,
                     "kind": result.response_kind,
                 },
@@ -850,7 +851,14 @@ async def test_a_completed_agent_reply(
     assert "ended_for" not in (ai_run(final.payload) or {})
     # A streamed reply runs final_response_transform and skips before_response; a reply delivered whole the reverse.
     assert turn.hooks.names == (["transform", "after"] if streaming else ["before", "after"])
-    assert turn.hooks.payload("after") == {"text": body, "event_id": "$sent0", "delivery_kind": "edited", "kind": "ai"}
+    assert turn.hooks.payload("after") == {
+        "text": body,
+        "event_id": "$sent0",
+        "revision_id": final.acknowledged_event_id,
+        "delivery_kind": "edited",
+        "kind": "ai",
+    }
+    assert final.acknowledged_event_id not in (None, "$sent0")
     [run] = turn.agent_runs()
     assert isinstance(run, RunRecord)
     assert run.status is RunStatus.completed
@@ -926,20 +934,37 @@ async def test_streamed_final_is_durable_before_typing_stops(
         assert await asyncio.wait_for(task, timeout=SETTLE_TIMEOUT_SECONDS) == Owned()
 
 
-async def test_a_stream_that_creates_its_own_reply_reports_sent(
+@pytest.mark.parametrize("streaming", [True, False], ids=["terminal-edit", "original-send"])
+async def test_a_turn_that_creates_its_own_reply_reports_sent(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    streaming: bool,
 ) -> None:
     """The stream may edit its own create; the turn still delivered a new reply."""
-    turn = await _turn(tmp_path, monkeypatch, streaming=True, scripts={"default": [answer("The answer.")]})
+    turn = await _turn(tmp_path, monkeypatch, streaming=streaming, scripts={"default": [answer("The answer.")]})
     # The runner skips its eager placeholder when the agent has compaction queued.
     monkeypatch.setattr(turn.runner, "_has_queued_forced_compaction", AsyncMock(return_value=True))
 
     assert await turn.runner.generate_response(_plain_request(_target())) == Owned()
 
-    assert turn.homeserver.statuses[-1] == "completed"
-    assert turn.hooks.names == ["transform", "after"]
-    assert turn.hooks.payload("after")["delivery_kind"] == "sent"
+    final = await turn.final()
+    assert final is not None
+    if streaming:
+        assert turn.homeserver.statuses[-1] == "completed"
+        assert turn.hooks.names == ["transform", "after"]
+        assert final.acknowledged_event_id not in (None, "$sent0")
+        assert turn.homeserver.writes[-1]["m.relates_to"] == {"rel_type": "m.replace", "event_id": "$sent0"}
+    else:
+        assert turn.homeserver.bodies == ["The answer."]
+        assert turn.hooks.names == ["before", "after"]
+        assert final.acknowledged_event_id == "$sent0"
+    assert turn.hooks.payload("after") == {
+        "text": "The answer.",
+        "event_id": "$sent0",
+        "revision_id": final.acknowledged_event_id,
+        "delivery_kind": "sent",
+        "kind": "ai",
+    }
 
 
 async def test_a_final_only_answer_that_edits_its_own_stream_placeholder_reports_edited(
@@ -968,6 +993,7 @@ async def test_a_final_only_answer_that_edits_its_own_stream_placeholder_reports
     assert turn.hooks.payload("after") == {
         "text": "Final answer.",
         "event_id": "$sent0",
+        "revision_id": "$sent2",
         "delivery_kind": "edited",
         "kind": "ai",
     }
@@ -4352,6 +4378,7 @@ async def test_a_refused_final_write_goes_straight_to_recovery(
     effects.assert_awaited_once()
     final, outcome, _deps = effects.await_args.args
     assert (final.ending, outcome.run_succeeded) == (Owed(), True)
+    assert final.event_revision_id is None
     assert (await turn.reply()).state is rl.ReplyState.COMPLETED
     assert not await turn.pending()
     assert turn.homeserver.fail_completed == 0
@@ -4359,6 +4386,7 @@ async def test_a_refused_final_write_goes_straight_to_recovery(
     assert turn.hooks.names == (["transform"] if streaming else ["before"])
     assert (await turn.bot._delivery_gateway.recover_deliveries()).recovered == 1
     assert (turn.homeserver.bodies[-1], turn.homeserver.statuses[-1]) == ("Owed answer.", "completed")
+    assert "after" not in turn.hooks.names
     # The answer's ACK can start a background redaction that still holds the reply's debt lock.
     assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=turn.bot._runtime_view)
     assert (await turn.bot._delivery_gateway.recover_deliveries()).complete
@@ -5147,6 +5175,7 @@ async def test_a_completed_team_reply(
     assert turn.hooks.payload("after") == {
         "text": body,
         "event_id": "$sent0",
+        "revision_id": final.acknowledged_event_id,
         "delivery_kind": "edited",
         "kind": "team",
     }

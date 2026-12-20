@@ -179,6 +179,7 @@ async def test_authored_turn_binds_to_the_acknowledged_final_reply(
     assert seen.turn.model_name == "default"
     assert final.result.response_text == ("Public acknowledgement" if handled else "Normal answer")
     assert final.result.response_event_id == "$sent1"
+    assert final.result.response_event_revision_id == "$sent2"
     assert len(model.requests) == (0 if handled else 1)
     assert not await seen.turn.source_is_current()
 

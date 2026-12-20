@@ -4355,9 +4355,12 @@ async def test_frozen_final_recovery_pairs_resumed_exposures_with_acknowledged_i
             assert frozen.exposures == context.memory_exposures
         else:
             assert not writes
-        # FINAL edited the paused reply. The visible event is its target, not the edit receipt.
+        # FINAL edited the paused reply: the target and edit receipt are distinct.
         assert context.result.delivery_kind == "edited"
-        assert context.result.response_event_id == claimed.response_event_id
+        assert (context.result.response_event_id, context.result.response_event_revision_id) == (
+            claimed.response_event_id,
+            "$ack",
+        )
         assert context.memory_exposures == tuple(MemoryExposure(*pair) for pair in expected)
 
 
