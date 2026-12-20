@@ -90,6 +90,7 @@ from mindroom.workflow_runs.replay import (
     RUN_ENDED,
     TIMED_PREFIX,
     Outcome,
+    fanout_branch,
     indeterminate,
     is_direct_agent,
     may_have_written,
@@ -814,14 +815,7 @@ async def skip_agent(
     ):
         raise WorkflowRunStoreError(_SKIP_TARGET)
     group = await run_blocking_until_complete(engine.store.get_node, run.run_id, group_key)
-    if (
-        group is None
-        or group.stale
-        or group.attempt != run.attempt
-        or group.kind != "group"
-        or group.request.get("op") not in ("parallel", "foreach")
-        or node.lane not in (group.members or ())
-    ):
+    if fanout_branch(node, group) is None:
         raise WorkflowRunStoreError(_SKIP_TARGET)
     refusal = engine.live_control_refusal(run)
 
@@ -841,8 +835,8 @@ async def skip_agent(
             raise WorkflowRunStoreError(detail)
         if node.state is not WorkflowNodeState.RUNNING or job.status != "running":
             raise WorkflowRunStoreError(_SKIP_TARGET)
-        launch = engine.launched.get(run.script_run_id or "")
-        if launch is None or launch.epoch != run.epoch or not launch.supports_skip_cut:
+        launch = engine.launch_for(run)
+        if launch is None or not launch.supports_skip_cut:
             msg = "This workflow's worker SDK does not support skipping a running reviewer."
             raise WorkflowRunStoreError(msg)
 
@@ -1149,7 +1143,7 @@ async def _job_outcome(  # noqa: C901 - one settlement across current and cut-sh
     )
     result = await _job_result(job, runtime.jobs)
     outcome = _read_child_end(job, node, child, record, tool_evidence, unread=unread, result=result)
-    outcome = _skip_outcome(job, outcome, turns, records, tool_evidence)
+    outcome = _skip_outcome(job, outcome, turns, records)
     if child.budget_stopped:
         outcome = replace(
             outcome,
@@ -1161,11 +1155,15 @@ async def _job_outcome(  # noqa: C901 - one settlement across current and cut-sh
         outcome,
         unstarted=outcome.kind == "interrupted"
         and not any(tool_evidence.values())
-        and all(
-            entry.complete and entry.value is not None and not (entry.value.metadata or {}).get(WORKFLOW_PEER_ACK_SEQS)
-            for entry in records
-        ),
+        and _complete_without_peer_acks(records),
     ), _SettledUsage(usage, receipts)
+
+
+def _complete_without_peer_acks(records: Sequence[Decoded[RunRecord | None]]) -> bool:
+    return all(
+        entry.complete and entry.value is not None and not (entry.value.metadata or {}).get(WORKFLOW_PEER_ACK_SEQS)
+        for entry in records
+    )
 
 
 def _skip_outcome(
@@ -1173,7 +1171,6 @@ def _skip_outcome(
     outcome: _ChildOutcome,
     turns: Sequence[DelegationChild],
     records: Sequence[Decoded[RunRecord | None]],
-    tool_evidence: ChildToolEvidence,
 ) -> _ChildOutcome:
     """Classify only the outcome of the job whose cancellation won the owner's request."""
     if job.adapter.get(_WORKFLOW_SKIP_KEY) is None or outcome.kind not in {"cancelled", "failed"}:
@@ -1186,13 +1183,14 @@ def _skip_outcome(
         or (record is not None and reload_stopped_child_result(child, record))
     ):
         return outcome
-    clean = not any(tool_evidence.values()) and (
+    # _read_child_end already ruled out started writes, including tool evidence from predecessors.
+    # The job retains all of its continued turns; a predecessor not covered by those checkpoints is unknown.
+    observed = {entry.value.run_id for entry in records if entry.value is not None}
+    clean = (
         _never_started_without_record(turns, child, job, final=True)
         if record is None
-        else all(
-            entry.complete and entry.value is not None and not (entry.value.metadata or {}).get(WORKFLOW_PEER_ACK_SEQS)
-            for entry in records
-        )
+        else _complete_without_peer_acks(records)
+        and all(predecessor_run_ids(entry.value.metadata) <= observed for entry in records if entry.value is not None)
     )
     if not clean:
         return _ChildOutcome("indeterminate", _with_partial(_UNCERTAIN_SKIP, outcome.text))

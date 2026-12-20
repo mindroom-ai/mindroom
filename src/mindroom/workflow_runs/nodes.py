@@ -268,7 +268,7 @@ def _attempt_run_id(attempt: ScriptRunRecord) -> str:
 
 async def _served_run(engine: WorkflowEngine, attempt: ScriptRunRecord, run_id: str) -> WorkflowRun:
     run = await run_blocking_until_complete(engine.store.get_run, run_id)
-    if (launch := engine.launched.get(attempt.run_id)) is None or run.epoch != launch.epoch:
+    if attempt.run_id != run.script_run_id or engine.launch_for(run) is None:
         msg = f"Attempt {attempt.run_id} is no longer the attempt of {run_id}."
         raise SupersededAttemptError(msg)
     return run
@@ -1828,6 +1828,14 @@ async def finish(
     await wait_for_future_until_complete(report)
 
 
+async def _can_offer_skip_cut(engine: WorkflowEngine, run: WorkflowRun) -> bool:
+    try:
+        return (await _recovery_prefix(engine, run)).omitted() is None
+    except WorkflowRunStoreError:
+        # A mismatched recovery can't offer an edit, but the original failure still needs to be recorded.
+        return False
+
+
 async def _finish(
     engine: WorkflowEngine,
     attempt: ScriptRunRecord,
@@ -1863,19 +1871,19 @@ async def _finish(
             elif (
                 skipped_group is not None
                 and continuation is not None
-                and engine.launched[attempt.run_id].supports_skip_cut
+                and (launch := engine.launch_for(run)) is not None
+                and launch.supports_skip_cut
                 and not engine.shutting_down
+                and await _can_offer_skip_cut(engine, run)
             ):
-                prefix = await _recovery_prefix(engine, run)
-                if prefix.failure is None and prefix.omitted() is None:
-                    await amendments.offer_at_cut(
-                        engine,
-                        run,
-                        f"skip:{skipped_group}",
-                        skipped_group=skipped_group,
-                        drain_safe=True,
-                        compatible=True,
-                    )
+                await amendments.offer_at_cut(
+                    engine,
+                    run,
+                    f"skip:{skipped_group}",
+                    skipped_group=skipped_group,
+                    drain_safe=True,
+                    compatible=True,
+                )
             amendments.write_fence(engine, run, drain_safe=True)
             report = partial(engine.store.update_run, run_id, run.epoch, when=SERVED_RUN_STATES)
             await run_blocking_until_complete(partial(report, result=result, error=error, finished_at=utc_timestamp()))

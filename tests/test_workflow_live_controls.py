@@ -6,6 +6,7 @@ import asyncio
 import json
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta, tzinfo
+from functools import partial
 from typing import TYPE_CHECKING
 
 import pytest
@@ -1711,7 +1712,7 @@ def _review_sources(workspace: Path, mode: str) -> tuple[str, str | None]:
         return _SKIP_HANDLER.replace('set(exc.errors) != {args["straggler"]}', "len(exc.errors) != 1"), None
     if mode == "amend":
         return _SKIP_ORIGINAL, _SKIP_HANDLER
-    entry = 'from mindroom.workflow import run\n\ndef main(args): return run("inner", args)'
+    entry = 'from mindroom.workflow import run\n\ndef main(args): return run("reviews", args)'
     save_source(workspace, "inner", _SKIP_ORIGINAL)
     save_source(
         workspace,
@@ -1731,7 +1732,7 @@ def main(args):
         "return reviews()",
         f'return run("reviews", {args})',
     )
-    return entry.replace('"inner"', '"reviews"'), candidate
+    return entry, candidate
 
 
 def _hold_one_reviewer(
@@ -1825,12 +1826,16 @@ async def test_live_skip_keeps_nine_reviews_and_continues(
 
 
 async def _working_review(stack: LocalWorkflowStack) -> WorkflowNode:
+    run_id = stack.run_id
+
     def review() -> WorkflowNode | None:
+        attempt = stack.store.get_run(run_id).attempt
         return next(
             (
                 node
-                for node in stack.store.nodes(stack.run_id)
+                for node in stack.store.nodes(run_id)
                 if node.kind == "agent"
+                and node.attempt == attempt
                 and node.state is WorkflowNodeState.RUNNING
                 and node.handle
                 and node.handle.dispatched
@@ -2113,3 +2118,162 @@ def main(args):
     assert done.result == [[None], "Continue with the evidence"]
     assert len(model.requests) == 1
     await wait_for_status(stack.jobs, handle["job_id"], "completed")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("workflow_database", ["sqlite", "postgres"], indirect=True)
+@pytest.mark.parametrize("parity_stack", [("filesystem",)], ids=["filesystem"], indirect=True)
+@pytest.mark.parametrize("history", ["read", "continued-read", "continued-write"])
+async def test_skip_checks_effects_across_reviewer_turns(
+    parity_stack: LocalWorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    history: str,
+) -> None:
+    """The reviewer can stop after a settled read, but not cleanly after a write in an earlier turn."""
+    stack = parity_stack
+    stack.engine.agents = stack._agents
+    entered, continued = asyncio.Event(), asyncio.Event()
+
+    async def hang(event: asyncio.Event) -> None:
+        event.set()
+        await asyncio.Future()
+
+    workspace = stack.context.agent_workspace_root(create=True)
+    (workspace / "notes.txt").write_text("Example review notes", encoding="utf-8")
+    call = (
+        tool_call("set_shared_state", "write", key="review", value="started")
+        if history == "continued-write"
+        else tool_call("read_file", "read", path="notes.txt")
+    )
+    model = stack.child_script(
+        calls(call),
+        [Await(partial(hang, entered)), *answer("never")],
+        [Await(partial(hang, continued)), *answer("never after restart")],
+    )
+    stack.script_agents(monkeypatch)
+    source = """\
+from mindroom.workflow import AgentError, PartialFailure, agent, parallel
+
+def reviews():
+    return parallel(lambda: agent("Review"), lambda: "peer answer")
+
+def main(args):
+    return reviews()
+"""
+    candidate = source.replace(
+        "    return reviews()",
+        """    try:
+        return reviews()
+    except PartialFailure as exc:
+        error = exc.errors.get(0)
+        if set(exc.errors) != {0} or not isinstance(error, AgentError) or error.kind != "skipped":
+            raise
+        return exc.results""",
+    )
+    await _start_job(stack, source)
+    run_id = stack.run_id
+    await stack.until(lambda: entered.is_set() or stack.store.get_run(run_id).finished_at is not None)
+    assert entered.is_set()
+    if history == "continued-write":
+        assert peers.all_state(stack.store, run_id) == {"review": "started"}
+    else:
+        assert any("Example review notes" in message.get_content_string() for message in model.requests[1].messages)
+    if history != "read":
+        await stack.restart(kill=True)
+        stack.engine.agents = stack._agents
+        await stack.next_primary()
+        await stack.until(continued.is_set)
+    reviewer = await _working_review(stack)
+    assert (await _amend(stack, run_id, source=candidate, reason="Keep the other review"))["status"] == "queued"
+    await stack.call(
+        "workflow_write",
+        action="skip",
+        run_id=run_id,
+        node_id=f"n{reviewer.seq}",
+        attempt=reviewer.attempt,
+        reason="Enough reviews",
+    )
+    done = await stack.engine.wait(run_id)
+    [decision] = stack.store.amendments(run_id)
+    if history == "continued-write":
+        assert (decision.status, done.state) == ("overtaken", WorkflowRunState.FAILED)
+        assert "AgentError(indeterminate)" in (done.error or "")
+        assert peers.all_state(stack.store, run_id) == {"review": "started"}
+    else:
+        assert (decision.status, done.result) == ("applied", [None, "peer answer"])
+    assert len(model.requests) == (2 if history == "read" else 3)
+    assert stack.store.node_usage(run_id, reviewer.key, reviewer.generation)["tool_calls"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("workflow_database", ["sqlite", "postgres"], indirect=True)
+@pytest.mark.parametrize("uncached", [False, True], ids=["new-proof", "dirty-prefix"])
+async def test_resumed_skip_keeps_identity_but_reconciles_wire_proof(
+    parity_stack: LocalWorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    uncached: bool,
+) -> None:
+    """An earlier changing result cannot unskip a reviewer or let an old timeout prove a new amendment."""
+    stack = parity_stack
+    stack.engine.agents = stack._agents
+    entered = asyncio.Event()
+
+    async def hang() -> None:
+        entered.set()
+        await asyncio.Future()
+
+    model = stack.child_script([Await(hang), *answer("never")], answer("accidental retry"))
+    stack.script_agents(monkeypatch)
+    check = '    tool("counter", "count", cached=False)\n' if uncached else ""
+    source = f"""\
+from mindroom.workflow import AgentError, PartialFailure, agent, inbox, parallel, tool
+
+def main(args):
+{check}    return parallel(lambda: agent("Review", timeout=60), lambda: "peer answer")
+"""
+    handle = await _start_job(stack, source)
+    run_id = stack.run_id
+    await stack.until(entered.is_set)
+    reviewer = await _working_review(stack)
+    await stack.call(
+        "workflow_write",
+        action="skip",
+        run_id=run_id,
+        node_id=f"n{reviewer.seq}",
+        reason="Enough reviews",
+    )
+    await wait_for_status(stack.jobs, handle["job_id"], "failed")
+    replayed = source.replace("timeout=60", "timeout=90").replace(
+        'lambda: "peer answer"',
+        "lambda: inbox(wait_seconds=120)",
+    )
+    resume = json.loads(await stack.call("workflow_write", action="resume", run_id=run_id, source=replayed))
+
+    def joined_review() -> bool:
+        nodes = stack.store.nodes(run_id)
+        return any(n.key == reviewer.key and n.attempt == 2 and n.ended_at for n in nodes) and any(
+            n.kind == "inbox" and n.state is WorkflowNodeState.WAITING for n in nodes
+        )
+
+    await stack.until(joined_review)
+    saved = stack.store.get_node(run_id, reviewer.key)
+    assert saved is not None
+    assert saved.generation == reviewer.generation
+    assert saved.wire_digest != reviewer.wire_digest
+    candidate = replayed.replace("timeout=90", "timeout=60").replace(
+        '    return parallel(lambda: agent("Review", timeout=60), lambda: inbox(wait_seconds=120))',
+        '''    try:
+        return parallel(lambda: agent("Review", timeout=60), lambda: inbox(wait_seconds=120))
+    except PartialFailure:
+        return "must not apply"''',
+    )
+    assert (await _amend(stack, run_id, source=candidate, reason="Do not accept old proof"))["status"] == "queued"
+    await stack.call("workflow_write", action="steer", run_id=run_id, message="Finish review")
+    await wait_for_status(stack.jobs, resume["job_id"], "failed")
+    done = await stack.engine.wait(run_id)
+    [decision] = stack.store.amendments(run_id)
+    assert (done.state, decision.status) == (WorkflowRunState.FAILED, "rejected")
+    assert "Cannot verify the original request" in (decision.detail or "")
+    assert "AgentError(skipped)" in (done.error or "")
+    assert len(model.requests) == 1
+    assert stack.counting_tool.calls == (2 if uncached else 0)

@@ -841,15 +841,15 @@ class WorkflowEngine:
                     return True
         return False
 
+    def launch_for(self, run: WorkflowRun) -> _LaunchedAttempt | None:
+        """Return the matching launch of this exact run epoch, if still owned here."""
+        launch = self.launched.get(run.script_run_id or "")
+        return launch if launch is not None and launch.epoch == run.epoch else None
+
     def attempt_is_live(self, run: WorkflowRun) -> bool:
         """An attempt is live only while this engine owns it and its script still accepts calls."""
         script_run_id = run.script_run_id
-        if (
-            run.state not in SERVED_RUN_STATES
-            or script_run_id is None
-            or (launch := self.launched.get(script_run_id)) is None
-            or launch.epoch != run.epoch
-        ):
+        if run.state not in SERVED_RUN_STATES or script_run_id is None or self.launch_for(run) is None:
             return False
         with suppress(ScriptRunNotFoundError):
             return self.scripts.store.get_run(script_run_id).accepts_calls

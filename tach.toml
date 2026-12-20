@@ -4401,6 +4401,7 @@ expose = [
     "calling_node",
     "changed",
     "decide",
+    "fanout_branch",
     "indeterminate",
     "is_direct_agent",
     "has_amendment_proof",

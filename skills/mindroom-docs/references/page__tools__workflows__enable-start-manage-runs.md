@@ -177,7 +177,8 @@ For nested fan-outs, follow the recorded branch indexes through each enclosing `
 This targets one currently running reviewer, not sessions, proxy calls, or a structured answer's correction turn.
 Older workflow workers refuse the skip without stopping the reviewer.
 A `requested` receipt is not proof of a skip: inspect `action="node"` for the real outcome, and check `action="get"` for the amendment decision and final report.
-An answer that won the race is kept, and a stop with unknown effects is not a clean skip or an undo.
-The amendment can take over only after the group has settled and the original would fail from the skip alone.
+An answer that won the race is kept, and the pending amendment can still apply at an ordinary cut.
+A stop with unknown effects is not a clean skip or an undo.
+The skip-specific cut opens only after the group has settled and the original would fail from the skip alone.
 An uncaught failure without an accepted replacement still fails the run, with the other results retained at their original positions.
 Ordinary resume of the same call reuses a clean skip; use explicit `rerun` to retry it deliberately.

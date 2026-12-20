@@ -7,13 +7,14 @@
 A run that has not ended is refused with `Run <id> is still running. Cancel it first.`
 Switching into or out of [off-cluster scratch mode](https://docs.mindroom.chat/deployment/kubernetes/#off-cluster-scratch-workers) requires starting a new run instead of resuming an existing one, even with `rerun`.
 The next attempt runs the script from the top, and each call gets its saved result instead of running again.
-Resume retries only calls proven not to have started.
-A call that may have written (a tool that raised, an agent that made tool calls) is `indeterminate`: check its effect, then name it in `rerun`.
+Resume retries failed or cancelled calls whose records rule out writes, except intentional skips.
+A call that may have written is `indeterminate`: check its effect, then name it in `rerun`.
 
 - A call that completed with the same arguments returns its saved result at once.
-- A call that failed or was cancelled before its tool was started, or an agent before it started a tool call, runs again.
-  Any other call that did not complete is `indeterminate`: no write is made twice unless `rerun` names its call.
-- In each sequence of calls, the first call that runs again makes every call after it run again too, because it may have changed what they see.
+- A failed or cancelled call ordinarily runs again when its record rules out writes.
+- An intentionally skipped reviewer with the same call identity raises the recorded `AgentError(kind="skipped")` again, even when an earlier result changes.
+  An explicit `rerun` or changing the review prompt allows a new review.
+- In each sequence of calls, the first call that runs again makes later calls run again too, apart from retained skips and indeterminate calls.
   Each item of a `foreach` and each function of a `parallel` is a sequence of its own, so one item that runs again leaves the other items alone; the calls after that fan-out run again.
 - A `cached=False` call always runs again; the calls after it are reused when it returns the same result as before, compared whole and as JSON, so `1` and `1.0` differ.
   That also holds when the call's arguments were edited, as long as no call before it ran again and `rerun` does not name it.

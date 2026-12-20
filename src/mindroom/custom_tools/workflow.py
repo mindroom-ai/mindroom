@@ -88,7 +88,7 @@ from mindroom.workflow_runs.models import (
 )
 from mindroom.workflow_runs.nodes import resolve_source
 from mindroom.workflow_runs.peers import all_messages, all_state, steer
-from mindroom.workflow_runs.replay import calling_node, nested_key, parent_group, result_digest
+from mindroom.workflow_runs.replay import calling_node, fanout_branch, nested_key, parent_group, result_digest
 from mindroom.workflow_runs.saved import list_saved, save_source
 from mindroom.workflow_runs.start import (
     preflight_source,
@@ -896,6 +896,14 @@ def _amendment_receipt(amendment: Amendment) -> dict[str, object]:
     return receipt
 
 
+def _control_reason(reason: str, *, subject: str) -> str:
+    reason = reason.strip()
+    if len(reason) > 1000 or "\0" in reason:
+        msg = f"Give {subject} reason of at most 1,000 characters."
+        raise WorkflowRunStoreError(msg)
+    return reason
+
+
 async def _live_control(action: str, run_id: str, arguments: dict[str, Any]) -> str:
     engine, context = _runtime()
     run = await run_blocking_until_complete(_owned, engine.store, context, run_id)
@@ -913,10 +921,7 @@ async def _live_control(action: str, run_id: str, arguments: dict[str, Any]) -> 
             raise WorkflowRunStoreError(msg)
         if (detail := engine.live_control_refusal(run, recheck_membership=False)()) is not None:
             raise WorkflowRunStoreError(detail)
-        reason = arguments["reason"].strip()
-        if len(reason) > 1000 or "\0" in reason:
-            msg = "Give an amendment reason of at most 1,000 characters."
-            raise WorkflowRunStoreError(msg)
+        reason = _control_reason(arguments["reason"], subject="an amendment")
         source = preflight_source(
             await engine.scripts.resolve_source(context, source=arguments.get("source"), path=arguments.get("path")),
         )
@@ -965,10 +970,7 @@ async def _live_skip(
     op_id: str,
     arguments: dict[str, Any],
 ) -> str:
-    reason = arguments["reason"].strip()
-    if len(reason) > 1000 or "\0" in reason:
-        msg = "Give a skip reason of at most 1,000 characters."
-        raise WorkflowRunStoreError(msg)
+    reason = _control_reason(arguments["reason"], subject="a skip")
     node_id = arguments["node_id"]
     attempt = arguments["attempt"] if arguments["attempt"] is not None else 1
     async with engine.condition(run.run_id):
@@ -1396,15 +1398,8 @@ def _node_detail(store: WorkflowRunStore, node: WorkflowNode) -> dict[str, objec
     }
     if not node.stale and (key := parent_group(node.lane)) is not None:
         group = store.get_node(node.run_id, key)
-        if (
-            group is not None
-            and not group.stale
-            and group.attempt == node.attempt
-            and group.kind == "group"
-            and group.request.get("op") in ("parallel", "foreach")
-            and node.lane in (members := group.members or ())
-        ):
-            detail["branch"] = {"group_id": f"n{group.seq}", "index": members.index(node.lane)}
+        if group is not None and (index := fanout_branch(node, group)) is not None:
+            detail["branch"] = {"group_id": f"n{group.seq}", "index": index}
     return detail
 
 

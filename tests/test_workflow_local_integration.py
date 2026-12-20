@@ -120,9 +120,13 @@ async def local_stack(tmp_path: Path) -> AsyncIterator[LocalWorkflowStack]:
 
 
 @pytest_asyncio.fixture
-async def parity_stack(tmp_path: Path, workflow_database: ResolvedStoreDatabase) -> AsyncIterator[LocalWorkflowStack]:
+async def parity_stack(
+    tmp_path: Path,
+    workflow_database: ResolvedStoreDatabase,
+    request: pytest.FixtureRequest,
+) -> AsyncIterator[LocalWorkflowStack]:
     """Serve the local worker through the exact same gateway on both databases."""
-    async with _serve_stack(tmp_path, workflow_database) as stack:
+    async with _serve_stack(tmp_path, workflow_database, extra_tools=getattr(request, "param", ())) as stack:
         yield stack
 
 
@@ -130,13 +134,15 @@ async def parity_stack(tmp_path: Path, workflow_database: ResolvedStoreDatabase)
 async def _serve_stack(
     tmp_path: Path,
     database: ResolvedStoreDatabase | None = None,
+    *,
+    extra_tools: tuple[str, ...] = (),
 ) -> AsyncIterator[LocalWorkflowStack]:
     with (
         workflow_stack(
             tmp_path,
             stack_type=LocalWorkflowStack,
             database=database,
-            extra_tools=("workflow",),
+            extra_tools=("workflow", *extra_tools),
             process_env={"MINDROOM_SANDBOX_EXECUTION_MODE": "local"},
         ) as stack,
         bound_worker_launch_config(stack.context.config),
@@ -557,11 +563,19 @@ async def test_report_during_orderly_drain_survives_restart(  # noqa: PLR0915 - 
         result: object,
         error: str | None,
         continuation: str | None = None,
+        skipped_group: str | None = None,
     ) -> None:
         finishing.set()
         await drain.wait()
         try:
-            await finish(engine, attempt, result=result, error=error, continuation=continuation)
+            await finish(
+                engine,
+                attempt,
+                result=result,
+                error=error,
+                continuation=continuation,
+                skipped_group=skipped_group,
+            )
         except Exception as exc:
             if not reported.done():
                 reported.set_exception(exc)

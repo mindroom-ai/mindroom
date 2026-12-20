@@ -41,6 +41,7 @@ __all__ = [
     "calling_node",
     "changed",
     "decide",
+    "fanout_branch",
     "has_amendment_proof",
     "indeterminate",
     "is_direct_agent",
@@ -304,6 +305,21 @@ def owns_child_group(parent: WorkflowNode, group: WorkflowNode) -> bool:
     return group_start is None or parent_start is None or group_start >= parent_start
 
 
+def fanout_branch(node: WorkflowNode, group: WorkflowNode | None) -> int | None:
+    """Return the node's index within its current parallel/foreach group, if any."""
+    if (
+        group is None
+        or group.stale
+        or node.stale
+        or group.attempt != node.attempt
+        or group.kind != "group"
+        or group.request.get("op") not in ("parallel", "foreach")
+        or node.lane not in (members := group.members or ())
+    ):
+        return None
+    return members.index(node.lane)
+
+
 def parent_group(lane: str) -> str | None:
     """Return the key of the group node that opened *lane*, or `None` for the root lane."""
     if not lane:
@@ -376,8 +392,13 @@ def decide(  # noqa: C901, PLR0911, PLR0912 - one outcome classification across 
         return "run"
     if live:
         return "attach"
-    if saved.state is WorkflowNodeState.FAILED and (saved.error or {}).get("kind") == "skipped":
-        return "recorded"
+    if (
+        saved.state is WorkflowNodeState.FAILED
+        and saved.kind == "agent"
+        and (saved.error or {}).get("kind") == "skipped"
+    ):
+        # An intentional skip is reused, but loose identity is no more proof than any other cache hit.
+        return "hit"
     return "hit" if saved.state is WorkflowNodeState.COMPLETED and cached else "run"
 
 

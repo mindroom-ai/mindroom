@@ -2245,7 +2245,8 @@ def _forget_after(connection: WorkflowConnection, run_id: str, key: str, attempt
 
     What follows the node in its lane or in a lane opened there, and the same after each group around it, gets
     `DIRTY_DIGEST` (including live rows from earlier attempts). Explicit reruns (`digest = ''`) and indeterminate
-    rows keep their own digests and rules, and no row of the node's own attempt or a later one is touched.
+    rows keep their own digests and rules, as do settled reviewer skips, which persist for the same call.
+    No row of the node's own attempt or a later one is touched.
     """
     # A reservation is attempt zero; the engine creates nodes only after the first attempt starts.
     if attempt <= 1:
@@ -2263,6 +2264,7 @@ def _forget_after(connection: WorkflowConnection, run_id: str, key: str, attempt
             """
             UPDATE workflow_nodes n SET digest = ? WHERE run_id = ?
             AND state != 'indeterminate' AND digest != '' AND attempt < ? AND protected = 0
+            AND (state != 'failed' OR kind != 'agent' OR error_json::jsonb ->> 'kind' IS DISTINCT FROM 'skipped')
             AND EXISTS (
                 SELECT 1 FROM unnest(?::text[], ?::bigint[]) AS g(lane, idx)
                 WHERE (n.lane = g.lane AND n.idx > g.idx)
@@ -2279,6 +2281,7 @@ def _forget_after(connection: WorkflowConnection, run_id: str, key: str, attempt
         connection.execute(
             "UPDATE workflow_nodes SET digest = :dirty WHERE run_id = :run "
             "AND state != 'indeterminate' AND digest != '' "
+            "AND (state != 'failed' OR kind != 'agent' OR json_extract(error_json, '$.kind') IS NOT 'skipped') "
             "AND attempt < :attempt AND protected = 0 "
             "AND ((lane = :lane AND idx > :idx) "
             "OR (substr(lane, 1, :size + 1) = :lane || '/' AND CAST(substr(lane, :size + 2) AS INTEGER) > :idx))",
