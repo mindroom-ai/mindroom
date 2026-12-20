@@ -25,6 +25,7 @@ from mindroom.embeddings.base import EmbeddingPurpose  # noqa: TC001 - Pydantic 
 from mindroom.embeddings.errors import EmbedderRequestError
 from mindroom.embeddings.factory import PreparedRecallEmbedder, prepare_recall_embedder
 from mindroom.origins import allowed_client_origins
+from mindroom.requester_identity import canonical_human_requester_id
 from mindroom.runtime_env_policy import COMPUTER_ALLOWED_ORIGINS_ENV
 
 if TYPE_CHECKING:
@@ -120,7 +121,7 @@ class RecallLimiter:
 
 
 async def _admit(request: Request, room_id: str | None) -> tuple[ApiSnapshot, Config, str]:
-    """Check the direct bearer and admit the user against the live config, not a stale room or grant."""
+    """Authorize the presented user against live config, then return their canonical human ID."""
     user_id = presented_session(request).user_id
     for _ in range(2):
         snapshot = rebind_current_request_snapshot(request)
@@ -139,7 +140,10 @@ async def _admit(request: Request, room_id: str | None) -> tuple[ApiSnapshot, Co
             raise HTTPException(exc.status_code, _DENIED if exc.status_code == 403 else _UNAVAILABLE) from None
         if rebind_current_request_snapshot(request).runtime_config is config:
             presented_session(request)  # It could expire or be revoked during a room membership read.
-            return snapshot, config, user_id
+            requester_id = canonical_human_requester_id(user_id, config, snapshot.runtime_paths)
+            if requester_id is None:
+                raise HTTPException(403, _DENIED)
+            return snapshot, config, requester_id
     raise HTTPException(503, _UNAVAILABLE)
 
 
@@ -251,7 +255,7 @@ async def _embed(request: Request, room_id: str | None = None) -> JSONResponse:
     _, config, _ = await _admit(request, room_id)
     _require_enabled(config)
     body = await _read_body(request)
-    snapshot, config, user_id = await _admit(request, room_id)
+    snapshot, config, requester_id = await _admit(request, room_id)
     _require_enabled(config)
     prepared = _prepare(config, snapshot)
     if prepared.signature != body.expected_signature:
@@ -267,7 +271,7 @@ async def _embed(request: Request, room_id: str | None = None) -> JSONResponse:
     if state.recall_limiter is None:
         state.recall_limiter = RecallLimiter()
     try:
-        with state.recall_limiter.slot(user_id, body.purpose, count):
+        with state.recall_limiter.slot(requester_id, body.purpose, count):
             client = prepared.create_embedder()
             async with asyncio.timeout(_EMBED_TIMEOUT_SECONDS) as deadline:
                 watcher = asyncio.create_task(_expire_on_disconnect(request, deadline))

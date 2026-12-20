@@ -18631,6 +18631,7 @@ depends_on = [
     "mindroom.embeddings.errors",
     "mindroom.embeddings.factory",
     "mindroom.origins",
+    "mindroom.requester_identity",
     "mindroom.runtime_env_policy",
 ]
 visibility = ["mindroom.api.client_api"]

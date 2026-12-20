@@ -57,14 +57,17 @@ Set `recall.enabled: true` to let eligible signed-in MindRoom Chat users opt int
 The setting is a boolean and defaults to `false`; you can enable it with `memory.backend: none`.
 This service supports the `openai` embedder with either a local or hosted OpenAI-compatible endpoint and requires an explicit model and base URL.
 Set the base URL in `memory.embedder.config.host` or `OPENAI_BASE_URL`; for a keyed endpoint set an explicit `api_key` or `credentials_service` on that embedder.
-An unavailable named credential does not fall back to another key, and other embedder providers are unavailable through this service.
+Find anything uses only the explicitly configured key or credential service and does not fall back to another key.
+The MindRoom backend must be able to reach the provider directly, without HTTP proxies configured through environment variables.
 Keep `query_prefix` and `document_prefix` exactly as your model expects, including any trailing spaces.
 
-Serve the instance API over trusted HTTPS and list the Chat origin in `MINDROOM_COMPUTER_ALLOWED_ORIGINS`.
-Client-session and composer eligibility rules apply, as do the [embedding policy and tags](https://docs.mindroom.chat/ai-policy/#tagging-destinations).
+Keep the raw API listener private behind a trusted HTTPS endpoint and list the Chat origin in `MINDROOM_COMPUTER_ALLOWED_ORIGINS`.
+Both operations require a human requester who meets the client-session and composer eligibility rules, and the [embedding policy and tags](https://docs.mindroom.chat/ai-policy/#tagging-destinations) apply.
+The per-minute limits of 60 queries and 600 document texts are shared across each person's account and configured aliases.
 If a Chat user opts in, the configured provider receives their search text and eligible passages supplied by Chat; a hosted provider may charge or retain text.
 MindRoom does not fetch or store the client's history or search index for this feature, and it does not offer the service over Matrix HTTP.
 Set `recall.enabled: false` to stop new embedding requests without affecting text search or agent memory.
+An invalid config reload leaves the last valid setting in effect.
 
 ## Memory Scopes
 

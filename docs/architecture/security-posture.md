@@ -58,7 +58,7 @@ V2 link markers record the opposite room ID and thread root ID in room history w
 Unlink markers carry no peer selectors, and MindRoom mirrors them only where the audience could read the original marker.
 Contact rooms are excluded.
 
-[Find anything](../memory.md#find-anything-embeddings) separately requires operator enablement, a client session, composer eligibility, and embedding policy approval.
+[Find anything](../memory.md#find-anything-embeddings) separately requires operator enablement, a client session for a human requester, composer eligibility, and embedding policy approval.
 The API checks a room ID only for eligibility and does not fetch events, store submitted text or vectors, or log submitted text.
 It only dispatches to the configured destination for the signature supplied by the client, and does not follow provider redirects or substitute a different provider or its credentials.
 

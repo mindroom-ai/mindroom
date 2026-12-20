@@ -40,6 +40,8 @@ _CHAT = "https://chat.example.org"
 _PREFIX = "/api/recall/v1"
 _ADMIN = "@admin:localhost"
 _ALLOWED = "@allowed:localhost"
+_ALIAS = "@alias:localhost"
+_BOT = "@bridgebot:localhost"
 _GUEST = "@guest:localhost"
 _ROOM = "!room:localhost"
 _TEXT = "Synthetic kite history"
@@ -63,7 +65,9 @@ def _config(
     return Config.model_validate(
         {
             "administrators": [_ADMIN],
-            "agents": {"assistant": {"display_name": "Assistant", "access": {"users": [_ALLOWED]}}},
+            "agents": {"assistant": {"display_name": "Assistant", "access": {"users": [_ALLOWED, _BOT]}}},
+            "authorization": {"aliases": {_ALLOWED: [_ALIAS]}},
+            "bot_accounts": [_BOT],
             "router": {"access": {"current_room_members": True}},
             "recall": {"enabled": enabled},
             "memory": {"backend": "none", "embedder": embedder},
@@ -167,6 +171,7 @@ async def test_auth_admission_and_inert_status(api: _Api, monkeypatch: pytest.Mo
     assert response.headers["cache-control"] == "no-store"
     assert (await api.status(headers=api.headers(_GUEST), room_id=_ROOM)).status_code == 200
     assert (await api.status(headers=api.headers(_GUEST))).status_code == 403
+    assert (await api.status(headers=api.headers(_BOT))).status_code == 403
     assert (await api.status(headers={})).status_code == 401
     headers = api.headers()
     store = client_session_store(main.app)
@@ -322,6 +327,7 @@ async def test_unadmitted_requests_are_refused_before_reading_the_body(api: _Api
     for headers, status in (
         ({}, 401),
         (api.headers(_GUEST), 403),
+        (api.headers(_BOT), 403),
         (api.headers(origin="https://outside.example"), 403),
     ):
         response = await api.client.post(
@@ -476,17 +482,18 @@ async def test_timeout_releases_inference_slot(api: _Api, monkeypatch: pytest.Mo
 
 
 async def test_document_rate_counts_texts_separately_and_recovers(api: _Api, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A document budget of 600 texts is neither a request budget nor a query budget."""
+    """One person shares a document-text budget across their Matrix accounts, separately from queries."""
     now = 100.0
     monkeypatch.setattr(app_state(main.app), "recall_limiter", RecallLimiter(clock=lambda: now))
     signature = (await api.status()).json()["signature"]
-    for _ in range(37):
-        assert (await api.embed(signature, purpose="document", texts=[_TEXT] * 16)).status_code == 200
-    assert (await api.embed(signature, purpose="document", texts=[_TEXT] * 8)).status_code == 200
-    response = await api.embed(signature, purpose="document")
+    for index in range(37):
+        user = _ALIAS if index % 2 else _ALLOWED
+        assert (await api.embed(signature, user=user, purpose="document", texts=[_TEXT] * 16)).status_code == 200
+    assert (await api.embed(signature, user=_ALLOWED, purpose="document", texts=[_TEXT] * 8)).status_code == 200
+    response = await api.embed(signature, user=_ALIAS, purpose="document")
     assert response.status_code == 429
     assert response.headers["retry-after"] == "60"
-    assert (await api.embed(signature)).status_code == 200
+    assert (await api.embed(signature, user=_ALIAS)).status_code == 200
     assert len(api.requests) == 39
     now += 60
-    assert (await api.embed(signature, purpose="document")).status_code == 200
+    assert (await api.embed(signature, user=_ALLOWED, purpose="document")).status_code == 200
