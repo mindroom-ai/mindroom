@@ -608,6 +608,58 @@ async def test_published_model_removal_stops_work_before_rebinding(
 
 
 @pytest.mark.asyncio
+async def test_cancelled_leave_expires_audio_even_without_a_poster(
+    meeting: tuple[World, _TimedSTT, _Worker],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A cancelled await cannot leave a committed call end on its live audio deadline."""
+    world, _, worker = meeting
+    call = await world.service.join(ROOM, ANN, source_kind="external")
+    world.clock.advance(6)
+    await _remote_speech(world, call.id)
+    await world.settled()
+    world.room.ready = False
+
+    entered, finished, release = asyncio.Event(), asyncio.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+    end_call = CallTranscriptStore.end_call
+
+    def gated_end(store: CallTranscriptStore, call_id: str, *, at: float) -> bool:
+        loop.call_soon_threadsafe(entered.set)
+        try:
+            assert release.wait(5)
+            return end_call(store, call_id, at=at)
+        finally:
+            loop.call_soon_threadsafe(finished.set)
+
+    monkeypatch.setattr(CallTranscriptStore, "end_call", gated_end)
+    leave = asyncio.create_task(world.service.leave(call.id, ANN))
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        leave.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await leave
+    finally:
+        release.set()
+    await asyncio.wait_for(finished.wait(), 5)
+    ended = world.store.call(call.id)
+    assert ended is not None
+    assert ended.ended_at == world.clock()
+
+    world.clock.advance(91)
+    await world.tick()
+    assert not world.room.transcripts
+    assert not worker.started.is_set()
+    retained = world.service._remote_speech.collects(call.id, world.clock())
+    world.room.ready = True
+    await world.tick()
+
+    assert (retained, worker.started.is_set()) == (False, False)
+    [message] = world.room.transcripts
+    assert [(turn.remote_speaker, turn.text) for turn in message.transcript.turns] == [(None, "Hello!")]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("expiry", ["timer", "wall-clock"])
 async def test_heartbeat_ended_capture_cannot_outlive_retention_between_ticks(
     meeting: tuple[World, _TimedSTT, _Worker],

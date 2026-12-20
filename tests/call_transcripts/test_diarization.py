@@ -43,7 +43,7 @@ async def test_off_phase_activity_vetoes_a_short_word(
     clip = _clip("a", 0, "Before word? After.", ("Before", 0.2, 0.4), ("word", 1.01, 1.06), ("After", 2, 2.2))
 
     async def frames(_model: Path, _chunks: list[diarization._AudioChunk]) -> bytes:
-        # 1.02 seconds is not on the old 80 ms sampling phase.
+        # Match the worker's output length on either frame grid. The old 80 ms stride misses 1.02 s.
         native = bytes([7] * 102 + [interference] + [7] * 297)
         return native[:: nemotron_worker.FRAME_SAMPLES // 160]
 
@@ -188,7 +188,7 @@ def test_worker_scores_all_valid_logits_and_rejects_a_nonprefix_mask() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("action", ["timeout", "cancel-during-launch", "oversized", "valid-long"])
+@pytest.mark.parametrize("action", ["timeout", "cancel-during-launch", "oversized", "invalid-channel", "valid-long"])
 async def test_worker_deadline_and_cancellation_reap_the_child(monkeypatch: pytest.MonkeyPatch, action: str) -> None:
     """Use a lightweight real process to prove framing, bounded reply, launch cancellation and reaping."""
     create = asyncio.create_subprocess_exec
@@ -207,6 +207,7 @@ async def test_worker_deadline_and_cancellation_reap_the_child(monkeypatch: pyte
             "timeout": "time.sleep(30)",
             "cancel-during-launch": "time.sleep(30)",
             "oversized": "sys.stdout.buffer.write(bytes(200000))",
+            "invalid-channel": "sys.stdout.buffer.write(bytes(7) + bytes([10]))",
             "valid-long": "sys.stdout.buffer.write(bytes([1]) * 360_008)",
         }[action]
     )

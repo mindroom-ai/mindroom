@@ -133,7 +133,7 @@ async def _run_worker(model_dir: Path, chunks: Sequence[_AudioChunk]) -> bytes |
             await worker.stdin.drain()
         worker.stdin.close()
         frames = await worker.stdout.readexactly(length)
-        if await worker.stdout.read(1) or await worker.wait() or any(frame > OVERLAP for frame in frames):
+        if await worker.stdout.read(1) or await worker.wait() or max(frames, default=0) > OVERLAP:
             return None
     except (OSError, asyncio.IncompleteReadError):
         return None

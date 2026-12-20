@@ -857,8 +857,9 @@ class CallTranscriptService:
     async def _end(self, call: StoredCall) -> StoredCall:
         """End a live call when it was last heard from; return it ended."""
         ended_at = await self._last_heard(call)
-        await asyncio.to_thread(self._store.end_call, call.id, at=ended_at)
+        # Fail closed for audio: the transaction can commit even if its await is cancelled.
         self._remote_speech.end(call.id, ended_at)
+        await asyncio.to_thread(self._store.end_call, call.id, at=ended_at)
         logger.info("call_transcript_call_ended", room_id=call.room_id, call_id=call.id)
         return await self._fresh(call.id)
 
