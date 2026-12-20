@@ -52,7 +52,7 @@ from mindroom.history.storage import (
     update_pruned_tool_outputs,
 )
 from mindroom.history.summarizer import load_summarizer
-from mindroom.history.summary_call import is_summary_timeout
+from mindroom.history.summary_call import CompactionDeadline, is_summary_timeout
 from mindroom.history.summary_fork import build_scope_fork
 from mindroom.history.tool_pruning import (
     PRUNED_TOOL_OUTPUT_VERSION,
@@ -518,10 +518,12 @@ async def _maybe_run_on_demand_native_compaction(
     configure_native: Callable[..., NativeHistory | None],
     size_replay: Callable[..., Awaitable[_SizedScopeReplay]],
     compaction_lifecycle: CompactionLifecycle | None,
-) -> tuple[list[AnyRunRecord], _SizedScopeReplay, CompactionReplyOutcome]:
-    """Attempt on-demand native compaction before reply when due, returning refreshed runs, sizing, and reply outcome."""
+    deadline: CompactionDeadline | None,
+) -> tuple[list[AnyRunRecord], _SizedScopeReplay, CompactionReplyOutcome, CompactionDeadline | None]:
+    """Attempt native compaction when due, keeping its deadline for any portable handoff."""
     if not client_compaction_due(sizer.model, sized.request, sized.size.tokens, sized.decision.trigger_tokens):
-        return visible_runs, sized, "none"
+        return visible_runs, sized, "none", deadline
+    deadline = deadline or CompactionDeadline(execution_plan.compaction_timeout_seconds)
     attempt = await prepare_native_before_reply(
         scope_context,
         sizer,
@@ -529,6 +531,7 @@ async def _maybe_run_on_demand_native_compaction(
         execution_plan,
         visible_runs,
         sized.request,
+        deadline=deadline,
     )
     if attempt is None:
         refreshed = await size_replay(
@@ -537,7 +540,7 @@ async def _maybe_run_on_demand_native_compaction(
             defer_client_compaction=False,
             initial_size=(sized.request, sized.size),
         )
-        return visible_runs, refreshed, "none"
+        return visible_runs, refreshed, "none", deadline
     session = scope_context.session
     assert session is not None
     summary_before = session.summary
@@ -575,7 +578,7 @@ async def _maybe_run_on_demand_native_compaction(
         defer_client_compaction=False,
         initial_size=(sized.request, sized.size) if unchanged else None,
     )
-    return updated_runs, refreshed, native_result.reply_outcome
+    return updated_runs, refreshed, native_result.reply_outcome, deadline
 
 
 @timed("system_prompt_assembly.history_prepare.scope_history")
@@ -642,6 +645,9 @@ async def prepare_scope_history(
         partial(_prepare_scope_state_for_run, session=session, execution_plan=execution_plan),
         session_id=session.session_id,
     )
+    deadline = (
+        CompactionDeadline(execution_plan.compaction_timeout_seconds) if state.force_compact_before_next_run else None
+    )
     _record_pending_idle_compaction(scope_context.storage, session, state.pending_idle_compaction, compaction_lifecycle)
     visible_runs = scope_visible_runs(session)
     configure_native = partial(
@@ -662,7 +668,7 @@ async def prepare_scope_history(
         max_persisted_messages=max_persisted_messages,
     )
     sized = await size_replay(visible_runs=visible_runs, native_history=native_history)
-    visible_runs, sized, compaction_reply_outcome = await _maybe_run_on_demand_native_compaction(
+    visible_runs, sized, compaction_reply_outcome, deadline = await _maybe_run_on_demand_native_compaction(
         scope_context=scope_context,
         sizer=sizer,
         frame=frame,
@@ -672,6 +678,7 @@ async def prepare_scope_history(
         configure_native=configure_native,
         size_replay=size_replay,
         compaction_lifecycle=compaction_lifecycle,
+        deadline=deadline,
     )
     native_history, request_size, compaction_decision = sized.native_history, sized.size, sized.decision
     _remember_scope_frame(scope_context, frame, native_history)
@@ -701,42 +708,54 @@ async def prepare_scope_history(
             compaction_limit_tokens=compaction_decision.limit_tokens,
         )
 
-    if compaction_decision.mode == "required":
-        # The portable text owner always receives canonical history and counts.
-        if native_history is not None and native_history.native_compaction is not None:
-            native_history = native_history.without_native_compaction()
-            request_size = await asyncio.to_thread(sizer.size, with_native_history(sized.request, native_history))
+    required = compaction_decision.mode == "required"
+    if required:
+        deadline = deadline or CompactionDeadline(execution_plan.compaction_timeout_seconds)
         if pipeline_timing is not None:
             pipeline_timing.mark("required_compaction_start")
-        # Notices show the history's share of the decision's target (trigger or limit).
-        history_budget = _history_share(compaction_decision.target_tokens, static_tokens)
-        history_tokens = max(0, request_size.tokens - static_tokens)
-        fork = await _build_scope_fork(
-            sizer,
-            with_native_history(frame.template, native_history),
-            frame.system_messages,
-            execution_plan,
-            session,
-            visible_runs,
+        # Fitted replay still needs canonical history when too little time remains to size a portable fold.
+        if native_history is not None and native_history.native_compaction is not None:
+            native_history = native_history.without_native_compaction()
+            request_size = (
+                request_size
+                if deadline.expired
+                else await asyncio.to_thread(sizer.size, with_native_history(sized.request, native_history))
+            )
+        fork = (
+            None
+            if deadline.expired
+            else await _build_scope_fork(
+                sizer,
+                with_native_history(frame.template, native_history),
+                frame.system_messages,
+                execution_plan,
+                session,
+                visible_runs,
+            )
         )
-        compaction_result = await _compact_stored_scope(
-            scope_context,
-            resolved_inputs,
-            model,
-            config,
-            runtime_paths,
-            state=state,
-            history_budget=history_budget,
-            # A trigger-level pass may store a summary above its target, but never one the reply cannot replay.
-            max_summary_tokens=_history_share(execution_plan.limit_tokens, static_tokens),
-            before_tokens=history_tokens,
-            runs_before=len(visible_runs),
-            lifecycle=compaction_lifecycle,
-            fork=fork,
+        # Fork preparation can spend the remaining budget after a native attempt; don't start a second notice.
+        compaction_result = (
+            _ScopeCompactionLifecycleResult(outcome=None, reply_outcome="timeout")
+            if deadline.expired and compaction_reply_outcome != "none"
+            else await _compact_stored_scope(
+                scope_context,
+                resolved_inputs,
+                model,
+                config,
+                runtime_paths,
+                state=state,
+                history_budget=_history_share(compaction_decision.target_tokens, static_tokens),
+                # A trigger-level pass may store a summary above its target, but never one the reply cannot replay.
+                max_summary_tokens=_history_share(execution_plan.limit_tokens, static_tokens),
+                before_tokens=max(0, request_size.tokens - static_tokens),
+                runs_before=len(visible_runs),
+                lifecycle=compaction_lifecycle,
+                fork=fork,
+                deadline=deadline,
+            )
         )
-        outcome = compaction_result.outcome
         compaction_reply_outcome = compaction_result.reply_outcome
-        if outcome is not None:
+        if (outcome := compaction_result.outcome) is not None:
             logger.info(
                 "Compaction completed",
                 scope=scope_context.scope.key,
@@ -757,7 +776,7 @@ async def prepare_scope_history(
         model=model,
         static_tokens=static_tokens,
         # A compaction rewrote the history that request held.
-        request_size=request_size if compaction_decision.mode != "required" else None,
+        request_size=None if required else request_size,
         pruned_tool_output_version=pruned_tool_output_version,
         max_persisted_messages=max_persisted_messages,
     )
@@ -803,6 +822,7 @@ async def compact_scope_now(
     scope_state = read_scope_state(session)
     if not scope_state.force_compact_before_next_run:
         return False
+    deadline = CompactionDeadline(inputs.execution_plan.compaction_timeout_seconds)
     runs = scope_visible_runs(session)
     if not runs:
         await _clear_manual_compaction_request(storage=context.storage, session=session, state=scope_state)
@@ -810,13 +830,18 @@ async def compact_scope_now(
     model = await run_blocking_until_complete(build_model)
     limit = inputs.execution_plan.limit_tokens
     cap = None if limit is None else _manual_summary_cap(runs, limit, model.identity)
-    before = await asyncio.to_thread(
-        estimate_prompt_visible_history_tokens,
-        session=session,
-        history_settings=inputs.history_settings,
-        model=model,
+    # If model setup spent the budget, report the timeout without estimating a request that will not be sent.
+    before = (
+        0
+        if deadline.expired
+        else await asyncio.to_thread(
+            estimate_prompt_visible_history_tokens,
+            session=session,
+            history_settings=inputs.history_settings,
+            model=model,
+        )
     )
-    fork = await scope_fork_from_warm_frame(context, inputs, model=model, config=config, runs=runs)
+    fork = await scope_fork_from_warm_frame(context, inputs, model=model, config=config, runs=runs, deadline=deadline)
     await _compact_stored_scope(
         context,
         inputs,
@@ -830,6 +855,7 @@ async def compact_scope_now(
         runs_before=len(runs),
         lifecycle=lifecycle,
         fork=fork,
+        deadline=deadline,
     )
     return False
 
@@ -841,6 +867,7 @@ async def scope_fork_from_warm_frame(
     model: ModelProvider,
     config: Config,
     runs: Sequence[AnyRunRecord],
+    deadline: CompactionDeadline,
     fork_only: bool = False,
 ) -> SummaryFork | None:
     """Build the same stored-history fork for manual and idle compaction when a recent frame exists."""
@@ -867,6 +894,8 @@ async def scope_fork_from_warm_frame(
                 runs,
                 inputs,
             )
+    if deadline.expired:
+        return None
     return await _build_scope_fork(
         request_sizer(model, config, plan.active_model_name),
         template,
@@ -1044,6 +1073,7 @@ async def _compact_stored_scope(
     before_tokens: int,
     runs_before: int,
     lifecycle: CompactionLifecycle | None,
+    deadline: CompactionDeadline,
     fork: SummaryFork | None = None,
 ) -> _ScopeCompactionLifecycleResult:
     storage, session, plan = context.storage, context.session, resolved_inputs.execution_plan
@@ -1059,6 +1089,7 @@ async def _compact_stored_scope(
             return await complete(outcome)
 
         try:
+            deadline.remaining()
             outcome = await compact_scope_history(
                 storage=storage,
                 session=session,
@@ -1076,6 +1107,7 @@ async def _compact_stored_scope(
                     on_usage=scope_usage_recorder(storage, session.session_id),
                     focus=state.compaction_focus,
                     on_model_attempt=on_model_attempt,
+                    deadline=deadline,
                 ),
                 available_history_budget=history_budget,
                 max_summary_tokens=max_summary_tokens,
@@ -1086,6 +1118,7 @@ async def _compact_stored_scope(
                 complete=clear_and_complete,
                 model=model,
                 fork=fork,
+                deadline=deadline,
             )
         except ConversationChangedError:
             # A request the conversation outran stays, so the next reply compacts what the conversation holds then.

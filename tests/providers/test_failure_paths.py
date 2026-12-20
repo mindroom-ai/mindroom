@@ -30,7 +30,7 @@ from mindroom.agent_loop.model_loop import LoopHooks
 from mindroom.agent_loop.output_limit import _CUT_OFF_TOOL_CALL_RESULT, OutputLimitPolicy
 from mindroom.agent_loop.run import run_agent
 from mindroom.error_handling import describe_reply_error
-from mindroom.history.summary_call import generate_compaction_summary
+from mindroom.history.summary_call import CompactionDeadline, generate_compaction_summary
 from mindroom.llm.errors import (
     CONNECTION_ERROR,
     MALFORMED_TOOL_CALL,
@@ -1788,7 +1788,7 @@ async def test_a_compaction_summary_attempt_sends_one_request_on_every_route(rou
             model=provider,
             summary_input="Conversation",
             summary_prompt="Summarize",
-            timeout_seconds=10,
+            deadline=CompactionDeadline(10),
             on_usage=None,
         )
 
@@ -1816,7 +1816,7 @@ async def test_a_compaction_summary_cut_off_after_its_text_is_not_returned(tmp_p
             model=provider,
             summary_input="Conversation",
             summary_prompt="Summarize",
-            timeout_seconds=10,
+            deadline=CompactionDeadline(10),
             on_usage=None,
         )
 

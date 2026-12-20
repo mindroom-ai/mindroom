@@ -25,7 +25,11 @@ from mindroom.history.replay import estimate_prompt_visible_history_tokens, esti
 from mindroom.history.runtime import run_scope_compaction_with_lifecycle
 from mindroom.history.storage import append_compaction_chunk, read_scope_seen_event_ids, read_scope_state
 from mindroom.history.summarizer import SummaryModel, summarize_chunk, summarize_runs
-from mindroom.history.summary_call import DEFAULT_SUMMARY_RETRY_POLICY, CompactionSummaryOutputLimitError
+from mindroom.history.summary_call import (
+    DEFAULT_SUMMARY_RETRY_POLICY,
+    CompactionDeadline,
+    CompactionSummaryOutputLimitError,
+)
 from mindroom.history.summary_input import build_summary_input
 from mindroom.history.types import (
     CompactionLifecycleFailure,
@@ -64,7 +68,7 @@ from mindroom.tool_system.runtime_context import tool_runtime_context
 from tests.authorization_helpers import (
     make_test_tool_runtime_context,
 )
-from tests.fakes.scripted_model import ScriptedModel
+from tests.fakes.scripted_model import Await, ScriptedModel
 from tests.fakes.summary_model import summary_model, summary_turn
 from tests.fakes.token_counter import quarter_tokens
 from tests.history_helpers import (
@@ -123,6 +127,7 @@ async def _rewrite_single_run(
             served_models.append(chunk.model_name)
 
     await _rewrite_working_session_for_compaction(
+        deadline=CompactionDeadline(60),
         storage=storage,
         persisted_session=working_session,
         summarizer=_summarizer(
@@ -1311,11 +1316,17 @@ async def test_compact_scope_history_emits_before_hook_for_each_persisted_chunk(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("observer_cancelled", [False, True], ids=["observer-completes", "observer-cancels"])
+@pytest.mark.parametrize(
+    ("observer_cancelled", "expires_in_backoff"),
+    [(False, False), (True, False), (False, True)],
+    ids=["observer-completes", "observer-cancels", "deadline-in-backoff"],
+)
 async def test_compaction_reports_the_committed_prefix_when_a_later_summary_fails(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
     *,
     observer_cancelled: bool,
+    expires_in_backoff: bool,
 ) -> None:
     config, runtime_paths = _make_config(tmp_path)
     storage = create_session_storage("test_agent", config, runtime_paths, execution_identity=None)
@@ -1337,10 +1348,27 @@ async def test_compaction_reports_the_committed_prefix_when_a_later_summary_fail
         history_settings=history_settings,
         active_model_name="default",
     ).execution_plan
-    primary = summary_model("First chunk summary", "Oversized summary " * 100, default=None)
+    elapsed = 0.0
+
+    async def advance_time(seconds: float) -> None:
+        nonlocal elapsed
+        elapsed += seconds
+
+    primary = summary_model(
+        [Await(lambda: advance_time(1.5)), summary_turn("First chunk summary")]
+        if expires_in_backoff
+        else "First chunk summary",
+        RateLimited("Retry later", provider="fake") if expires_in_backoff else "Oversized summary " * 100,
+        "Unexpected retry",
+        default=None,
+    )
     fallback = summary_model(summary_turn("Truncated", stop_reason="output_limit"), model_id="backup", default=None)
     # Each input fits one run and is already below the floor for shrink retries.
     summarizer = _summarizer(primary, 1_200, fallback=SummaryModel(fallback, "backup", 1_200))
+    if expires_in_backoff:
+        summarizer = replace(summarizer, timeout_seconds=2.0)
+        monkeypatch.setattr("mindroom.history.summary_call.monotonic", lambda: elapsed)
+        monkeypatch.setattr("mindroom.history.summarizer.asyncio.sleep", advance_time)
     history_budget = 200
     observed: list[CompactionHookContext] = []
 
@@ -1392,18 +1420,23 @@ async def test_compaction_reports_the_committed_prefix_when_a_later_summary_fail
         )
 
     assert len(primary.requests) == 2
-    assert len(fallback.requests) == 1
+    assert len(fallback.requests) == (0 if expires_in_backoff else 1)
     assert folded_run_ids(storage) == ["run-1"]
     assert [run.run_id for run in session.runs] == ["run-2"]
     assert result.outcome is None
-    assert result.reply_outcome == "failed"
+    assert result.reply_outcome == ("timeout" if expires_in_backoff else "failed")
     start, progress, failure = lifecycle.events
     assert isinstance(start, CompactionLifecycleStart)
     assert isinstance(progress, CompactionLifecycleProgress)
     assert isinstance(failure, CompactionLifecycleFailure)
-    assert failure.summary_model == "backup"
-    assert failure.failure_reason is not None
-    assert "hit configured output token limit" in failure.failure_reason
+    if expires_in_backoff:
+        # The backoff spends only the 0.5 seconds left after the first chunk.
+        assert elapsed == 2.0
+        assert failure.status == "timeout"
+    else:
+        assert failure.summary_model == "backup"
+        assert failure.failure_reason is not None
+        assert "hit configured output token limit" in failure.failure_reason
     [after_event] = observed
     assert after_event.compacted_run_count == 1
     assert after_event.compaction_summary == "First chunk summary"
@@ -2114,6 +2147,7 @@ async def test_rewrite_working_session_for_compaction_keeps_the_remaining_runs_t
         new=AsyncMock(return_value=summary_text),
     ):
         await _rewrite_working_session_for_compaction(
+            deadline=CompactionDeadline(60),
             storage=storage,
             persisted_session=working_session,
             summarizer=_summarizer(input_budget_tokens=summary_input_budget),

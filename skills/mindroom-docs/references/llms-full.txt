@@ -4038,7 +4038,7 @@ Set these fields under `defaults.compaction`, an agent's `compaction`, or a team
 | `replay_window_tokens` | int, >= 1 | `null` | Cap replayed history and compaction planning below the model's real `context_window` without lowering the provider request limit. The smaller of the two applies; when the model window is unknown, this value alone sets the replay window |
 | `reserve_tokens` | int, >= 0 | `16384` | Headroom kept free for the current prompt, tool definitions, and output; set it at least to the model's maximum output tokens, including any thinking budget |
 | `model` | string | `null` | Model config name used to write summaries; `null` uses the active model. Must define its own `context_window` |
-| `timeout_seconds` | float, > 0 | `600` | Maximum seconds for each summary request; a shorter provider timeout still applies |
+| `timeout_seconds` | float, > 0 | `600` | Time budget in seconds for one MindRoom-initiated compaction, shared by all attempts and chunks; shorter provider timeouts and the 60-second idle ceiling still apply |
 
 An agent or team `compaction` block overrides `defaults.compaction` field by field, and setting a field to `null` clears the inherited value.
 Setting either threshold in an override replaces an inherited value of the other.

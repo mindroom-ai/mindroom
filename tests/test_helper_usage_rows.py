@@ -41,6 +41,7 @@ from mindroom.history.policy import resolve_history_preparation_inputs
 from mindroom.history.runtime import _compact_stored_scope
 from mindroom.history.session_context import ScopeSessionContext
 from mindroom.history.storage import read_scope_state
+from mindroom.history.summary_call import CompactionDeadline
 from mindroom.history.types import HistoryScope, with_force_compaction
 from mindroom.knowledge.chunk_context import chunk_contexts
 from mindroom.knowledge_graph.store import _import_graphiti
@@ -394,6 +395,7 @@ async def _compaction_summary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
         before_tokens=0,
         runs_before=1,
         lifecycle=None,
+        deadline=CompactionDeadline(60),
     )
     assert result.outcome is not None
     return paths.storage_root

@@ -579,7 +579,7 @@ class CompactionOverrideConfig(BaseModel):
     timeout_seconds: float | None = Field(
         default=None,
         gt=0,
-        description="Maximum seconds allowed for each compaction summary request",
+        description="Time budget in seconds for one MindRoom-initiated compaction, shared by all attempts and chunks",
     )
     idle: IdleCompactionOverrideConfig | None = Field(
         default=None,
@@ -640,7 +640,7 @@ class CompactionConfig(BaseModel):
     timeout_seconds: float = Field(
         default=DEFAULT_COMPACTION_TIMEOUT_SECONDS,
         gt=0,
-        description="Maximum seconds allowed for each compaction summary request",
+        description="Time budget in seconds for one MindRoom-initiated compaction, shared by all attempts and chunks",
     )
     idle: IdleCompactionConfig | None = Field(
         default_factory=IdleCompactionConfig,

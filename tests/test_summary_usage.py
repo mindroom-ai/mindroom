@@ -23,7 +23,11 @@ from mindroom.config.models import ModelConfig, ModelPricing, ModelPricingTier
 from mindroom.history.compaction import compact_scope_history, scope_usage_recorder
 from mindroom.history.storage import record_summary_usage
 from mindroom.history.summarizer import SummaryModel, summarize_chunk
-from mindroom.history.summary_call import _CompactionSummaryTimeoutError, generate_compaction_summary
+from mindroom.history.summary_call import (
+    CompactionDeadline,
+    CompactionDeadlineExceededError,
+    generate_compaction_summary,
+)
 from mindroom.llm.errors import QUOTA_EXHAUSTED, ModelSafeguardRefusal, ProviderError
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import UsageReported
@@ -392,7 +396,7 @@ async def test_safeguard_refusal_propagates_when_usage_save_fails() -> None:
             model=_summary_model(refusal),
             summary_input="Input.",
             summary_prompt="Summarize.",
-            timeout_seconds=10,
+            deadline=CompactionDeadline(10),
             on_usage=locked_usage_storage,
         )
 
@@ -482,7 +486,7 @@ async def test_summary_waits_for_locked_usage_storage_without_provider_timeout(
                 model=model,
                 summary_input="Input.",
                 summary_prompt="Summarize.",
-                timeout_seconds=0.01,
+                deadline=CompactionDeadline(0.01),
                 on_usage=record,
             ),
         )
@@ -542,12 +546,12 @@ async def test_late_summary_response_still_records_usage_after_timeout(tmp_path:
         )
         recorded.set()
 
-    with pytest.raises(_CompactionSummaryTimeoutError):
+    with pytest.raises(CompactionDeadlineExceededError):
         await generate_compaction_summary(
             model=model,
             summary_input="Input.",
             summary_prompt="Summarize.",
-            timeout_seconds=0.01,
+            deadline=CompactionDeadline(0.01),
             on_usage=record,
         )
     await asyncio.wait_for(recorded.wait(), timeout=2)
@@ -566,7 +570,7 @@ async def test_summary_response_without_usage_records_nothing() -> None:
         model=model,
         summary_input="Input.",
         summary_prompt="Summarize.",
-        timeout_seconds=10,
+        deadline=CompactionDeadline(10),
         on_usage=on_usage,
     )
 

@@ -75,6 +75,7 @@ from tests.history_helpers import (
     _team_session,
     compact_runs,
     completed_outcome,
+    expire_compaction_during_sizing,
     folded_run_ids,
     stamp_request_identity,
     summary_rows_of,
@@ -1832,13 +1833,17 @@ async def test_prepare_history_for_run_context_window_guard_skips_system_prompts
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("sizing_expires", [False, True], ids=["summary-fails", "sizing-expires"])
 async def test_prepare_history_for_run_compaction_failure_clears_force_flag(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    sizing_expires: bool,
 ) -> None:
+    timeout = 10.0
     config, runtime_paths = _make_config(
         tmp_path,
-        compaction=CompactionOverrideConfig(enabled=True),
+        compaction=CompactionOverrideConfig(enabled=True, timeout_seconds=timeout),
         context_window=64_000,
     )
     storage = create_session_storage("test_agent", config, runtime_paths, execution_identity=None)
@@ -1865,10 +1870,10 @@ async def test_prepare_history_for_run_compaction_failure_clears_force_flag(
             await super().complete_failure(event)
 
     install_model_providers(monkeypatch, {"default": summary_model()})
-    with patch(
-        "mindroom.history.summarizer.generate_compaction_summary",
-        new=AsyncMock(side_effect=RuntimeError("summary failed")),
-    ):
+    if sizing_expires:
+        expire_compaction_during_sizing(monkeypatch, timeout_seconds=timeout)
+    summarize = AsyncMock(side_effect=RuntimeError("summary failed"))
+    with patch("mindroom.history.summarizer.generate_compaction_summary", summarize):
         prepared = await prepare_history_for_run_for_test(
             agent_name="test_agent",
             full_prompt="Current prompt",
@@ -1893,7 +1898,8 @@ async def test_prepare_history_for_run_compaction_failure_clears_force_flag(
     assert state.force_compact_before_next_run is False
     assert summary_rows_of(storage, scope.key) == []
 
-    assert prepared.compaction_reply_outcome == "failed"
+    assert summarize.await_count == int(not sizing_expires)
+    assert prepared.compaction_reply_outcome == ("timeout" if sizing_expires else "failed")
     assert prepared.replays_persisted_history is True
 
 

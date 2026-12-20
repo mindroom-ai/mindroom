@@ -39,6 +39,7 @@ from mindroom.history.request_size import request_sizer
 from mindroom.history.runtime import compaction_failure_reason, run_scope_compaction_with_lifecycle, try_tier1_prune
 from mindroom.history.storage import new_scope_session, read_fold_basis, read_scope_state
 from mindroom.history.summarizer import load_summarizer, summarize_runs
+from mindroom.history.summary_call import CompactionDeadline
 from mindroom.history.summary_fork import SummaryFork, holds_fold_basis
 from mindroom.history.summary_message import (
     compaction_summary_message,
@@ -434,12 +435,13 @@ async def _size_request_if_compaction_due(
     state: LoopState,
     live_request: ModelRequest,
     *,
-    requested: bool,
+    deadline: CompactionDeadline | None,
 ) -> RequestSize | None:
-    """Return the sized request when compaction should proceed, pruning first or emitting the gauge when not."""
+    """Size under an explicit fold's deadline, or size and prune to decide whether an automatic fold is due."""
     # Sizing can tokenize the whole request, so it stays off the event loop that serves every room.
     request_size = await asyncio.to_thread(policy.sizer.size, live_request)
-    if requested:
+    if deadline is not None:
+        deadline.remaining()
         return request_size
     trigger = _mid_turn_trigger(policy, live_request)
     if trigger is None:
@@ -517,7 +519,6 @@ async def _prepare_request(compaction: _MidTurnCompaction, state: LoopState) -> 
 
     inputs, policy = compaction.resolve_live()
     plan = inputs.execution_plan
-    messages = state.messages
     live_request = state.request()
     scope_fold = compaction.scope_fold
     if scope_fold is not None:
@@ -554,26 +555,22 @@ async def _prepare_request(compaction: _MidTurnCompaction, state: LoopState) -> 
         await _maybe_emit_meter_without_full_size(compaction, state, limit=plan.limit_tokens)
         return
     try:
-        request_size = await _size_request_if_compaction_due(
-            compaction,
-            policy,
-            state,
-            live_request,
-            requested=requested,
-        )
+        # An explicit fold is already due; automatic sizing still decides whether to compact at all.
+        deadline = CompactionDeadline(plan.compaction_timeout_seconds) if requested else None
+        request_size = await _size_request_if_compaction_due(compaction, policy, state, live_request, deadline=deadline)
         if request_size is None:
             return
-        layout = _layout(messages, compaction.prompt_id, scoped=scope_fold is not None)
+        deadline = deadline or CompactionDeadline(plan.compaction_timeout_seconds)
+        layout = _layout(state.messages, compaction.prompt_id, scoped=scope_fold is not None)
         if not layout.folded and all(is_compaction_summary(message) for message in layout.history):
             # Nothing but an earlier summary would fold, so compacting again cannot shrink the request.
             fold: _Fold | str | None = None
         else:
-            hook_mode: CompactionMode = "manual" if requested else "auto"
             fold = await _summarize(
                 compaction,
                 policy,
                 layout,
-                messages,
+                state.messages,
                 state.record,
                 scope_fold,
                 request_size.tokens,
@@ -589,7 +586,8 @@ async def _prepare_request(compaction: _MidTurnCompaction, state: LoopState) -> 
                     replace(state.request(rewritten), native_compaction=None),
                 ),
                 on_committed=take_request,
-                hook_mode=hook_mode,
+                deadline=deadline,
+                hook_mode="manual" if requested else "auto",
                 focus=request.focus if request is not None else None,
             )
     except ConversationChangedError:
@@ -801,6 +799,7 @@ async def _summarize(
     size_request: Callable[[list[Message]], int],
     *,
     on_committed: Callable[[], object],
+    deadline: CompactionDeadline,
     hook_mode: CompactionMode = "auto",
     focus: str | None = None,
 ) -> _Fold | str:
@@ -821,6 +820,7 @@ async def _summarize(
         if kept_limit is not None and kept_tokens >= kept_limit and (scope_fold is not None or hook_mode == "manual"):
             logger.warning("Request exceeds its window without history; not compacting", run_id=record.run_id)
             return "non-history turn content already fills the context window"
+        deadline.remaining()
         if scope_fold is None:
             budget_limit = limit if limit is not None and kept_tokens < limit else plan.fit_limit_tokens
             # Without a stored session to append a summary row to, replayed history is summarized with the turn's
@@ -853,10 +853,12 @@ async def _summarize(
                     scope=compaction.scope,
                     on_usage=_summary_usage_recorder(compaction, record),
                     focus=focus,
+                    deadline=deadline,
                 ),
                 layout.previous_run_local_summary,
                 snapshots,
                 fork=_mid_turn_fork(policy, live_request, prompt_kept=layout.prompt_remains),
+                deadline=deadline,
                 max_summary_tokens=None if budget_limit is None else max(0, budget_limit - kept_tokens),
                 model=compaction.model,
                 validate_final_summary=validate_final_summary,
@@ -919,6 +921,7 @@ async def _summarize(
             size_request,
             store=store,
             session=session,
+            deadline=deadline,
             max_summary_tokens=None if limit is None else limit - kept_tokens,
             on_committed=on_committed,
             hook_mode=hook_mode,
@@ -978,6 +981,7 @@ async def _compact_scope(
     *,
     store: ConversationStore,
     session: ConversationSession,
+    deadline: CompactionDeadline,
     max_summary_tokens: int | None,
     on_committed: Callable[[], object],
     hook_mode: CompactionMode = "auto",
@@ -993,6 +997,7 @@ async def _compact_scope(
     if basis is None:
         logger.warning("Mid-turn compaction skipped because the conversation changed", run_id=record.run_id)
         raise ConversationChangedError
+    deadline.remaining()
     scope = owner_scope(session)
     fork = await _select_scope_fold_fork(
         policy,
@@ -1003,6 +1008,7 @@ async def _compact_scope(
         session_id=session.session_id,
         run_id=record.run_id,
     )
+    deadline.remaining()
     fold = _fold(record, layout)
     folded_calls = _folded_calls(fold)
     prepared: list[Message] | None = None
@@ -1059,6 +1065,7 @@ async def _compact_scope(
                     scope=scope,
                     focus=focus,
                     on_model_attempt=on_model_attempt,
+                    deadline=deadline,
                     # A first turn's fold records its summary usage before any run of the conversation is stored.
                     on_usage=scope_usage_recorder(
                         store,
@@ -1079,6 +1086,7 @@ async def _compact_scope(
                 complete=complete,
                 fork=fork,
                 hook_mode=hook_mode,
+                deadline=deadline,
             )
         except ConversationChangedError:
             conversation_changed = True

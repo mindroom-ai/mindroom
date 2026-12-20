@@ -10,6 +10,7 @@ import pytest
 from structlog.testing import capture_logs
 
 from mindroom.history.compaction import _rewrite_working_session_for_compaction
+from mindroom.history.summary_call import CompactionDeadline
 from mindroom.session_storage.agent_storage import create_session_storage
 from tests.fakes.scripted_model import ScriptedModel
 from tests.fakes.summary_model import summary_model as _summary_model
@@ -40,6 +41,7 @@ async def _rewrite_with_summary_model(
 ) -> AsyncMock:
     report = AsyncMock()
     await _rewrite_working_session_for_compaction(
+        deadline=CompactionDeadline(60),
         storage=storage,
         persisted_session=working_session,
         summarizer=_summarizer(summary_model, summary_input_budget, session_id=working_session.session_id),

@@ -28,6 +28,7 @@ from mindroom.constants import (
     resolve_runtime_paths,
 )
 from mindroom.history import session_runs
+from mindroom.history.request_size import RequestSizer
 from mindroom.history.storage import (
     append_compaction_chunk,
     latest_summary_row_id,
@@ -94,8 +95,9 @@ if TYPE_CHECKING:
     import pytest
 
     from mindroom.history.request_messages import TurnMessages
+    from mindroom.history.request_size import RequestSize
     from mindroom.history.session_runs import DueConversation
-    from mindroom.history.summary_call import SummaryUsageRecorder
+    from mindroom.history.summary_call import CompactionDeadline, SummaryUsageRecorder
     from mindroom.history.types import ScopeSummary
     from mindroom.llm.provider import ModelProvider
     from mindroom.llm.runs import AnyRunRecord
@@ -825,7 +827,7 @@ class SummaryCalls:
         model: ModelProvider,
         summary_input: str,
         summary_prompt: str,
-        timeout_seconds: float,  # noqa: ARG002
+        deadline: CompactionDeadline,  # noqa: ARG002
         on_usage: SummaryUsageRecorder | None = None,
         keep_thinking_setting: bool = False,  # noqa: ARG002
         committed_work: asyncio.Event | None = None,  # noqa: ARG002
@@ -900,6 +902,30 @@ def unreadable_conversations(unreadable: Callable[[str], bool]) -> Callable[...,
         return real(storage, session_id, agent_name=agent_name, updated_at=updated_at)
 
     return read_conversation
+
+
+def expire_compaction_during_sizing(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    timeout_seconds: float,
+    when: Callable[[RequestSizer, ModelRequest], bool] | None = None,
+) -> Callable[[], float]:
+    """Spend the compaction budget during matching sizing calls and return the clock's reader."""
+    elapsed = 0.0
+    size = RequestSizer.size
+
+    def expire(sizer: RequestSizer, request: ModelRequest, *, now: float | None = None) -> RequestSize:
+        nonlocal elapsed
+        if when is None or when(sizer, request):
+            elapsed = timeout_seconds
+        return size(sizer, request, now=now)
+
+    def clock() -> float:
+        return elapsed
+
+    monkeypatch.setattr("mindroom.history.summary_call.monotonic", clock)
+    monkeypatch.setattr(RequestSizer, "size", expire)
+    return clock
 
 
 def trace_store_statements(monkeypatch: pytest.MonkeyPatch) -> list[str]:

@@ -52,6 +52,7 @@ from mindroom.history.summarizer import (
 )
 from mindroom.history.summary_call import (
     DEFAULT_SUMMARY_RETRY_POLICY,
+    CompactionDeadline,
     CompactionSummaryIncompleteError,
     CompactionSummaryOutputLimitError,
     SummaryBudgetExceededError,
@@ -387,7 +388,7 @@ async def test_generate_compaction_summary_sends_the_prompt_and_input_as_one_req
         model=model,
         summary_input="conversation payload",
         summary_prompt="Summarize the conversation.",
-        timeout_seconds=DEFAULT_COMPACTION_TIMEOUT_SECONDS,
+        deadline=CompactionDeadline(DEFAULT_COMPACTION_TIMEOUT_SECONDS),
         on_usage=None,
     )
 
@@ -419,7 +420,7 @@ async def test_generate_compaction_summary_refuses_a_summary_that_did_not_finish
             model=summary_model(summary_turn("durable summary ended cleanly.", stop_reason=stop_reason)),
             summary_input="conversation payload",
             summary_prompt="Summarize the conversation.",
-            timeout_seconds=DEFAULT_COMPACTION_TIMEOUT_SECONDS,
+            deadline=CompactionDeadline(DEFAULT_COMPACTION_TIMEOUT_SECONDS),
             on_usage=None,
         )
 
@@ -432,7 +433,7 @@ async def test_generate_compaction_summary_accepts_a_finished_summary(stop_reaso
         model=summary_model(summary_turn("durable summary ended cleanly.", stop_reason=stop_reason)),
         summary_input="conversation payload",
         summary_prompt="Summarize the conversation.",
-        timeout_seconds=DEFAULT_COMPACTION_TIMEOUT_SECONDS,
+        deadline=CompactionDeadline(DEFAULT_COMPACTION_TIMEOUT_SECONDS),
         on_usage=None,
     )
 
@@ -669,7 +670,7 @@ def test_retry_policy_does_not_retry_a_final_provider_error() -> None:
 
 
 def test_retry_policy_shrinks_on_typed_size_errors_not_on_wording() -> None:
-    """Only typed size signals and the deadline shrink the input; a provider error's timeout wording never does."""
+    """Shrink for typed shrinkable errors, not an expired operation deadline or untyped timeout wording."""
     policy = DEFAULT_SUMMARY_RETRY_POLICY
 
     def retry_budget(error: Exception) -> int | None:
@@ -890,7 +891,7 @@ async def test_generate_compaction_summary_empty_result_raises_typed_error_with_
             model=summary_model(""),
             summary_input="conversation payload",
             summary_prompt="Summarize the conversation.",
-            timeout_seconds=DEFAULT_COMPACTION_TIMEOUT_SECONDS,
+            deadline=CompactionDeadline(DEFAULT_COMPACTION_TIMEOUT_SECONDS),
             on_usage=None,
         )
 
@@ -1062,7 +1063,9 @@ async def test_summary_chunk_switches_to_fallback_once_with_unchanged_prompt_and
         COMPACTION_SUMMARY_PROMPT,
         COMPACTION_SUMMARY_PROMPT,
     ]
-    assert [call.kwargs["timeout_seconds"] for call in generate_summary.await_args_list] == [420.0, 420.0]
+    first, second = (call.kwargs["deadline"] for call in generate_summary.await_args_list)
+    assert first is second
+    assert first.timeout_seconds == 420.0
     retry_sleep.assert_not_awaited()
     # Structured request/failure/completion logs identify the actual serving model.
 

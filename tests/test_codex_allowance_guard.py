@@ -20,7 +20,7 @@ from mindroom.config.models import CompactionConfig, ModelConfig
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.history.policy import resolve_history_preparation_inputs
 from mindroom.history.summarizer import SummaryModel, summarize_chunk
-from mindroom.history.summary_call import generate_compaction_summary
+from mindroom.history.summary_call import CompactionDeadline, generate_compaction_summary
 from mindroom.history.summary_fork import compaction_fork_request
 from mindroom.llm.errors import (
     CODEX_INCLUDED_USAGE_BLOCKED,
@@ -495,7 +495,7 @@ async def test_compaction_deadline_after_grant_is_an_ordinary_timeout(tmp_path: 
             model=provider,
             summary_input="input",
             summary_prompt="Summarize",
-            timeout_seconds=0.2,
+            deadline=CompactionDeadline(0.2),
             on_usage=None,
         )
     assert (len(traffic.checks), len(traffic.sends)) == (1, 1)
@@ -515,7 +515,7 @@ async def test_cancellation_during_usage_check_does_not_retry(tmp_path: Path, tr
             model=provider,
             summary_input="input",
             summary_prompt="Summarize",
-            timeout_seconds=2,
+            deadline=CompactionDeadline(2),
             on_usage=None,
         )
     )

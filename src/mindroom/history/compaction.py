@@ -24,7 +24,11 @@ from mindroom.history.summarizer import (
     summarize_chunk,
     summarize_runs,
 )
-from mindroom.history.summary_call import CompactionSummaryOutputLimitError, SummaryBudgetExceededError
+from mindroom.history.summary_call import (
+    CompactionDeadline,
+    CompactionSummaryOutputLimitError,
+    SummaryBudgetExceededError,
+)
 from mindroom.history.types import (
     CompactionLifecycleProgress,
     CompactionOutcome,
@@ -243,6 +247,7 @@ async def compact_scope_history(
     complete: Callable[[CompactionOutcome], Awaitable[CompactionOutcome]] | None = None,
     model: ModelProvider,
     fork: SummaryFork | None = None,
+    deadline: CompactionDeadline | None = None,
     kind: CompactionKind = "pre_reply",
     require_unmodified_tail: bool = False,
 ) -> CompactionOutcome | None:
@@ -253,6 +258,7 @@ async def compact_scope_history(
     ``complete`` receives the outcome after the last stored chunk. Idle compaction always requires a warm fork, and
     propagates summary budget errors.
     """
+    deadline = deadline or CompactionDeadline(summarizer.timeout_seconds)
     scope = owner_scope(session)
     history_settings = summarizer.history_settings
     visible_runs = scope_visible_runs(session)
@@ -356,6 +362,7 @@ async def compact_scope_history(
             storage=storage,
             persisted_session=session,
             summarizer=summarizer,
+            deadline=deadline,
             runs=visible_runs,
             max_summary_tokens=max_summary_tokens,
             model=model,
@@ -478,6 +485,7 @@ async def _summarize_next_chunk(
     previous_summary: str | None,
     remaining: Sequence[AnyRunRecord],
     state: ChunkState,
+    deadline: CompactionDeadline,
     max_summary_tokens: int | None,
     model: ModelProvider,
     session_id: str,
@@ -490,6 +498,7 @@ async def _summarize_next_chunk(
             previous_summary,
             remaining,
             state=state,
+            deadline=deadline,
             max_summary_tokens=max_summary_tokens,
             model=model,
         )
@@ -528,6 +537,7 @@ async def _rewrite_working_session_for_compaction(  # noqa: C901, PLR0915
     storage: ConversationStore,
     persisted_session: ConversationSession,
     summarizer: Summarizer,
+    deadline: CompactionDeadline,
     runs: Sequence[AnyRunRecord],
     max_summary_tokens: int | None,
     model: ModelProvider,
@@ -596,6 +606,7 @@ async def _rewrite_working_session_for_compaction(  # noqa: C901, PLR0915
 
     try:
         while remaining:
+            deadline.remaining()
             compacted_run_count = len(runs) - len(remaining)
             basis = await run_blocking_until_complete(
                 partial(
@@ -615,6 +626,7 @@ async def _rewrite_working_session_for_compaction(  # noqa: C901, PLR0915
                 previous_summary=previous_summary,
                 remaining=remaining,
                 state=state,
+                deadline=deadline,
                 max_summary_tokens=max_summary_tokens,
                 model=model,
                 session_id=persisted_session.session_id,
@@ -682,6 +694,7 @@ async def compact_running_turn(
     complete: Callable[[CompactionOutcome], Awaitable[CompactionOutcome]],
     fork: SummaryFork | None = None,
     hook_mode: CompactionMode = "auto",
+    deadline: CompactionDeadline,
 ) -> CompactionOutcome:
     """Summarize ``basis.runs`` and ``snapshots``, validate and size pre-commit, then append one row storing ``fold``."""
     scope = owner_scope(session)
@@ -696,6 +709,7 @@ async def compact_running_turn(
         basis.summary,
         [*basis.runs, *snapshots],
         fork=fork,
+        deadline=deadline,
         max_summary_tokens=max_summary_tokens,
         model=model,
         enforce_xml_budget=True,
