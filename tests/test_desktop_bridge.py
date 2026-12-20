@@ -70,7 +70,7 @@ from mindroom.desktop.command_journal import (
     controller_journal_key,
     desktop_journal_path,
 )
-from mindroom.desktop.displays import DisplayGeometry
+from mindroom.desktop.displays import DisplayGeometry, DisplayMappingError, macos_displays
 from mindroom.desktop.filesystem import DesktopFilesystem
 from mindroom.desktop.local_browser import _LocalPlaywrightDesktopBrowser
 from mindroom.desktop.local_browser_runtime import write_pdf_artifact
@@ -131,6 +131,7 @@ from tests.desktop_helpers import selected_root as selected_root  # noqa: PLC041
 from tests.desktop_helpers import synthetic_macos_input as synthetic_macos_input  # noqa: PLC0414
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.test_desktop_accessibility import _fake_mac_backend
+from tests.test_desktop_displays import quartz as quartz  # noqa: PLC0414
 from tests.test_desktop_local_browser import (
     _FakeBrowser,
     _FakeContext,
@@ -1292,10 +1293,154 @@ async def test_local_shell_controls_require_enabled_running_shell() -> None:
     bridge.close()
 
 
+@pytest.fixture
+def macos_event_pump(monkeypatch: pytest.MonkeyPatch, quartz: SimpleNamespace) -> SimpleNamespace:
+    """Provide a fake CF turn and a windowless AppKit queue without consulting the host session."""
+    cf = Mock()
+    app = SimpleNamespace(
+        activationPolicy=Mock(return_value=0),
+        isRunning=lambda: False,
+        nextEventMatchingMask_untilDate_inMode_dequeue_=Mock(return_value=None),
+        sendEvent_=Mock(),
+    )
+
+    def set_policy(policy: int) -> bool:
+        app.activationPolicy.return_value = policy
+        return True
+
+    app.setActivationPolicy_ = Mock(side_effect=set_policy)
+    create_application = Mock(return_value=app)
+    appkit = SimpleNamespace(
+        NSApp=lambda: app if create_application.called else None,
+        NSApplication=SimpleNamespace(sharedApplication=create_application),
+        NSApplicationActivationPolicyProhibited=2,
+        NSScreen=SimpleNamespace(screens=Mock()),
+        NSEventMaskAppKitDefined=8192,
+        NSEventSubtypeScreenChanged=8,
+    )
+    quartz.CGSessionCopyCurrentDictionary = Mock(return_value={"session": True})
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setitem(sys.modules, "objc", SimpleNamespace(autorelease_pool=nullcontext))
+    monkeypatch.setitem(
+        sys.modules,
+        "CoreFoundation",
+        SimpleNamespace(CFRunLoopRunInMode=cf, kCFRunLoopDefaultMode="default"),
+    )
+    monkeypatch.setitem(sys.modules, "AppKit", appkit)
+    monkeypatch.setitem(
+        sys.modules,
+        "Foundation",
+        SimpleNamespace(NSDate=SimpleNamespace(distantPast=lambda: "past"), NSDefaultRunLoopMode="default"),
+    )
+    return SimpleNamespace(cf=cf, app=app, appkit=appkit)
+
+
+@pytest.mark.asyncio
+async def test_macos_event_pump_refreshes_a_stale_worker_display_mode(
+    macos_event_pump: SimpleNamespace,
+    quartz: SimpleNamespace,
+) -> None:
+    """Quartz still refuses missing modes until a bounded main-thread turn refreshes them."""
+    app = macos_event_pump.app
+    appkit = macos_event_pump.appkit
+    wait_for_turn = asyncio.Event()
+    polls: list[int] = []
+
+    def pump(*_args: object) -> None:
+        polls.append(0)
+        wait_for_turn.set()
+
+    screen_changed = SimpleNamespace(subtype=lambda: appkit.NSEventSubtypeScreenChanged)
+    unrelated = SimpleNamespace(subtype=lambda: -1)
+    events = iter([unrelated] * 8 + [screen_changed])
+
+    def next_event(mask: int, until: str, mode: str, dequeue: bool) -> object:
+        assert threading.current_thread() is threading.main_thread()
+        assert app.activationPolicy() == appkit.NSApplicationActivationPolicyProhibited
+        assert (mask, until, mode, dequeue) == (appkit.NSEventMaskAppKitDefined, "past", "default", True)
+        polls[-1] += 1
+        event = next(events, None)
+        if event is screen_changed:
+            quartz.CGDisplayCopyDisplayMode = lambda display: display
+        return event
+
+    macos_event_pump.cf.side_effect = pump
+    quartz.CGGetActiveDisplayList = lambda *_: (0, (1,), 1)
+    task = asyncio.create_task(_run_macos_application_events())
+    try:
+        await asyncio.wait_for(wait_for_turn.wait(), timeout=1)
+        baseline = await asyncio.to_thread(macos_displays)
+        quartz.CGGetActiveDisplayList = lambda *_: (0, (1, 2), 2)
+        quartz.CGDisplayCopyDisplayMode = lambda display: display if display == 1 else None
+        with pytest.raises(DisplayMappingError, match="mode is unavailable"):
+            await asyncio.to_thread(macos_displays)
+
+        app.nextEventMatchingMask_untilDate_inMode_dequeue_.side_effect = next_event
+        for _ in range(2):
+            wait_for_turn.clear()
+            await asyncio.wait_for(wait_for_turn.wait(), timeout=1)
+        primary, added = await asyncio.to_thread(macos_displays)
+        assert (primary, added.pixel_width, added.pixel_height) == (baseline[0], 3840, 2160)
+        assert max(polls) == 8
+        app.sendEvent_.assert_called_once_with(screen_changed)
+        app.setActivationPolicy_.assert_called_once_with(appkit.NSApplicationActivationPolicyProhibited)
+        appkit.NSScreen.screens.assert_called_once()
+    finally:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unavailable", ["headless", "host_owned", "init_failure"])
+async def test_macos_event_pump_keeps_shell_available_without_appkit_refresh(
+    transport: AsyncMock,
+    macos_event_pump: SimpleNamespace,
+    quartz: SimpleNamespace,
+    tmp_path: Path,
+    unavailable: str,
+) -> None:
+    """A GUI provider does not require taking over a host app or starting AppKit headless."""
+    app = macos_event_pump.app
+    appkit = macos_event_pump.appkit
+    if unavailable == "headless":
+        quartz.CGSessionCopyCurrentDictionary.return_value = None
+    elif unavailable == "host_owned":
+        appkit.NSApp = lambda: app  # An existing foreground host must stay as it is.
+    else:
+        appkit.NSApplication.sharedApplication.side_effect = RuntimeError("AppKit could not initialize")
+
+    bridge = DesktopBridge(
+        object(),
+        FakeProvider(),
+        replace(_policy(), shell_enabled=True),
+        shell=_local_shell(),
+        clock=lambda: NOW_SECONDS,
+    )
+    bridge.grant_local_shell(60)
+    responded = asyncio.Event()
+    transport.side_effect = lambda *_args, **_kwargs: responded.set()
+    worker = asyncio.create_task(bridge.run())
+    try:
+        await bridge.on_to_device_event(_event(_run_shell("printf ok", tmp_path)))
+        await asyncio.wait_for(responded.wait(), timeout=1)
+        assert _response(transport).result["output"] == "ok"
+        macos_event_pump.cf.assert_called()
+        app.nextEventMatchingMask_untilDate_inMode_dequeue_.assert_not_called()
+        app.setActivationPolicy_.assert_not_called()
+        if unavailable != "init_failure":
+            appkit.NSApplication.sharedApplication.assert_not_called()
+    finally:
+        await bridge.stop()
+        await asyncio.wait_for(worker, timeout=1)
+        bridge.close()
+
+
 @pytest.mark.asyncio
 async def test_bridge_refreshes_macos_apps_during_worker_launch(
     transport: AsyncMock,
     monkeypatch: pytest.MonkeyPatch,
+    macos_event_pump: SimpleNamespace,
 ) -> None:
     """A background-launched app becomes visible while native work waits without requesting activation."""
     launch_requested = threading.Event()
@@ -1332,18 +1477,9 @@ async def test_bridge_refreshes_macos_apps_during_worker_launch(
         if launch_requested.is_set():
             launch_published.set()
 
-    monkeypatch.setattr(sys, "platform", "darwin")
-    monkeypatch.setitem(sys.modules, "objc", SimpleNamespace(autorelease_pool=nullcontext))
-    monkeypatch.setitem(
-        sys.modules,
-        "CoreFoundation",
-        SimpleNamespace(CFRunLoopRunInMode=pump, kCFRunLoopDefaultMode="default"),
-    )
-    appkit = SimpleNamespace(
-        NSWorkspace=SimpleNamespace(sharedWorkspace=lambda: workspace),
-        NSWorkspaceOpenConfiguration=SimpleNamespace(configuration=lambda: open_config),
-    )
-    monkeypatch.setitem(sys.modules, "AppKit", appkit)
+    macos_event_pump.cf.side_effect = pump
+    macos_event_pump.appkit.NSWorkspace = SimpleNamespace(sharedWorkspace=lambda: workspace)
+    macos_event_pump.appkit.NSWorkspaceOpenConfiguration = SimpleNamespace(configuration=lambda: open_config)
     monkeypatch.setitem(sys.modules, "ApplicationServices", SimpleNamespace())
     monkeypatch.setattr("mindroom.desktop.accessibility._LAUNCH_ATTEMPTS", 6)
     backend = _MacAccessibilityBackend(frozenset({APP_ID}), lambda: (1920, 1080))
@@ -1372,29 +1508,18 @@ async def test_bridge_refreshes_macos_apps_during_worker_launch(
 @pytest.mark.parametrize("shutdown", ["stop", "cancel", "worker_failure"])
 async def test_bridge_stops_macos_event_pump_with_workers(
     monkeypatch: pytest.MonkeyPatch,
+    macos_event_pump: SimpleNamespace,
     shutdown: str,
 ) -> None:
     """No Cocoa callback continues after normal, cancelled, or failed bridge exit."""
     pumped = asyncio.Event()
-    ticks = 0
-
-    def pump(_mode: str, _seconds: float, _return_after_source: bool) -> None:
-        nonlocal ticks
-        ticks += 1
-        pumped.set()
 
     async def fail_worker(_bridge: DesktopBridge) -> None:
         await pumped.wait()
         msg = "worker failed"
         raise RuntimeError(msg)
 
-    monkeypatch.setattr(sys, "platform", "darwin")
-    monkeypatch.setitem(sys.modules, "objc", SimpleNamespace(autorelease_pool=nullcontext))
-    monkeypatch.setitem(
-        sys.modules,
-        "CoreFoundation",
-        SimpleNamespace(CFRunLoopRunInMode=pump, kCFRunLoopDefaultMode="default"),
-    )
+    macos_event_pump.cf.side_effect = lambda *_: pumped.set()
     if shutdown == "worker_failure":
         monkeypatch.setattr(DesktopBridge, "_deliver_loop", fail_worker)
     bridge = DesktopBridge(object(), FakeProvider(), _policy(), clock=lambda: NOW_SECONDS)
@@ -1412,9 +1537,23 @@ async def test_bridge_stops_macos_event_pump_with_workers(
             with pytest.raises(ExceptionGroup) as exc_info:
                 await worker
             assert [str(error) for error in exc_info.value.exceptions] == ["worker failed"]
-        final_ticks = ticks
+        appkit_poll = macos_event_pump.app.nextEventMatchingMask_untilDate_inMode_dequeue_
+        final_ticks = (macos_event_pump.cf.call_count, appkit_poll.call_count)
+        assert final_ticks[0] == final_ticks[1] > 0
         await asyncio.sleep(0.1)
-        assert ticks == final_ticks
+        assert (macos_event_pump.cf.call_count, appkit_poll.call_count) == final_ticks
+        if shutdown == "stop":
+            pumped.clear()
+            restart = asyncio.create_task(_run_macos_application_events())
+            try:
+                await asyncio.wait_for(pumped.wait(), timeout=1)
+                assert appkit_poll.call_count == final_ticks[1] + 1
+            finally:
+                restart.cancel()
+                with suppress(asyncio.CancelledError):
+                    await restart
+            macos_event_pump.appkit.NSApplication.sharedApplication.assert_called_once()
+            macos_event_pump.app.setActivationPolicy_.assert_called_once()
     finally:
         worker.cancel()
         await asyncio.gather(worker, return_exceptions=True)
@@ -1429,6 +1568,7 @@ async def test_bridge_runs_without_cocoa_on_other_platforms(
     """Portable desktop actions and shutdown do not require macOS frameworks."""
     monkeypatch.setattr(sys, "platform", "linux")
     monkeypatch.setitem(sys.modules, "CoreFoundation", None)
+    monkeypatch.setitem(sys.modules, "AppKit", None)
     bridge = DesktopBridge(object(), FakeProvider(), _policy(), clock=lambda: NOW_SECONDS)
     responded = asyncio.Event()
     transport.side_effect = lambda *_args, **_kwargs: responded.set()
