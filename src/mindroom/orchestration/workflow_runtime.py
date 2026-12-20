@@ -158,13 +158,17 @@ class WorkflowRuntimeLifecycle:
         loop = asyncio.get_running_loop()
 
         def wake_controls() -> None:
-            loop.call_soon_threadsafe(self.script_runtime.workflow_control_changed.set)
+            loop.call_soon_threadsafe(self.wake_control_feedback)
 
         self.engine.store.on_control_decision = wake_controls
         # The script maintenance owner may already have finished its startup pass before we attached.
-        self.script_runtime.workflow_control_changed.set()
+        self.wake_control_feedback()
         if self.views is not None:
             await self.views.start()
+
+    def wake_control_feedback(self) -> None:
+        """Ask the existing maintenance loop to retry pending feedback without waiting for a full pass."""
+        self.script_runtime.workflow_control_changed.set()
 
     async def _maintain(self) -> None:
         """Settle the runs whose attempts ended, then delete the runs that ended before the script runtime's retention.

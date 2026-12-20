@@ -1404,6 +1404,7 @@ class _MultiAgentOrchestrator:
             for observer in self.agent_bots.values():
                 observer.personal_room_target_ready()
         self.turn_recovery.schedule()
+        self._workflow_runtime.wake_control_feedback()
 
     def _personal_room_root_space_ready(self) -> None:
         if self._stopping:
@@ -1418,6 +1419,7 @@ class _MultiAgentOrchestrator:
         outcome = await self.agent_reply_memberships.refresh(config, self.runtime_paths, observers)
         if outcome != "voided":
             self.turn_recovery.schedule()
+            self._workflow_runtime.wake_control_feedback()
         await self.agent_reply_membership_sync.apply_grant_change(refresh_outcome=outcome)
         return outcome
 

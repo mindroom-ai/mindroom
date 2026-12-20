@@ -7,6 +7,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 from unittest.mock import Mock
 
+import nio
 import pytest
 
 from mindroom import reply_lifecycle as rl
@@ -19,6 +20,7 @@ from mindroom.tool_system.worker_routing import serialize_tool_execution_identit
 from mindroom.turn_origin import TurnIntent
 from mindroom.turn_restrictions import UNATTENDED_TURN_RESTRICTIONS
 from mindroom.workflow_runs.models import Amendment, WorkflowRunState
+from tests.access_schema_support import joined_members_response, with_responder_access
 from tests.bot_helpers import unique_room_send_responses
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.response_runner_helpers import _bot, _noop_typing
@@ -39,7 +41,9 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
     from pathlib import Path
 
+    from mindroom.bot import AgentBot
     from mindroom.event_journal.store import EventJournalStore
+    from mindroom.orchestration.workflow_runtime import WorkflowRuntimeLifecycle
     from mindroom.response_turn import ResponseTurnContext
     from mindroom.tool_jobs.conversation_key import ConversationKey
     from mindroom.workflow_runs.models import ControlDecision, WorkflowRun
@@ -71,6 +75,23 @@ def _seed_decision(store: WorkflowRunStore, key: ConversationKey) -> tuple[Workf
     store.propose_amendment(run.run_id, proposal, "private source", available=True)
     store.decide_amendment(run, proposal.id, "validating", lambda: "private diagnostic")
     return run, proposal
+
+
+async def _park_goal_at_wake_limit(bot: AgentBot, key: ConversationKey) -> None:
+    bot.config.defaults.max_automatic_wakes = 0
+    goals = bot.orchestrator.event_journal_store().goals
+    goal = await goals.start(
+        key.room_id,
+        key.thread_id,
+        owner_entity=key.recipient,
+        owner_entity_kind="agent",
+        requester_id=key.requester_id,
+        objective="finish the original work",
+        invocation="earlier",
+        reply_id="start",
+    )
+    assert goal is not None
+    assert await goals.change(goal, "wait", "waiting for the workflow")
 
 
 @pytest.mark.asyncio
@@ -126,11 +147,13 @@ async def test_control_follow_up_handoff_survives_interruption_and_runs_without_
     finally:
         store.close()
 
+    await _park_goal_at_wake_limit(bot, key)
     prompts: list[str] = []
 
     async def stream(ctx: ResponseTurnContext, *_args: object, **_kwargs: object) -> AsyncIterator[str]:
         context = get_tool_runtime_context()
         assert context is not None
+        assert ctx.owner_run is None
         assert context.automation_origin == TurnIntent.JOB_FOLLOW_UP
         assert context.silent is silent
         assert UNATTENDED_TURN_RESTRICTIONS.is_subsumed_by(context.turn_restrictions)
@@ -150,6 +173,9 @@ async def test_control_follow_up_handoff_survives_interruption_and_runs_without_
     assert reply is not None
     assert reply.state is rl.ReplyState.COMPLETED
     assert not await principal.is_pending(event.event_id)
+    goal = await bot.orchestrator.event_journal_store().goals.get(key.room_id, key.thread_id)
+    assert goal is not None
+    assert (goal.status, goal.auto_wake_count, goal.bound_reply_id) == ("waiting", 0, "start")
 
 
 @pytest.mark.asyncio
@@ -199,9 +225,12 @@ async def test_control_follow_up_does_not_answer_after_revocation_or_stop(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("waiting_goal", [False, True])
 async def test_control_and_terminal_work_share_one_turn_when_control_runs_first(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    waiting_goal: bool,
 ) -> None:
     """A control turn can collect an ended job; the ordinary follow-up then has nothing to report."""
     bot = _bot(tmp_path)
@@ -228,6 +257,8 @@ async def test_control_and_terminal_work_share_one_turn_when_control_runs_first(
         await bot.admit_job_follow_up(key, ordinary_id)
         ordinary = await principal.load_event(ordinary_id)
         assert ordinary is not None
+        if waiting_goal:
+            await _park_goal_at_wake_limit(bot, key)
         model = ScriptedModel(
             [
                 calls(tool_call("job", "collect-ended", action="collect")),
@@ -253,43 +284,75 @@ async def test_control_and_terminal_work_share_one_turn_when_control_runs_first(
         await jobs.shutdown()
 
 
+async def _publish_room_access(
+    bot: AgentBot,
+    key: ConversationKey,
+    pending: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    orchestrator = bot.orchestrator
+    if pending == "first-sync":
+        bot._first_sync_done = True
+        await orchestrator.handle_bot_ready(bot)
+        return
+    client = bot.client
+    assert client is not None
+    monkeypatch.setattr(client.joined_rooms, "return_value", nio.JoinedRoomsResponse(rooms=[key.room_id]))
+    monkeypatch.setattr(client.joined_members, "return_value", joined_members_response(key.room_id, key.requester_id))
+    membership_sync = orchestrator.agent_reply_membership_sync
+    membership_sync.observer_loop_started(bot.config, client.user_id)
+    membership_sync.observer_frame_settled(client.user_id)
+    assert await orchestrator.refresh_agent_reply_memberships() == "published"
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("already_settled", [False, True], ids=["post-commit", "startup-catch-up"])
-async def test_workflow_decision_wakes_existing_maintenance_without_waiting_for_a_tick(
+@pytest.mark.usefixtures("enforce_turn_authorization")
+@pytest.mark.parametrize("pending", ["decision", "first-sync", "reply-grant"])
+async def test_workflow_feedback_runs_when_decision_and_room_access_are_ready(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    *,
-    already_settled: bool,
+    pending: str,
 ) -> None:
-    """The same runtime pass can hand off a decision before the still-running workflow next calls the SDK."""
+    """Handoff needs both the durable decision and current room access, whichever becomes ready last."""
     bot = _bot(tmp_path)
     bot.config.agents["general"].tools = ["workflow"]
-    runtime = bot.orchestrator._workflow_runtime
+    orchestrator = bot.orchestrator
+    orchestrator._runtime_ready_event.clear()  # Startup still holds journal dispatch.
+    runtime = orchestrator._workflow_runtime
     scripts = runtime.script_runtime
-    monkeypatch.setattr(type(scripts.resolver), "serving_bot", lambda *_: bot)
-    monkeypatch.setattr(type(scripts.resolver), "is_authorized", lambda *_, **__: True)
+    key = _runner_key(bot)
+    bot.running = True
+    bot._first_sync_done = pending != "first-sync"
+    client = bot.client
+    assert client is not None
+    client.rooms[key.room_id] = nio.MatrixRoom(key.room_id, client.user_id)
+    if pending != "reply-grant":
+        with_responder_access(bot.config, key.recipient, users=[key.requester_id])
     runtime.views = None
     scripts._started = True  # Only drive the existing maintenance coroutine; no worker or gateway is needed.
     scripts.reconcile_interval_seconds = 3600
-    key = _runner_key(bot)
     store = runtime.engine.store
-    admitted = asyncio.Event()
-    loop = asyncio.get_running_loop()
-    retire = type(store).retire_control_decision
+    drained: asyncio.Queue[None] = asyncio.Queue()
+    handoff = type(runtime)._handoff_control_decisions
 
-    def confirm(store: WorkflowRunStore, decision: ControlDecision) -> None:
-        retire(store, decision)
-        loop.call_soon_threadsafe(admitted.set)
+    async def confirm_pass(runtime: WorkflowRuntimeLifecycle) -> None:
+        await handoff(runtime)
+        drained.put_nowait(None)
 
-    monkeypatch.setattr(type(store), "retire_control_decision", confirm)
+    monkeypatch.setattr(type(runtime), "_handoff_control_decisions", confirm_pass)
     task = asyncio.create_task(scripts._maintenance_loop())
     try:
-        if already_settled:
+        if pending != "decision":
             run, _ = await asyncio.to_thread(_seed_decision, store, key)
         await runtime.start()
-        if not already_settled:
+        await asyncio.wait_for(drained.get(), timeout=SETTLE_TIMEOUT_SECONDS)
+        assert not await bot.journal_principal().pending()
+        if pending == "decision":
             run, _ = await asyncio.to_thread(_seed_decision, store, key)
-        await asyncio.wait_for(admitted.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
+        else:
+            assert len(store.pending_control_decisions()) == 1
+            await _publish_room_access(bot, key, pending, monkeypatch)
+        await asyncio.wait_for(drained.get(), timeout=SETTLE_TIMEOUT_SECONDS)
         [event] = await bot.journal_principal().pending()
         assert event.kind is EventKind.JOB_FOLLOW_UP
         assert event.source["workflow_control"].startswith(f"Workflow {run.run_id}, amendment ")

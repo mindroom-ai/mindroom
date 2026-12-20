@@ -71,6 +71,9 @@ async def admit_goal(  # noqa: C901, PLR0911, PLR0912 - start, replay, resume an
     max_wakes: int,
 ) -> tuple[ResponseRequest, FixedReply | None]:
     """Return an authorized projection or a zero-model refusal; never trust a checkpoint by itself."""
+    # A decision report is independent of a goal, even if it also collects ended jobs.
+    if request.workflow_control_follow_up:
+        return replace(request, recovered_owner_run=None), None
     origin = request.response_envelope.origin
     room, thread = request.room_id, request.thread_id
     invocation = request.owner_run_invocation
