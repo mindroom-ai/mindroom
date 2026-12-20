@@ -7,6 +7,7 @@ import asyncio
 import contextvars
 import json
 import re
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, call, patch
@@ -1144,26 +1145,9 @@ async def test_startup_unavailable_cleanup_scans_owners_while_card_recovery_rema
 @pytest.mark.asyncio
 async def test_removed_owner_cleanup_sends_terminal_notice_before_releasing_sources(*, discarded: bool) -> None:
     """A removed entity's waiting response must not be the last visible lifecycle state."""
-    continuation = MagicMock(
-        approval_id="approval-removed",
-        entity_name="removed",
-        room_id="!room:localhost",
-        thread_id="$thread",
-        response_event_id="$waiting",
-        state="waiting",
-        generation=0,
-        runtime_generation=None,
-    )
-    failing = MagicMock(
-        approval_id="approval-removed",
-        entity_name="removed",
-        room_id="!room:localhost",
-        thread_id="$thread",
-        response_event_id="$waiting",
-        state="failing",
-        generation=0,
-        runtime_generation=None,
-    )
+    continuation = approval_continuation(approval_id="approval-removed", entity_name="removed", state="waiting")
+    failure = ApprovalFailure(ApprovalFailureKind.ERROR, "Requesting agent 'removed' is no longer available.")
+    failing = replace(continuation, state="failing", failure=failure)
     frozen_notice: dict[str, object] = {}
     notice_turn_id = "approval-unavailable:approval-removed:0"
     transaction_id = delivery_transaction_id("router@localhost", notice_turn_id, DeliveryStage.FINAL.value)
@@ -1239,6 +1223,14 @@ async def test_removed_owner_cleanup_sends_terminal_notice_before_releasing_sour
     ):
         await recovery.reconcile_unavailable_entities({"removed"})
 
+    principal.approvals.request_approval_failure.assert_awaited_once_with(
+        continuation.approval_id,
+        failure,
+        expected_state=continuation.state,
+        expected_generation=continuation.generation,
+        expected_runtime_generation=continuation.runtime_generation,
+    )
+    client.room_send.assert_awaited_once()
     content = client.room_send.await_args.kwargs["content"]
     assert content["m.relates_to"]["m.in_reply_to"] == {"event_id": "$waiting"}
     assert "no longer available" in content["body"]

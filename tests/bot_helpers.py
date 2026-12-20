@@ -304,11 +304,9 @@ def _set_knowledge_for_agent(bot: AgentBot, knowledge_for_agent: MagicMock) -> M
     return resolve_for_agent
 
 
-def _room_send_response(event_id: str) -> MagicMock:
-    """Return a RoomSendResponse-shaped mock for Matrix send/edit tests."""
-    response = MagicMock(spec=nio.RoomSendResponse, event_id=event_id)
-    response.__class__ = nio.RoomSendResponse
-    return response
+def _room_send_response(event_id: str, room_id: str) -> nio.RoomSendResponse:
+    """Acknowledge a Matrix send with the event and room the homeserver returns."""
+    return nio.RoomSendResponse(event_id=event_id, room_id=room_id)
 
 
 def unique_room_send_responses(client: MagicMock, *, prefix: str = "$sent") -> None:
@@ -320,7 +318,7 @@ def unique_room_send_responses(client: MagicMock, *, prefix: str = "$sent") -> N
     counter = iter(range(1, 1_000_000))
 
     def room_send(room_id: str, *_args: object, **_kwargs: object) -> nio.RoomSendResponse:
-        return nio.RoomSendResponse(event_id=f"{prefix}{next(counter)}", room_id=room_id)
+        return _room_send_response(f"{prefix}{next(counter)}", room_id)
 
     client.room_send.side_effect = room_send
 

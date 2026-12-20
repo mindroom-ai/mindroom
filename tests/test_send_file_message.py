@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
@@ -36,6 +37,7 @@ from mindroom.matrix.client_session import MindRoomAsyncClient
 from mindroom.matrix.media import cached_homeserver_max_upload_size, extract_media_caption, homeserver_max_upload_size
 from mindroom.matrix.runtime_media import RuntimeEncryptedMediaAttachment
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
+from mindroom.matrix_content_keys import EVENT_NONCE_KEY
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -76,6 +78,14 @@ def _delivering_client(*, encrypted: bool) -> AsyncMock:
 def _wire_content(client: AsyncMock) -> dict[str, object]:
     client.room_send.assert_awaited_once()
     return cast("dict[str, object]", client.room_send.await_args.kwargs["content"])
+
+
+def _assert_encrypted_wire_content(client: AsyncMock, expected: dict[str, object]) -> None:
+    actual = _wire_content(client)
+    nonce = actual[EVENT_NONCE_KEY]
+    assert isinstance(nonce, str)
+    assert re.fullmatch(r"[A-Za-z0-9_-]{43}", nonce)
+    assert actual == {**expected, EVENT_NONCE_KEY: nonce}
 
 
 def _encrypted_file(mimetype: str, size: int) -> dict[str, object]:
@@ -984,14 +994,17 @@ class TestMediaWireContent:
                 latest_thread_event_id="$latest:localhost",
             )
 
-        assert _wire_content(client) == {
-            "msgtype": "m.file",
-            "body": "data.csv",
-            "info": {"size": 5, "mimetype": "text/csv"},
-            "filename": "data.csv",
-            "file": _encrypted_file("text/csv", 5),
-            "m.relates_to": _thread_fallback(),
-        }
+        _assert_encrypted_wire_content(
+            client,
+            {
+                "msgtype": "m.file",
+                "body": "data.csv",
+                "info": {"size": 5, "mimetype": "text/csv"},
+                "filename": "data.csv",
+                "file": _encrypted_file("text/csv", 5),
+                "m.relates_to": _thread_fallback(),
+            },
+        )
 
     @pytest.mark.asyncio
     async def test_plaintext_voice_threaded_with_caption(self) -> None:
@@ -1060,12 +1073,15 @@ class TestMediaWireContent:
                 provenance=SYSTEM_OUTPUT,
             )
 
-        assert _wire_content(client) == {
-            "msgtype": "m.audio",
-            "body": "voice-message.opus",
-            "info": {"size": 11, "mimetype": "audio/mpeg"},
-            "file": _encrypted_file("audio/mpeg", 11),
-        }
+        _assert_encrypted_wire_content(
+            client,
+            {
+                "msgtype": "m.audio",
+                "body": "voice-message.opus",
+                "info": {"size": 11, "mimetype": "audio/mpeg"},
+                "file": _encrypted_file("audio/mpeg", 11),
+            },
+        )
 
     @pytest.mark.asyncio
     async def test_runtime_media_file_threaded_with_caption(self) -> None:
@@ -1096,15 +1112,18 @@ class TestMediaWireContent:
 
         assert event_id == "$media:localhost"
 
-        assert _wire_content(client) == {
-            "msgtype": "m.file",
-            "body": "Quarterly report",
-            "info": {"size": 321, "mimetype": "application/pdf"},
-            "file": attachment.encrypted_file_content(),
-            "filename": "report.pdf",
-            "com.mindroom.skip_mentions": True,
-            "m.relates_to": _thread_fallback(),
-        }
+        _assert_encrypted_wire_content(
+            client,
+            {
+                "msgtype": "m.file",
+                "body": "Quarterly report",
+                "info": {"size": 321, "mimetype": "application/pdf"},
+                "file": attachment.encrypted_file_content(),
+                "filename": "report.pdf",
+                "com.mindroom.skip_mentions": True,
+                "m.relates_to": _thread_fallback(),
+            },
+        )
         client.upload.assert_not_awaited()
 
     @pytest.mark.asyncio

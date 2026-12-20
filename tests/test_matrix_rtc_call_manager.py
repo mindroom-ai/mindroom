@@ -155,6 +155,7 @@ from mindroom.tool_system.worker_routing import ToolExecutionIdentity, build_too
 from mindroom.turn_restrictions import TurnRestrictions
 from mindroom.usage.stats import collect_admin_usage
 from tests.access_schema_support import joined_members_response, refresh_memberships
+from tests.bot_helpers import _room_send_response
 from tests.durable_sync_helpers import skip_crypto_maintenance
 from tests.fakes.token_counter import fake_token_counter
 from tests.identity_helpers import entity_ids
@@ -298,7 +299,7 @@ def _client() -> AsyncMock:
     devices = DeviceStore()
     for device_id in ("ALICEDEV", "ALICESECOND"):
         devices.add(OlmDevice("@alice:example.org", device_id, {"curve25519": "curve", "ed25519": "signing"}))
-    client.olm = SimpleNamespace(device_store=devices)
+    client.olm = SimpleNamespace(device_store=devices, device_id=client.device_id)
     client.get_openid_token.return_value = nio.responses.GetOpenIDTokenResponse(
         "opaque-token",
         3600,
@@ -9935,6 +9936,7 @@ async def test_unsupported_call_denies_only_authenticated_private_share_at_start
     monkeypatch.setattr("mindroom.matrix_rtc.call_manager.send_encrypted_to_device", send)
     client, room, bridge = _client(), _room(encrypted=True), _BlockingConnectBridge()
     client.rooms[ROOM_ID] = room
+    client.room_send.return_value = _room_send_response("$notice", room.room_id)
     config = _config() if backend == "realtime" else _cascaded_config()
     manager = _manager(client, bridge, tmp_path, config)
     remote, own = _remote_member_event(), _remote_member_event(BOT_USER, BOT_DEVICE)
@@ -9965,6 +9967,7 @@ async def test_unsupported_call_denies_only_authenticated_private_share_at_start
         manager._bridge_factory = _bridge_per_session([])
         _record_retry_delays(manager)
         await _fail_active_session(manager, bridge, "test")
+        client.room_send.assert_awaited_once()
         assert _call_state(manager).session
         assert _call_state(manager).logical_call is logical
         await manager.on_to_device_event(offer)

@@ -211,7 +211,7 @@ async def test_router_refreshes_deferred_fork_only_for_ai_selection(tmp_path: Pa
     source = _matrix_room("!source:localhost", owner.user_id, user_ids=(owner.user_id, sender))
     client.rooms = {r.room_id: r for r in (room, source)}
     client.room_get_state = make_room_get_state_mock(client)
-    client.room_send.return_value = _room_send_response("$route")
+    client.room_send.return_value = _room_send_response("$route", room.room_id)
     await seed_thread_history(
         bot,
         room_id=source.room_id,
@@ -1091,10 +1091,10 @@ class TestAgentBot(AgentBotTestBase):
         bot = make_test_agent_bot(agent_user, config=config, runtime_paths=runtime_paths_for(config))
         _wrap_extracted_collaborators(bot)
         bot.client = AsyncMock()
-        bot.client.room_send.return_value = _room_send_response("$router_guidance")
 
         room = MagicMock(spec=nio.MatrixRoom)
         room.room_id = "!test:localhost"
+        bot.client.room_send.return_value = _room_send_response("$router_guidance", room.room_id)
         room.members_synced = True
         room.canonical_alias = None
         room.encrypted = False

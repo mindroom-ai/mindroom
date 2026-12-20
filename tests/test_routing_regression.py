@@ -1070,7 +1070,7 @@ class TestRoutingRegression:
         mock_suggest_responder.return_value = ResponderSelection("news")  # Router would pick news
 
         # Mock successful room_send
-        mock_send_response = _room_send_response("$response_123")
+        mock_send_response = _room_send_response("$response_123", test_room_id)
         research_bot.client.room_send.return_value = mock_send_response
         news_bot.client.room_send.return_value = mock_send_response
 
@@ -1162,7 +1162,7 @@ class TestRoutingRegression:
         mock_suggest_responder.return_value = ResponderSelection("research")  # Router picks research
 
         # Mock successful room_send
-        mock_send_response = _room_send_response("$response_123")
+        mock_send_response = _room_send_response("$response_123", test_room_id)
         router_bot.client.room_send.return_value = mock_send_response
         research_bot.client.room_send.return_value = mock_send_response
         news_bot.client.room_send.return_value = mock_send_response
@@ -1268,7 +1268,7 @@ class TestRoutingRegression:
         router_bot = setup_test_bot(router_agent, tmp_path, test_room_id, config=test_config)
 
         mock_suggest_responder.side_effect = AssertionError("AI router should not run for one candidate")
-        mock_send_response = _room_send_response("$response_789")
+        mock_send_response = _room_send_response("$response_789", test_room_id)
         router_bot.client.room_send.return_value = mock_send_response
 
         mock_room = MagicMock()
@@ -1320,7 +1320,7 @@ class TestRoutingRegression:
         router_bot, ids = _alpha_beta_owner_bot(tmp_path, test_room_id)
 
         mock_suggest_responder.return_value = ResponderSelection("beta")
-        mock_send_response = _room_send_response("$managed_requester_response")
+        mock_send_response = _room_send_response("$managed_requester_response", test_room_id)
         router_bot.client.room_send.return_value = mock_send_response
 
         mock_room = MagicMock()
@@ -1372,7 +1372,7 @@ class TestRoutingRegression:
         router_bot, ids = _alpha_beta_owner_bot(tmp_path, test_room_id)
 
         mock_suggest_responder.return_value = selection
-        mock_send_response = _room_send_response("$router_failure_response")
+        mock_send_response = _room_send_response("$router_failure_response", test_room_id)
         router_bot.client.room_send.return_value = mock_send_response
 
         mock_room = MagicMock()
@@ -1497,7 +1497,7 @@ class TestRoutingRegression:
         router_bot = setup_test_bot(router_agent, tmp_path, test_room_id, config=test_config, orchestrator=runtime)
 
         mock_suggest_responder.side_effect = AssertionError("AI router should not see unavailable candidates")
-        mock_send_response = _room_send_response("$response_live_filter")
+        mock_send_response = _room_send_response("$response_live_filter", test_room_id)
         router_bot.client.room_send.return_value = mock_send_response
 
         mock_room = MagicMock()
@@ -1733,7 +1733,7 @@ class TestRoutingRegression:
         router_bot = setup_test_bot(router_agent, tmp_path, test_room_id, config=test_config)
 
         mock_suggest_responder.return_value = ResponderSelection("news")
-        mock_send_response = _room_send_response("$response_789_multi")
+        mock_send_response = _room_send_response("$response_789_multi", test_room_id)
         router_bot.client.room_send.return_value = mock_send_response
 
         mock_room = MagicMock()
@@ -1884,7 +1884,7 @@ class TestRoutingRegression:
         router_bot = setup_test_bot(router_agent, tmp_path, test_room_id, config=test_config)
 
         mock_suggest_responder.return_value = ResponderSelection("research")
-        mock_send_response = _room_send_response("$response_791")
+        mock_send_response = _room_send_response("$response_791", test_room_id)
         router_bot.client.room_send.return_value = mock_send_response
 
         mock_room = MagicMock()
@@ -1949,7 +1949,7 @@ class TestRoutingRegression:
         router_bot = setup_test_bot(router_agent, tmp_path, test_room_id, config=test_config)
 
         mock_suggest_responder.return_value = ResponderSelection("research")
-        mock_send_response = _room_send_response("$response_790")
+        mock_send_response = _room_send_response("$response_790", test_room_id)
         router_bot.client.room_send.return_value = mock_send_response
 
         mock_room = MagicMock()
@@ -2058,7 +2058,7 @@ class TestRoutingRegression:
         mock_ai_response.side_effect = ["Research response!", "News response!"]
 
         # Mock successful room_send
-        mock_send_response = _room_send_response("$response_123")
+        mock_send_response = _room_send_response("$response_123", test_room_id)
         research_bot.client.room_send.return_value = mock_send_response
         news_bot.client.room_send.return_value = mock_send_response
 
@@ -2127,7 +2127,7 @@ class TestRoutingRegression:
         mock_ai_response.return_value = "I can help with that research question!"
 
         # Mock successful room_send
-        mock_send_response = _room_send_response("$router_msg")
+        mock_send_response = _room_send_response("$router_msg", test_room_id)
         router_bot.client.room_send.return_value = mock_send_response
         research_bot.client.room_send.return_value = mock_send_response
 

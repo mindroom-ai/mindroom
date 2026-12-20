@@ -313,6 +313,7 @@ class TestAgentBot(AgentBotTestBase):
             after_ack: object,
             wait_for_work: object,
             wake_semantic_dispatch: object,
+            runtime_generation: str,
             wait_for_delivery_projection: object,
             before_admission: object,
             after_admission: object,
@@ -335,6 +336,7 @@ class TestAgentBot(AgentBotTestBase):
                     account_id,
                     wait_for_work,
                     wake_semantic_dispatch,
+                    runtime_generation,
                 ),
             )
             pump_entered.set()
@@ -373,6 +375,7 @@ class TestAgentBot(AgentBotTestBase):
                     mock_agent_user.user_id,
                     wait_for_work,
                     bot._journal_dispatcher.wake,
+                    bot._approval_runtime_generation,
                 ),
             ]
             mock_client.sync_forever.assert_not_awaited()
