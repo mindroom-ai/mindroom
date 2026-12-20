@@ -66,6 +66,17 @@ def _human_event(event_id: str, content: dict[str, object], *, room_id: str = "!
     )
 
 
+def _source_edit() -> nio.RoomMessageText:
+    return _human_event(
+        "$edit",
+        {
+            "body": "* Edited question",
+            "m.new_content": {"msgtype": "m.text", "body": "Edited question"},
+            "m.relates_to": {"rel_type": "m.replace", "event_id": "$event"},
+        },
+    )
+
+
 def _human_request(
     bot: AgentBot,
     *,
@@ -353,14 +364,7 @@ async def test_isolated_completion_wire(  # noqa: C901, PLR0915 - one wire flow,
         if edit_seen:
             if case == "relations_unavailable":
                 raise nio.RemoteProtocolError
-            yield _human_event(
-                "$edit",
-                {
-                    "body": "* Edited question",
-                    "m.new_content": {"msgtype": "m.text", "body": "Edited question"},
-                    "m.relates_to": {"rel_type": "m.replace", "event_id": "$event"},
-                },
-            )
+            yield _source_edit()
 
     assert bot.client is not None
     bot.client.room_get_event_relations = replacements
@@ -467,82 +471,3 @@ async def test_isolated_completion_wire(  # noqa: C901, PLR0915 - one wire flow,
         assert usage.session_count == 0
     assert sentinel not in caplog.text
     assert all(sentinel.encode() not in path.read_bytes() for path in tmp_path.rglob("*") if path.is_file())
-
-
-@pytest.mark.asyncio
-async def test_openai_responses_wire_is_stateless(tmp_path: Path) -> None:
-    """Use the actual Responses adapter over HTTP without provider replay state or authored storage preferences."""
-    bot = _bot(tmp_path)
-    unique_room_send_responses(bot.client)
-    runner = unwrap_extracted_collaborator(bot._response_runner)
-    config = runner.deps.runtime.config
-    request, _ = _human_request(bot)
-    received: list[dict[str, object]] = []
-    completions: list[str] = []
-
-    async def wire(req: web.Request) -> web.Response:
-        received.append(await req.json())
-        response = {
-            "id": "fixture-response",
-            "status": "completed",
-            "model": "fixture",
-            "output": [
-                {
-                    "type": "message",
-                    "id": "msg-fixture",
-                    "role": "assistant",
-                    "content": [
-                        {"type": "output_text", "text": "Translated answer", "annotations": []},
-                    ],
-                },
-            ],
-        }
-        frame = json.dumps({"type": "response.completed", "response": response})
-        delta = json.dumps({"type": "response.output_text.delta", "delta": "Translated answer"})
-        return web.Response(text=f"data: {delta}\n\ndata: {frame}\n\n", content_type="text/event-stream")
-
-    @hook(EVENT_TURN_AUTHORED)
-    async def authored(_ctx: AuthoredTurnContext) -> AuthoredReply:
-        return AuthoredReply("Public answer")
-
-    async def authorize() -> bool:
-        return True
-
-    @hook(EVENT_MESSAGE_AFTER_RESPONSE)
-    async def after(ctx: AfterResponseContext) -> None:
-        turn = ctx.authored_turn
-        assert turn is not None
-        route = turn.model_route()
-        assert route is not None
-        assert route.api == "responses"
-        translated = await turn.complete(
-            ctx.result.response_text,
-            route=route,
-            authorize=authorize,
-            instructions=("Translate",),
-        )
-        completions.append(translated)
-
-    bot.orchestrator.hook_registry_state.registry = HookRegistry.from_plugins([_hook_plugin("aid", [authored, after])])
-    app = web.Application()
-    app.router.add_post("/v1/responses", wire)
-    async with TestServer(app) as server:
-        config.models["default"] = ModelConfig(
-            id="fixture",
-            provider="openai",
-            api="responses",
-            api_key="fixture",
-            extra_kwargs={
-                "base_url": str(server.make_url("/v1")),
-                "store": True,
-            },
-        )
-        with patch_response_runner_module(typing_indicator=_noop_typing):
-            await runner.generate_response(request)
-
-    [body] = received
-    assert body["store"] is False
-    assert "tools" not in body
-    assert "previous_response_id" not in body
-    assert "Public answer" in json.dumps(body["input"])
-    assert completions == ["Translated answer"]

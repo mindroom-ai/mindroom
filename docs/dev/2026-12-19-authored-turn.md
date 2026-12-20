@@ -21,7 +21,9 @@ The revision of an original event is `(0, source_event_id)` and the IDs on the t
 `IsolatedModelRoute` exposes `model_name: str`, `provider: str`, `model_id: str`, `api: Literal["chat_completions", "responses"]`, and `endpoint: str`, with `endpoint` giving the complete credential-free HTTP operation URL.
 After checking the route, call `await turn.complete(prompt: str, *, route: IsolatedModelRoute, authorize: Callable[[], Awaitable[bool]], instructions: Sequence[str] = ()) -> str`.
 The required `authorize` callback runs at the guarded send after request preparation, and should return `True` only if the plugin can still verify consent and the live room audience.
-A denial or exception refuses the request before any provider handoff, and consent cannot recall an already dispatched request.
+Core rechecks the source revision and requester after the authorizer returns, so changes during the plugin lookup can still refuse dispatch.
+These live checks are sequential rather than an atomic snapshot, and consent cannot recall an already dispatched request.
+A denial or exception refuses the request before any provider handoff.
 `IsolatedCompletionError` is the payload-free refusal or failure, and cancellation still propagates as `asyncio.CancelledError`.
 `AfterResponseContext.authored_turn: AuthoredTurn | None` identifies the same turn after verified delivery.
 Use the [reply revision ID](../hooks.md#message-objects) to bind a result to the completed answer without treating a later edit of the same Matrix reply as that answer.
