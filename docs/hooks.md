@@ -390,7 +390,7 @@ The revision of an original event is `(0, source_event_id)` and the IDs on the t
 It is `None` for absent, empty, malformed, or room-wide mentions, and Core never infers these IDs from display names, text, or requester aliases.
 For example, compare `turn.mention_user_ids` to `(turn.agent_user_id,)` to corroborate a single mention of the responding agent rather than trusting an `@display` prefix.
 The original plain and formatted bodies must agree, so code, quoting, hidden or struck text, and arbitrary link labels cannot supply authored authority.
-Core accepts lossless emphasis and a leading Matrix user pill only when its exact responder ID matches the structured mentions and the pill and non-breaking space match the plain body.
+Core accepts lossless emphasis and a leading Matrix user pill only when its exact responder ID matches the structured mentions and the pill and its single ASCII or non-breaking space match the plain body.
 Live source checks apply the same rich-text validation and require the structured individual mentions to remain equivalent.
 `turn.capture_authority() -> Callable[[], bool] | None` captures a synchronous veto inside the active callback before starting other work.
 Call it before awaiting the plugin's own proof, and require its returned predicate to be literal `True` immediately before a local effect, including inside `asyncio.to_thread`.
@@ -406,13 +406,14 @@ Otherwise it returns a synchronous predicate that reads the plugin's local revoc
 Core verifies the current source revision, replacement relations, and requester after awaiting the plugin's proof, so an edit during the plugin lookup still refuses dispatch.
 Core rechecks the predicate and live host policy after recording the attempt.
 After headers, Core repeats the plugin audience and host source and requester checks, then requires both synchronous predicates to return literal `True` with no intervening await before releasing the private body.
-Core retains the local room and source observation from before the callback through both authorization passes and the final fixed-reply check.
+Core retains the local room and source observation from before the callback through both authorization passes, the final fixed-reply check, and the first enqueue of its answer.
 A room replacement or loss, an observed sync gap, or a state update that is not a known membership repeat also vetoes dispatch before the body is released.
 A missing, invalid, or failing proof refuses the body without logging its error details.
 This is not an atomic snapshot of Matrix and plugin state: a change that has not been observed locally or occurs after the transport has taken the body cannot recall it.
 `IsolatedCompletionError` is the payload-free refusal or failure, and cancellation still propagates as `asyncio.CancelledError`.
 `AfterResponseContext.authored_turn: AuthoredTurn | None` identifies the same turn after verified delivery.
 Use the [reply revision ID](#message-objects) to bind a result to the completed answer without treating a later edit of the same Matrix reply as that answer.
+For an answer split across Matrix events, the revision identifies and proves only its primary event, not any continuation.
 The same capability can be used in the after-response callback without changing the delivered answer or creating a conversation session.
 An ordinary response does not carry the authored turn if its selected model or configuration snapshot changed before generation.
 Each call makes at most one provider request and uses the normal chat policy and budgeted model selection, retaining only usage metadata attributed to the requester.

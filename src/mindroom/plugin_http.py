@@ -408,7 +408,12 @@ async def verified_message_room_state(
     if bot is None or (client := bot.client) is None:
         return None
     config, paths = bot.config, bot.runtime_paths
-    room_evidence = capture_room_dispatch_evidence(client, room_id)
+    room_evidence = capture_room_dispatch_evidence(
+        client,
+        room_id,
+        source_event_id=source_event_id,
+        reply_event_id=event_id,
+    )
     if room_evidence is None:
         return None
     source = (

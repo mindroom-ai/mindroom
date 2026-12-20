@@ -1348,6 +1348,9 @@ def _encrypt_verification_row(matrix: MindRoomAsyncClient, row: dict) -> dict:
         "wrong-author",
         "below-floor",
         "agent-authored",
+        "observe-message",
+        "observe-source",
+        "observe-unrelated",
     ],
 )
 def test_plugin_verifies_the_authenticated_callers_unedited_source(tmp_path: Path, case: str) -> None:
@@ -1377,7 +1380,16 @@ def test_plugin_verifies_the_authenticated_callers_unedited_source(tmp_path: Pat
         return response_type.from_dict({"chunk": edits})
 
     matrix._send.side_effect = send
-    matrix.room_get_state.return_value = _verification_state("history-floor" if case == "below-floor" else "original")
+
+    async def snapshot(_room_id: str) -> nio.RoomGetStateResponse:
+        if case.startswith("observe-"):
+            observed_edit = _replacement_row("$later", 300)
+            observed_edit["content"]["m.relates_to"]["event_id"] = "$" + case.removeprefix("observe-")
+            observed_edit["sender"] = ALICE if case == "observe-source" else _READER_ID
+            invalidate_membership_lookups([SyncRecord(RecordKind.TIMELINE, ROOM, observed_edit)], account_id=_READER_ID)
+        return _verification_state("history-floor" if case == "below-floor" else "original")
+
+    matrix.room_get_state.side_effect = snapshot
     params: dict[str, str | int] = {"revision": "$message", "thread": "$source", "source": "$source"}
     if case != "pair-missing":
         params["since"] = 201 if case == "changed-time" else 200
@@ -1387,7 +1399,7 @@ def test_plugin_verifies_the_authenticated_callers_unedited_source(tmp_path: Pat
         json=params,
     )
     assert response.status_code == 200, response.text
-    assert (response.json() is not None) == (case == "root")
+    assert (response.json() is not None) == (case in {"root", "observe-unrelated"})
 
 
 def test_room_member_dependency_cannot_be_told_whose_membership_to_check(tmp_path: Path) -> None:

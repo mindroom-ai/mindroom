@@ -87,7 +87,7 @@ class _RoomMembershipSnapshot:
 
 @dataclass(eq=False, slots=True, weakref_slot=True)
 class _SourceObservation:
-    event_id: str
+    event_ids: frozenset[str]
     replaced: bool = False
 
 
@@ -160,14 +160,16 @@ def capture_room_dispatch_evidence(
     room_id: str,
     *,
     source_event_id: str | None = None,
+    reply_event_id: str | None = None,
 ) -> Callable[[], bool] | None:
-    """Veto dispatch if this client's room lifetime or locally observed state moved on."""
+    """Veto if this client observes a room change or a replacement of either watched event."""
     room = client.rooms.get(room_id)
     if not isinstance(room, nio.MatrixRoom) or room.own_user_id != client.user_id:
         return None
     lookup = _lookups.setdefault(room, _MembershipLookup())
     revision = lookup.revision
-    source = _SourceObservation(source_event_id) if source_event_id is not None else None
+    watched = frozenset(event_id for event_id in (source_event_id, reply_event_id) if event_id is not None)
+    source = _SourceObservation(watched) if watched else None
     if source is not None:
         lookup.sources.add(source)
 
@@ -225,7 +227,7 @@ def invalidate_membership_lookups(records: Iterable[SyncRecord], *, account_id: 
             continue
         if targets := replacements.get(room.room_id):
             for source in tuple(lookup.sources):
-                if source.event_id in targets:
+                if not source.event_ids.isdisjoint(targets):
                     source.replaced = True
         room_records = records_by_room.get(room.room_id)
         if room_records is None:

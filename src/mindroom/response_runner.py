@@ -2290,6 +2290,7 @@ class ResponseRunner:
                     tool_trace=None,
                     extra_content=None,
                     run_succeeded=True,
+                    authored_reply_authority=None if authored_turn is None else authored_turn._authority,
                 ),
             )
             self._note_final_delivery_timing(request, delivery)

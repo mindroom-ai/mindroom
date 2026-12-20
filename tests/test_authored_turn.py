@@ -14,6 +14,7 @@ import nio
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
+from nio.durable import RecordKind, SyncRecord
 
 from mindroom.ai import stream_agent_response
 from mindroom.config.ai_policy import AIPolicyConfig
@@ -24,8 +25,11 @@ from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND
 from mindroom.hooks import authored as authored_hooks
 from mindroom.hooks.registry import HookRegistry
 from mindroom.matrix.client_visible_messages import RawRoomEventResponse
+from mindroom.matrix.room_membership import invalidate_membership_lookups
+from mindroom.matrix_content_keys import STREAM_STATUS_KEY
 from mindroom.plugin_api import (
     EVENT_MESSAGE_AFTER_RESPONSE,
+    EVENT_MESSAGE_BEFORE_RESPONSE,
     EVENT_TURN_AUTHORED,
     EVENT_TURN_ENDED,
     EVENT_TURN_RESOLVE_PLAN,
@@ -36,6 +40,7 @@ from mindroom.plugin_api import (
     isolated_route,
 )
 from mindroom.providers.isolated import IsolatedHttpClient
+from mindroom.reply_lifecycle import WriteStage
 from mindroom.reply_scope import current_span
 from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.turn_origin import TurnIntent
@@ -56,6 +61,8 @@ if TYPE_CHECKING:
     import httpx2
 
     from mindroom.bot import AgentBot
+    from mindroom.event_journal.store import EventJournalStore
+    from mindroom.hooks.context import BeforeResponseContext
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.plugin_api import AfterResponseContext, AuthoredTurnContext, TurnLifecycleContext, TurnPlanContext
     from mindroom.reply_turn.locked_turn import LockedTurns
@@ -145,7 +152,9 @@ def _routed_request(request: ResponseRequest) -> ResponseRequest:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("reload", [False, True])
 async def test_ordinary_live_placeholder_keeps_its_model(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reload: bool
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    reload: bool,
 ) -> None:
     """No authored offer may start once the first Matrix write names the ordinary model."""
     bot = _bot(tmp_path)
@@ -266,6 +275,80 @@ async def test_authored_turn_binds_to_the_acknowledged_final_reply(
     assert final.result.response_event_revision_id == "$sent2"
     assert len(model.requests) == (0 if handled else 1)
     assert not await seen.turn.source_is_current()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("veto_before_enqueue", [True, False], ids=["veto", "recover-recorded"])
+async def test_authored_authority_only_vetoes_the_first_terminal_enqueue(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    journal_store: EventJournalStore,
+    *,
+    veto_before_enqueue: bool,
+) -> None:
+    """An observed invite vetoes an unrecorded answer, not a frozen answer's recovery."""
+    bot = _bot(tmp_path, journal_store=journal_store)
+    request, _ = _human_request(bot)
+    model = ScriptedModel([answer("Ordinary fallback")])
+    install_model_providers(monkeypatch, {"default": model})
+    deliveries: list[str] = []
+    attempts: list[object] = []
+
+    def observe_invite() -> None:
+        invite = {"type": "m.room.member", "state_key": "@guest:localhost", "content": {"membership": "invite"}}
+        invalidate_membership_lookups(
+            [SyncRecord(RecordKind.TIMELINE, request.room_id, invite)],
+            account_id=bot.matrix_id.full_id,
+        )
+
+    @hook(EVENT_TURN_AUTHORED, agents=["general"], rooms=[request.room_id])
+    async def authored(_ctx: AuthoredTurnContext) -> AuthoredReply:
+        return AuthoredReply("Public acknowledgement")
+
+    @hook(EVENT_MESSAGE_BEFORE_RESPONSE)
+    async def before(_ctx: BeforeResponseContext) -> None:
+        span = current_span()
+        assert span is not None
+        deliveries.append(span.span.delivery_id)
+        if veto_before_enqueue:
+            await asyncio.sleep(0)
+            observe_invite()
+
+    async def send(
+        *,
+        room_id: str,
+        content: dict[str, object],
+        **kwargs: object,
+    ) -> nio.RoomSendResponse | nio.RoomSendError:
+        if content.get(STREAM_STATUS_KEY) == "completed":
+            attempts.append(kwargs.get("tx_id"))
+            if len(attempts) == 1:
+                observe_invite()
+                return nio.RoomSendError(message="No response", status_code="M_UNKNOWN")
+            return nio.RoomSendResponse(event_id="$answer", room_id=room_id)
+        return nio.RoomSendResponse(event_id="$placeholder", room_id=room_id)
+
+    assert bot.client is not None
+    bot.client.room_send.side_effect = send
+    bot.orchestrator.hook_registry_state.registry = HookRegistry.from_plugins([_hook_plugin("aid", [authored, before])])
+    with (
+        _live_request(request),
+        patch_response_runner_module(typing_indicator=_noop_typing, should_use_streaming=AsyncMock(return_value=False)),
+    ):
+        await unwrap_extracted_collaborator(bot._response_runner).generate_response(request)
+
+    [delivery_id] = deliveries
+    principal = bot.journal_principal()
+    row = await principal.load_matrix_delivery(delivery_id=delivery_id, stage=WriteStage.FINAL)
+    if veto_before_enqueue:
+        assert row is None
+        assert not attempts
+    else:
+        assert row is not None
+        assert (await bot._delivery_gateway.recover_deliveries()).recovered == 1
+        assert len(attempts) == 2
+        assert attempts[0] == attempts[1] is not None
+    assert not model.requests
 
 
 def _unproven_request(request: ResponseRequest, case: str) -> ResponseRequest:

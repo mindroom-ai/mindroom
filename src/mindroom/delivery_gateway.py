@@ -565,6 +565,7 @@ class FinalDeliveryRequest:  # noqa: D101
     empty_reply_text: str = ""
     # The run's outcome must survive a shutdown before the FINAL is acknowledged.
     run_succeeded: bool | None = None
+    authored_reply_authority: Callable[[], bool] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -2249,6 +2250,15 @@ class DeliveryGateway:
             state=ReplyState.COMPLETED,
             frozen_display=answer.frozen_display,
         )
+        if (authority := request.authored_reply_authority) is not None:
+            finish = reply_write.decide
+            assert finish is not None
+            suppressed = handle.with_goal(suppress_decision(handle), Suppressed(Suppression.HOOK))
+            # The enqueue transaction checks this only for a new row, never for a frozen retry.
+            reply_write = replace(
+                reply_write,
+                decide=lambda reply, span: (finish if reply.unapplied_stop or authority() else suppressed)(reply, span),
+            )
         extra_content = answer.extra_content
         if reply_write.placeholder_only:
             return FinalDeliveryOutcome(
@@ -2298,6 +2308,8 @@ class DeliveryGateway:
                 delivery_result=result,
             )
         except ReplyWriteRefusedError as refused:
+            if authority is not None and handle.span.outcome is rl.SpanOutcome.SUPPRESSED:
+                return FinalDeliveryOutcome(ending=Suppressed(Suppression.HOOK))
             return _refused_reply_outcome(refused, request, answer.trace, extra_content)
         except Exception:
             if stream is None:

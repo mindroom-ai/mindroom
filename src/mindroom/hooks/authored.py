@@ -106,7 +106,7 @@ def _plain_rich_line(html: str, responder_id: str | None) -> str | None:
         if (pill := re.match(r'<a href="([^"<>]+)">(@[^<>]+)</a>', html)) and unescape(pill[1]) == href:
             label = unescape(pill[2])
             tail = html[pill.end() :]
-            if re.match(r"(?:\u00a0|&nbsp;|&#160;|&#x[aA]0;)", tail) and not any(
+            if re.match(r"(?: |\u00a0|&nbsp;|&#160;|&#x[aA]0;)", tail) and not any(
                 char in label for char in "\r\n\u00a0"
             ):
                 return label + projected if (projected := _plain_rich_line(tail, None)) is not None else None
