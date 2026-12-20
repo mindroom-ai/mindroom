@@ -190,6 +190,26 @@ async def test_authored_turn_binds_to_the_acknowledged_final_reply(
     assert not await seen.turn.source_is_current()
 
 
+def _unproven_request(request: ResponseRequest, case: str) -> ResponseRequest:
+    origin = request.response_envelope.origin
+    match case:
+        case "automated":
+            origin = replace(origin, automation_origin="fixture")
+        case "delegated":
+            origin = replace(origin, acts_for_requester=True)
+        case "edited":
+            origin = replace(origin, source_kind="edit")
+        case "goal":
+            request = replace(request, disposition=SourceDisposition.GOAL_USAGE)
+        case "mixed":
+            request = replace(request, sources=replace(request.sources, logical_source_event_ids=("$other", "$event")))
+        case "relayed":
+            origin = replace(origin, intent=TurnIntent.ROUTER_HANDOFF, source_kind="trusted_internal_relay")
+        case "rerun":
+            request = replace(request, rerun_of_event_id="$previous")
+    return replace(request, response_envelope=replace(request.response_envelope, origin=origin))
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "case",
@@ -227,23 +247,7 @@ async def test_unproven_turns_cannot_offer_a_fixed_reply(
         "non-string-mode": {"io.mindroom.mid_turn": {"mode": "auto"}},
     }
     request, _ = _human_request(bot, **rejected_content.get(case, {}))
-    origin = request.response_envelope.origin
-    match case:
-        case "automated":
-            origin = replace(origin, automation_origin="fixture")
-        case "delegated":
-            origin = replace(origin, acts_for_requester=True)
-        case "edited":
-            origin = replace(origin, source_kind="edit")
-        case "goal":
-            request = replace(request, disposition=SourceDisposition.GOAL_USAGE)
-        case "mixed":
-            request = replace(request, sources=replace(request.sources, logical_source_event_ids=("$other", "$event")))
-        case "relayed":
-            origin = replace(origin, intent=TurnIntent.ROUTER_HANDOFF, source_kind="trusted_internal_relay")
-        case "rerun":
-            request = replace(request, rerun_of_event_id="$previous")
-    request = replace(request, response_envelope=replace(request.response_envelope, origin=origin))
+    request = _unproven_request(request, case)
     offered: list[AuthoredTurnContext] = []
     delivered: list[str] = []
 
