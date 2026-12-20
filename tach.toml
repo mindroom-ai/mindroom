@@ -4517,6 +4517,7 @@ from = ["mindroom.workflow_runs.agent_nodes"]
 expose = [
     "AgentNodeError",
     "AgentRuntime",
+    "accepted_skip",
     "await_child",
     "delegated_request",
     "dispatch_agent",

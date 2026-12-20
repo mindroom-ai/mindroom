@@ -41,7 +41,7 @@ from mindroom.tool_system.agent_tools import room_turn_offers
 from mindroom.tool_system.runtime_context import with_derived_turn_restrictions
 from mindroom.tool_system.worker_routing import durable_conversation_scope
 from mindroom.workflow_runs import interactions, nodes
-from mindroom.workflow_runs.agent_nodes import AgentRuntime, node_prompt, node_work_left, works
+from mindroom.workflow_runs.agent_nodes import AgentRuntime, accepted_skip, node_prompt, node_work_left, works
 from mindroom.workflow_runs.budget_recovery import BudgetRecovery
 from mindroom.workflow_runs.limits import (
     WorkflowLimits,
@@ -876,7 +876,9 @@ class WorkflowEngine:
         return await self._fenced(self.store.update_node, node, epoch, ignore, display_owner=owner, **changes)
 
     async def settle_node(self, node: WorkflowNode, epoch: int, *, ignore: bool = False, **changes: object) -> bool:
-        """Apply a fenced `settle_node` off the event loop."""
+        """Apply a fenced settlement, including an accepted skip even when Stop cannot read the result."""
+        if (skip := accepted_skip(self, node)) is not None:
+            changes["skip"] = skip
         return await self._fenced(self.store.settle_node, node, epoch, ignore, **changes)
 
     async def refuse_dispatch(

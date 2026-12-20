@@ -11,6 +11,7 @@ import pytest
 
 from mindroom.script_runs.manager import ScriptRunManager
 from mindroom.shell.supervisor import background_script_supervision_supported
+from mindroom.workflow_runs import engine as engine_module
 from mindroom.workflow_runs import peers
 from mindroom.workflow_runs.models import WorkflowNodeState, WorkflowRunState
 from mindroom.workflow_runs.saved import save_source
@@ -329,6 +330,80 @@ async def _working_review(stack: LocalWorkflowStack) -> WorkflowNode:
     node = review()
     assert node is not None
     return node
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("workflow_database", ["sqlite", "postgres"], indirect=True)
+@pytest.mark.parametrize("skip_requested", [False, True], ids=["stop-only", "skip-then-stop"])
+async def test_stop_before_reviewer_drains_reports_only_an_accepted_skip(
+    parity_stack: LocalWorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    skip_requested: bool,
+) -> None:
+    """A Stop can settle the exact reviewer without a readable job outcome or proof of a clean skip."""
+    stack = parity_stack
+    stack.engine.agents = stack._agents
+    monkeypatch.setattr(engine_module, "_STOP_SECONDS", 0.1)
+    entered, draining, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def reviewer_turn() -> None:
+        entered.set()
+        try:
+            await asyncio.Future()
+        finally:
+            draining.set()
+            await release.wait()
+
+    stack.child_script([Await(reviewer_turn), *answer("unreachable")])
+    stack.script_agents(monkeypatch)
+    source = """\
+from mindroom.workflow import agent, parallel
+
+def main(args):
+    return parallel(lambda: agent("Review"), lambda: "peer answer")
+"""
+    await _start_job(stack, source)
+    op_id = None
+    try:
+        await stack.until(entered.is_set)
+        reviewer = await _working_review(stack)
+        assert reviewer.handle is not None
+        if skip_requested:
+            receipt = json.loads(
+                await stack.call(
+                    "workflow_write",
+                    action="skip",
+                    run_id=stack.run_id,
+                    node_id=f"n{reviewer.seq}",
+                    reason="Enough reviews",
+                ),
+            )
+            assert receipt["status"] == "requested"
+            op_id = receipt["id"]
+            await stack.until(draining.is_set)
+        async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+            ended = await stack.engine.cancel(stack.run_id, reason="Stopped.")
+        assert ended.state is WorkflowRunState.CANCELLED
+        assert draining.is_set()
+        saved = stack.store.get_node(stack.run_id, reviewer.key)
+        assert saved is not None
+        assert saved.state is WorkflowNodeState.INDETERMINATE
+        decisions = stack.store.pending_control_decisions()
+    finally:
+        release.set()
+    await wait_for_status(stack.jobs, reviewer.handle.ref, "cancelled")
+    assert stack.store.pending_control_decisions() == decisions
+    if skip_requested:
+        [decision] = decisions
+        assert (decision.op_id, decision.node_seq, decision.attempt, decision.outcome) == (
+            op_id,
+            reviewer.seq,
+            reviewer.attempt,
+            "indeterminate",
+        )
+    else:
+        assert decisions == []
 
 
 @pytest.mark.asyncio

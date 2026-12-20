@@ -127,6 +127,7 @@ __all__ = [
     "AgentNodeError",
     "AgentRuntime",
     "BudgetCheckpoint",
+    "accepted_skip",
     "await_child",
     "delegated_request",
     "dispatch_agent",
@@ -1605,14 +1606,16 @@ async def _post_settled_usage(
             checkpoint.restore(binding.budget, binding.parent_child_id, binding.scope_key)
 
 
-def _accepted_skip(node: WorkflowNode, jobs: ToolJobRuntime) -> tuple[str, int, bool] | None:
-    """Bind feedback to the admitted first turn, even after the node changes jobs for a correction."""
+def accepted_skip(engine: WorkflowEngine, node: WorkflowNode) -> tuple[str, int, bool] | None:
+    """Find accepted skip metadata without reading or claiming the job's outcome."""
+    if node.kind != "agent" or node.handle is None or node.handle.kind != "job":
+        return None
     op_key, attempt_key, silent_key = _SKIP_LINKS
     if (op_id := node.links.get(op_key)) is not None:
         return op_id, int(node.links[attempt_key]), node.links[silent_key] == "1"
-    if node.handle is None or int(node.links.get("turn", 1)) != 1:
+    if int(node.links.get("turn", 1)) != 1 or (runtime := engine.agents()) is None:
         return None
-    job = jobs.retained_job(node.handle.ref)
+    job = runtime.jobs.retained_job(node.handle.ref)
     saved = job.adapter.get(_WORKFLOW_SKIP_KEY) if job is not None else None
     if isinstance(saved, dict) and isinstance(op_id := saved.get("id"), str):
         return op_id, int(saved.get("attempt", node.attempt)), saved.get("silent") is True
@@ -1656,7 +1659,7 @@ async def _settle_turn(
     made = bool(node.links.get("made")) or any(
         used.get("mutating_tool_calls") or used.get("mutation_unknown") for _, _, used in usage.entries
     )
-    further, settled, skip = None, False, _accepted_skip(node, runtime.jobs)
+    further, settled = None, False
     try:
         with suppress(SupersededAttemptError):
             await _post_settled_usage(engine.store, runtime.jobs, run, node, usage, epoch=epoch)
@@ -1675,7 +1678,7 @@ async def _settle_turn(
                 corrected = await _correct(
                     engine,
                     run,
-                    _carry_skip(node, skip),
+                    _carry_skip(node, accepted_skip(engine, node)),
                     epoch,
                     outcome,
                     turn=turn + 1,
@@ -1713,7 +1716,6 @@ async def _settle_turn(
                     error=error,
                     links=links,
                     abandoned=abandoned,
-                    skip=skip,
                 )
             if claim is not None:
                 await runtime.jobs.acknowledge_wait(node.handle.ref, claim)
