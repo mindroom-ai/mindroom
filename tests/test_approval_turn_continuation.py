@@ -7,6 +7,7 @@ import functools
 import json
 import os
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import Mock
@@ -134,6 +135,7 @@ if TYPE_CHECKING:
     from mindroom.response_lifecycle import QueuedHumanNoticeReservation
     from mindroom.response_turn import ResponseTurnContext
     from mindroom.tool_jobs.notices import JobNotices
+    from tests.test_named_workers import _FakeBackend
 
 
 def _continue_call(
@@ -234,19 +236,54 @@ def _approval_execution(tmp_path: Path, config: Config, paths: RuntimePaths) -> 
     return replace(runner.approvals._approval_execution, config=lambda: config, runtime_paths=paths)
 
 
+async def _assert_named_worker_resume(
+    backend: _FakeBackend,
+    model: _CheckedModel,
+    posts: list[tuple[str, dict[str, Any]]],
+    batch: dict[str, dict[str, object]],
+    second_environment: str | None,
+) -> None:
+    from tests.test_named_workers import _retired  # noqa: PLC0415
+
+    results = {msg.tool_call_id: msg for msg in model.requests[-1].messages if msg.role == "tool"}
+    expected_ids = ("approved", "second") if second_environment == "tools" else ("approved",)
+    assert [request["kwargs"]["args"] for _, request in posts] == [batch[call_id]["args"] for call_id in expected_ids]
+    assert len(backend.specs) == len(expected_ids)
+    spec = backend.specs[0]
+    assert (spec.environment.alias if spec.environment else None) == ("tools" if second_environment else None)
+    assert {request["worker_key"] for _, request in posts} == {spec.worker_key}
+    assert all("worker" not in request["kwargs"] for _, request in posts)
+    assert not results["approved"].tool_call_error
+    if second_environment == "default":
+        assert results["second"].tool_call_error
+        assert "placement changed" in results["second"].get_content_string()
+    elif second_environment == "tools":
+        assert not results["second"].tool_call_error
+    assert await _retired(backend) == [spec.worker_key]
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("second_environment", [None, "tools", "default"])
+@pytest.mark.parametrize(
+    ("second_environment", "rotate_default"),
+    [
+        (None, False),
+        ("tools", False),
+        ("default", False),
+        pytest.param(None, True, id="restart-with-new-default"),
+        pytest.param("tools", True, id="selected-image-survives-default-rotation"),
+    ],
+)
 async def test_a_named_shell_call_gets_a_worker_after_approval_pauses_its_reply(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     second_environment: str | None,
+    rotate_default: bool,
 ) -> None:
     """Every approved command in a native batch must run in the placement its card bound."""
     from mindroom.workers import named  # noqa: PLC0415
     from mindroom.workers.runtime import idle_worker_cleanup_owner  # noqa: PLC0415
     from tests.test_named_workers import (  # noqa: PLC0415
         _FakeBackend,
-        _retired,
         _route_through,
         _static_worker_manager_lease,
     )
@@ -256,6 +293,7 @@ async def test_a_named_shell_call_gets_a_worker_after_approval_pauses_its_reply(
         storage_path=tmp_path / "storage",
         process_env={
             "MINDROOM_WORKER_BACKEND": "kubernetes",
+            "MINDROOM_KUBERNETES_WORKER_IMAGE": "runner/default:test-before",
             "MINDROOM_WORKER_CLEANUP_INTERVAL_SECONDS": "30",
             "MINDROOM_SANDBOX_PROXY_TOKEN": "test-token",
             "MINDROOM_KUBERNETES_WORKER_ENVIRONMENTS_JSON": json.dumps(
@@ -306,7 +344,6 @@ async def test_a_named_shell_call_gets_a_worker_after_approval_pauses_its_reply(
         lambda _paths: _static_worker_manager_lease(backend),
     )
     runner = unwrap_extracted_collaborator(_bot(tmp_path / "runner")._response_runner)
-    execution = replace(runner.approvals._approval_execution, config=lambda: config, runtime_paths=paths)
     context = runner.deps.tool_runtime.build_context(
         MessageTarget(
             identity.room_id,
@@ -347,32 +384,38 @@ async def test_a_named_shell_call_gets_a_worker_after_approval_pauses_its_reply(
                 for call_id, args in batch.items()
             ),
         )
-        result = await execution.continue_run(
-            continuation,
-            paused_answer=PausedAnswer(),
-            tool_context=context,
-            tool_trace_collector=[],
-            progress=None,
-            system_enrichment_items=(),
-            quiet=False,
+        # The replacement runner reads the saved pending run and its original approval under new runtime settings.
+        resumed_paths = (
+            replace(
+                paths,
+                process_env={**paths.process_env, "MINDROOM_KUBERNETES_WORKER_IMAGE": "runner/default:test-after"},
+            )
+            if rotate_default
+            else paths
         )
+        execution = replace(runner.approvals._approval_execution, config=lambda: config, runtime_paths=resumed_paths)
+        default_changed = rotate_default and second_environment is None
+        refusal = (
+            pytest.raises(RuntimeError, match="no longer match the pending call") if default_changed else nullcontext()
+        )
+        result = None
+        with refusal:
+            result = await execution.continue_run(
+                continuation,
+                paused_answer=PausedAnswer(),
+                tool_context=replace(context, runtime_paths=resumed_paths),
+                tool_trace_collector=[],
+                progress=None,
+                system_enrichment_items=(),
+                quiet=False,
+            )
+    if default_changed:
+        assert not backend.specs
+        assert not posts
+        return
     assert isinstance(result, CompletedApprovalRun)
     has_folded_wake.assert_not_called()
-    results = {msg.tool_call_id: msg for msg in model.requests[-1].messages if msg.role == "tool"}
-    expected_ids = ("approved", "second") if second_environment == "tools" else ("approved",)
-    assert [request["kwargs"]["args"] for _, request in posts] == [batch[call_id]["args"] for call_id in expected_ids]
-    assert len(backend.specs) == len(expected_ids)
-    spec = backend.specs[0]
-    assert (spec.environment.alias if spec.environment else None) == ("tools" if second_environment else None)
-    assert {request["worker_key"] for _, request in posts} == {spec.worker_key}
-    assert all("worker" not in request["kwargs"] for _, request in posts)
-    assert not results["approved"].tool_call_error
-    if second_environment == "default":
-        assert results["second"].tool_call_error
-        assert "placement changed" in results["second"].get_content_string()
-    elif second_environment == "tools":
-        assert not results["second"].tool_call_error
-    assert await _retired(backend) == [spec.worker_key]
+    await _assert_named_worker_resume(backend, model, posts, batch, second_environment)
 
 
 @pytest.mark.asyncio

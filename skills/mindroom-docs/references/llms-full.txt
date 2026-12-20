@@ -20965,7 +20965,8 @@ The cluster operator owns admission, namespace and network isolation, and indepe
 
 `run_worker_command` is separately authorized from everyday `run_shell_command`; stale placement arguments never change an ordinary shell's route.
 When policy requires worker-command approval, only an exact card can authorize the call; timed grants and thread auto-approve windows cannot substitute for it.
-The fleet checks the approved image and isolation before admitting each approved worker command, including commands resumed from a single approval batch.
+The fleet checks the approved image reference and isolation before admitting each approved worker command, including commands resumed from a single approval batch.
+An exact approval without an environment alias still binds the effective image, so rotating the configured default invalidates a pending approval for that default.
 The optional operator-defined runner image is digest-pinned and runs in empty isolated scratch without workspace mounts, shared files, credentials or CLI grants.
 For explicit transfers, the primary reads only named regular files in the requester's authorized agent workspace, including its private instance, and never follows links.
 The primary rechecks live tool authority and named-worker eligibility after provisioning and before publishing output, including the live shell route and the direct-human requirement for auxiliary scratch.

@@ -646,7 +646,7 @@ def _completed(outcome: object) -> dict[str, object]:
     return {"status": "completed", "outcome": outcome}
 
 
-def test_workers_run_sends_one_shell_call_that_names_the_worker(capsys, monkeypatch) -> None:
+def test_workers_run_sends_one_explicit_worker_call(capsys, monkeypatch) -> None:
     """Everything after ``--`` is the command, and the call is read however long it takes."""
     sent = _worker_client(
         monkeypatch,
@@ -659,7 +659,7 @@ def test_workers_run_sends_one_shell_call_that_names_the_worker(capsys, monkeypa
     assert main([*argv, "--", "bash", "e2e/shard.sh", "--timeout", "3"]) == 0
 
     [call] = sent
-    assert (call["operation"], call["toolkit"], call["function"]) == ("tools.call", "shell", "run_shell_command")
+    assert (call["operation"], call["toolkit"], call["function"]) == ("tools.call", "shell", "run_worker_command")
     # `--tail` stays an argument of the call, so approval, hooks and audit see the call they saw before streaming.
     assert call["arguments"] == {
         "args": ["bash", "e2e/shard.sh", "--timeout", "3"],
@@ -960,7 +960,7 @@ def test_workers_run_prints_the_error_when_output_auto_save_fails(capsys, monkey
 
     result = format_shell_completion("finished", None, return_code=0)
     policy = ToolOutputFilePolicy(tmp_path, max_bytes=1, auto_save_threshold_bytes=1)
-    outcome = project_cli_result(f"[worker: w]\n{result}", policy, "run_shell_command")
+    outcome = project_cli_result(f"[worker: w]\n{result}", policy, "run_worker_command")
     _worker_client(monkeypatch, _completed(outcome))
 
     assert main(["workers", "run", "w", "--", "true"]) == 255

@@ -69,6 +69,7 @@ __all__ = [
     "configured_named_workers_max",
     "configured_sandbox_mount_blocking_runtime_class",
     "configured_worker_environments",
+    "configured_worker_image",
     "kubernetes_backend_cleanup_signature",
     "kubernetes_backend_config_signature",
     "resolve_kubeconfig_paths",
@@ -692,7 +693,7 @@ class KubernetesWorkerBackendConfig:
         """Build Kubernetes worker configuration from one explicit runtime context."""
         env = runtime_env_values(runtime_paths)
         namespace = read_env(env, _NAMESPACE_ENV) or read_env(env, _POD_NAMESPACE_ENV) or "default"
-        image = read_env(env, _IMAGE_ENV)
+        image = configured_worker_image(runtime_paths)
         if not image:
             msg = f"{_IMAGE_ENV} must be set when {WORKER_BACKEND_ENV}=kubernetes."
             raise WorkerBackendError(msg)
@@ -771,6 +772,11 @@ class KubernetesWorkerBackendConfig:
             named_workers_max=configured_named_workers_max(runtime_paths),
             setup_timeout_seconds=read_float_env(env, _SETUP_TIMEOUT_ENV, _DEFAULT_SETUP_TIMEOUT_SECONDS),
         )
+
+
+def configured_worker_image(runtime_paths: RuntimePaths) -> str | None:
+    """Read the default Kubernetes runner image without loading unrelated backend settings."""
+    return (runtime_paths.env_value(_IMAGE_ENV) or "").strip() or None
 
 
 def configured_named_workers_max(runtime_paths: RuntimePaths) -> int:
