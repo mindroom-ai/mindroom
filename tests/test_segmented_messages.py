@@ -6,6 +6,7 @@ import pytest
 
 from mindroom.matrix.large_messages import calculate_event_size
 from mindroom.matrix.message_builder import build_matrix_edit_content, build_message_content, markdown_to_html
+from mindroom.matrix.provenance import with_event_nonce
 from mindroom.matrix.segmented_messages import (
     _SEGMENT_TARGET_EDIT_BYTES,
     _SEGMENT_TARGET_ENCRYPTED_EDIT_BYTES,
@@ -16,7 +17,12 @@ from mindroom.matrix.segmented_messages import (
     _unclosed_fence_start,
     segment_matrix_content,
 )
-from mindroom.matrix_content_keys import COMPACTIONS_CONTENT_KEY, DURABLE_DELIVERY_ID_KEY, REASONING_CONTENT_KEY
+from mindroom.matrix_content_keys import (
+    COMPACTIONS_CONTENT_KEY,
+    DURABLE_DELIVERY_ID_KEY,
+    EVENT_NONCE_KEY,
+    REASONING_CONTENT_KEY,
+)
 
 
 def _body() -> str:
@@ -24,6 +30,19 @@ def _body() -> str:
     return "\n\n".join(
         f"## Section {index}\n\n**value {index}** with [source](https://example.com)." for index in range(900)
     )
+
+
+def test_encrypted_segments_keep_the_primary_nonce_and_freeze_distinct_continuations() -> None:
+    """Segment fitting accounts for the nonce; every physical event has its own outer nonce."""
+    edit = build_matrix_edit_content("$original", build_message_content(_body()))
+    stamped = with_event_nonce(edit, room_encrypted=True)
+    split = segment_matrix_content(stamped, room_encrypted=True)
+    assert split is not None
+    assert split.continuations
+    assert split.first[EVENT_NONCE_KEY] == stamped[EVENT_NONCE_KEY]
+    assert EVENT_NONCE_KEY not in split.first["m.new_content"]
+    nonces = {event[EVENT_NONCE_KEY] for event in (split.first, *split.continuations)}
+    assert len(nonces) == 1 + len(split.continuations)
 
 
 def test_plaintext_segments_preserve_markdown_body() -> None:

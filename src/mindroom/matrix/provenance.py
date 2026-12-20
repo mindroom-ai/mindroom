@@ -5,11 +5,13 @@ Plugins should publish via ``matrix.client_delivery`` with ``TurnOutput(context.
 
 from __future__ import annotations
 
+import secrets
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, NewType
 
 from mindroom.constants import ACTING_REQUESTER_KEY, TURN_RESTRICTIONS_KEY
+from mindroom.matrix_content_keys import EVENT_NONCE_KEY
 from mindroom.turn_restrictions import UNRESTRICTED
 
 if TYPE_CHECKING:
@@ -25,6 +27,7 @@ __all__ = [
     "is_restriction_stamp_key",
     "read_acting_requester",
     "stamped",
+    "with_event_nonce",
 ]
 
 PROVENANCE_CONTENT_KEYS = frozenset({ACTING_REQUESTER_KEY, TURN_RESTRICTIONS_KEY})
@@ -46,6 +49,11 @@ UNRESTRICTED_OUTPUT = TurnOutput(UNRESTRICTED)
 
 type OutboundProvenance = TurnOutput | TurnSource
 FrozenContent = NewType("FrozenContent", dict[str, Any])
+
+
+def with_event_nonce(content: dict[str, Any], *, room_encrypted: bool) -> dict[str, Any]:
+    """Stamp a new encrypted message revision before sizing or freezing its delivery."""
+    return {**content, EVENT_NONCE_KEY: secrets.token_urlsafe(32)} if room_encrypted else content
 
 
 def is_restriction_stamp_key(key: str) -> bool:
@@ -76,6 +84,7 @@ def stamped(
         provenance.acting_requester if event_type != "m.reaction" and isinstance(provenance, TurnOutput) else None
     )
     for layer in layers:
+        layer.pop(EVENT_NONCE_KEY, None)
         for key in PROVENANCE_CONTENT_KEYS:
             layer.pop(key, None)
         if restrictions is not None:

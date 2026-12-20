@@ -31,6 +31,7 @@ from mindroom.matrix.client_delivery import (
 from mindroom.matrix.large_messages import _MATRIX_EVENT_HARD_LIMIT, _calculate_delivery_event_size
 from mindroom.matrix.provenance import FrozenContent
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
+from mindroom.matrix_content_keys import EVENT_NONCE_KEY
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 
 if TYPE_CHECKING:
@@ -54,6 +55,75 @@ def _mock_client(*, encrypted: bool = False) -> AsyncMock:
         client.olm.device_id = "DEVICE"
     client.room_send.return_value = nio.RoomSendResponse(event_id="$event:localhost", room_id="!room:localhost")
     return client
+
+
+@pytest.mark.asyncio
+async def test_encrypted_frozen_content_reuses_its_private_revision_nonce() -> None:
+    """Freeze the nonce once before delivery; a retry does not mutate it or report it as visible content."""
+    room_id = "!room:localhost"
+    client = _mock_client(encrypted=True)
+    content = {"msgtype": "m.text", "body": "hello", EVENT_NONCE_KEY: "untrusted"}
+    first = await prepare_message_content(client, room_id, content, provenance=SYSTEM_OUTPUT)
+    second = await prepare_message_content(client, room_id, content, provenance=SYSTEM_OUTPUT)
+    assert isinstance(first, dict)
+    assert isinstance(second, dict)
+    assert re.fullmatch(r"[A-Za-z0-9_-]{43}", first[EVENT_NONCE_KEY])
+    assert first[EVENT_NONCE_KEY] != second[EVENT_NONCE_KEY]
+    for _ in range(2):
+        result = await send_frozen_outcome(
+            client,
+            room_id,
+            first,
+            transaction_id="same",
+            wire_event_type="m.room.encrypted",
+        )
+        assert isinstance(result, DeliveredMatrixEvent)
+        assert EVENT_NONCE_KEY not in result.content_sent
+        assert client.room_send.call_args.kwargs["content"][EVENT_NONCE_KEY] == first[EVENT_NONCE_KEY]
+    assert content[EVENT_NONCE_KEY] == "untrusted"
+
+
+@pytest.mark.asyncio
+async def test_frozen_nonce_is_never_sent_to_plaintext() -> None:
+    """A protected frozen payload must not take the plaintext wire path."""
+    room_id = "!room:localhost"
+    client = _mock_client(encrypted=True)
+    frozen = await prepare_message_content(
+        client,
+        room_id,
+        {"body": "hello", "msgtype": "m.text"},
+        provenance=SYSTEM_OUTPUT,
+    )
+    assert isinstance(frozen, dict)
+    client.rooms[room_id].encrypted = False
+    outcome = await send_frozen_outcome(client, room_id, frozen, transaction_id="same")
+    assert isinstance(outcome, MatrixDeliveryFailure)
+    client.room_send.assert_not_awaited()
+    client._send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("encrypted", [False, True])
+async def test_stream_replacements_stamp_only_the_encrypted_wrapper(*, encrypted: bool) -> None:
+    """Every direct stream edit gets its own nonce, and neither input nor nested replacement can set it."""
+    client = _mock_client(encrypted=encrypted)
+    content = {"body": "hello", "msgtype": "m.text", EVENT_NONCE_KEY: "untrusted"}
+    sent = []
+    for _ in range(2):
+        result = await edit_message_outcome(
+            client,
+            "!room:localhost",
+            "$event",
+            content,
+            "hello",
+            provenance=SYSTEM_OUTPUT,
+        )
+        assert isinstance(result, DeliveredMatrixEvent)
+        wire_input = client.room_send.call_args.kwargs["content"]
+        assert EVENT_NONCE_KEY not in wire_input["m.new_content"]
+        assert (EVENT_NONCE_KEY in wire_input) == encrypted
+        sent.append(wire_input.get(EVENT_NONCE_KEY))
+    assert (sent[0] != sent[1]) == encrypted
 
 
 @pytest.mark.asyncio

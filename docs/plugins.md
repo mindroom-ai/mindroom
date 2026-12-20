@@ -1371,7 +1371,34 @@ Pass the original event ID and the acknowledged revision ID, which are the same 
 `thread_id` is the thread on the original message, or `None` for a room-level send.
 The function authenticates the request itself (401 without a live session) and requires the caller to still be joined and allowed to see the message under the room's history policy.
 It returns one snapshot with `RoomStateEvent` entries keyed by type and state key, including `m.room.member` and an empty mapping for each requested type with no entries.
-It returns `None` if it cannot prove the message and state, including for encrypted rooms, unfinished replies, and replies since replaced or redacted.
+It returns `None` if it cannot prove the message and state, including for unfinished replies and replies since replaced or redacted.
+The reader is the joined responder named by `sender_id`; another room reader cannot substitute.
+Optionally pass both `source_event_id` and `source_timestamp_ms` to also require the exact unedited, unredacted `m.text` source from the authenticated human in that conversation.
+The source may be the thread root or a message in the reply's thread.
+Both the caller and the responder must be allowed to read the original, the winning edit, and the optional source under room history rules.
+
+Without `revision_proof`, only plaintext rooms are supported.
+In encrypted rooms, derive `revision_proof` from the `io.mindroom.event_nonce` values at the top level of the decrypted original and winning revision, not from cleartext metadata or `m.new_content`.
+For an unedited reply, use the original nonce for both fields.
+The proof is unpadded base64url of SHA-256 of the UTF-8 strings `mindroom.e2ee.revision.v1`, `room_id`, `event_id`, `revision_event_id`, `sender_id`, `authenticated_user_id`, `original_nonce`, `winning_revision_nonce`, joined in that order by one NUL with no trailing NUL.
+Send the proof in a request body, not a URL or logs; never send the nonces back to the plugin.
+Older messages without nonces, plaintext events in an encrypted room, and missing responder keys cannot be verified.
+
+For interoperability, this Node.js vector also matches the real encrypted responder self-read test:
+
+```javascript
+import { createHash } from "node:crypto";
+
+const fields = [
+  "mindroom.e2ee.revision.v1", "!room:example.org", "$message", "$final",
+  "@agent:example.org", "@alice:example.org",
+  "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+  "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE",
+];
+const revisionProof = createHash("sha256").update(fields.join("\0"), "utf8").digest("base64url");
+// 4BejdWqoRevUh96uI_UoWAyEAKWnqMgLwARLQVJORco
+```
+
 This does not return message content, authorize the plugin's action, or make a later write conditional on the message and state staying unchanged.
 Plugins using this helper declare `"mindroom_plugin_api": "1.72"`.
 

@@ -950,7 +950,8 @@ _ELSEWHERE_SIGNATURES = {
     "mindroom.plugin_http.TerminalError": "(status_code, detail)",
     "mindroom.plugin_http.tool_room_plaintext_power": "(context)",
     "mindroom.plugin_http.verified_message_room_state": (
-        "(request, room_id, *, event_id, revision_event_id, sender_id, thread_id, event_types)"
+        "(request, room_id, *, event_id, revision_event_id, sender_id, thread_id, event_types, "
+        "revision_proof, source_event_id, source_timestamp_ms)"
     ),
     "mindroom.terminal.session.TerminalInfo": "(id, cols, rows, alive, exit_code, created_at)",
     "mindroom.plugin_http.WorkerRelay": "()",
@@ -962,7 +963,7 @@ _ELSEWHERE_SIGNATURES = {
 }
 
 # The plugin API version these pins describe, and their digest.
-_PINNED_VERSION = ((1, 72), "00c3f8bd2698bc30420e46f75c095b15ad92057c7bd06b408de875ecaa0cab47")
+_PINNED_VERSION = ((1, 72), "011793ea3af3e4ff3b1a3b55b40229cda8644054bf224018f0f5b79d4af9b67d")
 
 
 def _is_enum(obj: object) -> bool:

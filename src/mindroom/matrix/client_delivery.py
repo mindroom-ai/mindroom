@@ -38,14 +38,14 @@ from mindroom.matrix.media import (
     upload_media_bytes,
 )
 from mindroom.matrix.message_builder import build_matrix_edit_content, build_thread_relation
-from mindroom.matrix.provenance import FrozenContent, stamped
+from mindroom.matrix.provenance import FrozenContent, stamped, with_event_nonce
 from mindroom.matrix.state_failures import (
     StateFailure,
     is_transient_homeserver_status,
     response_http_status,
     state_failure,
 )
-from mindroom.matrix_content_keys import EDIT_REPLACEMENT_ONLY_CONTENT_KEYS
+from mindroom.matrix_content_keys import EDIT_REPLACEMENT_ONLY_CONTENT_KEYS, EVENT_NONCE_KEY
 from mindroom.matrix_identifiers import has_agent_username
 from mindroom.timing import emit_timing_event
 from mindroom.tool_system.events import tool_markers_out_of_text
@@ -163,6 +163,11 @@ def _log_matrix_delivery_exception(
     )
 
 
+def _cached_room_is_encrypted(client: nio.AsyncClient, room_id: str) -> bool:
+    room = client.rooms.get(room_id)
+    return room is not None and room.encrypted is True
+
+
 async def _send_prepared_room_message(
     client: nio.AsyncClient,
     room_id: str,
@@ -184,7 +189,12 @@ async def _send_prepared_room_message(
         logger.warning("matrix_send_refused_in_guarded_room", room_id=room_id, operation=operation)
         return None
     try:
-        if write_allowed is not None and not write_allowed():
+        # A frozen nonce may only leave via an encrypted send.
+        room = client.rooms.get(room_id)
+        unsafe_nonce = EVENT_NONCE_KEY in content_sent and (
+            cache_bypass or client.olm is None or (room is not None and room.encrypted is not True)
+        )
+        if unsafe_nonce or (write_allowed is not None and not write_allowed()):
             return None
         # Every read puts the markers back for an account with such a username and for no other.
         if has_agent_username(client.user_id):
@@ -337,15 +347,28 @@ async def send_room_event_result(
     """Send one already-built room event behind the encryption guard, returning None on a local failure."""
     if not can_send_to_encrypted_room(client, room_id, operation=operation):
         return None
-    response = await _send_prepared_room_message(
-        client,
-        room_id,
-        stamped(content, provenance, event_type=message_type),
-        message_type=message_type,
-        cache_bypass=False,
-        operation=operation,
-        transaction_id=transaction_id,
-    )
+    payload = stamped(content, provenance, event_type=message_type)
+    if message_type == "m.room.message" and _cached_room_is_encrypted(client, room_id):
+        payload = with_event_nonce(payload, room_encrypted=True)
+        if not fits_one_event(client, room_id, payload, room_encrypted=True):
+            return None
+        if isinstance(client, MindRoomAsyncClient):
+            transaction_id = transaction_id or str(uuid4())
+            scope = client.scoped_room_send(room_id, transaction_id, None, wire_event_type="m.room.encrypted")
+        else:
+            scope = nullcontext()
+    else:
+        scope = nullcontext()
+    with scope:
+        response = await _send_prepared_room_message(
+            client,
+            room_id,
+            payload,
+            message_type=message_type,
+            cache_bypass=False,
+            operation=operation,
+            transaction_id=transaction_id,
+        )
     return cast("nio.RoomSendResponse | nio.RoomSendError | None", response)
 
 
@@ -356,6 +379,7 @@ async def _prepare_matrix_message(
     *,
     room_encrypted: bool,
     operation: str,
+    message_type: str,
     sidecar_required: bool = False,
 ) -> _PreparedMatrixMessage | MatrixDeliveryFailure:
     """Prepare one message, rebuilding once if encryption turns on while yielding."""
@@ -364,7 +388,8 @@ async def _prepare_matrix_message(
 
     while True:
         # Attach inline media keys before sizing so sidecar/reasoning limits see the full wire payload.
-        attached = attach_inline_media(content, room_id, room_encrypted=room_encrypted)
+        outgoing = with_event_nonce(content, room_encrypted=room_encrypted and message_type == "m.room.message")
+        attached = attach_inline_media(outgoing, room_id, room_encrypted=room_encrypted)
         # Reasoning must not push an ordinary-size message or edit into a sidecar.
         fitted = fit_reasoning_to_ordinary_event(client, room_id, attached, room_encrypted=room_encrypted)
         try:
@@ -414,7 +439,8 @@ async def prepare_message_content(
         encryption_outcome = await resolve_room_encryption_outcome(client, room_id, operation="prepare_message")
     if isinstance(encryption_outcome, MatrixDeliveryFailure):
         return encryption_outcome
-    attached = attach_inline_media(stamped(content, provenance), room_id, room_encrypted=encryption_outcome)
+    outgoing = with_event_nonce(stamped(content, provenance), room_encrypted=encryption_outcome)
+    attached = attach_inline_media(outgoing, room_id, room_encrypted=encryption_outcome)
     if inline_only:
         if not fits_one_event(client, room_id, attached, room_encrypted=encryption_outcome):
             return MatrixDeliveryFailure(MatrixDeliveryFailureKind.PAYLOAD_TOO_LARGE, "Payload does not fit inline")
@@ -538,6 +564,7 @@ async def _send_resolved_message(
         stamped(content, provenance, event_type=message_type),
         room_encrypted=room_encrypted,
         operation=operation,
+        message_type=message_type,
         sidecar_required=sidecar_required,
     )
     if isinstance(prepared, MatrixDeliveryFailure):
@@ -577,6 +604,8 @@ async def _deliver_prepared_message(
     validate_send: Callable[[], Awaitable[None]] | None = None,
 ) -> MatrixSendOutcome:
     content_sent = prepared.content
+    if EVENT_NONCE_KEY in content_sent:
+        wire_event_type = "m.room.encrypted"
     cache_bypass = prepared.cache_bypass
     emit_timing_event(
         "Matrix send timing",
@@ -639,7 +668,8 @@ async def _deliver_prepared_message(
             event_id=str(response.event_id),
             cache_bypass=cache_bypass,
         )
-        return DeliveredMatrixEvent(event_id=str(response.event_id), content_sent=content_sent)
+        visible = {key: value for key, value in content_sent.items() if key != EVENT_NONCE_KEY}
+        return DeliveredMatrixEvent(event_id=str(response.event_id), content_sent=visible)
     failure_kind = MatrixDeliveryFailureKind.UNEXPECTED_RESPONSE
     failure_detail = str(response)
     status = response_http_status(response)
