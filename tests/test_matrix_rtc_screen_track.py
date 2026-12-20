@@ -18,7 +18,6 @@ from PIL import Image
 
 from mindroom.matrix_rtc import screen_track
 from mindroom.matrix_rtc.live_voice_agent import LiveVoiceBridge, _NativeScreen
-from mindroom.matrix_rtc.live_webrtc import LiveWebRTCModel, LiveWebRTCSession
 from mindroom.matrix_rtc.screen_track import ScreenTrack
 from mindroom.matrix_rtc.voice_agent import _AuthorizedParticipantAudioInput
 
@@ -699,6 +698,12 @@ async def test_native_child_cannot_release_retired_sample_after_stop(  # noqa: P
 
 
 async def _assert_fresh_spoken_request(live: LiveVoiceBridge, mic_sid: str) -> None:
+    pytest.importorskip("aiortc")
+    from mindroom.matrix_rtc.live_webrtc import (  # noqa: PLC0415 - optional native transport
+        LiveWebRTCModel,
+        LiveWebRTCSession,
+    )
+
     model = LiveWebRTCModel(
         api_key="synthetic",
         voice="marin",
