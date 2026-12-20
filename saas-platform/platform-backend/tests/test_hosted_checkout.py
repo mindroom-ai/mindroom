@@ -111,12 +111,16 @@ def retained_workspace(hosted_checkout):
 
 
 @pytest.mark.parametrize("status", ["canceled", "incomplete_expired"])
-def test_owner_can_resubscribe_while_workspace_is_retained(retained_workspace, status):
-    checkout, sessions, _, gateway = retained_workspace
+@pytest.mark.parametrize("instance_status", ["stopped", "running", "error"])
+def test_owner_can_resubscribe_while_workspace_is_retained(retained_workspace, status, instance_status):
+    checkout, sessions, db, gateway = retained_workspace
+    db.tables["instances"][0]["status"] = instance_status
     gateway.Subscription.list.return_value.auto_paging_iter.return_value[0].status = status
 
-    assert checkout().json() == {"url": sessions["cs_1"].url}
-    assert checkout().json() == {"url": sessions["cs_1"].url}
+    response = checkout()
+    assert response.status_code == 200
+    assert response.json() == {"url": sessions["cs_1"].url}
+    assert checkout().json() == response.json()
     gateway.checkout.Session.create.assert_called_once()
 
 
@@ -125,6 +129,8 @@ def test_owner_can_resubscribe_while_workspace_is_retained(retained_workspace, s
     [
         ("instances", {"status": "deprovisioned"}),
         ("instances", {"lifecycle_stopped_at": None}),
+        ("instances", {"status": "running", "lifecycle_stopped_at": None}),
+        ("instances", {"status": "error", "lifecycle_stopped_at": None}),
         ("instances", {"account_id": "other"}),
         ("subscriptions", {"account_id": "other"}),
         ("subscriptions", {"tier": "free"}),

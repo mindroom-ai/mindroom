@@ -66,12 +66,12 @@ def _can_recover_workspace(sb: "Client", account_id: str, ended_ids: frozenset[s
     """Only owners of a workspace still held for an ended Stripe plan can resubscribe during the pause."""
     if not ended_ids:
         return False
-    # Teardown leaves the hold timestamp on the deprovisioned row.
+    # The lifecycle records the hold before scale-down can fail and leaves it in place after teardown.
     instances = (
         sb.table("instances")
         .select("subscription:subscriptions(account_id,tier,stripe_subscription_id)")
         .eq("account_id", account_id)
-        .eq("status", "stopped")
+        .neq("status", "deprovisioned")
         .not_.is_("lifecycle_stopped_at", "null")
         .execute()
         .data
