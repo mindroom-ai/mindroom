@@ -1149,7 +1149,8 @@ class ResponseRunner:
         assert key is not None
         envelope = request.response_envelope
         restrictions = envelope.origin.restrictions
-        if (runtime := get_background_runtime(self.deps.runtime_paths)) is not None:
+        runtime = None if request.workflow_control_follow_up else get_background_runtime(self.deps.runtime_paths)
+        if runtime is not None:
             # Even jobs that cannot wake a follow-up may still be collected or send an update to it.
             updates = await runtime.active_parent_update_jobs(key)
             ended = await runtime.ended_jobs(key)
@@ -1180,8 +1181,7 @@ class ResponseRunner:
             if workflow_control is None
             else "[RUNTIME UPDATE, NOT A USER MESSAGE] " + workflow_control + " "
             "Briefly report this decision in the conversation without treating it as a final workflow report. "
-            "Do not repeat the control or wait for the workflow. If other background jobs have ended, you may "
-            "collect their results as usual."
+            "Do not repeat the control or wait for the workflow. Leave other job results for their own follow-up."
         )
         requester_entity_name = entity_identity_registry(
             self.deps.runtime.config,

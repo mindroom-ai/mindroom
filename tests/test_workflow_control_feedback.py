@@ -77,8 +77,8 @@ def _seed_decision(store: WorkflowRunStore, key: ConversationKey) -> tuple[Workf
     return run, proposal
 
 
-async def _park_goal_at_wake_limit(bot: AgentBot, key: ConversationKey) -> None:
-    bot.config.defaults.max_automatic_wakes = 0
+async def _park_goal(bot: AgentBot, key: ConversationKey, *, max_wakes: int) -> None:
+    bot.config.defaults.max_automatic_wakes = max_wakes
     goals = bot.orchestrator.event_journal_store().goals
     goal = await goals.start(
         key.room_id,
@@ -147,7 +147,7 @@ async def test_control_follow_up_handoff_survives_interruption_and_runs_without_
     finally:
         store.close()
 
-    await _park_goal_at_wake_limit(bot, key)
+    await _park_goal(bot, key, max_wakes=0)
     prompts: list[str] = []
 
     async def stream(ctx: ResponseTurnContext, *_args: object, **_kwargs: object) -> AsyncIterator[str]:
@@ -225,14 +225,14 @@ async def test_control_follow_up_does_not_answer_after_revocation_or_stop(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("waiting_goal", [False, True])
-async def test_control_and_terminal_work_share_one_turn_when_control_runs_first(
+@pytest.mark.parametrize("max_wakes", [0, 1], ids=["exhausted", "available"])
+async def test_control_report_leaves_the_ordinary_job_wake_for_a_waiting_goal(  # noqa: PLR0915 - Follow both sources into the same conversation.
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     *,
-    waiting_goal: bool,
+    max_wakes: int,
 ) -> None:
-    """A control turn can collect an ended job; the ordinary follow-up then has nothing to report."""
+    """A racing report delivers its decision but never consumes another wake's work or budget."""
     bot = _bot(tmp_path)
     bot.config.agents["general"].tools = ["workflow"]
     await bot._take_over_replies()
@@ -253,31 +253,53 @@ async def test_control_and_terminal_work_share_one_turn_when_control_runs_first(
             user_id=key.requester_id,
         )
         await _ended(jobs, "work", BackgroundOutcome("completed", "ordinary job report"), owner=owner)
-        ordinary_id = next_follow_up_id(key, await jobs.ended_jobs(key))
+        ended = await jobs.ended_jobs(key)
+        ordinary_id = next_follow_up_id(key, ended)
         await bot.admit_job_follow_up(key, ordinary_id)
         ordinary = await principal.load_event(ordinary_id)
         assert ordinary is not None
-        if waiting_goal:
-            await _park_goal_at_wake_limit(bot, key)
+        await _park_goal(bot, key, max_wakes=max_wakes)
         model = ScriptedModel(
             [
+                calls(
+                    tool_call("job", "report-collect", action="collect"),
+                    tool_call("job", "report-wait", action="wait", job_id=ended[0].job_id, wait_timeout=0),
+                ),
+                answer("The proposal was rejected."),
                 calls(tool_call("job", "collect-ended", action="collect")),
-                answer("The proposal was rejected and the other job finished."),
+                calls(tool_call("complete_goal", "finish", status="achieved")),
+                answer("The other job finished, completing the goal."),
             ],
         )
         install_model_providers(monkeypatch, {"default": model})
+        goals = bot.orchestrator.event_journal_store().goals
         with patch_response_runner_module(typing_indicator=_noop_typing):
             await runner._run_job_follow_up(decision)
-            first, collected = model.requests
+            first, report_end = model.requests
             assert any("amendment" in msg.get_content_string() for msg in first.messages)
-            tool_output = [
-                msg.get_content_string() for msg in collected.messages if msg.tool_call_id == "collect-ended"
-            ]
-            assert any("ordinary job report" in text for text in tool_output), tool_output
-            assert await jobs.ended_jobs(key) == ()
+            assert all("ordinary job report" not in msg.get_content_string() for msg in report_end.messages)
+            assert [job.job_id for job in await jobs.ended_jobs(key)] == [ended[0].job_id]
+            waiting = await goals.get(key.room_id, key.thread_id)
+            assert waiting is not None
+            assert (waiting.status, waiting.auto_wake_count, waiting.bound_reply_id) == ("waiting", 0, "start")
             await runner._run_job_follow_up(ordinary)
-        assert len(model.requests) == 2
-        assert await principal.replies.for_sources((ordinary_id,)) is None
+        goal = await goals.get(key.room_id, key.thread_id)
+        reply = await principal.replies.for_sources((ordinary_id,))
+        assert goal is not None
+        assert reply is not None
+        if max_wakes:
+            _, _, wake, collected, _ = model.requests
+            assert "complete_goal" in {tool.name for tool in wake.tools}
+            assert any(
+                msg.tool_call_id == "collect-ended" and "ordinary job report" in msg.get_content_string()
+                for msg in collected.messages
+            )
+            assert (goal.status, goal.auto_wake_count, goal.bound_reply_id) == ("completed", 1, reply.reply_id)
+            assert await jobs.ended_jobs(key) == ()
+        else:
+            assert len(model.requests) == 2
+            assert (goal.status, goal.reason, goal.auto_wake_count) == ("paused", "wake_limit", 0)
+            assert [job.job_id for job in await jobs.ended_jobs(key)] == [ended[0].job_id]
         assert not await principal.pending()
     finally:
         runtime.engine.store.close()

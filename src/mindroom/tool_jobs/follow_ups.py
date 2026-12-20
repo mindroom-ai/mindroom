@@ -12,7 +12,12 @@ from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.hooks.context import MessageEnvelope
 from mindroom.message_target import MessageTarget
 from mindroom.tool_jobs.conversation_key import ConversationKey
-from mindroom.tool_jobs.runtime import FOLLOW_UP_ID_PREFIX, job_turn_restrictions, parent_channel
+from mindroom.tool_jobs.runtime import (
+    FOLLOW_UP_ID_PREFIX,
+    WORKFLOW_CONTROL_FOLLOW_UP_ID_PREFIX,
+    job_turn_restrictions,
+    parent_channel,
+)
 from mindroom.turn_origin import SenderKind, TurnIntent, TurnOrigin, TurnTrust
 from mindroom.turn_restrictions import UNATTENDED_TURN_RESTRICTIONS, TurnRestrictions
 
@@ -71,7 +76,7 @@ def next_follow_up_id(key: ConversationKey, jobs: Sequence[BackgroundJob]) -> st
 def workflow_control_follow_up_id(run_id: str, op_id: str) -> str:
     """Name the one reply source for a live control, regardless of when its handoff is retried."""
     digest = hashlib.sha256(f"{run_id}\n{op_id}".encode()).hexdigest()
-    return f"{FOLLOW_UP_ID_PREFIX}workflow-control:{digest}:1"
+    return f"{WORKFLOW_CONTROL_FOLLOW_UP_ID_PREFIX}{digest}:1"
 
 
 def next_blocker_follow_up_id(key: ConversationKey, jobs: Sequence[BackgroundJob]) -> str:

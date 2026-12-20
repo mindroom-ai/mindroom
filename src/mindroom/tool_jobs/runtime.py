@@ -91,6 +91,7 @@ __all__ = [
     "PRE_EXECUTION_APPROVAL_KEY",
     "SOURCE_TURN_FIELDS",
     "SOURCE_TURN_KEY",
+    "WORKFLOW_CONTROL_FOLLOW_UP_ID_PREFIX",
     "AcknowledgeWait",
     "BackgroundJob",
     "BackgroundOutcome",
@@ -166,6 +167,7 @@ SOURCE_TURN_KEY = "source_turn"
 # A distinct key makes the hook_source in a normalized source_turn provenance only.
 JOB_TURN_RESTRICTIONS_KEY = "job_turn_restrictions"
 FOLLOW_UP_ID_PREFIX = "job-follow-up:"
+WORKFLOW_CONTROL_FOLLOW_UP_ID_PREFIX = f"{FOLLOW_UP_ID_PREFIX}workflow-control:"
 _LEGACY_WATCH_HOOK_SOURCE_KEY = "watch_hook_source"
 _JOB_POLICY_KEYS = {JOB_TURN_RESTRICTIONS_KEY, _LEGACY_WATCH_HOOK_SOURCE_KEY}
 _SOURCE_TURN_TEXT = ("automation_origin", "hook_source", "correlation_id", "turn_id")
@@ -374,13 +376,15 @@ def _canonical_job_adapter(
 
 
 def job_visible_to_current_follow_up(job: BackgroundJob) -> bool:
-    """Leave newly discovered, stricter jobs unread until a turn includes their restrictions."""
+    """Leave jobs owed to other turns, or with stricter restrictions, unread."""
     context = get_tool_runtime_context()
-    return (
-        context is None
-        or context.membership_turn_id is None
-        or not context.membership_turn_id.startswith(FOLLOW_UP_ID_PREFIX)
-        or job_turn_restrictions(job).is_subsumed_by(context.turn_restrictions)
+    if context is None or (source := context.membership_turn_id) is None:
+        return True
+    # A control report is not the ordinary job wake and must not consume its results or child updates.
+    if source.startswith(WORKFLOW_CONTROL_FOLLOW_UP_ID_PREFIX) and job.source_event_id != source:
+        return False
+    return not source.startswith(FOLLOW_UP_ID_PREFIX) or job_turn_restrictions(job).is_subsumed_by(
+        context.turn_restrictions,
     )
 
 
