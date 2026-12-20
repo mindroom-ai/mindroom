@@ -277,6 +277,7 @@ workers:
 #### Worker settings
 
 `MINDROOM_KUBERNETES_WORKER_ENVIRONMENTS_JSON` is a primary-only JSON object, empty by default, mapping aliases to `{"image": "repository@sha256:…", "description": "Public software description"}`.
+With Helm, set this catalog on the primary via `env.extra`, not `workers.kubernetes.extraEnv`.
 An alias must match `[a-z][a-z0-9-]{0,31}`: a lowercase letter followed by up to 31 lowercase letters, digits, or hyphens.
 Use an image that runs the deployment's compatible MindRoom runner, pinned by digest, with the extra software already installed.
 A selected image runs only in empty isolated named workers, without the agent's workspace mounts or credentials.
