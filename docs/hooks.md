@@ -415,6 +415,8 @@ A room replacement or loss, an observed sync gap, or a state update that is not 
 A missing, invalid, or failing proof refuses the body without logging its error details.
 This is not an atomic snapshot of Matrix and plugin state: a change that has not been observed locally or occurs after the transport has taken the body cannot recall it.
 `IsolatedCompletionError` is the payload-free refusal or failure, and cancellation still propagates as `asyncio.CancelledError`.
+`complete()` returns text only when the provider confirms a normal end, never for output-limited answers or a missing finish reason.
+Reported usage for refused completions still counts toward the requester's budget.
 `AfterResponseContext.authored_turn: AuthoredTurn | None` identifies the same turn after verified delivery.
 Use the [reply revision ID](#message-objects) to bind a result to the completed answer without treating a later edit of the same Matrix reply as that answer.
 For an answer split across Matrix events, the revision identifies and proves only its primary event, not any continuation.

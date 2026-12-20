@@ -449,13 +449,16 @@ async def test_unproven_turns_cannot_offer_a_fixed_reply(
         assert delivered == ["Normal answer"]
 
 
-def _chat_stream(model: str) -> str:
+def _chat_stream(model: str, finish_reason: str | None = "stop") -> str:
+    choice: dict[str, object] = {"index": 0, "delta": {"content": "Isolated answer"}}
+    if finish_reason is not None:
+        choice["finish_reason"] = finish_reason
     chunk = {
         "id": "completion",
         "object": "chat.completion.chunk",
         "model": model,
         "created": 1,
-        "choices": [{"index": 0, "delta": {"content": "Isolated answer"}, "finish_reason": "stop"}],
+        "choices": [choice],
         "usage": {"prompt_tokens": 11, "completion_tokens": 2, "total_tokens": 13},
     }
     return f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n"
@@ -484,6 +487,8 @@ def _chat_stream(model: str) -> str:
         "predicate_awaitable",
         "predicate_cancel",
         "budget",
+        "length",
+        "no_finish_reason",
     ],
 )
 async def test_isolated_completion_wire(  # noqa: C901, PLR0915 - one wire flow, including dispatch-time races
@@ -498,6 +503,7 @@ async def test_isolated_completion_wire(  # noqa: C901, PLR0915 - one wire flow,
     received: list[dict[str, object]] = []
     active_hook: asyncio.Task[object] | None = None
     cancelled = False
+    budgeted = case in {"budget", "length", "no_finish_reason"}
 
     async def wire(req: web.Request) -> web.Response:
         received.append(await req.json())
@@ -508,7 +514,8 @@ async def test_isolated_completion_wire(  # noqa: C901, PLR0915 - one wire flow,
             return web.json_response({"error": {"message": sentinel}}, status=503)
         if case == "redirect":
             return web.Response(status=307, headers={"Location": "/v1/other"})
-        return web.Response(text=_chat_stream("fixture"), content_type="text/event-stream")
+        finish = {"length": "length", "no_finish_reason": None}.get(case, "stop")
+        return web.Response(text=_chat_stream("fixture", finish), content_type="text/event-stream")
 
     app = web.Application()
     app.router.add_post("/{tail:.*}", wire)
@@ -585,21 +592,20 @@ async def test_isolated_completion_wire(  # noqa: C901, PLR0915 - one wire flow,
         if case in {"plugin_revoked", "plugin_error"}:
             assert (check := await authorize()) is not None
             assert check() is True
-        try:
-            completion = await ctx.turn.complete(
-                sentinel,
-                route=route,
-                authorize=authorize,
-                instructions=("Translate this text",),
-            )
-            successes.append(completion)
-            if case == "budget":
-                successes.append(await ctx.turn.complete(sentinel, route=route, authorize=authorize))
-        except IsolatedCompletionError as error:
-            refused.append(error)
-        except asyncio.CancelledError:
-            cancelled = True
-            raise
+        for _ in range(2 if budgeted else 1):
+            try:
+                completion = await ctx.turn.complete(
+                    sentinel,
+                    route=route,
+                    authorize=authorize,
+                    instructions=("Translate this text",),
+                )
+                successes.append(completion)
+            except IsolatedCompletionError as error:
+                refused.append(error)
+            except asyncio.CancelledError:
+                cancelled = True
+                raise
         return AuthoredReply("Public acknowledgement")
 
     bot.orchestrator.hook_registry_state.registry = HookRegistry.from_plugins([_hook_plugin("aid", [authored])])
@@ -612,7 +618,7 @@ async def test_isolated_completion_wire(  # noqa: C901, PLR0915 - one wire flow,
             fallbacks=["fallback"],
         )
         config.models["fallback"] = ModelConfig(provider="llama_cpp", id="other", extra_kwargs={"base_url": endpoint})
-        if case == "budget":
+        if budgeted:
             config.models["default"].pricing = ModelPricing(input=10, output=10)
             config.budgets = BudgetsConfig(fallback_model="fallback", monthly_limit_usd=0.0001)
             await bot.orchestrator.budgets._scan(requested=True)
@@ -625,9 +631,10 @@ async def test_isolated_completion_wire(  # noqa: C901, PLR0915 - one wire flow,
     assert successes == (["Isolated answer"] if case in {"success", "budget"} else [])
     cancelled_cases = {"cancel", "plugin_cancel", "predicate_cancel"}
     assert cancelled is (case in cancelled_cases)
-    assert len(refused) == (case != "success" and case not in cancelled_cases)
+    expected_refusals = int(case != "success" and case not in cancelled_cases)
+    assert len(refused) == expected_refusals + (case in {"length", "no_finish_reason"})
     assert all(error.__context__ is None and sentinel not in str(error) for error in refused)
-    if case in {"success", "redirect", "error", "cancel", "budget"}:
+    if budgeted or case in {"success", "redirect", "error", "cancel"}:
         [body] = received
         assert body["model"] == "fixture"
         assert "tools" not in body
@@ -639,7 +646,7 @@ async def test_isolated_completion_wire(  # noqa: C901, PLR0915 - one wire flow,
     else:
         assert received == []
     assert model.requests == []
-    if case == "success":
+    if budgeted or case == "success":
         usage = collect_admin_usage(config=config, runtime_paths=runner.deps.runtime_paths, include_requests=True)
         assert usage.totals.total_tokens == 13
         assert usage.session_count == 0

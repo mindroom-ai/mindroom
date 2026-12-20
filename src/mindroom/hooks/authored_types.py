@@ -86,7 +86,7 @@ class AuthoredTurn:
         authorize: Callable[[], Awaitable[Callable[[], bool] | None]],
         instructions: Sequence[str] = (),
     ) -> str:
-        """Send once with a live synchronous proof from each call to the idempotent authorizer."""
+        """Send once with live proof and return text only after the provider confirms a normal end."""
         if not self._active():
             msg = "The isolated completion capability is not active."
             raise IsolatedCompletionError(msg)

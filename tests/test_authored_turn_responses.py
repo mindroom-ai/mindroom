@@ -251,6 +251,7 @@ async def test_fixed_reply_drops_observed_invite_during_final_check(tmp_path: Pa
     ("barrier", "mutation"),
     [
         pytest.param(None, None, id="None"),
+        pytest.param(None, "output_limit", id="output_limit"),
         pytest.param("authorize", "edit", id="edit"),
         pytest.param("authorize", "requester", id="requester"),
         pytest.param("source", "consent", id="source"),
@@ -366,10 +367,12 @@ async def test_isolated_after_response_wire_is_stateless(  # noqa: C901, PLR0912
         finally:
             wire_finished.set()
         if api == "chat_completions":
-            return web.Response(text=_chat_stream("fixture"), content_type="text/event-stream")
+            finish = "length" if mutation == "output_limit" else "stop"
+            return web.Response(text=_chat_stream("fixture", finish), content_type="text/event-stream")
+        status = "incomplete" if mutation == "output_limit" else "completed"
         response = {
             "id": "fixture-response",
-            "status": "completed",
+            "status": status,
             "model": "fixture",
             "usage": {"input_tokens": 11, "output_tokens": 2, "total_tokens": 13},
             "output": [
@@ -383,7 +386,9 @@ async def test_isolated_after_response_wire_is_stateless(  # noqa: C901, PLR0912
                 },
             ],
         }
-        frame = json.dumps({"type": "response.completed", "response": response})
+        if status == "incomplete":
+            response["incomplete_details"] = {"reason": "max_output_tokens"}
+        frame = json.dumps({"type": f"response.{status}", "response": response})
         delta = json.dumps({"type": "response.output_text.delta", "delta": "Translated answer"})
         return web.Response(text=f"data: {delta}\n\ndata: {frame}\n\n", content_type="text/event-stream")
 
@@ -438,7 +443,7 @@ async def test_isolated_after_response_wire_is_stateless(  # noqa: C901, PLR0912
         with _live_request(request), patch_response_runner_module(typing_indicator=_noop_typing):
             async with asyncio.timeout(10), asyncio.TaskGroup() as tasks:
                 turn = tasks.create_task(runner.generate_response(request))
-                if mutation is not None:
+                if barrier is not None:
                     await paused.wait()
                     if expect_headers:
                         await wire_started.wait()
@@ -486,7 +491,7 @@ async def test_isolated_after_response_wire_is_stateless(  # noqa: C901, PLR0912
                         await wire_finished.wait()
 
     assert cancelled is (mutation == "cancel")
-    if mutation not in (None, "other_room_invite"):
+    if barrier is not None and mutation != "other_room_invite":
         assert received == b""
         assert wire_started.is_set() is expect_headers
         assert completions == []
@@ -494,13 +499,14 @@ async def test_isolated_after_response_wire_is_stateless(  # noqa: C901, PLR0912
         assert authorizations == (2 if expect_headers else 1)
         return
     assert authorizations == 2
-    assert not refused
+    assert len(refused) == (mutation == "output_limit")
     body = json.loads(received)
     assert body.get("store") is (False if api == "responses" else None)
     assert "tools" not in body
     assert "previous_response_id" not in body
     assert "Public answer" in json.dumps(body["input" if api == "responses" else "messages"])
-    assert completions == (["Translated answer"] if api == "responses" else ["Isolated answer"])
+    expected = "Translated answer" if api == "responses" else "Isolated answer"
+    assert completions == ([] if mutation == "output_limit" else [expected])
     usage = collect_admin_usage(config=config, runtime_paths=paths, include_requests=True)
     assert usage.totals.total_tokens == 13
     assert usage.session_count == 0

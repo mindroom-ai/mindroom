@@ -305,7 +305,7 @@ class _Access:
                             on_failed_usage=usage.append,
                         )
                         usage.append(result.usage)
-                if result.stop_reason in (None, "end", "output_limit") and await self.source_current():
+                if result.stop_reason == "end" and await self.source_current():
                     return result.content
         except Exception:  # noqa: S110 - do not log or retain a provider exception
             # The SDK can retain headers, response bodies, and request frames on the original exception.
