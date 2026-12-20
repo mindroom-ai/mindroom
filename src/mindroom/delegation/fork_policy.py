@@ -24,12 +24,15 @@ class SessionForkError(ValueError):
 
 
 def _model_routes(child: DelegationChild, config: Config) -> dict[str, object]:
-    # Monthly spend can change between turns. Bind both configured chains, not the current spend decision.
+    # Monthly spend can change between turns. Bind the possible routes, not the current spend decision.
     roots = [child.requested_model_name]
     if config.budgets is not None:
         roots.append(config.budgets.fallback_model)
+    # Manual compaction can use the configured model even when automatic compaction is disabled.
+    if (summary := config.resolve_scope(child.child_agent_name).history_settings.compaction_config.model) is not None:
+        roots.append(summary)
     routes: dict[str, object] = {}
-    for root in roots:
+    for root in dict.fromkeys(roots):
         refs = [root, *config.fallback_references(root)] if root in config.models else [root]
         routes[root] = [
             (ref, model.model_dump(mode="json") if (model := config.models.get(ref)) is not None else None)

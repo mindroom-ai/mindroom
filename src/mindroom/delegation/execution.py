@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -66,6 +66,7 @@ from mindroom.delegation.storage import freeze_delegation_storage
 from mindroom.delegation.targets import DelegationTarget, resolve_delegation_target
 from mindroom.delegation.workers import validate_sandbox_target
 from mindroom.failure_text import failure_text
+from mindroom.history.summarizer import summary_config_guard
 from mindroom.knowledge.utils import resolve_agent_knowledge_access_async
 from mindroom.llm.events import RunFinished, ToolCompleted, ToolStarted
 from mindroom.llm.runs import (
@@ -333,13 +334,21 @@ async def _run_child(
         resume=not fresh,
         steering=steering,
     ) as observation:
+
+        def check_config(candidate: Config) -> None:
+            require_fork_policy(fork_policy_digest, fork_policy(child, candidate))
+
         # Both new work and approved resumes cross this boundary; receipt-only recovery does not.
         if fork_policy_digest is not None:
-            require_fork_policy(fork_policy_digest, fork_policy(child, config))
+            check_config(config)
             live = live_delegation_config(config)
             if live is not config:
-                require_fork_policy(fork_policy_digest, fork_policy(child, live))
-        with approval_receipt_call_ids(partial(child_call_id, child.delegation_id)):
+                check_config(live)
+        # Compaction can select a new config snapshot between provider requests in the same turn.
+        guard = (
+            summary_config_guard(child.session_id, check_config) if fork_policy_digest is not None else nullcontext()
+        )
+        with guard, approval_receipt_call_ids(partial(child_call_id, child.delegation_id)):
             response = await _execute_child(
                 child,
                 observation=observation,

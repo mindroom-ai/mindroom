@@ -5794,6 +5794,7 @@ depends_on = [
     "mindroom.history.types",
 ]
 visibility = [
+    "mindroom.delegation.execution",
     "mindroom.history.idle_compaction",
     "mindroom.history.compaction",
     "mindroom.history.mid_turn_compaction",
@@ -14614,6 +14615,7 @@ visibility = [
 [[modules]]
 path = "mindroom.delegation.execution"
 depends_on = [
+    "mindroom.history.summarizer",
     "mindroom.approval.placement",
     "mindroom.agent_loop",
     "mindroom.delegation.audit",

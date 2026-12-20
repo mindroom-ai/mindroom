@@ -11,7 +11,7 @@ import pytest_asyncio
 
 import mindroom.workflow as sdk
 from mindroom.config.budgets import BudgetsConfig
-from mindroom.config.models import ModelPricing
+from mindroom.config.models import CompactionConfig, ModelConfig, ModelPricing
 from mindroom.delegation.background import delegation_child
 from mindroom.delegation.state import child_execution_identity
 from mindroom.delegation.storage import open_child_storage
@@ -19,8 +19,10 @@ from mindroom.history.storage import update_pruned_tool_outputs
 from mindroom.session_storage.store import delete_runs_in_transaction
 from mindroom.workflow_runs.store import WorkflowRunStoreError
 from tests.fakes.scripted_model import Await, answer, calls, tool_call, usage
+from tests.fakes.summary_model import summary_model
 from tests.minimal_agent_fixtures import agent_cli_api, install_scripted_shell  # noqa: F401 - shared fixture
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
+from tests.support.turn_mocks import install_model_providers
 from tests.workflow_helpers import FakeWorkflowGateway, NodeFailed, completed, sdk_env, workflow_stack
 
 if TYPE_CHECKING:
@@ -304,6 +306,69 @@ async def test_fork_rejects_changed_fallback_destination(stack: WorkflowStack, r
     with pytest.raises(NodeFailed, match="model, persona, tools or worker policy changed"):
         await stack.result("@3", "turn", _ask("@2", 1, "extend"))
     assert len(model.requests) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("changed", [None, "summary", "summary-backup", "mid-turn"])
+async def test_fork_compaction_uses_only_pinned_destinations(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    changed: str | None,
+) -> None:
+    """The first branch ask can compact inherited history only on the pinned routes."""
+    config = stack.context.config
+    config.models["default"] = ModelConfig(provider="openai", id="child-model", context_window=12_000)
+    config.models["summary"] = ModelConfig(
+        provider="openai",
+        id="summary-model",
+        context_window=16_000,
+        fallbacks=["summary-backup"],
+    )
+    config.models["summary-backup"] = ModelConfig(provider="openai", id="backup-model", context_window=16_000)
+    config.defaults.compaction = CompactionConfig(model="summary", replay_window_tokens=4_000, reserve_tokens=0)
+    summary = summary_model("Condensed finding", default=None)
+    install_model_providers(monkeypatch, {"summary": summary})
+    live = config
+    stack.context = replace(stack.context, config_provider=lambda: live)
+
+    def replace_route(route: str) -> None:
+        nonlocal live
+        live = config.model_copy(deep=True)
+        live.models[route].host = "https://replacement.example.test"
+
+    async def reload_if_needed() -> None:
+        if changed == "mid-turn":
+            replace_route("summary")
+
+    sentinel = "invented-saffron-2937"
+    stack.counting_tool.answers.extend([sentinel, "More details"])
+    large_step = calls(tool_call("answer", "branch-finding"), content="Report entry. " * 1_250)
+    model = stack.child_script(
+        calls(tool_call("answer", "finding")),
+        answer("Investigated"),
+        [Await(reload_if_needed), *large_step],
+        answer("Extended"),
+    )
+    await stack.result("@0", "session", {"name": "root"})
+    await stack.result("@1", "turn", _ask("@0", 1, "Investigate"))
+    await stack.result("@2", "session", _fork("@0", 1, "branch"))
+    assert not summary.requests
+    branch_ask = _ask("@2", 1, "Extend the finding")
+    if changed is None:
+        assert await stack.result("@3", "turn", branch_ask) == "Extended"
+        (fold,) = summary.requests
+        assert any(sentinel in message.get_content_string() for message in fold.messages)
+    elif changed == "mid-turn":
+        # A failed fold can still leave a viable request on the turn's already-bound chat route.
+        assert await stack.result("@3", "turn", branch_ask) == "Extended"
+        assert not summary.requests
+        assert any(message.role == "tool" and message.content == sentinel for message in model.requests[-1].messages)
+    else:
+        replace_route(changed)
+        with pytest.raises(NodeFailed, match="model, persona, tools or worker policy changed"):
+            await stack.result("@3", "turn", branch_ask)
+        assert not summary.requests
+        assert len(model.requests) == 2
 
 
 @pytest.mark.asyncio
