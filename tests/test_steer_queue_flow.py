@@ -8,6 +8,7 @@ once the reply ends. Both replies answer in one room conversation, so one stored
 from __future__ import annotations
 
 import asyncio
+import time
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, ClassVar
 from unittest.mock import AsyncMock
@@ -36,6 +37,7 @@ from mindroom.mid_turn import MidTurnMode
 from mindroom.owner_run_options import restore_owner_run
 from mindroom.prompts import QUEUED_MESSAGE_NOTICE_TEXT
 from mindroom.response_payload_preparation import _STEER_CONTINUATION_LINE, _steered_follow_up_prompt
+from mindroom.run_metadata_keys import GRAPH_MEMORY_INPUT_KEY, MATRIX_SOURCE_EVENT_IDS_METADATA_KEY
 from mindroom.teams.presentation import NO_TEAM_RESPONSE
 from mindroom.tool_jobs.conversation_key import ConversationKey
 from mindroom.tool_jobs.follow_ups import follow_up_envelope
@@ -50,12 +52,15 @@ from tests.streaming_metadata_helpers import ai_run
 from tests.support.approvals import handle_card_response_for_test
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.support.turn_deps import unwrap_extracted_collaborator
-from tests.support.turn_inputs import message_origin
+from tests.support.turn_inputs import drain_coalescing, message_origin
 from tests.support.turn_mocks import install_model_providers, make_visible_message
+from tests.test_graph_memory_turns import _enable_matrix_graph, _text, _turn_worker
+from tests.test_knowledge_graph_ingestion import _FakeStore, _pass
 from tests.test_reply_endings_characterization import (
     _REQUESTER,
     _ROOM,
     _SOURCE,
+    _dispatch_room_message,
     _new_bot,
     _require_echo_approval,
     _respond_auto_approved,
@@ -783,6 +788,43 @@ async def test_hidden_tool_only_steer_has_no_failed_or_stuck_placeholder(
     assert turn.homeserver.bodies[-1] == "Carried on."
     assert _last_edit(turn, new_reply.event_id)[STREAM_STATUS_KEY] == "completed"
     await _assert_settled(turn, _STEER)
+
+
+async def test_graph_does_not_learn_the_input_a_reply_yielded_to_steer(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tools: type[_Tools],
+) -> None:
+    """A run saved as completed for tool replay is not a completed answer for Graph ingestion."""
+    turn = await _flow(
+        tmp_path,
+        monkeypatch,
+        scripts={"default": [calls(tool_call("echo", "check", text="hi")), answer("Carried on."), answer("Noted.")]},
+    )
+    _enable_matrix_graph(turn)
+    notices = _queue_while_tool_runs(turn, tools, mode=MidTurnMode.STEER)
+    text = "I work at Orchard"
+    request = replace(
+        _first_request(),
+        prompt=text,
+        original_human_prompts=((_SOURCE, text),),
+        matrix_run_metadata={MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: [_SOURCE]},
+    )
+    await turn.runner.generate_response(request)
+    [notice] = notices
+    assert notice.stopped_reply
+    [yielded] = turn.agent_runs()
+    assert yielded.status is RunStatus.completed
+    assert GRAPH_MEMORY_INPUT_KEY in (yielded.metadata or {})
+    await _dispatch(turn, notice)
+    assert turn.homeserver.bodies[-1] == "Carried on."
+    control = "$eligible"
+    await _dispatch_room_message(turn, control, 3, _text(turn, "I mentor at Atlas"))
+    await drain_coalescing(turn.bot)
+    assert turn.homeserver.bodies[-1] == "Noted."
+    store = _FakeStore()
+    assert await _pass(_turn_worker(turn, store), turn.bot.config, now=time.time() + 5)
+    assert [episode.name for _, episode, _ in store.episodes] == [f"memory_human {control}"]
 
 
 async def test_hidden_tool_only_steer_whose_progress_edits_failed_still_removes_its_placeholder(

@@ -156,6 +156,8 @@ class CompletedApprovalRun:
     response_text: str
     metadata_content: dict[str, Any]
     login_fallback: FallbackLoginNotice | None = None
+    completed_run_id: str | None = None
+    memory_input: object = None
 
 
 def apply_exact_approval_decisions(

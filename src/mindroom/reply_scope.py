@@ -326,6 +326,13 @@ class _SpanToolCalls:
     runtime: ReplyRuntime
     preview_limits: ToolTracePreviewLimits
 
+    async def memory_write_proposed(self) -> None:
+        handle = current_span()
+        if handle is None:
+            return
+        if not await self.runtime.store.replies.veto_memory_proposal(handle.reply_id, handle.span_id):
+            raise asyncio.CancelledError
+
     async def started(self, tool_name: str, args: Mapping[str, object]) -> str | None:
         handle = current_span()
         if handle is None:
@@ -657,6 +664,7 @@ class ReplyRuntime:
         driving_edit_id: str | None = None,
         existing_event_id: str | None = None,
         interactive_span_id: str | None = None,
+        memory_claim: tuple[str, frozenset[str]] | None = None,
     ) -> SpanHandle | ClaimRefused:
         """Claim the reply one span answers, its rows named by its sources, or say why no span opened."""
         empty = Presentation(
@@ -676,7 +684,7 @@ class ReplyRuntime:
         candidates = (request.span_id,) if interactive_span_id is None else (request.span_id, interactive_span_id)
         with self._expecting(candidates):
             applied = await self.committed(
-                await self.store.replies.claim(request, existing_event_id=existing_event_id),
+                await self.store.replies.claim(request, existing_event_id=existing_event_id, memory_claim=memory_claim),
             )
         return await self._opened(
             applied.transition,

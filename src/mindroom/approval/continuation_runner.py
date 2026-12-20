@@ -1085,6 +1085,8 @@ class ApprovalContinuationRunner:
                     progress=progress,
                     empty_reply_text=model_call_limit_notice(recorder, quiet=request.allows_no_report),
                     run_succeeded=True,
+                    completed_run_id=result.completed_run_id,
+                    memory_input=result.memory_input,
                 ),
             )
             return replace(outcome, login_fallback=result.login_fallback), current

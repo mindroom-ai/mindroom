@@ -31,6 +31,7 @@ from mindroom.knowledge_graph.store import (
     knowledge_graph_failure,
     record_knowledge_graph_failure,
 )
+from mindroom.llm.message_meta import MessageMeta, ModelProvenance
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
 from mindroom.prompt_message_tags import render_msg_tag
@@ -153,7 +154,12 @@ def _run(
         },
         messages=[
             Message(role="user", content=f"question {run_id}", created_at=created_at),
-            Message(role="assistant", content=f"answer {run_id}", created_at=created_at),
+            Message(
+                role="assistant",
+                content=f"answer {run_id}",
+                created_at=created_at,
+                meta=MessageMeta(model=ModelProvenance("test-model", "Synthetic")),
+            ),
         ],
     )
 

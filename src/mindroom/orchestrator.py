@@ -537,6 +537,7 @@ class _MultiAgentOrchestrator:
             runtime_paths=self.runtime_paths,
             config_provider=lambda: self.config,
             redacted_event_ids=self.redacted_event_ids,
+            memory_answers=self._graph_memory_answers,
         )
         self._todo_poke_runtime = TodoPokeRuntimeCoordinator(
             runtime_paths=self.runtime_paths,
@@ -1215,6 +1216,7 @@ class _MultiAgentOrchestrator:
             msg = "Cannot publish configuration during shutdown."
             raise RuntimeError(msg)
         new_config = plan.new_config
+        self._knowledge_graph.bind_store(new_config)
         if staged is None:
             self.config = new_config
             # Equal plugin entries compose the hooks already live.
@@ -1374,6 +1376,17 @@ class _MultiAgentOrchestrator:
             return None
         return await bot.redacted_event_ids(room_id, event_ids)
 
+    async def _graph_memory_answers(
+        self,
+        entity_name: str,
+        room_id: str,
+        candidates: frozenset[tuple[str, str, str]],
+    ) -> tuple[set[tuple[str, str]], set[str]] | None:
+        bot = self.agent_bots.get(entity_name)
+        if bot is None or not bot.running or not bot.first_sync_complete:
+            return None
+        return await bot.journal_principal().replies.memory_answers(room_id, candidates)
+
     def _log_degraded_startup(self, failed_agents: list[str]) -> None:
         """Log degraded startup status for the bots that did not start."""
         if failed_agents:
@@ -1486,6 +1499,7 @@ class _MultiAgentOrchestrator:
             await self.initialize(sync_mcp=False)
             log_startup_phase_finished("initialize_runtime", phase_started)
 
+        self._knowledge_graph.bind_store(self.config)
         set_runtime_starting("Starting Matrix bot accounts")
         phase_started = log_startup_phase_started("start_bots")
         start_results = await (
@@ -2217,6 +2231,7 @@ async def _run_api_server(  # noqa: PLR0915
     runtime_paths = orchestrator.runtime_paths
     script_runtime = orchestrator.script_runtime
     api_server = _EmbeddedApiServerContext(host=host, port=port)
+    orchestrator._knowledge_graph.bind_store(orchestrator.config)
     embedded_runtime = orchestrator.embedded_runtime()
     api_main.bind_embedded_runtime(api_main.app, embedded_runtime)
     # The reader picks a running bot at each lookup, so restarts and reloads never need to withdraw it.

@@ -2,7 +2,7 @@
 
 Each call writes a markdown transcript incrementally. File-memory agents keep
 it in their workspace; other agents use the runtime call archive. When the
-call ends, recoverable context is stored through the configured memory backend.
+call ends, File, Mem0, and plugin memory backends also receive recoverable context.
 """
 
 from __future__ import annotations
@@ -289,7 +289,7 @@ class CallTranscript:
         room_state_events_querier: HookRoomStateEventsQuerier | None = None,
         room_state_snapshot_querier: HookRoomStateSnapshotQuerier | None = None,
     ) -> None:
-        """Flush remaining turns and store a memory reference, unless disabled or Mem0 extraction is refused."""
+        """Flush remaining turns and write a reference only for backends supporting automatic call writeback."""
         duration_minutes = max(1, round(self.elapsed_seconds() / 60))
         self._end_open_line()
         try:
@@ -305,7 +305,7 @@ class CallTranscript:
         if not self._spoken:
             return
         memory_backend = agent_memory_backend(config, self.agent_name)
-        if memory_backend == "none":
+        if memory_backend in {"none", "graph"}:
             return
         transcript_path = self.path.relative_to(self.reference_root).as_posix()
         summary = (

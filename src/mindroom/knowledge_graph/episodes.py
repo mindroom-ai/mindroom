@@ -1,9 +1,7 @@
-"""Turn stored runs into graph episodes.
+"""Turn stored runs into graph episodes with source-specific provenance.
 
-Episodes come only from what was said and what tools returned, never from text the model writes for the graph.
-Each episode has one kind, because Graphiti records provenance per episode: ``conversation`` holds what people and the
-agent said, each line labeled with its speaker's one name, and ``tool_results`` holds what the tools the model chose
-returned. Each episode carries the agents and people it knows, whose names the extraction instructions list.
+Graph memory learns only from original human input bound to the graph at first claim.
+Legacy graph episodes use conversation utterances and observed tool results as separate evidence.
 """
 
 from __future__ import annotations
@@ -20,14 +18,20 @@ from mindroom.automations.steps import AUTOMATION_HOOK_PREFIX, is_automation_hoo
 from mindroom.config.knowledge_graph import KNOWLEDGE_GRAPH_SOURCE_ID
 from mindroom.delegation.state import DELEGATION_FUNCTIONS
 from mindroom.history.conversation_text import is_draft_run, one_line, run_requester, utterances
+from mindroom.history.interrupted_replay import is_interrupted_replay_run
+from mindroom.history.run_checkpoint import is_recovered_run
 from mindroom.history.session_runs import DELEGATION_SESSION_PREFIX
 from mindroom.knowledge.search import KNOWLEDGE_SEARCH_TOOL_NAME
+from mindroom.knowledge_graph.scope import memory_claim_scope
 from mindroom.knowledge_graph.store import EpisodeInput, EpisodeKind
+from mindroom.llm.runs import RunRecord
 from mindroom.redaction import redact_sensitive_data, redact_sensitive_text
-from mindroom.run_metadata_keys import HOOK_SOURCE_RUN_METADATA_KEY
+from mindroom.run_metadata_keys import GRAPH_MEMORY_INPUT_KEY, HOOK_SOURCE_RUN_METADATA_KEY
+from mindroom.session_storage.codec import source_event_ids
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping, Sequence
+    from collections.abc import Set as AbstractSet
 
     from mindroom.config.knowledge_graph import KnowledgeGraphIngestConfig
     from mindroom.knowledge_graph.names import EntityNames, KnownEntity
@@ -41,6 +45,7 @@ __all__ = [
     "is_evidence",
     "newest_display_names",
     "render_episodes",
+    "render_human_episodes",
     "tool_arguments",
 ]
 
@@ -83,6 +88,15 @@ _PROSE_FUNCTIONS = (
     "job",
 )
 _MAX_LISTED_CALLS = 20
+# Skip only direct memory instructions; the extractor handles ambiguous prose.
+_MEMORY_COMMAND = re.compile(
+    r"(?:@\S+\s+)?(?:(?:can|could|would|will) you\s+)?(?:please[, ]+)?"
+    r"(?:remember\b|(?:don['\u2019]t\s+)?forget\b|(?:save|store)\s*:|"
+    r"(?:save|store|add|update|correct|delete|remove)\s+"
+    r"(?:(?:(?:a|the|this|that|my|your)\s+)?memor(?:y|ies)\b|"
+    r"(?:(?:this|that)\s+)?(?:in|to)\s+(?:(?:my|your)\s+)?memory\b))",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
@@ -93,6 +107,7 @@ class RenderedEpisode:
     # `(seq, lines)`: its newest run's place in the log and how many of its lines it covers, or RUN_DONE once all.
     progress: _Progress
     requester_id: str | None
+    memory_source: tuple[str, str, str] | None = None
 
 
 def _iter_arg_strings(value: object) -> Iterator[str]:
@@ -206,7 +221,8 @@ def render_episodes(
     def flush() -> None:
         if lines and newest is not None and progress is not None:
             known = names.known_entities(agent_name, speakers)
-            episode = _episode(episode_kind, lines, newest, settings, calls, known)
+            source_id = f"{newest.session_id} {newest.run_id}"
+            episode = _episode(episode_kind, source_id, lines, newest, settings, calls, known)
             rendered.append(RenderedEpisode(episode, progress, run_requester(newest)))
         lines.clear()
         calls.clear()
@@ -246,6 +262,67 @@ def render_episodes(
     return rendered
 
 
+def render_human_episodes(
+    completed: Sequence[LoggedRun],
+    *,
+    after: _Progress,
+    graph_name: str,
+    agent_name: str,
+    settings: KnowledgeGraphIngestConfig,
+    names: EntityNames,
+    display_names: Mapping[str, str],
+    bot_ids: AbstractSet[str],
+) -> list[RenderedEpisode]:
+    """Render authenticated originals as candidates; journal acknowledgement decides which can be learned."""
+    episodes: list[RenderedEpisode] = []
+    for seq, run in completed:
+        if not isinstance(run, RunRecord) or is_recovered_run(run) or is_interrupted_replay_run(run):
+            continue
+        requester = run_requester(run)
+        if requester is None or requester in bot_ids or run.session_id is None or is_draft_run(run):
+            continue
+        scope = memory_claim_scope(graph_name, run.session_id, requester)
+        proof = (run.metadata or {}).get(GRAPH_MEMORY_INPUT_KEY)
+        # A Steer can leave a completed run for tool replay without a terminal model answer.
+        if not isinstance(proof, dict) or proof.get("scope") != scope or run.terminal_answer() is None:
+            continue
+        sources = proof.get("sources")
+        if not isinstance(sources, list):
+            continue
+        answered = source_event_ids(run.metadata)
+        by = names.speaker(requester, display_names=display_names, own_agent=agent_name)
+        known = names.known_entities(agent_name, [by])
+        # Keep the original indices even when a source is skipped, so retries resume at the same place.
+        for index, source in enumerate(sources, 1):
+            if not isinstance(source, list) or len(source) != 2 or not all(isinstance(item, str) for item in source):
+                continue
+            event_id, text = source
+            if event_id not in answered or not event_id.startswith("$"):
+                continue
+            progress = (seq, index)
+            if progress <= after or not text.strip() or _MEMORY_COMMAND.match(text.lstrip()):
+                continue
+            episode = _episode(
+                "memory_human",
+                event_id,
+                [f"{by.name}: {one_line(_clean(text, settings.max_episode_chars))}"],
+                run,
+                settings,
+                (),
+                known,
+            )
+            # A source is one stable episode, independent of batches, run IDs and ingestion settings.
+            episodes.append(
+                RenderedEpisode(
+                    episode,
+                    progress,
+                    requester,
+                    (event_id, scope, run.run_id),
+                ),
+            )
+    return episodes
+
+
 def newest_display_names(turns: Sequence[LoggedRun]) -> dict[str, str]:
     """Return the newest display name each sender's messages outside draft turns carry, in log order."""
     return {
@@ -283,6 +360,7 @@ def _episode_items(
 
 def _episode(
     kind: EpisodeKind,
+    source_id: str,
     lines: list[str],
     last_run: AnyRunRecord,
     settings: KnowledgeGraphIngestConfig,
@@ -297,7 +375,7 @@ def _episode(
         description = f"{description}; calls: {listed}{more}"
     return EpisodeInput(
         kind=kind,
-        name=f"{kind} {last_run.session_id} {last_run.run_id}",
+        name=f"{kind} {source_id}",
         body="\n".join(lines)[: settings.max_episode_chars],
         source_description=description,
         reference_time=datetime.fromtimestamp(last_run.created_at, UTC),

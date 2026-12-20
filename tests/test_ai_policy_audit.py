@@ -189,6 +189,23 @@ def test_offline_plugin_team_does_not_invent_mem0_destinations() -> None:
     assert {"memory.embedder", "memory.llm", "memory.auto_flush.extractor.model"}.isdisjoint(sites)
 
 
+def test_offline_team_does_not_assign_graph_to_an_unexpanded_file_member() -> None:
+    """A file-backed personal agent need not exist yet for an offline audit to work."""
+    config = Config.model_validate(
+        {
+            "agents": {"writer": {"display_name": "Writer", "memory_backend": "file"}},
+            "personal_agents": {"pet": {"agent": {"display_name": "Pet", "memory_backend": "file"}}},
+            "teams": {"research": {"display_name": "R", "role": "Help", "agents": ["writer", "pet_a"]}},
+            "memory": {"backend": "graph"},
+            "models": {"default": {"provider": "openai", "id": "gpt-6-luna"}},
+            "knowledge_graph": {"model": "default"},
+        },
+        context={"allow_unexpanded_personal_agents": True},
+    )
+    assert not embedder_in_use(config)
+    assert {"memory.llm", "memory.auto_flush.extractor.model"}.isdisjoint(_primary_by_site(audit_ai_policy(config)))
+
+
 def test_audit_mixed_trust(mixed_trust: Config) -> None:
     """Inventory active sources, inherited references and transitive fallback trust without any SDK settings."""
     report = audit_ai_policy(mixed_trust)
@@ -1860,6 +1877,39 @@ def test_strict_audits_scoped_mem0_destinations_including_implicit_llm(
     }
     assert team_primary["teams.pair.memory.embedder"]["verdict"] == "ALLOW"
     assert "agents.local.memory.llm" not in team_primary
+
+
+def test_strict_audits_graph_destinations_under_each_agent_zone(tmp_path: Path) -> None:
+    """Global permission does not grant a graph-using agent access outside its own zone."""
+    source = {
+        "ai_policy": {"default": ["local", "remote"]},
+        "models": {
+            "default": {"provider": "ollama", "id": "local", "tags": ["local"]},
+            "extract": {"provider": "openai", "id": "extract", "tags": ["remote"]},
+        },
+        "agents": {
+            "local": {"display_name": "Local", "allow_ai_tags": ["local"]},
+            "research": {
+                "display_name": "Research",
+                "allow_ai_tags": ["local"],
+                "knowledge_graph": True,
+                "memory_backend": "none",
+            },
+            "open": {"display_name": "Open"},
+        },
+        "memory": {"backend": "graph", "embedder": {"provider": "ollama", "tags": ["remote"]}},
+        "knowledge_graph": {"model": "extract"},
+    }
+    report = _strict_report(_write_config(tmp_path, source), exit_code=1)
+    primary = _primary_by_site(report)
+    assert {site for site, row in primary.items() if row["verdict"] == "BLOCK"} == {
+        f"agents.{agent}.{site}"
+        for agent in ("local", "research")
+        for site in ("knowledge_graph.model", "memory.embedder")
+    }
+    for site in ("knowledge_graph.model", "memory.embedder"):
+        assert primary[site]["verdict"] == "ALLOW"
+        assert f"agents.open.{site}" not in primary
 
 
 @pytest.mark.parametrize("global_policy", [None, {"default": ["local", "external"]}])

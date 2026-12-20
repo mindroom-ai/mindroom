@@ -16,11 +16,14 @@ from structlog.testing import capture_logs
 from mindroom.ai_policy import AIPolicyScope, _reset_reported_blocks, current_ai_policy_scope
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.ai_policy import AIPolicyConfig
+from mindroom.config.knowledge_graph import KnowledgeGraphConfig
 from mindroom.config.main import Config
 from mindroom.config.memory import MemoryConfig
+from mindroom.config.models import ModelConfig
 from mindroom.matrix_rtc import transcript as transcript_module
 from mindroom.matrix_rtc.call_writeback import format_call_writeback
 from mindroom.matrix_rtc.transcript import CallTranscript
+from mindroom.memory.functions import search_agent_memories
 from mindroom.path_confinement import read_regular_file_within_root
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.tool_system.runtime_context import tool_runtime_context
@@ -293,6 +296,24 @@ async def test_plugin_rtc_receives_reference_and_live_reader_not_full_transcript
         assert metadata == {"source": "matrix_rtc_call", "transcript_path": relative}
         assert relative in content
         assert "private spoken phrase" not in content
+
+
+@pytest.mark.asyncio
+async def test_graph_call_keeps_transcript_without_saving_a_note(tmp_path: Path) -> None:
+    """Call writeback saves the transcript but must not create an explicit Graph record."""
+    config = Config(
+        agents={AGENT: AgentConfig(display_name="Helper", memory_backend="graph")},
+        models={"default": ModelConfig(provider="openai", id="test-model")},
+        knowledge_graph=KnowledgeGraphConfig(model="default"),
+    )
+    runtime_paths = test_runtime_paths(tmp_path)
+    transcript = _transcript(tmp_path, config)
+    transcript.record("user", "Ping", time.time())
+
+    await transcript.finalize(config=config, runtime_paths=runtime_paths)
+
+    assert transcript.path.read_text(encoding="utf-8").endswith("**user**: Ping\n")
+    assert not (await search_agent_memories("Joined a voice call", AGENT, config, runtime_paths)).results
 
 
 @pytest.mark.asyncio

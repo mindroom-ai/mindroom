@@ -90,6 +90,7 @@ __all__ = [
     "TEAM_MEMBERS_CONTENT_KEY",
     "TURN_RESTRICTIONS_KEY",
     "VISIBLE_ROUTER_VOICE_ECHO_KEY",
+    "VOICE_ATTACHMENT_PLACEHOLDER",
     "VOICE_PREFIX",
     "VOICE_RAW_AUDIO_FALLBACK_KEY",
     "VOICE_SOURCE_EVENT_ID_KEY",
@@ -1461,6 +1462,7 @@ def find_config_path(*, process_env: Mapping[str, str]) -> Path:
 
 # Other constants
 VOICE_PREFIX = "🎤 "
+VOICE_ATTACHMENT_PLACEHOLDER = "[Attached voice message]"
 VOICE_STT_POLICY_BLOCKED_MESSAGE = "voice.stt is blocked by AI policy (speech)."
 ORIGINAL_SENDER_KEY = "com.mindroom.original_sender"
 # Says an agent wrote this event, whoever's account sent it: from an account MindRoom does not manage, a message,

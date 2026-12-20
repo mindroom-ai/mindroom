@@ -413,7 +413,7 @@ class AgentConfig(BaseModel):
     memory_backend: MemoryBackend | None = Field(
         default=None,
         description=(
-            "Memory backend override for this agent ('mem0', 'file', 'none', or 'plugin:<name>'); "
+            "Memory backend override for this agent ('mem0', 'file', 'graph', 'none', or 'plugin:<name>'); "
             "inherits memory.backend when omitted"
         ),
     )

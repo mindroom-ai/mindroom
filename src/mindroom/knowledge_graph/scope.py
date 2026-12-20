@@ -7,13 +7,16 @@ store name from the caller's resolved identity and never lets a model name one.
 from __future__ import annotations
 
 import hashlib
+import json
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from mindroom.config.resolution import uses_graph_memory
 from mindroom.embeddings.signatures import effective_knowledge_embedder_signature
 from mindroom.requester_identity import agent_instances
 from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
+from mindroom.workspaces import runs_in_sandbox_runner
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -26,16 +29,23 @@ if TYPE_CHECKING:
 __all__ = [
     "GRAPH_NAME_PREFIX",
     "GraphScope",
+    "authorized_graph_memory_scope",
     "graph_embedder_signature",
     "graph_name_for_state_root",
     "graph_scope",
     "graph_scopes",
+    "memory_claim_scope",
 ]
 
 
 _GRAPH_BACKEND = "relate"
 # Namespacing the filenames lets startup skip a previous backend's cursors even for unconfigured scopes.
 GRAPH_NAME_PREFIX = f"kg_{_GRAPH_BACKEND}_"
+
+
+def memory_claim_scope(graph: str, session_id: str, requester: str) -> str:
+    """Name a learning scope without storing the graph, session, or requester in the journal stamp."""
+    return hashlib.sha256(json.dumps([graph, session_id, requester]).encode()).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -46,6 +56,7 @@ class GraphScope:
     execution_identity: ToolExecutionIdentity | None
     graph_name: str
     embedder_signature: tuple[str, ...] = ()
+    memory: bool = False
 
 
 def _graph_name(scope_key: str, signature: Sequence[str]) -> str:
@@ -79,9 +90,13 @@ def _scoped_graph_name(
     scope_key: str,
     config: Config,
     embedder_signature: Sequence[str],
+    *,
+    memory: bool = False,
 ) -> str:
     # Rebuild both the graph and its ingestion progress on a backend or incompatible format change.
     signature = (_GRAPH_BACKEND, *embedder_signature)
+    if memory:
+        signature = (*signature, "graph-memory")
     if generation := config.knowledge_graph.generation:
         signature = (*signature, f"generation {generation}")
     return _graph_name(scope_key, signature)
@@ -96,12 +111,36 @@ def graph_scope(
     """Return the graph of one agent, or of the private instance the identity resolves to."""
     resolved = resolve_agent_storage(agent_name, config, runtime_paths, execution_identity)
     embedder_signature = graph_embedder_signature(config)
+    memory = uses_graph_memory(config, agent_name)
     return GraphScope(
         agent_name=agent_name,
         execution_identity=execution_identity if resolved.execution.is_private else None,
-        graph_name=_scoped_graph_name(resolved.scope_path.as_posix(), config, embedder_signature),
+        graph_name=_scoped_graph_name(resolved.scope_path.as_posix(), config, embedder_signature, memory=memory),
         embedder_signature=embedder_signature,
+        memory=memory,
     )
+
+
+def authorized_graph_memory_scope(
+    agent: str,
+    config: Config,
+    paths: RuntimePaths,
+    identity: ToolExecutionIdentity | None,
+    live: Config | None,
+) -> GraphScope | None:
+    """Resolve the same eligible Graph provider and storage identity under both serving configs."""
+    if runs_in_sandbox_runner(paths) or not uses_graph_memory(config, agent):
+        return None
+    if live is not None and not uses_graph_memory(live, agent):
+        return None
+    try:
+        scope = graph_scope(agent, config, paths, identity)
+        if live is None or live is config or graph_scope(agent, live, paths, identity) == scope:
+            return scope
+    except ValueError:
+        # A private instance without a valid requester must not fall back to shared storage.
+        return None
+    return None
 
 
 def _graph_scope_for_instance(
@@ -127,5 +166,5 @@ def graph_scopes(config: Config, runtime_paths: RuntimePaths) -> list[GraphScope
     """Return every graph to maintain: each graph-enabled shared agent, and each private instance of a private one."""
     return [
         _graph_scope_for_instance(agent_name, requester_id, config, runtime_paths)
-        for agent_name, requester_id in agent_instances(config, runtime_paths, config.knowledge_graph_agents())
+        for agent_name, requester_id in agent_instances(config, runtime_paths, config.graph_store_agents())
     ]

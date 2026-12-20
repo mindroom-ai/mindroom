@@ -1,8 +1,8 @@
 """Background ingestion: the finished turns of graph-enabled agents become graph episodes.
 
 Stored sessions are the source of truth; a per-graph state file records how far each conversation has been ingested,
-so a restart resumes where the last pass stopped and changing the embedder or the generation, which names a new graph,
-starts over.
+so a restart resumes where the last pass stopped.
+Graph memory reads only turns admitted for that graph name, even if it has no cursor yet.
 """
 
 from __future__ import annotations
@@ -20,7 +20,7 @@ from mindroom.automations.threads import automation_threads
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.contacts.turns import contact_session_check
 from mindroom.durable_write import write_json_file_durable
-from mindroom.entity_resolution import prepared_entity_names_by_user_id
+from mindroom.entity_resolution import persisted_bot_user_ids, prepared_entity_names_by_user_id
 from mindroom.history.session_runs import (
     Cursor,
     back_off,
@@ -36,6 +36,7 @@ from mindroom.knowledge_graph.episodes import (
     classify_thread,
     newest_display_names,
     render_episodes,
+    render_human_episodes,
 )
 from mindroom.knowledge_graph.legacy_ingestion import has_legacy_ingestion_markers, migrate_ingestion_progress
 from mindroom.knowledge_graph.names import entity_names
@@ -46,7 +47,7 @@ from mindroom.logging_config import get_logger
 from mindroom.session_storage.agent_storage import create_session_storage
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Awaitable, Callable
     from pathlib import Path
 
     from mindroom.config.main import Config
@@ -60,6 +61,7 @@ if TYPE_CHECKING:
 __all__ = [
     "IngestionSessionState",
     "KnowledgeGraphIngestionWorker",
+    "MemoryAnswers",
     "migrate_legacy_knowledge_graph_ingestion_state",
     "wake_knowledge_graph_ingestion",
 ]
@@ -83,6 +85,12 @@ _EPISODE_KINDS = ("conversation", "tool_results")
 _WAKE_EVENTS: set[asyncio.Event] = set()
 # Stands for listing the maintained graphs in the worker's health outcomes; no graph is named like it.
 _LISTING = ""
+_DELIVERY_RETRY_SECONDS = 5
+
+type MemoryAnswers = Callable[
+    [str, str, frozenset[tuple[str, str, str]]],
+    Awaitable[tuple[set[tuple[str, str]], set[str]] | None],
+]
 
 
 class IngestionSessionState(Cursor):
@@ -147,13 +155,14 @@ def _progress(
     turns: list[LoggedRun],
     *,
     cutoff: float,
+    kinds: tuple[str, ...],
 ) -> IngestionSessionState:
     """Return the conversation's progress, with where each kind starts fixed when it is first read."""
     entry = sessions.setdefault(session_id, _new_session_state())
     if not entry["markers"]:
         # A conversation nothing was ingested from yet starts after the backfill window.
         start = start_seq(turns, older=lambda run: run.created_at < cutoff)
-        entry["markers"] = {kind: [start, RUN_DONE] for kind in _EPISODE_KINDS}
+        entry["markers"] = {kind: [start, RUN_DONE] for kind in kinds}
     return entry
 
 
@@ -161,6 +170,15 @@ def _finish(entry: IngestionSessionState, updated_at: int) -> None:
     """Record every new turn as done, so the conversation waits for news."""
     caught_up(entry, updated_at)
     entry.update(bad_outputs=0, failing_piece=[])
+
+
+def _finish_or_wait(entry: IngestionSessionState, updated_at: int, now: float, *, waiting: bool) -> None:
+    if not waiting:
+        _finish(entry, updated_at)
+    elif entry["retry_at"] <= now:
+        # An ACK changes the journal, not the session timestamp, so leave the cursor due for another pass.
+        entry["retry_at"] = now + _DELIVERY_RETRY_SECONDS
+        wake_knowledge_graph_ingestion(after_seconds=_DELIVERY_RETRY_SECONDS)
 
 
 def _back_off(entry: IngestionSessionState, now: float) -> None:
@@ -182,6 +200,7 @@ class KnowledgeGraphIngestionWorker:
     config_provider: Callable[[], Config | None]
     store: GraphStore
     redacted_event_ids: RedactedEventIds
+    memory_answers: MemoryAnswers | None = None
     _wake_event: asyncio.Event = field(default_factory=asyncio.Event, init=False)
     _slots: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(_CONCURRENT_GRAPHS), init=False)
     # Whether each maintained graph's last pass was clean, kept only after a pass that tried something, so one graph's
@@ -204,7 +223,7 @@ class KnowledgeGraphIngestionWorker:
                 self._wake_event.clear()
                 config = self.config_provider()
                 interval = _IDLE_POLL_SECONDS
-                if config is not None and config.knowledge_graph_agents():
+                if config is not None and config.graph_store_agents():
                     interval = config.knowledge_graph.ingest.interval_seconds
                     try:
                         scopes = await self._maintained_graphs(config)
@@ -277,7 +296,9 @@ class KnowledgeGraphIngestionWorker:
         # A pass that fails holds its graph's health failing and leaves its pass loop running.
         try:
             # These read files, so they stay off the event loop.
-            automation_thread_ids = await asyncio.to_thread(automation_threads, self.runtime_paths)
+            automation_thread_ids = (
+                set() if scope.memory else await asyncio.to_thread(automation_threads, self.runtime_paths)
+            )
             agent_keys = await asyncio.to_thread(prepared_entity_names_by_user_id, config, self.runtime_paths)
             names = entity_names(config, agent_keys)
             budget = config.knowledge_graph.ingest.max_sessions_per_cycle
@@ -364,7 +385,8 @@ class KnowledgeGraphIngestionWorker:
             storage,
             sessions,
             agent_name=scope.agent_name,
-            since=int(started_at) - settings.backfill_days * _DAY_SECONDS,
+            # Graph memory's admission stamp, not worker uptime, decides which history belongs to this graph.
+            since=0 if scope.memory else int(started_at) - settings.backfill_days * _DAY_SECONDS,
             now=now,
             idle_seconds=settings.idle_seconds,
             limit=limit,
@@ -383,7 +405,28 @@ class KnowledgeGraphIngestionWorker:
             [unreadable.error for unreadable in scan.unreadable],
         )
 
-    async def _ingest(
+    async def _unredacted(
+        self,
+        scope: GraphScope,
+        state: _GraphState,
+        sessions: dict[str, IngestionSessionState],
+        session: DueConversation,
+        now: float,
+    ) -> list[LoggedRun] | None:
+        try:
+            kept = await unredacted(session, scope.agent_name, self.redacted_event_ids)
+            if kept is not None or not scope.memory:
+                return kept
+            msg = "Redaction decisions are unavailable"
+            raise RuntimeError(msg)  # noqa: TRY301 - unavailable and failed checks share backoff
+        except Exception as exc:
+            # One conversation whose redactions cannot be checked must not stop the agent's others.
+            self._hold_failure(scope, "Knowledge graph ingestion could not check a conversation for redactions", exc)
+            _back_off(sessions.setdefault(session.session_id, _new_session_state()), now)
+            await self._persist(scope.graph_name, state)
+            return None
+
+    async def _ingest(  # noqa: C901, PLR0911, PLR0912 - both episode kinds share one cursor and retry path
         self,
         config: Config,
         scope: GraphScope,
@@ -400,44 +443,61 @@ class KnowledgeGraphIngestionWorker:
         or the first episode failed and waits for its retry.
         """
         settings = config.knowledge_graph.ingest
-        try:
-            kept = await unredacted(session, scope.agent_name, self.redacted_event_ids)
-        except Exception as exc:
-            # One conversation whose redactions cannot be checked must not stop the agent's others.
-            self._hold_failure(scope, "Knowledge graph ingestion could not check a conversation for redactions", exc)
-            _back_off(sessions.setdefault(session.session_id, _new_session_state()), now)
-            await self._persist(scope.graph_name, state)
-            kept = None
+        kept = await self._unredacted(scope, state, sessions, session, now)
         if kept is None:
             return None
+        kinds = ("memory_human",) if scope.memory else _EPISODE_KINDS
         entry = _progress(
             sessions,
             session.session_id,
             session.turns,
-            cutoff=state["started_at"] - settings.backfill_days * _DAY_SECONDS,
+            cutoff=0 if scope.memory else state["started_at"] - settings.backfill_days * _DAY_SECONDS,
+            kinds=kinds,
         )
-        thread_kind = classify_thread(session.turns, automation_thread_ids)
+        thread_kind = "conversation" if scope.memory else classify_thread(session.turns, automation_thread_ids)
         # From every finished turn, not only the new ones, so a person keeps their name in a turn stored without it.
         display_names = await asyncio.to_thread(newest_display_names, kept)
         clean = True
         added = 0
-        for kind in _EPISODE_KINDS:
+        waiting = False
+        for kind in kinds:
             seq, lines = entry["markers"][kind]
             marker = (seq, lines)
-            # A run whose pieces are partly done is rendered again, and its done pieces are skipped below.
-            new_turns = [turn for turn in kept if (turn.seq, RUN_DONE) > marker]
             # Rendering redacts every tool result of the backlog, which must not stall the event loop.
-            episodes = await asyncio.to_thread(
-                render_episodes,
-                new_turns,
-                thread_kind=thread_kind,
-                episode_kind=kind,
-                agent_name=scope.agent_name,
-                settings=settings,
-                names=names,
-                display_names=display_names,
-            )
+            if scope.memory:
+                bot_ids = await asyncio.to_thread(persisted_bot_user_ids, self.runtime_paths)
+                episodes = await asyncio.to_thread(
+                    render_human_episodes,
+                    kept,
+                    after=marker,
+                    graph_name=scope.graph_name,
+                    agent_name=scope.agent_name,
+                    settings=settings,
+                    names=names,
+                    display_names=display_names,
+                    bot_ids=bot_ids,
+                )
+                episodes, waiting = await self._acknowledged_episodes(scope, session, episodes, entry, now)
+            else:
+                episodes = await asyncio.to_thread(
+                    render_episodes,
+                    [turn for turn in kept if (turn.seq, RUN_DONE) > marker],
+                    thread_kind=thread_kind,
+                    episode_kind=kind,
+                    agent_name=scope.agent_name,
+                    settings=settings,
+                    names=names,
+                    display_names=display_names,
+                )
             for rendered in (episode for episode in episodes if episode.progress > marker):
+                if scope.memory:
+                    # While waiting for ACKs or a previous extraction, a redaction can remove this suffix.
+                    checked = await self._unredacted(scope, state, sessions, session, now)
+                    if checked is None:
+                        return False if added else None
+                    kept = checked
+                    if not kept or rendered.progress[0] > kept[-1].seq:
+                        break
                 if self.config_provider() is not config:
                     return clean if added else None
                 usage = UsageTarget(
@@ -448,7 +508,7 @@ class KnowledgeGraphIngestionWorker:
                 )
                 try:
                     with agent_ai_policy_scope(config, scope.agent_name):
-                        outcome = await self._add(scope, state, entry, kind, rendered, usage, now)
+                        outcome = await self._add(scope, state, entry, rendered, usage, now)
                 except StaleGraphScopeError:
                     return clean if added else None
                 if outcome is None:
@@ -458,24 +518,55 @@ class KnowledgeGraphIngestionWorker:
                 # A long backlog spreads over passes; the conversation stays due because its update time is unchanged.
                 if added >= _MAX_EPISODES_PER_PASS:
                     return clean
-            if new_turns:
-                entry["markers"][kind] = [new_turns[-1].seq, RUN_DONE]
-        _finish(entry, session.updated_at)
+            if kept and not waiting and (kept[-1].seq, RUN_DONE) > marker:
+                entry["markers"][kind] = [kept[-1].seq, RUN_DONE]
+        _finish_or_wait(entry, session.updated_at, now, waiting=waiting)
         await self._persist(scope.graph_name, state)
-        return clean
+        return clean if added or not waiting else None
+
+    async def _acknowledged_episodes(
+        self,
+        scope: GraphScope,
+        session: DueConversation,
+        episodes: list[RenderedEpisode],
+        entry: IngestionSessionState,
+        now: float,
+    ) -> tuple[list[RenderedEpisode], bool]:
+        if self.memory_answers is None or not episodes:
+            return [], False
+        candidates = frozenset(episode.memory_source for episode in episodes if episode.memory_source is not None)
+        room_id = str((session.turns[0].run.metadata or {}).get("room_id"))
+        try:
+            result = await self.memory_answers(scope.agent_name, room_id, candidates)
+        except Exception as exc:
+            self._hold_failure(scope, "Knowledge graph ingestion could not check reply acknowledgements", exc)
+            _back_off(entry, now)
+            return [], True
+        if result is None:
+            return [], True
+        answered, waiting = result
+        ready = []
+        for episode in episodes:
+            assert episode.memory_source is not None
+            event_id, _, run_id = episode.memory_source
+            if event_id in waiting:
+                return ready, True  # Preserve the earliest unresolved candidate's place in the cursor.
+            if (event_id, run_id) in answered:
+                ready.append(episode)
+        return ready, False
 
     async def _add(
         self,
         scope: GraphScope,
         state: _GraphState,
         entry: IngestionSessionState,
-        kind: str,
         rendered: RenderedEpisode,
         usage: UsageTarget,
         now: float,
     ) -> bool | None:
         """Add one episode; return True when added, False when dropped, and None when it waits for a later pass."""
-        piece = [kind, *entry["markers"][kind]]
+        kind = rendered.episode.kind
+        piece: list[str | int] = [kind, *entry["markers"][kind]]
         try:
             await self.store.add_episode(scope, rendered.episode, usage)
             dropped = False

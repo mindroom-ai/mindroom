@@ -35,7 +35,7 @@ from mindroom.event_journal.matrix_delivery import (
     SendDelivery,
     StuckDelivery,
 )
-from mindroom.event_journal.outbox import RUN_SUCCEEDED_RESULT_KEY, matrix_delivery_payload
+from mindroom.event_journal.outbox import ANSWERED_RUN_RESULT_KEY, RUN_SUCCEEDED_RESULT_KEY, matrix_delivery_payload
 from mindroom.event_journal.projection import ProjectedEvent, replacement_target, thread_root
 from mindroom.event_journal.replies import (
     AppliedTransition,
@@ -563,6 +563,8 @@ class FinalDeliveryRequest:  # noqa: D101
     empty_reply_text: str = ""
     # The run's outcome must survive a shutdown before the FINAL is acknowledged.
     run_succeeded: bool | None = None
+    completed_run_id: str | None = None
+    memory_input: object = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -2266,6 +2268,11 @@ class DeliveryGateway:
             if request.run_succeeded is None
             else {**(result or {}), RUN_SUCCEEDED_RESULT_KEY: request.run_succeeded}
         )
+        if request.run_succeeded and request.completed_run_id is not None:
+            result = {**(result or {}), ANSWERED_RUN_RESULT_KEY: request.completed_run_id}
+            if isinstance(memory_input := request.memory_input, dict):
+                result["memory_scope"] = memory_input.get("scope")
+                result["memory_sources"] = [event_id for event_id, _ in memory_input.get("sources", ())]
 
         self._add_final_metadata(request, handle, extra_content, edited_existing=edited_event_id is not None)
         try:

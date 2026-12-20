@@ -13,6 +13,7 @@ import threading
 from collections import OrderedDict
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from math import ceil
 from time import monotonic
 from typing import TYPE_CHECKING, Any, Literal, Protocol
@@ -30,19 +31,19 @@ from mindroom.event_loop_stall import event_loop_stall_stack_threshold_seconds
 from mindroom.knowledge_graph.async_support import run_on_loop
 from mindroom.knowledge_graph.extraction import ENTITY_TYPES, EXCLUDED_ENTITY_TYPES, extraction_instructions
 from mindroom.knowledge_graph.names import entity_names
-from mindroom.knowledge_graph.scope import graph_embedder_signature
+from mindroom.knowledge_graph.scope import authorized_graph_memory_scope, graph_embedder_signature
 from mindroom.knowledge_graph.usage import usage_target
 from mindroom.providers.model_http_client import aclose_model_http_client
 from mindroom.tool_system.dependencies import ensure_tool_deps, optional_dependency_environment
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Coroutine, Sequence
-    from datetime import datetime
 
     from graphiti_core import Graphiti
     from graphiti_core.driver.driver import GraphDriver
     from graphiti_core.edges import EntityEdge
     from graphiti_core.nodes import EpisodicNode
+    from graphiti_core.search.search_filters import SearchFilters
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
@@ -53,6 +54,7 @@ if TYPE_CHECKING:
     from mindroom.knowledge_graph.usage import UsageTarget
 
 __all__ = [
+    "CurrentFacts",
     "EpisodeInput",
     "EpisodeKind",
     "GraphFact",
@@ -65,7 +67,7 @@ __all__ = [
     "set_knowledge_graph_store",
 ]
 
-type EpisodeKind = Literal["conversation", "tool_results"]
+type EpisodeKind = Literal["conversation", "tool_results", "memory_human"]
 
 _DOTENV_DISABLED = "PYTHON_DOTENV_DISABLED"
 _FIRST_STARTUP_RETRY_SECONDS = 5
@@ -171,14 +173,32 @@ class StaleGraphScopeError(RuntimeError):
     """The graph scope was resolved for an incompatible embedder."""
 
 
+@dataclass(frozen=True, kw_only=True)
+class CurrentFacts:
+    """Select current graph memory evidence before applying the caller's limit."""
+
+    exclude_uuids: tuple[str, ...] = ()
+    fact_id: str | None = None
+
+
 class GraphStore(Protocol):
     """The graph operations ingestion and the tool use."""
 
     async def add_episode(self, scope: GraphScope, episode: EpisodeInput, usage: UsageTarget) -> None:
         """Extract an episode into the scope's graph, charging extraction to ``usage``."""
 
-    async def search_facts(self, scope: GraphScope, query: str, limit: int) -> list[GraphFact]:
+    async def search_facts(
+        self,
+        scope: GraphScope,
+        query: str,
+        limit: int,
+        *,
+        current_only: bool = False,
+    ) -> list[GraphFact]:
         """Return the scope's facts most relevant to ``query``."""
+
+    async def current_facts(self, scope: GraphScope, limit: int, selection: CurrentFacts) -> list[GraphFact]:
+        """Read current facts without embedding a query or reading entity summaries."""
 
     async def entity(self, scope: GraphScope, name: str) -> _GraphEntity | None:
         """Return the scope's entity with id ``name``, named ``name`` or the name it stands for, else the best fuzzy match."""
@@ -245,6 +265,18 @@ def _search_query(query: str) -> str:
     """Clean tool output and keep words; Relate BM25 can match everything on punctuation alone."""
     words = _ANSI_ESCAPE.sub("", query).translate(_CONTROL_CHARACTERS).split()
     return " ".join(word for word in words if any(character.isalnum() for character in word))
+
+
+def _current_fact_filters() -> SearchFilters:
+    """Graphiti must filter validity before ranking and limiting each search leg."""
+    from graphiti_core.search.search_filters import ComparisonOperator, DateFilter, SearchFilters  # noqa: PLC0415
+
+    as_of = datetime.now(UTC)
+    missing = DateFilter(comparison_operator=ComparisonOperator.is_null)
+    return SearchFilters(
+        valid_at=[[missing], [DateFilter(date=as_of, comparison_operator=ComparisonOperator.less_than_equal)]],
+        invalid_at=[[missing], [DateFilter(date=as_of, comparison_operator=ComparisonOperator.greater_than)]],
+    )
 
 
 async def _facts(driver: GraphDriver, edges: Sequence[EntityEdge]) -> list[GraphFact]:
@@ -421,9 +453,7 @@ class GraphitiStore:
     async def _acquire_graph(self, scope: GraphScope) -> _OpenGraph | None:
         """Acquire under the pool lock, or return None to wait for an in-flight call to release a handle."""
         config = self._config_provider()
-        if scope.embedder_signature and scope.embedder_signature != graph_embedder_signature(config):
-            msg = f"Knowledge graph scope {scope.graph_name!r} no longer matches the configured embedder"
-            raise StaleGraphScopeError(msg)
+        self._require_scope(scope, config)
         name = scope.graph_name
         signature = embedder_client_signature(config, self._runtime_paths)
         if self._signature != signature:
@@ -449,6 +479,23 @@ class GraphitiStore:
         entry = await self._open_graph(name, self._embedder)
         self._graphs[name] = entry
         return entry
+
+    def _require_scope(self, scope: GraphScope, config: Config) -> None:
+        """Refuse stale graph scopes before a request can touch their database or embedder."""
+        if scope.memory:
+            current = authorized_graph_memory_scope(
+                scope.agent_name,
+                config,
+                self._runtime_paths,
+                scope.execution_identity,
+                None,
+            )
+            if current != scope:
+                msg = "Graph memory no longer has the requested scope"
+                raise StaleGraphScopeError(msg)
+        elif scope.embedder_signature and scope.embedder_signature != graph_embedder_signature(config):
+            msg = f"Knowledge graph scope {scope.graph_name!r} no longer matches the configured embedder"
+            raise StaleGraphScopeError(msg)
 
     async def _evict(self, name: str) -> None:
         entry = self._graphs[name]
@@ -549,6 +596,7 @@ class GraphitiStore:
     ) -> T:
         async def leased() -> T:
             async with self._graphiti_client(scope) as graphiti:
+                self._require_scope(scope, self._config_provider())
                 return await operation(graphiti)
 
         async def locked() -> T:
@@ -562,12 +610,25 @@ class GraphitiStore:
         """Extract an episode into the scope's graph, charging extraction to ``usage``."""
         await self._run_scoped(scope, functools.partial(self._add_episode, scope, episode, usage))
 
-    async def search_facts(self, scope: GraphScope, query: str, limit: int) -> list[GraphFact]:
+    async def search_facts(
+        self,
+        scope: GraphScope,
+        query: str,
+        limit: int,
+        *,
+        current_only: bool = False,
+    ) -> list[GraphFact]:
         """Return the scope's facts most relevant to ``query``, without an LLM call."""
         query = _search_query(query)
         if not query:
             return []
-        return await self._run_scoped(scope, functools.partial(self._search_facts, query, limit))
+        return await self._run_scoped(scope, functools.partial(self._search_facts, query, limit, current_only))
+
+    async def current_facts(self, scope: GraphScope, limit: int, selection: CurrentFacts) -> list[GraphFact]:
+        """Read current facts from the human-only graph, optionally matching an edge ID."""
+        if not scope.memory:
+            return []
+        return await self._run_scoped(scope, functools.partial(self._current_facts, limit, selection))
 
     async def entity(self, scope: GraphScope, name: str) -> _GraphEntity | None:
         """Return the scope's entity with id ``name``, named ``name`` or the name it stands for, else the best fuzzy match."""
@@ -600,39 +661,87 @@ class GraphitiStore:
         usage: UsageTarget,
         graphiti: Graphiti,
     ) -> None:
+        if scope.memory != (episode.kind == "memory_human"):
+            msg = "Episode origin does not match the graph scope"
+            raise ValueError(msg)
+        if scope.memory:
+            records, _, _ = await graphiti.driver.execute_query(
+                "MATCH (n:Episodic {name: $name}) RETURN n.uuid AS uuid LIMIT 1",
+                name=episode.name,
+            )
+            if records:
+                return  # The episode committed before its ingestion cursor did.
         require_embedder_allowed(self._config_provider())
         from graphiti_core.nodes import EpisodeType  # noqa: PLC0415
 
+        instructions = extraction_instructions(
+            self._config_provider().knowledge_graph.extraction_instructions,
+            episode.known_entities,
+        )
+        if scope.memory:
+            instructions += (
+                "\nLearn only facts the human asserts. A request to save, correct, or forget a memory "
+                "is not evidence for the fact mentioned in that request."
+            )
         with usage_target(usage):
             await graphiti.add_episode(
                 name=episode.name,
                 episode_body=episode.body,
                 source_description=episode.source_description,
                 reference_time=episode.reference_time,
-                source=EpisodeType.message if episode.kind == "conversation" else EpisodeType.text,
+                source=EpisodeType.message if episode.kind != "tool_results" else EpisodeType.text,
                 group_id=scope.graph_name,
                 # Graphiti otherwise adds the graph's ten newest episodes, from any conversation, to every prompt,
                 # which multiplies extraction cost and overflows smaller context windows; an episode carries its own context.
                 previous_episode_uuids=[],
                 entity_types=ENTITY_TYPES,
                 excluded_entity_types=EXCLUDED_ENTITY_TYPES,
-                custom_extraction_instructions=extraction_instructions(
-                    self._config_provider().knowledge_graph.extraction_instructions,
-                    episode.known_entities,
-                ),
+                custom_extraction_instructions=instructions,
             )
 
-    async def _search_facts(self, query: str, limit: int, graphiti: Graphiti) -> list[GraphFact]:
+    async def _search_facts(
+        self,
+        query: str,
+        limit: int,
+        current_only: bool,
+        graphiti: Graphiti,
+    ) -> list[GraphFact]:
         require_embedder_allowed(self._config_provider())
         from graphiti_core.search.search_config_recipes import EDGE_HYBRID_SEARCH_RRF  # noqa: PLC0415
 
+        filters = _current_fact_filters() if current_only else None
         # This store already isolates the scope; Relate's grouped fulltext query can miss lexical matches.
         results = await graphiti.search_(
             query,
             config=EDGE_HYBRID_SEARCH_RRF.model_copy(update={"limit": limit}),
             group_ids=None,
+            search_filter=filters,
         )
         return await _facts(graphiti.driver, results.edges)
+
+    async def _current_facts(self, limit: int, selection: CurrentFacts, graphiti: Graphiti) -> list[GraphFact]:
+        from graphiti_core.edges import EntityEdge  # noqa: PLC0415
+
+        driver = graphiti.driver
+        query = """
+            MATCH ()-[e:RELATES_TO]->()
+            WHERE ($fact_id = '' OR e.uuid = $fact_id) AND NOT e.uuid IN $excluded
+              AND (e.valid_at IS NULL OR e.valid_at <= $as_of)
+              AND (e.invalid_at IS NULL OR e.invalid_at > $as_of)
+            RETURN e.uuid AS uuid ORDER BY e.created_at DESC, e.uuid LIMIT $limit
+            """
+        records, _, _ = await driver.execute_query(
+            query,
+            fact_id=selection.fact_id or "",
+            excluded=list(selection.exclude_uuids),
+            as_of=datetime.now(UTC),
+            limit=limit,
+        )
+        ids = [row["uuid"] for row in records]
+        if not ids:
+            return []
+        by_id = {edge.uuid: edge for edge in await EntityEdge.get_by_uuids(driver, ids)}
+        return await _facts(driver, [by_id[uuid] for uuid in ids if uuid in by_id])
 
     async def _entity(self, name: str, graphiti: Graphiti) -> _GraphEntity | None:
         from graphiti_core.edges import EntityEdge  # noqa: PLC0415

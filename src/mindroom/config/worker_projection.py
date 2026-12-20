@@ -70,6 +70,8 @@ def _with_tool_names(projected: dict[str, object], data: Mapping[str, object]) -
 
 def _agent(data: Mapping[str, object]) -> dict[str, object]:
     agent = _with_tool_names(_fields(data, _AGENT_FIELDS), data)
+    if agent.get("memory_backend") == "graph":
+        agent["memory_backend"] = "none"
     raw_private = _mapping(data.get("private"))
     if raw_private is not None:
         private = _fields(raw_private, _PRIVATE_FIELDS)
@@ -106,7 +108,9 @@ def worker_config_data(config_data: Mapping[str, object], *, include_ai_policy: 
         projected["plugins"] = [plugin for entry in raw_plugins if (plugin := _plugin(entry)) is not None]
     memory = _mapping(config_data.get("memory"))
     if memory is not None:
-        projected["memory"] = _fields(memory, _MEMORY_FIELDS)
+        projected["memory"] = (
+            {"backend": "none"} if memory.get("backend") == "graph" else _fields(memory, _MEMORY_FIELDS)
+        )
     knowledge_bases = _mapping(config_data.get("knowledge_bases"))
     if knowledge_bases is not None:
         projected["knowledge_bases"] = {

@@ -56,7 +56,13 @@ export function MemoryBackendSelect({
   function select(next: string) {
     setDraft(next === "plugin" ? "" : undefined);
     if (next === "inherit" && inheritFrom !== undefined) onChange(undefined);
-    if (next === "mem0" || next === "file" || next === "none") onChange(next);
+    if (
+      next === "mem0" ||
+      next === "file" ||
+      next === "graph" ||
+      next === "none"
+    )
+      onChange(next);
   }
 
   return (
@@ -68,7 +74,7 @@ export function MemoryBackendSelect({
         helperText={
           inheritFrom
             ? `Inherit global backend (${inheritFrom}) or override for this agent.`
-            : "Choose vector memory, markdown files, a plugin, or disabled memory."
+            : "Choose vector memory, markdown files, Graphiti, a plugin, or disabled memory."
         }
       >
         <Select
@@ -93,6 +99,7 @@ export function MemoryBackendSelect({
             <SelectItem value="file">
               {inheritFrom ? "File (markdown memory)" : "File (markdown)"}
             </SelectItem>
+            <SelectItem value="graph">Graph (Graphiti)</SelectItem>
             <SelectItem value="none">Disabled (stateless)</SelectItem>
             <SelectItem value="plugin">Plugin</SelectItem>
           </SelectContent>

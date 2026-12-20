@@ -426,6 +426,7 @@
               "enum": [
                 "mem0",
                 "file",
+                "graph",
                 "none"
               ],
               "type": "string"
@@ -442,7 +443,7 @@
             }
           ],
           "default": null,
-          "description": "Memory backend override for this agent ('mem0', 'file', 'none', or 'plugin:<name>'); inherits memory.backend when omitted",
+          "description": "Memory backend override for this agent ('mem0', 'file', 'graph', 'none', or 'plugin:<name>'); inherits memory.backend when omitted",
           "title": "Memory Backend"
         },
         "memory_search": {
@@ -3728,7 +3729,7 @@
         },
         "generation": {
           "default": 0,
-          "description": "Raise to start every graph over from the conversations within backfill_days; new replies and calls read the new graphs",
+          "description": "Raise to start new graphs; legacy graphs use backfill_days, while graph memory learns only from new turns",
           "minimum": 0,
           "title": "Generation",
           "type": "integer"
@@ -4705,6 +4706,7 @@
               "enum": [
                 "mem0",
                 "file",
+                "graph",
                 "none"
               ],
               "type": "string"
@@ -4718,7 +4720,7 @@
             }
           ],
           "default": "mem0",
-          "description": "Memory backend: 'mem0' (vector memory), 'file' (markdown memory files), 'none' (disabled memory), or 'plugin:<name>' (enabled memory plugin)",
+          "description": "Memory backend: 'mem0' (vector memory), 'file' (markdown files), 'graph' (Graphiti), 'none' (disabled), or 'plugin:<name>' (enabled memory plugin)",
           "title": "Backend"
         },
         "embedder": {

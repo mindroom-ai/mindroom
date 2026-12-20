@@ -65,6 +65,8 @@ __all__ = [
     "show_tool_calls",
     "team_memory_backend",
     "team_uses_mem0",
+    "uses_graph_memory",
+    "uses_graph_store",
     "uses_knowledge_graph",
 ]
 
@@ -195,9 +197,14 @@ def memory_plugin_selectors(config: Config) -> dict[str, str]:
 
 
 def team_memory_backend(config: Config, members: Iterable[str], *, team_name: str | None = None) -> MemoryBackend:
-    """Use the shared selector or, for a mixture of built-ins only, Mem0."""
+    """Use the shared selector or the existing built-in team fallback; Graph has no team scope."""
     assignments = {name: memory_backend(config, name) for name in members}
     backends = set(assignments.values())
+    if "graph" in backends:
+        team = f"Team {team_name!r}" if team_name is not None else "Team request"
+        members_using_graph = ", ".join(name for name, backend in assignments.items() if backend == "graph")
+        msg = f"{team} cannot use memory_backend: graph (members: {members_using_graph})."
+        raise ValueError(msg)
     if len(backends) > 1 and (plugin := next((b for b in assignments.values() if b.startswith("plugin:")), None)):
         team = f"Team '{team_name}'" if team_name is not None else "Unnamed team"
         details = ", ".join(f"{name}={backend}" for name, backend in assignments.items())
@@ -207,10 +214,11 @@ def team_memory_backend(config: Config, members: Iterable[str], *, team_name: st
 
 
 def team_uses_mem0(config: Config, name: str) -> bool:
-    """Defer incomplete plugin teams in offline audits without changing built-in destination accounting."""
+    """Defer incomplete teams whose apparent backend selections cannot form a team."""
     team = config.teams[name]
     if config.team_has_unexpanded_members(team) and any(
-        memory_backend(config, member).startswith("plugin:") for member in team.agents
+        (backend := memory_backend(config, member)) == "graph" or backend.startswith("plugin:")
+        for member in team.agents
     ):
         return False
     return team_memory_backend(config, team.agents, team_name=name) == "mem0"
@@ -265,6 +273,16 @@ def uses_knowledge_graph(config: Config, agent_name: str) -> bool:
     """Return whether an agent builds and reads a knowledge graph."""
     agent = config.get_agent(agent_name)
     return agent.knowledge_graph if agent.knowledge_graph is not None else config.defaults.knowledge_graph
+
+
+def uses_graph_memory(config: Config, agent_name: str) -> bool:
+    """Return whether this configured agent selects the graph memory provider."""
+    return agent_name in config.agents and memory_backend(config, agent_name) == "graph"
+
+
+def uses_graph_store(config: Config, agent_name: str) -> bool:
+    """Return whether either feature uses the graph store, without enabling the legacy graph tools."""
+    return uses_graph_memory(config, agent_name) or uses_knowledge_graph(config, agent_name)
 
 
 def edits_knowledge_graph(config: Config, agent_name: str) -> bool:

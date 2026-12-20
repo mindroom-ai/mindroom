@@ -16,6 +16,8 @@ from mindroom.dispatch_source import (
     VOICE_SOURCE_KIND,
     is_visible_router_voice_echo_content,
 )
+from mindroom.matrix.visible_body import strip_matrix_rich_reply_fallback
+from mindroom.memory.prompting import strip_user_turn_time_prefix
 from mindroom.turn_origin import TurnIntent, TurnOrigin, classify_turn_origin
 from mindroom.turn_record import SourceDisposition
 from mindroom.turn_restrictions import TurnRestrictions
@@ -149,6 +151,23 @@ class IngressFacts:
             and self.automation_origin is None
             and self.origin.intent is TurnIntent.ROUTER_HANDOFF
         )
+
+    def human_evidence_text(self, text: str) -> str | None:
+        """Return the normalized authored text only if it is conversation, not a typed command."""
+        text = strip_matrix_rich_reply_fallback(strip_user_turn_time_prefix(text))
+        # For an unmanaged sender not acting for someone else, ingress has already alias-resolved the requester.
+        if (
+            text.strip()
+            and self.physical_sender_is_human
+            and not self.sender_is_managed
+            and self.origin.intent is TurnIntent.USER_MESSAGE
+            and self.automation_origin is None
+            and not self.acts_for_requester
+            and source_disposition_for(self, text) is None
+            and command_for(self, text) is None
+        ):
+            return text
+        return None
 
     @property
     def router_relay(self) -> bool:

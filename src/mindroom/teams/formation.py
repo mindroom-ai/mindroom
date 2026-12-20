@@ -17,6 +17,7 @@ from mindroom.agent_loop.helper import complete_prompt
 from mindroom.agent_policy import unsupported_team_agent_message
 from mindroom.ai_policy import team_ai_policy_scope, with_ai_policy_scope
 from mindroom.config.judgment_resolution import router_judgment
+from mindroom.config.resolution import uses_graph_memory
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.helper_usage import record_system_usage
 from mindroom.judgment.evaluator import create_choice_evaluator
@@ -61,6 +62,7 @@ class TeamMemberStatus(str, Enum):
     HIDDEN_FROM_SENDER = "hidden_from_sender"
     UNSUPPORTED_FOR_TEAM = "unsupported_for_team"
     NOT_MATERIALIZABLE = "not_materializable"
+    GRAPH_MEMORY = "graph_memory"
 
 
 class TeamOutcome(str, Enum):
@@ -366,6 +368,10 @@ def _requested_team(trigger: str, intent: TeamIntent, members: list[MatrixID]) -
 
 # How a rejection reads for one agent and for several, by the status that rejected them.
 _REJECTION_PHRASES: dict[TeamMemberStatus, tuple[str, str]] = {
+    TeamMemberStatus.GRAPH_MEMORY: (
+        "uses Graph memory, which does not support teams",
+        "use Graph memory, which does not support teams",
+    ),
     TeamMemberStatus.HIDDEN_FROM_SENDER: (
         "is not available to you in this room",
         "are not available to you in this room",
@@ -421,6 +427,8 @@ def _evaluate_team_members(
         is_materializable = materializable_agent_names is None or agent_name in materializable_agent_names
         if not is_sender_visible:
             status = TeamMemberStatus.HIDDEN_FROM_SENDER
+        elif uses_graph_memory(config, agent_name):
+            status = TeamMemberStatus.GRAPH_MEMORY
         elif agent_name in unsupported_agents:
             status = TeamMemberStatus.UNSUPPORTED_FOR_TEAM
         elif not is_materializable:
@@ -453,33 +461,34 @@ def _resolve_team_request(
     rejected_members = [member for member in member_statuses if member.status is not TeamMemberStatus.ELIGIBLE]
     eligible_count = len(member_statuses) - len(rejected_members)
 
-    if intent in {TeamIntent.EXPLICIT_MEMBERS, TeamIntent.CONFIGURED_TEAM}:
-        if rejected_members:
-            return TeamResolution(
-                intent=intent,
-                requested_members=requested_members,
-                member_statuses=member_statuses,
-                outcome=TeamOutcome.REJECT,
-                reason=_team_resolution_reason(rejected_members, reason_prefix=reason_prefix),
-            )
-    elif eligible_count == 1:
+    explicit = intent in {TeamIntent.EXPLICIT_MEMBERS, TeamIntent.CONFIGURED_TEAM}
+    graph_member = any(member.status is TeamMemberStatus.GRAPH_MEMORY for member in rejected_members)
+    if rejected_members and (explicit or graph_member):
+        return TeamResolution(
+            intent=intent,
+            requested_members=requested_members,
+            member_statuses=member_statuses,
+            outcome=TeamOutcome.REJECT,
+            reason=_team_resolution_reason(rejected_members, reason_prefix=reason_prefix),
+        )
+    if explicit or eligible_count > 1:
+        return TeamResolution.team(
+            intent=intent,
+            requested_members=requested_members,
+            member_statuses=member_statuses,
+            mode=mode,
+        )
+    if eligible_count == 1:
         return TeamResolution.individual(
             intent=intent,
             requested_members=requested_members,
             member_statuses=member_statuses,
         )
-    elif eligible_count == 0:
-        return TeamResolution(
-            intent=intent,
-            requested_members=requested_members,
-            member_statuses=member_statuses,
-            outcome=TeamOutcome.NONE,
-        )
-    return TeamResolution.team(
+    return TeamResolution(
         intent=intent,
         requested_members=requested_members,
         member_statuses=member_statuses,
-        mode=mode,
+        outcome=TeamOutcome.NONE,
     )
 
 

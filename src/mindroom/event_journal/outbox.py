@@ -42,6 +42,7 @@ if TYPE_CHECKING:
     from .backend import Row, Transaction
 
 __all__ = [
+    "ANSWERED_RUN_RESULT_KEY",
     "RUN_SUCCEEDED_RESULT_KEY",
     "acknowledge",
     "claim",
@@ -65,6 +66,7 @@ __all__ = [
 
 # The recorded model outcome and the delivery's visible shape are separate facts.
 RUN_SUCCEEDED_RESULT_KEY = "run_succeeded"
+ANSWERED_RUN_RESULT_KEY = "answered_run_id"
 
 _OUTBOX_COLUMNS = """
     delivery_id, stage, event_type, room_id, membership_epoch, thread_id, transaction_id,

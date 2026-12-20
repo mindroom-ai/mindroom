@@ -26,6 +26,7 @@ from mindroom.constants import (
     ATTACHMENT_IDS_KEY,
     ORIGINAL_SENDER_KEY,
     SOURCE_KIND_KEY,
+    VOICE_ATTACHMENT_PLACEHOLDER,
     VOICE_PREFIX,
     VOICE_RAW_AUDIO_FALLBACK_KEY,
     VOICE_TRANSCRIPT_KEY,
@@ -298,7 +299,7 @@ async def prepare_voice_message(
     attachment_id = normalized.attachment_id
     text = (
         normalized.transcribed_message
-        or f"{VOICE_PREFIX}{extract_media_caption(event, default='[Attached voice message]')}"
+        or f"{VOICE_PREFIX}{extract_media_caption(event, default=VOICE_ATTACHMENT_PLACEHOLDER)}"
     )
     return _build_prepared_voice_message(
         event,
@@ -354,7 +355,7 @@ async def prepare_raw_voice_fallback_message(
         event,
         config,
         runtime_paths,
-        text=f"{VOICE_PREFIX}{extract_media_caption(event, default='[Attached voice message]')}",
+        text=f"{VOICE_PREFIX}{extract_media_caption(event, default=VOICE_ATTACHMENT_PLACEHOLDER)}",
         attachment_id=attachment_id,
         thread_id=thread_id,
         raw_audio_fallback=True,

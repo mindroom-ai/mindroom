@@ -337,10 +337,11 @@ class TurnPolicy:
         if response_owner is not None:
             return response_owner
 
-        if form_team.intent is TeamIntent.EXPLICIT_MEMBERS and form_team.outcome is TeamOutcome.REJECT:
-            # A reject can be visible even when no requested member is eligible;
-            # explicit configured-team rejects rely on this when the team bot is
-            # the only live responder.
+        if form_team.outcome is TeamOutcome.REJECT and form_team.intent in {
+            TeamIntent.EXPLICIT_MEMBERS,
+            TeamIntent.DM_AUTO_TEAM,
+        }:
+            # An ineligible team still needs one live bot to explain the rejection.
             return self._select_response_owner(responder_pool)
 
         return None

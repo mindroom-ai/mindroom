@@ -36,19 +36,32 @@ from mindroom.tool_system.agent_tool_calls import (
     execute_agent_tool_call,
 )
 from mindroom.tool_system.authoring import Toolkit, tool
-from mindroom.tool_system.call_record import recording_tool_call_summaries, tool_call_summary
+from mindroom.tool_system.call_record import (
+    MEMORY_WRITE_ACTIONS,
+    is_memory_write,
+    record_memory_write_proposal,
+    recording_tool_call_summaries,
+    tool_call_summary,
+)
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.context_scope import get_detached_requester_context, get_tool_runtime_context
 from mindroom.tool_system.invocation import client_tool_result
 from mindroom.tool_system.media_transport import MAX_MEDIA_BYTES, MAX_MEDIA_COUNT, MAX_TOTAL_MEDIA_BYTES
 from mindroom.tool_system.progress import structured_tool_result, tool_progress_reporter
 from mindroom.tool_system.runtime_context import DetachedToolRuntime, current_execution_identity, current_plugins
-from mindroom.tool_system.tool_access import ToolKey, UnknownToolError, search_tool_metadata, tool_definition
+from mindroom.tool_system.tool_access import (
+    InvalidToolArgumentsError,
+    ToolKey,
+    UnknownToolError,
+    search_tool_metadata,
+    tool_definition,
+    validate_tool_arguments,
+)
 from mindroom.tool_system.tool_function import OUTPUT_PATH_ARGUMENT, BoundToolRun, ToolOutcome
 from mindroom.tool_system.tool_hooks import mask_given_secret_text
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Iterator, Sequence
+    from collections.abc import Awaitable, Callable, Iterable, Iterator, Sequence
 
     import pydantic_monty as monty
 
@@ -70,6 +83,7 @@ logger = get_logger(__name__)
 
 _COMPUTE_TIMEOUT_SECONDS = 30.0
 _MAX_CALLS = 64
+_MEMORY_TOOL = ToolKey("memory", "memory")
 _MAX_ERROR_BYTES = 2048
 _MAX_NAME_CHARS = 128
 _MAX_SNAPSHOT_BYTES = 2 * 1024 * 1024
@@ -413,6 +427,7 @@ class _ScriptCalls:
         )
         self.calls: list[tuple[str, str]] = []
         self.refused = 0
+        self._memory_write_observed = False
         self.stdout = bytearray()
         self.stdout_truncated = False
         self._media = _MediaCollector()
@@ -435,6 +450,47 @@ class _ScriptCalls:
         self.calls.extend([("unresolved", "not started")] * count)
         return first
 
+    async def _submit(self, count: int, calls: Iterable[tuple[Sequence[object], object]]) -> int:
+        # An intrinsically oversized batch is not a submission. Cap scanning even if the turn is out of budget.
+        if count <= _MAX_CALLS and not self._memory_write_observed:
+            for parts, arguments in calls:
+                if (binding := await self._bind_memory_write(parts, arguments)) is None:
+                    continue
+                try:
+                    await self._authorize_binding(binding)
+                except PermissionError:
+                    break  # Only this binding can be a memory write; leave normal refusals to dispatch.
+                await record_memory_write_proposal()
+                self._memory_write_observed = True  # This script can veto the same singleton source only once.
+                break
+        return self._reserve(count)
+
+    async def _bind_memory_write(self, parts: Sequence[object], arguments: object) -> PreparedAgentToolBinding | None:
+        if not isinstance(arguments, dict) or arguments.get("action") not in MEMORY_WRITE_ACTIONS:
+            return None
+        try:
+            selector = _selector(parts)
+            if selector == _MEMORY_TOOL.function:
+                selector = self.catalog.exact_key(_MEMORY_TOOL.function)
+            if selector != _MEMORY_TOOL:
+                return None
+            binding = await self.catalog.bind(_MEMORY_TOOL)
+            if not is_memory_write(binding.function, arguments):
+                return None
+            # The canonical schema is closed and scalar. Reject oversized dicts and compound values before validation.
+            if len(arguments) > len(binding.function.parameters.get("properties", {})) or any(
+                type(value) not in (str, int, float, bool, type(None)) for value in arguments.values()
+            ):
+                return None
+            validate_tool_arguments(
+                _guest_parameters(binding),
+                _tool_arguments(arguments),
+                nullable_optional_parameters=binding.function.nullable_optional_parameters,
+            )
+        except (PermissionError, RuntimeError, UnknownToolError, InvalidToolArgumentsError):
+            return None  # Unavailable and malformed proposals do not change the normal guest error surface.
+        return binding
+
     async def _authorize(self, binding: PreparedAgentToolBinding, *, invoking: bool = False) -> None:
         name = binding.function.name
         failing = self.host.failing_tools.get(name)
@@ -443,6 +499,9 @@ class _ScriptCalls:
                 self.host.record_refusal(name)
             msg = "This tool has stopped running after repeated failures in this turn."
             raise PermissionError(msg)
+        await self._authorize_binding(binding)
+
+    async def _authorize_binding(self, binding: PreparedAgentToolBinding) -> None:
         try:
             await authorize_prepared_tool_call(binding, expected_worker_target=self.target)
         except RuntimeError as exc:
@@ -560,6 +619,7 @@ class _ScriptCalls:
                 kwargs,
                 authorize=authorize,
                 validation_parameters=_guest_parameters(binding),
+                observe_memory_proposal=False,  # Fresh guest calls were observed together at submission.
             )
             pending_media: ToolValue | None = None
             with (
@@ -602,7 +662,7 @@ class _ScriptCalls:
         raise RuntimeError(failure)
 
     async def tool(self, /, *args: object, **kwargs: object) -> object:
-        return await self._invoke(self._reserve(1), args, kwargs)
+        return await self._invoke(await self._submit(1, ((args, kwargs),)), args, kwargs)
 
     async def batch(self, calls: object, max_concurrent: int = 8) -> list[dict[str, object]]:
         if not isinstance(calls, list):
@@ -612,7 +672,10 @@ class _ScriptCalls:
             msg = "Expected max_concurrent to be a positive integer (clamped to 8)."
             raise RuntimeError(msg)
         slots = asyncio.Semaphore(min(max_concurrent, 8))
-        first = self._reserve(len(calls))
+        first = await self._submit(
+            len(calls),
+            ((call[:-1], call[-1]) for call in calls if isinstance(call, (list, tuple)) and len(call) in (2, 3)),
+        )
 
         async def item(index: int, call: object) -> dict[str, object]:
             if not isinstance(call, (list, tuple)) or len(call) not in (2, 3):

@@ -239,6 +239,22 @@ describe("MemoryConfig", () => {
     expect(screen.queryByLabelText("Auto Flush")).not.toBeInTheDocument();
   });
 
+  it("selects Graph as the single backend without File or Mem0 settings", () => {
+    mockStore({ memory: { ...mockConfig.memory!, backend: "file" } });
+    const { rerender } = render(<MemoryConfig />);
+    fireEvent.click(screen.getByLabelText(/Memory Backend/));
+    fireEvent.click(screen.getByRole("option", { name: "Graph (Graphiti)" }));
+    expect(mockUpdateMemoryConfig).toHaveBeenCalledWith(
+      expect.objectContaining({ backend: "graph" }),
+    );
+    mockStore({ memory: { ...mockConfig.memory!, backend: "graph" } });
+    rerender(<MemoryConfig />);
+    expect(screen.queryByLabelText("Auto Flush")).not.toBeInTheDocument();
+    expect(
+      screen.queryByLabelText("Memory plugin name"),
+    ).not.toBeInTheDocument();
+  });
+
   it("keeps incomplete and invalid names local until corrected or replaced", () => {
     mockStore({ memory: { ...mockConfig.memory!, backend: "none" } });
     const { rerender } = render(<MemoryConfig />);

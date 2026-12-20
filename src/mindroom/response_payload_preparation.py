@@ -15,16 +15,19 @@ from __future__ import annotations
 
 import asyncio
 import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Protocol
 
 from mindroom.attachments.ids import merge_attachment_ids
+from mindroom.config.resolution import uses_graph_memory
+from mindroom.constants import VOICE_PREFIX
 from mindroom.inbound_turn_normalizer import (
     BatchMediaAttachmentRequest,
     DispatchPayloadWithAttachmentsRequest,
 )
 from mindroom.matrix.agent_authored import carries_agent_authored_marker
 from mindroom.matrix.client_visible_messages import latest_visible_sources
+from mindroom.matrix.media import caption_from_media_content, is_matrix_media_msgtype
 from mindroom.matrix.thread_history_result import ThreadHistoryResult
 from mindroom.reply_turn.enrichment import absent_mentioned_entities_items
 from mindroom.reply_turn.request import correlation_id_for_request
@@ -121,6 +124,7 @@ class ResponsePayloadPreparation:
     # A route's ``ROUTE_REVISION_KEY`` as it arrived: which edit of its lone message its prompt is.
     routed_revision: Any = None
     human_route: bool = False
+    routed_voice_transcripts: Mapping[str, str] = field(default_factory=dict)
     commit_routed_edit: _CommitRoutedEdit | None = None
     on_model_response_selected: Callable[[], Awaitable[None]] | None = None
     select_team_mode: bool = False
@@ -158,8 +162,14 @@ class ResponsePayloadPreparer:
                 request, preparation = await self._with_routed_edit(request, preparation, source, revision)
         dispatch = preparation.dispatch
         unjoined = unjoined_mentions_in_sources(sources.values(), preparation.room, runtime.config, deps.runtime_paths)
+        original_human_prompts = (
+            self._routed_human_prompts(request, preparation, sources)
+            if preparation.human_route and uses_graph_memory(runtime.config, self.agent_name)
+            else ()
+        )
         return replace(
             request,
+            original_human_prompts=original_human_prompts,
             payload_preparation=replace(
                 preparation,
                 dispatch=replace(
@@ -168,6 +178,38 @@ class ResponsePayloadPreparer:
                 ),
             ),
         )
+
+    def _routed_human_prompts(
+        self,
+        request: ResponseRequest,
+        preparation: ResponsePayloadPreparation,
+        sources: Mapping[str, ResolvedVisibleMessage],
+    ) -> tuple[tuple[str, str], ...]:
+        """Resolve evidence from the original events, never from the steward's composed prompt."""
+        if len(request.prompt_source_event_ids) == 1 and preparation.routed_revision:
+            return ()
+        prompts: list[tuple[str, str]] = []
+        for event_id, source in sources.items():
+            if (
+                source.event_type != "m.room.message"
+                or not source.original_content_known
+                or source.latest_event_id != event_id
+                or source.edited_timestamp is not None
+                or carries_agent_authored_marker(source.content)
+            ):
+                continue
+            facts = self.ingress.classify_source(source.sender, {"content": source.content}, room_id=request.room_id)
+            if facts.run_requester_id != request.response_envelope.requester_id:
+                continue
+            msgtype = source.content.get("msgtype")
+            body = source.body if msgtype == "m.text" else None
+            if msgtype == "m.audio" and (transcript := preparation.routed_voice_transcripts.get(event_id)):
+                body = transcript.removeprefix(VOICE_PREFIX)
+            elif is_matrix_media_msgtype(msgtype):
+                body = caption_from_media_content(source.content, source.content.get("body"))
+            if body and (text := facts.human_evidence_text(body)) is not None:
+                prompts.append((event_id, text))
+        return tuple(prompts)
 
     async def _with_routed_edit(
         self,

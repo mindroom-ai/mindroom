@@ -243,12 +243,13 @@ async def test_departure_retires_a_control_report_before_it_can_claim(
         request: rl.ClaimRequest,
         *,
         existing_event_id: str | None = None,
+        memory_claim: tuple[str, frozenset[str]] | None = None,
     ) -> AppliedTransition:
         await admit_room_membership(principal, key.room_id, "leave")
         pending_after_departure.append(await principal.is_pending(decision_id))
         if rejoin:
             await admit_room_membership(principal, key.room_id, "join")
-        return await claim(replies, request, existing_event_id=existing_event_id)
+        return await claim(replies, request, existing_event_id=existing_event_id, memory_claim=memory_claim)
 
     monkeypatch.setattr(type(principal.replies), "claim", depart_before_claim)
     runner = unwrap_extracted_collaborator(bot._response_runner)

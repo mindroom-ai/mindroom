@@ -11,6 +11,7 @@ This page covers choosing a memory backend, configuring embeddings and extractio
 |---|---|---|
 | `mem0` (default) | Vector memory: relevant memories are retrieved before each standard-mode reply and new ones are extracted automatically after each turn | You want hands-off semantic memory |
 | `file` | Markdown files (`MEMORY.md` plus dated notes in `memory/`) that are the source of truth | You want memory you can read and edit, or an OpenClaw-style workspace |
+| `graph` | Current facts learned from human messages, plus exact notes and corrections | You want relationship-aware memory using Graphiti |
 | `none` | No memory through MindRoom's memory system | The agent should keep no memories |
 | `plugin:<name>` | Recall, the `memory` tool, and optional conversation saves backed by an enabled [memory plugin](plugins.md#memory-backends) | You want the storage and access rules of a specific provider |
 
@@ -27,7 +28,7 @@ With [`rerank`](#searching-file-memory), on by default with an `openai_decisions
 ## Choosing a Backend
 
 Set the global backend with `memory.backend` (default `mem0`), and override it for one agent with `agents.<name>.memory_backend`.
-Either field accepts `mem0`, `file`, `none`, or `plugin:<name>`; for example, `memory.backend: plugin:notes` selects `notes` by default, and `memory_backend: file` under one agent keeps that agent on file memory.
+Either field accepts `mem0`, `file`, `graph`, `none`, or `plugin:<name>`; for example, `memory.backend: plugin:notes` selects `notes` by default, and `memory_backend: file` under one agent keeps that agent on file memory.
 A plugin selector is the exact name in the manifest of an enabled plugin that supplies a [memory backend](plugins.md#memory-backends).
 Switching backends does not move existing memories or make the new backend search the old one.
 `memory: none` is shorthand for `memory: {backend: none}`.
@@ -49,10 +50,11 @@ agents:
 ```
 
 With `none`, the agent gets no memories in its prompt, stores none after its turns, and does not receive the `memory` tool.
-Credential-like values are removed on a best-effort basis before conversation text reaches memory automatically, through `mem0`, a plugin backend, auto-flush, a team's `MEMORY.md`, or a voice-call transcript sent to `mem0`; the transcript file itself is kept as spoken.
+Credential-like values are removed on a best-effort basis before conversation text reaches memory automatically, through `mem0`, Graph, a plugin backend, auto-flush, a team's `MEMORY.md`, or a voice-call transcript sent to `mem0`; the transcript file itself is kept as spoken.
 What an agent writes itself, with the `memory` tool or in a [dreaming](#dreaming) run, is stored as written.
 Conversation history is separate and stays in the session; see [History & Compaction](configuration/history.md).
-Memories retrieved for a reply [stay in that conversation's history](configuration/history.md#history-settings), so its later replies can still see them after the memory is deleted.
+Memories retrieved for a reply [stay in that conversation's history](configuration/history.md#history-settings), including when resuming a paused tool call.
+Editing or deleting a memory, disabling its backend, or restricting future searches does not remove it from existing conversation history.
 OpenClaw-compatible agents use this same backend selection.
 
 ## Memory Scopes
@@ -72,6 +74,7 @@ A configured team picks one backend from the members' effective backends, includ
 
 - All members use `file`: the team uses file memory.
 - All members use `none`: team memory is disabled.
+- A team cannot include an agent using `graph`.
 - Any other built-in combination, including `file` plus `none`, uses Mem0 with the configured `memory.embedder` and `memory.llm`.
 - If any member uses `plugin:<name>`, all members must resolve to that same selector; mixing it with any built-in (including `none`) or another plugin is invalid.
 
@@ -79,6 +82,26 @@ With built-in backends, a member's `none` setting disables only its own memory, 
 A `file` member of a team that uses Mem0 does not see that team's Mem0 memories in its own conversations.
 A plugin controls the visibility of its own records and whether it saves completed conversations.
 Ad hoc teams do not save shared team memory.
+
+## Backend: Graph
+
+Set `memory_backend: graph` for one agent, or `memory.backend: graph` as the default, and set [`knowledge_graph.model`](knowledge-graph.md) to the extraction model alias.
+If that agent inherits `defaults.knowledge_graph: true`, set `knowledge_graph: false` on the agent; using both on one agent is an error.
+The Graph provider does not enable the legacy `knowledge_graph` tool, and does not import that feature's data.
+
+Graph learns from new human statements in the background, not old chat history, recalled memories, agent replies, or tool output.
+An answered message can only teach the Graph provider in use when the agent first took it up, even when a restart splits a batched reply.
+MindRoom skips recognizable requests to save, edit, or forget memories, but indirect wording or a request mixed into one message with an assertion may not be recognized.
+Use the `memory` tool to save notes verbatim, or to correct or delete a single record by ID.
+Independently learned facts may still appear after you delete another record with the same text, and you can manage them separately.
+In standard mode, Graph can recall matches automatically for a requester whose agent offers `memory` search without approval or intervening tool hooks and whose AI policy permits the search.
+As with File and Mem0 memory, deleting a memory or restricting future recall does not scrub ordinary conversation history, summaries, or the context of a paused or interrupted reply.
+If semantic search is unavailable, `memory` search reports the failure and can still find explicit notes by keyword.
+If the graph database itself is unavailable, you can still save notes and manage saved notes and existing corrections by ID.
+
+Restarts retain the graph and notes.
+A new `knowledge_graph.generation` or incompatible embedder combination starts a learned graph without backfill and keeps explicit notes and corrections.
+Switching back to an earlier generation and embedder combination reuses its learned graph and ingestion progress if retained; switching does not erase them.
 
 ## Backend: `mem0`
 

@@ -405,10 +405,14 @@ Matrix sync callback
 | `knowledge_graph/scope.py` | Names each agent or private instance's graph and ingestion progress from its state root, backend, embedder, and generation so incompatible stores rebuild from sessions |
 | `knowledge_graph/store.py` | Episode, fact, and entity operations on a dedicated graph loop with a bounded pool of scoped RelateDB stores under `knowledge_graph/relate/`; health and the store registry |
 | `knowledge_graph/clients.py` | MindRoom's Graphiti clients: extraction, embedding, no reranking, and the RelateDB driver adapter |
+| `memory/_graph_backend.py` | Graph memory reads current Graphiti facts and routes exact saves and edits to the scoped ledger |
+| `memory/_graph_ledger.py` | Durable exact notes, same-ID corrections, and suppression markers, separate from Graphiti |
+| `memory/graph_admission.py` | Binds redacted original human input to its first Graph memory scope |
+| `knowledge_graph/turn_recall.py` | Checks the built agent and live tool offers before automatic Graph memory recall |
 | `knowledge_graph/async_support.py` | Cross-loop calls and the shared error for unusable model extraction output |
 | `knowledge_graph/usage.py` | Which conversation an extraction call's tokens are charged to |
 | `knowledge_graph/extraction.py` | What Graphiti is told when it extracts an episode: the entity types and the extraction instructions, built-in, configured, and the names of the episode's known entities |
-| `knowledge_graph/episodes.py` | Stored runs rendered as `conversation` and `tool_results` episodes, and thread classification |
+| `knowledge_graph/episodes.py` | Stored runs rendered as legacy `conversation` and `tool_results` episodes or original-human Graph memory episodes |
 | `knowledge_graph/names.py` | The one name of each known agent, person, and `knowledge_graph.aliases` entry: speaker labels, names listed for extraction, and lookups |
 | `knowledge_graph/ingestion.py` | Background ingestion passes over several graphs at once, with per-kind markers, backoff, and dropped episodes |
 | `knowledge_graph/legacy_ingestion.py` | Ingestion markers earlier releases kept as run keys in creation order, translated to log positions at configured startup |

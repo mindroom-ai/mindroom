@@ -359,6 +359,10 @@ _TABLES = (
         origin_server_ts BIGINT NOT NULL,
         source_json TEXT NOT NULL,
         semantic_consumer TEXT,
+        -- NULL is unknown legacy provenance; only a newly admitted, unclaimed event starts with ''.
+        first_memory_scope TEXT,
+        memory_mutation BOOLEAN NOT NULL DEFAULT FALSE,
+        memory_answer_run_id TEXT,
         -- The membership this event was admitted under, which is what refuses
         -- an answer written for a conversation the bot has since left. The
         -- delivery enqueue transaction derives its immutable owner here.

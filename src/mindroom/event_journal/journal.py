@@ -942,8 +942,8 @@ def _admit(
         """
         INSERT INTO journal_events (
             principal_id, event_id, room_id, thread_id, kind, sender,
-            origin_server_ts, source_json, membership_epoch, state
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            origin_server_ts, source_json, membership_epoch, state, first_memory_scope
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '')
         ON CONFLICT (principal_id, event_id) DO NOTHING
         RETURNING receipt_order
         """,

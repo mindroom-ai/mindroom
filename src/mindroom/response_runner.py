@@ -29,7 +29,7 @@ from mindroom.background_tasks import run_blocking_until_complete, run_coroutine
 from mindroom.bot_runtime_view import RunPhase
 from mindroom.cancellation import classify_cancel_source, current_task_is_process_shutdown
 from mindroom.config.judgment_resolution import cold_cache
-from mindroom.config.resolution import entity_timezone, show_reasoning, show_tool_calls
+from mindroom.config.resolution import entity_timezone, show_reasoning, show_tool_calls, uses_graph_memory
 from mindroom.contacts.turns import contact_kickoff_item, contact_room, contact_turn_instructions, contact_turn_tools
 from mindroom.conversation_resolver import DegradedThreadHistoryError, read_fresh_thread_history
 from mindroom.conversation_state_writer import ReplySession
@@ -59,6 +59,7 @@ from mindroom.history.storage import has_queued_force_compaction, read_scope_sta
 from mindroom.history.turn_recorder import TurnRecorder
 from mindroom.hooks.execution import bot_judgment_observation
 from mindroom.judgment.cold_cache import idle_seconds_before_turn, select_cold_cache_model
+from mindroom.knowledge_graph.scope import authorized_graph_memory_scope, memory_claim_scope
 from mindroom.llm.message_meta import EMPTY_META, MessageMeta
 from mindroom.matrix.conversation_hydration import ConversationReadError
 from mindroom.matrix.guarded_rooms import allowed_send, guarded_room
@@ -72,6 +73,7 @@ from mindroom.matrix_content_keys import (
     STREAM_STATUS_PENDING,
     collapsed_reply_content,
 )
+from mindroom.memory.graph_admission import human_input_record
 from mindroom.message_target import MessageTarget
 from mindroom.mid_turn_judgment import create_mid_turn_gate
 from mindroom.orchestration.runtime import log_cancelled_response
@@ -135,6 +137,7 @@ from mindroom.run_metadata_keys import (
     AI_RUN_METADATA_KEY,
     AUTOMATION_ORIGIN_RUN_METADATA_KEY,
     CONTINUED_RUNS_METADATA_KEY,
+    GRAPH_MEMORY_INPUT_KEY,
     HOOK_SOURCE_RUN_METADATA_KEY,
     MATRIX_SOURCE_EVENT_IDS_METADATA_KEY,
     TURN_INTENT_RUN_METADATA_KEY,
@@ -860,6 +863,7 @@ class ResponseRunner:
         request: ResponseRequest,
         *,
         history_scope: HistoryScope,
+        execution_identity: ToolExecutionIdentity | None = None,
     ) -> ResponseRequest | SourceFate:
         """Claim the reply this request answers, after the first source gate passed.
 
@@ -873,6 +877,13 @@ class ResponseRunner:
             if not await self._follow_up_due(request):
                 return Unclaimed(UnclaimedReason.NOT_DUE)
             request = await self._tighten_follow_up_request(request)
+        graph = self._graph_input_name(request, execution_identity) if history_scope.kind == "agent" else None
+        # Authenticated handoffs claim their discovery originals, never the steward's carrier text.
+        originals = (
+            request.prompt_source_event_ids
+            if request.payload_preparation is not None and request.payload_preparation.human_route
+            else tuple(event_id for event_id, _ in request.original_human_prompts)
+        )
         handle = await self.deps.replies.claim(
             sources=request.sources,
             room_id=request.room_id,
@@ -883,6 +894,9 @@ class ResponseRunner:
             driving_edit_id=request.response_envelope.source_event_id if request.edit_regeneration else None,
             existing_event_id=request.existing_event_id,
             interactive_span_id=request.interactive_span_id,
+            memory_claim=(self._memory_claim_scope(request, graph), frozenset(originals))
+            if graph and originals
+            else None,
         )
         if handle is ClaimRefused.NOTHING_TO_RUN:
             self.deps.logger.info(
@@ -1502,6 +1516,7 @@ class ResponseRunner:
         *,
         history_scope: HistoryScope,
         reply_entity_names: tuple[str, ...] = (),
+        execution_identity: ToolExecutionIdentity | None = None,
     ) -> ResponseRequest | SourceFate:
         """Pass locked authorization and terminal-source gates, then claim the reply, before setup."""
         if not await self.locked.request_remains_authorized(request, reply_entity_names=reply_entity_names):
@@ -1512,7 +1527,11 @@ class ResponseRunner:
         if not isinstance(prepared, ResponseRequest):
             assert not isinstance(prepared, _TerminalClaimedSource)
             return prepared
-        claimed = await self._claim_reply_span(prepared, history_scope=history_scope)
+        claimed = await self._claim_reply_span(
+            prepared,
+            history_scope=history_scope,
+            execution_identity=execution_identity,
+        )
         if not isinstance(claimed, ResponseRequest):
             return claimed
         if claimed.on_reply_claimed is not None:
@@ -2061,10 +2080,12 @@ class ResponseRunner:
                 reply_entity_names=member_names,
                 suppression=suppression,
             )
+        admission_config = self.deps.runtime.config
         admitted = await self._admit_locked_turn(
             request,
             history_scope=history_scope,
             reply_entity_names=member_names,
+            execution_identity=execution_identity,
         )
         if not isinstance(admitted, ResponseRequest):
             return admitted
@@ -2187,6 +2208,7 @@ class ResponseRunner:
                         history_scope=history_scope,
                         execution_identity=execution_identity,
                         participation=participation,
+                        admission_config=admission_config,
                     )
                 assert team_models is not None
                 return await self._prepare_team_turn(
@@ -2795,6 +2817,8 @@ class ResponseRunner:
                         extra_content=final_extra_content(),
                         empty_reply_text=model_call_limit_notice(recorder, quiet=request.allows_no_report),
                         run_succeeded=recorder.outcome == "completed",
+                        completed_run_id=recorder.run_id,
+                        memory_input=(recorder.run_metadata or {}).get(GRAPH_MEMORY_INPUT_KEY),
                         existing_event_id=shown_event_id,
                         allow_new_terminal_message=None if participation is None else lambda: participation.approved,
                     ),
@@ -2891,6 +2915,8 @@ class ResponseRunner:
                 extra_content=final_extra_content(),
                 empty_reply_text=model_call_limit_notice(recorder, quiet=request.allows_no_report),
                 run_succeeded=recorder.outcome == "completed",
+                completed_run_id=recorder.run_id,
+                memory_input=(recorder.run_metadata or {}).get(GRAPH_MEMORY_INPUT_KEY),
             ),
             progress,
             runtime.tool_context if request.contact is None else None,
@@ -3049,6 +3075,28 @@ class ResponseRunner:
             return resolved_model
         return selected
 
+    def _graph_input_name(self, request: ResponseRequest, identity: ToolExecutionIdentity | None) -> str | None:
+        config, paths = self.deps.runtime.config, self.deps.runtime_paths
+        origin = request.response_envelope.origin
+        if (
+            not uses_graph_memory(config, self.deps.agent_name)
+            or identity is None
+            or identity.requester_id != origin.requester_id
+            or request.contact is not None
+            or request.interactive_span_id is not None
+            or request.edit_regeneration
+            or request.rerun_of_event_id is not None
+            or not _requested_by_a_person(origin, config, paths)
+        ):
+            return None
+        scope = authorized_graph_memory_scope(self.deps.agent_name, config, paths, identity, None)
+        return scope.graph_name if scope is not None else None
+
+    @staticmethod
+    def _memory_claim_scope(request: ResponseRequest, graph: str) -> str:
+        envelope = request.response_envelope
+        return memory_claim_scope(graph, envelope.target.session_id, envelope.requester_id)
+
     async def _prepare_agent_turn(
         self,
         request: ResponseRequest,
@@ -3057,9 +3105,29 @@ class ResponseRunner:
         history_scope: HistoryScope,
         execution_identity: ToolExecutionIdentity,
         participation: ParticipationGate | None,
+        admission_config: Config,
     ) -> _LockedTurn:
         """Prepare an admitted agent turn: its model, runtime, effects, and the stream that runs it."""
         config = self.deps.runtime.config
+        handle = current_span()
+        assert handle is not None
+        replay = handle.span.kind is rl.SpanKind.REPLAY
+        if (
+            config is admission_config
+            and request.original_human_prompts
+            and (graph := self._graph_input_name(request, execution_identity)) is not None
+        ):
+            request = replace(
+                request,
+                matrix_run_metadata={
+                    **(request.matrix_run_metadata or {}),
+                    GRAPH_MEMORY_INPUT_KEY: human_input_record(
+                        request.original_human_prompts,
+                        scope=self._memory_claim_scope(request, graph),
+                        cap=config.knowledge_graph.ingest.max_episode_chars,
+                    ),
+                },
+            )
         kickoff = await contact_kickoff_item(config, self.deps.runtime_paths, request.response_envelope)
         if kickoff is not None:
             request = replace(request, transient_enrichment_items=(*request.transient_enrichment_items, kickoff))
@@ -3081,10 +3149,7 @@ class ResponseRunner:
             media=request.media or MediaInputs(),
         )
         session_id = request.response_envelope.target.session_id
-        handle = current_span()
-        assert handle is not None
         origin = f"turn:{handle.reply_id}:{handle.span.delivery_id}"
-        replay = handle.span.kind is rl.SpanKind.REPLAY
         store = (
             self.deps.runtime.orchestrator.workflow_engine.store if replay and not request.requires_model_loop else None
         )

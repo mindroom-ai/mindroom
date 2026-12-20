@@ -34,6 +34,7 @@ __all__ = [
     "intersect_allowlists",
     "is_mem0_extraction_allowed",
     "is_model_allowed",
+    "is_retained_embedder_allowed",
     "model_tags",
     "narrowed_ai_policy",
     "rebind_ai_policy_scope",
@@ -319,14 +320,19 @@ def require_mem0_llm_allowed(config: Config) -> None:
     require_tags_allowed(config.ai_policy, purpose="memory", destination="memory.llm", tags=tags)
 
 
+def is_retained_embedder_allowed(config: Config, live: Config) -> bool:
+    """Check the incoming policy against the embedder retained by this turn."""
+    embed = allowed_tags(live.ai_policy, "embedding")
+    return embed is None or not embed.isdisjoint(
+        retained_destination(config.memory.embedder, live.memory.embedder).tags,
+    )
+
+
 def is_mem0_extraction_allowed(config: Config, live: Config) -> bool:
     """Check whether the incoming policy still allows both retained Mem0 extraction destinations."""
-    policy = live.ai_policy
-    if (embed := allowed_tags(policy, "embedding")) is not None and embed.isdisjoint(
-        retained_destination(config.memory.embedder, live.memory.embedder).tags,
-    ):
+    if not is_retained_embedder_allowed(config, live):
         return False
-    if (extract_tags := allowed_tags(policy, "memory")) is None:
+    if (extract_tags := allowed_tags(live.ai_policy, "memory")) is None:
         return True
     llm = config.memory.llm
     return llm is not None and not extract_tags.isdisjoint(retained_destination(llm, live.memory.llm).tags)

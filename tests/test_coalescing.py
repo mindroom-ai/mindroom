@@ -34,7 +34,13 @@ from mindroom.coalescing.policy import (
 )
 from mindroom.commands.parsing import CommandType
 from mindroom.config.main import Config
-from mindroom.constants import MID_TURN_MODE_KEY, SUBMISSION_CONTENT_KEY
+from mindroom.constants import (
+    MID_TURN_MODE_KEY,
+    SUBMISSION_CONTENT_KEY,
+    VOICE_PREFIX,
+    VOICE_RAW_AUDIO_FALLBACK_KEY,
+    VOICE_TRANSCRIPT_KEY,
+)
 from mindroom.dispatch_handoff import PreparedIngress
 from mindroom.dispatch_recovery_context import turn_dispatch_recovery_active, turn_dispatch_recovery_scope
 from mindroom.dispatch_source import (
@@ -112,10 +118,16 @@ def _text_event(
     )
 
 
-def _image_event(event_id: str, origin_server_ts: int, *, submission: object = None) -> nio.RoomMessageImage:
+def _image_event(
+    event_id: str,
+    origin_server_ts: int,
+    *,
+    body: str = "photo.jpg",
+    submission: object = None,
+) -> nio.RoomMessageImage:
     """Build one plain Matrix image event, carrying a composer submission marker when one is given."""
     content: dict[str, object] = {
-        "body": "photo.jpg",
+        "body": body,
         "filename": "photo.jpg",
         "info": {"mimetype": "image/jpeg"},
         "msgtype": "m.image",
@@ -365,6 +377,54 @@ def test_goal_in_voice_and_media_batch_keeps_raw_source_prompts() -> None:
     assert turn.handled_turn.source_event_prompts is not None
     assert turn.handled_turn.source_event_prompts["$voice"] == "🎤 /goal inspect this"
     assert turn.media_events == (upload.event.raw_event,)
+
+
+def test_coalesced_media_evidence_omits_reply_scaffolding() -> None:
+    """Evidence keeps captions and transcripts, not the labels used in the reply prompt."""
+    upload = _image_pending("$blank", 1_000)
+    caption = "I built this model at Orchard"
+    captioned = _pending(_image_event("$caption", 2_000, body=caption))
+    fallback = _voice_pending("$fallback", f"{VOICE_PREFIX}[Attached voice message]", 3_000)
+    transcript = _voice_pending("$voice", f"{VOICE_PREFIX}I play the flute", 4_000)
+    for pending, marker in ((fallback, VOICE_RAW_AUDIO_FALLBACK_KEY), (transcript, VOICE_TRANSCRIPT_KEY)):
+        content = {**pending.event.source["content"], marker: True}
+        pending.event = replace(
+            pending.event,
+            payload_trusted=True,
+            source={**pending.event.source, "content": content},
+        )
+    events = [upload, captioned, fallback, transcript]
+    for pending in events:
+        pending.facts = replace(pending.facts, physical_sender_is_human=True)
+    turn = build_prepared_turn(
+        requester_coalescing_key(upload.room.room_id, "$thread", upload.facts.run_requester_id),
+        events,
+        queues_other_run=nothing_else_queued,
+    )
+    assert "[Attached image]" in turn.event.body
+    assert f"{VOICE_PREFIX}[Attached voice message]" in turn.event.body
+    assert f"{VOICE_PREFIX}I play the flute" in turn.event.body
+    assert turn.original_human_prompts == (("$caption", caption), ("$voice", "I play the flute"))
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["/goal Summarize the report", "  @General !goal Check the inventory", "/goal resume", "/help"],
+)
+def test_coalesced_evidence_excludes_individual_commands(command: str) -> None:
+    """A typed command stays in the turn but only its ordinary sibling is Graph evidence."""
+    text = "/notes/woodwork is where I keep my plans"
+    statement = _pending(_text_event("$statement", text, 1_000))
+    typed = _pending(_text_event("$command", command, 2_000))
+    statement.facts = replace(statement.facts, physical_sender_is_human=True)
+    typed.facts = replace(typed.facts, physical_sender_is_human=True, mention_names=("General",))
+    turn = build_prepared_turn(
+        requester_coalescing_key(statement.room.room_id, "$thread", statement.facts.run_requester_id),
+        [statement, typed],
+        queues_other_run=nothing_else_queued,
+    )
+    assert turn.handled_turn.source_event_prompts == {"$statement": text, "$command": command}
+    assert turn.original_human_prompts == (("$statement", text),)
 
 
 def test_bare_goal_uses_a_substantive_sibling_as_its_task() -> None:

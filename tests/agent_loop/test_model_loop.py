@@ -1795,6 +1795,38 @@ async def test_a_tool_exception_is_an_error_result_not_a_failed_loop() -> None:
 # --- interrupted requests --------------------------------------------------------------------------------------------
 
 
+async def test_cancelled_memory_proposal_admission_records_unrun_calls_for_recovery(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Losing the reply span during proposal observation stops even the output-limit refusal path."""
+
+    def memory(action: str, content: str) -> str:
+        pytest.fail(f"A cancelled call ran: {action} {content}")
+
+    observe = AsyncMock(side_effect=asyncio.CancelledError)
+    monkeypatch.setattr("mindroom.agent_loop.model_loop.record_memory_write_proposal", observe)
+    answer_batch = Mock(side_effect=AssertionError("The refusal policy ran after losing the span"))
+    model = ScriptedModel([_cut_off_calls(tool_call("memory", "write", action="add", content="note"))])
+    messages = _prompt()
+    record = run_record()
+
+    with pytest.raises(asyncio.CancelledError):
+        await run_loop(
+            spec(model, toolkit(memory, name="memory", registered_toolkit="memory")),
+            messages,
+            record=record,
+            hooks=LoopHooks(answer_tool_calls=answer_batch),
+        )
+
+    observe.assert_awaited_once_with()
+    answer_batch.assert_not_called()
+    assert [message.role for message in messages] == ["system", "user", "assistant"]
+    assert record.tools is not None
+    [refused] = record.tools
+    assert (refused.tool_call_id, refused.is_error, refused.tool_args) == ("write", True, None)
+    assert record.counted_tool_calls == 0
+
+
 async def test_cancellation_mid_stream_settles_the_received_usage_once() -> None:
     streaming = asyncio.Event()
     hold = asyncio.Event()

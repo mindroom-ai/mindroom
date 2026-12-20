@@ -35,7 +35,7 @@ from graphiti_core.utils.maintenance import edge_operations
 from structlog.testing import capture_logs
 
 from mindroom.ai_policy import AIPolicyError, _narrow_ai_policy_scope, agent_ai_policy_scope
-from mindroom.config.agent import AgentConfig
+from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
@@ -65,6 +65,8 @@ if TYPE_CHECKING:
     from graphiti_core.driver.relate import QueryResult, RelateTransaction
     from graphiti_core.prompts.models import Message
     from pydantic import BaseModel
+
+    from mindroom.knowledge_graph.store import _OpenGraph
 
 ALPHA = GraphScope(agent_name="mind", execution_identity=None, graph_name="kg_" + "a" * 24)
 BETA = GraphScope(agent_name="mind", execution_identity=None, graph_name="kg_" + "b" * 24)
@@ -1430,6 +1432,57 @@ async def test_a_scope_queued_at_the_pool_lock_checks_the_live_embedder(store: G
             await asyncio.wait_for(store._run(borrow_after_reload()), timeout=15)
         assert _native(original).state is StoreState.OPEN
         assert not Path(_native(original).database).with_name(scope.graph_name).exists()
+
+
+@pytest.mark.asyncio
+async def test_queued_shared_graph_memory_scope_becomes_stale_when_private(store: GraphitiStore) -> None:
+    """A borrow queued before reload must not open the old shared scope or report a store failure."""
+    config = store._config_provider()
+    config.agents["mind"].memory_backend = "graph"
+    scope = graph_scope("mind", config, store._runtime_paths, None)
+    updated = config.model_copy(deep=True)
+    updated.agents["mind"].private = AgentPrivateConfig(per="user")
+    await _opened_client(store, BETA)
+
+    async def borrow_after_reload() -> None:
+        lock = store._lock
+        assert lock is not None
+        async with lock:
+            pending = asyncio.create_task(_opened_client(store, scope))
+            await asyncio.sleep(0)  # Same graph loop: the borrower yields at the held lock.
+            assert not pending.done()
+            store._config_provider = lambda: updated
+        await pending
+
+    with pytest.raises(StaleGraphScopeError):
+        await asyncio.wait_for(store._run(borrow_after_reload()), timeout=15)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("edit", [False, True])
+async def test_graph_memory_scope_is_rechecked_after_cold_open(
+    store: GraphitiStore,
+    monkeypatch: pytest.MonkeyPatch,
+    edit: bool,
+) -> None:
+    """A scope change while the database is opening must prevent the leased operation."""
+    config = store._config_provider()
+    config.agents["mind"].memory_backend = "graph"
+    scope = graph_scope("mind", config, store._runtime_paths, None)
+    updated = config.model_copy(deep=True)
+    updated.knowledge_graph.generation += 1
+    original = store._open_graph
+
+    async def open_during_reload(name: str, embedder: MindRoomEmbedder) -> _OpenGraph:
+        opened = await original(name, embedder)
+        store._config_provider = lambda: updated
+        return opened
+
+    monkeypatch.setattr(store, "_open_graph", open_during_reload)
+    operation = AsyncMock()
+    with pytest.raises(StaleGraphScopeError):
+        await store._run_scoped(scope, operation, edit=edit)
+    operation.assert_not_awaited()
 
 
 @pytest.mark.asyncio

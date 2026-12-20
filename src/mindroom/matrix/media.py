@@ -34,6 +34,7 @@ __all__ = [
     "MatrixMediaEvent",
     "MatrixMediaUpstreamError",
     "cached_homeserver_max_upload_size",
+    "caption_from_media_content",
     "carried_media_content",
     "decrypt_media_bytes",
     "download_media_bytes",
@@ -504,11 +505,15 @@ def extract_media_caption(
     """Extract user caption from Matrix media event content using MSC2530 semantics."""
     source = event.source
     content = source.get("content", {}) if isinstance(source, dict) else {}
+    return caption_from_media_content(content, event.body) or default
+
+
+def caption_from_media_content(content: Mapping[str, object], body: object) -> str | None:
+    """Recognize an MSC2530 caption, not a filename sent as the body of an upload."""
     filename = content.get("filename")
-    body = event.body
     if isinstance(filename, str) and filename and isinstance(body, str) and body and filename != body:
         return body
-    return default
+    return None
 
 
 def carried_media_content(event: nio.RoomMessageMedia | nio.RoomEncryptedMedia) -> dict[str, Any]:

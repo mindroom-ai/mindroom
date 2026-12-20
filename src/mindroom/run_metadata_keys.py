@@ -8,6 +8,7 @@ __all__ = [
     "CONTINUED_RUNS_METADATA_KEY",
     "DIRECT_CHILD_RUNS_KEY",
     "GOAL_START_INVOCATION_METADATA_KEY",
+    "GRAPH_MEMORY_INPUT_KEY",
     "HOOK_SOURCE_RUN_METADATA_KEY",
     "LEGACY_COST_ID",
     "MATRIX_EVENT_ID_METADATA_KEY",
@@ -30,6 +31,9 @@ __all__ = [
 
 AI_RUN_METADATA_VERSION = 1
 AI_RUN_METADATA_KEY = "io.mindroom.ai_run"
+
+# Original human input admitted as evidence for one Graph memory generation.
+GRAPH_MEMORY_INPUT_KEY = "graph_memory_input"
 
 # Run metadata key holding the trusted hook source of the message that started the run, such as an automation prompt.
 HOOK_SOURCE_RUN_METADATA_KEY = "hook_source"

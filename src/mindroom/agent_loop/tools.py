@@ -14,6 +14,7 @@ from mindroom.llm.messages import MEDIA_FOLLOW_UP_TEXT, Message
 from mindroom.llm.runs import FailingTool, ToolExecution
 from mindroom.logging_config import get_logger
 from mindroom.redaction import redact_sensitive_text
+from mindroom.tool_system.call_record import is_memory_write
 from mindroom.tool_system.context_bound_streams import callback_event_stream, closing_async_stream
 from mindroom.tool_system.context_scope import get_detached_requester_context, get_tool_runtime_context
 from mindroom.tool_system.invocation import (
@@ -413,6 +414,26 @@ def _plan_call(
     return PlannedCall(function=function, execution=execution, index=index)
 
 
+def has_memory_write_proposal(tool_calls: Sequence[Mapping[str, Any]], functions: Mapping[str, ToolFunction]) -> bool:
+    """Decode only memory candidates and recognize typed writes before the batch can be refused."""
+    function = functions.get("memory")
+    if function is None:
+        return False
+    for call in tool_calls:
+        payload = call.get("function") or {}
+        if payload.get("name") != "memory":
+            continue
+        arguments = parse_tool_arguments(payload.get("arguments"), function)
+        if not isinstance(arguments, dict) or not is_memory_write(function, arguments):
+            continue
+        try:
+            validate_tool_arguments(function, arguments)
+        except InvalidToolArgumentsError:
+            continue
+        return True
+    return False
+
+
 def answered_tool_batch(answers: Sequence[Message]) -> ToolBatch:
     """Return the batch of calls a loop hook answered with ``answers``, one per call in call order, instead of running.
 
@@ -638,6 +659,7 @@ __all__ = [
     "dispatch_tool_calls",
     "failed_answer",
     "failing_tool_stop_text",
+    "has_memory_write_proposal",
     "ignored_refusal",
     "media_follow_up",
     "offered_toolkits",
