@@ -75,6 +75,7 @@ from tests.history_helpers import (
     _team_session,
     compact_runs,
     completed_outcome,
+    expire_compaction_during_sizing,
     folded_run_ids,
     stamp_request_identity,
     summary_rows_of,
@@ -1839,9 +1840,10 @@ async def test_prepare_history_for_run_compaction_failure_clears_force_flag(
     *,
     sizing_expires: bool,
 ) -> None:
+    timeout = 10.0
     config, runtime_paths = _make_config(
         tmp_path,
-        compaction=CompactionOverrideConfig(enabled=True, timeout_seconds=10),
+        compaction=CompactionOverrideConfig(enabled=True, timeout_seconds=timeout),
         context_window=64_000,
     )
     storage = create_session_storage("test_agent", config, runtime_paths, execution_identity=None)
@@ -1869,16 +1871,7 @@ async def test_prepare_history_for_run_compaction_failure_clears_force_flag(
 
     install_model_providers(monkeypatch, {"default": summary_model()})
     if sizing_expires:
-        elapsed = 0.0
-        real_size = RequestSizer.size
-
-        def expire_during_size(self: RequestSizer, request: ModelRequest, *, now: float | None = None) -> RequestSize:
-            nonlocal elapsed
-            elapsed = 10.0
-            return real_size(self, request, now=now)
-
-        monkeypatch.setattr("mindroom.history.summary_call.monotonic", lambda: elapsed)
-        monkeypatch.setattr(RequestSizer, "size", expire_during_size)
+        expire_compaction_during_sizing(monkeypatch, timeout_seconds=timeout)
     summarize = AsyncMock(side_effect=RuntimeError("summary failed"))
     with patch("mindroom.history.summarizer.generate_compaction_summary", summarize):
         prepared = await prepare_history_for_run_for_test(

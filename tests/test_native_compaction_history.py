@@ -103,6 +103,7 @@ from tests.history_helpers import (
     _team_session,
     compact_runs,
     completed_outcome,
+    expire_compaction_during_sizing,
     record_native_checkpoint,
     stamp_request_identity,
 )
@@ -2056,29 +2057,24 @@ async def test_required_portable_compaction_counts_canonical_sizing_toward_deadl
     assert not model.capabilities.native_compaction_client_triggered
     config, context, _warm = _native_scope_fixture(tmp_path, model, native)
     config.models["default"] = ModelConfig(provider="openai", id=model.identity.id, context_window=120_000)
+    timeout = 10.0
     config.defaults.compaction = CompactionConfig(
         threshold_tokens=10_000,
         replay_window_tokens=12_000,
         reserve_tokens=1_000,
-        timeout_seconds=10,
+        timeout_seconds=timeout,
     )
-    elapsed = 0.0
-    real_size = RequestSizer.size
-
-    def charge_canonical_size(self: RequestSizer, request: ModelRequest, *, now: float | None = None) -> RequestSize:
-        nonlocal elapsed
-        if self.model is model and request.native_compaction is None:
-            elapsed = 10.0
-        return real_size(self, request, now=now)
-
-    monkeypatch.setattr("mindroom.history.summary_call.monotonic", lambda: elapsed)
-    monkeypatch.setattr(RequestSizer, "size", charge_canonical_size)
+    clock = expire_compaction_during_sizing(
+        monkeypatch,
+        timeout_seconds=timeout,
+        when=lambda sizer, request: sizer.model is model and request.native_compaction is None,
+    )
     portable = summary_model("Unexpected portable summary.")
     install_model_providers(monkeypatch, {"default": portable})
 
     prepared = await _prepare(model, config, context)
 
-    assert elapsed == 10.0
+    assert clock() == timeout
     assert prepared.compaction_decision.reason == "request_exceeds_limit"
     assert not portable.requests
     assert prepared.compaction_reply_outcome == "timeout"

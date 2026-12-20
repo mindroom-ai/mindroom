@@ -670,7 +670,7 @@ def test_retry_policy_does_not_retry_a_final_provider_error() -> None:
 
 
 def test_retry_policy_shrinks_on_typed_size_errors_not_on_wording() -> None:
-    """Only typed size signals and the deadline shrink the input; a provider error's timeout wording never does."""
+    """Shrink for typed shrinkable errors, not an expired operation deadline or untyped timeout wording."""
     policy = DEFAULT_SUMMARY_RETRY_POLICY
 
     def retry_budget(error: Exception) -> int | None:

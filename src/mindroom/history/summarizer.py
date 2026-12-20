@@ -444,7 +444,7 @@ async def _try_fork_summary(  # noqa: C901 - keep the fork outcome and downgrade
         )
         await _validate_summary(summary, max_summary_tokens, model, validate_final_summary)
     except Exception as exc:
-        if committed_work.is_set() or isinstance(exc, CompactionDeadlineExceededError) or _terminal_summary_error(exc):
+        if committed_work.is_set() or _terminal_summary_error(exc):
             raise
         deadline.remaining()
         if isinstance(exc, WarmCacheUnavailableError):
@@ -475,7 +475,9 @@ async def _try_fork_summary(  # noqa: C901 - keep the fork outcome and downgrade
 
 
 def _terminal_summary_error(error: Exception) -> bool:
-    return isinstance(error, AIPolicyError) or (isinstance(error, ProviderError) and error.code in NOT_REROUTABLE_CODES)
+    return isinstance(error, (CompactionDeadlineExceededError, AIPolicyError)) or (
+        isinstance(error, ProviderError) and error.code in NOT_REROUTABLE_CODES
+    )
 
 
 type _XmlBudget = Literal["each_chunk", "last_chunk", "none"]
@@ -634,7 +636,7 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
                 logger.warning("Compaction summary chunk failed", **fields, error=failure_text(exc))
                 if isinstance(exc, AIPolicyError) and candidate.eligible is not None:
                     break
-                if isinstance(exc, CompactionDeadlineExceededError) or _terminal_summary_error(exc):
+                if _terminal_summary_error(exc):
                     raise
                 deadline.remaining()
                 last_error = exc

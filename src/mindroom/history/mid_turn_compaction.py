@@ -435,12 +435,13 @@ async def _size_request_if_compaction_due(
     state: LoopState,
     live_request: ModelRequest,
     *,
-    requested: bool,
+    deadline: CompactionDeadline | None,
 ) -> RequestSize | None:
-    """Return the sized request when compaction should proceed, pruning first or emitting the gauge when not."""
+    """Size under an explicit fold's deadline, or size and prune to decide whether an automatic fold is due."""
     # Sizing can tokenize the whole request, so it stays off the event loop that serves every room.
     request_size = await asyncio.to_thread(policy.sizer.size, live_request)
-    if requested:
+    if deadline is not None:
+        deadline.remaining()
         return request_size
     trigger = _mid_turn_trigger(policy, live_request)
     if trigger is None:
@@ -556,17 +557,10 @@ async def _prepare_request(compaction: _MidTurnCompaction, state: LoopState) -> 
     try:
         # An explicit fold is already due; automatic sizing still decides whether to compact at all.
         deadline = CompactionDeadline(plan.compaction_timeout_seconds) if requested else None
-        request_size = await _size_request_if_compaction_due(
-            compaction,
-            policy,
-            state,
-            live_request,
-            requested=requested,
-        )
+        request_size = await _size_request_if_compaction_due(compaction, policy, state, live_request, deadline=deadline)
         if request_size is None:
             return
         deadline = deadline or CompactionDeadline(plan.compaction_timeout_seconds)
-        deadline.remaining()
         layout = _layout(state.messages, compaction.prompt_id, scoped=scope_fold is not None)
         if not layout.folded and all(is_compaction_summary(message) for message in layout.history):
             # Nothing but an earlier summary would fold, so compacting again cannot shrink the request.

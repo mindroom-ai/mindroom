@@ -158,6 +158,7 @@ from tests.history_helpers import (
     _make_config,
     _plugin,
     _session,
+    expire_compaction_during_sizing,
     folded_run_ids,
     folds_of,
     log_of,
@@ -2992,34 +2993,54 @@ async def test_indirect_compaction_failure_reaches_the_continuing_model(
 
 
 @pytest.mark.asyncio
+async def test_automatic_mid_turn_deadline_expiry_does_not_abort_reply(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    summary_calls: SummaryCalls,
+) -> None:
+    config, paths = _config(tmp_path, context_window=8000, replay_window_tokens=4000)
+    assert config.defaults.compaction is not None
+    timeout = 1e-9
+    config.defaults.compaction.timeout_seconds = timeout
+    # Expire on the first deadline check after construction, without advancing asyncio's clock.
+    readings = iter((0.0, timeout))
+    monkeypatch.setattr("mindroom.history.summary_call.monotonic", lambda: next(readings, timeout))
+    model = ScriptedModel([calls(tool_call("probe", "probe"), metrics=usage(4000, 1)), answer("Task complete")])
+
+    record = await _run(_Agent(model, config, paths), "Do the task")
+
+    assert record.status is RunStatus.completed
+    assert record.content == "Task complete"
+    assert next(readings, None) is None
+    assert not summary_calls.inputs
+    _, continued = model.requests
+    assert continued.messages[-1].content == TOOL_RESULT
+
+
+@pytest.mark.asyncio
 async def test_manual_mid_turn_deadline_includes_request_sizing(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     config, paths = _config(tmp_path, enabled=False)
     assert config.defaults.compaction is not None
-    config.defaults.compaction.timeout_seconds = 10
+    timeout = 10.0
+    config.defaults.compaction.timeout_seconds = timeout
     model = ScriptedModel([calls(tool_call("compact_context", "fold")), answer("Done")])
     summary = summary_model("Unexpected summary.")
     install_model_providers(monkeypatch, {"summary": summary})
-    elapsed = 0.0
-    real_size = RequestSizer.size
-
-    def expire_during_size(self: RequestSizer, request: ModelRequest, *, now: float | None = None) -> RequestSize:
-        nonlocal elapsed
-        if self.model is model:
-            elapsed = 10.0
-        return real_size(self, request, now=now)
-
-    monkeypatch.setattr("mindroom.history.summary_call.monotonic", lambda: elapsed)
-    monkeypatch.setattr(RequestSizer, "size", expire_during_size)
+    clock = expire_compaction_during_sizing(
+        monkeypatch,
+        timeout_seconds=timeout,
+        when=lambda sizer, _: sizer.model is model,
+    )
     hook_context, observed = _observed_compaction_hooks(config, paths)
     agent = _Agent(model, config, paths, extra_toolkits=(_compact_context_toolkit(config, paths),))
 
     with tool_runtime_context(hook_context):
         record = await _run(agent, "Do the task")
 
-    assert elapsed == 10.0
+    assert clock() == timeout
     assert not summary.requests
     assert not observed
     assert record.status is RunStatus.completed

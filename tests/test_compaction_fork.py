@@ -1888,18 +1888,12 @@ async def test_fork_fallback_refusal_and_timeout_budget() -> None:
     )
     assert any(entry.get("fork_fallback_reason") == "safeguard_refusal" for entry in logs)
 
-    # 2. ModelSafeguardRefusal WITHOUT fallback and fork timeout both bound XML fallback to max_attempts=1.
-    for steps, timeout_s, expected_reason in [
-        ([_raise_step(refusal)], 10.0, "safeguard_refusal"),
-        (
-            [_raise_step(ProviderError("transport timed out", provider="openai", code=TRANSPORT_TIMEOUT))],
-            10.0,
-            "timeout",
-        ),
-    ]:
+    # 2. A safeguard refusal without a fallback and a transport timeout both limit XML fallback to one attempt.
+    transport_timeout = ProviderError("transport timed out", provider="openai", code=TRANSPORT_TIMEOUT)
+    for error, expected_reason in [(refusal, "safeguard_refusal"), (transport_timeout, "timeout")]:
         err = ProviderUnavailable("transient", provider="openai")
         xml_primary = summary_model(err, "no-retry", model_id=_ID.id, provider=_ID.provider)
-        _, summarizer, fork, runs = _fork_case(steps, xml_primary, timeout_s=timeout_s)
+        _, summarizer, fork, runs = _fork_case([_raise_step(error)], xml_primary)
         with capture_logs() as logs, pytest.raises(ProviderUnavailable):
             await summarize_runs(summarizer, None, runs, fork=fork)
         assert len(xml_primary.requests) == 1

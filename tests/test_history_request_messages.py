@@ -46,7 +46,7 @@ from mindroom.llm.runs import AnyRunRecord, RunRecord, RunStatus, TeamRunRecord
 from mindroom.media_inputs import MediaInputs
 from mindroom.run_metadata_keys import MATRIX_EVENT_ID_METADATA_KEY
 from mindroom.session_storage.types import ConversationSession
-from tests.history_helpers import _ALL_HISTORY_SETTINGS
+from tests.history_helpers import replay_settings
 from tests.llm.agno_dict_helpers import stored_run_record
 from tests.session_storage.goldens import LEGACY_AGNO3, loaded_sessions
 from tests.support.sessions import seed_session
@@ -72,22 +72,21 @@ _SUMMARY_FOLLOWS = MessageMeta(compaction_summary_follows=True)
 
 @pytest.mark.parametrize("case", ["limited", "unlimited", "summary-only", "disabled", "unavailable"])
 def test_final_replay_reports_actual_visible_and_selected_messages(case: str) -> None:
-    old, recent, hidden = [
-        RunRecord(run_id=name, agent_id=_AGENT.scope_id, status=RunStatus.completed)
-        for name in ("old", "recent", "hidden")
-    ]
-    old.messages = [Message(role="user", content="old question")]
-    recent.messages = [
-        Message(role="user", content="recent question"),
-        Message(role="assistant", tool_calls=[{"id": "tool-1"}]),
-        Message(role="tool", tool_call_id="tool-1", content="tool result"),
-        Message(role="assistant", content="recent answer"),
-    ]
-    hidden.status = RunStatus.paused
-    hidden.messages = [Message(role="user", content="hidden question")]
     session = replace(
         new_scope_session(session_id="replay", scope=_AGENT),
-        runs=[old, recent, hidden],
+        runs=[
+            _agent_run("old", messages=[Message(role="user", content="old question")]),
+            _agent_run(
+                "recent",
+                messages=[
+                    Message(role="user", content="recent question"),
+                    Message(role="assistant", tool_calls=[{"id": "tool-1"}]),
+                    Message(role="tool", tool_call_id="tool-1", content="tool result"),
+                    Message(role="assistant", content="recent answer"),
+                ],
+            ),
+            _agent_run("hidden", messages=[Message(role="user", content="hidden question")], status=RunStatus.paused),
+        ],
         summary=_SUMMARY,
     )
     plan = ResolvedReplayPlan(mode="configured", estimated_tokens=0, add_history_to_context=True)
@@ -103,7 +102,7 @@ def test_final_replay_reports_actual_visible_and_selected_messages(case: str) ->
     elif case == "disabled":
         plan = NO_STORED_HISTORY
         limits = dict.fromkeys(("num_history_runs", "num_history_messages", "max_tool_calls_from_history"), 0)
-    settings = replace(_ALL_HISTORY_SETTINGS, max_tool_calls_from_history=tool_cap)
+    settings = replay_settings(max_tool_calls_from_history=tool_cap)
 
     with capture_logs() as logs:
         history, summary = replayed_history(None if case == "unavailable" else session, _AGENT, settings, plan)
