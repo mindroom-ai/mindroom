@@ -1430,6 +1430,12 @@ def _resolve_named_shell_dispatch(
         context = get_tool_runtime_context()
         # A retained toolkit can outlive its agent's named worker grant.
         config = live_runtime_config() or config
+    call = current_tool_call()
+    if call is not None and call.context.approved_worker_digest is not None and call.context.worker_approval_options:
+        inherited = {
+            key: value for key, value in call.context.worker_approval_options.items() if arguments.get(key) is None
+        }
+        arguments = arguments | inherited
     named = named_worker_call(
         name,
         arguments.get("resource_profile"),
@@ -1461,7 +1467,7 @@ def _resolve_named_shell_dispatch(
             ),
         )
     assert named is not None
-    if (call := current_tool_call()) is not None and (digest := call.context.approved_worker_digest) is not None:
+    if call is not None and (digest := call.context.approved_worker_digest) is not None:
         named = replace(
             named,
             check_approved_placement=functools.partial(

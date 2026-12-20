@@ -55,7 +55,7 @@ from mindroom.tool_approval_grants import (
 from mindroom.tool_system.tool_calls import sanitize_failure_text, sanitize_failure_value
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterator
+    from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterator, Mapping
 
     from mindroom.approval.recovery import ApprovalRecovery
     from mindroom.approval.tool_approval import BackgroundScriptToolOrigin
@@ -314,6 +314,7 @@ class ApprovalManager:
         grant_operation: ApprovalOperation | None,
         explicit_confirmation: bool = False,
         toolkit_name: str | None = None,
+        worker_options: Mapping[str, object] | None = None,
     ) -> ApprovalCardReservation | None:
         """Prepare the frozen card payload of one paused-reply call without creating delivery debt."""
         explicit_confirmation = explicit_confirmation or requires_exact_worker_approval(tool_name)
@@ -323,6 +324,7 @@ class ApprovalManager:
             tool_name=tool_name,
             toolkit_name=toolkit_name,
             raw_arguments=arguments,
+            worker_options=worker_options,
             agent_name=agent_name,
             sender_entity=entity_name,
             room_id=room_id,
@@ -374,6 +376,7 @@ class ApprovalManager:
         response_event_id: str | None = None,
         explicit_confirmation: bool = False,
         expected_worker_digest: str | None = None,
+        worker_options: Mapping[str, object] | None = None,
     ) -> BackgroundApprovalDecision:
         """Publish and await one durable exact-call background approval.
 
@@ -407,6 +410,7 @@ class ApprovalManager:
             tool_name=tool_name,
             toolkit_name=origin.toolkit_name,
             raw_arguments=arguments,
+            worker_options=worker_options,
             agent_name=agent_name,
             sender_entity=entity_name or agent_name,
             room_id=room_id,
@@ -641,6 +645,7 @@ class ApprovalManager:
         target_fields: dict[str, object],
         grant_operation: ApprovalOperation | None = None,
         fresh_worker: bool = False,
+        worker_options: Mapping[str, object] | None = None,
     ) -> ApprovalCardReservation | None:
         """Prepare one shared pending-card payload for a typed exact-call target."""
         arguments, arguments_digest = approval_card_arguments(
@@ -649,6 +654,7 @@ class ApprovalManager:
             self.runtime_paths,
             agent_name=agent_name,
             fresh_worker=fresh_worker,
+            worker_options=worker_options,
         )
         event_arguments = await asyncio.to_thread(_build_event_arguments, arguments)
         content = self._pending_event_content(

@@ -125,6 +125,8 @@ class ToolExecution:
     pause_id: str | None = None
     # Whether an errored call counts toward the consecutive-tool-failure circuit breaker; transient (not persisted).
     counts_as_tool_failure: bool = field(default=True, compare=False, repr=False)
+    # Internal projection of omitted named-worker options, not part of the authored call.
+    worker_approval_options: dict[str, object] | None = field(default=None, repr=False)
     # Only the trusted approval decision on this dispatch sets this, never a stored run record.
     human_approved: bool = field(default=False, compare=False, repr=False)
     approved_worker_digest: str | None = field(default=None, compare=False, repr=False)

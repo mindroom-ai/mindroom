@@ -25,7 +25,7 @@ from mindroom.approval.execution import (
 )
 from mindroom.approval.placement import approval_tool_digest
 from mindroom.approval.receipt_readers import approval_receipt_context
-from mindroom.approval.response import continuation_target
+from mindroom.approval.response import continuation_target, plan_approval_calls
 from mindroom.approval.tool_owners import required_approval_tool_names
 from mindroom.config.main import Config
 from mindroom.config.models import CompactionConfig, ModelConfig
@@ -264,26 +264,32 @@ async def _assert_named_worker_resume(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("second_environment", "rotate_default"),
+    ("second_environment", "rotate_default", "follow_up"),
     [
-        (None, False),
-        ("tools", False),
-        ("default", False),
-        pytest.param(None, True, id="restart-with-new-default"),
-        pytest.param("tools", True, id="selected-image-survives-default-rotation"),
+        (None, False, None),
+        ("tools", False, None),
+        ("default", False, None),
+        pytest.param(None, True, None, id="restart-with-new-default"),
+        pytest.param("tools", True, None, id="selected-image-survives-default-rotation"),
+        pytest.param(None, False, "environment", id="inherited-environment-after-teardown"),
+        pytest.param(None, False, "mount", id="inherited-read-only-mount-after-teardown"),
+        pytest.param(None, False, "rotate", id="inherited-image-change-refused"),
+        pytest.param(None, False, "conflict", id="inherited-environment-conflicting-lock-refused"),
     ],
 )
-async def test_a_named_shell_call_gets_a_worker_after_approval_pauses_its_reply(
+async def test_a_named_shell_call_gets_a_worker_after_approval_pauses_its_reply(  # noqa: C901, PLR0915 - shared setup for native approval generations
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     second_environment: str | None,
     rotate_default: bool,
+    follow_up: str | None,
 ) -> None:
-    """Every approved command in a native batch must run in the placement its card bound."""
+    """Every approved command in a native batch must run in the placement it inherited or requested."""
     from mindroom.workers import named  # noqa: PLC0415
     from mindroom.workers.runtime import idle_worker_cleanup_owner  # noqa: PLC0415
     from tests.test_named_workers import (  # noqa: PLC0415
         _FakeBackend,
+        _retired,
         _route_through,
         _static_worker_manager_lease,
     )
@@ -297,7 +303,10 @@ async def test_a_named_shell_call_gets_a_worker_after_approval_pauses_its_reply(
             "MINDROOM_WORKER_CLEANUP_INTERVAL_SECONDS": "30",
             "MINDROOM_SANDBOX_PROXY_TOKEN": "test-token",
             "MINDROOM_KUBERNETES_WORKER_ENVIRONMENTS_JSON": json.dumps(
-                {"tools": {"image": "runner/tools@sha256:" + "a" * 64, "description": "Extra tools"}},
+                {
+                    "tools": {"image": "runner/tools@sha256:" + "a" * 64, "description": "Extra tools"},
+                    "other": {"image": "runner/tools@sha256:" + "a" * 64, "description": "Other tools"},
+                },
             ),
         },
     )
@@ -328,9 +337,21 @@ async def test_a_named_shell_call_gets_a_worker_after_approval_pauses_its_reply(
         batch["second"] = {"args": ["printf", "second"], "worker": "build", "sandbox": True}
         if second_environment == "tools":
             batch["second"]["environment"] = "tools"
+    inherited_args = {"args": ["printf", "inherited"], "worker": "build"}
+    if follow_up == "mount":
+        batch["approved"].update(mount_dir="inputs", mount_read_only=True)
+    elif follow_up:
+        batch["approved"]["environment"] = "tools"
+    next_batch = [tool_call("run_worker_command", "inherited", **inherited_args)]
+    if follow_up == "conflict":
+        next_batch.insert(
+            0,
+            tool_call("run_worker_command", "competing", args=["true"], worker="build", environment="other"),
+        )
     model = _CheckedModel(
         [
             calls(*(tool_call("run_worker_command", call_id, **args) for call_id, args in batch.items())),
+            *([calls(*next_batch)] if follow_up else []),
             answer("Done."),
         ],
     )
@@ -358,6 +379,67 @@ async def test_a_named_shell_call_gets_a_worker_after_approval_pauses_its_reply(
     )
     assert context is not None
     context = replace(context, config=config, config_provider=lambda: config, runtime_paths=paths)
+    if follow_up == "mount":
+        (context.agent_workspace_root() / "inputs").mkdir(parents=True)
+
+    async def execute(
+        approval: ApprovalContinuation,
+        effective_paths: RuntimePaths,
+    ) -> CompletedApprovalRun | PausedAttempt:
+        rebuilt = replace(runner.approvals._approval_execution, config=lambda: config, runtime_paths=effective_paths)
+        return await rebuilt.continue_run(
+            approval,
+            paused_answer=PausedAnswer(),
+            tool_context=replace(context, runtime_paths=effective_paths),
+            tool_trace_collector=[],
+            progress=None,
+            system_enrichment_items=(),
+            quiet=False,
+        )
+
+    async def approve_follow_up(pause: PausedAttempt, prior: ApprovalContinuation) -> None:
+        first = backend.specs[0]
+        assert await _retired(backend) == [first.worker_key]
+        assert pause.tools[-1].tool_args == inherited_args
+        with tool_runtime_context(context):
+            plan = await plan_approval_calls(
+                tuple((tool, "general") for tool in pause.tools),
+                config=config,
+                runtime_paths=paths,
+                requester_id=identity.requester_id,
+                toolkit_owners=pause.toolkit_owners,
+                room_id=identity.room_id,
+                thread_id=identity.thread_id,
+            )
+        approval = replace(prior, calls=tuple(replace(call, decision=ApprovalDecision.APPROVED) for call in plan.calls))
+        if follow_up == "rotate":
+            changed_paths = replace(
+                paths,
+                process_env={
+                    **paths.process_env,
+                    "MINDROOM_KUBERNETES_WORKER_ENVIRONMENTS_JSON": json.dumps(
+                        {"tools": {"image": "runner/tools@sha256:" + "b" * 64, "description": "Extra tools"}},
+                    ),
+                },
+            )
+            with pytest.raises(RuntimeError, match="no longer match the pending call"):
+                await execute(approval, changed_paths)
+            assert len(posts) == 1
+            return
+        assert isinstance(await execute(approval, paths), CompletedApprovalRun)
+        assert len(posts) == 2
+        second = backend.specs[1]
+        assert second.worker_key != first.worker_key
+        if follow_up == "conflict":
+            assert second.environment is not None
+            assert second.environment.alias == "other"
+            assert posts[-1][1]["kwargs"]["args"] == ["true"]
+            failure = next(msg for msg in model.requests[-1].messages if msg.tool_call_id == "inherited")
+            assert failure.tool_call_error
+            assert "locked to its first environment" in failure.get_content_string()
+        else:
+            assert (second.environment, second.sandbox) == (first.environment, first.sandbox)
+
     with idle_worker_cleanup_owner():
         with tool_runtime_context(context):
             paused = await _paused_turn(config, paths, identity, "Run the named command.")
@@ -393,22 +475,17 @@ async def test_a_named_shell_call_gets_a_worker_after_approval_pauses_its_reply(
             if rotate_default
             else paths
         )
-        execution = replace(runner.approvals._approval_execution, config=lambda: config, runtime_paths=resumed_paths)
         default_changed = rotate_default and second_environment is None
         refusal = (
             pytest.raises(RuntimeError, match="no longer match the pending call") if default_changed else nullcontext()
         )
         result = None
         with refusal:
-            result = await execution.continue_run(
-                continuation,
-                paused_answer=PausedAnswer(),
-                tool_context=replace(context, runtime_paths=resumed_paths),
-                tool_trace_collector=[],
-                progress=None,
-                system_enrichment_items=(),
-                quiet=False,
-            )
+            result = await execute(continuation, resumed_paths)
+        if follow_up:
+            assert isinstance(result, PausedAttempt)
+            await approve_follow_up(result, continuation)
+            return
     if default_changed:
         assert not backend.specs
         assert not posts

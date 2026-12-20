@@ -21,13 +21,15 @@ if TYPE_CHECKING:
 
     from mindroom.constants import RuntimePaths
     from mindroom.event_journal.approval_calls import ApprovalCall
-    from mindroom.llm.runs import ToolExecution
+    from mindroom.llm.runs import AnyRunRecord, ToolExecution
 
 __all__ = [
     "approval_arguments",
     "approval_binds_tool",
     "approval_card_arguments",
     "approval_tool_digest",
+    "freeze_worker_approval_options",
+    "pending_worker_options",
     "requests_approval_placement",
     "scratch_approval_digest",
     "worker_approval_digest",
@@ -70,6 +72,7 @@ def approval_card_arguments(
     *,
     agent_name: str | None = None,
     fresh_worker: bool = False,
+    worker_options: Mapping[str, object] | None = None,
 ) -> tuple[dict[str, Any], str | None]:
     """Project the card preview and its binding from one snapshot before any awaits."""
     placement = _scratch_placement(name, arguments, runtime_paths)
@@ -77,9 +80,10 @@ def approval_card_arguments(
     if name != "run_worker_command":
         effective = project_scratch_sandbox(args, scratch_placement=placement is not None)
         return effective, None if placement is None else approval_arguments_digest(arguments, placement=placement)
+    effective = {**args, **(worker_options or {})}
     locked = (
         None
-        if fresh_worker
+        if fresh_worker or worker_options is not None
         else named_worker_approval_lock(
             args.get("worker"),
             auxiliary_scratch=placement == "auxiliary-kubernetes-scratch",
@@ -87,9 +91,8 @@ def approval_card_arguments(
         )
     )
     inherited, locked_sandbox = locked or (None, None)
-    alias = args.get("environment")
+    alias = effective.get("environment")
     selected = configured_worker_environments(runtime_paths).get(alias) if isinstance(alias, str) else inherited
-    effective = dict(args)
     if alias is None and selected is not None:
         effective["environment"] = selected.alias
     if locked_sandbox is not None and all(args.get(key) is None for key in ("sandbox", "mount_dir", "mount_read_only")):
@@ -111,17 +114,53 @@ def approval_card_arguments(
     return effective, worker_command_approval_digest(args, runtime_paths, selected, sandbox)
 
 
+def pending_worker_options(
+    tool: ToolExecution,
+    runtime_paths: RuntimePaths,
+    *,
+    agent_name: str,
+) -> dict[str, object] | None:
+    """Freeze only omitted selectors, before their live fleet (or the absence of one) can change."""
+    if tool.tool_name != "run_worker_command":
+        return None
+    args = tool.tool_args or {}
+    effective, _ = approval_card_arguments(tool.tool_name, args, runtime_paths, agent_name=agent_name)
+    return {
+        key: effective[key]
+        for key in ("environment", "sandbox", "mount_dir", "mount_read_only")
+        if args.get(key) is None and key in effective
+    }
+
+
+def freeze_worker_approval_options(record: AnyRunRecord, runtime_paths: RuntimePaths, agent_name: str) -> None:
+    """Capture the selection before the run persists and its response releases the named workers."""
+    for requirement in record.requirements:
+        tool = requirement.tool_execution
+        if requirement.needs_confirmation and tool.worker_approval_options is None:
+            tool.worker_approval_options = pending_worker_options(
+                tool,
+                runtime_paths,
+                agent_name=requirement.member_agent_id or agent_name,
+            )
+
+
 def approval_tool_digest(
     name: str,
     arguments: Mapping[str, object] | None,
     runtime_paths: RuntimePaths,
     *,
     agent_name: str | None = None,
+    worker_options: Mapping[str, object] | None = None,
 ) -> str:
-    """Bind the original arguments and live placement, not the display or saved sandbox flags."""
-    return approval_card_arguments(name, arguments, runtime_paths, agent_name=agent_name)[
-        1
-    ] or approval_arguments_digest(arguments)
+    """Bind the original arguments to the current image and the chosen isolation."""
+    _, digest = approval_card_arguments(
+        name,
+        arguments,
+        runtime_paths,
+        agent_name=agent_name,
+        worker_options=worker_options,
+    )
+    return digest or approval_arguments_digest(arguments)
 
 
 def scratch_approval_digest(
@@ -140,6 +179,7 @@ def approval_binds_tool(call: ApprovalCall, tool: ToolExecution, runtime_paths: 
         tool.tool_args,
         runtime_paths,
         agent_name=call.invoking_agent,
+        worker_options=tool.worker_approval_options,
     )
 
 

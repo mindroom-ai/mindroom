@@ -153,6 +153,7 @@ async def plan_approval_calls(
             tool.tool_args,
             runtime_paths,
             agent_name=invoking_agent,
+            worker_options=tool.worker_approval_options,
         )
         requires_approval, timeout_seconds = await evaluate_tool_approval(
             config,
@@ -277,6 +278,7 @@ async def _publish_cards(
             tool_name=call.tool_name,
             toolkit_name=call.toolkit_name,
             arguments=deepcopy(dict(tool.tool_args or {})),
+            worker_options=tool.worker_approval_options,
             room_id=target.room_id,
             requester_id=continuation.requester_id,
             approver_user_id=approver,

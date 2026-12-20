@@ -996,6 +996,7 @@ async def _run_operation(
                     call.context,
                     human_approved=decision.human_approved,
                     approved_worker_digest=decision.approved_worker_digest,
+                    worker_approval_options=decision.worker_approval_options,
                 ),
             )
     with authorized_tool_call(owner, call):

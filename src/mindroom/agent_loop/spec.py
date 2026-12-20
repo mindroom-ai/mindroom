@@ -112,6 +112,7 @@ class RunContext:
         *,
         human_approved: bool = False,
         approved_worker_digest: str | None = None,
+        worker_approval_options: Mapping[str, object] | None = None,
     ) -> ToolCallContext:
         """Return the context of the call ``call_id`` this run makes, sharing the run's state and scope."""
         return ToolCallContext(
@@ -127,6 +128,7 @@ class RunContext:
             tool_output_reader=self.tool_output_reader,
             human_approved=human_approved,
             approved_worker_digest=approved_worker_digest,
+            worker_approval_options=worker_approval_options,
         )
 
 

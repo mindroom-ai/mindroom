@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
 from mindroom.approval import manager as approval_manager
-from mindroom.approval.placement import requests_approval_placement, scratch_approval_digest
+from mindroom.approval.placement import pending_worker_options, requests_approval_placement, scratch_approval_digest
 from mindroom.approval.response import plan_approval_calls, timed_grant_operation
 from mindroom.approval.tool_approval import BackgroundScriptToolOrigin, resolve_tool_approval_approver
 from mindroom.background_tasks import run_coroutine_until_complete
@@ -120,6 +120,7 @@ class ToolJobApproval:
     reason: str | None
     human_approved: bool = False
     approved_worker_digest: str | None = None
+    worker_approval_options: dict[str, object] | None = None
 
 
 async def ask_tool_call_approval(
@@ -149,6 +150,7 @@ async def ask_tool_call_approval(
         tool_args=dict(call.arguments),
         approval_type=POLICY_CONFIRMATION_APPROVAL_TYPE,
     )
+    tool.worker_approval_options = pending_worker_options(tool, runtime_paths, agent_name=owner.agent_name)
     plan = await plan_approval_calls(
         ((tool, owner.agent_name),),
         config=config,
@@ -180,6 +182,7 @@ async def ask_tool_call_approval(
         decision.reason,
         human_approved=approved and plan.calls[0].human_approval_required is True,
         approved_worker_digest=worker_digest,
+        worker_approval_options=tool.worker_approval_options,
     )
 
 
@@ -319,7 +322,8 @@ async def _decide(
         ),
         response_event_id=response_event_id,
         explicit_confirmation=tool.approval_type == EXPLICIT_CONFIRMATION_APPROVAL_TYPE,
-        **({"expected_worker_digest": call.arguments_digest} if call.tool_name == "run_worker_command" else {}),
+        expected_worker_digest=call.arguments_digest if call.tool_name == "run_worker_command" else None,
+        worker_options=tool.worker_approval_options,
     )
 
 

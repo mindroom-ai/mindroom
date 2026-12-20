@@ -543,6 +543,7 @@ async def _run_call(
         execution.tool_call_id,
         human_approved=execution.human_approved,
         approved_worker_digest=execution.approved_worker_digest,
+        worker_approval_options=execution.worker_approval_options,
     )
     read_only = call.function.is_read_only_call(execution.tool_args)
     async with display_progress(

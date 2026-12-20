@@ -28,6 +28,7 @@ from mindroom.agent_loop.model_loop import LoopHooks, SendRequest, StreamSteerHo
 from mindroom.agent_loop.output_limit import OutputLimitPolicy
 from mindroom.agent_loop.tools import PlannedCall, decline_planned_call, failed_answer
 from mindroom.ai_policy import refresh_active_ai_policy_scope, restricted_ai_policy_scope
+from mindroom.approval.placement import freeze_worker_approval_options
 from mindroom.approval.receipt import approval_receipt_hook
 from mindroom.budgets.run_budget import current_run_cost_budget
 from mindroom.config.models import ModelTable
@@ -80,7 +81,7 @@ if TYPE_CHECKING:
         TurnLoopControl,
         TurnProgressHook,
     )
-    from mindroom.agent_loop.spec import AgentSpec
+    from mindroom.agent_loop.spec import AgentSpec, RunContext
     from mindroom.agent_loop.tools import RefusedCall, ToolBatch
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
@@ -398,6 +399,26 @@ def _loop_hooks(  # noqa: C901 - composes independent optional hooks
         """Do not retry a cut-off wrap-up while a newer message waits."""
         return None if ai_runtime.told_to_pause(messages) else output_limit.retry_empty_output(messages)
 
+    def settle_loop_end(
+        messages: list[Message],
+        record: AnyRunRecord,
+        run: RunContext,
+        *,
+        paused: bool,
+        interrupted: bool,
+        results_unsent: bool,
+    ) -> None:
+        if paused:
+            freeze_worker_approval_options(record, turn.runtime_paths, batch_hook_agent_name or scope.scope_id)
+        settle_compaction_at_loop_end(
+            messages,
+            record,
+            run,
+            paused=paused,
+            interrupted=interrupted,
+            results_unsent=results_unsent,
+        )
+
     return LoopHooks(
         on_run_start=carry_live_compaction_request,
         before_request=tuple(before_request),
@@ -431,7 +452,7 @@ def _loop_hooks(  # noqa: C901 - composes independent optional hooks
         ),
         on_usage_updated=turn.on_usage_updated,
         on_login_fallback=turn.on_login_fallback,
-        on_loop_end=settle_compaction_at_loop_end,
+        on_loop_end=settle_loop_end,
     )
 
 
