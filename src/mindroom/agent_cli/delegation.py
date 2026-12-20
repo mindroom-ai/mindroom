@@ -47,7 +47,8 @@ def approval_calls_for_cli_pause(
                 tool_name=tool.tool_name,
                 invoking_agent=invoking_agent,
                 toolkit_name=paused.toolkit_owners.get((invoking_agent, tool.tool_name)),
-                arguments_digest=approval_tool_digest(tool.tool_name, tool.tool_args, runtime_paths),
+                arguments_digest=tool.approved_worker_digest
+                or approval_tool_digest(tool.tool_name, tool.tool_args, runtime_paths),
                 expires_at_ns=0,
                 decision=ApprovalDecision.APPROVED if requirement.confirmation else ApprovalDecision.DENIED,
                 reason=tool.confirmation_note,

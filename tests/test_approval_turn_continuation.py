@@ -235,11 +235,13 @@ def _approval_execution(tmp_path: Path, config: Config, paths: RuntimePaths) -> 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("second_environment", [None, "tools", "default"])
 async def test_a_named_shell_call_gets_a_worker_after_approval_pauses_its_reply(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    second_environment: str | None,
 ) -> None:
-    """Approval executes the persisted command in a new fleet and retires it after the resumed reply."""
+    """Every approved command in a native batch must run in the placement its card bound."""
     from mindroom.workers import named  # noqa: PLC0415
     from mindroom.workers.runtime import idle_worker_cleanup_owner  # noqa: PLC0415
     from tests.test_named_workers import (  # noqa: PLC0415
@@ -256,6 +258,9 @@ async def test_a_named_shell_call_gets_a_worker_after_approval_pauses_its_reply(
             "MINDROOM_WORKER_BACKEND": "kubernetes",
             "MINDROOM_WORKER_CLEANUP_INTERVAL_SECONDS": "30",
             "MINDROOM_SANDBOX_PROXY_TOKEN": "test-token",
+            "MINDROOM_KUBERNETES_WORKER_ENVIRONMENTS_JSON": json.dumps(
+                {"tools": {"image": "runner/tools@sha256:" + "a" * 64, "description": "Extra tools"}},
+            ),
         },
     )
     config = bind_runtime_paths(
@@ -279,8 +284,19 @@ async def test_a_named_shell_call_gets_a_worker_after_approval_pauses_its_reply(
     has_folded_wake = Mock(return_value=True)
     monkeypatch.setattr("mindroom.history.run_checkpoint.has_folded_wake", has_folded_wake)
     identity = _identity("named-worker-approval")
-    args = {"args": ["printf", "approved"], "worker": "build"}
-    model = _CheckedModel([_deferred_call("approved", "run_worker_command", **args), answer("Done.")])
+    batch: dict[str, dict[str, object]] = {"approved": {"args": ["printf", "approved"], "worker": "build"}}
+    if second_environment is not None:
+        batch["approved"]["environment"] = "tools"
+        batch["second"] = {"args": ["printf", "second"], "worker": "build", "sandbox": True}
+        if second_environment == "tools":
+            batch["second"]["environment"] = "tools"
+    model = _CheckedModel(
+        [
+            calls(*(tool_call("run_worker_command", call_id, **args) for call_id, args in batch.items())),
+            answer("Done."),
+        ],
+    )
+    model.capabilities = replace(model.capabilities, native_tool_search=True)
     monkeypatch.setattr("mindroom.providers.registry.build_model_provider", lambda *_args, **_kw: model)
     backend = _FakeBackend()
     posts = _route_through(monkeypatch, backend)
@@ -308,6 +324,7 @@ async def test_a_named_shell_call_gets_a_worker_after_approval_pauses_its_reply(
     with idle_worker_cleanup_owner():
         with tool_runtime_context(context):
             paused = await _paused_turn(config, paths, identity, "Run the named command.")
+        assert [tool.tool_call_id for tool in paused.tools] == list(batch)
         assert posts == []
         continuation = approval_continuation(
             run_id=paused.run_id,
@@ -317,16 +334,17 @@ async def test_a_named_shell_call_gets_a_worker_after_approval_pauses_its_reply(
             requester_id=identity.requester_id,
             state="claimed",
             turn_id=context.turn_id,
-            calls=(
+            calls=tuple(
                 ApprovalCall(
-                    "approved",
+                    call_id,
                     "run_worker_command",
                     "general",
                     2**62,
                     decision=ApprovalDecision.APPROVED,
                     toolkit_name="shell",
                     arguments_digest=approval_tool_digest("run_worker_command", args, paths),
-                ),
+                )
+                for call_id, args in batch.items()
             ),
         )
         result = await execution.continue_run(
@@ -340,11 +358,20 @@ async def test_a_named_shell_call_gets_a_worker_after_approval_pauses_its_reply(
         )
     assert isinstance(result, CompletedApprovalRun)
     has_folded_wake.assert_not_called()
-    assert len(backend.specs) == 1, [msg.content for msg in model.requests[-1].messages if msg.role == "tool"]
-    [spec] = backend.specs
-    [(_, request)] = posts
-    assert request["worker_key"] == spec.worker_key
-    assert "worker" not in request["kwargs"]
+    results = {msg.tool_call_id: msg for msg in model.requests[-1].messages if msg.role == "tool"}
+    expected_ids = ("approved", "second") if second_environment == "tools" else ("approved",)
+    assert [request["kwargs"]["args"] for _, request in posts] == [batch[call_id]["args"] for call_id in expected_ids]
+    assert len(backend.specs) == len(expected_ids)
+    spec = backend.specs[0]
+    assert (spec.environment.alias if spec.environment else None) == ("tools" if second_environment else None)
+    assert {request["worker_key"] for _, request in posts} == {spec.worker_key}
+    assert all("worker" not in request["kwargs"] for _, request in posts)
+    assert not results["approved"].tool_call_error
+    if second_environment == "default":
+        assert results["second"].tool_call_error
+        assert "placement changed" in results["second"].get_content_string()
+    elif second_environment == "tools":
+        assert not results["second"].tool_call_error
     assert await _retired(backend) == [spec.worker_key]
 
 

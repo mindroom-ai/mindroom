@@ -32,6 +32,7 @@ from mindroom import ai_runtime
 from mindroom.agent_cli.lifetime import CliTurnLifetime
 from mindroom.agent_cli.session import reload_stop_text
 from mindroom.ai_run_metadata import build_terminal_note_ai_run_metadata_content
+from mindroom.approval.placement import worker_approval_digest
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.cancellation import current_task_is_process_shutdown
 from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost
@@ -172,7 +173,10 @@ def apply_exact_approval_decisions(
     for requirement, tool_call_id in zip(pending, call_ids, strict=True):
         call = decided[tool_call_id]
         if call.approved:
-            requirement.confirm(human_approved=call.human_approval_required is True)
+            requirement.confirm(
+                human_approved=call.human_approval_required is True,
+                approved_worker_digest=worker_approval_digest(call),
+            )
         else:
             requirement.reject(call.reason)
     return pending

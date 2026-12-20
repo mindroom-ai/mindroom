@@ -105,6 +105,8 @@ class ApprovalCall:
     human_approval_required: bool | None = None
     toolkit_name: str | None = None
     arguments_digest: str | None = None
+    # In-memory only: a resume keeps the original worker binding when it normalizes the argument digest.
+    approved_worker_digest: str | None = field(default=None, compare=False, repr=False)
 
     @property
     def approved(self) -> bool:

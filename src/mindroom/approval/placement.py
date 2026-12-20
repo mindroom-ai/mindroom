@@ -27,6 +27,7 @@ __all__ = [
     "requests_approval_placement",
     "require_worker_command_approval",
     "scratch_approval_digest",
+    "worker_approval_digest",
 ]
 
 
@@ -171,3 +172,13 @@ def approval_binds_tool(call: ApprovalCall, tool: ToolExecution, runtime_paths: 
         tool.tool_args,
         runtime_paths,
     )
+
+
+def worker_approval_digest(call: ApprovalCall) -> str | None:
+    """Extract an exact worker approval's original placement binding before normalizing its arguments."""
+    if not call.approved or call.tool_name != "run_worker_command":
+        return None
+    if call.arguments_digest is None:
+        msg = "The approved worker placement could not be verified; retry the request."
+        raise RuntimeError(msg)
+    return call.arguments_digest

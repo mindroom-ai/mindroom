@@ -215,6 +215,38 @@ def _helper_runtime(tmp_path: Path, *, cli_registry: TurnToolRegistry | None = N
     return runtime
 
 
+def test_cli_handoff_keeps_the_worker_placement_that_was_approved(tmp_path: Path) -> None:
+    """Forward the ledger's binding, not one recomputed after the human wait or read from a run row."""
+    runtime = _runtime_context(tmp_path)
+    tool = ToolExecution(
+        tool_call_id="command",
+        tool_name="run_worker_command",
+        tool_args={"args": "true", "worker": "box"},
+        requires_confirmation=True,
+    )
+    paused = PausedAttempt(
+        session_id="session",
+        run_id="run",
+        requirements=(RunRequirement(tool),),
+        toolkit_owners={("helper", tool.tool_name): "shell"},
+    )
+    approved = ApprovalCall(
+        tool.tool_call_id,
+        tool.tool_name,
+        "helper",
+        0,
+        decision=ApprovalDecision.APPROVED,
+        toolkit_name="shell",
+        arguments_digest="original-placement-digest",
+    )
+    resolved = apply_exact_approval_decisions(paused.requirements, (approved,))
+    [forwarded] = approval_calls_for_cli_pause(paused, "helper", resolved, runtime.runtime_paths)
+    assert forwarded.arguments_digest == approved.arguments_digest
+    assert "approved_worker_digest" not in tool.to_dict()
+    restored = ToolExecution.from_dict({**tool.to_dict(), "approved_worker_digest": "forged"})
+    assert restored.approved_worker_digest is None
+
+
 @pytest.mark.asyncio
 async def test_approval_tool_restore_requires_current_tool_search_assignment(tmp_path: Path) -> None:
     """A saved approval owned by the search toolkit restores only while deferred tools remain assigned."""
