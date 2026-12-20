@@ -130,8 +130,11 @@ def test_show_canvas_guidance_copies_place_as_a_standalone_paragraph() -> None:
     """The model gets placement guidance only in the offered Canvas tool schema."""
     toolkit = ChatUITools(enable_show_canvas=True)
     description = toolkit_offers(toolkit, "show_canvas").description or ""
-    guidance = "Use any returned `place` verbatim in the final answer, on its own with blank lines around it."
+    guidance = (
+        "Use each returned `place` verbatim between related paragraphs in the final answer, alone between blank lines."
+    )
 
+    assert "one call per independent example" in description
     assert guidance in description
     assert "below your reply" not in description
     assert "`place`" not in toolkit.instructions
