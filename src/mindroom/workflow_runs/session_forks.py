@@ -11,7 +11,12 @@ from uuid import uuid4
 
 from mindroom.delegation.fork_policy import FORK_POLICY, SessionForkError, require_fork_policy
 from mindroom.delegation.state import child_execution_identity
-from mindroom.delegation.storage import open_child_storage, probe_child_storage
+from mindroom.delegation.storage import (
+    delegation_storage_config,
+    open_child_storage,
+    probe_child_storage,
+    read_child_record,
+)
 from mindroom.history.types import history_scope_state_from_metadata
 from mindroom.llm.message_meta import UNSET
 from mindroom.llm.messages import media_items
@@ -20,10 +25,12 @@ from mindroom.llm.usage import MessageMetrics
 from mindroom.session_storage.checkpoint import checkpoint_read_errors
 from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.session_storage.types import ConversationSession
+from mindroom.usage.turn import predecessor_run_ids
+from mindroom.workflow_runs.models import WorkflowNodeState
 from mindroom.workflow_runs.replay import result_digest
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Mapping, Sequence
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
@@ -31,6 +38,7 @@ if TYPE_CHECKING:
     from mindroom.llm.usage import Decoded
     from mindroom.session_storage.store import ConversationStore
     from mindroom.workflow_runs.models import WorkflowNode
+    from mindroom.workflow_runs.store import WorkflowRunStore
 
 __all__ = [
     "FORK_HISTORY",
@@ -40,7 +48,8 @@ __all__ = [
     "extend_fork_history",
     "fork_cut",
     "pin_turn_history",
-    "use_fork_history",
+    "prepare_fork_turn",
+    "verify_fork_history",
 ]
 
 FORK_HISTORY = "_fork_history"
@@ -60,7 +69,6 @@ class ForkCut(TypedDict):
 
     policy: str
     history: list[HistorySlice]
-    seeds: list[HistorySlice]
 
 
 def fork_cut(session: WorkflowNode) -> ForkCut | None:
@@ -91,44 +99,85 @@ def pin_turn_history(
     node: WorkflowNode,
     child: DelegationChild,
     records: Sequence[Decoded[RunRecord | None]],
+    config: Config,
+    paths: RuntimePaths,
 ) -> str:
     """Pin exactly the settled replay records, not tool/audit evidence or billing rows."""
     earlier = node.links.get(FORK_HISTORY)
     pins: HistorySlice | None = {"session_id": child.session_id, "runs": []} if earlier is None else json.loads(earlier)
     if pins is None or pins["session_id"] != child.session_id:
         return "null"
+    completed: dict[str, RunRecord] = {}
+    predecessors: set[str] = set()
     for record in records:
         run = record.value
         if not record.complete or run is None or run.status is not RunStatus.completed:
             return "null"
-        pins["runs"].append((run.run_id, _message_digest(run)))
+        completed[run.run_id] = run
+        predecessors.update(predecessor_run_ids(run.metadata))
+    if predecessors - completed.keys():
+        try:
+            ordered = _with_predecessors(child, config, paths, completed, predecessors)
+        except checkpoint_read_errors():
+            return "null"
+        if ordered is None:
+            return "null"
+    else:
+        ordered = list(completed.values())
+    pins["runs"].extend((run.run_id, _message_digest(run)) for run in ordered)
     return json.dumps(pins, separators=(",", ":"))
 
 
+def _with_predecessors(
+    child: DelegationChild,
+    config: Config,
+    paths: RuntimePaths,
+    completed: dict[str, RunRecord],
+    predecessors: set[str],
+) -> list[RunRecord] | None:
+    # Billing provenance identifies the attempts, but the session log determines their order.
+    identity = child_execution_identity(child)
+    store = probe_child_storage(delegation_storage_config(config, child.storage_bindings), paths, identity)
+    if store is None:
+        return None
+    needed = set(completed) | predecessors
+    ordered: list[RunRecord] = []
+    for row in store.list_runs(child.session_id):
+        if row.run_id not in needed:
+            continue
+        run = completed.get(row.run_id)
+        if run is None:
+            verified = read_child_record(store, row.run_id, identity)
+            run = verified.value
+            if not verified.complete or run is None:
+                return None
+        if run.parent_run_id is not None or run.agent_id != child.child_agent_name:
+            return None
+        needed.remove(run.run_id)
+        if run.status is RunStatus.completed:
+            ordered.append(run)
+    return None if needed else ordered
+
+
 def extend_fork_history(session: WorkflowNode, turns: Sequence[WorkflowNode], policy: str) -> ForkCut:
-    """Extend a cut with settled turns, retaining proof of the copies the source actually replayed."""
+    """Use the latest seeded replay view, not ancestors a running branch no longer depends on."""
     cut = fork_cut(session)
-    if cut is None:
-        history: list[HistorySlice] = []
-        seeds: list[HistorySlice] = []
-    else:
+    history: list[HistorySlice] = []
+    if cut is not None:
         require_fork_policy(cut["policy"], policy)
         history = list(cut["history"])
-        seeds = list(cut["seeds"])
-    child_sessions: set[str] = set()
     for turn in turns:
         pinned: HistorySlice | None = json.loads(turn.links.get(FORK_HISTORY, "null"))
         if pinned is None:
             raise SessionForkError(_HISTORY_UNAVAILABLE)
         require_fork_policy(turn.links.get(FORK_POLICY), policy)
-        child_sessions.add(pinned["session_id"])
-        history.append(pinned)
         if FORK_SEED in turn.links:
-            seeds.append(json.loads(turn.links[FORK_SEED]))
+            history = [json.loads(turn.links[FORK_SEED])]
+        history.append(pinned)
     # Ordinary sessions can fall back to a text transcript instead of continuing the old child.
-    if cut is None and len(child_sessions) > 1:
+    if len({part["session_id"] for part in history}) > 1:
         raise SessionForkError(_HISTORY_UNAVAILABLE)
-    return {"policy": policy, "history": history, "seeds": seeds}
+    return {"policy": policy, "history": history}
 
 
 def _read_fork_history(
@@ -136,31 +185,36 @@ def _read_fork_history(
     config: Config,
     paths: RuntimePaths,
     history: Sequence[HistorySlice],
+    *,
+    local: bool,
 ) -> list[RunRecord]:
-    """Recheck the live replay view so deletes, folds, and tool pruning never revive removed content."""
+    """Verify an exact source cut or the retained rows of an already seeded branch."""
+    if not history:
+        return []
+    session_id = history[0]["session_id"]
+    if local and session_id != child.session_id:
+        raise SessionForkError(_HISTORY_UNAVAILABLE)
     identity = child_execution_identity(child)
+    store = probe_child_storage(config, paths, replace(identity, session_id=session_id))
+    session = None if store is None else store.load_session(session_id)
+    if store is None or session is None or session.owner_id != child.child_agent_name:
+        raise SessionForkError(_HISTORY_UNAVAILABLE)
+    if session.summary is not None and not local:
+        raise SessionForkError(_HISTORY_UNAVAILABLE)
+    # Local compaction hides covered runs without deleting them. Check the stored prefix, but let normal
+    # continuation use only the live replay view (including its summary and tool-output pruning).
+    rows = store.list_runs(session_id) if session.summary is not None else session.runs
+    pruned = history_scope_state_from_metadata(session.metadata).pruned_tool_output_map()
+    index = {run.run_id: pos for pos, run in enumerate(rows)}
     records = []
-    sessions: dict[str, tuple[ConversationSession, dict[str, int], dict[str, int]]] = {}
-    last_index: dict[str, int] = {}
+    last_index = -1
     for part in history:
-        session_id = part["session_id"]
-        if session_id not in sessions:
-            store = probe_child_storage(config, paths, replace(identity, session_id=session_id))
-            session = None if store is None else store.load_session(session_id)
-            if session is None or session.summary is not None or session.owner_id != child.child_agent_name:
-                raise SessionForkError(_HISTORY_UNAVAILABLE)
-            sessions[session_id] = (
-                session,
-                history_scope_state_from_metadata(session.metadata).pruned_tool_output_map(),
-                {run.run_id: pos for pos, run in enumerate(session.runs)},
-            )
-        session, pruned, index = sessions[session_id]
         for run_id, digest in part["runs"]:
             pos = index.get(run_id, -1)
-            if pos <= last_index.get(session_id, -1):
+            if pos <= last_index:
                 raise SessionForkError(_HISTORY_UNAVAILABLE)
-            last_index[session_id] = pos
-            run = session.runs[pos]
+            last_index = pos
+            run = rows[pos]
             if (
                 not isinstance(run, RunRecord)
                 or run.session_id != session_id
@@ -168,41 +222,97 @@ def _read_fork_history(
                 or run.agent_id != child.child_agent_name
                 or run.parent_run_id is not None
                 or run.status is not RunStatus.completed
-                or not _paired_calls(run)
                 or _message_digest(run) != digest
-                or any(
-                    msg.id in pruned
-                    or msg.meta.compaction_summary is not None
-                    or msg.meta.native_compaction is not UNSET
-                    or any(media.content is None for _, media in media_items(msg))
-                    for msg in run.messages
-                )
+                or (not local and not _can_copy(run, pruned))
             ):
                 raise SessionForkError(_HISTORY_UNAVAILABLE)
             records.append(run)
     return records
 
 
-async def use_fork_history(
+def _can_copy(run: RunRecord, pruned: Mapping[str, int]) -> bool:
+    return _paired_calls(run) and not any(
+        msg.id in pruned
+        or msg.meta.compaction_summary is not None
+        or msg.meta.native_compaction is not UNSET
+        or any(media.content is None for _, media in media_items(msg))
+        for msg in run.messages
+    )
+
+
+async def _load_history(
     child: DelegationChild,
     config: Config,
     paths: RuntimePaths,
     cut: ForkCut,
     *,
-    seed: bool,
-) -> str | None:
-    """Verify a cut and, for a fresh child, save only completed typed messages before its job starts."""
-    if not cut["history"]:
-        return None
-    # Seed checks precede the later turns in each session but are not themselves replayed again.
-    parts = [*cut["seeds"], *cut["history"]]
+    local: bool = False,
+) -> list[RunRecord]:
     try:
-        records = await asyncio.to_thread(_read_fork_history, child, config, paths, parts)
+        return await asyncio.to_thread(_read_fork_history, child, config, paths, cut["history"], local=local)
     except checkpoint_read_errors() as exc:
         raise SessionForkError(_HISTORY_UNAVAILABLE) from exc
-    if not seed:
+
+
+async def verify_fork_history(
+    child: DelegationChild,
+    config: Config,
+    paths: RuntimePaths,
+    cut: ForkCut,
+    *,
+    local: bool = False,
+) -> None:
+    """Verify pinned rows without copying them."""
+    await _load_history(child, config, paths, cut, local=local)
+
+
+async def prepare_fork_turn(
+    store: WorkflowRunStore,
+    node: WorkflowNode,
+    session: WorkflowNode,
+    child: DelegationChild,
+    config: Config,
+    paths: RuntimePaths,
+    policy: str,
+    *,
+    correction: bool,
+) -> str | None:
+    """Verify a retained branch's own history, or seed a new child from the exact settled prefix."""
+    turns = await asyncio.to_thread(store.session_turns, node.run_id, session.key)
+    boundary = cast("int", node.request["turn"])
+    earlier = sorted(
+        (
+            turn
+            for turn in turns
+            if turn.attempt == node.attempt
+            and turn.state is WorkflowNodeState.COMPLETED
+            and not turn.stale
+            and cast("int", turn.request["turn"]) < boundary
+        ),
+        key=lambda turn: (cast("int", turn.request["turn"]), turn.seq),
+    )
+    if correction:
+        earlier.append(node)
+    if correction and child.previous_delegation_id is None:
+        msg = "Cannot correct this branch: its previous child is unavailable."
+        raise SessionForkError(msg)
+    cut = extend_fork_history(session, earlier, policy)
+    if child.previous_delegation_id is not None:
+        await verify_fork_history(child, config, paths, cut, local=True)
         return None
-    inherited = records[sum(len(part["runs"]) for part in cut["seeds"]) :]
+    return await _seed_history(child, config, paths, cut)
+
+
+async def _seed_history(
+    child: DelegationChild,
+    config: Config,
+    paths: RuntimePaths,
+    cut: ForkCut,
+) -> str | None:
+    """Copy only verified completed typed messages into a fresh child before its job starts."""
+    inherited = await _load_history(child, config, paths, cut)
+    if not inherited:
+        return None
     identity = child_execution_identity(child)
     session = ConversationSession(session_id=child.session_id, kind="agent", owner_id=child.child_agent_name)
 

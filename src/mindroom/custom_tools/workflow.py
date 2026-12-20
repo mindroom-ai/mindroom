@@ -592,7 +592,7 @@ class WorkflowTools(Toolkit, ManagedWorkflowToolkit):
 
         detail = await run_blocking_until_complete(_node_detail, store, node)
         truncated_fields: list[str] = []
-        detail["request"], clipped = _node_preview(node.request)
+        detail["request"], clipped = _node_preview(detail["request"])
         if clipped:
             truncated_fields.append("request")
         if (error := node.error) is not None:

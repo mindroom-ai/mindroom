@@ -4551,6 +4551,8 @@ depends_on = [
     "mindroom.session_storage.checkpoint",
     "mindroom.session_storage.lanes",
     "mindroom.session_storage.types",
+    "mindroom.usage.turn",
+    "mindroom.workflow_runs.models",
     "mindroom.workflow_runs.replay",
 ]
 visibility = ["mindroom.workflow_runs.agent_nodes", "mindroom.workflow_runs.nodes"]

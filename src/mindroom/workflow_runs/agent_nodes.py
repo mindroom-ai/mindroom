@@ -103,7 +103,8 @@ from mindroom.workflow_runs.session_forks import (
     extend_fork_history,
     fork_cut,
     pin_turn_history,
-    use_fork_history,
+    prepare_fork_turn,
+    verify_fork_history,
 )
 from mindroom.workflow_runs.store import SupersededAttemptError, WorkflowRunStoreError
 from mindroom.workflow_runs.structured import (
@@ -625,7 +626,7 @@ async def register_fork(
             remaining_usd=inf,
         )
     cut = extend_fork_history(parent, turns, fork_policy(child, config))
-    await use_fork_history(child, config, context.runtime_paths, cut, seed=False)
+    await verify_fork_history(child, config, context.runtime_paths, cut)
     return replace(fork, request=fork.request | {"model": child.requested_model_name, "fork": cut})
 
 
@@ -667,29 +668,6 @@ def _turn_job_spec(
     if isinstance(spec, str):
         raise AgentNodeError(spec)
     return spec
-
-
-async def _check_branch_history(
-    context: ToolExecutionContext,
-    config: Config,
-    child: DelegationChild,
-    session: WorkflowNode,
-    earlier_turns: Sequence[WorkflowNode],
-    *,
-    seed: bool,
-) -> tuple[str, str | None]:
-    policy = fork_policy(child, config)
-    seeded = None
-    if (cut := fork_cut(session)) is not None:
-        if seed:
-            cut = extend_fork_history(session, earlier_turns, policy)
-        else:
-            require_fork_policy(cut["policy"], policy)
-            for prior in earlier_turns:
-                require_fork_policy(prior.links.get(FORK_POLICY), policy)
-        seeded = await use_fork_history(child, config, context.runtime_paths, cut, seed=seed)
-        require_fork_policy(policy, fork_policy(child, context.current_config))
-    return policy, seeded
 
 
 async def _owning_job(run: WorkflowRun, *, store: WorkflowRunStore, jobs: ToolJobRuntime) -> BackgroundJob | None:
@@ -747,7 +725,6 @@ async def launch_child(  # noqa: C901, PLR0915 - one ordered dispatch and author
     follow_up: DelegationChild | None = None,
     session: WorkflowNode | None = None,
     jobs: ToolJobRuntime | None = None,
-    earlier_turns: Sequence[WorkflowNode] = (),
 ) -> WorkflowNode:
     """Start the job of one agent turn of *run* in its owner's live context, and return the node with its handle.
 
@@ -772,6 +749,7 @@ async def launch_child(  # noqa: C901, PLR0915 - one ordered dispatch and author
     session = session or (
         await asyncio.to_thread(store.get_node, run.run_id, node.session_key) if node.session_key else None
     )
+    cut = None if session is None else fork_cut(session)
     source = session.request if session is not None else node.request
     raw_turn = node.request.get("turn", 1)
     first_turn = node.kind != "turn" or (isinstance(raw_turn, int) and not isinstance(raw_turn, bool) and raw_turn == 1)
@@ -815,17 +793,19 @@ async def launch_child(  # noqa: C901, PLR0915 - one ordered dispatch and author
         )
         policy, seeded = None, None
         if session is not None:
-            if correction is not None and previous is None and fork_cut(session) is not None:
-                msg = "Cannot correct this branch: its previous child is unavailable."
-                raise AgentNodeError(msg)
-            policy, seeded = await _check_branch_history(
-                context,
-                authorized,
-                child,
-                session,
-                earlier_turns,
-                seed=correction is None and follow_up is None,
-            )
+            policy = fork_policy(child, authorized)
+            if cut is not None:
+                seeded = await prepare_fork_turn(
+                    store,
+                    node,
+                    session,
+                    child,
+                    authorized,
+                    context.runtime_paths,
+                    policy,
+                    correction=correction is not None,
+                )
+                require_fork_policy(policy, fork_policy(child, context.current_config))
         child.workflow_run_id, child.workflow_node_key, child.workflow_generation = (
             run.run_id,
             node.key,
@@ -833,7 +813,7 @@ async def launch_child(  # noqa: C901, PLR0915 - one ordered dispatch and author
         )
         child.node_timeout_seconds = timeout
         spec = _turn_job_spec(context, child, authorized, job_runtime, owner, job_id, prompt, tool_name, call_args)
-        if session is not None and (cut := fork_cut(session)) is not None:
+        if cut is not None:
             spec.adapter[FORK_POLICY] = cut["policy"]
         handle = DispatchHandle(
             "job",
@@ -1256,7 +1236,11 @@ async def _job_outcome(  # noqa: C901 - one settlement across current and cut-sh
         )
     return replace(
         outcome,
-        history_pin=await asyncio.to_thread(pin_turn_history, node, child, records) if node.kind == "turn" else "null",
+        history_pin=(
+            await asyncio.to_thread(pin_turn_history, node, child, records, runtime.config, runtime.paths)
+            if node.kind == "turn"
+            else "null"
+        ),
         unstarted=outcome.kind == "interrupted"
         and not any(tool_evidence.values())
         and _complete_without_peer_acks(records),
@@ -1572,7 +1556,6 @@ async def dispatch_agent(
     timeout: float | None,  # noqa: ASYNC109 - seconds of work the turn gets, not a call deadline.
     follow_up: DelegationChild | None = None,
     session: WorkflowNode | None = None,
-    earlier_turns: Sequence[WorkflowNode] = (),
 ) -> NodeReceipt:
     """Start the job of an agent node and wait for it as the engine's own task; a refusal is the node's end.
 
@@ -1589,7 +1572,6 @@ async def dispatch_agent(
             timeout=timeout,
             follow_up=follow_up,
             session=session,
-            earlier_turns=earlier_turns,
         )
     except (AgentNodeError, SessionForkError) as exc:
         # Nothing ran. The node is saved already when the job runtime refused the job it names.

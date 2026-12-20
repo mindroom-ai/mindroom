@@ -1136,9 +1136,6 @@ async def _dispatch_new(  # noqa: C901, PLR0911, PLR0912 - dispatch by node kind
             timeout=_timeout(meta),
             follow_up=follow_up,
             session=None if turn_ctx is None else turn_ctx.session,
-            earlier_turns=()
-            if turn_ctx is None or fork_cut(turn_ctx.session) is None
-            else tuple(t for t in turn_ctx.earlier if t.state is WorkflowNodeState.COMPLETED),
         )
         return await engine.enter(run, node, start, prepare=prepare)
     if grant is not None:
@@ -1158,7 +1155,13 @@ async def _save_fork(engine: WorkflowEngine, run: WorkflowRun, node: WorkflowNod
         msg = "Cannot fork a stale session turn boundary."
         raise WorkflowRunStoreError(msg)
     peers = await asyncio.to_thread(engine.store.nodes, run.run_id, light=True)
-    if any(peer.key != node.key and peer.kind in ("agent", "session") and peer.name == node.name for peer in peers):
+    if any(
+        peer.attempt == run.attempt
+        and peer.key != node.key
+        and peer.kind in ("agent", "session")
+        and peer.name == node.name
+        for peer in peers
+    ):
         msg = "A session fork needs its own peer name."
         raise WorkflowRunStoreError(msg)
     try:
