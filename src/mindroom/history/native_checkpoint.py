@@ -17,11 +17,7 @@ from mindroom.history.compaction import (
 from mindroom.history.native_compaction_hook import native_transcript
 from mindroom.history.replay import current_summary_text, scope_visible_runs
 from mindroom.history.storage import latest_summary_row_id, persist_native_after_checkpoint, read_chunk_basis
-from mindroom.history.summary_call import (
-    CompactionDeadlineExceededError,
-    CompactionSummaryIncompleteError,
-    request_native_compaction,
-)
+from mindroom.history.summary_call import CompactionSummaryIncompleteError, request_native_compaction
 from mindroom.history.summary_fork import SummaryFork, compaction_fork_request, pin_warm_dispatch
 from mindroom.history.summary_message import is_scope_summary
 from mindroom.history.tool_pruning import tier1_min_headroom
@@ -45,7 +41,7 @@ if TYPE_CHECKING:
     from mindroom.history.compaction import CompactionKind
     from mindroom.history.request_size import RequestFrame, RequestSizer
     from mindroom.history.session_context import ScopeSessionContext
-    from mindroom.history.summary_call import CompactionDeadline, SummaryUsageRecorder
+    from mindroom.history.summary_call import SummaryUsageRecorder
     from mindroom.history.types import CompactionLifecycleProgress, PendingIdleCompaction, ResolvedHistoryExecutionPlan
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelProvider, ModelRequest
@@ -182,8 +178,6 @@ async def prepare_native_before_reply(
     plan: ResolvedHistoryExecutionPlan,
     runs: Sequence[AnyRunRecord],
     request: ModelRequest,
-    *,
-    deadline: CompactionDeadline,
 ) -> _NativeReplyAttempt | None:
     """Preflight the persisted prefix before the caller starts any foreground compaction notices."""
     trigger, fit_limit, session = plan.trigger_tokens, plan.fit_limit_tokens, context.session
@@ -208,7 +202,6 @@ async def prepare_native_before_reply(
             runs,
             before_tokens=prefix_size,
             threshold_tokens=trigger,
-            deadline=deadline,
             complete=complete,
         )
         if outcome is None:
@@ -226,7 +219,6 @@ async def compact_native_scope(
     *,
     before_tokens: int,
     threshold_tokens: int,
-    deadline: CompactionDeadline,
     warm_clock: Callable[[], float] | None = None,
     before_request: Callable[[], None] | None = None,
     on_usage: SummaryUsageRecorder | None = None,
@@ -234,7 +226,6 @@ async def compact_native_scope(
     max_after_tokens: int | None = None,
 ) -> CompactionOutcome | None:
     """Compact only the persisted prefix, never an incoming prompt; an idle call must stay pinned and warm."""
-    deadline.remaining()
     session, storage = context.session, context.storage
     if session is None or (anchor := _native_anchor(session, fork.request, runs, warm_basis=fork.native_basis)) is None:
         return None
@@ -258,7 +249,6 @@ async def compact_native_scope(
             session_id=session.session_id,
         )
         raise ConversationChangedError
-    deadline.remaining()
     idle = warm_clock is not None
     request = compaction_fork_request(replace(fork.request, compact_on_demand=True), warm_only=idle)
     sent = request if warm_clock is None else pin_warm_dispatch(fork, request, warm_clock)[0]
@@ -271,11 +261,11 @@ async def compact_native_scope(
         item, usage = await request_native_compaction(
             model=model,
             request=sent,
-            deadline=deadline,
+            timeout_seconds=plan.compaction_timeout_seconds,
             on_usage=on_usage if on_usage is not None else scope_usage_recorder(storage, session.session_id),
         )
     except (ProviderError, TimeoutError, WarmCacheUnavailableError, CompactionSummaryIncompleteError) as error:
-        if not idle or isinstance(error, CompactionDeadlineExceededError):
+        if not idle:
             raise
         logger.debug("Idle native checkpoint unavailable", error_type=type(error).__name__)
         return None

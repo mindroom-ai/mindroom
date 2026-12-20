@@ -17,7 +17,6 @@ from mindroom.history.compaction import ConversationChangedError
 from mindroom.history.idle_compaction import (
     compact_idle_scope,
     fast_below_idle_threshold,
-    idle_compaction_deadline,
     idle_compaction_window,
     idle_policy_eligible,
     idle_session_blocked,
@@ -29,7 +28,7 @@ from mindroom.history.policy import resolve_history_preparation_inputs
 from mindroom.history.replay import scope_visible_runs
 from mindroom.history.session_context import load_scope_session, scope_session_storage_identity
 from mindroom.history.storage import remove_history_of_redacted_events
-from mindroom.history.summary_call import CompactionDeadlineExceededError, SummaryBudgetExceededError
+from mindroom.history.summary_call import SummaryBudgetExceededError
 from mindroom.history.types import HistoryScope
 from mindroom.history.warm_frames import has_fork_frame, warm_frame_key
 from mindroom.llm.request_context import bind_llm_request_log_context
@@ -173,8 +172,6 @@ class IdleCompactionService:
                 await self._attempt(key, candidate, correlation_id, owner_logs)
             except ConversationChangedError:
                 logger.debug("Idle compaction no longer eligible", entity=key.entity_name)
-            except CompactionDeadlineExceededError:
-                logger.warning("Idle compaction timed out", kind="idle", entity=key.entity_name)
             except SummaryBudgetExceededError as exc:
                 logger.warning(
                     "Idle compaction skipped",
@@ -339,7 +336,6 @@ class IdleCompactionService:
         redactions = partial(bot.redacted_history_events_for_room, room)
 
         with entity_ai_policy_scope(config, entity):
-            deadline = idle_compaction_deadline(inputs.execution_plan)
             model = await provider_registry.abuild_model_provider(
                 config,
                 paths,
@@ -355,7 +351,6 @@ class IdleCompactionService:
                 before_request()
                 if warm_expired():
                     return False
-                deadline.remaining()
                 reloaded = await run_blocking_until_complete(context.storage.load_session, session_id)
                 if reloaded is None or idle_session_blocked(reloaded):
                     return False
@@ -376,7 +371,6 @@ class IdleCompactionService:
                         model=model,
                         config=config,
                         idle_threshold=threshold,
-                        deadline=deadline,
                         before_request=before_request,
                         clock=self.clock,
                     )

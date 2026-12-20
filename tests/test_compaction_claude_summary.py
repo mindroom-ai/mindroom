@@ -10,7 +10,6 @@ import httpx2
 import pytest
 
 from mindroom.history.summary_call import (
-    CompactionDeadline,
     CompactionSummaryIncompleteError,
     CompactionSummaryOutputLimitError,
     generate_compaction_summary,
@@ -76,7 +75,7 @@ async def _summarize(model: ModelProvider, *, timeout_seconds: float = 10) -> st
         model=model,
         summary_input="Conversation",
         summary_prompt="Summarize",
-        deadline=CompactionDeadline(timeout_seconds),
+        timeout_seconds=timeout_seconds,
         on_usage=None,
     )
 
@@ -242,7 +241,7 @@ async def test_a_refused_summary_still_records_its_usage(route: str, tmp_path: P
             model=model,
             summary_input="Conversation",
             summary_prompt="Summarize",
-            deadline=CompactionDeadline(10),
+            timeout_seconds=10,
             on_usage=on_usage,
         )
     assert [(usage.tokens.input_tokens, usage.tokens.output_tokens) for usage in recorded] == [(3000, 7)]
@@ -277,7 +276,7 @@ async def test_reasoning_only_summary_distinguishes_refusal_from_output_limit(
             model=model,
             summary_input="Conversation",
             summary_prompt="Summarize",
-            deadline=CompactionDeadline(10),
+            timeout_seconds=10,
             on_usage=on_usage,
         )
     [(identity, usage)] = recorded

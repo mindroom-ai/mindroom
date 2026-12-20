@@ -23,7 +23,7 @@ from mindroom.history.runtime import (
 from mindroom.history.session_context import ScopeSessionContext
 from mindroom.history.storage import append_compaction_chunk, read_chunk_basis
 from mindroom.history.summarizer import SummaryModel, summarize_chunk
-from mindroom.history.summary_call import CompactionDeadline, CompactionSummaryOutputLimitError
+from mindroom.history.summary_call import CompactionSummaryOutputLimitError
 from mindroom.history.types import HistoryScope, HistoryScopeState, with_force_compaction
 from mindroom.llm.errors import ModelSafeguardRefusal
 from mindroom.llm.messages import Message
@@ -326,7 +326,6 @@ async def test_cancelling_history_sizing_preserves_durable_state(  # noqa: PLR09
             before_tokens=11,
             runs_before=1,
             lifecycle=lifecycle,
-            deadline=CompactionDeadline(60),
         ),
     )
     try:

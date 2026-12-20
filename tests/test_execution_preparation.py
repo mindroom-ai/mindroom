@@ -12,7 +12,6 @@ from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from structlog.testing import capture_logs
 
 from mindroom import execution_preparation
 from mindroom.agent_loop.build import prompt_for_turn
@@ -49,7 +48,6 @@ from mindroom.execution_preparation import (
 )
 from mindroom.history.conversation_text import _own_thread_message_text
 from mindroom.history.policy import _resolve_history_execution_plan
-from mindroom.history.request_messages import replayed_history
 from mindroom.history.request_size import RequestFrame, request_sizer
 from mindroom.history.runtime import PreparedScopeHistory
 from mindroom.history.session_context import ScopeSessionContext
@@ -1009,7 +1007,7 @@ async def test_scheduled_history_positive_limit_sizes_only_replayed_messages_bef
     build = _build(config, runtime_paths)
     summarize_mock = AsyncMock(return_value="Unexpected summary")
 
-    with capture_logs() as logs, patch("mindroom.history.summarizer.generate_compaction_summary", new=summarize_mock):
+    with patch("mindroom.history.summarizer.generate_compaction_summary", new=summarize_mock):
         prepared = await _prepare_agent_execution_context_for_test(
             make_turn_context(
                 "test_agent",
@@ -1021,7 +1019,6 @@ async def test_scheduled_history_positive_limit_sizes_only_replayed_messages_bef
             system_messages=prompt_for_turn(build),
             prompt="Scheduled check",
             thread_history=[
-                make_visible_message(sender="@alice:localhost", body="Unseen context", event_id="$context"),
                 make_visible_message(sender="@alice:localhost", body="Scheduled check", event_id="$current"),
             ],
             runtime_paths=runtime_paths,
@@ -1034,17 +1031,11 @@ async def test_scheduled_history_positive_limit_sizes_only_replayed_messages_bef
             ),
         )
 
-        history, _ = replayed_history(session, scope, build.history_settings, prepared.prepared_history.replay_plan)
-
     summarize_mock.assert_not_called()
     assert prepared.prepared_history.replays_persisted_history is True
     assert prepared.prepared_history.compaction_decision.mode == "none"
     assert prepared.prepared_history.replay_plan is not None
-    assert prepared.prepared_history.replay_plan.num_history_messages == 1
-    assert [message.content for message in history] == ["Small recent answer"]
-    [event] = [entry for entry in logs if entry["event"] == "Persisted history replay materialized"]
-    assert event["num_history_messages"] == event["selected_messages"] == 1
-    assert event["available_messages"] == 4
+    assert prepared.prepared_history.replay_plan.num_history_messages == 2
     stored = storage.load_session("session-1")
     assert stored is not None
     assert stored.summary is None

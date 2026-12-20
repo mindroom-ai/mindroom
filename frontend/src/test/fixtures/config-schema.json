@@ -1661,7 +1661,7 @@
         },
         "timeout_seconds": {
           "default": 600.0,
-          "description": "Time budget in seconds for one MindRoom-initiated compaction, shared by all attempts and chunks",
+          "description": "Maximum seconds allowed for each compaction summary request",
           "exclusiveMinimum": 0,
           "title": "Timeout Seconds",
           "type": "number"
@@ -1788,7 +1788,7 @@
             }
           ],
           "default": null,
-          "description": "Time budget in seconds for one MindRoom-initiated compaction, shared by all attempts and chunks",
+          "description": "Maximum seconds allowed for each compaction summary request",
           "title": "Timeout Seconds"
         },
         "idle": {

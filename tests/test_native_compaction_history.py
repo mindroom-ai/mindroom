@@ -43,11 +43,7 @@ from mindroom.history.runtime import (
 from mindroom.history.session_context import ScopeSessionContext
 from mindroom.history.storage import persist_native_after_checkpoint, read_scope_state
 from mindroom.history.summarizer import SummaryModel, summarize_chunk
-from mindroom.history.summary_call import (
-    CompactionDeadline,
-    CompactionSummaryIncompleteError,
-    SummaryBudgetExceededError,
-)
+from mindroom.history.summary_call import CompactionSummaryIncompleteError, SummaryBudgetExceededError
 from mindroom.history.summary_message import compaction_summary_message
 from mindroom.history.types import (
     CompactionLifecycleFailure,
@@ -89,8 +85,8 @@ from mindroom.session_storage.agent_storage import create_agent_state_storage, c
 from mindroom.session_storage.schema import quote_identifier
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from tests.agent_loop.helpers import run_loop, spec
-from tests.fakes.scripted_model import Await, tool_call
-from tests.fakes.summary_model import summary_model, summary_steps
+from tests.fakes.scripted_model import tool_call
+from tests.fakes.summary_model import summary_model
 from tests.history_helpers import (
     RecordingCompactionLifecycle,
     _completed_run,
@@ -103,7 +99,6 @@ from tests.history_helpers import (
     _team_session,
     compact_runs,
     completed_outcome,
-    expire_compaction_during_sizing,
     record_native_checkpoint,
     stamp_request_identity,
 )
@@ -116,7 +111,7 @@ from tests.providers.anthropic_family_support import (
     sse_reply,
 )
 from tests.providers.bare_adapter import bare_adapter
-from tests.providers.golden_support import Wire, sse_response, streamed_reply
+from tests.providers.golden_support import Wire, streamed_reply
 from tests.providers.openai_family_support import openai_family_adapter, responses_adapter
 from tests.runtime_fixture_helpers import runtime_paths_for
 from tests.support.sessions import seed_session
@@ -128,7 +123,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.config.main import Config
-    from mindroom.history.request_size import RequestFrame, RequestSize
+    from mindroom.history.request_size import RequestFrame
     from mindroom.history.runtime import PreparedScopeHistory
     from mindroom.history.types import (
         CompactionLifecycle,
@@ -1522,7 +1517,6 @@ async def test_native_preflight_keeps_the_entire_prefix_when_the_turn_is_empty(
         _inputs(config).execution_plan,
         runs,
         request,
-        deadline=CompactionDeadline(60),
     )
     assert attempt is not None
     await attempt[1](None, None)
@@ -1989,19 +1983,14 @@ def test_incomplete_checkpoint_suppresses_earlier_checkpoint_in_claude_and_respo
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("notices", "fork_spends_budget"),
-    [(True, False), (False, False), (True, True)],
-    ids=["notices", "no-notices", "expiry-during-fork-preparation"],
-)
+@pytest.mark.parametrize("notices", [True, False])
 async def test_foreground_native_provider_failure_reports_the_error_and_falls_back(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     *,
     notices: bool,
-    fork_spends_budget: bool,
 ) -> None:
-    """A failed native call falls back only with time left, whether or not the reply shows notices."""
+    """A failed native call falls back whether or not the reply can show compaction notices."""
     wire = Wire(
         httpx.Response(
             529,
@@ -2018,116 +2007,16 @@ async def test_foreground_native_provider_failure_reports_the_error_and_falls_ba
     lifecycle = RecordingCompactionLifecycle() if notices else None
     portable = summary_model("Portable fallback.")
     install_model_providers(monkeypatch, {"default": portable})
-    if fork_spends_budget:
-        now = 0.0
-        timeout = _inputs(config).execution_plan.compaction_timeout_seconds
-
-        async def expire_during_fork(*_args: object) -> None:
-            nonlocal now
-            now = timeout
-
-        monkeypatch.setattr("mindroom.history.summary_call.monotonic", lambda: now)
-        monkeypatch.setattr("mindroom.history.runtime._build_scope_fork", expire_during_fork)
 
     prepared = await _prepare(model, config, context, lifecycle=lifecycle)
 
-    assert len(wire.requests) == 1
-    assert len(portable.requests) == int(not fork_spends_budget)
-    assert prepared.compaction_reply_outcome == ("timeout" if fork_spends_budget else "success")
+    assert prepared.compaction_reply_outcome == "success"
+    assert len(wire.requests) == len(portable.requests) == 1
     if lifecycle is not None:
-        if fork_spends_budget:
-            assert [type(event) for event in lifecycle.events] == [CompactionLifecycleStart, CompactionLifecycleFailure]
-            assert _finalize(prepared).replays_persisted_history
-        else:
-            assert completed_outcome(lifecycle).summary == "Portable fallback."
         (failure,) = [event for event in lifecycle.events if isinstance(event, CompactionLifecycleFailure)]
         assert failure.status == "failed"
         assert "compaction endpoint is overloaded" in failure.failure_reason
-
-
-@pytest.mark.asyncio
-async def test_required_portable_compaction_counts_canonical_sizing_toward_deadline(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """An over-limit server-managed route can spend the summary budget switching to canonical history."""
-    model = responses_adapter(tmp_path, store=False)
-    native = model.native_compaction_settings(threshold=10_000, history_generation="", allow_authored=False)
-    assert native is not None
-    assert not model.capabilities.native_compaction_client_triggered
-    config, context, _warm = _native_scope_fixture(tmp_path, model, native)
-    config.models["default"] = ModelConfig(provider="openai", id=model.identity.id, context_window=120_000)
-    timeout = 10.0
-    config.defaults.compaction = CompactionConfig(
-        threshold_tokens=10_000,
-        replay_window_tokens=12_000,
-        reserve_tokens=1_000,
-        timeout_seconds=timeout,
-    )
-    clock = expire_compaction_during_sizing(
-        monkeypatch,
-        timeout_seconds=timeout,
-        when=lambda sizer, request: sizer.model is model and request.native_compaction is None,
-    )
-    portable = summary_model("Unexpected portable summary.")
-    install_model_providers(monkeypatch, {"default": portable})
-
-    prepared = await _prepare(model, config, context)
-
-    assert clock() == timeout
-    assert prepared.compaction_decision.reason == "request_exceeds_limit"
-    assert not portable.requests
-    assert prepared.compaction_reply_outcome == "timeout"
-    assert prepared.native_history is not None
-    assert prepared.native_history.native_compaction is None
-    assert _finalize(prepared).replays_persisted_history
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("native_stalls", [True, False], ids=["native-expiry", "portable-handoff"])
-async def test_foreground_native_and_portable_share_the_deadline(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    *,
-    native_stalls: bool,
-) -> None:
-    """Native expiry never starts portable compaction, and an early native failure passes only the remaining time."""
-    wire = Wire(
-        sse_response([{"type": "ping"}], named=True, pause_seconds=2)
-        if native_stalls
-        else sse_response(["provider busy"], status=529, pause_seconds=0.5),
-    )
-    model, _native, config, context, _warm = _direct_claude_scope(tmp_path, wire, threshold=10_000)
-    config.defaults.compaction = CompactionConfig(threshold_tokens=10_000, reserve_tokens=1_000, timeout_seconds=1.0)
-    portable = summary_model([Await(lambda: asyncio.sleep(0.75)), *summary_steps("Too late.")])
-    install_model_providers(monkeypatch, {"default": portable})
-    lifecycle = RecordingCompactionLifecycle()
-    real_size = RequestSizer.size
-    canonical_resizes = 0
-
-    def count_canonical_size(self: RequestSizer, request: ModelRequest, *, now: float | None = None) -> RequestSize:
-        nonlocal canonical_resizes
-        canonical_resizes += int(self.model is model and request.native_compaction is None)
-        return real_size(self, request, now=now)
-
-    monkeypatch.setattr(RequestSizer, "size", count_canonical_size)
-
-    prepared = await _prepare(model, config, context, lifecycle=lifecycle)
-    assert canonical_resizes == int(not native_stalls)
-    final = _finalize(prepared)
-
-    assert len(wire.requests) == 1
-    assert len(portable.requests) == (0 if native_stalls else 1)
-    assert [type(event) for event in lifecycle.events] == [CompactionLifecycleStart, CompactionLifecycleFailure] * (
-        1 if native_stalls else 2
-    )
-    failure = lifecycle.events[-1]
-    assert isinstance(failure, CompactionLifecycleFailure)
-    assert failure.status == prepared.compaction_reply_outcome == "timeout"
-    assert final.replay_plan is not None
-    assert final.replays_persisted_history
-    assert prepared.session is not None
-    assert prepared.session.summary is None
+        assert completed_outcome(lifecycle).summary == "Portable fallback."
 
 
 @pytest.mark.asyncio

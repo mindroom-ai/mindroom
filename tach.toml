@@ -5794,7 +5794,6 @@ depends_on = [
 [[modules]]
 path = "mindroom.history.idle_compaction"
 depends_on = [
-    "mindroom.history.summary_call",
     "mindroom.history.native_checkpoint",
     "mindroom.run_metadata_keys",
     "mindroom.history.compaction",
@@ -12706,8 +12705,6 @@ from = ["mindroom.memory._backend"]
 # Tested in tests/test_compaction_invariants.py and tests/test_history_summary_call.py.
 [[interfaces]]
 expose = [
-    "CompactionDeadline",
-    "CompactionDeadlineExceededError",
     "CompactionForkToolCallError",
     "CompactionSummaryIncompleteError",
     "CompactionSummaryOutputLimitError",
@@ -18217,7 +18214,6 @@ visibility = ["mindroom.history.manual", "mindroom.history.summarizer"]
 [[modules]]
 path = "mindroom.history.mid_turn_compaction"
 depends_on = [
-    "mindroom.history.summary_call",
     "mindroom.budgets.pricing",
     "mindroom.budgets.run_budget",
     "mindroom.history.compaction_status",

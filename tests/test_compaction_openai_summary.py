@@ -12,7 +12,6 @@ import pytest
 from mindroom.config.models import ModelConfig
 from mindroom.constants import resolve_runtime_paths
 from mindroom.history.summary_call import (
-    CompactionDeadline,
     CompactionSummaryOutputLimitError,
     generate_compaction_summary,
     is_summary_timeout,
@@ -138,7 +137,7 @@ async def test_summary_rejects_explicit_output_limit_below_usage_cap(route: _Rou
             model=_model(route, tmp_path, respond),
             summary_input="Conversation",
             summary_prompt="Summarize",
-            deadline=CompactionDeadline(10),
+            timeout_seconds=10,
             on_usage=None,
         )
     assert len(requests) == 1
@@ -153,7 +152,7 @@ async def test_summary_rejects_partial_text_stopped_by_content_filter(route: _Ro
             model=_model(route, tmp_path, lambda _: _response(route, reason="content_filter")),
             summary_input="Conversation",
             summary_prompt="Summarize",
-            deadline=CompactionDeadline(10),
+            timeout_seconds=10,
             on_usage=None,
         )
 
@@ -165,7 +164,7 @@ async def test_summary_accepts_explicit_completion_at_usage_cap(route: _Route, t
         model=_model(route, tmp_path, lambda _: _response(route, complete=True, output_tokens=4)),
         summary_input="Conversation",
         summary_prompt="Summarize",
-        deadline=CompactionDeadline(10),
+        timeout_seconds=10,
         on_usage=None,
     )
     assert summary == "Project facts"
@@ -189,7 +188,7 @@ async def test_summary_makes_one_http_attempt_whatever_retries_the_model_authors
             model=_model(route, tmp_path, respond, client_params={"max_retries": 2}),
             summary_input="Conversation",
             summary_prompt="Summarize",
-            deadline=CompactionDeadline(10),
+            timeout_seconds=10,
             on_usage=None,
         )
     assert len(requests) == 1
@@ -208,7 +207,7 @@ async def test_a_summary_whose_transport_times_out_fails_as_a_timeout(route: _Ro
             model=_model(route, tmp_path, respond),
             summary_input="Conversation",
             summary_prompt="Summarize",
-            deadline=CompactionDeadline(10),
+            timeout_seconds=10,
             on_usage=None,
         )
     assert raised.value.code == TRANSPORT_TIMEOUT
@@ -240,7 +239,7 @@ async def test_openrouter_claude_summary_writes_no_prompt_cache(tmp_path: Path) 
         model=model,
         summary_input="Conversation",
         summary_prompt="Summarize",
-        deadline=CompactionDeadline(10),
+        timeout_seconds=10,
         on_usage=None,
     )
 
@@ -300,7 +299,7 @@ async def test_openrouter_chat_summary_persists_reported_usage_when_stream_ends_
             model=model,
             summary_input="Conversation",
             summary_prompt="Summarize",
-            deadline=CompactionDeadline(10),
+            timeout_seconds=10,
             on_usage=on_usage,
         )
 
@@ -356,7 +355,7 @@ async def test_summary_persists_multi_attempt_reported_usage_when_retry_ends_in_
             model=model,
             summary_input="Conversation",
             summary_prompt="Summarize",
-            deadline=CompactionDeadline(10),
+            timeout_seconds=10,
             on_usage=on_usage,
         )
 

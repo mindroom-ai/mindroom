@@ -18,8 +18,6 @@ from mindroom.failure_text import failure_text
 from mindroom.history.replay import HistorySummaryBudgetError, estimate_summary_text_tokens
 from mindroom.history.summary_call import (
     DEFAULT_SUMMARY_RETRY_POLICY,
-    CompactionDeadline,
-    CompactionDeadlineExceededError,
     CompactionForkToolCallError,
     CompactionSummaryIncompleteError,
     CompactionSummaryOutputLimitError,
@@ -203,7 +201,7 @@ def _warn_model_load_failure(session_id: str, scope: HistoryScope, primary: str,
     )
 
 
-def load_summarizer(  # noqa: C901, PLR0912 - Keep route planning and initial provider promotion together.
+def load_summarizer(  # noqa: C901 - Keep route planning and initial provider promotion together.
     execution_plan: ResolvedHistoryExecutionPlan,
     history_settings: ResolvedHistorySettings,
     *,
@@ -217,7 +215,6 @@ def load_summarizer(  # noqa: C901, PLR0912 - Keep route planning and initial pr
     active_model: ModelProvider | None = None,
     active_config: Config | None = None,
     execution_identity: ToolExecutionIdentity | None = None,
-    deadline: CompactionDeadline | None = None,
 ) -> Summarizer:
     """Load the first usable summary model on a worker thread and plan the remaining routes."""
     plan = execution_plan
@@ -241,8 +238,6 @@ def load_summarizer(  # noqa: C901, PLR0912 - Keep route planning and initial pr
             ),
         ]:
             budget = focused_summary_budget(window_budget, steer)
-            if deadline is not None:
-                deadline.remaining()
             if name != primary and budget < COMPACTION_SUMMARY_MIN_INPUT_TOKENS:
                 continue
             bound = active_model if use_bound_active_route else None
@@ -289,8 +284,6 @@ def load_summarizer(  # noqa: C901, PLR0912 - Keep route planning and initial pr
                     _warn_model_load_failure(session_id, scope, primary, name, exc)
                     continue
             models.append(candidate)
-    if deadline is not None:
-        deadline.remaining()
     if not models:
         assert primary_error is not None
         raise primary_error
@@ -374,7 +367,6 @@ async def _try_fork_summary(  # noqa: C901 - keep the fork outcome and downgrade
     max_summary_tokens: int | None,
     model: ModelProvider | None,
     validate_final_summary: Callable[[str], None] | None,
-    deadline: CompactionDeadline,
 ) -> SummaryChunk | None:
     fork, state.fork = state.fork, None
     assert fork is not None
@@ -392,7 +384,6 @@ async def _try_fork_summary(  # noqa: C901 - keep the fork outcome and downgrade
         if summarizer.allow_warm_fork
         else (None, "different_provider_binding")
     )
-    deadline.remaining()
     fields = {"session_id": summarizer.session_id, "scope": summarizer.scope.key, "mid_turn": fork.mid_turn}
     if fork_request is None:
         logger.info(
@@ -430,31 +421,30 @@ async def _try_fork_summary(  # noqa: C901 - keep the fork outcome and downgrade
     candidate = state.current_model
     if candidate.eligible is not None and not candidate.eligible():
         return None
-    deadline.remaining()
     summarizer._begin_attempt(candidate.name)
     committed_work = asyncio.Event()
     try:
         summary = await request_compaction_summary(
             model=fork.sizer.model,
             request=fork_request,
-            deadline=deadline,
+            timeout_seconds=summarizer.timeout_seconds,
             on_usage=on_usage,
             reject_tool_calls=True,
             committed_work=committed_work,
         )
         await _validate_summary(summary, max_summary_tokens, model, validate_final_summary)
     except Exception as exc:
-        if committed_work.is_set() or _terminal_summary_error(exc):
+        if committed_work.is_set():
             raise
-        deadline.remaining()
         if isinstance(exc, WarmCacheUnavailableError):
             log_outcome("Compaction fork skipped", info=True, compaction_strategy="skipped", fork_skip_reason=str(exc))
             return None
         if isinstance(exc, CodexIncludedUsageExhausted):
             # A separate compaction alias can list the provider that just ran the fork as a bound backup.
             state.fallbacks = tuple(fb for fb in state.fallbacks if fb.model is not fork.sizer.model)
-        if isinstance(exc, _FORK_ALTERNATE_ROUTE_ERRORS) and (
-            state.fork_only or not any(fb.eligible is None or fb.eligible() for fb in state.fallbacks)
+        if _terminal_summary_error(exc) or (
+            isinstance(exc, _FORK_ALTERNATE_ROUTE_ERRORS)
+            and (state.fork_only or not any(fb.eligible is None or fb.eligible() for fb in state.fallbacks))
         ):
             raise
         if state.fork_only:
@@ -475,9 +465,7 @@ async def _try_fork_summary(  # noqa: C901 - keep the fork outcome and downgrade
 
 
 def _terminal_summary_error(error: Exception) -> bool:
-    return isinstance(error, (CompactionDeadlineExceededError, AIPolicyError)) or (
-        isinstance(error, ProviderError) and error.code in NOT_REROUTABLE_CODES
-    )
+    return isinstance(error, AIPolicyError) or (isinstance(error, ProviderError) and error.code in NOT_REROUTABLE_CODES)
 
 
 type _XmlBudget = Literal["each_chunk", "last_chunk", "none"]
@@ -489,26 +477,15 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
     runs: Sequence[AnyRunRecord],
     *,
     state: ChunkState | None = None,
-    deadline: CompactionDeadline | None = None,
     max_summary_tokens: int | None = None,
     model: ModelProvider | None = None,
     xml_budget: _XmlBudget = "each_chunk",
     validate_final_summary: Callable[[str], None] | None = None,
 ) -> SummaryChunk | None:
     """Try the warm fork once, else summarize an XML prefix unless the caller requires a fork."""
-    deadline = deadline or CompactionDeadline(summarizer.timeout_seconds)
-    deadline.remaining()
     st = state if state is not None else ChunkState(summarizer.model, summarizer.fallbacks)
     if st.fork is not None and runs:
-        chunk = await _try_fork_summary(
-            summarizer,
-            st,
-            runs,
-            max_summary_tokens,
-            model,
-            validate_final_summary,
-            deadline,
-        )
+        chunk = await _try_fork_summary(summarizer, st, runs, max_summary_tokens, model, validate_final_summary)
         if chunk is not None:
             return chunk
     if st.fork_only:
@@ -519,7 +496,6 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
 
     async def build(budget: int, estimate: Callable[[str], int]) -> _BuiltInput:
         for source in sources:
-            deadline.remaining()
             text, included = await asyncio.to_thread(
                 build_summary_input,
                 previous_summary=source.previous_summary,
@@ -537,7 +513,6 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
         st.warm_failure if isinstance(st.warm_failure, _FORK_ALTERNATE_ROUTE_ERRORS) else None
     )
     for route in st._xml_models():
-        deadline.remaining()
         if route is first and isinstance(st.warm_failure, ModelSafeguardRefusal) and last_error is not None:
             # A distinct route was actually tried; don't send the history back to the refusing route.
             break
@@ -548,7 +523,6 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
         except Exception as exc:
             _warn_model_load_failure(summarizer.session_id, summarizer.scope, summarizer.model.name, route.name, exc)
             continue
-        deadline.remaining()
         provider = candidate.model
         assert provider is not None
         budget = candidate.input_budget_tokens
@@ -574,7 +548,6 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
         ):
             retry = replace(retry, max_attempts=1)
 
-        deadline.remaining()
         source = xml.source
         min_tokens = (
             await asyncio.to_thread(
@@ -587,7 +560,6 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
             else await asyncio.to_thread(estimate, xml.text)
         )
         for attempt in range(1, retry.max_attempts + 1):
-            deadline.remaining()
             summary_input, included_runs, source = xml
             input_est = await asyncio.to_thread(estimate, summary_input)
             covered = len(runs) - len(source.runs)
@@ -608,7 +580,6 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
             }
             if candidate.eligible is not None and not candidate.eligible():
                 break
-            deadline.remaining()
             summarizer._begin_attempt(candidate.name)
             started = asyncio.get_running_loop().time()
             logger.info("Compaction summary chunk request", **fields)
@@ -618,7 +589,7 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
                     model=provider,
                     summary_input=summary_input,
                     summary_prompt=summarizer.prompt,
-                    deadline=deadline,
+                    timeout_seconds=summarizer.timeout_seconds,
                     keep_thinking_setting=candidate.keeps_thinking_setting,
                     on_usage=summarizer.on_usage,
                     committed_work=committed_work,
@@ -638,7 +609,6 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
                     break
                 if _terminal_summary_error(exc):
                     raise
-                deadline.remaining()
                 last_error = exc
                 decision = retry.retry_budget(
                     attempt=attempt,
@@ -649,7 +619,7 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
                 )
                 if decision is not None:
                     if decision.kind == "same-budget-transient":
-                        await asyncio.sleep(min(retry.same_input_retry_delay_seconds, deadline.remaining()))
+                        await asyncio.sleep(retry.same_input_retry_delay_seconds)
                         continue
                     rebuilt = await build(decision.budget, estimate)
                     if rebuilt.text and await asyncio.to_thread(estimate, rebuilt.text) < input_est:
@@ -664,7 +634,6 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
             st.warm_failure = None
             return SummaryChunk(summary, list(runs[:folded_count]), candidate.name, provider.identity.id)
 
-    deadline.remaining()
     if last_error is not None:
         raise last_error
     unfocused_budget = first.input_budget_tokens + summarizer.focus_tokens
@@ -679,7 +648,6 @@ async def summarize_runs(
     runs: Sequence[AnyRunRecord],
     *,
     fork: SummaryFork | None = None,
-    deadline: CompactionDeadline | None = None,
     max_summary_tokens: int | None = None,
     model: ModelProvider | None = None,
     enforce_xml_budget: bool = False,
@@ -691,7 +659,6 @@ async def summarize_runs(
     fork so an oversized fork falls back to XML. ``validate_final_summary`` can reject a complete summary before
     the candidate loop returns, allowing another model to retry the last chunk against the actual rewritten request.
     """
-    deadline = deadline or CompactionDeadline(summarizer.timeout_seconds)
     state = ChunkState(summarizer.model, summarizer.fallbacks, fork=fork)
     summary, remaining = previous_summary, list(runs)
     serving_name = summarizer.model.name
@@ -701,7 +668,6 @@ async def summarize_runs(
             summary,
             remaining,
             state=state,
-            deadline=deadline,
             max_summary_tokens=max_summary_tokens,
             model=model,
             xml_budget="last_chunk" if enforce_xml_budget else "none",

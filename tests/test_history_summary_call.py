@@ -21,9 +21,8 @@ from mindroom.history.conversation_text import own_thread_message
 from mindroom.history.storage import read_scope_state
 from mindroom.history.summarizer import load_summarizer
 from mindroom.history.summary_call import (
-    CompactionDeadline,
-    CompactionDeadlineExceededError,
     SummaryRetryPolicy,
+    _CompactionSummaryTimeoutError,
     generate_compaction_summary,
     is_summary_timeout,
 )
@@ -76,12 +75,12 @@ async def test_compaction_call_timeout_raises_owned_timeout() -> None:
     async def slow() -> None:
         await asyncio.sleep(0.05)
 
-    with pytest.raises(CompactionDeadlineExceededError, match=r"compaction summary timed out after 0.01s"):
+    with pytest.raises(_CompactionSummaryTimeoutError, match=r"compaction summary timed out after 0.01s"):
         await generate_compaction_summary(
             model=summary_model([Await(slow), *summary_steps("merged summary")]),
             summary_input="Current prompt",
             summary_prompt=COMPACTION_SUMMARY_PROMPT,
-            deadline=CompactionDeadline(0.01),
+            timeout_seconds=0.01,
             on_usage=None,
         )
 
@@ -98,7 +97,7 @@ async def test_a_summary_whose_provider_reported_no_usage_records_none() -> None
         model=summary_model(summary_turn("merged summary", usage=MessageMetrics(duration=0.4))),
         summary_input="Current prompt",
         summary_prompt=COMPACTION_SUMMARY_PROMPT,
-        deadline=CompactionDeadline(DEFAULT_COMPACTION_TIMEOUT_SECONDS),
+        timeout_seconds=DEFAULT_COMPACTION_TIMEOUT_SECONDS,
         on_usage=on_usage,
     )
 
@@ -114,7 +113,7 @@ async def test_the_summary_request_is_one_call_without_provider_retries_a_thinki
         model=model,
         summary_input="Current prompt",
         summary_prompt=COMPACTION_SUMMARY_PROMPT,
-        deadline=CompactionDeadline(42.0),
+        timeout_seconds=42.0,
         on_usage=None,
     )
 
@@ -174,7 +173,7 @@ async def test_a_compaction_model_at_off_keeps_its_thinking_switch(
             model=provider,
             summary_input="Current prompt",
             summary_prompt=COMPACTION_SUMMARY_PROMPT,
-            deadline=CompactionDeadline(42.0),
+            timeout_seconds=42.0,
             on_usage=None,
             keep_thinking_setting=summarizer.model.keeps_thinking_setting,
         )
@@ -250,7 +249,7 @@ async def test_compaction_call_timeout_returns_without_waiting_for_cancellation_
             model=summary_model([Await(call.slow_cancel_cleanup)]),
             summary_input="Current prompt",
             summary_prompt=COMPACTION_SUMMARY_PROMPT,
-            deadline=CompactionDeadline(0.01),
+            timeout_seconds=0.01,
             on_usage=None,
         ),
     )
@@ -260,7 +259,7 @@ async def test_compaction_call_timeout_returns_without_waiting_for_cancellation_
         await asyncio.wait_for(call.cancelled.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
         # Only a call that waited, however briefly, lets the cancellation reach the request before it returns.
         assert call.caller_done_when_cancelled, "the call waited for its cancelled request"
-        with pytest.raises(CompactionDeadlineExceededError, match=r"compaction summary timed out after 0.01s"):
+        with pytest.raises(_CompactionSummaryTimeoutError, match=r"compaction summary timed out after 0.01s"):
             summary_task.result()
     finally:
         call.release.set()
@@ -271,12 +270,12 @@ async def test_compaction_call_timeout_returns_without_waiting_for_cancellation_
 async def test_compaction_call_timeout_raises_even_when_provider_returns_after_cancel() -> None:
     call = _ProviderCall()
 
-    with pytest.raises(CompactionDeadlineExceededError, match=r"compaction summary timed out after 0.01s"):
+    with pytest.raises(_CompactionSummaryTimeoutError, match=r"compaction summary timed out after 0.01s"):
         await generate_compaction_summary(
             model=summary_model([Await(call.swallowing_cancel)]),
             summary_input="Current prompt",
             summary_prompt=COMPACTION_SUMMARY_PROMPT,
-            deadline=CompactionDeadline(0.01),
+            timeout_seconds=0.01,
             on_usage=None,
         )
 
@@ -294,7 +293,7 @@ async def test_compaction_provider_timeout_propagates_unchanged() -> None:
             model=summary_model(TimeoutError("provider timeout")),
             summary_input="Current prompt",
             summary_prompt=COMPACTION_SUMMARY_PROMPT,
-            deadline=CompactionDeadline(DEFAULT_COMPACTION_TIMEOUT_SECONDS),
+            timeout_seconds=DEFAULT_COMPACTION_TIMEOUT_SECONDS,
             on_usage=None,
         )
 
@@ -307,7 +306,7 @@ async def test_compaction_summary_cancels_model_task_when_outer_call_is_cancelle
             model=summary_model([Await(call.blocking)]),
             summary_input="Current prompt",
             summary_prompt=COMPACTION_SUMMARY_PROMPT,
-            deadline=CompactionDeadline(DEFAULT_COMPACTION_TIMEOUT_SECONDS),
+            timeout_seconds=DEFAULT_COMPACTION_TIMEOUT_SECONDS,
             on_usage=None,
         ),
     )
@@ -332,7 +331,7 @@ async def test_compaction_summary_outer_cancellation_returns_without_waiting_for
             model=summary_model([Await(call.slow_cancel_cleanup)]),
             summary_input="Current prompt",
             summary_prompt=COMPACTION_SUMMARY_PROMPT,
-            deadline=CompactionDeadline(DEFAULT_COMPACTION_TIMEOUT_SECONDS),
+            timeout_seconds=DEFAULT_COMPACTION_TIMEOUT_SECONDS,
             on_usage=None,
         ),
     )
@@ -358,7 +357,7 @@ async def test_compaction_summary_outer_cancellation_wins_over_provider_cleanup_
             model=summary_model([Await(call.failing_cleanup)]),
             summary_input="Current prompt",
             summary_prompt=COMPACTION_SUMMARY_PROMPT,
-            deadline=CompactionDeadline(DEFAULT_COMPACTION_TIMEOUT_SECONDS),
+            timeout_seconds=DEFAULT_COMPACTION_TIMEOUT_SECONDS,
             on_usage=None,
         ),
     )
@@ -382,13 +381,13 @@ async def test_compaction_timeout_cleanup_detaches_after_grace_window() -> None:
 
     with (
         patch("mindroom.history.summary_call._COMPACTION_CANCEL_DRAIN_TIMEOUT_SECONDS", 0.01),
-        pytest.raises(CompactionDeadlineExceededError, match=r"compaction summary timed out after 0.01s"),
+        pytest.raises(_CompactionSummaryTimeoutError, match=r"compaction summary timed out after 0.01s"),
     ):
         await generate_compaction_summary(
             model=summary_model([Await(call.swallowing_cancel)]),
             summary_input="Current prompt",
             summary_prompt=COMPACTION_SUMMARY_PROMPT,
-            deadline=CompactionDeadline(0.01),
+            timeout_seconds=0.01,
             on_usage=None,
         )
 
@@ -402,35 +401,33 @@ async def test_compaction_timeout_cleanup_detaches_after_grace_window() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("padding", [0, 8_000], ids=["at-floor", "shrink"])
 async def test_compaction_call_timeout_falls_back_in_runtime(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    padding: int,
 ) -> None:
-    async def slow() -> None:
-        await asyncio.sleep(0.05)
-
+    """A request that times out can still store a smaller retry when the input is above the retry floor."""
+    call = _ProviderCall()
+    provider = summary_model([Await(call.blocking)], "merged summary", default=None)
     config, runtime_paths = _make_config(
         tmp_path,
-        compaction=CompactionOverrideConfig(
-            enabled=True,
-            timeout_seconds=0.01,
-        ),
+        compaction=CompactionOverrideConfig(enabled=True, timeout_seconds=2.0),
         context_window=64_000,
     )
     storage = create_session_storage("test_agent", config, runtime_paths, execution_identity=None)
-    session = _session(
-        "session-1",
-        runs=[
-            _completed_run("run-1"),
-            _completed_run("run-2"),
-            _completed_run("run-3"),
-            _completed_run("run-4"),
+    run = _completed_run(
+        "run-1",
+        messages=[
+            Message(role="user", content="question " + "u" * padding),
+            Message(role="assistant", content="answer " + "a" * padding),
         ],
     )
+    session = _session("session-1", runs=[run])
     session.metadata = with_force_compaction(session.metadata)
     seed_session(storage, session)
 
-    install_model_providers(monkeypatch, {"default": summary_model([Await(slow), *summary_steps("merged summary")])})
+    install_model_providers(monkeypatch, {"default": provider})
     with capture_logs() as logs:
         prepared = await prepare_history_for_run_for_test(
             agent_name="test_agent",
@@ -442,17 +439,27 @@ async def test_compaction_call_timeout_falls_back_in_runtime(
             storage=storage,
             session=session,
         )
+        await asyncio.wait_for(call.cancelled.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
         await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS)
 
     persisted = storage.load_session("session-1")
     assert persisted is not None
-    assert persisted.summary is None
-    assert len(persisted.runs) == 4
     assert read_scope_state(persisted).force_compact_before_next_run is False
-    assert prepared.compaction_reply_outcome == "timeout"
-    events = [entry["event"] for entry in logs]
-    assert "Compaction failed; continuing without compaction" in events
-    assert "Timed-out compaction request" not in events
+    if padding:
+        assert prepared.compaction_reply_outcome == "success"
+        first, retry = provider.requests
+        assert len(retry.messages[-1].get_content_string()) < len(first.messages[-1].get_content_string())
+        assert persisted.summary is not None
+        assert persisted.summary.text == "merged summary"
+        assert persisted.runs == []
+    else:
+        assert prepared.compaction_reply_outcome == "timeout"
+        assert len(provider.requests) == 1
+        assert persisted.summary is None
+        assert [run.run_id for run in persisted.runs] == ["run-1"]
+        events = [entry["event"] for entry in logs]
+        assert "Compaction failed; continuing without compaction" in events
+        assert "Timed-out compaction request" not in events
 
 
 def test_build_summary_input_advances_past_oversized_oldest_run() -> None:
@@ -797,8 +804,8 @@ def test_build_summary_input_honors_tool_call_history_limit() -> None:
 
 def test_owned_timeout_classification_does_not_depend_on_message_text() -> None:
     """Renaming an engine deadline message cannot change retry or lifecycle decisions."""
-    error = CompactionDeadlineExceededError("deadline expired")
-    assert not SummaryRetryPolicy().should_shrink(error)
+    error = _CompactionSummaryTimeoutError("deadline expired")
+    assert SummaryRetryPolicy().should_shrink(error)
     assert is_summary_timeout(error)
 
 
