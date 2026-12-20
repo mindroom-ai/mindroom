@@ -582,14 +582,22 @@ The pass is limited to 60 minutes of remote audio and 128 MiB per call, with 256
 Remote audio expires after two hours in a live call or 90 seconds after the call ends, even if delivery must be retried.
 Restart, reload, or disable clears retained audio without discarding the transcribed text.
 
-Install the optional packages in the Python environment that runs MindRoom, after installing MindRoom itself.
+The exact CPU stack below was verified on arm64 macOS in a fresh, dedicated MindRoom environment with no MindRoom extras.
+Run this recipe from the root of a separate MindRoom source checkout with no existing `.venv`.
 The worker runs that interpreter in isolated mode (`-I`), so it cannot see packages installed with `--user` or exposed through `PYTHONPATH`.
-These are the local CPU stack versions verified on arm64 macOS; provision a compatible CPU PyTorch wheel on other platforms.
 
 ```bash
-unset VIRTUAL_ENV
-uv pip install --python .venv/bin/python 'av==19.0.2' 'numpy==2.4.5' 'scipy==1.17.1' 'torch==2.12.1' 'transformers==5.27.1'
+unset VIRTUAL_ENV UV_PROJECT_ENVIRONMENT
+test ! -e .venv && test ! -L .venv &&
+  uv sync --frozen --no-dev &&
+  uv pip install --python .venv/bin/python --no-build \
+    'av==19.0.2' 'numpy==2.4.5' 'scipy==1.17.1' 'torch==2.12.1' 'transformers==5.27.1' &&
+  uv pip check --python .venv/bin/python
 ```
+
+Do not apply these pins to an existing environment or downgrade its packages.
+For example, the `sentence-transformers` extra can install a version of `torchvision` that requires a newer PyTorch than this recipe pins.
+For a different platform or an install with extras, resolve MindRoom, all desired extras, and the worker dependencies together using a compatible CPU PyTorch wheel, then run `uv pip check --python .venv/bin/python` before starting MindRoom.
 
 Prepare the three public files from [NVIDIA Nemotron-3-Diarization revision `52a432672732425e4c19765b9fec9b5810e6f4ba`](https://huggingface.co/nvidia/Nemotron-3-Diarization/tree/52a432672732425e4c19765b9fec9b5810e6f4ba), licensed under [OpenMDW 1.1](https://openmdw.ai/license/1-1/).
 The weights are 396,954,592 bytes (about 379 MiB); MindRoom never downloads them itself.
