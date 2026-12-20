@@ -1116,11 +1116,12 @@ def test_plugin_verifies_exact_message_revision_and_room_state(tmp_path: Path, c
         return response_type.from_dict({"chunk": edits})
 
     matrix._send.side_effect = send
+    requests_before_snapshot = []
 
     async def read_state(_room_id: str) -> nio.RoomGetStateResponse:
         state = _verification_state(case)
+        requests_before_snapshot.append(matrix._send.await_count)
         if case == "late-invite":
-            assert matrix._send.await_count == 2
             state.events[0]["content"]["membership"] = "invite"
         return state
 
@@ -1133,6 +1134,7 @@ def test_plugin_verifies_exact_message_revision_and_room_state(tmp_path: Path, c
     assert response.status_code == (status or 200), response.text
     if status is None:
         assert response.json() is None
+        assert case != "late-invite" or requests_before_snapshot == [2]
     elif status == 200:
         assert isinstance(snapshot := response.json(), dict), matrix.mock_calls
         assert set(snapshot) == {"m.room.member", _POLICY_TYPE}
