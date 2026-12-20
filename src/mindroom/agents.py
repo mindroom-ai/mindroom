@@ -2825,7 +2825,7 @@ def create_agent(
         display_name=agent_config.display_name,
         tool_count=sum(entry.toolkit is not None for entry in tool_assembly.entries),
     )
-    # Named scratch also uses these exact grants in a reply when background jobs are disabled.
+    # Explicit worker calls still need exact authority for workspace transfers when jobs are disabled.
     jobs_enabled = background_tool_jobs_enabled(config, runtime_paths)
     tool_jobs = (
         JobActor(
@@ -2845,7 +2845,7 @@ def create_agent(
                 )
             ),
         )
-        if jobs_enabled or (tool_assembly.named_workers and auxiliary_scratch_selected(runtime_paths))
+        if jobs_enabled or tool_assembly.named_workers
         else None
     )
     # A minimal CLI scheduler may not be materialized yet. Neither CLI route adds scheduling targets.

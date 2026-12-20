@@ -1054,6 +1054,7 @@ def _prepare_command_files(
     files: WorkerFileSelection,
     *,
     allow_write: bool,
+    authorize: Callable[[], None],
 ) -> tuple[WorkerFileRequest, Callable[[WorkerFileBatch], None]]:
     context = get_tool_runtime_context()
     if context is None or (files.outputs and (not allow_write or context.turn_restrictions.denies_all)):
@@ -1062,7 +1063,7 @@ def _prepare_command_files(
         )
         raise NamedWorkerError(msg)
     try:
-        _check_named_shell_authority()
+        authorize()
         root = context.agent_workspace_root(create=bool(files.outputs and not files.inputs))
         with command_workspace(root) as workspace:
             info = os.fstat(workspace)
@@ -1081,7 +1082,11 @@ def _prepare_command_files(
             raise ValueError(msg)
         if not data:
             return
-        _check_named_shell_authority()
+        try:
+            authorize()
+        except NamedWorkerError as exc:
+            # The command already ran; refusal now is a delivery failure, not a dispatch refusal.
+            raise ValueError(str(exc)) from exc
         live = replace(context, config=context.current_config)
         with command_workspace(live.agent_workspace_root()) as workspace:
             current = os.fstat(workspace)
@@ -1115,8 +1120,9 @@ def _call_proxy_sync(  # noqa: C901, PLR0912, PLR0915 - one worker lease owns ex
     proxy_config = sandbox_proxy_config(runtime_paths)
     if auxiliary_scratch:
         proxy_config = replace(proxy_config, proxy_url=None, proxy_token=None)
+    authorize_named_shell = functools.partial(_check_live_named_shell, stand_ins, auxiliary_scratch=auxiliary_scratch)
     transfer, deliver = (
-        _prepare_command_files(files, allow_write=stand_ins.allow_worker_file_output)
+        _prepare_command_files(files, allow_write=stand_ins.allow_worker_file_output, authorize=authorize_named_shell)
         if files is not None
         else (None, None)
     )
@@ -1159,11 +1165,10 @@ def _call_proxy_sync(  # noqa: C901, PLR0912, PLR0915 - one worker lease owns ex
         finally:
             if started_at is not None and (wait_ms := round((monotonic() - started_at) * 1000)) >= 1000:
                 report_tool_metadata(worker_wait_ms=wait_ms)
-        if auxiliary_scratch:
-            _check_live_auxiliary_shell(stand_ins)
+        if auxiliary_scratch or transfer is not None:
+            authorize_named_shell()
         if transfer is not None:
             assert admitted_sandbox == WorkerSandboxConfig()
-            _check_named_shell_authority()
             request = request.model_copy(update={"files": transfer})
         if request.sandbox:
             report_tool_metadata(sandbox=True)
@@ -1313,7 +1318,7 @@ def _dispatch_proxy_sync(
 
 
 _SHELL_EXECUTION_ARGUMENTS = frozenset({"args", "workdir", "tail", "kill_after", OUTPUT_PATH_ARGUMENT})
-_WORKFLOW_PLACEMENT_ARGUMENTS = frozenset({"worker", "resource_profile", "sandbox", "mount_dir", "mount_read_only"})
+_SCRIPT_PLACEMENT_ARGUMENTS = frozenset({"worker", "resource_profile", "sandbox", "mount_dir", "mount_read_only"})
 
 
 def _dispatch_named_shell_sync(
@@ -1337,10 +1342,20 @@ def _dispatch_named_shell_sync(
     )
 
 
-def _check_live_auxiliary_shell(stand_ins: WorkerStandIns) -> None:
-    # Provisioning may have waited on the Kubernetes API; a revoked call must not reach the runner.
-    context, config = _live_auxiliary_shell_reply(stand_ins)
-    if refusal := named_workers_refusal(context.agent_name, config, stand_ins.runtime_paths, auxiliary_scratch=True):
+def _check_live_named_shell(stand_ins: WorkerStandIns, *, auxiliary_scratch: bool) -> None:
+    """Recheck named-worker eligibility and exact authority before transferring bytes or using auxiliary scratch."""
+    if auxiliary_scratch:
+        context, config = _live_auxiliary_shell_reply(stand_ins)
+        agent_name = context.agent_name
+    else:
+        config = live_runtime_config() or stand_ins.runtime_config
+        agent_name = stand_ins.worker_target.routing_agent_name if stand_ins.worker_target is not None else None
+    if refusal := named_workers_refusal(
+        agent_name,
+        config,
+        stand_ins.runtime_paths,
+        auxiliary_scratch=auxiliary_scratch,
+    ):
         raise NamedWorkerError(refusal)
     _check_named_shell_authority()
 
@@ -1519,15 +1534,15 @@ class WorkerStandIns:
             msg = "Sandboxed subagent cannot execute tool calls on the primary."
             raise RuntimeError(msg)
 
-    async def run_workflow_shell(self, **arguments: object) -> object:
-        """Lower a workflow shell plan after the broker checks its live and persisted shell grant."""
+    async def run_placed_shell(self, **arguments: object) -> object:
+        """Lower a script shell plan after the broker checks its live and persisted shell grant."""
         if (
             self.tool_name != "shell"
             or "args" not in arguments
-            or arguments.keys() - _WORKFLOW_PLACEMENT_ARGUMENTS - _SHELL_EXECUTION_ARGUMENTS
+            or arguments.keys() - _SCRIPT_PLACEMENT_ARGUMENTS - _SHELL_EXECUTION_ARGUMENTS
         ):
             report_tool_metadata(not_started=True)
-            msg = "Invalid shell arguments for workflow placement."
+            msg = "Invalid shell arguments for named placement."
             raise NamedWorkerError(msg)
         cancellation = WorkerCallCancellation()
         try:

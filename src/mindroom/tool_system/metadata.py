@@ -323,7 +323,12 @@ def get_tool_by_name(
             raise ToolMetadataValidationError(msg)
         offered = offered_function_names(
             available,
-            include_tools=include_tools,
+            # A shell allowlist can opt into placement without preventing ordinary shell when workers are unavailable.
+            include_tools=(
+                [name for name in include_tools if name != "run_worker_command"]
+                if tool_name == "shell" and include_tools is not None and "run_worker_command" not in available
+                else include_tools
+            ),
             exclude_tools=exclude_tools,
             declared_functions=declared,
         )

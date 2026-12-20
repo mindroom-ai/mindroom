@@ -1245,6 +1245,7 @@ class _KubernetesWorkerBackend:
             return None
         annotations = dict(live.metadata.annotations or {})
         try:
+            sandbox = resources.parse_sandbox_annotation(annotations)
             self._resources.apply_deployment(
                 worker_key=live_handle.worker_key,
                 worker_id=live_handle.worker_id,
@@ -1255,8 +1256,9 @@ class _KubernetesWorkerBackend:
                 private_agent_names=resources.parse_private_agent_names_annotation(annotations),
                 state_scope_worker_key=resources.parse_state_scope_worker_key_annotation(annotations),
                 resource_profile=resources.parse_resource_profile_annotation(annotations),
-                sandbox=resources.parse_sandbox_annotation(annotations),
+                sandbox=sandbox,
                 sandbox_agent_name=annotations.get(resources.ANNOTATION_SANDBOX_AGENT_NAME),
+                image=annotations.get(resources.ANNOTATION_WORKER_IMAGE) if sandbox == WorkerSandboxConfig() else None,
             )
         except WorkerBackendError:
             logger.warning(

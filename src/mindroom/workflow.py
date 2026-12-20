@@ -1170,7 +1170,22 @@ def shell(
         label = f"{branch_label} · shell" if branch_label else authored_name
         result = _tool_call("shell", "run_shell_command", arguments, cached=cached, label=label, name=authored_name)
     else:
-        result = tool("shell", "run_shell_command", cached=cached, **arguments)
+        # Attached code uses the explicit worker grant; detached scripts keep their existing shell wire format.
+        function = (
+            "run_worker_command" if worker is not None and not _has_script_entry("script") else "run_shell_command"
+        )
+        if worker is None:
+            if (
+                resource_profile is not None
+                or mount_dir is not None
+                or any(flag is not None and flag is not False for flag in (sandbox, mount_read_only))
+            ):
+                msg = "Shell placement options require a named worker; set worker too."
+                raise ToolError(msg, kind="failed")
+            # Explicit false defaults without a worker used to mean ordinary placement.
+            arguments.pop("sandbox", None)
+            arguments.pop("mount_read_only", None)
+        result = tool("shell", function, cached=cached, **arguments)
     if isinstance(result, dict) and type(exit_code := result.get("exit_code")) is int and "output" in result:
         return ShellResult(ok=exit_code == 0, exit_code=exit_code, output=str(result["output"]))
     msg = "The shell call did not report a final exit status; it may have started or continued in the background."

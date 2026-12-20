@@ -816,10 +816,15 @@ class ScriptToolBroker:
                 execution_call.grant,
                 correlation_id,
                 placed_shell=bool(
-                    workflow
-                    and workflow_call
-                    and workflow_call.placed_shell
-                    and execution_call.grant == _SHELL_COMMAND,
+                    execution_call.grant == _SHELL_COMMAND
+                    and (
+                        (workflow and workflow_call and workflow_call.placed_shell)
+                        or (
+                            run.run_kind == "script"
+                            and structured_shell
+                            and request.arguments.get("worker") is not None
+                        )
+                    ),
                 ),
             )
             # The broker runs calls inline, and authored approval can happen before run_tool_call.
@@ -1092,8 +1097,8 @@ class ScriptToolBroker:
             stand_ins = toolkit_worker_stand_ins(resolved.toolkit)
             if stand_ins is None:
                 raise _CurrentGrantRevokedError
-            # Authorize the original shell function, but dispatch the workflow's validated placement plan.
-            function = replace(function, entrypoint=stand_ins.run_workflow_shell)
+            # Authorize the original shell function, but dispatch the named placement through its private execution path.
+            function = replace(function, entrypoint=stand_ins.run_placed_shell)
         return _PreparedExecution(
             context=context,
             correlation_id=correlation_id,

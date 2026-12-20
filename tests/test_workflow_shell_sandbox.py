@@ -228,7 +228,8 @@ async def test_named_shell_scratch_approval_survives_same_mode_retry(
             await stack.engine.close()
 
 
-def test_sdk_shell_forwarding_matches_direct_call(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("background", [False, True])
+def test_sdk_shell_forwarding_matches_direct_call(monkeypatch: pytest.MonkeyPatch, background: bool) -> None:
     """workflow.shell forwards the same arguments as a direct call and omits unset routing options."""
     captured: list[tuple[str, str, dict[str, object]]] = []
 
@@ -238,6 +239,7 @@ def test_sdk_shell_forwarding_matches_direct_call(monkeypatch: pytest.MonkeyPatc
         return {"exit_code": 0, "output": "ok"}
 
     monkeypatch.setattr(sdk, "tool", _fake_tool)
+    monkeypatch.setattr(sdk, "_has_script_entry", lambda entry: background and entry == "script")
     assert sdk.shell("echo hi") == sdk.ShellResult(ok=True, exit_code=0, output="ok")
     arguments = captured[-1][2]
     assert arguments == {"args": "echo hi", "kill_after": 3600, "tail": 2000}
@@ -258,7 +260,7 @@ def test_sdk_shell_forwarding_matches_direct_call(monkeypatch: pytest.MonkeyPatc
     )
     assert captured[-1] == (
         "shell",
-        "run_shell_command",
+        "run_shell_command" if background else "run_worker_command",
         {
             "args": "pytest",
             "kill_after": 90,

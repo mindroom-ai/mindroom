@@ -14,10 +14,13 @@ from unittest.mock import AsyncMock
 
 import httpx
 import pytest
+import pytest_asyncio
 from urllib3.exceptions import ReadTimeoutError
 
 from mindroom import agents
 from mindroom.agent_cli.minimal_agent import minimal_turn
+from mindroom.agent_cli.minimal_mode_preflight import minimal_mode_problems
+from mindroom.agent_loop.model_loop import LoopHooks
 from mindroom.approval import manager as approval_manager
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
@@ -30,11 +33,12 @@ from mindroom.credentials.manager import get_runtime_credentials_manager, save_s
 from mindroom.custom_tools.terminal import TerminalTools
 from mindroom.event_journal.approval_calls import tool_job_run_id
 from mindroom.event_journal.approval_cards import ApprovalDecisionMetadata
-from mindroom.llm.messages import system_text
+from mindroom.llm.messages import Message, system_text
 from mindroom.llm.provider import Capabilities
 from mindroom.message_target import MessageTarget
 from mindroom.response_turn import AttemptResolved, CompletedAttempt
 from mindroom.terminal.resolution import agent_terminals
+from mindroom.tool_jobs.execution import agent_tool_middleware
 from mindroom.tool_jobs.instances import background_runtime_scope
 from mindroom.tool_jobs.resources import ExecutionResourceReference, current_execution_resources, execution_resources
 from mindroom.tool_jobs.runtime import call_job_id
@@ -67,6 +71,7 @@ from mindroom.workers.named import (
 )
 from mindroom.workers.placements import DedicatedWorkerPlacement, dedicated_worker_placement
 from mindroom.workers.runtime import idle_worker_cleanup_owner
+from tests.agent_loop.helpers import run_loop
 from tests.approval_card_helpers import card_content, resolve_card_event, wait_for_pending_card
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
@@ -1923,6 +1928,46 @@ async def test_unsandboxed_named_worker_keeps_agent_keys(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("ordinary", [True, False])
+async def test_shell_allowlist_stays_on_primary_when_runner_rebuilds_shell(
+    runtime_paths: RuntimePaths,
+    backend: _FakeBackend,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    ordinary: bool,
+) -> None:
+    """The runner can execute a lowered call without adding the primary-only worker function."""
+    allowed = ["run_shell_command", "run_worker_command"] if ordinary else ["run_worker_command"]
+    overrides = {"include_tools": allowed, "exclude_tools": [] if ordinary else ["run_shell_command"]}
+    config = _CONFIG.model_copy(deep=True)
+    config.agents["code"].tools = [{"shell": overrides}]
+    runner_config = tmp_path / "runner.yaml"
+    runner_config.write_text("agents:\n  code:\n    display_name: Code\n", encoding="utf-8")
+    runner = replace(runtime_paths, config_path=runner_config, storage_root=tmp_path / "runner", process_env={})
+    posts = _route_through(monkeypatch, backend, _runner_routes_responder(runner))
+    shell = get_tool_by_name(
+        "shell",
+        runtime_paths,
+        tools=builtin_tool_registry(),
+        runs_in_worker=True,
+        runtime_config=config,
+        tool_config_overrides=overrides,
+        worker_target=resolve_worker_target("user_agent", "code", _identity(), private_agent_names=frozenset()),
+    )
+    assert (toolkit_function(shell, "run_shell_command") is not None) is ordinary
+    with tool_runtime_context(_tool_context(runtime_paths, config=config)):
+        async with execution_resources(response=True):
+            worker = await _offered_entrypoint(shell, "run_worker_command")("build", "printf worker", sandbox=True)
+            assert str(worker).endswith("\nworker")
+            if ordinary:
+                assert await _offered_entrypoint(shell, "run_shell_command")("printf ordinary") == "ordinary"
+    assert len(posts) == (2 if ordinary else 1)
+    problems = minimal_mode_problems(config, runtime_paths, "code", _identity(), require_api_server=False)
+    assert not any("shell` tool configuration" in problem for problem in problems)
+    assert any("Allow the `run_shell_command`" in problem for problem in problems) is not ordinary
+
+
+@pytest.mark.asyncio
 async def test_sandboxed_named_worker_rebuild_ignores_primary_shell_settings(
     runtime_paths: RuntimePaths,
     backend: _FakeBackend,
@@ -2671,6 +2716,117 @@ async def test_environment_selection_is_isolated_locked_and_approval_bound(
         args,
         rotated,
     )
+
+
+@pytest_asyncio.fixture
+async def file_transfer_runner(tmp_path: Path) -> AsyncGenerator[tuple[str, str]]:
+    """Point transfer tests at the authenticated runner instead of mocking the file envelope."""
+    from tests.terminal.conftest import RUNNER_TOKEN, serve_runner  # noqa: PLC0415
+
+    server, serving, url = await serve_runner(tmp_path, "subprocess")
+    try:
+        yield f"{url}/api/sandbox-runner/execute", RUNNER_TOKEN
+    finally:
+        server.should_exit = True
+        await serving
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scratch", [False, True], ids=["workspace-kubernetes", "exclusive-scratch"])
+@pytest.mark.parametrize("revoke_at", [None, "startup", "delivery"])
+async def test_native_worker_files_with_jobs_disabled_recheck_named_grant(
+    runtime_paths: RuntimePaths,
+    scratch_paths: RuntimePaths,
+    backend: _FakeBackend,
+    file_transfer_runner: tuple[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    scratch: bool,
+    revoke_at: str | None,
+) -> None:
+    """An assembled native call can transfer files, but worker capability revocation fences input and publication."""
+    paths = scratch_paths if scratch else runtime_paths
+    config = _CONFIG.model_copy(deep=True)
+    config.background_tool_jobs.enabled = False
+    config.agents["code"].tools = ["shell"]
+    if scratch:
+        config.agents["code"].worker_tools = []
+        config.defaults.allow_shell_without_worker = True
+    persist_entity_accounts(config, paths)
+    live = config.model_copy(deep=True)
+    context = replace(_tool_context(paths, config=config), config_provider=lambda: live)
+    workspace = context.agent_workspace_root(create=True)
+    (workspace / "source").write_bytes(b"\0\xff\n")
+    model = ScriptedModel(
+        [
+            calls(
+                tool_call(
+                    "run_worker_command",
+                    "copy",
+                    worker="box",
+                    args="cp source result",
+                    inputs=["source"],
+                    outputs=["result"],
+                ),
+            ),
+            answer("Done."),
+        ],
+        capabilities=Capabilities(native_tool_search=True),
+    )
+    build = agents.create_agent(
+        "code",
+        config,
+        paths,
+        context.execution_identity,
+        knowledge=None,
+        model=turn_model(config, paths, "code"),
+        provider=model,
+        plugins=config_plugins(config, paths),
+    )
+    endpoint, token = file_transfer_runner
+    runtime = await tool_job_runtime(paths.storage_root)
+    ensure = backend.ensure_worker
+    sent = []
+
+    def reach(spec: WorkerSpec, **kwargs: Any) -> WorkerHandle:  # noqa: ANN401 - backend seam
+        if revoke_at == "startup":
+            live.agents["code"].named_workers = 0
+        return replace(ensure(spec, **kwargs), endpoint=endpoint, auth_token=token)
+
+    def send(**kwargs: Any) -> object:  # noqa: ANN401 - proxy seam
+        sent.append(kwargs["request"])
+        if revoke_at == "delivery":
+            deliver = kwargs["on_files"]
+
+            def revoke_then_deliver(files: object) -> None:
+                live.agents["code"].named_workers = 0
+                deliver(files)
+
+            kwargs["on_files"] = revoke_then_deliver
+        return execute_worker_proxy_request(**kwargs)
+
+    monkeypatch.setattr(backend, "ensure_worker", reach)
+    monkeypatch.setattr(sandbox_proxy_module, "lease_worker_manager", lambda *_: _static_worker_manager_lease(backend))
+    monkeypatch.setattr(sandbox_proxy_module, "execute_worker_proxy_request", send)
+    try:
+        with tool_runtime_context(context), background_runtime_scope(paths, runtime):
+            async with execution_resources(response=True, jobs_enabled=False):
+                _, record = await run_loop(
+                    build.spec,
+                    [Message(role="user", content="Copy the selected file.")],
+                    hooks=LoopHooks(tool_middleware=agent_tool_middleware(build)),
+                    request_template=build.request_template,
+                )
+    finally:
+        await runtime.shutdown()
+    [call] = record.tools
+    assert bool(call.is_error) == (revoke_at is not None), call.result
+    if revoke_at is None:
+        assert (workspace / "result").read_bytes() == b"\0\xff\n"
+    else:
+        assert "Named workers are off" in str(call.result)
+        assert not (workspace / "result").exists()
+    assert ("Command ended, but file transfer failed:" in str(call.result)) == (revoke_at == "delivery")
+    assert len(sent) == (0 if revoke_at == "startup" else 1)
 
 
 def test_explicit_file_round_trip_never_follows_links_or_overwrites(tmp_path: Path) -> None:

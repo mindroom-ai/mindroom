@@ -953,6 +953,10 @@ def strip_primary_shell_settings(tool_name: str, overrides: dict[str, object]) -
     """Keep primary-only shell settings out of worker requests and leases."""
     if tool_name != "shell":
         return
+    # The primary already checked the authored filter against the public function.
+    # The runner only executes the authorized leaf, including worker commands lowered to ordinary shell.
+    overrides.pop("include_tools", None)
+    overrides.pop("exclude_tools", None)
     overrides.pop("local_sandbox", None)
     overrides.pop("local_sandbox_network", None)
     if not isinstance(configured := overrides.get("shell_path_prepend"), str):

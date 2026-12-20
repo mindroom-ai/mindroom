@@ -271,6 +271,29 @@ def test_inline_shell_ignores_display_label(monkeypatch: pytest.MonkeyPatch) -> 
     assert workflow_sdk.shell("echo ok", name="Check").ok
 
 
+def test_inline_shell_routes_named_placement_to_the_worker_tool(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The attached Python SDK keeps the exit code and uses the explicit worker grant for a named command."""
+    monkeypatch.delenv(RUN_ID_ENV, raising=False)
+
+    def receive(toolkit: str, function: str, arguments: dict[str, object]) -> dict[str, object]:
+        assert (toolkit, function) == ("shell", "run_worker_command")
+        assert arguments == {
+            "args": "exit 3",
+            "worker": "build",
+            "resource_profile": "large",
+            "sandbox": True,
+            "kill_after": 3600,
+            "tail": 2000,
+        }
+        return {"exit_code": 3, "output": "Exit code 3"}
+
+    monkeypatch.setattr(workflow_sdk, "_inline_backend", lambda: SimpleNamespace(tool=receive))
+    result = workflow_sdk.shell("exit 3", worker="build", resource_profile="large", sandbox=True)
+    assert (result.ok, result.exit_code, result.output) == (False, 3, "Exit code 3")
+    with pytest.raises(workflow_sdk.ToolError, match="require a named worker"):
+        workflow_sdk.shell("exit 3", resource_profile="large")
+
+
 @pytest.mark.usefixtures("in_main")
 def test_failed_tool_raises_tool_error_with_kind(gateway: FakeWorkflowGateway, sdk: ModuleType) -> None:
     """A call whose end is unknown raises with the stable kind the script can branch on."""

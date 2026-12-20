@@ -1410,6 +1410,27 @@ def test_alternate_image_only_changes_the_selected_empty_worker(tmp_path: Path) 
     assert len(apps.created_bodies) == 2
 
 
+def test_idle_reconciliation_keeps_the_selected_isolated_worker_image(tmp_path: Path) -> None:
+    """A template rebuild at zero replicas must render the same isolated image that drift detection saw."""
+    paths = resolve_primary_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "storage")
+    backend, apps, _ = _backend(runtime_paths=paths, reconcile_pod_templates=True)
+    image = "runner/tools@sha256:" + "a" * 64
+    key = named_worker_key(_TEST_SCOPED_WORKER_KEY_A, "a" * 32)
+    spec = WorkerSpec(key, sandbox=WorkerSandboxConfig(), environment=WorkerEnvironment("tools", image, "Extra tools"))
+    handle = backend.ensure_worker(spec, now=10.0)
+    deployment = apps.deployments[handle.worker_id]
+    deployment.spec.replicas = 0
+    deployment.metadata.annotations["mindroom.ai/worker-status"] = "idle"
+    deployment.metadata.annotations[ANNOTATION_TEMPLATE_HASH] = "stale-hash"
+
+    idle = backend._handle_from_deployment(deployment, now=20.0)
+    assert backend._reconcile_worker_deployment(idle, now=20.0) is not None
+    rebuilt = apps.created_bodies[-1]
+    assert rebuilt["spec"]["replicas"] == 0
+    assert rebuilt["spec"]["template"]["spec"]["containers"][0]["image"] == image
+    assert rebuilt["metadata"]["annotations"]["mindroom.ai/worker-image"] == image
+
+
 def test_kubernetes_worker_pod_uses_image_pull_secrets_only_when_configured(tmp_path: Path) -> None:
     """Configured pull secrets recreate workers with them; unset secrets leave the pod template unchanged."""
     runtime_paths = resolve_primary_runtime_paths(

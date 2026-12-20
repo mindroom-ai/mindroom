@@ -20968,7 +20968,8 @@ When policy requires worker-command approval, only an exact card can authorize t
 The fleet checks the approved image and isolation before admitting each approved worker command, including commands resumed from a single approval batch.
 The optional operator-defined runner image is digest-pinned and runs in empty isolated scratch without workspace mounts, shared files, credentials or CLI grants.
 For explicit transfers, the primary reads only named regular files in the requester's authorized agent workspace, including its private instance, and never follows links.
-The primary validates the entire returned file set and rechecks the live grant before publishing any output; it creates each file atomically without replacing an existing entry.
+The primary rechecks live tool authority and named-worker eligibility after provisioning and before publishing output, including the direct-human requirement for auxiliary scratch.
+It validates the entire returned file set before creating each output atomically without replacing an existing entry.
 Transfers carry at most eight files, at most 10 MiB each and 20 MiB total per direction, on the authenticated worker connection, not through tool history or command streams.
 
 ### Config and state kept out of workers
