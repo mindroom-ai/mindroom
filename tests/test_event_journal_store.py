@@ -1081,6 +1081,67 @@ class TestAdmission:
         assert pending[0].source == {"event_id": "$one", "content": text("$one")}
 
 
+@pytest.mark.parametrize("end", ["replay", "settle", "leave", "redact", "redacted_arrival"])
+async def test_live_turn_admission_does_not_outlive_its_owner(
+    journal_store: EventJournalStore,
+    alice: PrincipalStore,
+    end: str,
+) -> None:
+    """Test real admission, a retired consumer, and all terminal parent writes on both backends."""
+    await admit_room_membership(alice, ROOM, "join")
+    consumer = await alice.load_or_create_ingestion_consumer(new_generation=uuid.uuid4())
+    assert consumer.stream_id is not None
+    await alice.replies.write_generation("previous")
+    if end == "redacted_arrival":
+        await admit(alice, "$redaction", kind=EventKind.REDACTION, redacts="$old")
+
+    async def ingest(event_id: str, sequence: int, generation: str) -> int:
+        event, projected = message(event_id)
+        record = IngestionRecordAdmission(
+            IngestionRecordDisposition.SEMANTIC_EVENT,
+            event=event,
+            projected=projected,
+            live_turn_generation=generation,
+        )
+        await alice.admit_ingestion_batch(IngestionBatchAdmission(consumer.stream_id, sequence, (record,)))
+        admitted = await alice.load_event(event_id)
+        assert admitted is not None
+        return admitted.receipt_order
+
+    async def markers() -> set[int]:
+        rows = await journal_store.backend.read(
+            lambda t: t.fetchall("SELECT receipt_order FROM journal_live_turn_admissions"),
+        )
+        return {int(row["receipt_order"]) for row in rows}
+
+    old = await ingest("$old", 2, "previous")
+    if end != "redacted_arrival":
+        assert await markers() == {old}
+    match end:
+        case "replay":
+            await alice.replies.write_generation("current")
+            current = await ingest("$new", 3, "current")
+            other = journal_store.principal("agent@bob")
+            await other.replies.write_generation("current")
+            assert not await other.take_live_turn_admission(old, "current")
+            assert not await alice.take_live_turn_admission(current, "previous")
+            assert await markers() == {old, current}
+            assert not await alice.take_live_turn_admission(old, "current")
+            assert await alice.is_pending("$old")
+            assert await markers() == {current}
+            assert await alice.take_live_turn_admission(current, "current")
+            assert not await alice.take_live_turn_admission(current, "current")
+        case "settle":
+            await alice.settle("$old")
+        case "leave":
+            await admit_room_membership(alice, ROOM, "leave")
+        case "redact":
+            await admit(alice, "$redaction", kind=EventKind.REDACTION, redacts="$old")
+    if end != "replay":
+        assert await alice.is_settled("$old")
+    assert await markers() == set()
+
+
 class TestEditReduction:
     """One row per logical message, whatever order the events arrive in."""
 

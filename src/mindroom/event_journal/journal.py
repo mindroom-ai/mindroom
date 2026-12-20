@@ -16,6 +16,7 @@ import json
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
+from itertools import batched
 from typing import TYPE_CHECKING, cast
 from uuid import UUID
 
@@ -420,7 +421,7 @@ def admit_ingestion_batch(
             if record.live_turn_generation is not None and record.event.kind in (EventKind.MESSAGE, EventKind.ROUTE):
                 transaction.execute(
                     "INSERT INTO journal_live_turn_admissions (receipt_order, runtime_generation) "
-                    "SELECT receipt_order, ? FROM journal_events WHERE principal_id = ? AND event_id = ?",
+                    "SELECT receipt_order, ? FROM journal_events WHERE principal_id = ? AND event_id = ? AND state = 'pending'",
                     (record.live_turn_generation, principal_id, record.event.event_id),
                 )
             _snapshot_interactive_source(
@@ -443,16 +444,21 @@ def take_live_turn_admission(
     receipt_order: int,
     generation: str,
 ) -> bool:
-    """Consume the receipt's positive live proof once, only in the admitting runtime."""
-    return (
-        transaction.fetchone(
-            "DELETE FROM journal_live_turn_admissions WHERE receipt_order = ? AND runtime_generation = ? "
-            "AND EXISTS (SELECT 1 FROM journal_events WHERE principal_id = ? AND receipt_order = ? AND state = 'pending') "
-            "RETURNING receipt_order",
-            (receipt_order, generation, principal_id, receipt_order),
-        )
-        is not None
+    """Grant only the admitting generation; discard obsolete proof only as the current reply owner."""
+    # A replacement takes reply ownership before it can admit any receipts. A single statement cannot see
+    # its immutable markers alongside the prior owner, even if a retired dispatcher still calls this method.
+    row = transaction.fetchone(
+        """
+        DELETE FROM journal_live_turn_admissions WHERE receipt_order = ?
+          AND EXISTS (SELECT 1 FROM journal_events WHERE receipt_order = ? AND principal_id = ? AND state = 'pending')
+          AND (runtime_generation = ? OR EXISTS (
+              SELECT 1 FROM reply_principal_generations WHERE principal_id = ? AND generation = ?
+          ))
+        RETURNING runtime_generation
+        """,
+        (receipt_order, receipt_order, principal_id, generation, principal_id, generation),
     )
+    return row is not None and row["runtime_generation"] == generation
 
 
 def store_generation(transaction: Transaction, *, new_generation: str) -> str:
@@ -879,19 +885,17 @@ def _advance_membership_epoch(
     # the redacted request from durable turn and session state -- and sweeping
     # it up here would drop that work silently and let the redacted content
     # survive in later context.
-    transaction.execute(
+    _settle_events(
+        transaction,
         f"""
-        UPDATE journal_events
-        SET state = ?, source_json = '', semantic_consumer = NULL
-        WHERE principal_id = ? AND room_id = ? AND state = 'pending'
+        principal_id = ? AND room_id = ? AND state = 'pending'
           AND (
             kind IN ({_TURN_BACKED_KIND_PLACEHOLDERS})
             OR (kind = ? AND substr(event_id, 1, ?) = ?)
             OR (kind = ? AND semantic_consumer = ?)
           )
-        """,  # noqa: S608 - placeholders are generated, values are still bound
+        """,
         (
-            SETTLED_STATE,
             principal_id,
             room_id,
             *_TURN_BACKED_KIND_VALUES,
@@ -1182,11 +1186,10 @@ def _settle_redacted_turn_source(
     Approval continuations dispatch before event-kind ingress, so preserving
     one cannot replay its source through a message or media callback.
     """
-    transaction.execute(
+    _settle_events(
+        transaction,
         f"""
-        UPDATE journal_events
-        SET state = ?, source_json = '', semantic_consumer = NULL
-        WHERE principal_id = ? AND room_id = ? AND event_id = ? AND state = ?
+        principal_id = ? AND room_id = ? AND event_id = ? AND state = ?
           AND kind IN ({_TURN_BACKED_KIND_PLACEHOLDERS})
           AND NOT EXISTS (
               SELECT 1 FROM {approval_continuations.HELD_SOURCES}
@@ -1194,7 +1197,6 @@ def _settle_redacted_turn_source(
           )
         """,  # noqa: S608 - placeholders are generated, values are still bound
         (
-            SETTLED_STATE,
             principal_id,
             room_id,
             event_id,
@@ -1653,6 +1655,24 @@ def response_recovery_state(
     )
 
 
+def _settle_events(transaction: Transaction, predicate: str, params: tuple[object, ...]) -> None:
+    """Retire sources and their live admissions together, keeping the deduplication receipts."""
+    rows = transaction.fetchall(
+        f"""
+        UPDATE journal_events SET state = ?, source_json = '', semantic_consumer = NULL
+        WHERE {predicate}
+        RETURNING receipt_order
+        """,  # noqa: S608 - callers supply only fixed SQL predicates
+        (SETTLED_STATE, *params),
+    )
+    for chunk in batched(rows, 256, strict=False):
+        placeholders = ", ".join("?" for _ in chunk)
+        transaction.execute(
+            f"DELETE FROM journal_live_turn_admissions WHERE receipt_order IN ({placeholders})",  # noqa: S608
+            tuple(row["receipt_order"] for row in chunk),
+        )
+
+
 def _settle(transaction: Transaction, principal_id: str, event_id: str) -> None:
     """Mark one event's semantic work terminal and release its replay payload.
 
@@ -1665,14 +1685,7 @@ def _settle(transaction: Transaction, principal_id: str, event_id: str) -> None:
     back. An interactive prompt revision is different: its consumed-by source
     remains on that immutable revision so projection repair cannot revive it.
     """
-    transaction.execute(
-        """
-        UPDATE journal_events
-        SET state = ?, source_json = '', semantic_consumer = NULL
-        WHERE principal_id = ? AND event_id = ? AND state = 'pending'
-        """,
-        (SETTLED_STATE, principal_id, event_id),
-    )
+    _settle_events(transaction, "principal_id = ? AND event_id = ? AND state = 'pending'", (principal_id, event_id))
     transaction.execute(
         "DELETE FROM interactive_selections WHERE principal_id = ? AND source_event_id = ?",
         (principal_id, event_id),

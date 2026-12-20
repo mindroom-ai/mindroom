@@ -7,11 +7,12 @@ import logging
 from collections import deque
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from itertools import chain
 from typing import TYPE_CHECKING
 from weakref import WeakKeyDictionary, WeakSet
 
 import nio
-from nio.durable import RecordKind
+from nio.durable import RecordKind, SyncRecord
 
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.logging_config import get_logger
@@ -20,8 +21,6 @@ from mindroom.matrix_identifiers import storable_matrix_id
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
-
-    from nio.durable import SyncRecord
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
@@ -34,6 +33,7 @@ __all__ = [
     "invalidate_membership_lookups",
     "invalidate_room_dispatch_evidence",
     "joined_mention_entity_names",
+    "observe_sync_room_changes",
     "remember_stop_reaction",
     "room_has_only",
     "room_membership_is_complete",
@@ -290,30 +290,66 @@ def invalidate_membership_lookups(records: Iterable[SyncRecord], *, account_id: 
     for room, lookup in tuple(_lookups.items()):
         if room.own_user_id != account_id:
             continue
-        if targets := replacements.get(room.room_id):
-            for source in tuple(lookup.sources):
-                if not source.event_ids.isdisjoint(targets):
-                    source.replaced = True
-        room_records = [
-            record
-            for record in records_by_room.get(room.room_id, ())
-            if not lookup.stop_reactions or not _is_stop_cleanup(record, room, lookup)
-        ]
-        if not room_records:
-            continue
-        snapshot = lookup.snapshot
-        # Without an agreeing snapshot even a member row that looks unchanged can invalidate an in-flight proof.
-        if (
-            snapshot is not None
-            and snapshot.agrees_with(room)
-            and all(
-                record.membership is None and record.kind is not RecordKind.LOSS and snapshot.repeats(record)
-                for record in room_records
-            )
-        ):
-            continue
-        lookup.snapshot = None
-        lookup.revision += 1
+        _apply_room_changes(room, lookup, records_by_room.get(room.room_id, ()), replacements.get(room.room_id))
+
+
+def _apply_room_changes(
+    room: nio.MatrixRoom,
+    lookup: _MembershipLookup,
+    records: Iterable[SyncRecord],
+    targets: set[str] | None,
+) -> None:
+    if targets:
+        for source in tuple(lookup.sources):
+            if not source.event_ids.isdisjoint(targets):
+                source.replaced = True
+    room_records = [
+        record for record in records if not lookup.stop_reactions or not _is_stop_cleanup(record, room, lookup)
+    ]
+    if not room_records:
+        return
+    snapshot = lookup.snapshot
+    # Without an agreeing snapshot even a member row that looks unchanged can invalidate an in-flight proof.
+    if (
+        snapshot is not None
+        and snapshot.agrees_with(room)
+        and all(
+            record.membership is None and record.kind is not RecordKind.LOSS and snapshot.repeats(record)
+            for record in room_records
+        )
+    ):
+        return
+    lookup.snapshot = None
+    lookup.revision += 1
+
+
+def _parsed_records(kind: RecordKind, room_id: str, events: Iterable[object]) -> Iterable[SyncRecord]:
+    for event in events:
+        if isinstance(event, nio.SlidingSyncStateStub):
+            yield SyncRecord(kind, room_id, {"type": event.type, "state_key": event.state_key})
+        elif isinstance(event, (nio.Event, nio.BadEvent, nio.UnknownBadEvent)):
+            # Use the wire source, including relations on events that have not been decrypted yet.
+            yield SyncRecord(kind, room_id, event.source)
+
+
+def observe_sync_room_changes(
+    client: nio.AsyncClient,
+    room_id: str,
+    *,
+    state: Iterable[object],
+    timeline: Iterable[object],
+) -> None:
+    """Apply parsed incremental vetoes before the durable ingestion pump can stall."""
+    room = client.rooms.get(room_id)
+    if room is None or room.own_user_id != client.user_id or (lookup := _lookups.get(room)) is None:
+        return
+    records, replacements = _observed_room_changes(
+        chain(
+            _parsed_records(RecordKind.STATE, room_id, state),
+            _parsed_records(RecordKind.TIMELINE, room_id, timeline),
+        ),
+    )
+    _apply_room_changes(room, lookup, records.get(room_id, ()), replacements.get(room_id))
 
 
 async def ensure_room_membership_synced(

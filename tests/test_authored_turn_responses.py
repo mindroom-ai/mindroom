@@ -7,21 +7,23 @@ import json
 from contextlib import suppress
 from contextvars import copy_context
 from dataclasses import replace
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
 import nio
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
-from nio.durable import RecordKind, SyncBatch, SyncRecord
+from nio.durable import DurableSync, RecordKind, SyncBatch, SyncRecord
 
 from mindroom.config.models import ModelConfig
 from mindroom.delivery_gateway import DeliveryGateway
 from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.event_journal.projection import ProjectedEvent
 from mindroom.hooks.registry import HookRegistry
+from mindroom.matrix.client_session import MindRoomAsyncClient
 from mindroom.matrix.durable_ingestion import _consume_one_ingestion_batch
 from mindroom.matrix.room_membership import ensure_room_membership_synced
 from mindroom.plugin_api import (
@@ -99,9 +101,14 @@ async def _observe_room_change(
     if mutation == "other_room_invite":
         room_id = "!unrelated:localhost"
         client.rooms[room_id] = nio.MatrixRoom(room_id, client.user_id)
+    await _sync_records(store, client.user_id, _room_change_record(room_id, mutation))
+
+
+def _room_change_record(room_id: str, mutation: str) -> SyncRecord:
+    """Build raw changes shared by the parsed and durable observation tests."""
     if mutation == "lost_sync":
         record = SyncRecord(RecordKind.LOSS, room_id, {})
-    elif mutation in {"source_replacement", "unrelated_replacement"}:
+    elif mutation in {"source_replacement", "unrelated_replacement", "encrypted_replacement", "history_replacement"}:
         record = SyncRecord(
             RecordKind.TIMELINE,
             room_id,
@@ -116,7 +123,7 @@ async def _observe_room_change(
                     "m.new_content": {"msgtype": "m.text", "body": "edited"},
                     "m.relates_to": {
                         "rel_type": "m.replace",
-                        "event_id": "$event" if mutation == "source_replacement" else "$other",
+                        "event_id": "$other" if mutation == "unrelated_replacement" else "$event",
                     },
                 },
             },
@@ -138,19 +145,65 @@ async def _observe_room_change(
         )
     else:
         policy = mutation == "privacy_state"
+        repeat = mutation == "repeated_join"
         record = SyncRecord(
             RecordKind.STATE,
             room_id,
             {
                 "type": "org.example.policy" if policy else "m.room.member",
-                "state_key": "@user:localhost" if policy else "@new:localhost",
+                "state_key": "@user:localhost" if policy or repeat else "@new:localhost",
                 "sender": "@user:localhost",
                 "event_id": "$observed",
                 "origin_server_ts": 1001,
-                "content": {"membership": "join", "disclose": True} if policy else {"membership": "invite"},
+                "content": {"membership": "join" if repeat or policy else "invite"},
             },
         )
-    await _sync_records(store, client.user_id, record)
+    if mutation == "history_replacement":
+        record = replace(record, provenance=nio.TimelineEventProvenance.HISTORY)
+    if mutation == "encrypted_replacement":
+        record.source["type"] = "m.room.encrypted"
+        record.source["content"] = {
+            "algorithm": "m.megolm.v1.aes-sha2",
+            "sender_key": "key",
+            "device_id": "DEVICE",
+            "ciphertext": "opaque",
+            "session_id": "session",
+            "m.relates_to": record.source["content"]["m.relates_to"],
+        }
+    return record
+
+
+def _parse_room_change(client: MindRoomAsyncClient, adapter: str, record: SyncRecord) -> None:
+    """Run the real parser and synchronous observation hook without admitting a batch."""
+    state = [record.source] if record.kind is RecordKind.STATE else []
+    timeline = [record.source] if record.kind is RecordKind.TIMELINE else []
+    if adapter == "classic":
+        response = nio.SyncResponse.from_dict(
+            {
+                "next_batch": "next",
+                "rooms": {"join": {record.room_id: {"state": {"events": state}, "timeline": {"events": timeline}}}},
+            },
+        )
+        assert isinstance(response, nio.SyncResponse)
+    else:
+        response = nio.SlidingSyncResponse.from_dict(
+            {
+                "pos": "next",
+                "rooms": {
+                    record.room_id: {
+                        "required_state": state,
+                        "timeline": timeline,
+                        "num_live": 0 if record.provenance is nio.TimelineEventProvenance.HISTORY else len(timeline),
+                    },
+                },
+            },
+        )
+        assert isinstance(response, nio.SlidingSyncResponse)
+        if record.source.get("type") == "m.room.encrypted":
+            [event] = response.rooms[record.room_id].timeline
+            assert isinstance(event, nio.MegolmEvent)
+            assert event.source["content"]["m.relates_to"] == {"rel_type": "m.replace", "event_id": "$event"}
+    assert not list(client._iter_to_device(response))
 
 
 async def _sync_records(store: PrincipalStore, account_id: str, *records: SyncRecord) -> None:
@@ -278,6 +331,14 @@ async def test_fixed_reply_drops_observed_invite_during_final_check(tmp_path: Pa
         pytest.param("headers_source", "room_replaced", id="room_replaced_during_final_source"),
         pytest.param("headers_source", "original_veto", id="headers_original_veto"),
         pytest.param("headers_source", "redact", id="redacted_while_waiting_for_relations"),
+        pytest.param("headers_source", "classic:observed_invite", id="parsed_classic_invite"),
+        pytest.param("headers_source", "classic:source_replacement", id="parsed_classic_edit"),
+        pytest.param("headers_source", "sliding:privacy_state", id="parsed_sliding_policy"),
+        pytest.param("headers_source", "sliding:policy_redaction", id="parsed_sliding_redaction"),
+        pytest.param("headers_source", "sliding:encrypted_replacement", id="parsed_sliding_encrypted_edit"),
+        pytest.param("headers_source", "sliding:repeated_join", id="parsed_sliding_repeat"),
+        pytest.param("headers_source", "sliding:history_replacement", id="parsed_sliding_history"),
+        pytest.param(None, "sliding:stop_cleanup", id="parsed_sliding_stop_cleanup"),
     ],
 )
 async def test_isolated_after_response_wire_is_stateless(  # noqa: C901, PLR0912, PLR0915 - one wire flow across dispatch stages
@@ -289,7 +350,23 @@ async def test_isolated_after_response_wire_is_stateless(  # noqa: C901, PLR0912
 ) -> None:
     """A live callback sends no private body if either owner loses proof before the body handoff."""
     bot = _bot(tmp_path)
-    unique_room_send_responses(bot.client)
+    assert bot.client is not None
+    matrix = bot.client
+    unique_room_send_responses(matrix)
+    adapter = None
+    parsed_client = None
+    session = MagicMock(spec=DurableSync)
+    if mutation is not None and ":" in mutation:
+        adapter, mutation = mutation.split(":")
+        parsed_client = MindRoomAsyncClient("https://unused.invalid", matrix.user_id)
+        parsed_client.user_id = matrix.user_id
+        parsed_client.device_id = matrix.device_id
+        parsed_client._durable_session = session
+        for name in ("room_send", "room_redact", "room_get_event", "joined_members", "get_presence", "room_put_state"):
+            monkeypatch.setattr(parsed_client, name, getattr(matrix, name))
+        opened = SimpleNamespace(client=parsed_client, session=session)
+        monkeypatch.setattr("mindroom.bot.login_agent_owned_session", AsyncMock(return_value=opened))
+        assert await bot._open_owned_matrix_client() is parsed_client
     runner = unwrap_extracted_collaborator(bot._response_runner)
     config = runner.deps.runtime.config
     request, _ = _human_request(bot)
@@ -327,7 +404,7 @@ async def test_isolated_after_response_wire_is_stateless(  # noqa: C901, PLR0912
     source_client = bot.client
     source_client.rooms = {request.room_id: nio.MatrixRoom(request.room_id, source_client.user_id)}
     source_client.room_get_event_relations = replacements
-    if mutation == "privacy_state":
+    if mutation in {"privacy_state", "repeated_join"}:
         source_client.joined_members.return_value = joined_members_response(request.room_id, request.user_id)
         assert await ensure_room_membership_synced(
             source_client,
@@ -440,6 +517,8 @@ async def test_isolated_after_response_wire_is_stateless(  # noqa: C901, PLR0912
                 },
                 provenance=nio.TimelineEventProvenance.LIVE,
             )
+            if parsed_client is not None:
+                _parse_room_change(parsed_client, adapter, observed)
             await _sync_records(runner.deps.replies.store, source_client.user_id, observed, observed)
             return nio.RoomRedactResponse(event_id="$cleanup", room_id=room_id)
 
@@ -500,6 +579,18 @@ async def test_isolated_after_response_wire_is_stateless(  # noqa: C901, PLR0912
         )
         with _live_request(request), patch_response_runner_module(typing_indicator=_noop_typing):
             async with asyncio.timeout(10), asyncio.TaskGroup() as tasks:
+                ingestion_blocked = asyncio.Event()
+
+                async def wait_for_batch() -> None:
+                    ingestion_blocked.set()
+                    await asyncio.Future()
+
+                if parsed_client is not None:
+                    session.next_batch = AsyncMock(side_effect=wait_for_batch)
+                    pump = tasks.create_task(
+                        _consume_one_ingestion_batch(session, runner.deps.replies.store, account_id=matrix.user_id),
+                    )
+                    await ingestion_blocked.wait()
                 turn = tasks.create_task(runner.generate_response(request))
                 if barrier is not None:
                     await paused.wait()
@@ -521,6 +612,11 @@ async def test_isolated_after_response_wire_is_stateless(  # noqa: C901, PLR0912
                         invited = True
                         assert still_consents()
                         assert await runner.locked.request_remains_authorized(request)
+                    elif parsed_client is not None:
+                        assert authorizations == 2
+                        _parse_room_change(parsed_client, adapter, _room_change_record(request.room_id, mutation))
+                        assert still_consents()
+                        assert not pump.done()
                     elif mutation in {
                         "observed_invite",
                         "other_room_invite",
@@ -547,12 +643,16 @@ async def test_isolated_after_response_wire_is_stateless(  # noqa: C901, PLR0912
                     resume.set()
                     if expect_headers:
                         await wire_finished.wait()
+                if parsed_client is not None:
+                    await turn
+                    session.ack.assert_not_called()
+                    pump.cancel()
 
     if mutation == "stop_cleanup":
         source_client.room_redact.assert_awaited_once_with(request.room_id, "$stop", reason="Reply removed")
         assert source_client.room_send.await_count == 3
     assert cancelled is (mutation == "cancel")
-    if barrier is not None and mutation != "other_room_invite":
+    if barrier is not None and mutation not in {"other_room_invite", "repeated_join", "history_replacement"}:
         assert received == b""
         assert wire_started.is_set() is expect_headers
         assert completions == []

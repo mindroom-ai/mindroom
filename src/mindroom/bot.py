@@ -40,7 +40,7 @@ from mindroom.matrix.invited_rooms_store import read_invited_rooms
 from mindroom.matrix.personal_rooms import PersonalRoomService
 from mindroom.matrix.presence import build_agent_status_message, set_presence_status
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
-from mindroom.matrix.room_membership import invalidate_room_dispatch_evidence
+from mindroom.matrix.room_membership import invalidate_room_dispatch_evidence, observe_sync_room_changes
 from mindroom.matrix.state import resolve_room_aliases
 from mindroom.matrix.sync_continuity import SyncContinuityStore
 from mindroom.matrix.sync_loop import (
@@ -1489,6 +1489,10 @@ class AgentBot:
             return
         if boundary:
             invalidate_room_dispatch_evidence(client, room_id)
+        else:
+            # Sliding sync's live suffix is a one-shot iterator shared with the call observer.
+            state, timeline = tuple(state), tuple(timeline)
+            observe_sync_room_changes(client, room_id, state=state, timeline=timeline)
         if (manager := self._call_manager) is not None and manager.sync_evidence_revokes_screen(
             room_id,
             boundary=boundary,

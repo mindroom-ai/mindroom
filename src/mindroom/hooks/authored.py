@@ -218,6 +218,7 @@ def authored_offer_registry(
         or span.span.kind is not SpanKind.TURN
         or live_turn_source() != (source.room_id, source.response_envelope.source_event_id)
         or request.contact is not None
+        or request.requires_model_loop
         or request.disposition is not None
         or request.edit_regeneration
         or request.existing_event_id is not None

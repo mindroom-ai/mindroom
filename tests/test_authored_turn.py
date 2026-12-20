@@ -51,10 +51,11 @@ from mindroom.reply_scope import current_span
 from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.turn_origin import TurnIntent
 from mindroom.turn_record import SourceDisposition
+from mindroom.turn_restrictions import TurnRestrictions
 from mindroom.usage.stats import collect_admin_usage
 from tests.access_schema_support import joined_members_response, refresh_memberships
 from tests.bot_helpers import _hook_plugin, unique_room_send_responses
-from tests.fakes.scripted_model import ScriptedModel, answer
+from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.response_runner_helpers import _bot, _noop_typing, _plain_request, _target
 from tests.runtime_fixture_helpers import readable_text_sidecar
 from tests.support.turn_deps import unwrap_extracted_collaborator
@@ -623,6 +624,97 @@ async def test_unproven_turns_cannot_offer_a_fixed_reply(
     assert not offered
     if case == "malformed-relation":
         assert delivered == ["Normal answer"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("active_goal", [True, False], ids=["goal_follow_up", "no_tools"])
+async def test_model_owned_turn_is_not_offered_to_authored_hook(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    active_goal: bool,
+) -> None:
+    """A model-owned turn still activates and settles through the normal model path."""
+    bot = _bot(tmp_path)
+    unique_room_send_responses(bot.client)
+    runner = unwrap_extracted_collaborator(bot._response_runner)
+    request, timestamp = _human_request(bot)
+    principal = bot.journal_principal()
+    await principal.admit(
+        InboundEvent(
+            "$event",
+            request.room_id,
+            None,
+            EventKind.MESSAGE,
+            EventClass.ACTIONABLE,
+            request.user_id,
+            timestamp,
+            {},
+        ),
+    )
+    goal = None
+    if active_goal:
+        goal = await principal.goals.start(
+            request.room_id,
+            request.thread_id,
+            owner_entity="general",
+            owner_entity_kind="agent",
+            requester_id=request.user_id,
+            objective="Review the report",
+            invocation="earlier",
+            reply_id="earlier",
+        )
+        assert goal is not None
+        assert not request.requires_model_loop
+    else:
+        envelope = request.response_envelope
+        origin = replace(envelope.origin, restrictions=TurnRestrictions(no_tools=True))
+        request = replace(request, response_envelope=replace(envelope, origin=origin))
+    offered, delivered = [], []
+
+    @hook(EVENT_TURN_AUTHORED)
+    async def authored(ctx: AuthoredTurnContext) -> AuthoredReply:
+        offered.append(ctx.turn.source_event_id)
+        return AuthoredReply("Unexpected fixed answer")
+
+    @hook(EVENT_MESSAGE_AFTER_RESPONSE)
+    async def after(ctx: AfterResponseContext) -> None:
+        delivered.append(ctx.result.response_text)
+
+    async def observe_active_run() -> None:
+        assert request.thread_id in bot._active_runs.active_thread_ids_for_room(request.room_id)
+        span = current_span()
+        assert span is not None
+        assert span.reply_model is not None
+        assert span.reply_model["id"] == "test-model"
+
+    normal_answer = answer("Report reviewed.")
+    turns = (
+        [calls(tool_call("complete_goal", "finish", status="achieved")), normal_answer]
+        if active_goal
+        else [normal_answer]
+    )
+    turns[0].insert(0, Await(observe_active_run))
+    model = ScriptedModel(turns)
+    install_model_providers(monkeypatch, {"default": model})
+    plugin = _hook_plugin("fixture", [authored, after])
+    bot.orchestrator.hook_registry_state.registry = HookRegistry.from_plugins([plugin])
+    with _live_request(request), patch_response_runner_module(typing_indicator=_noop_typing):
+        await runner.generate_response(request)
+    assert not offered
+    [text] = delivered
+    assert text.endswith("Report reviewed.")
+    assert await principal.is_settled("$event")
+    if active_goal:
+        assert goal is not None
+        assert len(model.requests) == 2
+        assert "complete_goal" in {tool.name for tool in model.requests[0].tools}
+        settled = await principal.goals.get(request.room_id, request.thread_id)
+        assert settled is not None
+        assert (settled.goal_id, settled.status, settled.outcome) == (goal.goal_id, "completed", "achieved")
+    else:
+        [normal] = model.requests
+        assert not normal.tools
 
 
 def _chat_stream(model: str, finish_reason: str | None = "stop") -> str:

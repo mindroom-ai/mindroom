@@ -3151,7 +3151,8 @@ class ResponseRunner:
         admission = None
         # Turns that still need a judge cannot identify their route without first sending the text to a model.
         offer_authored = (
-            selection is None
+            not request.requires_model_loop
+            and selection is None
             and history_scope.kind != "team"
             and authored_registry is not None
             and (planned_model is not None or self._cold_cache_route(request, runtime_model, request.thread_id) is None)
