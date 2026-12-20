@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import sqlite3
 from typing import TYPE_CHECKING
+from unittest.mock import DEFAULT, Mock
 
 import pytest
 
@@ -13,7 +16,12 @@ from mindroom.delegation.state import SPENT_RUNS_KEY, child_execution_identity
 from mindroom.delegation.storage import open_child_storage
 from mindroom.history.storage import update_pruned_tool_outputs
 from mindroom.llm.runs import RunStatus
+from mindroom.script_runs.models import ScriptRunState
+from mindroom.script_runs.reasons import PLUGIN_TOOLS_CHANGED
+from mindroom.session_storage import store as conversation_store
 from mindroom.session_storage.store import delete_runs_in_transaction
+from mindroom.workflow_runs.models import NodeProtection
+from mindroom.workflow_runs.session_forks import FORK_SEED
 from mindroom.workflow_runs.store import WorkflowRunStoreError
 from tests.fakes.scripted_model import Await, answer, calls, tool_call, usage
 from tests.minimal_agent_fixtures import agent_cli_api, install_scripted_shell  # noqa: F401 - shared fixture
@@ -271,6 +279,90 @@ async def test_named_fork_can_move_earlier_on_edited_resume(stack: WorkflowStack
     assert (await stack.submit("@1", "session", fork("@0", 0, "branch"))).state == "completed"
     with pytest.raises(WorkflowRunStoreError, match="needs its own peer name"):
         await stack.result("@3", "session", fork("@0", 0, "branch"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("recorded", [False, True], ids=["edited-cache", "protected-replay"])
+async def test_replayed_fork_rechecks_peer_name_on_adoption(stack: WorkflowStack, recorded: bool) -> None:
+    """After resume, a sibling can claim a name before the fork adopts its row in this attempt."""
+    source, group = {"name": "root"}, {"op": "foreach"}
+    members = {"members": ["/1:p0", "/1:p1"], "inputs": "ordered:test-input"}
+    branch = fork("@0", 0, "branch")
+    await stack.result("@0", "session", source)
+    await stack.submit("@1", "group", group, members)
+    await stack.result("/1:p0@0", "session", branch)
+    await stack.result("/1:p1@0", "session", {"name": "branch" if recorded else "other"})
+    # An ordinary spawn may share the name, and retrying an already registered fork is not admission.
+    assert (await stack.submit("/1:p0@0", "session", branch)).state == "completed"
+
+    if recorded:
+        await stack.call(
+            "workflow_write",
+            action="amend",
+            run_id=stack.run_id,
+            source="def main(args): return 2",
+            reason="Review",
+        )
+        await stack.scripts.end(stack.attempt.run_id, ScriptRunState.INTERRUPTED, reason=PLUGIN_TOOLS_CHANGED)
+        assert await stack.maintain() == [stack.run_id]
+        assert _node(stack, "/1:p0@0").protected is NodeProtection.RECOVERING
+    else:
+        await stack.finish_attempt("first attempt")
+        await stack.resume(stack.run_id, source="def main(args): return 2")
+    await stack.result("@0", "session", source)
+    await stack.submit("@1", "group", group, members)
+    await stack.result("/1:p1@0", "session", {"name": "branch"})
+    saved = _node(stack, "/1:p0@0")
+    with pytest.raises(WorkflowRunStoreError, match="needs its own peer name"):
+        await stack.result("/1:p0@0", "session", branch)
+    assert _node(stack, "/1:p0@0") == saved
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lost_fence", [True, False], ids=["lost-fence", "second-write-fails"])
+async def test_fork_seed_requires_dispatch_ownership_and_all_rows(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    lost_fence: bool,
+) -> None:
+    """A lost dispatch fence or a failed second seed write leaves neither copied history nor a job."""
+    model = stack.child_script(answer("first"), answer("second"), answer("branch"))
+    await stack.result("@0", "session", {"name": "root"})
+    await stack.result("@1", "turn", ask("@0", 1, "first question"))
+    await stack.result("@2", "turn", ask("@0", 2, "second question"))
+    await stack.result("@3", "session", fork("@0", 2, "branch"))
+    parent = delegation_child(stack.node_job("@2"))
+    storage = open_child_storage(stack.context.config, stack.context.runtime_paths, child_execution_identity(parent))
+    retained = stack.jobs.retained_jobs()
+    write = Mock(
+        wraps=conversation_store._write_run,
+        side_effect=None if lost_fence else [DEFAULT, sqlite3.OperationalError("test second seed write failure")],
+    )
+    monkeypatch.setattr(conversation_store, "_write_run", write)
+    save_dispatched = stack.store.save_dispatched
+    dispatches: list[tuple[str, int]] = []
+
+    def fence(node: WorkflowNode, epoch: int, *, dirty_after: bool = True) -> WorkflowNode | None:
+        dispatches.append((json.loads(node.links[FORK_SEED])["session_id"], write.call_count))
+        return None if lost_fence else save_dispatched(node, epoch, dirty_after=dirty_after)
+
+    monkeypatch.setattr(stack.store, "save_dispatched", fence)
+    message = "before its agent started" if lost_fence else "exact session history is unavailable"
+    try:
+        with pytest.raises(NodeFailed, match=message) as failure:
+            await stack.result("@4", "turn", ask("@3", 1, "branch question"))
+    finally:
+        # In either old ordering the first copy could already have committed.
+        sessions = {session_id for session_id, _ in dispatches} | {call.args[2] for call in write.call_args_list}
+        for session_id in sessions:
+            assert storage.list_runs(session_id) == []
+            assert storage.load_session(session_id) is None
+    assert failure.value.kind == "refused"
+    [(_, writes_before_dispatch)] = dispatches
+    assert writes_before_dispatch == 0
+    assert write.call_count == (0 if lost_fence else 2)
+    assert stack.jobs.retained_jobs() == retained
+    assert len(model.requests) == 2
 
 
 @pytest.mark.asyncio

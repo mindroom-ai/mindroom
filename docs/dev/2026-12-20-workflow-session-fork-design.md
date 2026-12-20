@@ -8,6 +8,7 @@ Use the ordinary session node so registration, replay, admission, and later `ask
 A fork's replay identity includes its source session and the exact keys, digests, and generations of its settled turn prefix; its wire proof still describes only what the script sent.
 Keep the ordered child replay row identities and message fingerprints at settlement, including completed model-switch attempts and correction runs, rather than recording another copy of conversation content at registration or looking up the source's latest child on launch.
 Seed a fresh, currently authorized child with completed message-only runs so normal replay honors run boundaries and history limits without migrating usage, permissions, working files, or executable tool state.
+Preparing the seed in memory until the workflow node owns dispatch avoids orphaning copies if the dispatch fence is lost, and an atomic seed write keeps the prefix whole if a write fails.
 
 Forks need a consecutive prefix of successful turns with verifiable completed replay rows.
 A removed row, a compacted source session, a pruned tool result in the cut, unpaired tool messages, or media that depends on an external file or URL prevents faithful seeding.
@@ -18,7 +19,7 @@ Nesting or rebuilding uses the branch's own replay rows once it has them; neithe
 A verified empty restart checkpoint can count toward usage without contributing messages to a cut, but missing evidence or incomplete replay history still prevents a cut.
 A file-backed tool result can replay its stored receipt, not the referenced bytes, which may be inaccessible from the new sandbox.
 Pin the models the delegating agent permits, the budget fallback, and the effective compaction model with their fallback chains because an unchanged alias does not imply an unchanged destination.
-The execution policy also binds inherited tool availability and MCP server function filters.
+The execution policy also binds inherited tool availability and MCP server function filters, not MCP endpoints or credentials.
 Apply that pin before executing new or resumed branch work and when compaction selects a route from reloaded config, not when reading a retained outcome.
 This check is conservative: a changed execution policy or missing evidence fails closed rather than granting a branch broader access or recovering older content from an audit archive.
 No provider cache reuse is implied.

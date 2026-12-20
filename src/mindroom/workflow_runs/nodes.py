@@ -813,6 +813,8 @@ async def _reuse_saved(  # noqa: C901, PLR0912 - shared adoption and reattachmen
     action: Action,
 ) -> NodeReceipt:
     """Adopt a saved outcome or live call for this attempt."""
+    if saved.attempt != run.attempt and saved.kind == "session" and "fork" in saved.request:
+        await _check_fork_name(engine, run, saved)
     if action == "recorded":
         if saved.attempt != run.attempt:
             await engine.stamp(saved, run.epoch, attempt=run.attempt, stale=False, cached=True)
@@ -1150,10 +1152,8 @@ async def _dispatch_new(  # noqa: C901, PLR0911, PLR0912 - dispatch by node kind
     return await _save_immediate(engine, run, node)
 
 
-async def _save_fork(engine: WorkflowEngine, run: WorkflowRun, node: WorkflowNode, fork: _ForkContext) -> NodeReceipt:
-    if fork.newer:
-        msg = "Cannot fork a stale session turn boundary."
-        raise WorkflowRunStoreError(msg)
+async def _check_fork_name(engine: WorkflowEngine, run: WorkflowRun, node: WorkflowNode) -> None:
+    """Check active peers only when the fork registers in this attempt."""
     peers = await asyncio.to_thread(engine.store.nodes, run.run_id, light=True)
     if any(
         peer.attempt == run.attempt
@@ -1164,6 +1164,13 @@ async def _save_fork(engine: WorkflowEngine, run: WorkflowRun, node: WorkflowNod
     ):
         msg = "A session fork needs its own peer name."
         raise WorkflowRunStoreError(msg)
+
+
+async def _save_fork(engine: WorkflowEngine, run: WorkflowRun, node: WorkflowNode, fork: _ForkContext) -> NodeReceipt:
+    if fork.newer:
+        msg = "Cannot fork a stale session turn boundary."
+        raise WorkflowRunStoreError(msg)
+    await _check_fork_name(engine, run, node)
     try:
         registered = await register_fork(engine, run, node, fork.parent, fork.earlier)
     except (AgentNodeError, SessionForkError) as exc:

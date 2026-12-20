@@ -441,12 +441,17 @@ def main(args):
     return parallel([lambda: a.ask("Propose a quick fix."), lambda: b.ask("Propose a long-term fix.")])
 ```
 
-`fork(name=None)` takes the session's conversation at its last completed `ask()`, including stored tool calls and results, without calling the model or running those tools again.
-You can fork before the first `ask()` or fork a fork.
-The branch gets its own peer name and conversation, retains the source's agent options except `output_path`, and does not see later turns in the source or other branches.
+`fork(name=None)` branches the conversation through the source's latest `ask()`, including stored tool calls and results, without calling the model or running those tools again.
+Every `ask()` through that point must have succeeded; a fork cannot skip a failed ask.
+You can fork before the first `ask()` or fork an existing branch.
+The branch registers under its own peer name, but regular named `spawn()` and `agent()` calls can still share a name and receive the same peer messages.
+The branch retains the source's agent options except `output_path` and does not see later turns in the source or other branches.
 Normal history limits still apply.
 Wait for a busy session to finish before forking: a fork needs a settled history that can still be replayed, and refuses rather than substituting a transcript if history was lost or compacted.
-The first branch ask also needs that history to seed its child; once seeded, subsequent branch asks no longer depend on the source rows.
+The branch's first `ask()` still needs the source history, but after it succeeds the branch uses its own stored rows.
+A branch needs a compatible agent, model, persona, tool, and worker policy to do new work.
+For MCP, fork policy compatibility covers function filters, not endpoints or credentials.
+For files in scratch space, the branch can replay a stored receipt but does not copy the file bytes.
 
 ## Questions
 

@@ -37,7 +37,6 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.delegation.state import DelegationChild
     from mindroom.llm.usage import Decoded
-    from mindroom.session_storage.store import ConversationStore
     from mindroom.workflow_runs.models import WorkflowNode
     from mindroom.workflow_runs.store import WorkflowRunStore
 
@@ -50,6 +49,7 @@ __all__ = [
     "fork_cut",
     "pin_turn_history",
     "prepare_session_turn",
+    "save_fork_seed",
     "verify_fork_history",
 ]
 
@@ -286,13 +286,13 @@ async def prepare_session_turn(
     *,
     attempt: int,
     correction: bool,
-) -> dict[str, str]:
-    """Pin the turn's policy and verify or seed the exact replay prefix for a fork."""
+) -> tuple[dict[str, str], list[RunRecord]]:
+    """Pin the turn's policy and verify or prepare the exact replay prefix for a fork."""
     policy = fork_policy(child, config)
     links = {FORK_POLICY: policy}
     if fork_cut(session) is None:
         # Repair ordinary answers without attesting to old runs under a different policy.
-        return {} if correction and node.links.get(FORK_POLICY) != policy else links
+        return ({} if correction and node.links.get(FORK_POLICY) != policy else links), []
 
     turns = await asyncio.to_thread(store.session_turns, node.run_id, session.key)
     boundary = cast("int", node.request["turn"])
@@ -314,60 +314,63 @@ async def prepare_session_turn(
             raise SessionForkError(msg)
         earlier.append(node)
     cut = extend_fork_history(session, earlier, policy)
+    seed: list[RunRecord] = []
     if child.previous_delegation_id is not None:
         await verify_fork_history(child, config, paths, cut, local=True)
-    elif (seeded := await _seed_history(child, config, paths, cut)) is not None:
-        links[FORK_SEED] = seeded
-    return links
+    elif inherited := await verify_fork_history(child, config, paths, cut):
+        links[FORK_SEED], seed = await asyncio.to_thread(_prepare_seed, child, inherited)
+    return links, seed
 
 
-async def _seed_history(
+def _prepare_seed(child: DelegationChild, inherited: Sequence[RunRecord]) -> tuple[str, list[RunRecord]]:
+    """Prepare copied messages and their pins without touching the destination store."""
+    identity = child_execution_identity(child)
+    pins: HistorySlice = {"session_id": child.session_id, "runs": []}
+    runs = []
+    for record in inherited:
+        messages = [
+            replace(
+                message,
+                from_history=False,
+                metrics=MessageMetrics(),
+                meta=replace(
+                    message.meta,
+                    aggregate_usage=False,
+                    request_identity=None,
+                    cache_routing=None,
+                    # The new runs do not inherit the source's native replay basis.
+                    native_compaction=UNSET,
+                ),
+            )
+            for message in record.messages
+        ]
+        copied = RunRecord(
+            run_id=uuid4().hex,
+            session_id=child.session_id,
+            user_id=identity.requester_id,
+            agent_id=child.child_agent_name,
+            status=RunStatus.completed,
+            messages=messages,
+        )
+        runs.append(copied)
+        pins["runs"].append((copied.run_id, _message_digest(copied)))
+    return json.dumps(pins, separators=(",", ":")), runs
+
+
+async def save_fork_seed(
     child: DelegationChild,
     config: Config,
     paths: RuntimePaths,
-    cut: ForkCut,
-) -> str | None:
-    """Copy only verified completed typed messages into a fresh child before its job starts."""
-    inherited = await verify_fork_history(child, config, paths, cut)
-    if not inherited:
-        return None
+    runs: Sequence[RunRecord],
+) -> None:
+    """Persist the verified seed after dispatch claims it and before the job starts."""
     identity = child_execution_identity(child)
     session = ConversationSession(session_id=child.session_id, kind="agent", owner_id=child.child_agent_name)
-
-    def write(store: ConversationStore) -> str:
-        pins: HistorySlice = {"session_id": session.session_id, "runs": []}
-        for record in inherited:
-            messages = [
-                replace(
-                    message,
-                    from_history=False,
-                    metrics=MessageMetrics(),
-                    meta=replace(
-                        message.meta,
-                        aggregate_usage=False,
-                        request_identity=None,
-                        cache_routing=None,
-                        # The new runs do not inherit the source's native replay basis.
-                        native_compaction=UNSET,
-                    ),
-                )
-                for message in record.messages
-            ]
-            copied = RunRecord(
-                run_id=uuid4().hex,
-                session_id=session.session_id,
-                user_id=identity.requester_id,
-                agent_id=child.child_agent_name,
-                status=RunStatus.completed,
-                messages=messages,
-            )
-            if store.save_run(session, copied, record_usage=False) != "written":
-                raise SessionForkError(_HISTORY_UNAVAILABLE)
-            pins["runs"].append((copied.run_id, _message_digest(copied)))
-        return json.dumps(pins, separators=(",", ":"))
-
-    return await run_session_storage_operation(
-        partial(open_child_storage, config, paths, identity),
-        write,
-        session_id=child.session_id,
-    )
+    try:
+        await run_session_storage_operation(
+            partial(open_child_storage, config, paths, identity),
+            lambda store: store.save_replay_seed(session, runs),
+            session_id=child.session_id,
+        )
+    except checkpoint_read_errors() as exc:
+        raise SessionForkError(_HISTORY_UNAVAILABLE) from exc

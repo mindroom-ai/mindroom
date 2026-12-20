@@ -104,6 +104,7 @@ from mindroom.workflow_runs.session_forks import (
     fork_cut,
     pin_turn_history,
     prepare_session_turn,
+    save_fork_seed,
     verify_fork_history,
 )
 from mindroom.workflow_runs.store import SupersededAttemptError, WorkflowRunStoreError
@@ -711,7 +712,7 @@ async def _admit_node_budget(
     return admission.budget, admission.parent
 
 
-async def launch_child(  # noqa: C901, PLR0915 - one ordered dispatch and authorization path
+async def launch_child(  # noqa: C901, PLR0912, PLR0915 - one ordered dispatch and authorization path
     engine: WorkflowEngine,
     run: WorkflowRun,
     node: WorkflowNode,
@@ -731,8 +732,8 @@ async def launch_child(  # noqa: C901, PLR0915 - one ordered dispatch and author
     The one launch path: the target is resolved and authorized as a subagent's is, under the `workflow` grant, at
     the depth of the run's owner. Turn 1 logs the label-vs-agent notice when applicable. The node is saved with the
     handle of its job before the job is started, once, and the handle says so afterwards. The child's task is the
-    node's label; the job is sent the whole prompt. A turn that may not start raises `AgentNodeError` and saves
-    nothing.
+    node's label; the job is sent the whole prompt. A turn that may not start raises `AgentNodeError`; a refusal
+    after the dispatch write can leave a saved, unstarted handle.
 
     A call with a `schema` is refused before anything starts when that is no JSON Schema, and its agent is told to
     answer with a value that matches. A further *turn* of the node continues the child of the turn before it with
@@ -792,7 +793,7 @@ async def launch_child(  # noqa: C901, PLR0915 - one ordered dispatch and author
             remaining_usd=inf if budget is None else budget.remaining_for_child(cap_parent),
         )
         try:
-            fork_links = (
+            fork_links, seed = (
                 await prepare_session_turn(
                     store,
                     node,
@@ -804,7 +805,7 @@ async def launch_child(  # noqa: C901, PLR0915 - one ordered dispatch and author
                     correction=correction is not None,
                 )
                 if session is not None
-                else {}
+                else ({}, [])
             )
             if cut is not None:
                 require_fork_policy(cut["policy"], fork_policy(child, context.current_config))
@@ -848,6 +849,8 @@ async def launch_child(  # noqa: C901, PLR0915 - one ordered dispatch and author
             raise AgentNodeError(_NODE_ENDED)
         node = saved
         try:
+            if seed:
+                await save_fork_seed(child, authorized, context.runtime_paths, seed)
             # In the owner's context, which the job's task keeps: the child runs in the run's conversation.
             _, claim = await job_runtime.start_spec(
                 job_id,
@@ -857,7 +860,7 @@ async def launch_child(  # noqa: C901, PLR0915 - one ordered dispatch and author
                 source_kind=source_kind,
                 silent=silent,
             )
-        except JobAccessError as exc:
+        except (JobAccessError, SessionForkError) as exc:
             raise AgentNodeError(str(exc)) from exc
     await job_runtime.release_wait(job_id, claim)
     await _retain_spawn_sandbox_cleanup(engine, run.run_id, node, child, context)
