@@ -35,10 +35,11 @@ A fresh grant delivered eight frames from the new source without any further old
 ## Consent and first exposure
 
 The existing still-only approval cannot be upgraded silently because continuous viewing sends pictures during silence and the speech model can react to them independently.
-Offer a separate choice in the protected Mac picker that names OpenAI, explains the effect of Stop and distinguishes viewing from control.
-Carry the mode selected in the native confirmation through the helper's selection result and Electron's typed readiness result, never inferring continuous consent from a legacy boolean.
+For live screen sharing, require physical approval in the protected Mac screen picker, with a separate choice that names OpenAI, explains the effect of Stop, and distinguishes viewing from control.
+Carry the selected screen-sharing mode through the helper's selection result and Electron's typed readiness result, never inferring continuous consent from a legacy boolean.
+For live camera sharing, require explicit confirmation naming OpenAI in the trusted client before it sends camera frames; neither camera availability nor a generic camera track can authorize a share.
 Keep the warning about unencrypted media and the existing local exclusions and Stop control.
-A new share requires a new physical approval and fresh share ID, including after an interruption.
+A new share requires fresh approval and a fresh share ID, including after an interruption.
 
 Keep the strict `io.mindroom.screen_share.v1` and `io.mindroom.screen_share_ack.v1` messages unchanged for stills; a `source` field is invalid in v1.
 For native video use `io.mindroom.screen_share.v2` and `io.mindroom.screen_share_ack.v2`, with `v: 2`, `mode: openai_live_video`, and the same room, sending device, share, publication and active fields as v1.

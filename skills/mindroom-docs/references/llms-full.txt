@@ -33698,13 +33698,15 @@ MindRoom is open source.
 
 The iOS app may request access to:
 
-- **Microphone**: to record voice messages
-- **Camera**: to capture photos/videos for chat attachments
-- **Photo Library**: to select media to send
-- **Photo Library Add Access**: to save media to your device
-- **Local Network**: to connect to a local/self-hosted Matrix homeserver on your network
+- **Microphone**: to record voice messages and speak in calls.
+- **Camera**: to capture photos or videos for chat attachments and share live video in calls on supported clients.
+- **Photo Library**: to select media to send.
+- **Photo Library Add Access**: to save media to your device.
+- **Local Network**: to connect to a local/self-hosted Matrix homeserver on your network.
 
 These permissions are only used to provide the corresponding app features.
+In a supported private agent call, live camera video is sent to OpenAI only after you explicitly confirm in-call sharing.
+See [native viewing in voice calls](https://docs.mindroom.chat/voice-calls/#native-viewing-with-gpt-live-12) for requirements and what happens after you stop sharing.
 
 ## Browser Extension
 

@@ -10522,6 +10522,7 @@ async def test_native_ready_and_first_sample_pin_call_without_delegation(  # noq
             stop = consent("stop")
             wrong_source = {k: v for k, v in wire["stop"].items() if k != "source"}
             if source == "screen":
+                await manager.on_to_device_event(_screen_event(share, active=False, encrypted=encrypted))
                 wrong_source["source"] = "camera"
             await manager.on_to_device_event(replace(stop, source={**stop.source, "content": wrong_source}))
             child.matched(share, time.monotonic_ns() // 1_000_000)
