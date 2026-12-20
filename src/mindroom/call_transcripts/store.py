@@ -370,39 +370,12 @@ class CallTranscriptStore:
             remote = {line.id: line for line in lines if line.kind == "speech" and line.speaker_role == "remote"}
             if not splits.keys() <= remote.keys() or any(line.remote_speaker is not None for line in remote.values()):
                 return None
-            for key, segments in splits.items():
-                line = remote[key]
-                assert line.text is not None
-                validated = validated_segments(
-                    SpeechResult(line.text, segments),
-                    seconds=line.seconds,
-                    allow_untimed=True,
-                )
-                if (
-                    time.monotonic() >= deadline
-                    or not validated
-                    or " ".join(segment.text for segment in validated) != line.text
-                ):
+            # The chronological tie-break must survive restart: expand each original in place in row order.
+            updated = _expand_remote_splits(lines, splits, deadline=deadline)
+            connection.execute("DELETE FROM lines WHERE call_id = ?", (call_id,))
+            for line in updated:
+                if not _insert_line(connection, line):
                     raise _SpeechBatchRefusedError
-                first, *rest = validated
-                start, seconds = _time_remote_segment(line.said_at, first)
-                connection.execute(
-                    "UPDATE lines SET said_at = ?, seconds = ?, text = ?, remote_speaker = ? WHERE id = ?",
-                    (start, seconds, first.text, first.remote_speaker, line.id),
-                )
-                for segment in rest:
-                    start, seconds = _time_remote_segment(line.said_at, segment)
-                    piece = replace(
-                        line,
-                        id=uuid.uuid4().hex,
-                        said_at=start,
-                        seconds=seconds,
-                        text=segment.text,
-                        remote_speaker=segment.remote_speaker,
-                    )
-                    if not _insert_line(connection, piece):
-                        raise _SpeechBatchRefusedError
-            updated = _ordered_lines(connection, call_id)
             if time.monotonic() >= deadline:
                 raise _SpeechBatchRefusedError
             return updated
@@ -582,6 +555,40 @@ def _end_pause(connection: sqlite3.Connection, call_id: str, *, at: float) -> No
 
 def _time_remote_segment(said_at: float, segment: SpeechSegment) -> tuple[float, float]:
     return said_at + segment.start_ms / 1000, (segment.end_ms - segment.start_ms) / 1000
+
+
+def _expand_remote_splits(
+    lines: Sequence[StoredLine],
+    splits: Mapping[str, tuple[SpeechSegment, ...]],
+    *,
+    deadline: float,
+) -> list[StoredLine]:
+    ordered = sorted(lines, key=lambda line: line.said_at)
+    updated = []
+    for index, line in enumerate(ordered):
+        if (segments := splits.get(line.id)) is None:
+            updated.append(line)
+            continue
+        assert line.text is not None
+        validated = validated_segments(SpeechResult(line.text, segments), seconds=line.seconds, allow_untimed=True)
+        if time.monotonic() >= deadline or not validated or " ".join(s.text for s in validated) != line.text:
+            raise _SpeechBatchRefusedError
+        if index + 1 < len(ordered) and line.said_at + validated[-1].start_ms / 1000 > ordered[index + 1].said_at:
+            updated.append(line)  # A split must not insert a later upload between this upload's words.
+            continue
+        updated.extend(
+            replace(
+                line,
+                id=uuid.uuid4().hex if part else line.id,
+                said_at=start,
+                seconds=seconds,
+                text=segment.text,
+                remote_speaker=segment.remote_speaker,
+            )
+            for part, segment in enumerate(validated)
+            for start, seconds in [_time_remote_segment(line.said_at, segment)]
+        )
+    return updated
 
 
 def _ordered_lines(connection: sqlite3.Connection, call_id: str, *, after: str | None = None) -> list[StoredLine]:

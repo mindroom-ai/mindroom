@@ -154,42 +154,46 @@ async def _reap(launch: asyncio.Task[asyncio.subprocess.Process]) -> None:
 
 
 def _project(frames: bytes, placements: Sequence[_Placement]) -> dict[str, tuple[SpeechSegment, ...]]:
-    # Discard cells straddling a clip edge (including padding); never borrow the adjacent clip's evidence.
-    split = [(p, frames[math.ceil(p.first / FRAME_SAMPLES) : p.last // FRAME_SAMPLES]) for p in placements]
-    support = Counter(channel for _, cells in split for channel in cells if 0 < channel < OVERLAP)
+    # Shared frames can veto a word but cannot supply positive support to either clip.
+    support = Counter(
+        channel
+        for placed in placements
+        for channel in frames[math.ceil(placed.first / FRAME_SAMPLES) : placed.last // FRAME_SAMPLES]
+        if 0 < channel < OVERLAP
+    )
     labels = {channel: i for i, channel in enumerate((k for k, n in support.items() if n >= _MIN_EVIDENCE_FRAMES), 1)}
     result = {}
-    for placed, cells in split:
-        if not placed.replayed and placed.clip.words and (segments := _split_words(placed, cells, labels)):
+    for placed in placements:
+        if not placed.replayed and placed.clip.words and (segments := _split_words(placed, frames, labels)):
             result[placed.clip.line.id] = segments
     return result
 
 
-def _word_label(word: SpeechWord, cells: bytes, origin: int, labels: dict[int, int]) -> int | None:
-    start, end = origin + round(word.start * RATE), origin + round(word.end * RATE)
+def _word_label(word: SpeechWord, frames: bytes, placed: _Placement, labels: dict[int, int]) -> int | None:
+    start = placed.first + round(word.start * RATE)
+    end = placed.first + round(word.end * RATE)
     good = channel = 0
-    for cell in range(max(0, start // FRAME_SAMPLES), min(len(cells), math.ceil(end / FRAME_SAMPLES))):
-        current = cells[cell]
+    for cell in range(start // FRAME_SAMPLES, min(len(frames), math.ceil(end / FRAME_SAMPLES))):
+        current = frames[cell]
         if current == OVERLAP or (current and channel and current != channel):
             return None
         if current:
             channel = current
-            good += min(end, (cell + 1) * FRAME_SAMPLES) - max(start, cell * FRAME_SAMPLES)
+            left, right = cell * FRAME_SAMPLES, (cell + 1) * FRAME_SAMPLES
+            if placed.first <= left and right <= placed.last:
+                good += min(end, right) - max(start, left)
     return labels.get(channel) if end > start and 5 * good >= 4 * (end - start) else None
 
 
-def _split_words(placed: _Placement, cells: bytes, labels: dict[int, int]) -> tuple[SpeechSegment, ...]:
+def _split_words(placed: _Placement, frames: bytes, labels: dict[int, int]) -> tuple[SpeechSegment, ...]:
     text = placed.clip.line.text
     assert text is not None
     words = {word.first: word for word in placed.clip.words}
-    origin = placed.first % FRAME_SAMPLES
-    if origin:
-        origin -= FRAME_SAMPLES
     marks: list[tuple[int, float, int | None]] = []
     previous_end = 0.0
     for token in speech_tokens(text):
         word = words.get(token.start())
-        label = None if word is None else _word_label(word, cells, origin, labels)
+        label = None if word is None else _word_label(word, frames, placed, labels)
         if not marks:
             marks.append((0, 0.0, label))
         elif label != marks[-1][2]:

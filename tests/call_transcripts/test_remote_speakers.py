@@ -13,14 +13,19 @@ import pytest
 
 from mindroom.call_transcripts import diarization
 from mindroom.call_transcripts.access import CallRefusedError, ExternalRoom
+from mindroom.call_transcripts.nemotron_worker import FRAME_SAMPLES
 from mindroom.call_transcripts.segments import SpeechResult
 from mindroom.call_transcripts.service import LiveCall
 from mindroom.call_transcripts.store import CallTranscriptStore
 from mindroom.config.main import Config
+from mindroom.orchestration.config_updates import ConfigUpdatePlan
+from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.voice.word_times import transcription_words
 from tests.call_transcripts.test_service import ANN, BOB, DELAY, OTHER_ROOM, ROOM, START, FakeTranscriber, World, _wav
+from tests.runtime_fixture_helpers import test_runtime_paths
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
     from pathlib import Path
 
     from mindroom.call_transcripts.store import StoredLine
@@ -81,7 +86,9 @@ class _Worker:
                 await self.gate.wait()
             if self.fail:
                 return None
-            return b"\x07" * 50 + (b"\x04" * 50 + b"\x07" * 50 if chunks[0].samples == 192_000 else b"")
+            if chunks[0].samples == 192_000:
+                return bytes([7] * 50 + [4] * 50 + [7] * 50)
+            return b"\x07" * (sum(chunk.samples + chunk.separator for chunk in chunks) // FRAME_SAMPLES)
         finally:
             self.stopped.set()
 
@@ -204,6 +211,39 @@ async def test_zero_duration_word_keeps_touching_confident_neighbors(
     assert last.seconds > 0
     [notes] = world.notes.transcripts
     assert [(turn.remote_speaker, turn.text) for turn in notes.turns] == [(1, "Go,"), (None, "go?"), (1, "Home!")]
+
+
+@pytest.mark.asyncio
+async def test_a_trailing_untimed_word_precedes_the_joined_upload_after_restart(
+    meeting: tuple[World, _TimedSTT, _Worker],
+) -> None:
+    """Keep the first clip's zero-width tail ahead of the next clip at the same timestamp."""
+    world, stt, worker = meeting
+    call = await world.service.join(ROOM, ANN, source_kind="external")
+    world.clock.advance(5)
+    stt.text, stt.timings = "Go, now.", [(3.6, 4), (4, 4)]
+    first = await _remote_speech(world, call.id)
+    world.clock.advance(5)
+    stt.text, stt.timings = "Next.", [(0.08, 0.48)]
+    second = await _remote_speech(world, call.id, seconds=5)
+    assert second.said_at == first.said_at + first.seconds
+    await world.service.leave(call.id, ANN)
+    await world.settled()
+    world.room.failed_transcript_posts = 1
+    world.clock.advance(DELAY)
+    await world.tick()
+    assert not world.room.transcripts
+    await world.service.stop()
+    world.restart()
+    world.clock.advance(60)
+    await world.tick()
+    [message] = world.room.transcripts
+    assert [(turn.remote_speaker, turn.text) for turn in message.transcript.turns] == [
+        (1, "Go,"),
+        (None, "now."),
+        (1, "Next."),
+    ]
+    assert len(worker.calls) == 1
 
 
 @pytest.mark.asyncio
@@ -433,6 +473,90 @@ async def test_model_removed_during_preflight_never_starts_worker(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["pack", "worker"])
+async def test_published_model_removal_stops_work_before_rebinding(
+    meeting: tuple[World, _TimedSTT, _Worker],
+    monkeypatch: pytest.MonkeyPatch,
+    phase: str,
+) -> None:
+    """Run config publication while the pass is gated, without allowing a tick or runtime rebind to cancel it."""
+    world, _, worker = meeting
+    orchestrator = _MultiAgentOrchestrator(runtime_paths=test_runtime_paths(world.tmp_path), config=world.config)
+    orchestrator._call_transcripts_runtime._service = world.service
+    pack_started, pack_release = asyncio.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+    pack = diarization._pack
+
+    def gated_pack(
+        clips: Sequence[diarization.RemoteClip],
+    ) -> tuple[list[diarization._AudioChunk], list[diarization._Placement]]:
+        loop.call_soon_threadsafe(pack_started.set)
+        assert pack_release.wait(5)
+        return pack(clips)
+
+    if phase == "pack":
+        monkeypatch.setattr(diarization, "_pack", gated_pack)
+    worker.gate = asyncio.Event()
+    call = await world.service.join(ROOM, ANN, source_kind="external")
+    world.clock.advance(6)
+    await _remote_speech(world, call.id)
+    await world.service.leave(call.id, ANN)
+    await world.settled()
+    world.clock.advance(DELAY)
+    await world.service.tick()
+    try:
+        await asyncio.wait_for((pack_started if phase == "pack" else worker.started).wait(), 5)
+        world.config = _config(None)
+        orchestrator._publish_config(ConfigUpdatePlan(new_config=world.config), None)
+        pack_release.set()
+        if phase == "pack":
+            worker.gate.set()
+        else:
+            await asyncio.wait_for(worker.stopped.wait(), 2)
+        await asyncio.wait_for(world.settled(), 5)
+        assert worker.started.is_set() == (phase == "worker")
+        [message] = world.room.transcripts
+        assert [(turn.remote_speaker, turn.text) for turn in message.transcript.turns] == [(None, "Hello!")]
+    finally:
+        pack_release.set()
+        worker.gate.set()
+        await world.service.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("expiry", ["timer", "wall-clock"])
+async def test_heartbeat_ended_capture_cannot_outlive_retention_between_ticks(
+    meeting: tuple[World, _TimedSTT, _Worker],
+    monkeypatch: pytest.MonkeyPatch,
+    expiry: str,
+) -> None:
+    """Cancel a blocked worker at the retention deadline and reject its result if the wall clock passed expiry."""
+    world, _, worker = meeting
+    call = await world.service.join(ROOM, ANN, source_kind="external")
+    world.clock.advance(6)
+    await _remote_speech(world, call.id)
+    await world.settled()
+    last_heard = world.store.presence(call.id)[ANN].present_at
+    if expiry == "timer":
+        monkeypatch.setattr("mindroom.call_transcripts.remote_speech._ENDED_RETENTION", 75.0)
+    world.clock.advance(last_heard + 74 - world.clock())
+    worker.gate = asyncio.Event()
+    await world.service.tick()
+    try:
+        await asyncio.wait_for(worker.started.wait(), 5)
+        if expiry == "wall-clock":
+            world.clock.advance(17)
+            worker.gate.set()
+        await asyncio.wait_for(worker.stopped.wait(), 3)
+        await asyncio.wait_for(world.settled(), 5)
+        [message] = world.room.transcripts
+        assert [(turn.remote_speaker, turn.text) for turn in message.transcript.turns] == [(None, "Hello!")]
+    finally:
+        worker.gate.set()
+        await world.service.stop()
+
+
+@pytest.mark.asyncio
 async def test_optional_split_write_failure_rolls_back_and_keeps_original_text(
     meeting: tuple[World, _TimedSTT, _Worker],
 ) -> None:
@@ -444,7 +568,7 @@ async def test_optional_split_write_failure_rolls_back_and_keeps_original_text(
     original = await _remote_speech(world, call.id, seconds=12)
     with closing(sqlite3.connect(world.store.path)) as db:
         db.execute(
-            "CREATE TRIGGER reject_split BEFORE INSERT ON lines WHEN NEW.remote_speaker IS NOT NULL "
+            "CREATE TRIGGER reject_split BEFORE INSERT ON lines WHEN NEW.remote_speaker = 2 "
             "BEGIN SELECT RAISE(ABORT, 'synthetic write failure'); END",
         )
     await world.service.leave(call.id, ANN)

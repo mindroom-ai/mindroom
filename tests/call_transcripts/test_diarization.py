@@ -19,10 +19,18 @@ from mindroom.voice.word_times import transcription_words
 from tests.call_transcripts.test_ogg_opus import _many_packets
 
 
-def _clip(key: str, at: float, text: str, *times: tuple[str, float, float], audio: bytes | None = None) -> RemoteClip:
-    line = StoredLine(key, "call", "owner", at, 4, "speech", text, None, "remote")
+def _clip(
+    key: str,
+    at: float,
+    text: str,
+    *times: tuple[str, float, float],
+    audio: bytes | None = None,
+    seconds: float = 4,
+) -> RemoteClip:
+    line = StoredLine(key, "call", "owner", at, seconds, "speech", text, None, "remote")
     words = [{"word": word, "start": start, "end": end} for word, start, end in times]
-    return RemoteClip(line, key.encode() if audio is None else audio, transcription_words(text, {"words": words}, 4))
+    aligned = transcription_words(text, {"words": words}, seconds)
+    return RemoteClip(line, key.encode() if audio is None else audio, aligned)
 
 
 @pytest.mark.asyncio
@@ -49,6 +57,28 @@ async def test_projects_only_words_with_exclusive_evidence_and_keeps_joined_medi
         "a": [(1, "Hello,"), (None, "untimed there!")],
         "b": [(2, "Now?"), (None, "Overlap. Weak.")],
         "c": [(1, "Back.")],
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("boundary", [nemotron_worker.OVERLAP, 2])
+async def test_a_shared_frame_can_veto_attribution_at_either_side_of_a_join(
+    monkeypatch: pytest.MonkeyPatch,
+    boundary: int,
+) -> None:
+    """A boundary word can have enough exclusive evidence yet still intersect overlap or a rival channel."""
+    first = _clip("a", 0, "Intro tail.", ("Intro", 0.08, 0.48), ("tail", 3.8, 4.02), seconds=4.032)
+    second = _clip("b", 4.032, "Edge. Next.", ("Edge", 0.01, 0.29), ("Next", 0.5, 1))
+
+    async def frames(_model: Path, chunks: list[diarization._AudioChunk]) -> bytes:
+        assert chunks[1].separator == 0
+        return bytes([7] * 50 + [boundary] + [7] * 49)
+
+    monkeypatch.setattr(diarization, "_run_worker", frames)
+    output = await attribute_remote(Path("/model"), [first, second])
+    assert {key: [(s.remote_speaker, s.text) for s in result] for key, result in output.items()} == {
+        "a": [(1, "Intro"), (None, "tail.")],
+        "b": [(None, "Edge."), (1, "Next.")],
     }
 
 

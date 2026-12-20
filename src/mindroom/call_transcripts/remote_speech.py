@@ -13,7 +13,7 @@ from mindroom.call_transcripts.nemotron_worker import MAX_CLIPS, MAX_MEDIA_SECON
 from mindroom.logging_config import get_logger
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
 
     from mindroom.call_transcripts.segments import SpeechSegment
     from mindroom.call_transcripts.store import StoredLine
@@ -116,9 +116,9 @@ class RemoteSpeech:
             if not task.done() and not task.cancelling():
                 task.cancel()
 
-    async def infer(self, call_id: str, lines: Sequence[StoredLine], now: float) -> _Splits | None:
+    async def infer(self, call_id: str, lines: Sequence[StoredLine], clock: Callable[[], float]) -> _Splits | None:
         """Consume the buffer once, only with complete coverage and an immediately free global slot."""
-        self.expire(now)
+        self.expire(clock())
         if (capture := self._pending.pop(call_id, None)) is None:
             return None
         self._used -= capture.cost
@@ -135,16 +135,19 @@ class RemoteSpeech:
         self._active = (call_id, capture.expires, task)
         self._used += capture.cost
         try:
-            return await wait_for_future_until_complete(task, on_cancel=lambda: self.discard(call_id))
+            async with asyncio.timeout(capture.expires - clock()):
+                splits = await wait_for_future_until_complete(task, on_cancel=lambda: self.discard(call_id))
+            return splits if clock() < capture.expires else {}
+        except TimeoutError:
+            pass
         except asyncio.CancelledError:
             owner = asyncio.current_task()
             if owner is not None and owner.cancelling():
                 raise
-            return {}
         except Exception:
             # Never log worker errors, which may include data from the audio or its processing.
             logger.warning("call_remote_speaker_pass_failed")
-            return {}
         finally:
             self._active = None
             self._used -= capture.cost
+        return {}
