@@ -4,14 +4,17 @@ import { useState, useEffect } from 'react'
 import { useRouter } from 'next/navigation'
 import { Check, ArrowLeft, Sparkles } from 'lucide-react'
 import { useSubscription } from '@/hooks/useSubscription'
-import { currentPlanTier, planState } from '@/lib/plan-state'
-import { isDowngrade, planRank, trialDays } from '@/lib/pricing-config'
+import { currentPlanTier } from '@/lib/plan-state'
+import { isDowngrade, planRank } from '@/lib/pricing-config'
 import { createCheckoutSession, getPricingConfig, type PricingConfig } from '@/lib/api'
 import { logger } from '@/lib/logger'
+import { CheckoutNotice, recoveryMessage, SubscriptionUnavailable, usePlanOptions } from '../plan-options'
 
 export default function UpgradePage() {
   const router = useRouter()
   const { subscription, loading } = useSubscription()
+  const options = usePlanOptions(subscription)
+  const [checkoutPaused, setCheckoutPaused] = useState(false)
   const [selectedPlan, setSelectedPlan] = useState<string | null>(null)
   const [billingCycle, setBillingCycle] = useState<'monthly' | 'yearly'>('monthly')
   const [isProcessing, setIsProcessing] = useState(false)
@@ -27,9 +30,9 @@ export default function UpgradePage() {
   }, [])
 
   useEffect(() => {
-    // Pre-select a plan, keeping any plan already chosen. An account still on a plan accepts only an upgrade
-    // named in `?plan=`; otherwise take that plan, then the plan Stripe ended, then the recommended one.
-    if (loading || !pricingConfig) return
+    // Keep a manual choice. Current plans preselect only a linked upgrade.
+    // For recovery, prefer the link, then the previous tier, then the recommended plan.
+    if (loading || !pricingConfig || options === 'paused' || options === 'checking') return
     const currentTier = currentPlanTier(subscription)
     const requestedPlan = new URLSearchParams(window.location.search).get('plan')
     const { plans } = pricingConfig
@@ -39,14 +42,13 @@ export default function UpgradePage() {
     if (currentTier) {
       initialPlan = isPlan(requestedPlan) && planRank(plans, requestedPlan) > planRank(plans, currentTier) ? requestedPlan : undefined
     } else {
-      const endedPlan = planState(subscription) === 'ended' ? subscription?.tier : null
       const recommendedPlan = Object.entries(plans).find(([_, plan]) => plan.recommended)?.[0]
-      initialPlan = [requestedPlan, endedPlan, recommendedPlan].find(isPlan)
+      initialPlan = [requestedPlan, subscription?.tier, recommendedPlan].find(isPlan)
     }
     if (initialPlan) {
       setSelectedPlan(current => current ?? initialPlan)
     }
-  }, [subscription, loading, pricingConfig])
+  }, [subscription, loading, pricingConfig, options])
 
   const handleUpgrade = async () => {
     if (!selectedPlan || !pricingConfig) return
@@ -62,8 +64,12 @@ export default function UpgradePage() {
     setIsProcessing(true)
 
     try {
-      const { url } = await createCheckoutSession(selectedPlan, billingCycle)
-      window.location.href = url
+      const result = await createCheckoutSession(selectedPlan, billingCycle)
+      if ('paused' in result) {
+        setCheckoutPaused(true)
+        return
+      }
+      window.location.href = result.url
     } catch (error) {
       logger.error('Error creating checkout session:', error)
       alert('An error occurred. Please try again.')
@@ -71,12 +77,18 @@ export default function UpgradePage() {
     }
   }
 
-  if (loading || pricingLoading) {
+  if (loading || pricingLoading || options === 'checking') {
     return (
       <div className="flex items-center justify-center h-screen">
         <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-brand-600 dark:border-brand-400"></div>
       </div>
     )
+  }
+
+  if (!subscription) return <SubscriptionUnavailable />
+
+  if (options === 'paused' || checkoutPaused) {
+    return <div className="p-6"><CheckoutNotice /></div>
   }
 
   if (!pricingConfig) {
@@ -88,7 +100,6 @@ export default function UpgradePage() {
   }
 
   const activeTier = currentPlanTier(subscription)
-  const trialDayCount = trialDays(pricingConfig)
   const discountPercentage = pricingConfig.discounts?.annual_percentage || 20
 
   // Keep the pricing config order, omitting the no-plan state.
@@ -107,7 +118,7 @@ export default function UpgradePage() {
           <ArrowLeft className="w-4 h-4 mr-2" />
           Back to Billing
         </button>
-        <h1 className="text-3xl font-bold dark:text-white">{activeTier ? 'Upgrade Your Plan' : 'Choose a plan'}</h1>
+        <h1 className="text-3xl font-bold dark:text-white">{activeTier ? 'Upgrade Your Plan' : 'Workspace recovery'}</h1>
         {process.env.NODE_ENV === 'development' || process.env.NEXT_PUBLIC_STRIPE_MODE === 'test' ? (
           <div className="bg-yellow-50 dark:bg-yellow-900/20 border border-yellow-400 dark:border-yellow-600 rounded-lg p-3 mt-4">
             <p className="text-sm text-yellow-800 dark:text-yellow-200 font-semibold">Test Mode Active</p>
@@ -117,7 +128,7 @@ export default function UpgradePage() {
           </div>
         ) : null}
         <p className="text-gray-600 dark:text-gray-400 mt-2">
-          Choose a plan that fits your needs. You can change or cancel anytime.
+          {activeTier ? 'Choose a plan that fits your needs. You can change or cancel anytime.' : recoveryMessage}
         </p>
         {activeTier && (
           <p className="text-sm text-brand-700 dark:text-brand-400 mt-2">
@@ -303,9 +314,6 @@ export default function UpgradePage() {
       <div className="mt-8 p-4 bg-blue-50 dark:bg-blue-900/20 border border-blue-200 dark:border-blue-800 rounded-lg">
         <h4 className="font-semibold text-blue-900 dark:text-blue-300 mb-2">Good to know</h4>
         <ul className="text-sm text-blue-800 dark:text-blue-400 space-y-1">
-          {planState(subscription) === 'none' && trialDayCount > 0 && (
-            <li>• Your first plan starts with a {trialDayCount}-day free trial</li>
-          )}
           <li>• Cancel or change your plan anytime</li>
           <li>• {billingCycle === 'yearly' ? `Save ${discountPercentage}% with annual billing` : `Switch to yearly billing and save ${discountPercentage}%`}</li>
           <li>• An upgrade starts a new billing period right away</li>

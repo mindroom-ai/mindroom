@@ -27,8 +27,8 @@ describe('currentPlanTier', () => {
 })
 
 describe('planAction', () => {
-  it('sends an account without a plan to choosing one and a lapsed plan to billing', () => {
-    expect(planAction('none')).toEqual({ step: 'Choose a plan', label: 'Choose a plan', href: '/dashboard/billing/upgrade' })
+  it('points accounts without a running plan to billing', () => {
+    expect(planAction('none')).toEqual({ step: 'A subscription is required', label: 'View billing', href: '/dashboard/billing' })
     expect(planAction('ended').href).toBe('/dashboard/billing')
     expect(planAction('needs_billing').label).toBe('Open billing')
   })

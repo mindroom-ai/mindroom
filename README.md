@@ -11,7 +11,7 @@
 
 Open source under Apache 2.0 · Any model, local or cloud · Self-host the whole stack
 
-[Website](https://mindroom.chat) · [Docs](https://docs.mindroom.chat) · [Showcase](https://docs.mindroom.chat/showcase/) · [MindRoom Chat](https://chat.mindroom.chat) · [Hosted](https://mindroom.chat/#hosted) · [Quick start](#quick-start)
+[Website](https://mindroom.chat) · [Docs](https://docs.mindroom.chat) · [Showcase](https://docs.mindroom.chat/showcase/) · [MindRoom Chat](https://chat.mindroom.chat) · [Quick start](#quick-start)
 
 [![PyPI](https://img.shields.io/pypi/v/mindroom)](https://pypi.org/project/mindroom/)
 [![Tests](https://img.shields.io/github/actions/workflow/status/mindroom-ai/mindroom/pytest.yml?label=tests)](https://github.com/mindroom-ai/mindroom/actions/workflows/pytest.yml)
@@ -48,7 +48,6 @@ A native app that runs your agents on your Mac in the background, with one-click
 Needs an Apple silicon Mac with macOS 14 or later.
 
 Chat with your agents on the [web](https://chat.mindroom.chat), on the [Mac](https://docs.mindroom.chat/installation/macos-app/), on [iPhone and iPad](https://apps.apple.com/us/app/mindroom-ai/id6760272172), and on [Android](https://play.google.com/store/apps/details?id=com.mindroom_ai.app).
-Rather not run it yourself? [Try hosted MindRoom](https://mindroom.chat/#hosted).
 See [Quick start](#quick-start) for every way to run it.
 
 ## See it in action

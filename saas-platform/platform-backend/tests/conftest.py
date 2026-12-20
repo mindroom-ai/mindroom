@@ -167,6 +167,12 @@ from tests.fake_supabase import FakeSupabase  # noqa: E402
 
 
 @pytest.fixture
+def reopen_hosted_purchases(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Exercise first-purchase checkout mechanics with the temporary pause lifted."""
+    monkeypatch.setattr("backend.routes.stripe_routes._NEW_HOSTED_PURCHASES_PAUSED", False)
+
+
+@pytest.fixture
 def byok_start_db(monkeypatch: pytest.MonkeyPatch) -> None:
     """Give route tests stopped deployments without platform-paid keys."""
     db = FakeSupabase({"instances": [{"instance_id": number, "tier": "byok"} for number in (1, 2, 123, 555)]})

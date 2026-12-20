@@ -45,35 +45,22 @@ describe('LandingPage', () => {
     expect(docsLinks[0]).toHaveAttribute('href', 'https://docs.mindroom.chat/')
   })
 
-  it('shows the hosted own-keys, Hobby, and Pro plans', () => {
+  it('keeps sign-in at the old hosted anchor without advertising plans', () => {
     render(<LandingPage />)
 
-    expect(screen.getByRole('heading', { name: 'Your own keys' })).toBeInTheDocument()
-    expect(screen.getByRole('heading', { name: 'Hobby' })).toBeInTheDocument()
-    expect(screen.getByRole('heading', { name: 'Pro' })).toBeInTheDocument()
-    expect(screen.getByText('$10')).toBeInTheDocument()
-    expect(screen.getByText('$20')).toBeInTheDocument()
-    expect(screen.getByText('$200')).toBeInTheDocument()
-    expect(screen.getByText('Single user')).toBeInTheDocument()
-    expect(screen.getByText('Up to 5 members')).toBeInTheDocument()
-    expect(screen.getByText('Up to 20 members')).toBeInTheDocument()
-    expect(screen.getByText('$15 of AI credit every month')).toBeInTheDocument()
-    expect(screen.getByText('$150 of AI credit every month')).toBeInTheDocument()
-    expect(screen.queryByText(/free for 3 days/i)).not.toBeInTheDocument()
-    expect(screen.queryByRole('heading', { name: 'Free' })).not.toBeInTheDocument()
-    expect(screen.getAllByRole('link', { name: 'Create account' })).toHaveLength(3)
+    const hosted = within(document.getElementById('hosted') as HTMLElement)
+    expect(hosted.getByRole('link', { name: 'Sign in' })).toHaveAttribute('href', '/auth/login')
+    expect(document.querySelector('a[href="#hosted"], a[href^="/auth/signup"]')).toBeNull()
+    expect(screen.queryByText(/^\$\d+$/)).not.toBeInTheDocument()
     expect(screen.getByRole('link', { name: 'Email sales@mindroom.chat' })).toHaveAttribute('href', 'mailto:sales@mindroom.chat')
-    expect(screen.queryByRole('heading', { name: 'Teams' })).not.toBeInTheDocument()
   })
 
-  it('leads with self-hosting and keeps hosted plans one click away', () => {
+  it('leads with self-hosting', () => {
     render(<LandingPage />)
 
     const getStarted = screen.getAllByRole('link', { name: /Get started/ })
     expect(getStarted[0]).toHaveAttribute('href', 'https://docs.mindroom.chat/getting-started/')
-    expect(screen.getByRole('link', { name: 'Try hosted MindRoom' })).toHaveAttribute('href', '#hosted')
     expect(screen.getByRole('heading', { name: 'Everything on your servers' })).toBeInTheDocument()
-    expect(screen.getByRole('heading', { name: 'Prefer us to host it?' })).toBeInTheDocument()
   })
 
   it('shows the product film with the use cases', () => {
@@ -144,7 +131,6 @@ describe('LandingPage', () => {
       ['Open MindRoom Chat', 'https://chat.mindroom.chat'],
       ['Why MindRoom', '#why'],
       ['Self-host', '#self-host'],
-      ['Hosted', '#hosted'],
       ['Showcase', 'https://docs.mindroom.chat/showcase/'],
       ['Docs', 'https://docs.mindroom.chat/'],
       ['GitHub', 'https://github.com/mindroom-ai/mindroom'],
@@ -162,7 +148,7 @@ describe('LandingPage', () => {
     render(<LandingPage />)
     fireEvent.click(screen.getByRole('button', { name: 'Menu' }))
 
-    fireEvent.focusIn(screen.getByRole('link', { name: 'Try hosted MindRoom' }))
+    fireEvent.focusIn(hero().getByRole('link', { name: 'Open MindRoom Chat' }))
 
     expect(document.getElementById('mobile-menu')).toBeNull()
   })
@@ -184,7 +170,7 @@ describe('LandingPage', () => {
     render(<LandingPage />)
     fireEvent.click(screen.getByRole('button', { name: 'Menu' }))
 
-    fireEvent.click(within(document.getElementById('mobile-menu') as HTMLElement).getByRole('link', { name: 'Hosted' }))
+    fireEvent.click(within(document.getElementById('mobile-menu') as HTMLElement).getByRole('link', { name: 'Self-host' }))
 
     expect(document.getElementById('mobile-menu')).toBeNull()
   })

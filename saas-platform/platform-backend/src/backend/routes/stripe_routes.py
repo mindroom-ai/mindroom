@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING, Annotated, Any
 
 from backend.config import PLATFORM_DOMAIN, logger, stripe
 from backend.deps import ensure_supabase, limiter, verify_user
-from backend.entitlements import ENDED_STRIPE_STATUSES
+from backend.entitlements import ENDED_STRIPE_STATUSES, PAID_TIERS
 from backend.models import UrlResponse
 from backend.pricing import get_plan_details, get_stripe_price_id, get_trial_days, is_trial_enabled_for_plan
 from backend.services import provisioner_service
@@ -24,6 +24,11 @@ if TYPE_CHECKING:
 router = APIRouter()
 _HOSTED_PRICE = "mindroom_hosted_checkout_price"
 _CHECKOUT_CHANGED = "Checkout changed while you were opening it; please try again"
+_NEW_HOSTED_PURCHASES_PAUSED = True
+_PURCHASE_PAUSED_DETAIL = {
+    "code": "hosted_purchases_paused",
+    "message": "New hosted subscriptions are temporarily paused. You can self-host MindRoom or try again later.",
+}
 
 
 @dataclass(frozen=True)
@@ -32,6 +37,7 @@ class _CustomerSubscriptions:
 
     unended_subscription: Any | None
     had_trial: bool
+    ended_ids: frozenset[str]
 
 
 def _subscription_history(
@@ -39,6 +45,7 @@ def _subscription_history(
 ) -> _CustomerSubscriptions:
     unended_subscription = None
     had_trial = False
+    ended_ids = set()
     completion_seen = predecessor is None or predecessor.status != "complete"
     for sub in stripe.Subscription.list(customer=customer_id, status="all", limit=100).auto_paging_iter():
         had_trial = had_trial or sub.trial_start is not None
@@ -46,12 +53,37 @@ def _subscription_history(
             completion_seen = True
         # A past_due, unpaid, paused, or incomplete subscription can still be paid or resumed, so checkout
         # would start a second one; only canceled and incomplete_expired subscriptions are over.
-        if unended_subscription is None and sub.status not in ENDED_STRIPE_STATUSES:
+        if sub.status in ENDED_STRIPE_STATUSES:
+            ended_ids.add(sub.id)
+        elif unended_subscription is None:
             unended_subscription = sub
     # A completed session is not proof that its subscription already appears in the history.
     if not completion_seen and unended_subscription is None:
         raise HTTPException(status_code=409, detail=_CHECKOUT_CHANGED)
-    return _CustomerSubscriptions(unended_subscription, had_trial)
+    return _CustomerSubscriptions(unended_subscription, had_trial, frozenset(ended_ids))
+
+
+def _can_recover_workspace(sb: "Client", account_id: str, ended_ids: frozenset[str]) -> bool:
+    """Only owners of a workspace still held for an ended Stripe plan can resubscribe during the pause."""
+    if not ended_ids:
+        return False
+    # The lifecycle records the hold before scale-down can fail and leaves it in place after teardown.
+    instances = (
+        sb.table("instances")
+        .select("subscription:subscriptions(account_id,tier,stripe_subscription_id)")
+        .eq("account_id", account_id)
+        .neq("status", "deprovisioned")
+        .not_.is_("lifecycle_stopped_at", "null")
+        .execute()
+        .data
+    )
+    return any(
+        (sub := row["subscription"])
+        and sub["account_id"] == account_id
+        and sub["tier"] in PAID_TIERS
+        and sub["stripe_subscription_id"] in ended_ids
+        for row in instances
+    )
 
 
 def _hosted_checkout_predecessor(customer_id: str, price_id: str) -> tuple[int, stripe.checkout.Session | None]:
@@ -222,6 +254,8 @@ def _checkout_url(user: dict, payload: CheckoutRequest, price_id: str) -> str:
     account_id = user["account_id"]
     customer_id = _checkout_customer_id(sb, account_id)
     if not customer_id:
+        if _NEW_HOSTED_PURCHASES_PAUSED:
+            raise HTTPException(status_code=403, detail=_PURCHASE_PAUSED_DETAIL)
         customer = stripe.Customer.create(
             email=user["email"],
             metadata={"supabase_user_id": account_id},
@@ -237,6 +271,8 @@ def _checkout_url(user: dict, payload: CheckoutRequest, price_id: str) -> str:
     history = _subscription_history(customer_id)
     generation, predecessor = 0, None
     if history.unended_subscription is None:
+        if _NEW_HOSTED_PURCHASES_PAUSED and not _can_recover_workspace(sb, account_id, history.ended_ids):
+            raise HTTPException(status_code=403, detail=_PURCHASE_PAUSED_DETAIL)
         generation, predecessor = _hosted_checkout_predecessor(customer_id, price_id)
         if predecessor is not None:
             # The customer could have paid or entered payment processing since the first history check.
