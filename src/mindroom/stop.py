@@ -12,6 +12,7 @@ from mindroom.logging_config import get_logger
 from mindroom.matrix.client_delivery import send_room_event_result
 from mindroom.matrix.message_builder import build_reaction_content
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
+from mindroom.matrix.room_membership import remember_stop_reaction
 
 if TYPE_CHECKING:
     import asyncio
@@ -28,6 +29,8 @@ logger = get_logger(__name__)
 async def send_stop_button(client: AsyncClient, room_id: str, message_id: str) -> str | None:
     """Send the Stop button reaction on one message, best effort; return its event ID."""
     try:
+        room = client.rooms.get(room_id)
+        account_id = client.user_id
         response = await send_room_event_result(
             client,
             room_id,
@@ -40,6 +43,13 @@ async def send_stop_button(client: AsyncClient, room_id: str, message_id: str) -
         logger.exception("Exception adding stop button", error=str(e), message_id=message_id, room_id=room_id)
         return None
     if isinstance(response, nio.RoomSendResponse):
+        if (
+            isinstance(room, nio.MatrixRoom)
+            and room.own_user_id == account_id == client.user_id
+            and room.room_id == response.room_id == room_id
+            and client.rooms.get(room_id) is room
+        ):
+            remember_stop_reaction(room, response.event_id)
         event_id = str(response.event_id)
         logger.info(
             "Stop button added successfully",

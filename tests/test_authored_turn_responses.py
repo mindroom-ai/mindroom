@@ -18,6 +18,7 @@ from aiohttp.test_utils import TestServer
 from nio.durable import RecordKind, SyncBatch, SyncRecord
 
 from mindroom.config.models import ModelConfig
+from mindroom.delivery_gateway import DeliveryGateway
 from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.event_journal.projection import ProjectedEvent
 from mindroom.hooks.registry import HookRegistry
@@ -50,6 +51,7 @@ if TYPE_CHECKING:
     from mindroom.event_journal.store import PrincipalStore
     from mindroom.llm.provider import ModelProvider, ModelRequest, StreamEvent
     from mindroom.plugin_api import AfterResponseContext, AuthoredTurnContext
+    from mindroom.reply_scope import SpanHandle
 
 
 async def _admit_source_redaction(store: PrincipalStore, *, room_id: str, sender: str, target: str) -> None:
@@ -148,13 +150,17 @@ async def _observe_room_change(
                 "content": {"membership": "join", "disclose": True} if policy else {"membership": "invite"},
             },
         )
+    await _sync_records(store, client.user_id, record)
+
+
+async def _sync_records(store: PrincipalStore, account_id: str, *records: SyncRecord) -> None:
     stream = uuid4()
     consumer = await store.load_or_create_ingestion_consumer(new_generation=uuid4())
     await store.bind_ingestion_stream(generation=consumer.generation, stream_id=stream)
     session = AsyncMock()
-    batch = SyncBatch(stream, 1, (record,))
+    batch = SyncBatch(stream, 1, records)
     session.next_batch.return_value = batch
-    await _consume_one_ingestion_batch(session, store, account_id=client.user_id)
+    await _consume_one_ingestion_batch(session, store, account_id=account_id)
     session.ack.assert_awaited_once_with(batch)
 
 
@@ -252,6 +258,7 @@ async def test_fixed_reply_drops_observed_invite_during_final_check(tmp_path: Pa
     [
         pytest.param(None, None, id="None"),
         pytest.param(None, "output_limit", id="output_limit"),
+        pytest.param(None, "stop_cleanup", id="stop_cleanup"),
         pytest.param("authorize", "edit", id="edit"),
         pytest.param("authorize", "requester", id="requester"),
         pytest.param("source", "consent", id="source"),
@@ -392,8 +399,57 @@ async def test_isolated_after_response_wire_is_stateless(  # noqa: C901, PLR0912
         delta = json.dumps({"type": "response.output_text.delta", "delta": "Translated answer"})
         return web.Response(text=f"data: {delta}\n\ndata: {frame}\n\n", content_type="text/event-stream")
 
+    stop_recorded = asyncio.Event()
+    if mutation == "stop_cleanup":
+        config.defaults.show_stop_button = True
+        source_client.get_presence.return_value = nio.PresenceGetResponse(request.user_id, "online", None, True, None)
+        add_stop = DeliveryGateway.add_reply_stop_button
+
+        async def record_stop(gateway: DeliveryGateway, handle: SpanHandle, event_id: str) -> None:
+            await add_stop(gateway, handle, event_id)
+            assert handle.reply.stop_button_event_id == "$stop"
+            stop_recorded.set()
+
+        monkeypatch.setattr(DeliveryGateway, "add_reply_stop_button", record_stop)
+
+        async def send_reply(
+            *,
+            room_id: str,
+            message_type: str,
+            content: Mapping[str, object],
+            **_kwargs: object,
+        ) -> nio.RoomSendResponse:
+            if message_type == "m.reaction":
+                assert content["m.relates_to"] == {"rel_type": "m.annotation", "event_id": "$sent1", "key": "🛑"}
+                event_id = "$stop"
+            else:
+                event_id = "$final" if "m.new_content" in content else "$sent1"
+            return nio.RoomSendResponse(event_id=event_id, room_id=room_id)
+
+        async def cleanup(room_id: str, event_id: str, **_kwargs: object) -> nio.RoomRedactResponse:
+            assert event_id == "$stop"
+            observed = SyncRecord(
+                RecordKind.TIMELINE,
+                room_id,
+                {
+                    "type": "m.room.redaction",
+                    "sender": source_client.user_id,
+                    "event_id": "$cleanup",
+                    "origin_server_ts": 2_000,
+                    "content": {"redacts": event_id},
+                },
+                provenance=nio.TimelineEventProvenance.LIVE,
+            )
+            await _sync_records(runner.deps.replies.store, source_client.user_id, observed, observed)
+            return nio.RoomRedactResponse(event_id="$cleanup", room_id=room_id)
+
+        source_client.room_send.side_effect = send_reply
+        source_client.room_redact.side_effect = cleanup
+
     @hook(EVENT_TURN_AUTHORED)
     async def authored(_ctx: AuthoredTurnContext) -> AuthoredReply:
+        if mutation == "stop_cleanup":
+            await stop_recorded.wait()
         return AuthoredReply("Public answer")
 
     def still_consents() -> bool:
@@ -418,6 +474,8 @@ async def test_isolated_after_response_wire_is_stateless(  # noqa: C901, PLR0912
         assert route is not None
         assert route.api == api
         assert ctx.result.response_event_id == "$sent1"
+        if mutation == "stop_cleanup":
+            assert ctx.result.response_event_revision_id == "$final"
         try:
             translated = await turn.complete(ctx.result.response_text, route=route, authorize=authorize)
         except IsolatedCompletionError as error:
@@ -490,6 +548,9 @@ async def test_isolated_after_response_wire_is_stateless(  # noqa: C901, PLR0912
                     if expect_headers:
                         await wire_finished.wait()
 
+    if mutation == "stop_cleanup":
+        source_client.room_redact.assert_awaited_once_with(request.room_id, "$stop", reason="Reply removed")
+        assert source_client.room_send.await_count == 3
     assert cancelled is (mutation == "cancel")
     if barrier is not None and mutation != "other_room_invite":
         assert received == b""

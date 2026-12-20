@@ -10,6 +10,7 @@ from uuid import uuid4
 import nio
 import pytest
 from nio.durable import RecordKind, SyncBatch, SyncRecord
+from nio.durable.model import OwnMembership
 
 from mindroom.event_journal.store import EventJournalStore
 from mindroom.matrix.durable_ingestion import _consume_one_ingestion_batch
@@ -21,6 +22,8 @@ from mindroom.matrix.room_membership import (
     invalidate_membership_lookups,
     room_membership_is_complete,
 )
+from mindroom.stop import send_stop_button
+from tests.runtime_fixture_helpers import make_matrix_client_mock
 from tests.test_durable_ingestion_admission import ACCOUNT, ROOM, Session, principal_for
 
 if TYPE_CHECKING:
@@ -86,6 +89,126 @@ async def test_a_lookup_refused_for_a_membership_change_is_read_again() -> None:
 
     assert await ensure_room_membership_synced(client, room, sender_id=PEER)
     assert cached_joined_member_ids(room) == {ACCOUNT, PEER}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case",
+    [
+        "legacy",
+        "current",
+        "same-target",
+        "unknown",
+        "other-sender",
+        "wrong-raw-room",
+        "conflict",
+        "malformed",
+        "decrypted",
+        "state",
+        "membership",
+        "watched-source",
+        "watched-reply",
+        "with-policy-change",
+    ],
+)
+async def test_only_unambiguous_redactions_of_acknowledged_stop_reactions_are_ignored(case: str) -> None:
+    """The proof follows the room and send acknowledgement, not the event's sender or appearance alone."""
+    client = make_matrix_client_mock(user_id=ACCOUNT)
+    client.rooms = {ROOM: nio.MatrixRoom(ROOM, ACCOUNT)}
+    client.room_send.return_value = nio.RoomSendResponse(event_id="$stop", room_id=ROOM)
+    assert await send_stop_button(client, ROOM, "$root") == "$stop"
+    current = capture_room_dispatch_evidence(
+        client,
+        ROOM,
+        source_event_id="$stop" if case == "watched-source" else "$source",
+        reply_event_id="$stop" if case == "watched-reply" else "$root",
+    )
+    assert current is not None
+    assert current()
+    row = _stop_redaction("$unknown" if case == "unknown" else "$stop")
+    if case == "legacy":
+        row.update(redacts="$stop", content={})
+    if case == "same-target":
+        row["redacts"] = "$stop"
+    if case == "conflict":
+        row["redacts"] = "$root"
+    if case == "malformed":
+        row["redacts"] = None
+    if case == "state":
+        row["state_key"] = ""
+    if case == "other-sender":
+        row["sender"] = PEER
+    if case == "wrong-raw-room":
+        row["room_id"] = "!other:example.org"
+    record = SyncRecord(
+        RecordKind.TIMELINE,
+        ROOM,
+        row,
+        clear=row if case == "decrypted" else None,
+        membership=OwnMembership("join", "leave", 0, 1) if case == "membership" else None,
+    )
+    records = [record]
+    if case == "with-policy-change":
+        records.append(SyncRecord(RecordKind.STATE, ROOM, {"type": "m.room.history_visibility", "state_key": ""}))
+
+    for _ in range(2):
+        invalidate_membership_lookups(records, account_id=ACCOUNT)
+        assert current() is (case in {"legacy", "current", "same-target"})
+
+
+def _stop_redaction(target: str) -> dict[str, object]:
+    return {
+        "type": "m.room.redaction",
+        "event_id": "$cleanup",
+        "origin_server_ts": 20,
+        "sender": ACCOUNT,
+        "content": {"redacts": target},
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["during-send", "after-ack", "wrong-ack-room"])
+async def test_stop_ack_does_not_transfer_across_room_lifetimes(case: str) -> None:
+    """Only the room owner present throughout the send can remember the acknowledgement."""
+    client = make_matrix_client_mock(user_id=ACCOUNT)
+    old_room = nio.MatrixRoom(ROOM, ACCOUNT)
+    client.rooms = {ROOM: old_room}
+
+    async def send(**_kwargs: object) -> nio.RoomSendResponse:
+        if case == "during-send":
+            client.rooms[ROOM] = nio.MatrixRoom(ROOM, ACCOUNT)
+        ack_room = "!other:example.org" if case == "wrong-ack-room" else ROOM
+        return nio.RoomSendResponse(event_id="$stop", room_id=ack_room)
+
+    client.room_send.side_effect = send
+    assert await send_stop_button(client, ROOM, "$root") == "$stop"
+    if case == "after-ack":
+        client.rooms[ROOM] = nio.MatrixRoom(ROOM, ACCOUNT)
+    current = capture_room_dispatch_evidence(client, ROOM)
+    assert current is not None
+    assert current()
+    invalidate_membership_lookups([SyncRecord(RecordKind.TIMELINE, ROOM, _stop_redaction("$stop"))], account_id=ACCOUNT)
+    assert not current()
+
+
+@pytest.mark.asyncio
+async def test_old_stop_acknowledgements_are_evicted() -> None:
+    """Forgetting old acknowledged reactions fails closed without forgetting a recent one."""
+    client = make_matrix_client_mock(user_id=ACCOUNT)
+    client.rooms = {ROOM: nio.MatrixRoom(ROOM, ACCOUNT)}
+    for index in range(65):
+        event_id = f"$stop{index}"
+        client.room_send.return_value = nio.RoomSendResponse(event_id=event_id, room_id=ROOM)
+        assert await send_stop_button(client, ROOM, "$root") == event_id
+    current = capture_room_dispatch_evidence(client, ROOM)
+    assert current is not None
+    assert current()
+    recent = SyncRecord(RecordKind.TIMELINE, ROOM, _stop_redaction("$stop64"))
+    invalidate_membership_lookups([recent], account_id=ACCOUNT)
+    assert current()
+    evicted = SyncRecord(RecordKind.TIMELINE, ROOM, _stop_redaction("$stop0"))
+    invalidate_membership_lookups([evicted], account_id=ACCOUNT)
+    assert not current()
 
 
 def _member_record(user_id: str, membership: str, display_name: str | None) -> SyncRecord:

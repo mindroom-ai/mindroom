@@ -7982,6 +7982,7 @@ depends_on = [
     "mindroom.matrix.message_builder",
     "mindroom.logging_config",
     "mindroom.matrix.provenance",
+    "mindroom.matrix.room_membership",
 ]
 
 [[modules]]
@@ -12062,7 +12063,12 @@ visibility = [
 
 [[modules]]
 path = "mindroom.matrix.room_membership"
-depends_on = ["mindroom.entity_resolution", "mindroom.matrix.joined_members", "mindroom.logging_config"]
+depends_on = [
+    "mindroom.entity_resolution",
+    "mindroom.logging_config",
+    "mindroom.matrix.joined_members",
+    "mindroom.matrix_identifiers",
+]
 
 [[modules]]
 path = "mindroom.matrix.thread_links"

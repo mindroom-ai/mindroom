@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections import deque
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
@@ -15,6 +16,7 @@ from nio.durable import RecordKind
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.logging_config import get_logger
 from mindroom.matrix.joined_members import read_joined_members
+from mindroom.matrix_identifiers import storable_matrix_id
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
@@ -32,12 +34,15 @@ __all__ = [
     "invalidate_membership_lookups",
     "invalidate_room_dispatch_evidence",
     "joined_mention_entity_names",
+    "remember_stop_reaction",
     "room_has_only",
     "room_membership_is_complete",
     "room_membership_snapshot",
 ]
 
 logger = get_logger(__name__)
+
+_STOP_REACTION_LIMIT = 64
 
 type _ProjectedMembers = tuple[tuple[str, str | None, str | None, bool], ...]
 
@@ -98,6 +103,7 @@ class _MembershipLookup:
     revision: int = 0
     sources: WeakSet[_SourceObservation] = field(default_factory=WeakSet)
     snapshot: _RoomMembershipSnapshot | None = None
+    stop_reactions: deque[str] = field(default_factory=lambda: deque(maxlen=_STOP_REACTION_LIMIT))
 
 
 # Room identity scopes both the account and its current membership lifetime.
@@ -192,6 +198,27 @@ def invalidate_room_dispatch_evidence(client: nio.AsyncClient, room_id: str) -> 
         lookup.revision += 1
 
 
+def _event_id(value: object) -> str | None:
+    event_id = storable_matrix_id(value)
+    if (
+        event_id is None
+        or len(event_id) < 2
+        or not event_id.startswith("$")
+        or not event_id.isprintable()
+        or " " in event_id
+    ):
+        return None
+    return event_id
+
+
+def remember_stop_reaction(room: nio.MatrixRoom, event_id: str) -> None:
+    """Keep an acknowledged own Stop reaction for the lifetime of this room object."""
+    if (valid_id := _event_id(event_id)) is not None:
+        reactions = _lookups.setdefault(room, _MembershipLookup()).stop_reactions
+        if valid_id not in reactions:
+            reactions.append(valid_id)
+
+
 def _replacement_target(source: Mapping[str, object]) -> str | None:
     content = source.get("content")
     relation = content.get("m.relates_to") if isinstance(content, dict) else None
@@ -199,6 +226,36 @@ def _replacement_target(source: Mapping[str, object]) -> str | None:
         target = relation.get("event_id")
         return target if isinstance(target, str) else None
     return None
+
+
+def _is_stop_cleanup(record: SyncRecord, room: nio.MatrixRoom, lookup: _MembershipLookup) -> bool:
+    source = record.source
+    content = source.get("content")
+    if (
+        record.kind is not RecordKind.TIMELINE
+        or record.room_id != room.room_id
+        or record.clear is not None
+        or record.membership is not None
+        or source.get("type") != "m.room.redaction"
+        or source.get("sender") != room.own_user_id
+        or source.get("room_id", room.room_id) != room.room_id
+        or "state_key" in source
+        or type(source.get("origin_server_ts")) is not int
+        or not isinstance(content, dict)
+        or _replacement_target(source) is not None
+    ):
+        return False
+    # Room v11 moved redacts into content; do not prefer either field on a conflict.
+    target = _event_id(content.get("redacts", source.get("redacts")))
+    redaction = _event_id(source.get("event_id"))
+    return (
+        target is not None
+        and target in lookup.stop_reactions
+        and ("redacts" not in source or source["redacts"] == target)
+        and redaction is not None
+        and redaction != target
+        and all(target not in observation.event_ids for observation in lookup.sources)
+    )
 
 
 def _observed_room_changes(
@@ -237,8 +294,12 @@ def invalidate_membership_lookups(records: Iterable[SyncRecord], *, account_id: 
             for source in tuple(lookup.sources):
                 if not source.event_ids.isdisjoint(targets):
                     source.replaced = True
-        room_records = records_by_room.get(room.room_id)
-        if room_records is None:
+        room_records = [
+            record
+            for record in records_by_room.get(room.room_id, ())
+            if not lookup.stop_reactions or not _is_stop_cleanup(record, room, lookup)
+        ]
+        if not room_records:
             continue
         snapshot = lookup.snapshot
         # Without an agreeing snapshot even a member row that looks unchanged can invalidate an in-flight proof.
