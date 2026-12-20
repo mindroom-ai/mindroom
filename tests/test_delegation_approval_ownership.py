@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
+from mindroom.approval.placement import approval_tool_digest
 from mindroom.approval.response import identify_approval_tools, plan_approval_calls
 from mindroom.budgets.run_budget import RunCostBudget, run_cost_budget_scope
 from mindroom.config.agent import AgentConfig
@@ -24,6 +25,7 @@ from mindroom.llm.runs import RunRecord, ToolExecution
 from mindroom.response_turn import CompletedApprovalRun, PausedAnswer, PausedAttempt
 from mindroom.script_runs import manager
 from mindroom.session_storage.agent_storage import create_session_storage
+from mindroom.tool_system.worker_routing import pinned_worker_kind, pinned_worker_state_scope_key, resolve_worker_key
 from mindroom.workflow_runs.models import WorkflowRunState
 from tests import delegation_helpers
 from tests.approval_continuation_helpers import approval_continuation, decided_calls
@@ -142,6 +144,9 @@ async def test_approved_delegated_shell_reaches_the_childs_named_worker(
             thread_id=identity.thread_id,
         )
         [call] = plan.calls
+        assert (call.invoking_agent, call.toolkit_name, call.tool_name) == ("child", "shell", "run_shell_command")
+        assert (call.human_approval_required, call.decision) == (True, None)
+        assert call.arguments_digest == approval_tool_digest(call.tool_name, args, paths)
         result = await resume(
             approval_executor(config, paths),
             paused,
@@ -154,10 +159,25 @@ async def test_approved_delegated_shell_reaches_the_childs_named_worker(
         )
 
     assert isinstance(result, CompletedApprovalRun)
-    assert len(posts) == 1, child.requests[-1].messages[-1].content
+    child_result = child.requests[-1].messages[-1].content
+    assert len(posts) == 1, child_result
+    assert "[worker: child-build, started]" in str(child_result)
     [worker] = backend.specs
     assert (worker.sandbox is not None) == scratch
-    assert posts[0][1]["worker_key"] == worker.worker_key
+    child_scope = resolve_worker_key("user_agent", identity, agent_name="child")
+    assert worker.state_scope_worker_key == pinned_worker_state_scope_key(worker.worker_key) == child_scope
+    assert pinned_worker_kind(worker.worker_key) == "named"
+    [(_, request)] = posts
+    if scratch:
+        assert request["worker_key"] == "opaque-runner-1" != worker.worker_key
+        assert request["kwargs"]["worker"] == "scratch"
+        assert request["execution_identity"] is request["routing_agent_name"] is request["config_snapshot"] is None
+        assert (request["base_dir"], request["private_agent_names"]) == (None, [])
+    else:
+        assert request["worker_key"] == worker.worker_key
+        assert request["kwargs"]["worker"] == "child-build"
+        assert request["routing_agent_name"] == "child"
+        assert request["execution_identity"]["requester_id"] == identity.requester_id
     assert await _retired(backend) == [worker.worker_key]
 
 

@@ -698,6 +698,21 @@ def test_dedicated_sandbox_runner_keeps_its_pins_out_of_shell_commands(
             assert (mismatch["ok"], mismatch["failure_kind"]) == (False, "tool")
             assert "is pinned to" in mismatch["error"]
 
+            # A scratch request carries the pin but needs no conversation or agent to use its own workspace.
+            frames = _post_execute(
+                client,
+                worker_key=worker_key,
+                worker_scope=None,
+                routing_agent_name=None,
+                execution_identity=None,
+                args=["printf scratch-file > scratch-test && cat scratch-test"],
+                sandbox=True,
+                stream_io=stream_io,
+            )
+            assert frames[-1]["ok"] is True, frames[-1]
+            output = _streamed_stdout(frames) if stream_io else frames[-1]["result"]
+            assert output == "scratch-file"
+
             refused = _post_execute(
                 client,
                 worker_key=worker_key,

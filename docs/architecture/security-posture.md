@@ -72,6 +72,9 @@ It uses a per-requester-and-agent scratch key without changing the agent's norma
 Dispatch requires a live tool grant at admission and again after worker startup.
 An exact approval for that auxiliary lane is distinct from one for exclusive Kubernetes scratch, and auxiliary runner authentication is separate from Docker's.
 Scratch launches have no primary state or credential mirror and never take a workspace mount, shared files, attachments, Agent Keys, CLI grants, or a local output path.
+Both scratch modes expose opaque worker identities for resource naming, runner admission, and expiry, while authorization and the true requester, agent, and worker scope stay on the primary.
+Cluster metadata can correlate activity for an opaque worker and named-worker scope without containing the underlying identities.
+Runner diagnostics do not persist command content in Kubernetes annotations or container logs, and scratch files go to memory-backed volumes; see [Off-cluster scratch workers](../deployment/kubernetes.md#off-cluster-scratch-workers) for operator limits.
 The Kubernetes machine identity provisions workers but never authenticates runner requests; each runner has its own token and is reached over private certificate-verified HTTPS without redirects.
 The cluster operator owns admission, namespace and network isolation, and independent expiry, including resources left by a failed launch.
 

@@ -13536,7 +13536,7 @@ visibility = [
 [[interfaces]]
 from = ["mindroom.tool_system.worker_routing"]
 expose = ["named_worker_key", "pinned_worker_state_scope_key"]
-visibility = ["mindroom.workers.named"]
+visibility = ["mindroom.workers.named", "mindroom.workers.backends.kubernetes"]
 
 [[interfaces]]
 expose = [

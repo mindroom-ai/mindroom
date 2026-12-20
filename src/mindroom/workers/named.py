@@ -687,23 +687,26 @@ def ensure_named_worker(
             starting = frozenset(_starting)
             already_admitted = worker_key in call._fleet.workers
         existing = worker_key in starting or (already_admitted and backend.has_named_worker(worker_key))
-        counted = None if existing else backend.named_worker_keys() | starting
-        if counted is not None and worker_key not in counted:
-            mine = sum(pinned_worker_state_scope_key(key) == normal_worker_key for key in counted)
-            if mine >= call.agent_limit:
-                msg = (
-                    f"Cannot start worker '{call.name}': this agent already has {mine} of the {call.agent_limit} "
-                    "named workers it may have for you. Run the command in a worker this reply started, or wait: "
-                    "a named worker no command runs in is removed after a few minutes."
-                )
-                raise NamedWorkerError(msg)
-            if len(counted) >= backend.named_workers_max:
-                msg = (
-                    f"Cannot start worker '{call.name}': this deployment already has its limit of "
-                    f"{backend.named_workers_max} named workers. Run the command in a worker this reply started, "
-                    "or try again later."
-                )
-                raise NamedWorkerError(msg)
+        if not existing:
+            inventory_key = backend.named_worker_inventory_key(worker_key)
+            counted = backend.named_worker_keys() | {backend.named_worker_inventory_key(key) for key in starting}
+            if inventory_key not in counted:
+                inventory_scope = pinned_worker_state_scope_key(inventory_key)
+                mine = sum(pinned_worker_state_scope_key(key) == inventory_scope for key in counted)
+                if mine >= call.agent_limit:
+                    msg = (
+                        f"Cannot start worker '{call.name}': this agent already has {mine} of the {call.agent_limit} "
+                        "named workers it may have for you. Run the command in a worker this reply started, or wait: "
+                        "a named worker no command runs in is removed after a few minutes."
+                    )
+                    raise NamedWorkerError(msg)
+                if len(counted) >= backend.named_workers_max:
+                    msg = (
+                        f"Cannot start worker '{call.name}': this deployment already has its limit of "
+                        f"{backend.named_workers_max} named workers. Run the command in a worker this reply started, "
+                        "or try again later."
+                    )
+                    raise NamedWorkerError(msg)
         with _lock:
             resource_profile, sandbox = call._fleet.admit(call, worker_key)
             spec = replace(
