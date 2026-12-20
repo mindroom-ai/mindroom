@@ -231,14 +231,27 @@ def without_event_nonce(event_or_content: Mapping[str, Any]) -> dict[str, Any]:
     Matrix event JSON may contain an edit, earlier content, or bundled events in nested objects and lists.
     Never mutate the original: the live proof still needs the nonce on the decrypted wire event.
     """
-    return {
-        key: _without_nested_event_nonce(value) for key, value in event_or_content.items() if key != EVENT_NONCE_KEY
-    }
+    sanitized = dict(event_or_content)
+    pending: list[dict[str, Any] | list[Any]] = [sanitized]
+    copies: dict[int, dict[str, Any] | list[Any]] = {id(event_or_content): sanitized}
 
+    def copy_child(child: dict[str, Any] | list[Any]) -> dict[str, Any] | list[Any]:
+        if (copied := copies.get(id(child))) is None:
+            copied = child.copy()
+            copies[id(child)] = copied
+            pending.append(copied)
+        return copied
 
-def _without_nested_event_nonce(value: object) -> object:
-    if isinstance(value, dict):
-        return without_event_nonce(value)
-    if isinstance(value, list):
-        return [_without_nested_event_nonce(item) for item in value]
-    return value
+    # Walk each container once; scalar values need no copying or stack entries.
+    while pending:
+        current = pending.pop()
+        if isinstance(current, dict):
+            current.pop(EVENT_NONCE_KEY, None)
+            for key, value in current.items():
+                if isinstance(value, (dict, list)):
+                    current[key] = copy_child(value)
+        else:
+            for index, value in enumerate(current):
+                if isinstance(value, (dict, list)):
+                    current[index] = copy_child(value)
+    return sanitized

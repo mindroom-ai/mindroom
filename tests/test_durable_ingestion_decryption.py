@@ -158,6 +158,40 @@ async def _assert_visible_history_omits_nonce(principal: PrincipalStore, clear: 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("has_nonce", [False, True], ids=["ordinary", "private-nonce"])
+async def test_deep_event_json_is_acknowledged_without_retaining_nonce(
+    journal_store: EventJournalStore,
+    *,
+    has_nonce: bool,
+) -> None:
+    """Valid nested event JSON must not strand a durable batch before acknowledgement."""
+    stream = uuid4()
+    principal = await principal_for(journal_store, stream)
+    record = _decrypted(_ciphertext(nio.TimelineEventProvenance.LIVE))
+    assert record.clear is not None
+    expected: object = {"kept": True}
+    nested: object = {"kept": True, EVENT_NONCE_KEY: "A" * 43} if has_nonce else expected
+    for _ in range(370):
+        expected = {"data": [expected]}
+        nested = {"data": [nested]}
+    clear = {**record.clear, "content": {**record.clear["content"], "org.example.metadata": nested}}
+    wire = json.dumps(clear)
+    record = replace(record, clear=json.loads(wire))
+    batch = SyncBatch(stream, 1, (record,))
+    session = Session(batch)
+
+    await _consume_one_ingestion_batch(session, principal, account_id=ACCOUNT)
+
+    assert session.acked == [batch]
+    assert json.dumps(record.clear) == wire
+    stored = await principal.load_event("$cipher")
+    assert stored is not None
+    stored_content = stored.source["content"]
+    assert isinstance(stored_content, dict)
+    assert json.dumps(stored_content["org.example.metadata"]) == json.dumps(expected)
+
+
+@pytest.mark.asyncio
 async def test_decrypted_hydration_does_not_project_revision_nonces(journal_store: EventJournalStore) -> None:
     """Cold history may install the edit before its original without retaining any proof material."""
     principal = journal_store.principal(ACCOUNT)
