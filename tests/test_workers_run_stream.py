@@ -126,7 +126,7 @@ class _Stack:
             "operation": "tools.call",
             "call_id": str(uuid4()),
             "toolkit": "shell",
-            "function": "run_shell_command",
+            "function": "run_worker_command",
             "arguments": {"args": ["bash", "-c", command], "worker": "w", "kill_after": 600},
             **operation,
         }
@@ -158,21 +158,23 @@ async def _stack(tmp_path: Path, mode: str = "forkserver") -> AsyncIterator[_Sta
     assert function is not None
     entered, release = asyncio.Event(), asyncio.Event()
 
-    async def run_shell_command(
+    async def run_shell_command(args: str) -> str:
+        assert args == "outer"
+        entered.set()
+        await release.wait()
+        return "outer done"
+
+    async def run_worker_command(
+        worker: str,
         args: list[str] | str,
         tail: int = 100,
         kill_after: int | None = None,
-        worker: str | None = None,
     ) -> str:
-        """Run a command in the runner; a named worker needs Kubernetes, so the shared runner stands in for it."""
-        del worker
-        if args == "outer":
-            entered.set()
-            await release.wait()
-            return "outer done"
+        """A shared test runner stands in for Kubernetes after primary dispatch."""
+        assert worker == "w"
         return await function.entrypoint(args, tail=tail, kill_after=kill_after)
 
-    owner, token = await _make_owner(tmp_path, run_shell_command)
+    owner, token = await _make_owner(tmp_path, run_shell_command, worker_function=run_worker_command)
     registry = TurnToolRegistry()
     registry.register(owner)
     app = FastAPI()

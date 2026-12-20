@@ -86,6 +86,7 @@ from mindroom.tool_system.runtime_context import (
 from mindroom.tool_system.tool_access import ToolKey, UnknownToolError, search_tool_metadata, tool_definition
 from mindroom.tool_system.tool_function import ToolOutcome, ToolValue, tool_outcome
 from mindroom.tool_system.worker_proxy_client import to_json_compatible
+from mindroom.workers.named import named_workers_refusal
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping
@@ -212,7 +213,7 @@ def _structured_outcome(event: AgentToolCallStep, metadata: dict[str, object]) -
     assert result is not None
     code = metadata.get("exit_code")
     shell_exit = (
-        event.key == ToolKey("shell", SHELL_FUNCTION)
+        event.key in {ToolKey("shell", SHELL_FUNCTION), ToolKey("shell", "run_worker_command")}
         and type(code) is int
         and (result.succeeded or not event.counts_as_tool_failure)
     )
@@ -1291,7 +1292,7 @@ class LiveTurnTools(TurnToolBridge):
                         arguments,
                         parent=call.receipt.parent_bash_call_id,
                         shell_leaf=partial(self._invoke_shell, binding, window=window)
-                        if key == ToolKey("shell", SHELL_FUNCTION)
+                        if key in {ToolKey("shell", SHELL_FUNCTION), ToolKey("shell", "run_worker_command")}
                         else None,
                         authorize=authorize,
                     )
@@ -1317,6 +1318,14 @@ class LiveTurnTools(TurnToolBridge):
             result = str(exc)
         except (UnknownToolError, CliCatalogReloadedError) as exc:
             result = str(exc)
+            if key == ToolKey("shell", "run_worker_command") and isinstance(exc, UnknownToolError):
+                context = self.catalog.runtime_context
+                if context is not None:
+                    result = (
+                        named_workers_refusal(context.agent_name, context.current_config, context.runtime_paths)
+                        or result
+                    )
+                refused = True
         except (ValueError, PermissionError):
             result = "Tool is unavailable or arguments are invalid"
         except asyncio.CancelledError:

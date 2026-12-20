@@ -142,7 +142,9 @@ type _ToolApprovalGate = Callable[[BackgroundScriptToolOrigin, str, dict[str, An
 logger = get_logger(__name__)
 # The shell command call, by toolkit and function: the one call a temporary secret is a variable of, and the call whose
 # command gets the egress broker's env when it runs in the primary.
-_SHELL_COMMANDS = {("shell", "run_shell_command"), ("shell", "run_unsandboxed_shell_command")}
+_SHELL_COMMANDS = {
+    ("shell", name) for name in ("run_shell_command", "run_unsandboxed_shell_command", "run_worker_command")
+}
 
 
 @dataclass(slots=True)

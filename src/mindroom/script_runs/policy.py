@@ -99,6 +99,7 @@ def resolve_current_script_tool(
     *,
     run_kind: RunKind = "script",
     rejected_toolkit_cleanup: Callable[[Toolkit], None] | None = None,
+    placed_shell: bool = False,
 ) -> CurrentScriptTool | None:
     """Build one requested live toolkit only when its granted function remains visible, adapting that function alone."""
     config = context.current_config
@@ -118,7 +119,14 @@ def resolve_current_script_tool(
         key=tool_entry.authored_name or tool_entry.name,
         registered=tool_entry.name,
     )
-    if function is None or not _grantable(context, function):
+    if placed_shell and function is not None and _grantable(context, function):
+        function = toolkit_function(
+            toolkit,
+            "run_worker_command",
+            key=tool_entry.authored_name or tool_entry.name,
+            registered=tool_entry.name,
+        )
+    if function is None or not _grantable(context, function, placed_shell=placed_shell):
         if rejected_toolkit_cleanup is not None:
             rejected_toolkit_cleanup(toolkit)
         return None
@@ -140,6 +148,7 @@ def resolve_workflow_function_key(
         if (
             agent_tools.config.is_tool_preset(toolkit)
             or (toolkit == "delegate" and name != RUN_SUBAGENT)
+            or (toolkit, name) == ("shell", "run_worker_command")
             or (persona_tools is not None and not persona_allows(persona_tools, toolkit, name))
             or (not room_tools and not offered_without_room(toolkit, name))
         ):
@@ -254,7 +263,7 @@ def _visible_function_names(
     return tuple(function.name for function in functions if _grantable(context, function))
 
 
-def _grantable(context: ToolExecutionContext, function: ToolFunction) -> bool:
+def _grantable(context: ToolExecutionContext, function: ToolFunction, *, placed_shell: bool = False) -> bool:
     """Whether the run's filter keeps the function and its call can answer a script instead of the run."""
     run_filter = context.tool_function_filter
     return (
@@ -262,6 +271,7 @@ def _grantable(context: ToolExecutionContext, function: ToolFunction) -> bool:
             turn_keeps_room_tools(context.execution_identity)
             or offered_without_room(function.registered_toolkit or "", function.name)
         )
+        and (placed_shell or (function.registered_toolkit, function.name) != ("shell", "run_worker_command"))
         and not (function.requires_native_run or function.direct_only)
         and not (function.controls_run or function.require_explicit_approval or function.reviews_in_job)
         and (run_filter is None or run_filter(function))

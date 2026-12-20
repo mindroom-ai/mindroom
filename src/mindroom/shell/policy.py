@@ -108,7 +108,11 @@ def shell_job_wait_seconds(registered_toolkit: str | None, function_name: str) -
     The reply waits as long as a command outside a job may run, then the command continues as a job, so a command
     that runs longer than the model expected never holds the conversation longer than one outside a job would.
     """
-    if (registered_toolkit, function_name) in {("shell", SHELL_FUNCTION), ("desktop", _DESKTOP_SHELL_FUNCTION)}:
+    if (registered_toolkit, function_name) in {
+        ("shell", SHELL_FUNCTION),
+        ("shell", "run_worker_command"),
+        ("desktop", _DESKTOP_SHELL_FUNCTION),
+    }:
         return float(_DEFAULT_RUN_TIMEOUT_SECONDS)
     return None
 

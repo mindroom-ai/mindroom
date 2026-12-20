@@ -345,6 +345,7 @@ def get_tool_by_name(
                 sandbox_required=sandbox_required,
                 expected_sandbox=worker_sandbox,
                 honor_primary_placement=tool_name != "shell" or hybrid_shell,
+                allow_worker_file_output=routed or init_kwargs.get("local_sandbox") != "read_only",
             )
             if routed or hybrid_shell
             else None,

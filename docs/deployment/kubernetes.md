@@ -276,6 +276,11 @@ workers:
 
 #### Worker settings
 
+`MINDROOM_KUBERNETES_WORKER_ENVIRONMENTS_JSON` is a primary-only JSON object, empty by default, mapping lowercase aliases to `{"image": "repository@sha256:…", "description": "Public software description"}`.
+Use an image that runs the deployment's compatible MindRoom runner, pinned by digest, with the extra software already installed.
+A selected image runs only in empty isolated named workers, without the agent's workspace mounts or credentials.
+Default workers and named workers without a selected environment use the normal worker image.
+
 The runtime chart sets these environment variables from its values; set them directly when deploying the backend without Helm.
 Further options, such as extra labels, annotations, volumes, containers, and the seccomp profile, are in `cluster/k8s/runtime/values.yaml` and `src/mindroom/workers/backends/kubernetes_config.py`.
 
@@ -461,7 +466,7 @@ The agent needs `defaults.allow_shell_without_worker: true`, explicit `worker_to
 This lane is only for top-level interactive Matrix replies to messages directly written by one verified human Matrix account.
 A bridge alias must still resolve to the same human requester when the command is dispatched.
 Ordinary responder access does not make routed handoffs, bots, automated relays, or batches from different Matrix accounts eligible for scratch, even when the accounts share a requester.
-In an eligible reply, explicitly name a [shell worker](../tools/execution-and-coding.md#named-workers) to use empty Kubernetes scratch for that reply; omitting `worker` or passing null keeps the ordinary local shell.
+In an eligible reply, use [`run_worker_command`](../tools/execution-and-coding.md#named-workers) to run in empty Kubernetes scratch; ordinary `run_shell_command` stays local.
 This opt-in does not give subagents, workflows, scripts, or detached calls a scratch route, and a failed remote call never falls back to local execution or Docker.
 
 ## Backup and Restore

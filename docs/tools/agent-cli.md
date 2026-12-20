@@ -159,7 +159,9 @@ See [Code Mode](code-mode.md) for invocation forms, examples, the Python SDK, an
 ## Run commands in named workers
 
 `workers run` runs one command in a [named worker](execution-and-coding.md#named-workers) of the current reply, so one shell script can spread work over several workers.
-It is the agent's own `run_shell_command` call with `worker` set, under the same approval rules and limits as every other CLI call, and it is available only where the agent is offered `worker`.
+It calls the agent's `run_worker_command` with the same eligibility and approval rules.
+Use `workers list-environments` to see the available software aliases and `workers run NAME --environment ALIAS -- COMMAND` to choose one.
+Repeat `--input PATH` or `--output PATH` for [explicit workspace files](execution-and-coding.md#named-workers); those files travel separately from stdin, stdout, and stderr.
 
 ```bash
 mindroom-agent workers run NAME [--resource-profile small|standard|large] [--sandbox] [--mount-dir DIR] [--mount-read-only] [--timeout SECONDS] [--tail LINES] -- COMMAND [ARG...]

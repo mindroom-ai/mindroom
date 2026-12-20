@@ -22,6 +22,7 @@ from mindroom.approval.execution import (
     _continuation_turn_context,
     _stream_continuation_turn,
 )
+from mindroom.approval.placement import approval_tool_digest
 from mindroom.approval.receipt_readers import approval_receipt_context
 from mindroom.approval.response import continuation_target
 from mindroom.approval.tool_owners import required_approval_tool_names
@@ -279,7 +280,7 @@ async def test_a_named_shell_call_gets_a_worker_after_approval_pauses_its_reply(
     monkeypatch.setattr("mindroom.history.run_checkpoint.has_folded_wake", has_folded_wake)
     identity = _identity("named-worker-approval")
     args = {"args": ["printf", "approved"], "worker": "build"}
-    model = _CheckedModel([_call("run_shell_command", "approved", **args), answer("Done.")])
+    model = _CheckedModel([_deferred_call("approved", "run_worker_command", **args), answer("Done.")])
     monkeypatch.setattr("mindroom.providers.registry.build_model_provider", lambda *_args, **_kw: model)
     backend = _FakeBackend()
     posts = _route_through(monkeypatch, backend)
@@ -303,7 +304,7 @@ async def test_a_named_shell_call_gets_a_worker_after_approval_pauses_its_reply(
         turn_id="named-approval-turn",
     )
     assert context is not None
-    context = replace(context, config=config, config_provider=None, runtime_paths=paths)
+    context = replace(context, config=config, config_provider=lambda: config, runtime_paths=paths)
     with idle_worker_cleanup_owner():
         with tool_runtime_context(context):
             paused = await _paused_turn(config, paths, identity, "Run the named command.")
@@ -319,12 +320,12 @@ async def test_a_named_shell_call_gets_a_worker_after_approval_pauses_its_reply(
             calls=(
                 ApprovalCall(
                     "approved",
-                    "run_shell_command",
+                    "run_worker_command",
                     "general",
                     2**62,
                     decision=ApprovalDecision.APPROVED,
                     toolkit_name="shell",
-                    arguments_digest=approval_arguments_digest(args),
+                    arguments_digest=approval_tool_digest("run_worker_command", args, paths),
                 ),
             ),
         )
@@ -343,7 +344,7 @@ async def test_a_named_shell_call_gets_a_worker_after_approval_pauses_its_reply(
     [spec] = backend.specs
     [(_, request)] = posts
     assert request["worker_key"] == spec.worker_key
-    assert request["kwargs"]["worker"] == "build"
+    assert "worker" not in request["kwargs"]
     assert await _retired(backend) == [spec.worker_key]
 
 

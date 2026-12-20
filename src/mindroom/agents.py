@@ -1525,8 +1525,36 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
             )
             return None
 
+    implicit_shell_deferral: ToolDeferral | None = None
     for tool_name, tool_entry in resolved_tool_configs.items():
         if (entry := try_build_entry(tool_entry)) is not None:
+            if (
+                wire_deferred_tools
+                and not minimal_mode
+                and tool_name == "shell"
+                and entry.adapted.model_visible
+                and entry.deferral is None
+            ):
+                worker = _keep_functions(entry.adapted, lambda fn: fn.name == "run_worker_command")
+                if worker.functions:
+                    ordinary = _keep_functions(entry.adapted, lambda fn: fn.name != "run_worker_command")
+                    if ordinary.functions:
+                        entries.append(replace(entry, adapted=ordinary))
+                        # Both entries share the same toolkit connection and registered identity.
+                        worker = replace(worker, connect=None, instructions=None)
+                    implicit_shell_deferral, worker = defer_entry(entry.adapted.name, worker)
+                    entry = replace(entry, adapted=worker, deferral=implicit_shell_deferral)
+                    if (
+                        dynamic_tools_entry is None
+                        and portable_deferred_tools
+                        and "dynamic_tools" not in disabled_tool_names | agent_tools.facts.disabled
+                        and agent_tools.tools.available("dynamic_tools")
+                    ):
+                        dynamic_tools_entry = EffectiveToolConfig(
+                            name="dynamic_tools",
+                            tool_config_overrides={},
+                            authored_order=len(resolved_tool_configs),
+                        )
             entries.append(entry)
             if auto_injected_skill_manage and tool_name == "skill_manage":
                 auto_skill_manage_toolkit = entry.toolkit
@@ -1686,6 +1714,12 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
             )
             for entry in offered
         )
+        if portable_deferred_tools and not can_use_portable_search and implicit_shell_deferral is not None:
+            # The ordinary shell was eager, so keep its worker command reachable if search is disabled or filtered.
+            offered = tuple(
+                replace(entry, deferral=None) if entry.deferral is implicit_shell_deferral else entry
+                for entry in offered
+            )
         if not portable_deferred_tools or can_use_portable_search:
             deferred_offered: list[_ToolkitEntry] = []
             for entry in offered:
@@ -1814,7 +1848,7 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
         if sandboxed
         else (
             any(
-                function.registered_toolkit == "shell" and "worker" in function.parameters.get("properties", {})
+                (function.registered_toolkit, function.name) == ("shell", "run_worker_command")
                 for entry in offered
                 for function in entry.adapted.functions
             )
@@ -2770,7 +2804,7 @@ def create_agent(
                 else None
             ),
             runtime_context=_get_mind_runtime_context(agent_name, config, runtime_paths),
-            # Minimal Bash has no `worker` argument, so its prompt names the CLI command where the shell offers one.
+            # Minimal Bash stays ordinary; its prompt names the explicit worker CLI when available.
             named_worker_mode=(
                 "scratch"
                 if scratch_workers_enabled(runtime_paths) or auxiliary_scratch_selected(runtime_paths)

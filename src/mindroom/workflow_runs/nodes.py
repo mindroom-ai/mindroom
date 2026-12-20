@@ -162,6 +162,7 @@ _CHANGED_CANDIDATE_CALL = "Candidate changed original call n{seq}."
 _DELEGATE_RUN = ScriptToolGrant("delegate", RUN_SUBAGENT)
 _SHELL_COMMAND = ScriptToolGrant("shell", "run_shell_command")
 _SHELL_WORKER_KEYS = ("worker", "resource_profile", "sandbox", "mount_dir", "mount_read_only")
+_UNSUPPORTED_WORKFLOW_SHELL_KEYS = frozenset({"environment", "inputs", "outputs"})
 
 
 class SavedSourceMissingError(LookupError):
@@ -816,7 +817,9 @@ async def _reuse_saved(  # noqa: C901, PLR0912 - shared adoption and reattachmen
 
 
 def _has_shell_worker_options(arguments: Mapping[str, object]) -> bool:
-    return any(arguments.get(key) is not None for key in _SHELL_WORKER_KEYS)
+    return bool(_UNSUPPORTED_WORKFLOW_SHELL_KEYS.intersection(arguments)) or any(
+        arguments.get(key) is not None for key in _SHELL_WORKER_KEYS
+    )
 
 
 def _verify_locked_worker(
@@ -863,6 +866,9 @@ def _prepare_shell_worker(
 ) -> _ShellExecutionPlan:
     """Validate and optionally lock one workflow shell call's worker/sandbox plan before broker dispatch."""
     read_shell_service(arguments, allow=False)
+    if _UNSUPPORTED_WORKFLOW_SHELL_KEYS.intersection(arguments):
+        msg = "Workflow shell does not accept environments or file transfers."
+        raise NamedWorkerError(msg)
     worker, resource_profile = arguments.get("worker"), arguments.get("resource_profile")
     runtime_paths, config = context.runtime_paths, context.current_config
     sandbox_config, sandbox_specified = parse_named_worker_sandbox(
@@ -1456,6 +1462,7 @@ async def _broker_outcome(
         waits=partial(node_waits, engine, node, epoch, gate_only=gate_only),
         gate_only=gate_only,
         bare=bare or (node.kind == "tool" and "toolkit" not in node.request),
+        placed_shell=shell_plan is not None and shell_plan.owner_id is not None,
     )
 
     async def _run() -> _BrokerOutcome:

@@ -10743,7 +10743,9 @@ See [Code Mode](https://docs.mindroom.chat/tools/code-mode/) for invocation form
 ## Run commands in named workers
 
 `workers run` runs one command in a [named worker](https://docs.mindroom.chat/tools/execution-and-coding/#named-workers) of the current reply, so one shell script can spread work over several workers.
-It is the agent's own `run_shell_command` call with `worker` set, under the same approval rules and limits as every other CLI call, and it is available only where the agent is offered `worker`.
+It calls the agent's `run_worker_command` with the same eligibility and approval rules.
+Use `workers list-environments` to see the available software aliases and `workers run NAME --environment ALIAS -- COMMAND` to choose one.
+Repeat `--input PATH` or `--output PATH` for [explicit workspace files](https://docs.mindroom.chat/tools/execution-and-coding/#named-workers); those files travel separately from stdin, stdout, and stderr.
 
 ```bash
 mindroom-agent workers run NAME [--resource-profile small|standard|large] [--sandbox] [--mount-dir DIR] [--mount-read-only] [--timeout SECONDS] [--tail LINES] -- COMMAND [ARG...]
@@ -12039,7 +12041,7 @@ Changing `MINDROOM_WORKER_COMPUTER_ENABLED` replaces existing workers; worker fi
 
 ### Preview a local web app
 
-Start the server with managed `run_shell_command` and `service=True` in the default worker (omit `worker`), so it shares the Computer browser's network.
+Start the server with managed `run_shell_command` and `service=True` in the default worker, so it shares the Computer browser's network.
 Run the server in the foreground of the managed call, without `nohup` or `&`.
 Bind it to `127.0.0.1` and open its URL, for example `http://localhost:5173`, with the browser tool.
 The job handle means MindRoom accepted the job, not that the server is ready.
@@ -13225,7 +13227,7 @@ Minimal systemd setup for a MindRoom system service running as `<user>` (uid `<u
 
 ### Named workers
 
-In [off-cluster scratch mode](https://docs.mindroom.chat/deployment/kubernetes/#off-cluster-scratch-workers) or with [scratch shells beside Docker](https://docs.mindroom.chat/deployment/kubernetes/#explicit-scratch-shells-beside-a-docker-primary), an already trusted local shell keeps `run_shell_command(args="pwd")` on the primary, while `run_shell_command(worker="build", resource_profile="large", args="echo abc > mark")` starts an empty remote workspace that `run_shell_command(worker="build", args="cat mark")` can reuse in the same reply.
+In [off-cluster scratch mode](https://docs.mindroom.chat/deployment/kubernetes/#off-cluster-scratch-workers) or with [scratch shells beside Docker](https://docs.mindroom.chat/deployment/kubernetes/#explicit-scratch-shells-beside-a-docker-primary), an already trusted local shell keeps `run_shell_command(args="pwd")` on the primary, while `run_worker_command(worker="build", resource_profile="large", args="echo abc > mark")` starts an empty remote workspace that `run_worker_command(worker="build", args="cat mark")` can reuse in the same reply.
 The remote call cannot mount a workspace, opt out of sandboxing, or save output to a local path.
 A remote failure does not run the command locally.
 In this mode, use `service=True` only for local commands; a named scratch call can still use `background_after` to run as a work job.
@@ -13234,7 +13236,7 @@ Routed handoffs and batches from multiple alias accounts may still get ordinary 
 If an edit regenerates a reply using more than one still-visible message, that reply cannot use auxiliary scratch because the edit establishes authorship for only one message.
 
 On the Kubernetes worker backend, an agent's shell commands can run in extra workers that the agent names, so one reply runs several isolated environments side by side, such as end-to-end test stacks that listen on the same ports, or the shards of a test suite or a build.
-Set [`named_workers`](https://docs.mindroom.chat/configuration/agents/#configuration-options) on the agent to the most named workers it may have at once for one requester; use `worker` and optionally `resource_profile` in `run_shell_command` to select one.
+Set [`named_workers`](https://docs.mindroom.chat/configuration/agents/#configuration-options) on the agent to the most named workers it may have at once for one requester; use `run_worker_command` with a name and optionally a `resource_profile` to select one.
 Workspace-backed primary Kubernetes also offers `sandbox`, `mount_dir`, and `mount_read_only` to control isolation and mounting; scratch calls are always sandboxed and do not accept mount options.
 When Kubernetes is the primary backend, the agent's workers must be per requester and agent: set `worker_scope: user_agent`, or make it a [private agent](https://docs.mindroom.chat/configuration/agents/#private-instances) with `private.per: user_agent`.
 When Kubernetes is the primary backend, the runtime must also enable idle-worker cleanup, as for [dedicated subagent workers](https://docs.mindroom.chat/tools/agent-orchestration/#dedicated-workers).
@@ -13252,14 +13254,19 @@ agents:
 ```
 
 ```python
-run_shell_command("bash e2e/shard.sh 0 2", worker="e2e-0", resource_profile="large", background_after=0)
-run_shell_command("bash e2e/shard.sh 1 2", worker="e2e-1", resource_profile="large", background_after=0)
+run_worker_command("e2e-0", "bash e2e/shard.sh 0 2", resource_profile="large", background_after=0)
+run_worker_command("e2e-1", "bash e2e/shard.sh 1 2", resource_profile="large", background_after=0)
 ```
 
 - `worker` is a name of 1 to 32 lowercase letters, digits, or hyphens that starts with a letter or digit.
   The first call with a name starts a worker, and later calls of the same reply with that name, including its [background jobs](https://docs.mindroom.chat/tools/agent-orchestration/#background-jobs) and its [`mindroom-agent`](https://docs.mindroom.chat/tools/agent-cli/#run-commands-in-named-workers) calls, run in it.
   Another reply's calls with the same name get a worker of their own.
 - `resource_profile` is `small`, `standard`, or `large`, the [background script profiles](https://docs.mindroom.chat/deployment/kubernetes/#worker-settings), and sizes the worker when its name is first used; omitting it gives the worker the normal worker resources.
+- Select an operator-provided software `environment` on the first use of a name, or omit it to inherit the worker's choice (the normal image for a new worker).
+- `inputs` stages named files from the agent workspace before execution, and `outputs` brings back the named files only on successful exit, never replacing an existing file.
+- Paths are literal non-hidden workspace-relative files, not relative to `workdir`; each direction allows up to eight files, 10 MiB per file and 20 MiB total.
+- An environment or explicit files requires an empty isolated worker without mounts; use a new name if an existing worker shares the workspace.
+- If output transfer fails, check the reported files and the command's effects before trying again.
   A later call that asks for another size fails.
   Commands in Kubernetes workers (not Docker workers) get the `sandbox-runner` container's CPU limit in `MINDROOM_WORKER_CPUS` and derived `OMP_NUM_THREADS`, `PYTHON_CPU_COUNT`, and `PYTEST_XDIST_AUTO_NUM_WORKERS` so GNU `nproc` (BusyBox `nproc` ignores `OMP_NUM_THREADS`) and parallel tools match the worker container; `free` still reports the host node, so read `MINDROOM_WORKER_MEMORY_BYTES` or cgroup v2 `/sys/fs/cgroup/memory.max` for the container memory limit.
 - The result starts with `[worker: <name>]`, or `[worker: <name>, started]` on the first call to a Deployment or a start MindRoom recorded.
@@ -20956,6 +20963,12 @@ Runner diagnostics do not persist command content in Kubernetes annotations or c
 The Kubernetes machine identity provisions workers but never authenticates runner requests; each runner has its own token and is reached over private certificate-verified HTTPS without redirects.
 The cluster operator owns admission, namespace and network isolation, and independent expiry, including resources left by a failed launch.
 
+`run_worker_command` is separately authorized from everyday `run_shell_command`; stale placement arguments never change an ordinary shell's route.
+The optional operator-defined runner image is digest-pinned and runs in empty isolated scratch without workspace mounts, shared files, credentials or CLI grants.
+For explicit transfers, the primary reads only named regular files in the requester's authorized agent workspace, including its private instance, and never follows links.
+The primary validates the entire returned file set and rechecks the live grant before publishing any output; it creates each file atomically without replacing an existing entry.
+Transfers carry at most eight files, at most 10 MiB each and 20 MiB total per direction, on the authenticated worker connection, not through tool history or command streams.
+
 ### Config and state kept out of workers
 
 Runners and dedicated workers never receive the primary's config file, its directory, its `.env`, a ConfigMap holding it, or the credential encryption key.
@@ -27830,6 +27843,11 @@ workers:
 
 #### Worker settings
 
+`MINDROOM_KUBERNETES_WORKER_ENVIRONMENTS_JSON` is a primary-only JSON object, empty by default, mapping lowercase aliases to `{"image": "repository@sha256:…", "description": "Public software description"}`.
+Use an image that runs the deployment's compatible MindRoom runner, pinned by digest, with the extra software already installed.
+A selected image runs only in empty isolated named workers, without the agent's workspace mounts or credentials.
+Default workers and named workers without a selected environment use the normal worker image.
+
 The runtime chart sets these environment variables from its values; set them directly when deploying the backend without Helm.
 Further options, such as extra labels, annotations, volumes, containers, and the seccomp profile, are in `cluster/k8s/runtime/values.yaml` and `src/mindroom/workers/backends/kubernetes_config.py`.
 
@@ -28015,7 +28033,7 @@ The agent needs `defaults.allow_shell_without_worker: true`, explicit `worker_to
 This lane is only for top-level interactive Matrix replies to messages directly written by one verified human Matrix account.
 A bridge alias must still resolve to the same human requester when the command is dispatched.
 Ordinary responder access does not make routed handoffs, bots, automated relays, or batches from different Matrix accounts eligible for scratch, even when the accounts share a requester.
-In an eligible reply, explicitly name a [shell worker](https://docs.mindroom.chat/tools/execution-and-coding/#named-workers) to use empty Kubernetes scratch for that reply; omitting `worker` or passing null keeps the ordinary local shell.
+In an eligible reply, use [`run_worker_command`](https://docs.mindroom.chat/tools/execution-and-coding/#named-workers) to run in empty Kubernetes scratch; ordinary `run_shell_command` stays local.
 This opt-in does not give subagents, workflows, scripts, or detached calls a scratch route, and a failed remote call never falls back to local execution or Docker.
 
 ## Backup and Restore

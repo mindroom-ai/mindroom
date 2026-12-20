@@ -98,6 +98,7 @@ from mindroom.workers.backends.kubernetes_resources import (
 from mindroom.workers.in_flight import worker_call_in_flight
 from mindroom.workers.models import (
     LABEL_WORKER_SANDBOX,
+    WorkerEnvironment,
     WorkerHandle,
     WorkerLaunchConfig,
     WorkerReadyProgress,
@@ -1385,6 +1386,28 @@ def test_kubernetes_worker_omits_runtime_class_when_unset(tmp_path: Path) -> Non
     backend.ensure_worker(_spec(_TEST_SCOPED_WORKER_KEY_A), now=10.0)
 
     assert "runtimeClassName" not in apps_api.created_bodies[0]["spec"]["template"]["spec"]
+
+
+def test_alternate_image_only_changes_the_selected_empty_worker(tmp_path: Path) -> None:
+    """Selecting software never changes the default worker or mounts its workspace in the selected pod."""
+    paths = resolve_primary_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "storage")
+    backend, apps, _ = _backend(runtime_paths=paths)
+    image = "runner/tools@sha256:" + "a" * 64
+    environment = WorkerEnvironment("tools", image, "Extra tools")
+    named_key = named_worker_key(_TEST_SCOPED_WORKER_KEY_A, "a" * 32)
+    with pytest.raises(WorkerBackendError, match="empty isolated scratch"):
+        backend.ensure_worker(WorkerSpec(named_key, environment=environment))
+    backend.ensure_worker(_spec(_TEST_SCOPED_WORKER_KEY_A))
+    alternate = WorkerSpec(named_key, sandbox=WorkerSandboxConfig(), environment=environment)
+    backend.ensure_worker(alternate)
+    default, selected = [body["spec"]["template"]["spec"] for body in apps.created_bodies]
+    assert default["containers"][0]["image"] == backend.config.image
+    assert selected["containers"][0]["image"] == image
+    mounts = selected["containers"][0]["volumeMounts"]
+    assert not any("agents/" in mount.get("subPath", "") for mount in mounts)
+    assert all(mount["readOnly"] for mount in mounts if ".shared_credentials" in mount.get("subPath", ""))
+    backend.ensure_worker(alternate)
+    assert len(apps.created_bodies) == 2
 
 
 def test_kubernetes_worker_pod_uses_image_pull_secrets_only_when_configured(tmp_path: Path) -> None:

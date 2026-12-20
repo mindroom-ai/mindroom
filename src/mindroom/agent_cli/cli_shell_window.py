@@ -59,19 +59,34 @@ def wrap_native_shell_window(toolkits: Sequence[AdaptedToolkit]) -> tuple[Adapte
     ``toolkits`` are a run's, which offer each function name once; only the shell tool's own command is windowed,
     whether the agent lists `shell` or a preset brings it in.
     """
-    for index, toolkit in enumerate(toolkits):
-        if not toolkit.model_visible:
-            continue
-        for position, function in enumerate(toolkit.functions):
-            if function.name != SHELL_FUNCTION:
-                continue
-            # An approved command resumes in a later run without this response's CLI, like a minimal subagent's.
-            if function.registered_toolkit != "shell" or function.gate in CONFIRMATION_GATES:
-                return None
-            functions = list(toolkit.functions)
-            functions[position] = replace(function, entrypoint=_windowed(function.entrypoint))
-            return (*toolkits[:index], replace(toolkit, functions=tuple(functions)), *toolkits[index + 1 :])
-    return None
+    ordinary = next(
+        (
+            function
+            for toolkit in toolkits
+            if toolkit.model_visible
+            for function in toolkit.functions
+            if function.name == SHELL_FUNCTION
+        ),
+        None,
+    )
+    if ordinary is None or ordinary.registered_toolkit != "shell" or ordinary.gate in CONFIRMATION_GATES:
+        return None
+    return tuple(
+        replace(
+            toolkit,
+            functions=tuple(
+                replace(function, entrypoint=_windowed(function.entrypoint))
+                if function.gate not in CONFIRMATION_GATES
+                and (function.registered_toolkit, function.name)
+                in {("shell", SHELL_FUNCTION), ("shell", "run_worker_command")}
+                else function
+                for function in toolkit.functions
+            ),
+        )
+        if any(function.registered_toolkit == "shell" for function in toolkit.functions)
+        else toolkit
+        for toolkit in toolkits
+    )
 
 
 def _windowed(original: Callable[..., Any]) -> Callable[..., Any]:

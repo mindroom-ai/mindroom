@@ -33,7 +33,6 @@ from mindroom.tool_system.worker_routing import (
     shared_storage_root,
     visible_workspace_roots,
 )
-from mindroom.tools.shell import shell_tools as build_shell_tools
 from mindroom.workers import named as named_module
 from mindroom.workers.models import WorkerSandboxConfig
 from mindroom.workers.named import named_worker_owner
@@ -124,7 +123,7 @@ def _k8s_shell_harness(
         if proxy_handler is not None:
             return proxy_handler(req, kwargs["worker_handle"])
         report_tool_metadata(not_started=False, exit_code=0)
-        return f"ran:{req.kwargs.get('args')}@{req.kwargs.get('worker')}"
+        return f"ran:{req.kwargs.get('args')}"
 
     monkeypatch.setattr("mindroom.tool_system.sandbox_proxy.lease_worker_manager", _lease)
     monkeypatch.setattr("mindroom.workers.named.lease_configured_primary_worker_manager", _lease)
@@ -193,7 +192,7 @@ async def test_named_shell_scratch_approval_survives_same_mode_retry(
             await stack.until(lambda: len(stack.resolver.asks) == 2 or requests)
             assert not requests
             gate.set()
-            expected_result = {"output": "ran:check@scratch", "exit_code": 0}
+            expected_result = {"output": "ran:check", "exit_code": 0}
             assert (await stack.settled(retry)).result == expected_result
             assert _persisted_lock(stack.store, stack.run_id, "box") == locked
             [spec] = backend.specs
@@ -205,7 +204,8 @@ async def test_named_shell_scratch_approval_survives_same_mode_retry(
             request, handle = exchange["request"], exchange["handle"]
             assert handle.worker_key == spec.worker_key
             assert request.worker_key == handle.runner_worker_key != spec.worker_key
-            assert (request.sandbox, request.kwargs["worker"]) == (True, "scratch")
+            assert (request.sandbox, request.named_shell) == (True, "named")
+            assert "worker" not in request.kwargs
             assert request.execution_identity is request.routing_agent_name is request.config_snapshot is None
             assert (request.base_dir, request.private_agent_names) == (None, [])
             await stack.finish_attempt(error="replay the completed call")
@@ -374,7 +374,7 @@ async def test_named_worker_reuse_inheritance_pure_output_conflict_and_retiremen
             "tool",
             _shell_call("setup", worker="box", sandbox=True, mount_dir="repo", resource_profile="small"),
         )
-        assert r1 == {"output": "ran:setup@box", "exit_code": 0}
+        assert r1 == {"output": "ran:setup", "exit_code": 0}
         assert not str(r1["output"]).startswith("[worker:")
         assert backend.specs[0].resource_profile == "small"
         assert backend.specs[0].sandbox == WorkerSandboxConfig(mount_dir="repo", mount_read_only=False)
@@ -383,7 +383,7 @@ async def test_named_worker_reuse_inheritance_pure_output_conflict_and_retiremen
 
         # A workdir override on a follow-up does not change the locked mount or worker.
         r2 = await stack.result("@1", "tool", _shell_call("pytest", worker="box", workdir="."))
-        assert r2 == {"output": "ran:pytest@box", "exit_code": 0}
+        assert r2 == {"output": "ran:pytest", "exit_code": 0}
         assert requests[-1]["request"].kwargs["workdir"] == "."
         assert requests[-1]["request"].base_dir == requests[0]["request"].base_dir
         assert backend.specs[-1].worker_key == backend.specs[0].worker_key
@@ -483,7 +483,7 @@ async def test_restart_resume_persisted_worker_lock_order_independence_and_tampe
 
         # Flagless follow-up after restart MUST inherit persisted sandbox + resource_profile (never downgrade!).
         assert await stack.result("@1", "tool", _shell_call("check", worker="box")) == {
-            "output": "ran:check@box",
+            "output": "ran:check",
             "exit_code": 0,
         }
         assert backend2.specs[0].sandbox == WorkerSandboxConfig(mount_dir="repo", mount_read_only=True)
@@ -497,7 +497,7 @@ async def test_restart_resume_persisted_worker_lock_order_independence_and_tampe
             conn.execute("UPDATE workflow_nodes SET seq = 1 WHERE run_id = ? AND key = '@1'", (stack.run_id,))
             conn.execute("UPDATE workflow_nodes SET seq = 2 WHERE run_id = ? AND key = '@0'", (stack.run_id,))
         assert await stack.result("@2", "tool", _shell_call("order", worker="box")) == {
-            "output": "ran:order@box",
+            "output": "ran:order",
             "exit_code": 0,
         }
         assert backend2.specs[-1].sandbox == WorkerSandboxConfig(mount_dir="repo", mount_read_only=True)
@@ -512,8 +512,8 @@ async def test_restart_resume_persisted_worker_lock_order_independence_and_tampe
             ),
         )
         assert par_ok == [
-            {"output": "ran:par-a@box", "exit_code": 0},
-            {"output": "ran:par-b@box", "exit_code": 0},
+            {"output": "ran:par-a", "exit_code": 0},
+            {"output": "ran:par-b", "exit_code": 0},
         ]
         assert all(
             spec.sandbox == WorkerSandboxConfig(mount_dir="repo", mount_read_only=True) for spec in backend2.specs
@@ -622,14 +622,18 @@ async def test_unnamed_sandbox_call_scoped_parallel_isolation_and_immediate_reti
         assert (r_b["exit_code"], str(r_b["output"]).startswith("[worker:")) == (0, False)
         assert len(backend.specs) == 2
         assert backend.specs[0].worker_key != backend.specs[1].worker_key
-        by_cmd = {req["request"].kwargs["args"]: req["request"].kwargs["worker"] for req in requests}
-        assert all(isinstance(w, str) and w.startswith("wf-") and len(w) == 27 for w in by_cmd.values())
-        assert by_cmd["job-a"] != by_cmd["job-b"]
+        assert {req["request"].kwargs["args"] for req in requests} == {"job-a", "job-b"}
+        assert {req["request"].named_shell for req in requests} == {"named", "read_only"}
+        assert all("worker" not in req["request"].kwargs for req in requests)
 
         # Synthetic worker name is NOT persisted in node.request or workflow_run_workers.
         assert "worker" not in stack.store.get_node(stack.run_id, "/0:a@0").request["arguments"]  # type: ignore[union-attr,index]
         assert "worker" not in stack.store.get_node(stack.run_id, "/0:b@0").request["arguments"]  # type: ignore[union-attr,index]
-        assert all(_persisted_lock(stack.store, stack.run_id, worker) is None for worker in by_cmd.values())
+        with stack.store.write_transaction() as conn:
+            assert not conn.execute(
+                "SELECT 1 FROM workflow_run_workers WHERE run_id = ?",
+                (stack.run_id,),
+            ).fetchall()
 
         # Both ephemeral pods retire immediately while the run is still RUNNING.
         assert stack.store.get_run(stack.run_id).state is WorkflowRunState.RUNNING
@@ -700,14 +704,14 @@ async def test_bare_shell_reserves_named_worker_before_broker_claim(
             )
 
             assert await stack.result("@1", "tool", _shell_call("second", worker="box")) == {
-                "output": "ran:second@box",
+                "output": "ran:second",
                 "exit_code": 0,
             }
             [spec] = backend.specs
             assert (spec.resource_profile, spec.sandbox) == ("small", WorkerSandboxConfig(mount_dir="repo"))
         finally:
             release.set()
-        assert (await stack.settled(first)).result == {"output": "ran:first@box", "exit_code": 0}
+        assert (await stack.settled(first)).result == {"output": "ran:first", "exit_code": 0}
         assert [request["handle"].worker_key for request in requests] == [spec.worker_key, spec.worker_key]
 
 
@@ -853,7 +857,6 @@ async def test_named_worker_owner_takes_precedence_over_ambient_turn_id(
             execution_identity=ambient_ctx.execution_identity,
             runtime_paths=ambient_ctx.runtime_paths,
         )
-        shell_toolkit = build_shell_tools()(runtime_paths=ambient_ctx.runtime_paths, named_workers=True)
         stand_ins = WorkerStandIns(
             tool_name="shell",
             runtime_paths=ambient_ctx.runtime_paths,
@@ -873,9 +876,8 @@ async def test_named_worker_owner_takes_precedence_over_ambient_turn_id(
             ):
                 _, call = _resolve_named_shell_dispatch(
                     stand_ins,
-                    shell_toolkit.run_shell_command,
-                    ("echo hi",),
-                    {"worker": "box"},
+                    {"worker": "box", "args": "echo hi"},
+                    isolated=False,
                 )
                 assert call is not None
                 assert call._fleet.owner_id == "workflow:explicit-owner"
@@ -890,7 +892,7 @@ async def test_interrupted_workflow_run_replay_preserves_pods_until_terminal_set
     """Replay to STARTING preserves worker pods and _RunState; terminal INTERRUPTED releases pods and evicts _RunState."""
     with _k8s_shell_harness(stack, monkeypatch) as (backend, _requests, _workspace):
         assert await stack.result("@0", "tool", _shell_call("step1", worker="box", sandbox=True)) == {
-            "output": "ran:step1@box",
+            "output": "ran:step1",
             "exit_code": 0,
         }
         assert len(backend.specs) == 1

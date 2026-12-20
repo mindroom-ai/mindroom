@@ -347,6 +347,9 @@ class _KubernetesWorkerBackend:
         progress_sink: ProgressSink | None = None,
     ) -> WorkerHandle:
         """Resolve or start the worker backing the given worker key, from the launch applied when its lock is held."""
+        if spec.environment is not None and spec.sandbox != WorkerSandboxConfig():
+            msg = "An alternate worker image requires empty isolated scratch."
+            raise WorkerBackendError(msg)
         local_key = spec.worker_key
         resource_scope_worker_key = None
         if self.config.scratch_only:
@@ -358,6 +361,7 @@ class _KubernetesWorkerBackend:
                 self._backend_key(local_key),
                 resource_profile=spec.resource_profile,
                 sandbox=spec.sandbox,
+                environment=spec.environment,
                 wait_for_setup=spec.wait_for_setup,
                 mirror_grantable_credentials=False,
             )
@@ -475,6 +479,7 @@ class _KubernetesWorkerBackend:
                     resource_profile=spec.resource_profile,
                     sandbox=spec.sandbox,
                     sandbox_agent_name=spec.sandbox_agent_name,
+                    image=spec.environment.image if spec.environment is not None else None,
                     recreate=replacing_stale_worker,
                     resource_scope_worker_key=resource_scope_worker_key,
                 )
@@ -1213,6 +1218,7 @@ class _KubernetesWorkerBackend:
                 resource_profile=resource_profile,
                 sandbox=sandbox,
                 sandbox_agent_name=annotations.get(resources.ANNOTATION_SANDBOX_AGENT_NAME),
+                image=annotations.get(resources.ANNOTATION_WORKER_IMAGE) if sandbox == WorkerSandboxConfig() else None,
             )
         except WorkerBackendError:
             logger.warning(

@@ -306,7 +306,7 @@ Minimal systemd setup for a MindRoom system service running as `<user>` (uid `<u
 
 ### Named workers
 
-In [off-cluster scratch mode](../deployment/kubernetes.md#off-cluster-scratch-workers) or with [scratch shells beside Docker](../deployment/kubernetes.md#explicit-scratch-shells-beside-a-docker-primary), an already trusted local shell keeps `run_shell_command(args="pwd")` on the primary, while `run_shell_command(worker="build", resource_profile="large", args="echo abc > mark")` starts an empty remote workspace that `run_shell_command(worker="build", args="cat mark")` can reuse in the same reply.
+In [off-cluster scratch mode](../deployment/kubernetes.md#off-cluster-scratch-workers) or with [scratch shells beside Docker](../deployment/kubernetes.md#explicit-scratch-shells-beside-a-docker-primary), an already trusted local shell keeps `run_shell_command(args="pwd")` on the primary, while `run_worker_command(worker="build", resource_profile="large", args="echo abc > mark")` starts an empty remote workspace that `run_worker_command(worker="build", args="cat mark")` can reuse in the same reply.
 The remote call cannot mount a workspace, opt out of sandboxing, or save output to a local path.
 A remote failure does not run the command locally.
 In this mode, use `service=True` only for local commands; a named scratch call can still use `background_after` to run as a work job.
@@ -315,7 +315,7 @@ Routed handoffs and batches from multiple alias accounts may still get ordinary 
 If an edit regenerates a reply using more than one still-visible message, that reply cannot use auxiliary scratch because the edit establishes authorship for only one message.
 
 On the Kubernetes worker backend, an agent's shell commands can run in extra workers that the agent names, so one reply runs several isolated environments side by side, such as end-to-end test stacks that listen on the same ports, or the shards of a test suite or a build.
-Set [`named_workers`](../configuration/agents.md#configuration-options) on the agent to the most named workers it may have at once for one requester; use `worker` and optionally `resource_profile` in `run_shell_command` to select one.
+Set [`named_workers`](../configuration/agents.md#configuration-options) on the agent to the most named workers it may have at once for one requester; use `run_worker_command` with a name and optionally a `resource_profile` to select one.
 Workspace-backed primary Kubernetes also offers `sandbox`, `mount_dir`, and `mount_read_only` to control isolation and mounting; scratch calls are always sandboxed and do not accept mount options.
 When Kubernetes is the primary backend, the agent's workers must be per requester and agent: set `worker_scope: user_agent`, or make it a [private agent](../configuration/agents.md#private-instances) with `private.per: user_agent`.
 When Kubernetes is the primary backend, the runtime must also enable idle-worker cleanup, as for [dedicated subagent workers](agent-orchestration.md#dedicated-workers).
@@ -333,14 +333,19 @@ agents:
 ```
 
 ```python
-run_shell_command("bash e2e/shard.sh 0 2", worker="e2e-0", resource_profile="large", background_after=0)
-run_shell_command("bash e2e/shard.sh 1 2", worker="e2e-1", resource_profile="large", background_after=0)
+run_worker_command("e2e-0", "bash e2e/shard.sh 0 2", resource_profile="large", background_after=0)
+run_worker_command("e2e-1", "bash e2e/shard.sh 1 2", resource_profile="large", background_after=0)
 ```
 
 - `worker` is a name of 1 to 32 lowercase letters, digits, or hyphens that starts with a letter or digit.
   The first call with a name starts a worker, and later calls of the same reply with that name, including its [background jobs](agent-orchestration.md#background-jobs) and its [`mindroom-agent`](agent-cli.md#run-commands-in-named-workers) calls, run in it.
   Another reply's calls with the same name get a worker of their own.
 - `resource_profile` is `small`, `standard`, or `large`, the [background script profiles](../deployment/kubernetes.md#worker-settings), and sizes the worker when its name is first used; omitting it gives the worker the normal worker resources.
+- Select an operator-provided software `environment` on the first use of a name, or omit it to inherit the worker's choice (the normal image for a new worker).
+- `inputs` stages named files from the agent workspace before execution, and `outputs` brings back the named files only on successful exit, never replacing an existing file.
+- Paths are literal non-hidden workspace-relative files, not relative to `workdir`; each direction allows up to eight files, 10 MiB per file and 20 MiB total.
+- An environment or explicit files requires an empty isolated worker without mounts; use a new name if an existing worker shares the workspace.
+- If output transfer fails, check the reported files and the command's effects before trying again.
   A later call that asks for another size fails.
   Commands in Kubernetes workers (not Docker workers) get the `sandbox-runner` container's CPU limit in `MINDROOM_WORKER_CPUS` and derived `OMP_NUM_THREADS`, `PYTHON_CPU_COUNT`, and `PYTEST_XDIST_AUTO_NUM_WORKERS` so GNU `nproc` (BusyBox `nproc` ignores `OMP_NUM_THREADS`) and parallel tools match the worker container; `free` still reports the host node, so read `MINDROOM_WORKER_MEMORY_BYTES` or cgroup v2 `/sys/fs/cgroup/memory.max` for the container memory limit.
 - The result starts with `[worker: <name>]`, or `[worker: <name>, started]` on the first call to a Deployment or a start MindRoom recorded.

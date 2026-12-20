@@ -50,6 +50,7 @@ from mindroom.workers.backend import AuxiliaryWorkerTouchError
 from mindroom.workers.in_flight import acquire_worker_in_flight
 from mindroom.workers.models import WorkerHandle, normalize_sandbox_runner_api_root, worker_api_endpoint
 from mindroom.workers.protocol import (
+    MAX_FILE_RESPONSE_LINE,
     WORKER_PROTOCOL_VERSION,
     CancelRequest,
     ExecuteRequest,
@@ -65,6 +66,7 @@ from mindroom.workers.protocol import (
     ViewFileRequest,
     ViewFileResponse,
     WorkerFailure,
+    WorkerFileBatch,
 )
 
 if TYPE_CHECKING:
@@ -514,16 +516,22 @@ async def _post_execute_stdin(
     return StdinResponse.model_validate(response.json()).open
 
 
-def _ndjson_lines(chunks: Iterator[bytes]) -> Iterator[str]:
+def _ndjson_lines(chunks: Iterator[bytes], *, max_line: int | None = None) -> Iterator[str]:
     """Split a streamed body on newlines alone, since JSON text may hold other Unicode line separators."""
     pending = bytearray()
     for chunk in chunks:
         start = 0
         while (end := chunk.find(b"\n", start)) != -1:
+            if max_line is not None and len(pending) + end - start > max_line:
+                msg = "Worker file response exceeded its wire limit."
+                raise ValueError(msg)
             pending += chunk[start:end]
             yield pending.decode("utf-8")
             pending = bytearray()
             start = end + 1
+        if max_line is not None and len(pending) + len(chunk) - start > max_line:
+            msg = "Worker file response exceeded its wire limit."
+            raise ValueError(msg)
         pending += chunk[start:]
     if pending:
         yield pending.decode("utf-8")
@@ -535,6 +543,7 @@ def _read_execute_stream(
     deadline: float | None,
     cancellation: WorkerCallCancellation | None,
     on_frame: Callable[[dict[str, object]], None] | None = None,
+    max_line: int | None = None,
 ) -> dict[str, object] | None:
     """Relay a call's progress until its result line; None when that line is not a JSON object.
 
@@ -546,7 +555,7 @@ def _read_execute_stream(
     stop_reading: float | None = None
     # Time spent handing frames to a slow reader is not time waited for the runner.
     handed_on = 0.0
-    for line in _ndjson_lines(response.iter_bytes()):
+    for line in _ndjson_lines(response.iter_bytes(), max_line=max_line):
         if not line:
             continue
         frame = _json_object(json.loads(line))
@@ -671,6 +680,7 @@ def _stream_execute_response(
             deadline=deadline,
             cancellation=cancellation,
             on_frame=on_frame,
+            max_line=MAX_FILE_RESPONSE_LINE if payload.get("files") is not None else None,
         )
 
 
@@ -701,6 +711,7 @@ def execute_worker_proxy_request(
     stream: CallOutputStream | None = None,
     on_frame: Callable[[dict[str, object]], None] | None = None,
     shell_scope: ShellBackgroundScope | None = None,
+    on_files: Callable[[WorkerFileBatch], None] | None = None,
 ) -> object:
     """Execute one tool call through the sandbox proxy or selected dedicated worker.
 
@@ -738,7 +749,7 @@ def execute_worker_proxy_request(
                 run_as_job = job_owns_execution()
                 sent: dict[str, object] = {
                     "run_as_job": run_as_job,
-                    "structured_result": structured_result_requested(),
+                    "structured_result": structured_result_requested() or request.files is not None,
                     **({"shell_scope_id": shell_scope.scope_id} if shell_scope is not None else {}),
                     **_arm_cancellation_and_stdin(
                         cancellation,
@@ -829,6 +840,12 @@ def execute_worker_proxy_request(
                 if runner_settled is not None:
                     runner_settled.set_result(None)
     _touch_answering_worker(worker_manager, worker_handle)
+    if (
+        request.files is not None
+        and not answer.is_error
+        and (failure := _deliver_command_files(answer, on_files, cancellation)) is not None
+    ):
+        return failure
     if answer.shell_backgrounded and not answer.is_error and isinstance(answer.result, str):
         return ToolReceiptText(answer.result)
     return (
@@ -836,6 +853,26 @@ def execute_worker_proxy_request(
         if answer.is_error
         else answer.result
     )
+
+
+def _deliver_command_files(
+    answer: ExecuteResponse,
+    on_files: Callable[[WorkerFileBatch], None] | None,
+    cancellation: WorkerCallCancellation | None,
+) -> ToolOutcome | None:
+    if cancellation is not None and cancellation.cancelled:
+        raise asyncio.CancelledError
+    detail = "Worker did not return a completed file transfer."
+    if answer.files is not None and on_files is not None and not answer.shell_backgrounded:
+        try:
+            on_files(answer.files)
+        except OSError:
+            detail = "Workspace access or permission changed."
+        except ValueError as exc:
+            detail = str(exc)
+        else:
+            return None
+    return ToolOutcome(content=f"Command ended, but file transfer failed: {detail}", is_error=True)
 
 
 def _checked_execute_answer(

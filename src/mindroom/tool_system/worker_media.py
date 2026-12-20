@@ -8,6 +8,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+from mindroom.inline_byte_limits import MAX_MEDIA_BYTES, MAX_MEDIA_COUNT, MAX_TOTAL_MEDIA_BYTES
 from mindroom.llm.media import Audio, File, Image, Video, canonical_mime_type, named_by_resource, url_file_name
 from mindroom.public_fetch import PublicFetchError, fetch_public_url_sync
 from mindroom.tool_system import media_transport
@@ -79,14 +80,14 @@ def serialize_worker_tool_result(result: object) -> object:
         if media_transport.is_media_result_envelope(result):
             return media_transport.encode_media_result(result)
         return result
-    if sum(1 for _ in value.media()) > media_transport.MAX_MEDIA_COUNT:
+    if sum(1 for _ in value.media()) > MAX_MEDIA_COUNT:
         msg = "Worker media exceeds the item limit."
         raise ValueError(msg)
     total = 0
     prepared: dict[str, list[Any]] = {"images": [], "audios": [], "videos": [], "files": []}
     for field, items in zip(prepared, (value.images, value.audios, value.videos, value.files), strict=True):
         for media in items:
-            limit = min(media_transport.MAX_MEDIA_BYTES, media_transport.MAX_TOTAL_MEDIA_BYTES - total)
+            limit = min(MAX_MEDIA_BYTES, MAX_TOTAL_MEDIA_BYTES - total)
             item, size = _materialize_media(media, limit)
             total += size
             prepared[field].append(item)

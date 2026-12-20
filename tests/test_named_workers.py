@@ -26,6 +26,7 @@ from mindroom.constants import resolve_primary_runtime_paths
 from mindroom.credentials.manager import get_runtime_credentials_manager, save_scoped_credentials
 from mindroom.custom_tools.terminal import TerminalTools
 from mindroom.llm.messages import system_text
+from mindroom.llm.provider import Capabilities
 from mindroom.message_target import MessageTarget
 from mindroom.response_turn import AttemptResolved, CompletedAttempt
 from mindroom.terminal.resolution import agent_terminals
@@ -993,6 +994,13 @@ def _identity() -> ToolExecutionIdentity:
     )
 
 
+def _runner_shell(paths: RuntimePaths, *, socket_path: str = "", **kwargs: Any) -> Toolkit:  # noqa: ANN401
+    from mindroom.shell.supervisor import bind_shell_dispatch_context  # noqa: PLC0415
+
+    with bind_shell_dispatch_context(socket_path=socket_path, process_environ=None, named_execution="named"):
+        return get_tool_by_name("shell", paths, tools=builtin_tool_registry(), worker_target=None, **kwargs)
+
+
 def _worker_shell(runtime_paths: RuntimePaths) -> tuple[Toolkit, ResolvedWorkerTarget]:
     """Build the primary Kubernetes shell toolkit and its ordinary worker target."""
     target = resolve_worker_target("user_agent", "code", _identity(), private_agent_names=frozenset())
@@ -1009,7 +1017,7 @@ def _worker_shell(runtime_paths: RuntimePaths) -> tuple[Toolkit, ResolvedWorkerT
 
 def _shell(runtime_paths: RuntimePaths) -> tuple[Callable[..., Any], ResolvedWorkerTarget]:
     shell, target = _worker_shell(runtime_paths)
-    return _offered_entrypoint(shell, "run_shell_command"), target
+    return _offered_entrypoint(shell, "run_worker_command"), target
 
 
 def _tool_context(runtime_paths: RuntimePaths, turn_id: str = _TURN, *, config: Config = _CONFIG) -> ToolRuntimeContext:
@@ -1058,10 +1066,9 @@ async def test_a_shell_call_runs_in_the_worker_it_names(
 
     with tool_runtime_context(_tool_context(runtime_paths)):
         async with execution_resources(response=True):
-            normal = await shell("echo hi")
-            first = await shell("echo hi", worker="e2e-0", resource_profile="large")
-            # The fourth positional argument still names a worker, not the newly added workdir.
-            again = await shell("echo hi", 100, 30, "e2e-0")
+            normal = await _offered_entrypoint(_worker_shell(runtime_paths)[0], "run_shell_command")("echo hi")
+            first = await shell("e2e-0", "echo hi", resource_profile="large")
+            again = await shell("e2e-0", "echo hi", tail=100, kill_after=30)
             named_endpoint = backend.workers[backend.specs[-1].worker_key].endpoint
 
     assert (normal, first, again) == (
@@ -1077,7 +1084,7 @@ async def test_a_shell_call_runs_in_the_worker_it_names(
     # Each request goes to its own worker and names that worker's key, with the agent's own scope and identity.
     (normal_url, normal_post), (named_url, named_post), (again_url, again_post) = posts
     assert normal_url != named_url == again_url == named_endpoint
-    assert again_post["args"] == ["echo hi", 100, 30, "e2e-0"]
+    assert again_post["kwargs"] == {"args": "echo hi", "tail": 100, "kill_after": 30}
     assert (named_post["worker_key"], named_post["worker_scope"]) == (named_spec.worker_key, "user_agent")
     assert named_post["execution_identity"] == normal_post["execution_identity"]
     assert await _retired(backend) == [named_spec.worker_key]
@@ -1095,8 +1102,8 @@ async def test_named_explicit_redirect_reports_worker_start_without_a_preview(
     shell, _ = _shell(runtime_paths)
     with tool_runtime_context(_tool_context(runtime_paths)):
         async with execution_resources(response=True):
-            first = await shell("echo hi", worker="build", mindroom_output_path="out.txt")
-            again = await shell("echo hi", worker="build", mindroom_output_path="out.txt")
+            first = await shell("build", "echo hi", mindroom_output_path="out.txt")
+            again = await shell("build", "echo hi", mindroom_output_path="out.txt")
     assert first == {"mindroom_tool_output": {**saved, "worker": "[worker: build, started]"}}
     assert again == {"mindroom_tool_output": {**saved, "worker": "[worker: build]"}}
 
@@ -1147,16 +1154,13 @@ async def test_a_cli_call_reads_saved_output_from_its_named_worker(  # noqa: PLR
         storage_path=tmp_path / "runner-storage",
         process_env={"MINDROOM_SANDBOX_RUNNER_MODE": "true"},
     )
-    runner_shell = get_tool_by_name(
-        "shell",
+    runner_shell = _runner_shell(
         worker_paths,
-        tools=builtin_tool_registry(),
         runs_in_worker=False,
         tool_output_workspace_root=tmp_path,
         tool_output_auto_save_threshold_bytes=threshold,
-        worker_target=None,
     )
-    result = await _offered_entrypoint(runner_shell, "run_shell_command")(command, worker="shard")
+    result = await _offered_entrypoint(runner_shell, "run_shell_command")(command)
     is_error = isinstance(result, ToolOutcome) and result.is_error
     assert is_error is bool(exit_code)
     wire_result = (
@@ -1177,14 +1181,14 @@ async def test_a_cli_call_reads_saved_output_from_its_named_worker(  # noqa: PLR
     )
     shell, _target = _shell(runtime_paths)
 
-    async def run_shell_command(args: list[str], worker: str) -> object:
+    async def run_worker_command(args: list[str], worker: str) -> object:
         """Send the command to the named worker through its ordinary shell proxy."""
-        return await shell(args, worker=worker)
+        return await shell(worker, args)
 
     async def authorize(_key: object, _args: object) -> None:
         pass
 
-    catalog = await _catalog(tmp_path, [_toolkit("shell", run_shell_command)])
+    catalog = await _catalog(tmp_path, [_toolkit("shell", run_worker_command)])
     catalog.authority = _tool_context(runtime_paths)
     owner = live_turn_tools_for_test(
         CliTurnOwner(catalog.runtime_context.execution_identity, _TURN, "run"),
@@ -1200,7 +1204,7 @@ async def test_a_cli_call_reads_saved_output_from_its_named_worker(  # noqa: PLR
                 operation="tools.call",
                 call_id=uuid4(),
                 toolkit="shell",
-                function="run_shell_command",
+                function="run_worker_command",
                 arguments={"args": command, "worker": "shard"},
             ),
         )
@@ -1290,7 +1294,7 @@ async def test_cli_catalog_explains_why_named_workers_are_not_offered(
                     operation="tools.call",
                     call_id=uuid4(),
                     toolkit="shell",
-                    function="run_shell_command",
+                    function="run_worker_command",
                     arguments={"args": ["true"], "kill_after": 3600, "tail": 100} | hidden,
                 ),
             )
@@ -1337,7 +1341,7 @@ async def test_a_stopped_shell_call_is_stopped_in_its_named_worker(
 
     with tool_runtime_context(_tool_context(runtime_paths)):
         async with execution_resources(response=True):
-            call = asyncio.create_task(shell("sleep 600", worker="e2e-0"))
+            call = asyncio.create_task(shell("e2e-0", "sleep 600"))
             assert await asyncio.to_thread(running.wait, SETTLE_TIMEOUT_SECONDS)
             call.cancel()
             with pytest.raises(asyncio.CancelledError):
@@ -1372,15 +1376,15 @@ async def test_a_shell_call_after_its_worker_crashed_runs_in_a_new_one(
 
     with tool_runtime_context(_tool_context(runtime_paths)):
         async with execution_resources(response=True):
-            assert await shell("true", worker="e2e-0") == "[worker: e2e-0, started]\nsandbox-result"
+            assert await shell("e2e-0", "true") == "[worker: e2e-0, started]\nsandbox-result"
             [crashed] = backend.workers.values()
             crash.set()
             with pytest.raises(httpx.ConnectError):
-                await shell("true", worker="e2e-0")
+                await shell("e2e-0", "true")
             assert backend.workers[crashed.worker_key].status == "failed"
             crash.clear()
 
-            assert await shell("true", worker="e2e-0") == "[worker: e2e-0, started]\nsandbox-result"
+            assert await shell("e2e-0", "true") == "[worker: e2e-0, started]\nsandbox-result"
 
     assert backend.replaced == [crashed.worker_key]
     assert await _retired(backend) == [crashed.worker_key]
@@ -1400,7 +1404,7 @@ async def test_a_refused_shell_call_fails_with_the_reason_and_starts_nothing(
         tool_runtime_context(_tool_context(runtime_paths)),
         pytest.raises(NamedWorkerError, match="belongs to a reply"),
     ):
-        await shell("true", worker="e2e-0")
+        await shell("e2e-0", "true")
 
     assert (backend.specs, posts) == ([], [])
 
@@ -1433,17 +1437,16 @@ def test_the_shell_offers_named_workers_only_to_an_agent_that_may_run_them(
         runtime_config=config,
         worker_target=target,
     )
-    function = toolkit_function(shell, "run_shell_command")
-    assert function is not None
-
-    offered = set(function.parameters["properties"])
-    assert ({"worker", "resource_profile", "sandbox", "mount_dir", "mount_read_only"} <= offered) is enabled
-    assert {"args", "tail", "kill_after", "workdir"} <= offered
-    description = function.description or ""
-    assert ("mindroom-agent workers run" in description) is enabled
-    assert ("`kill_after` applies inside the worker after boot" in description) is enabled
-    assert ("Cold pod startup counts toward `background_after`" in (function.managed_description or "")) is enabled
-    assert "background_after" not in description
+    ordinary = toolkit_function(shell, "run_shell_command")
+    assert ordinary is not None
+    assert set(ordinary.parameters["properties"]) == {"args", "tail", "kill_after", "workdir"}
+    worker = toolkit_function(shell, "run_worker_command")
+    assert (worker is not None) is enabled
+    if worker is not None:
+        assert set(worker.parameters["required"]) == {"worker", "args"}
+        assert {"worker", "resource_profile", "sandbox", "mount_dir", "mount_read_only"} <= set(
+            worker.parameters["properties"],
+        )
 
 
 @pytest.mark.parametrize("named_workers", [0, 2])
@@ -1518,44 +1521,12 @@ async def test_a_shell_outside_a_worker_refuses_to_name_one(tmp_path: Path) -> N
         worker_target=None,
     )
 
+    assert toolkit_function(shell, "run_worker_command") is None
     entrypoint = _offered_entrypoint(shell, "run_shell_command")
-    result = await entrypoint("true", worker="e2e-0")
-    assert isinstance(result, ToolOutcome)
-    assert result.is_error
-    assert result.content.startswith("Error: `worker` and `resource_profile` need a shell that runs in a worker")
-    sandbox_result = await entrypoint("true", sandbox=True)
-    assert isinstance(sandbox_result, ToolOutcome)
-    assert sandbox_result.is_error
-    assert sandbox_result.content.startswith(
-        "Error: `worker` and `resource_profile` need a shell that runs in a worker",
-    )
-    # Models filling default false booleans without worker still run as an ordinary local shell call.
-    assert await entrypoint(["echo", "ok"], sandbox=False, mount_read_only=False) == "ok"
-
-
-@pytest.mark.asyncio
-async def test_the_shell_in_a_worker_runs_the_command_of_a_call_that_names_it(tmp_path: Path) -> None:
-    """The call reaches its worker with its arguments as sent, and the worker's shell runs it like any other."""
-    runtime_paths = resolve_primary_runtime_paths(
-        config_path=tmp_path / "config.yaml",
-        storage_path=tmp_path / "storage",
-        process_env={"MINDROOM_SANDBOX_RUNNER_MODE": "true"},
-    )
-    shell = get_tool_by_name(
-        "shell",
-        runtime_paths,
-        tools=builtin_tool_registry(),
-        runs_in_worker=False,
-        worker_target=None,
-    )
-
-    result = await _offered_entrypoint(shell, "run_shell_command")(
-        ["echo", "ran here"],
-        worker="e2e-0",
-        resource_profile="large",
-    )
-
-    assert result == "ran here"
+    for stale in ({"worker": "e2e-0"}, {"worker": None}, {"sandbox": False}):
+        with pytest.raises((TypeError, ValueError)):
+            await entrypoint("true", **stale)
+    assert await entrypoint(["echo", "ok"]) == "ok"
 
 
 @pytest.mark.asyncio
@@ -1586,6 +1557,14 @@ async def test_named_shell_launch_errors_fail_the_tool_without_matching_command_
         worker_target=None,
     )
     call = _offered_entrypoint(shell, "run_shell_command")
+    named = _offered_entrypoint(
+        _runner_shell(
+            runtime_paths,
+            socket_path=str(tmp_path / "missing.sock") if supervised else "",
+            runs_in_worker=False,
+        ),
+        "run_shell_command",
+    )
     command = ["definitely-not-a-binary-xyz", "arg"]
     if supervised:
         diagnostic = "Shell supervisor is unavailable"
@@ -1594,7 +1573,7 @@ async def test_named_shell_launch_errors_fail_the_tool_without_matching_command_
         assert unscoped.is_error
         assert diagnostic in unscoped.content
         with pytest.raises(ValueError, match=diagnostic):
-            await call(command, worker="build")
+            await named(command)
     else:
         unscoped = await call(command)
         assert isinstance(unscoped, ToolOutcome)
@@ -1602,14 +1581,14 @@ async def test_named_shell_launch_errors_fail_the_tool_without_matching_command_
         assert "definitely-not-a-binary-xyz" in unscoped.content
         # A program that cannot start ends as a command that printed a shell's words and exited with its code.
         said = "definitely-not-a-binary-xyz: command not found"
-        failed = await call(command, worker="build")
+        failed = await named(command)
         assert failed == ToolOutcome(
             content=f"Exit code 127\nStderr:\n{said}",
             is_error=True,
             counts_as_tool_failure=False,
         )
-        assert failed == await call(["bash", "-c", f"echo '{said}' >&2; exit 127"], worker="build")
-        assert await call(["printf", "Error: ordinary output"], worker="build") == "Error: ordinary output"
+        assert failed == await named(["bash", "-c", f"echo '{said}' >&2; exit 127"])
+        assert await named(["printf", "Error: ordinary output"]) == "Error: ordinary output"
 
 
 @pytest.mark.asyncio
@@ -1620,26 +1599,23 @@ async def test_a_named_launch_failure_saves_to_an_output_path_as_a_failed_comman
         storage_path=tmp_path / "storage",
         process_env={"MINDROOM_SANDBOX_RUNNER_MODE": "true"},
     )
-    shell = get_tool_by_name(
-        "shell",
+    shell = _runner_shell(
         runner_paths,
-        tools=builtin_tool_registry(),
         runs_in_worker=False,
         tool_output_workspace_root=tmp_path,
-        worker_target=None,
     )
     call = _offered_entrypoint(shell, "run_shell_command")
     said = f"{_MISSING}: No such file or directory"
     for name in ("launch.txt", "failed.txt"):
         (tmp_path / name).write_text("previous contents")
 
-    launch_outcome = await call([_MISSING], worker="build", mindroom_output_path="launch.txt")
+    launch_outcome = await call([_MISSING], mindroom_output_path="launch.txt")
     assert isinstance(launch_outcome, ToolOutcome)
     assert launch_outcome.is_error
     launch = launch_outcome.saved_output
     assert launch is not None
     command = ["bash", "-c", f"echo '{said}' >&2; exit 127"]
-    failed_outcome = await call(command, worker="build", mindroom_output_path="failed.txt")
+    failed_outcome = await call(command, mindroom_output_path="failed.txt")
     assert isinstance(failed_outcome, ToolOutcome)
     assert failed_outcome.is_error
     failed = failed_outcome.saved_output
@@ -1836,7 +1812,7 @@ async def test_unsandboxed_named_worker_keeps_agent_keys(
 
     with tool_runtime_context(_tool_context(runtime_paths)):
         async with execution_resources(response=True):
-            await shell("echo plain", worker="plain")
+            await shell("plain", "echo plain")
 
     ((_, request),) = posts
     assert pinned_worker_kind(request["worker_key"]) == "named"
@@ -1876,10 +1852,10 @@ async def test_sandboxed_named_worker_rebuild_ignores_primary_shell_settings(
         tool_config_overrides={"local_sandbox_network": "full"},
         worker_target=target,
     )
-    entrypoint = _offered_entrypoint(shell, "run_shell_command")
+    entrypoint = _offered_entrypoint(shell, "run_worker_command")
     with tool_runtime_context(_tool_context(runtime_paths)):
         async with execution_resources(response=True):
-            result = await entrypoint("printf rebuilt", worker="scratch", sandbox=True)
+            result = await entrypoint("scratch", "printf rebuilt", sandbox=True)
 
     ((_, request),) = posts
     assert request["sandbox"] is True
@@ -1931,16 +1907,17 @@ async def test_sandboxed_shell_proxy_strips_all_trust_surfaces_including_followu
     monkeypatch.setattr(sandbox_proxy_module, "execute_worker_proxy_request", _spy_execute)
 
     target = resolve_worker_target("user_agent", "code", _identity(), private_agent_names=frozenset())
-    shell = get_tool_by_name(
-        "shell",
-        runtime_paths,
-        tools=builtin_tool_registry(),
-        runs_in_worker=True,
-        runtime_config=_CONFIG,
-        tool_config_overrides={"extra_env_passthrough": "MY_SECRET"},
-        worker_target=target,
-    )
-    call_shell = _offered_entrypoint(shell, "run_shell_command")
+    with idle_worker_cleanup_owner():
+        shell = get_tool_by_name(
+            "shell",
+            runtime_paths,
+            tools=builtin_tool_registry(),
+            runs_in_worker=True,
+            runtime_config=_CONFIG,
+            tool_config_overrides={"extra_env_passthrough": "MY_SECRET"},
+            worker_target=target,
+        )
+    call_shell = _offered_entrypoint(shell, "run_worker_command")
     cli_grant = "cli-secret"
     call_env = ToolEnvironment(
         values={"MINDROOM_AGENT_CLI_TOKEN": cli_grant, "TEMP_SECRET": "temp-val"},
@@ -1953,8 +1930,7 @@ async def test_sandboxed_shell_proxy_strips_all_trust_surfaces_including_followu
         collected_tool_environment(call_env),
     ):
         async with execution_resources(response=True):
-            # Default false booleans with worker=None still run as a normal shell call.
-            await call_shell("echo plain", sandbox=False, mount_read_only=False)
+            await _offered_entrypoint(shell, "run_shell_command")("echo plain")
             assert len(broker_calls) == 1
             assert (posts[-1][1]["sandbox"], posts[-1][1]["execution_env"]["MINDROOM_AGENT_CLI_TOKEN"]) == (
                 False,
@@ -1966,7 +1942,7 @@ async def test_sandboxed_shell_proxy_strips_all_trust_surfaces_including_followu
             # Pre-validation fails fast before admission or backend provisioning.
             specs_before = len(backend.specs)
             with pytest.raises(NamedWorkerError, match="does not exist"):
-                await call_shell("ls", worker="sbx-missing", mount_dir="no-such-dir")
+                await call_shell("sbx-missing", "ls", mount_dir="no-such-dir")
             for bad_worker, bad_kwargs in [
                 ("sbx-rw-out", {"mount_dir": "scratch/job1"}),
                 ("sbx-ro-out", {"mount_dir": "scratch/job1", "mount_read_only": True}),
@@ -1976,28 +1952,28 @@ async def test_sandboxed_shell_proxy_strips_all_trust_surfaces_including_followu
                     NamedWorkerError,
                     match="mindroom_output_path is not supported in a sandboxed worker",
                 ):
-                    await call_shell("ls", worker=bad_worker, mindroom_output_path="out.txt", **bad_kwargs)
+                    await call_shell(bad_worker, "ls", mindroom_output_path="out.txt", **bad_kwargs)
             assert len(backend.specs) == specs_before
 
             # Call 1: RO mount_dir sandbox.
-            await call_shell("ls", worker="sbx-dir", mount_dir="scratch/job1", mount_read_only=True)
+            await call_shell("sbx-dir", "ls", mount_dir="scratch/job1", mount_read_only=True)
             # Call 2: follow-up omitting all sandbox flags must still strip everything and resolve locked base_dir.
-            await call_shell("pwd", worker="sbx-dir")
+            await call_shell("sbx-dir", "pwd")
             # Call 3: follow-up omitting mount_read_only still refuses mindroom_output_path.
             with pytest.raises(
                 NamedWorkerError,
                 match="mindroom_output_path is not supported in a sandboxed worker",
             ):
-                await call_shell("ls", worker="sbx-dir", mindroom_output_path="out.txt")
+                await call_shell("sbx-dir", "ls", mindroom_output_path="out.txt")
 
             # Empty-scratch sandbox also refuses mindroom_output_path on flagless follow-ups.
-            await call_shell("pwd", worker="sbx-empty", sandbox=True)
-            await call_shell("pwd", worker="sbx-empty")
+            await call_shell("sbx-empty", "pwd", sandbox=True)
+            await call_shell("sbx-empty", "pwd")
             with pytest.raises(
                 NamedWorkerError,
                 match="mindroom_output_path is not supported in a sandboxed worker",
             ):
-                await call_shell("pwd", worker="sbx-empty", mindroom_output_path="out.txt")
+                await call_shell("sbx-empty", "pwd", mindroom_output_path="out.txt")
 
     # Agent Keys broker was never invoked for any sandboxed call (still 1 from the plain call).
     assert len(broker_calls) == 1
@@ -2028,37 +2004,6 @@ async def test_sandboxed_shell_proxy_strips_all_trust_surfaces_including_followu
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "sandbox_args",
-    [{"sandbox": True}, {"mount_dir": "sub"}, {"mount_read_only": True}],
-)
-async def test_cli_catalog_explains_sandbox_arguments_when_named_workers_hidden(
-    runtime_paths: RuntimePaths,
-    sandbox_args: dict[str, object],
-) -> None:
-    """When named workers are unavailable, sandbox params produce the named-worker refusal instead of generic invalid args."""
-    from mindroom.tool_system.agent_tool_calls import _invalid_arguments_reason  # noqa: PLC0415
-    from mindroom.tool_system.tool_access import ToolKey  # noqa: PLC0415
-    from tests.test_agent_tool_calls import _catalog  # noqa: PLC0415
-
-    disabled = Config(agents={"code": AgentConfig(display_name="Code", named_workers=0, worker_scope="user_agent")})
-    target = resolve_worker_target("user_agent", "code", _identity(), private_agent_names=frozenset())
-    shell = get_tool_by_name(
-        "shell",
-        runtime_paths,
-        tools=builtin_tool_registry(),
-        runs_in_worker=True,
-        runtime_config=disabled,
-        worker_target=target,
-    )
-    catalog = await _catalog(runtime_paths.storage_root, [replace(adapt_toolkit(shell, key="shell"), name="shell")])
-    catalog.authority = _tool_context(runtime_paths, config=disabled)
-    binding = await catalog.bind(ToolKey("shell", "run_shell_command"))
-    reason = _invalid_arguments_reason(binding, {"args": "true", **sandbox_args})
-    assert "Named workers are off for this agent" in reason
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("preserves_inodes", [False, True])
 async def test_named_shell_mount_dir_respects_runtime_class_assertion(
     tmp_path: Path,
@@ -2080,26 +2025,27 @@ async def test_named_shell_mount_dir_respects_runtime_class_assertion(
         },
     )
     posts = _route_through(monkeypatch, backend)
-    shell = get_tool_by_name(
-        "shell",
-        runtime_paths,
-        tools=builtin_tool_registry(),
-        runs_in_worker=True,
-        runtime_config=_CONFIG,
-        worker_target=resolve_worker_target("user_agent", "code", _identity(), private_agent_names=frozenset()),
-    )
-    call_shell = _offered_entrypoint(shell, "run_shell_command")
+    with idle_worker_cleanup_owner():
+        shell = get_tool_by_name(
+            "shell",
+            runtime_paths,
+            tools=builtin_tool_registry(),
+            runs_in_worker=True,
+            runtime_config=_CONFIG,
+            worker_target=resolve_worker_target("user_agent", "code", _identity(), private_agent_names=frozenset()),
+        )
+    call_shell = _offered_entrypoint(shell, "run_worker_command")
     with idle_worker_cleanup_owner(), tool_runtime_context(_tool_context(runtime_paths)):
         async with execution_resources(response=True):
             if preserves_inodes:
-                await call_shell("ls", worker="sbx-dir", mount_dir="scratch/job1")
-                await call_shell("pwd", worker="sbx-dir")
+                await call_shell("sbx-dir", "ls", mount_dir="scratch/job1")
+                await call_shell("sbx-dir", "pwd")
                 assert [body["base_dir"] for _, body in posts] == ["agents/code/workspace/scratch/job1"] * 2
             else:
                 with pytest.raises(NamedWorkerError, match="runtimeClassPreservesInodes=true"):
-                    await call_shell("ls", worker="sbx-dir", mount_dir="scratch/job1")
+                    await call_shell("sbx-dir", "ls", mount_dir="scratch/job1")
                 assert posts == backend.specs == []
-            await call_shell("pwd", worker="sbx-empty", sandbox=True)
+            await call_shell("sbx-empty", "pwd", sandbox=True)
             assert posts[-1][1]["sandbox"] is True
             assert posts[-1][1]["base_dir"] is None
 
@@ -2172,29 +2118,30 @@ async def test_sandboxed_writable_mount_dir_rewrites_saved_output_receipt_paths(
     )
     _route_through(monkeypatch, backend, responder=lambda _url, _body: next(responses))
     target = resolve_worker_target("user_agent", "code", _identity(), private_agent_names=frozenset())
-    shell = get_tool_by_name(
-        "shell",
-        runtime_paths,
-        tools=builtin_tool_registry(),
-        runs_in_worker=True,
-        runtime_config=_CONFIG,
-        worker_target=target,
-    )
-    call_shell = _offered_entrypoint(shell, "run_shell_command")
+    with idle_worker_cleanup_owner():
+        shell = get_tool_by_name(
+            "shell",
+            runtime_paths,
+            tools=builtin_tool_registry(),
+            runs_in_worker=True,
+            runtime_config=_CONFIG,
+            worker_target=target,
+        )
+    call_shell = _offered_entrypoint(shell, "run_worker_command")
 
     with idle_worker_cleanup_owner(), tool_runtime_context(_tool_context(runtime_paths)):
         async with execution_resources(response=True):
-            auto_saved = await call_shell("cat big.log", worker="sbx-rw", mount_dir="scratch/job1")
+            auto_saved = await call_shell("sbx-rw", "cat big.log", mount_dir="scratch/job1")
             # Explicit mindroom_output_path is refused even on a writable mount_dir follow-up.
             with pytest.raises(
                 NamedWorkerError,
                 match="mindroom_output_path is not supported in a sandboxed worker",
             ):
-                await call_shell("echo done", worker="sbx-rw", mindroom_output_path="reports/out.txt")
+                await call_shell("sbx-rw", "echo done", mindroom_output_path="reports/out.txt")
             # Follow-up omitting mount_dir still translates auto-saved receipt paths using the admitted sandbox.
-            followup_saved = await call_shell("cat big2.log", worker="sbx-rw")
+            followup_saved = await call_shell("sbx-rw", "cat big2.log")
             # Even when mount_dir itself is "mindroom_tool_outputs", the mount-relative path is always prefixed.
-            nested_saved = await call_shell("cat big3.log", worker="sbx-nested", mount_dir="mindroom_tool_outputs")
+            nested_saved = await call_shell("sbx-nested", "cat big3.log", mount_dir="mindroom_tool_outputs")
 
     assert auto_saved == {
         "mindroom_tool_output": {
@@ -2371,15 +2318,10 @@ async def test_off_cluster_scratch_shell_is_local_unless_named(
     context = replace(_tool_context(scratch_paths, config=config), config_provider=lambda: live_config)
     with tool_runtime_context(context):
         async with execution_resources(response=True):
-            for flags in (
-                {},
-                {"sandbox": False},
-                {"mount_read_only": False},
-                {"sandbox": False, "mount_read_only": False},
-            ):
-                assert await run(args="printf local", **flags) == "local"
-            first = await run(args="echo abc > mark", worker="build", resource_profile="large")
-            again = await run("cat mark", None, None, "build")
+            assert await run(args="printf local") == "local"
+            worker = _offered_entrypoint(shell, "run_worker_command")
+            first = await worker(args="echo abc > mark", worker="build", resource_profile="large")
+            again = await worker(args="cat mark", worker="build")
             assert first == "[worker: build, started]\n"
             assert again == "[worker: build]\nabc"
             child = get_tool_by_name(
@@ -2394,7 +2336,7 @@ async def test_off_cluster_scratch_shell_is_local_unless_named(
             child_run = _offered_entrypoint(child, "run_shell_command")
             placement = DedicatedWorkerPlacement("a" * 32, "large", WorkerSandboxConfig())
             with dedicated_worker_placement(_identity().session_id, placement):
-                separate_scratch = await child_run(args="test ! -e mark && printf separate", sandbox=False)
+                separate_scratch = await child_run(args="test ! -e mark && printf separate")
             assert separate_scratch == "separate"
             for kwargs in (
                 {"worker": "bad/worker"},
@@ -2402,12 +2344,11 @@ async def test_off_cluster_scratch_shell_is_local_unless_named(
                 {"worker": "build", "mount_dir": "repo"},
                 {"sandbox": 0, "mount_read_only": False},
                 {"sandbox": False, "mount_read_only": "false"},
-                {"sandbox": True, "mount_read_only": False},
                 {"sandbox": False, "mount_read_only": True},
                 {"sandbox": False, "mount_dir": "null"},
             ):
                 with pytest.raises(NamedWorkerError):
-                    await run(args="pwd", **kwargs)
+                    await worker(args="pwd", **({"worker": "build"} | kwargs))
 
             def unavailable(_spec: WorkerSpec, **_kwargs: object) -> WorkerHandle:
                 msg = "test provisioning failure"
@@ -2416,17 +2357,17 @@ async def test_off_cluster_scratch_shell_is_local_unless_named(
             with monkeypatch.context() as patch:
                 patch.setattr(backend, "ensure_worker", unavailable)
                 with pytest.raises(WorkerBackendError, match="provisioning failure"):
-                    await run(args="pwd", worker="build")
+                    await worker(args="pwd", worker="build")
 
             live_config = config.model_copy(deep=True)
             live_config.agents["code"].worker_tools = ["shell"]
             with pytest.raises(NamedWorkerError, match="require explicit local placement"):
-                await run(args="cat mark", worker="build", mount_read_only=False)
+                await worker(args="cat mark", worker="build", mount_read_only=False)
     assert len(posts) == 3
     assert posts[0][0] == posts[1][0] != posts[2][0]
     assert all(request["sandbox"] and not request["execution_env"] for _, request in posts)
     assert "/local-only/bin" not in repr(posts)
-    assert posts[0][1]["kwargs"]["worker"] == posts[1][1]["args"][3] == "scratch"
+    assert all("worker" not in payload["kwargs"] for _, payload in posts)
     for _, request in posts:
         assert str(request["worker_key"]).startswith("opaque-runner-")
         assert request["execution_identity"] is request["routing_agent_name"] is request["config_snapshot"] is None
@@ -2436,32 +2377,6 @@ async def test_off_cluster_scratch_shell_is_local_unless_named(
     assert pinned_worker_kind(child_spec.worker_key) == "subagent"
     assert all((spec.resource_profile, spec.sandbox) == ("large", WorkerSandboxConfig()) for spec in backend.specs)
     assert await _retired(backend) == [first_spec.worker_key]
-
-
-@pytest.mark.asyncio
-async def test_primary_kubernetes_coerces_textual_null_shell_selectors(
-    runtime_paths: RuntimePaths,
-    backend: _FakeBackend,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Unlike scratch, the native primary Kubernetes shell still accepts textual null for optional selectors."""
-    shell, target = _worker_shell(runtime_paths)
-    actor = job_actor(*toolkit_job_tools(shell, authored_name="shell").values(), name="code")
-    posts = _route_through(monkeypatch, backend)
-    script = [
-        calls(tool_call("run_shell_command", "worker", args="echo ok", worker="null")),
-        calls(tool_call("run_shell_command", "size", args="echo ok", resource_profile="null")),
-        answer("done"),
-    ]
-    model = ScriptedModel(script)
-    with tool_runtime_context(_tool_context(runtime_paths)):
-        async with execution_resources(response=True):
-            record = await run_job_turn(actor, model)
-    [definition] = model.requests[0].tools
-    assert {"worker", "resource_profile"} <= definition.parameters["properties"].keys()
-    assert [call.result for call in record.tools] == ["sandbox-result", "sandbox-result"]
-    assert len(posts) == 2
-    assert {spec.worker_key for spec in backend.specs} == {target.worker_key}
 
 
 @pytest.mark.asyncio
@@ -2478,9 +2393,9 @@ async def test_off_cluster_scratch_model_calls_keep_literal_worker_names(
     posts = _route_through(monkeypatch, backend)
     model = ScriptedModel(
         [
-            calls(tool_call("run_shell_command", "named", args="printf local", worker=worker, mount_read_only=False)),
-            calls(tool_call("run_shell_command", "invalid", args="printf local", worker=" Null ")),
-            calls(tool_call("run_shell_command", "local", args="printf local", worker=None)),
+            calls(tool_call("run_worker_command", "named", args="printf local", worker=worker)),
+            calls(tool_call("run_worker_command", "invalid", args="printf local", worker=" Null ")),
+            calls(tool_call("run_shell_command", "local", args="printf local")),
             answer("done"),
         ],
     )
@@ -2488,8 +2403,6 @@ async def test_off_cluster_scratch_model_calls_keep_literal_worker_names(
         async with execution_resources(response=True):
             record = await run_job_turn(actor, model)
 
-    [definition] = model.requests[0].tools
-    assert "omit or set null to run locally" in definition.parameters["properties"]["worker"]["description"]
     named, invalid, local = record.tools
     assert named.result == f"[worker: {worker}, started]\nsandbox-result"
     assert invalid.is_error
@@ -2497,7 +2410,7 @@ async def test_off_cluster_scratch_model_calls_keep_literal_worker_names(
     assert not local.is_error
     assert local.result == "local"
     [(_, request)] = posts
-    assert request["kwargs"]["worker"] == "scratch"
+    assert request["kwargs"] == {"args": "printf local"}
 
 
 @pytest.mark.asyncio
@@ -2512,10 +2425,9 @@ async def test_off_cluster_scratch_model_services_are_local_only(
     shell, config = _scratch_shell(scratch_paths, named_workers=named_workers)
     actor = job_actor(*toolkit_job_tools(shell, authored_name="shell").values(), name="code")
     posts = _route_through(monkeypatch, backend)
-    flags = {"sandbox": False, "mount_read_only": False} if named_workers else {}
-    steps = [calls(tool_call("run_shell_command", "local", args=["sleep", "30"], kill_after=30, service=True, **flags))]
+    steps = [calls(tool_call("run_shell_command", "local", args=["sleep", "30"], kill_after=30, service=True))]
     if named_workers:
-        steps.append(calls(tool_call("run_shell_command", "named", args="true", worker="null", service=True)))
+        steps.append(calls(tool_call("run_worker_command", "named", args="true", worker="null", service=True)))
     model = ScriptedModel([*steps, answer("done")])
     runtime = await tool_job_runtime(scratch_paths.storage_root)
     context = _tool_context(scratch_paths, config=config)
@@ -2523,7 +2435,7 @@ async def test_off_cluster_scratch_model_services_are_local_only(
         with tool_runtime_context(context), background_runtime_scope(scratch_paths, runtime):
             async with execution_resources(response=True):
                 record = await run_job_turn(actor, model)
-        [definition] = model.requests[0].tools
+        definition = next(tool for tool in model.requests[0].tools if tool.name == "run_shell_command")
         assert "service" in definition.parameters["properties"]
         local, *remote = record.tools
         assert not local.is_error, local.result
@@ -2532,9 +2444,153 @@ async def test_off_cluster_scratch_model_services_are_local_only(
         if named_workers:
             [refused] = remote
             assert refused.is_error
-            assert "only supported for local shell calls" in str(refused.result)
+            assert "service" in str(refused.result)
         [job] = await runtime.list_jobs(owner=context.execution_identity, depth=0)
         assert (job.job_id, job.is_service) == (handle["job_id"], True)
         assert (backend.specs, posts) == ([], [])
     finally:
         await runtime.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_shell_and_worker_have_closed_separate_routes(
+    runtime_paths: RuntimePaths,
+    backend: _FakeBackend,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Stale arguments cannot select either execution path and worker selectors stay primary-side."""
+    toolkit, _ = _worker_shell(runtime_paths)
+    ordinary = _offered_entrypoint(toolkit, "run_shell_command")
+    worker = _offered_entrypoint(toolkit, "run_worker_command")
+    posts = _route_through(monkeypatch, backend)
+    with tool_runtime_context(_tool_context(runtime_paths)):
+        for options in ({"worker": None}, {"sandbox": False}, {"resource_profile": "large"}):
+            with pytest.raises((TypeError, ValueError)):
+                await ordinary("true", **options)
+        with pytest.raises((TypeError, ValueError)):
+            await ordinary("true", None, None, None)
+        assert not posts
+        await ordinary("true")
+        async with execution_resources(response=True, jobs_enabled=False):
+            await worker(worker="build", args="true")
+    assert [post[1]["function_name"] for post in posts] == ["run_shell_command", "run_shell_command"]
+    assert "named=" not in posts[0][1]["worker_key"]
+    assert "named=" in posts[1][1]["worker_key"]
+    assert posts[1][1]["kwargs"] == {"args": "true"}
+
+
+@pytest.mark.parametrize("mode", ["portable", "native", "no-search", "filtered"])
+def test_eager_shell_only_defers_the_worker_command(runtime_paths: RuntimePaths, mode: str) -> None:
+    """Worker discovery appears even when no other toolkit is deferred, without duplicating the ordinary shell."""
+    config = Config(
+        agents={
+            "code": AgentConfig(
+                display_name="Code",
+                tools=["shell"],
+                worker_scope="user_agent",
+                named_workers=1,
+            ),
+        },
+    )
+    persist_entity_accounts(config, runtime_paths)
+    build = agents.create_agent(
+        "code",
+        config,
+        runtime_paths,
+        _identity(),
+        knowledge=None,
+        model=turn_model(config, runtime_paths, "code"),
+        provider=ScriptedModel([], capabilities=Capabilities(native_tool_search=mode == "native")),
+        plugins=config_plugins(config, runtime_paths),
+        tool_function_filter=lambda fn: (
+            fn.name
+            not in {
+                "filtered": {"run_worker_command"},
+                "no-search": {"tool_search", "call_tool"},
+            }.get(mode, ())
+        ),
+    )
+    definitions = set(build.spec.model_functions) - (
+        build.request_template.deferred_tools.names if mode == "portable" else frozenset()
+    )
+    assert "run_shell_command" in definitions
+    assert ("run_worker_command" in build.spec.functions) == (mode != "filtered")
+    assert {"tool_search", "call_tool"}.issubset(definitions) == (mode == "portable")
+    assert ("run_worker_command" in definitions) == (mode in {"native", "no-search"})
+    assert ("run_worker_command" in build.request_template.deferred_tools.names) == (mode in {"portable", "native"})
+
+
+@pytest.mark.asyncio
+async def test_environment_selection_is_isolated_locked_and_approval_bound(
+    runtime_paths: RuntimePaths,
+    backend: _FakeBackend,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The first image selection isolates and locks a worker, and rotation invalidates approval."""
+    from mindroom.approval.placement import approval_tool_digest  # noqa: PLC0415
+
+    key = "MINDROOM_KUBERNETES_WORKER_ENVIRONMENTS_JSON"
+    image = "runner/tools@sha256:" + "a" * 64
+    paths = replace(
+        runtime_paths,
+        process_env={
+            **runtime_paths.process_env,
+            key: json.dumps({"tools": {"image": image, "description": "Extra tools"}}),
+        },
+    )
+    toolkit, _ = _worker_shell(paths)
+    function = toolkit_function(toolkit, "run_worker_command")
+    assert function is not None
+    assert "Extra tools" in repr(function.parameters)
+    assert image not in repr(function.parameters)
+    worker = function.entrypoint
+    posts = _route_through(monkeypatch, backend)
+    with tool_runtime_context(_tool_context(paths)):
+        async with execution_resources(response=True, jobs_enabled=False):
+            await worker("plain", "true")
+            with pytest.raises(NamedWorkerError, match="locked"):
+                await worker("plain", "true", environment="tools")
+            with pytest.raises(NamedWorkerError, match="environment"):
+                await worker("new", "true", environment="missing")
+            with pytest.raises(NamedWorkerError, match="empty isolated"):
+                await worker("new", "true", environment="tools", sandbox=False)
+            await worker("new", "true", environment="tools")
+            await worker("new", "true")
+    plain, selected, reused = backend.specs
+    assert (plain.environment, plain.sandbox) == (None, None)
+    assert selected.environment is not None
+    assert selected.environment.image == image
+    assert selected == reused
+    assert selected.sandbox == WorkerSandboxConfig()
+    assert all("environment" not in payload["kwargs"] for _, payload in posts)
+    args = {"worker": "new", "args": "true", "environment": "tools"}
+    rotated = replace(paths, process_env={**paths.process_env, key: paths.process_env[key].replace("a" * 64, "b" * 64)})
+    assert approval_tool_digest("run_worker_command", args, paths) != approval_tool_digest(
+        "run_worker_command",
+        args,
+        rotated,
+    )
+
+
+def test_explicit_file_round_trip_never_follows_links_or_overwrites(tmp_path: Path) -> None:
+    """Binary and empty files survive exchange without allowing existing destinations or link sources."""
+    from mindroom.workers.command_files import (  # noqa: PLC0415
+        command_workspace,
+        encode_workspace_files,
+        publish_workspace_files,
+    )
+
+    (tmp_path / "binary").write_bytes(b"\0\xff\n")
+    (tmp_path / "empty").touch()
+    (tmp_path / "link").symlink_to(tmp_path / "binary")
+    with command_workspace(tmp_path) as root:
+        data = encode_workspace_files(root, ["binary", "empty"]).decode()
+        assert data == {"binary": b"\0\xff\n", "empty": b""}
+        publish_workspace_files(root, {"output/deep": data["binary"], "output/empty": data["empty"]})
+        with pytest.raises(ValueError, match="destination exists"):
+            publish_workspace_files(root, {"binary": b"wrong"})
+        with pytest.raises(ValueError, match="unsafe"):
+            encode_workspace_files(root, ["link"])
+    assert (tmp_path / "binary").read_bytes() == b"\0\xff\n"
+    assert (tmp_path / "output/deep").read_bytes() == b"\0\xff\n"
+    assert (tmp_path / "output/empty").read_bytes() == b""

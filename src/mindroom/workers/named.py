@@ -49,6 +49,7 @@ from mindroom.workers.backends.kubernetes_config import (
     NAMED_WORKERS_MAX_ENV,
     configured_named_workers_max,
     configured_sandbox_mount_blocking_runtime_class,
+    configured_worker_environments,
 )
 from mindroom.workers.models import SCRIPT_RESOURCE_PROFILE_NAMES, WorkerSandboxConfig
 from mindroom.workers.runtime import idle_worker_cleanup_runs, lease_configured_primary_worker_manager
@@ -68,7 +69,13 @@ if TYPE_CHECKING:
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
     from mindroom.workers.backend import WorkerBackend
-    from mindroom.workers.models import ProgressSink, ScriptResourceProfileName, WorkerHandle, WorkerSpec
+    from mindroom.workers.models import (
+        ProgressSink,
+        ScriptResourceProfileName,
+        WorkerEnvironment,
+        WorkerHandle,
+        WorkerSpec,
+    )
 
 type LockedWorkerSpec = tuple[ScriptResourceProfileName | None, WorkerSandboxConfig | None]
 
@@ -79,6 +86,7 @@ __all__ = [
     "auxiliary_scratch_reply",
     "deserialize_sandbox_config",
     "ensure_named_worker",
+    "named_worker_approval_lock",
     "named_worker_call",
     "named_worker_owner",
     "named_workers_refusal",
@@ -191,6 +199,8 @@ class _NamedWorker:
 
     resource_profile: ScriptResourceProfileName | None
     sandbox: WorkerSandboxConfig | None = None
+    environment: WorkerEnvironment | None = None
+    name: str = ""
     # What the backend ran the worker as when the last call ran in it, and how often that had started.
     start: tuple[str | None, int] | None = None
 
@@ -220,7 +230,7 @@ class _NamedWorkerFleet:
         self,
         call: NamedWorkerCall,
         worker_key: str,
-    ) -> LockedWorkerSpec:
+    ) -> _NamedWorker:
         """Record that ``call`` starts or reaches ``worker_key`` and return its locked size and sandbox; ``_lock`` is held.
 
         The first call admitted for a worker (or its persisted prelocked spec) locks its size and sandbox settings.
@@ -230,6 +240,9 @@ class _NamedWorkerFleet:
             msg = f"Cannot run in worker '{call.name}': its reply and that reply's background jobs have ended."
             raise NamedWorkerError(msg)
         worker = self.workers.get(worker_key)
+        if worker is not None and call.environment is not None and worker.environment != call.environment:
+            msg = f"Worker '{call.name}' is locked to its first environment."
+            raise NamedWorkerError(msg)
         locked = (worker.resource_profile, worker.sandbox) if worker is not None else self.prelocked.get(call.name)
         effective_profile, effective_sandbox = resolve_locked_worker_options(
             locked,
@@ -246,9 +259,14 @@ class _NamedWorkerFleet:
         ):
             raise NamedWorkerError(sandbox_mount_dir_runtime_class_refusal(runtime_class))
         if worker is None:
-            worker = self.workers[worker_key] = _NamedWorker(effective_profile, effective_sandbox)
+            worker = self.workers[worker_key] = _NamedWorker(
+                effective_profile,
+                effective_sandbox,
+                call.environment,
+                call.name,
+            )
         self.runtime_paths = call.runtime_paths
-        return worker.resource_profile, worker.sandbox
+        return worker
 
     def header(self, name: str, handle: WorkerHandle) -> str:
         """Return the line a call's result starts with: its worker, and whether this call ran in a new start of it."""
@@ -288,6 +306,7 @@ class NamedWorkerCall:
     _fleet: _NamedWorkerFleet
     sandbox: WorkerSandboxConfig | None = None
     sandbox_specified: bool = False
+    environment: WorkerEnvironment | None = None
 
     @property
     def auxiliary_scratch(self) -> bool:
@@ -348,6 +367,25 @@ def _owned_fleet(owner_id: str | None, *, auxiliary_scratch: bool) -> _NamedWork
         if bound_prelocked:
             fleet.prelocked.update(bound_prelocked)
         return fleet
+
+
+def named_worker_approval_lock(
+    worker: object,
+    *,
+    auxiliary_scratch: bool,
+) -> tuple[str | None, WorkerSandboxConfig | None] | None:
+    """Read an admitted worker's effective placement without creating a fleet or granting it access."""
+    context = get_tool_runtime_context()
+    owner = _current_named_worker_owner() or (context.turn_id if context is not None else None)
+    if owner is None or not isinstance(worker, str):
+        return None
+    with _lock:
+        fleet = _fleets.get((owner, auxiliary_scratch))
+        if fleet is not None:
+            for admitted in fleet.workers.values():
+                if admitted.name == worker:
+                    return admitted.environment.image if admitted.environment else None, admitted.sandbox
+    return None
 
 
 def _agent_limit(agent_name: str | None, config: Config | None) -> int:
@@ -603,6 +641,8 @@ def named_worker_call(
     runtime_paths: RuntimePaths,
     turn_id: str | None = None,
     auxiliary_scratch: bool = False,
+    environment: object = None,
+    isolated: bool = False,
 ) -> NamedWorkerCall | None:
     """Return the named worker a call's arguments ask for, or None for an ordinary shell call.
 
@@ -630,6 +670,19 @@ def named_worker_call(
         raise NamedWorkerError(refusal)
     validated_name, validated_profile = validate_named_worker_options(name, resource_profile, require_name=True)
     assert validated_name is not None
+    selected = None
+    if environment is not None:
+        catalog = configured_worker_environments(runtime_paths)
+        selected = catalog.get(environment) if isinstance(environment, str) else None
+        if selected is None:
+            msg = "Unknown worker environment; use an offered environment alias."
+            raise NamedWorkerError(msg)
+        isolated = True
+    if isolated:
+        if sandbox is False or mount_dir is not None or mount_read_only is True:
+            msg = "Worker environments and explicit files require an empty isolated sandbox without mounts."
+            raise NamedWorkerError(msg)
+        sandbox = True
     sandbox_config, sandbox_specified = parse_named_worker_sandbox(
         sandbox,
         mount_dir,
@@ -653,6 +706,7 @@ def named_worker_call(
         _fleet=fleet,
         sandbox=sandbox_config,
         sandbox_specified=sandbox_specified,
+        environment=selected,
     )
 
 
@@ -708,12 +762,13 @@ def ensure_named_worker(
                     )
                     raise NamedWorkerError(msg)
         with _lock:
-            resource_profile, sandbox = call._fleet.admit(call, worker_key)
+            admitted = call._fleet.admit(call, worker_key)
             spec = replace(
                 spec,
-                resource_profile=resource_profile,
-                sandbox=sandbox,
-                mirror_grantable_credentials=spec.mirror_grantable_credentials and sandbox is None,
+                resource_profile=admitted.resource_profile,
+                sandbox=admitted.sandbox,
+                environment=admitted.environment,
+                mirror_grantable_credentials=spec.mirror_grantable_credentials and admitted.sandbox is None,
             )
             _starting[worker_key] += 1
     try:

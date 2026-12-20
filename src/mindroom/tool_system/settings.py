@@ -710,6 +710,12 @@ def offered_functions(
         )
     ):
         available = tuple(name for name in available if name != "run_unsandboxed_shell_command")
+    if (
+        metadata.name == "shell"
+        and available is not None
+        and not (values.get("all") or values.get("enable_run_shell_command"))
+    ):
+        available = tuple(name for name in available if name != "run_worker_command")
     functions = None if available is None else offered(available, validate=validate_filters)
     if metadata.name == "shell" and not runs_in_worker and values.get("local_sandbox") == "read_only":
         return functions, False
