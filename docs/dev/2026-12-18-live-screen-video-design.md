@@ -1,6 +1,6 @@
-# Native screen video in a private voice call
+# Native video in a private voice call
 
-This proposal extends [private screen assistance](2026-12-16-desktop-copilot-design.md) so the speech model can follow an explicitly selected Mac window over time without asking a second model to inspect stills.
+This design extends [private screen assistance](2026-12-16-desktop-copilot-design.md) so the speech model can follow an explicitly selected screen or camera over time without asking a second model to inspect stills.
 The user should be able to ask the agent to watch a changing status and hear the result without speaking again.
 It does not grant control, enable generic track subscription, capture system audio, or change the authority of the paired helper.
 
@@ -12,7 +12,7 @@ The pinned LiveKit Agents OpenAI plugin uses WebSockets, and its delegation and 
 Keep that path for existing profiles and non-MatrixRTC transports rather than replacing it globally or patching the plugin's receive loop.
 
 Use an explicit, default-off `native_video` option for a `live` profile configured with `gpt-live-1.2`.
-MatrixRTC sessions using that opt-in put top-level `io.mindroom.native_video: true` on initial and refreshed `org.matrix.msc3401.call.member` events so the Mac can hide the native video option when unavailable; this hint grants no permission to share.
+MatrixRTC sessions using that opt-in advertise top-level `io.mindroom.native_video: true` and `io.mindroom.native_camera: true` on initial and refreshed `org.matrix.msc3401.call.member` events; these hints grant no permission to share.
 Keep the media peer in the isolated audio process, using LiveKit's exported `DuplexModel` and `DuplexSession` extension point to retain `AgentSession`, authorized microphone selection, playout, and interruption handling.
 The plugin hooks are provisional even though the base types are exported, so exercise them against the pinned SDK rather than assuming forward compatibility.
 Map provider events and greetings explicitly, subscribing before startup rather than relying on the later agent entry hook to catch startup events.
@@ -35,13 +35,18 @@ A fresh grant delivered eight frames from the new source without any further old
 ## Consent and first exposure
 
 The existing still-only approval cannot be upgraded silently because continuous viewing sends pictures during silence and the speech model can react to them independently.
-Offer a separate choice in the protected Mac picker that names OpenAI, explains the effect of Stop and distinguishes viewing from control.
-Carry the mode selected in the native confirmation through the helper's selection result and Electron's typed readiness result, never inferring continuous consent from a legacy boolean.
+For live screen sharing, require physical approval in the protected Mac screen picker, with a separate choice that names OpenAI, explains the effect of Stop, and distinguishes viewing from control.
+Carry the selected screen-sharing mode through the helper's selection result and Electron's typed readiness result, never inferring continuous consent from a legacy boolean.
+For live camera sharing, require explicit confirmation naming OpenAI in the trusted client before it sends camera frames; neither camera availability nor a generic camera track can authorize a share.
 Keep the warning about unencrypted media and the existing local exclusions and Stop control.
-A new share requires a new physical approval and fresh share ID, including after an interruption.
+A new share requires fresh approval and a fresh share ID, including after an interruption.
 
-Proposed wire contract: keep the strict `io.mindroom.screen_share.v1` and `io.mindroom.screen_share_ack.v1` messages unchanged for stills.
+Keep the strict `io.mindroom.screen_share.v1` and `io.mindroom.screen_share_ack.v1` messages unchanged for stills; a `source` field is invalid in v1.
 For native video use `io.mindroom.screen_share.v2` and `io.mindroom.screen_share_ack.v2`, with `v: 2`, `mode: openai_live_video`, and the same room, sending device, share, publication and active fields as v1.
+In v2 Start, Stop, Ready and Ack, omit `source` for a window or display and require `source: camera` for a camera; any other value is invalid.
+Camera `share_id` values must be canonical UUIDv4 strings; screen shares keep accepting canonical UUID strings regardless of version.
+Bind the source to the publication's video kind, exact SID and LiveKit source and name (`SOURCE_SCREENSHARE` with `mindroom.screen.v1:<share_id>` or `SOURCE_CAMERA` with `mindroom.camera.v1:<share_id>`).
+Use one consent slot across both sources so a replacement retires the previous share before subscribing to another one.
 As in v1, only Start and Stop for unencrypted media carry `media_e2ee: false` and the acknowledgement never negotiates media encryption.
 Verify the event type, exact fields, pinned Olm sender, original membership and media mode, and require a matching active publication for positive admission.
 Honor an authenticated Stop for the matching tuple even if the publisher has already unpublished or Start has not arrived, and do not depend on a live track to honor a rejection.
@@ -68,7 +73,7 @@ Disabling storage is not a claim about provider retention.
 
 Stop sharing ends the live view, not the conversation.
 Keep the same speech session so the caller can ask about an earlier view without a pause or a recap.
-The Mac confirmation must explain that OpenAI can still use what it already saw during this conversation.
+The confirmation must explain that OpenAI can still use what it already saw during this conversation.
 This applies to protected-window interruptions too, provided the voice call itself remains authorized.
 Tell the model that earlier images are historical, never evidence of the current view, and synchronize the current viewing state after standby.
 Only a new approved share may restore the view.
@@ -99,7 +104,7 @@ Frame ordinary delegated turns as fresh caller requests: neither context, assist
 Ordinary delegation can use the usual permitted Desktop and paired browser routes before authenticated Start, but cannot acquire a paired window control turn.
 Reserve either delimiter even in a malformed request so failed helper requests cannot switch to ordinary control.
 An explicitly chosen v1 still share on a native-capable profile retains its own image eligibility and stills transport; native video never falls back to v1 or becomes a still.
-For paired Desktop control, require a separate delimited spoken request for one named action, the exact live pairing, and the delegate's receipt of its own fresh helper image on that turn.
+For paired Desktop control, require a window share, a separate delimited spoken request for one named action, the exact live pairing, and the delegate's receipt of its own fresh helper image on that turn.
 Expose only that action to the delegate on a helper image turn; preserve existing policy and physical approvals, and do not retry a consumed action.
 Do not attach screen-track stills to v2 native delegations or persist video in transcripts, tools, request logs, retries or checkpoints.
 

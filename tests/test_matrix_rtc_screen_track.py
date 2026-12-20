@@ -224,20 +224,23 @@ async def test_four_changed_differences_since_last_encode(room: _Room) -> None:
 
 @pytest.mark.parametrize(
     "invalid",
-    ["participant", "sid", "nonce", "source", "kind", "muted", "plain", "disabled", "extra"],
+    ["participant", "sid", "name", "source", "kind", "muted", "plain", "disabled", "extra"],
 )
-async def test_no_speculative_subscription(room: _Room, invalid: str) -> None:
-    """Neither SFU metadata nor a generic encrypted share is consent."""
+@pytest.mark.parametrize("source", ["screen", "camera"])
+async def test_no_speculative_subscription(room: _Room, invalid: str, source: str) -> None:
+    """Neither SFU metadata nor a generic encrypted screen or camera is consent."""
     pub = room.publication
+    pub.name = f"mindroom.{source}.v1:{_SHARE}"
+    pub.source = rtc.TrackSource.SOURCE_CAMERA if source == "camera" else rtc.TrackSource.SOURCE_SCREENSHARE
     match invalid:
         case "participant":
             room.remote_participants = {"other": SimpleNamespace(identity="other", track_publications={})}
         case "sid":
             pub.sid = "TR_generic"
-        case "nonce":
-            pub.name = "screen"
+        case "name":
+            pub.name = source
         case "source":
-            pub.source = rtc.TrackSource.SOURCE_CAMERA
+            pub.source = rtc.TrackSource.SOURCE_CAMERA if source == "screen" else rtc.TrackSource.SOURCE_SCREENSHARE
         case "kind":
             pub.kind = rtc.TrackKind.KIND_AUDIO
         case "muted":
@@ -249,10 +252,21 @@ async def test_no_speculative_subscription(room: _Room, invalid: str) -> None:
         case "extra":
             room.remote_participants["other"] = SimpleNamespace(identity="other")
     room.publish()
-    room.authorize()
+    room.screen.authorize(_CALLER, _SHARE, _SID, source=source, on_sample=MagicMock(), on_video=MagicMock())
     pub.set_subscribed.assert_not_called()
     room.open_stream.assert_not_called()
     assert room.screen.latest() is None
+
+
+async def test_camera_publication_cannot_supply_stills(room: _Room) -> None:
+    """Even an exact camera binding is native-only and never enters the JPEG reader."""
+    room.publication.name = f"mindroom.camera.v1:{_SHARE}"
+    room.publication.source = rtc.TrackSource.SOURCE_CAMERA
+    room.publish()
+    lost = MagicMock()
+    room.screen.authorize(_CALLER, _SHARE, _SID, source="camera", on_sample=lost)
+    lost.assert_called_once_with(_SHARE, 0)
+    room.publication.set_subscribed.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -639,7 +653,8 @@ async def test_native_child_cannot_release_retired_sample_after_stop(  # noqa: P
         await asyncio.wait_for(old_stream.retired.wait(), 2)
         # A new local approval and publication; the session is deliberately the same.
         new_share = "0c34c939-49fd-4d76-bb76-ba5e22dd9786"
-        room.publication.name = f"mindroom.screen.v1:{new_share}"
+        room.publication.name = f"mindroom.camera.v1:{new_share}"
+        room.publication.source = rtc.TrackSource.SOURCE_CAMERA
         room.publication.track = None
         room.publication.subscribed = False
         room.open_stream.return_value = room.stream = _Stream()
@@ -650,6 +665,7 @@ async def test_native_child_cannot_release_retired_sample_after_stop(  # noqa: P
             2,
             lambda: events.append("fresh ready"),
             lambda *event: events.append(event),
+            source="camera",
         )
         assert events[-1] == "fresh ready"
         room.subscribed()
@@ -665,12 +681,15 @@ async def test_native_child_cannot_release_retired_sample_after_stop(  # noqa: P
         old_stream.release.set()
         await asyncio.wait_for(old_stream.closed.wait(), 2)
         session.publish_video.assert_called_once()
+        assert "camera sharing is on" in session.append_instructions.call_args.args[0]
+        live._native_event({"type": "session.resumed"})
+        assert "camera sharing is on" in session.append_instructions.call_args.args[0]
         assert predicate()  # A retired read cannot publish or revoke the new grant.
         live.clear_screen()
         assert not predicate()
         assert events[-1] == (new_share, 0)
         live._native_event({"type": "session.resumed"})
-        assert "is off" in session.append_instructions.call_args.args[0]
+        assert "camera sharing is off" in session.append_instructions.call_args.args[0]
         session.aclose.assert_not_called()
     finally:
         old_stream.release.set()

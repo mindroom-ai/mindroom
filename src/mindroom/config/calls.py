@@ -85,7 +85,7 @@ class LiveCallProfile(_CallProfileBase):
         default=False,
         strict=True,
         description=(
-            f"Enable native screen video on MatrixRTC with {OPENAI_LIVE_NATIVE_VIDEO}; "
+            f"Enable native screen and camera video on MatrixRTC with {OPENAI_LIVE_NATIVE_VIDEO}; "
             "direct WebSocket calls stay voice-only"
         ),
     )

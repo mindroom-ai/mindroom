@@ -299,6 +299,7 @@ class ProcessLiveVoiceBridge:
         share = self.current_screen_share()
         if (
             share is None
+            or share.source != "screen"
             or (share.identity, share.share_id) != (identity, share_id)
             or not self._agent_started
             or self._delegation_stopped()
@@ -525,17 +526,18 @@ class ProcessLiveVoiceBridge:
         # The child delegates only after StartAgent, which is sent after the options are set.
         assert options is not None
         action = native_control_action(prompt) if options.native_video else None
-        allow_desktop = not options.native_video or action is not None
-        desktop_turn.set(desktop if allow_desktop else None)
-        delegated_desktop.set(self.live_desktop if allow_desktop else None)
+        desktop_turn.set(desktop if not options.native_video or action is not None else None)
+        control_action = action if desktop is not None and self.current_desktop_turn() else None
         verified_caller_turn.set(options.native_video)
         try:
             # Both IPC messages can arrive in the same read before this task has even started.
             with self._screen.turn(
                 screen_frame if request == self._screen_request else None,
-                control_action=action if desktop is not None and self.current_desktop_turn() else None,
+                control_action=control_action,
             ) as admitted:
                 del screen_frame
+                allow_desktop = not options.native_video or (control_action is not None and admitted is not None)
+                delegated_desktop.set(self.live_desktop if allow_desktop else None)
                 if admitted is not None and options.on_screen_delegation is not None:
                     options.on_screen_delegation(admitted.device_id)
                 response = await options.respond(prompt, options.on_tools_executed)

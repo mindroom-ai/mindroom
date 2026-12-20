@@ -110,6 +110,7 @@ def build_membership_content(
         content["created_ts"] = created_ts
     if native_video:
         content["io.mindroom.native_video"] = True
+        content["io.mindroom.native_camera"] = True
     return content
 
 

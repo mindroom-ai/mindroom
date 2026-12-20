@@ -40,6 +40,7 @@ if TYPE_CHECKING:
     from livekit.plugins.openai.realtime import GPTLiveDelegation, GPTLiveSession
 
     from mindroom.matrix_rtc.live_webrtc import LiveWebRTCSession, SettledCallerRequest
+    from mindroom.matrix_rtc.screen_share import ScreenSource
 
 __all__ = ["LiveVoiceBridge", "LiveVoiceSession"]
 
@@ -101,8 +102,8 @@ def _commentary_chunks(text: str) -> Iterator[str]:
         yield text[start:]
 
 
-_VIEW_ON = "Live window sharing is on. Use only fresh frames for the current view. Don't announce this change."
-_VIEW_OFF = "Live window sharing is off. Earlier images are history only. Don't announce this change."
+_VIEW_ON = "Live {source} sharing is on. Use only fresh frames for the current view. Don't announce this change."
+_VIEW_OFF = "Live {source} sharing is off. Earlier images are history only. Don't announce this change."
 
 
 class _LiveDelegationRunner:
@@ -778,6 +779,7 @@ def _fresh_native_stamp(captured: int) -> bool:
 @dataclass(slots=True)
 class _NativeScreen:
     generation: int
+    source: ScreenSource = "screen"
     pending: tuple[rtc.VideoFrame, int, Callable[[], bool]] | None = None
     admitted: bool = False
     viewing: bool = False
@@ -789,6 +791,7 @@ class LiveVoiceBridge(LiveVoiceSession, RealtimeVoiceBridge):
 
     _screen: ScreenTrack | None = None
     _native: _NativeScreen | None = None
+    _last_view_source: ScreenSource = "screen"
     _native_session: LiveWebRTCSession | None = None
     _native_interrupted = False
     _retire_speech: Callable[[bool], None] | None = None
@@ -814,6 +817,7 @@ class LiveVoiceBridge(LiveVoiceSession, RealtimeVoiceBridge):
         *,
         on_ready: Callable[[], None] | None = None,
         on_video: Callable[[rtc.VideoFrame, int, Callable[[], bool]], None] | None = None,
+        source: ScreenSource = "screen",
     ) -> None:
         if (
             self._roster_vacated
@@ -838,6 +842,7 @@ class LiveVoiceBridge(LiveVoiceSession, RealtimeVoiceBridge):
             on_sample=report,
             on_ready=on_ready,
             on_video=on_video,
+            source=source,
         )
 
     def set_native_screen(
@@ -848,6 +853,8 @@ class LiveVoiceBridge(LiveVoiceSession, RealtimeVoiceBridge):
         generation: int,
         on_ready: Callable[[], None],
         on_frame: Callable[[str, int], None],
+        *,
+        source: ScreenSource = "screen",
     ) -> None:
         """Subscribe only to the exact publication, keeping its initial sample out of the provider."""
         self.clear_screen()
@@ -856,7 +863,7 @@ class LiveVoiceBridge(LiveVoiceSession, RealtimeVoiceBridge):
         if self._native_interrupted or session is None or not session.video_ready:
             on_frame(share_id, 0)
             return
-        grant = self._native = _NativeScreen(generation)
+        grant = self._native = _NativeScreen(generation, source)
 
         def lost(share_id: str, captured: int) -> None:
             if not captured and self._native is grant:
@@ -876,7 +883,7 @@ class LiveVoiceBridge(LiveVoiceSession, RealtimeVoiceBridge):
             self._publish_native(grant)
 
         # Each grant binds its own callbacks; a retired reader cannot report a later grant.
-        self._set_screen(identity, share_id, sid, lost, on_ready=on_ready, on_video=sample)
+        self._set_screen(identity, share_id, sid, lost, on_ready=on_ready, on_video=sample, source=source)
 
     def admit_native_screen(self, generation: int) -> None:
         """Apply only the parent reply for the current fresh sample generation."""
@@ -899,7 +906,8 @@ class LiveVoiceBridge(LiveVoiceSession, RealtimeVoiceBridge):
             self.clear_screen()
             return
         if not grant.viewing:
-            session.append_instructions(_VIEW_ON)
+            self._last_view_source = grant.source
+            session.append_instructions(_VIEW_ON.format(source=grant.source))
             grant.viewing = True
 
     def _stop_viewing(self) -> None:
@@ -910,14 +918,15 @@ class LiveVoiceBridge(LiveVoiceSession, RealtimeVoiceBridge):
             if (session := self._native_session) is not None:
                 session.clear_video()
                 if grant.viewing and session.video_ready:
-                    session.append_instructions(_VIEW_OFF)
+                    session.append_instructions(_VIEW_OFF.format(source=grant.source))
 
     def _native_event(self, event: dict[str, Any]) -> None:
         if event.get("type") in {"error", "session.closed"}:
             self.clear_screen()
         elif event.get("type") == "session.resumed" and self._native_session is not None:
             viewing = self._native and self._native.viewing and self._screen is not None and self._screen.active()
-            self._native_session.append_instructions(_VIEW_ON if viewing else _VIEW_OFF)
+            instructions = _VIEW_ON if viewing else _VIEW_OFF
+            self._native_session.append_instructions(instructions.format(source=self._last_view_source))
 
     def _invalidate_speech(self, *, capture_only: bool = True) -> None:
         if self._retire_speech is not None:

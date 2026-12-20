@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 from contextvars import copy_context
+from dataclasses import replace
+from pathlib import Path
 from typing import Any
 from unittest.mock import Mock
 from uuid import uuid4
@@ -255,22 +258,43 @@ def test_native_wire_reuses_publication_identity_without_cross_mode() -> None:
     }
 
 
+def test_visual_share_wire_enforces_source_specific_consent() -> None:
+    """Reject invalid payloads without imposing the camera UUID version on screen shares."""
+    fixture = json.loads(Path(__file__).with_name("fixtures").joinpath("matrix_rtc_visual_share_v2.json").read_text())
+    sender = fixture["caller_user_id"]
+    rejected = fixture["rejected_consent"]
+    for label, content in rejected.items():
+        assert parse_screen_share(content, sender, "ALICEDEV", native=content["v"] == 2) is None, label
+
+    screen = rejected["camera_wrong_uuid_version"].copy()
+    del screen["source"]
+    parsed = parse_screen_share(screen, sender, "ALICEDEV", native=True)
+    assert parsed is not None
+    share, _, _ = parsed
+    assert share.source == "screen"
+    assert share.share_id == screen["share_id"]
+
+
 @pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["screen", "camera"])
 async def test_native_readiness_precedes_pixels_and_first_admission_is_generation_bound(
     monkeypatch: pytest.MonkeyPatch,
+    source: str,
 ) -> None:
-    """Hold the first generation until parent privacy admission, and never expose a still."""
+    """Hold the first generation until privacy admission and allow control only for screens."""
     monkeypatch.setattr(screen_share, "_now_ms", lambda: _NOW)
     events = []
     screen = ScreenConsent(events.append)
+    share = replace(_SHARE, source=source)
     assert screen.update(
-        _SHARE,
+        share,
         active=True,
         allowed=lambda: True,
         ack=lambda active: events.append(("ack", active)),
         native_ready=lambda: events.append("ready"),
         native_admit=lambda: events.append("private"),
     )
+    assert events[0]["source"] == source
     generation = events[0]["generation"]
     screen.sample(_SHARE.share_id, _NOW, generation=generation)
     assert len(events) == 1
@@ -281,15 +305,17 @@ async def test_native_readiness_precedes_pixels_and_first_admission_is_generatio
     assert events[-1] == "ready"
     screen.sample(_SHARE.share_id, _NOW, generation=generation)
     assert events[-3:] == ["private", {"type": "AdmitScreen", "generation": generation}, ("ack", True)]
-    assert screen.current() is _SHARE
+    assert screen.current() is share
     with screen.turn(None):
         assert current_native_control() is None
         assert current_screen_turn() is None
     with screen.turn(_frame(), control_action="click"):
-        assert current_native_control() == "click"
-        assert current_screen_turn() is _SHARE
+        assert current_native_control() == ("click" if source == "screen" else None)
+        assert current_screen_turn() is (share if source == "screen" else None)
         assert current_screen_image(_SHARE.room_id, _SHARE.user_id) is None
-        screen.clear()
+        replacement = replace(share, share_id=str(uuid4()), source="camera" if source == "screen" else "screen")
+        # A replacement waiting for media keys must still retire the previous grant immediately.
+        assert not screen.update(replacement, active=True, allowed=lambda: True, available=lambda: None)
         assert current_screen_turn() is None
         assert current_native_control() is None
     screen.sample(_SHARE.share_id, _NOW, generation=generation)

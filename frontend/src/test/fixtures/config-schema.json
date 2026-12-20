@@ -4025,7 +4025,7 @@
         },
         "native_video": {
           "default": false,
-          "description": "Enable native screen video on MatrixRTC with gpt-live-1.2; direct WebSocket calls stay voice-only",
+          "description": "Enable native screen and camera video on MatrixRTC with gpt-live-1.2; direct WebSocket calls stay voice-only",
           "title": "Native Video",
           "type": "boolean"
         },
