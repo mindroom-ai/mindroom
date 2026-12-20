@@ -20,7 +20,7 @@ from mindroom.workflow_runs.models import NodeProtection, WorkflowNode, Workflow
 from mindroom.workflow_runs.saved import save_source
 from tests.fakes.scripted_model import Await, answer, usage
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
-from tests.test_workflow_local_integration import _kill_at, _start_job
+from tests.test_workflow_local_integration import _amend, _kill_at, _start_job
 from tests.test_workflow_local_integration import local_stack as local_stack  # noqa: PLC0414 - pytest fixture
 from tests.test_workflow_local_integration import parity_stack as parity_stack  # noqa: PLC0414 - pytest fixture
 from tests.tool_job_helpers import wait_for_status
@@ -54,10 +54,6 @@ def _hold_tool(stack: LocalWorkflowStack, *, line: str | None = None) -> tuple[a
 
     stack.counting_tool.after_effect = hold
     return reached, release
-
-
-async def _amend(stack: LocalWorkflowStack, run_id: str, *, source: str, reason: str) -> dict[str, str]:
-    return json.loads(await stack.call("workflow_write", action="amend", run_id=run_id, source=source, reason=reason))
 
 
 @pytest.mark.asyncio

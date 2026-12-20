@@ -1,7 +1,6 @@
 > Workflows — Script calls, agents & sessions. Public page: https://docs.mindroom.chat/tools/workflows/ · Task map: `page__tools__workflows__index.md`
 
 
-
 ## What The Script Can Call
 
 ```python
@@ -120,16 +119,17 @@ Every call of a run takes the same check before it is saved or sent: the run's s
 That holds for `tool()`, for an agent behind `tool("delegate", ...)`, for `agent()`, and for each attempt.
 A call made while that access cannot be answered yet, for example while the bot is restarting, waits and is asked again.
 
-A turn that fails raises `AgentError`, whose `kind` says how: `failed`, `cancelled`, `timeout`, `schema`, `refused`, `interrupted`, or `indeterminate`.
+A turn that fails raises `AgentError`, whose `kind` says how: `failed`, `cancelled`, `skipped`, `timeout`, `schema`, `refused`, `interrupted`, or `indeterminate`.
 A turn that may not start, for example because the model name is unknown or the agent may not reply to the requester, is `refused` with the sentence `run_subagent` gives.
 `tools`, `skills` or `knowledge` without `system_prompt` is refused with `tools, skills and knowledge narrow a copy only together with system_prompt=.`
 If `name="reviewer"` is a configured agent but `agent_name` is omitted, the run logs `name="reviewer" only labels or addresses the node; it does not select an agent. Use agent_name="reviewer" to run that agent.`
 Stopping one agent from the Sub-agents panel fails only that call with kind `cancelled`; the run goes on.
-An agent that had started a tool call ends `indeterminate` instead, however its turn ended: it failed, it ran out of its `timeout`, or it was stopped, alone or with its run.
+A [reviewer skip](#skip-a-running-reviewer) that proves a clean stop raises `AgentError(kind="skipped")`, even if the reviewer had completed a read-only call.
+A failed, timed-out, or stopped turn that may have written ends `indeterminate` instead; this also applies to a requested skip when the outcome or effects are unknown.
 On an indeterminate agent call, `exc.cause == "timeout"` explains that the turn ran out of time; `exc.cause` is otherwise `None`.
 `exc.kind` still governs replay safety: `indeterminate` means check for side effects before retrying, regardless of `exc.cause`.
 No resume runs it again without `rerun`.
-A turn whose record shows that it started no tool call keeps its kind and runs again on resume.
+A turn proved not to have written keeps its failure kind; a clean skip stays skipped instead of running again on ordinary resume.
 A Stop while background jobs are off cannot read an agent's turn, so an agent that was given a job ends `indeterminate` then too.
 A Stop of the run asks all its agents to end at once and waits up to 30 seconds for them together, then reads what each agent did.
 
@@ -168,7 +168,8 @@ It needs no special tool, so it works with every model, in standard and in minim
 - An answer without a JSON value, or with one that does not match, is corrected by the same agent in a further turn: `Your answer did not match the schema: <error>. Reply with only the corrected fenced json block.`
   The agent keeps its conversation, each turn is a job and a [cost](#cost) entry of its own, and the turns share the call's `timeout`.
 - After 5 turns the call raises `AgentError` with kind `schema`: `Agent '<name>' did not return JSON matching the schema after 5 attempts. Last error: <error>.`
-  A resume runs it again, unless one of its turns started a tool call: then the call is `indeterminate`, as any call that may have written.
+  A resume runs it again unless a tool call in any turn may have written, in which case it is `indeterminate` and must be named in `rerun` to run again.
+  A recorded read-only tool call does not by itself prevent replay.
   The same holds when a further turn fails, is cancelled, times out or is cut off by a restart: what an earlier turn did still counts.
 - `schema` and `output_path` cannot be used together, since the file would hold an answer before it is checked.
   Such a call fails with kind `schema` before any agent starts.

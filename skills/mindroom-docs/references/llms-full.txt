@@ -11190,6 +11190,7 @@ workflow_write(action="start", source=None, path=None, name=None, args=None, tit
 workflow_write(action="cancel", run_id=...)
 workflow_write(action="steer", run_id=..., message=...)
 workflow_write(action="amend", run_id=..., source=None, path=None, reason=...)
+workflow_write(action="skip", run_id=..., node_id="n10", reason=..., attempt=None)
 workflow_write(action="resume", run_id=..., source=None, path=None, rerun=None, max_cost_usd=None)
 workflow_write(action="save", run_id=..., name=..., description=None)
 ```
@@ -11236,8 +11237,8 @@ A run that another call resumed since belongs to that call: the earlier one neit
 ## Steer Or Amend A Live Run
 
 The original requester can intervene in a root run through the owning agent's own Matrix bot in the exact room and thread, with current direct workflow tool access and the usual approval and hook policy.
-Calls through a team, including an ad hoc team, cannot steer or amend, and a direct turn cannot control a run started through a team's bot or another agent's bot.
-An interactive approval card for either action can expose the submitted arguments to the room, even though the workflow progress card does not.
+Calls through a team, including an ad hoc team, cannot use live controls, and a direct turn cannot control a run started through a team's bot or another agent's bot.
+An interactive approval card for a live control can expose the submitted arguments to the room, even though the workflow progress card does not.
 These calls return inline; omit `background_after`.
 Headless sessions, unattended or indirect calls, delegated children, and restricted turns cannot use them.
 
@@ -11267,6 +11268,39 @@ The replacement runs on a separate thread, so avoid Python features that require
 An explicit [resume](#resume-a-run) remains the way to rerun past calls deliberately.
 These guarantees cover recorded workflow SDK calls, not file writes, subprocesses, or other side effects done directly in Python.
 
+
+### Skip a running reviewer
+
+Find the running standalone `agent()` call with `workflow_read(action="get", run_id=...)`, then use `action="node"` to read its `branch.group_id` and zero-based `branch.index` in `parallel()` or `foreach()`.
+This also works when a fan-out item calls the reviewer through an inline saved `run()`.
+If the current script handles the intended skip, request it directly; otherwise **first** queue a complete `amend` that wraps the identical group or its enclosing saved `run()` with a handler like this, using the reported index:
+
+```python
+from mindroom.workflow import AgentError, PartialFailure
+
+try:
+    results = run_reviews()  # Keep the same parallel() or foreach() calls.
+except PartialFailure as exc:
+    error = exc.errors.get(9)
+    if set(exc.errors) != {9} or not isinstance(error, AgentError) or error.kind != "skipped":
+        raise
+    results = exc.results
+```
+
+For nested fan-outs, follow the recorded branch indexes through each enclosing `PartialFailure` before accepting the innermost skip.
+**Then** call `workflow_write(action="skip", run_id=..., node_id="n10", reason="Nine reviews suffice")`, supplying the observed `attempt` if it is not the first attempt.
+This targets one currently running reviewer, not sessions, proxy calls, or a structured answer's correction turn.
+Older workflow workers refuse the skip without stopping the reviewer.
+A `requested` receipt is not proof of a skip: inspect `action="node"` for the real outcome, and check `action="get"` for the amendment decision and final report.
+An answer that won the race is kept, and the pending amendment can still apply at an ordinary cut.
+A stop with unknown effects is not a clean skip or an undo.
+If a reviewer may need to be skipped, give it the review material upfront or use known read-only tools.
+Even `git diff` through a general shell tool can count as a possible write and prevent a clean skip.
+The skip-specific cut opens only after the group has settled and the original would fail from the skip alone.
+An uncaught failure without an accepted replacement still fails the run, with the other results retained at their original positions.
+Ordinary resume of the same call reuses a clean skip; use explicit `rerun` to retry it deliberately.
+Keep a skip-capable backend when recovering or resuming workflows with recorded skips, including runs that have already ended.
+An older backend can dispatch the same reviewer again on ordinary resume or lose a queued amendment during recovery after interruption.
 
 ## What The Script Can Call
 
@@ -11386,16 +11420,17 @@ Every call of a run takes the same check before it is saved or sent: the run's s
 That holds for `tool()`, for an agent behind `tool("delegate", ...)`, for `agent()`, and for each attempt.
 A call made while that access cannot be answered yet, for example while the bot is restarting, waits and is asked again.
 
-A turn that fails raises `AgentError`, whose `kind` says how: `failed`, `cancelled`, `timeout`, `schema`, `refused`, `interrupted`, or `indeterminate`.
+A turn that fails raises `AgentError`, whose `kind` says how: `failed`, `cancelled`, `skipped`, `timeout`, `schema`, `refused`, `interrupted`, or `indeterminate`.
 A turn that may not start, for example because the model name is unknown or the agent may not reply to the requester, is `refused` with the sentence `run_subagent` gives.
 `tools`, `skills` or `knowledge` without `system_prompt` is refused with `tools, skills and knowledge narrow a copy only together with system_prompt=.`
 If `name="reviewer"` is a configured agent but `agent_name` is omitted, the run logs `name="reviewer" only labels or addresses the node; it does not select an agent. Use agent_name="reviewer" to run that agent.`
 Stopping one agent from the Sub-agents panel fails only that call with kind `cancelled`; the run goes on.
-An agent that had started a tool call ends `indeterminate` instead, however its turn ended: it failed, it ran out of its `timeout`, or it was stopped, alone or with its run.
+A [reviewer skip](#skip-a-running-reviewer) that proves a clean stop raises `AgentError(kind="skipped")`, even if the reviewer had completed a read-only call.
+A failed, timed-out, or stopped turn that may have written ends `indeterminate` instead; this also applies to a requested skip when the outcome or effects are unknown.
 On an indeterminate agent call, `exc.cause == "timeout"` explains that the turn ran out of time; `exc.cause` is otherwise `None`.
 `exc.kind` still governs replay safety: `indeterminate` means check for side effects before retrying, regardless of `exc.cause`.
 No resume runs it again without `rerun`.
-A turn whose record shows that it started no tool call keeps its kind and runs again on resume.
+A turn proved not to have written keeps its failure kind; a clean skip stays skipped instead of running again on ordinary resume.
 A Stop while background jobs are off cannot read an agent's turn, so an agent that was given a job ends `indeterminate` then too.
 A Stop of the run asks all its agents to end at once and waits up to 30 seconds for them together, then reads what each agent did.
 
@@ -11434,7 +11469,8 @@ It needs no special tool, so it works with every model, in standard and in minim
 - An answer without a JSON value, or with one that does not match, is corrected by the same agent in a further turn: `Your answer did not match the schema: <error>. Reply with only the corrected fenced json block.`
   The agent keeps its conversation, each turn is a job and a [cost](#cost) entry of its own, and the turns share the call's `timeout`.
 - After 5 turns the call raises `AgentError` with kind `schema`: `Agent '<name>' did not return JSON matching the schema after 5 attempts. Last error: <error>.`
-  A resume runs it again, unless one of its turns started a tool call: then the call is `indeterminate`, as any call that may have written.
+  A resume runs it again unless a tool call in any turn may have written, in which case it is `indeterminate` and must be named in `rerun` to run again.
+  A recorded read-only tool call does not by itself prevent replay.
   The same holds when a further turn fails, is cancelled, times out or is cut off by a restart: what an earlier turn did still counts.
 - `schema` and `output_path` cannot be used together, since the file would hold an answer before it is checked.
   Such a call fails with kind `schema` before any agent starts.
@@ -11793,15 +11829,16 @@ def main(args):
 A run that has not ended is refused with `Run <id> is still running. Cancel it first.`
 Switching into or out of [off-cluster scratch mode](https://docs.mindroom.chat/deployment/kubernetes/#off-cluster-scratch-workers) requires starting a new run instead of resuming an existing one, even with `rerun`.
 The next attempt runs the script from the top, and each call gets its saved result instead of running again.
-Resume retries only calls proven not to have started.
-A call that may have written (a tool that raised, an agent that made tool calls) is `indeterminate`: check its effect, then name it in `rerun`.
+Resume retries failed or cancelled calls whose records rule out writes, except intentional skips.
+A call that may have written is `indeterminate`: check its effect, then name it in `rerun`.
 
 - A call that completed with the same arguments returns its saved result at once.
-- A call that failed or was cancelled before its tool was started, or an agent before it started a tool call, runs again.
-  Any other call that did not complete is `indeterminate`: no write is made twice unless `rerun` names its call.
-- In each sequence of calls, the first call that runs again makes every call after it run again too, because it may have changed what they see.
+- A failed or cancelled call ordinarily runs again when its record rules out writes.
+- An intentionally skipped reviewer with the same call identity raises the recorded `AgentError(kind="skipped")` again, even when an earlier result changes.
+  An explicit `rerun` or changing the review prompt allows a new review.
+- In each sequence of calls, the first call that runs again makes later calls run again too, apart from retained skips and indeterminate calls.
   Each item of a `foreach` and each function of a `parallel` is a sequence of its own, so one item that runs again leaves the other items alone; the calls after that fan-out run again.
-- A `cached=False` call always runs again; the calls after it are reused when it returns the same result as before, compared whole and as JSON, so `1` and `1.0` differ.
+- A `tool()` or `shell()` call with `cached=False` always runs again; the calls after it are reused when it returns the same result as before, compared whole and as JSON, so `1` and `1.0` differ.
   That also holds when the call's arguments were edited, as long as no call before it ran again and `rerun` does not name it.
 - A call that ended `indeterminate` raises a `WorkflowError` with `kind="indeterminate"` on every attempt, whatever its arguments are now (`AgentError` for agent turns, `ToolError` for tools).
   Check its effect, then name it in `rerun`, for example `workflow_write(action="resume", run_id=..., rerun=["n4"])`, to run it again; `workflow_read(action="get", run_id=..., nodes="failed")` lists the IDs.
@@ -21163,13 +21200,13 @@ A worker isolates the unconfined tools that support worker routing (`shell`, `do
 The rest require the primary runtime and cannot run in a worker (`claude_agent`, `duckdb`, `pandas`, `sql`, `composio`, `browserbase`, and `stdio` MCP servers), so enable them only for agents trusted with everything the primary runtime can reach.
 `script` also runs in the primary process, but there it only reads the one source file it launches, from the agent workspace through no-follow descriptors whatever the agent's `file_access`, so it declares no file access; its scripts run on the worker backend.
 `workflow` runs in the primary process in the same way: for a start, edit, or live amendment by path it reads the one workspace source file using the authorized script source reader, and declares no file access.
-Live steering and amendment require the initiating requester and agent, matching the saved Matrix recipient, room, resolved thread, and session, with current tool access under normal policy and approvals.
+Live steering, amendment, and skip require the initiating requester and agent, matching the saved Matrix recipient, room, resolved thread, and session, with current tool access under normal policy and approvals.
 The saved recipient must be the agent itself, and callers in a team history scope cannot intervene even if that agent is the team's Matrix responder.
 An ad hoc team using the agent's own bot can leave the same saved owner as a direct start, because the team scope is available on the live call but not on the saved run.
 Detached, delegated, indirect, unattended, and restricted callers cannot borrow the run's grants.
 An amendment replays in the existing worker, with recorded SDK operations read-only until the server accepts the prefix and fences the old continuation.
 This fence does not confine arbitrary Python or undo effects outside the SDK; the worker remains the security boundary.
-Room workflow progress and tool trace previews do not include proposed source, the reason, or owner mail.
+Room workflow progress and tool trace previews do not include proposed source, amendment or skip reasons, or owner mail.
 Standard interactive approval sends a separate card to the conversation and may include the submitted source, reason or message for review.
 A shared-room approval card is not a private channel.
 Its scripts run in a dedicated worker when a worker backend is configured, and never fall back to the host when that backend is down.
@@ -31254,6 +31291,13 @@ Before upgrading, close call transcript ingress over both direct HTTP and Matrix
 Reopen ingress only after all Core processes serving the deployment are on the new version.
 Do not downgrade in place or allow automatic rollback to an older Core against the upgraded transcript database, even with HTTP closed: the older background worker can settle external calls as native calls.
 To roll back, stop all writers and restore the coordinated pre-upgrade backup before starting the older Core.
+
+## Workflow reviewer skips
+
+Once a reviewer skip has been used, keep a skip-capable backend for that storage, even after the run ends.
+Do not downgrade in place or allow automatic rollback to a backend without skip support: ordinary resume can dispatch the same reviewer again, and recovery after interruption can lose a queued amendment.
+If rollback is required, stop all writers and restore the coordinated offline pre-upgrade backup of configuration and persistent storage before starting the older backend.
+Restoring storage does not undo external effects.
 
 ## Room Files, share queue, and standing sharing rules removal
 

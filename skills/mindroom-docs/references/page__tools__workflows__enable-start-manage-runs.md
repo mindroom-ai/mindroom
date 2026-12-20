@@ -76,6 +76,7 @@ workflow_write(action="start", source=None, path=None, name=None, args=None, tit
 workflow_write(action="cancel", run_id=...)
 workflow_write(action="steer", run_id=..., message=...)
 workflow_write(action="amend", run_id=..., source=None, path=None, reason=...)
+workflow_write(action="skip", run_id=..., node_id="n10", reason=..., attempt=None)
 workflow_write(action="resume", run_id=..., source=None, path=None, rerun=None, max_cost_usd=None)
 workflow_write(action="save", run_id=..., name=..., description=None)
 ```
@@ -122,8 +123,8 @@ A run that another call resumed since belongs to that call: the earlier one neit
 ## Steer Or Amend A Live Run
 
 The original requester can intervene in a root run through the owning agent's own Matrix bot in the exact room and thread, with current direct workflow tool access and the usual approval and hook policy.
-Calls through a team, including an ad hoc team, cannot steer or amend, and a direct turn cannot control a run started through a team's bot or another agent's bot.
-An interactive approval card for either action can expose the submitted arguments to the room, even though the workflow progress card does not.
+Calls through a team, including an ad hoc team, cannot use live controls, and a direct turn cannot control a run started through a team's bot or another agent's bot.
+An interactive approval card for a live control can expose the submitted arguments to the room, even though the workflow progress card does not.
 These calls return inline; omit `background_after`.
 Headless sessions, unattended or indirect calls, delegated children, and restricted turns cannot use them.
 
@@ -152,3 +153,37 @@ The replacement cannot take over if past calls cannot be verified, for example o
 The replacement runs on a separate thread, so avoid Python features that require the main thread, such as installing signal handlers.
 An explicit [resume](#resume-a-run) remains the way to rerun past calls deliberately.
 These guarantees cover recorded workflow SDK calls, not file writes, subprocesses, or other side effects done directly in Python.
+
+
+### Skip a running reviewer
+
+Find the running standalone `agent()` call with `workflow_read(action="get", run_id=...)`, then use `action="node"` to read its `branch.group_id` and zero-based `branch.index` in `parallel()` or `foreach()`.
+This also works when a fan-out item calls the reviewer through an inline saved `run()`.
+If the current script handles the intended skip, request it directly; otherwise **first** queue a complete `amend` that wraps the identical group or its enclosing saved `run()` with a handler like this, using the reported index:
+
+```python
+from mindroom.workflow import AgentError, PartialFailure
+
+try:
+    results = run_reviews()  # Keep the same parallel() or foreach() calls.
+except PartialFailure as exc:
+    error = exc.errors.get(9)
+    if set(exc.errors) != {9} or not isinstance(error, AgentError) or error.kind != "skipped":
+        raise
+    results = exc.results
+```
+
+For nested fan-outs, follow the recorded branch indexes through each enclosing `PartialFailure` before accepting the innermost skip.
+**Then** call `workflow_write(action="skip", run_id=..., node_id="n10", reason="Nine reviews suffice")`, supplying the observed `attempt` if it is not the first attempt.
+This targets one currently running reviewer, not sessions, proxy calls, or a structured answer's correction turn.
+Older workflow workers refuse the skip without stopping the reviewer.
+A `requested` receipt is not proof of a skip: inspect `action="node"` for the real outcome, and check `action="get"` for the amendment decision and final report.
+An answer that won the race is kept, and the pending amendment can still apply at an ordinary cut.
+A stop with unknown effects is not a clean skip or an undo.
+If a reviewer may need to be skipped, give it the review material upfront or use known read-only tools.
+Even `git diff` through a general shell tool can count as a possible write and prevent a clean skip.
+The skip-specific cut opens only after the group has settled and the original would fail from the skip alone.
+An uncaught failure without an accepted replacement still fails the run, with the other results retained at their original positions.
+Ordinary resume of the same call reuses a clean skip; use explicit `rerun` to retry it deliberately.
+Keep a skip-capable backend when recovering or resuming workflows with recorded skips, including runs that have already ended.
+An older backend can dispatch the same reviewer again on ordinary resume or lose a queued amendment during recovery after interruption.

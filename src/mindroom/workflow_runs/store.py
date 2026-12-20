@@ -50,6 +50,7 @@ from mindroom.workflow_runs.postgres_backend import (
     PostgresSchemaError,
 )
 from mindroom.workflow_runs.replay import (
+    DIRTY_AGENT_PREFIX,
     DIRTY_DIGEST,
     has_amendment_proof,
     mandatory_history,
@@ -553,6 +554,7 @@ class WorkflowRunStore:
         admit: Callable[[], str | None],
         *,
         offered: Sequence[WorkflowNode] = (),
+        skipped_group: str | None = None,
     ) -> tuple[str, list[WorkflowNode]] | str | None:
         """Persist an exact cut or settle its proposal under the same run fence."""
 
@@ -570,7 +572,7 @@ class WorkflowRunStore:
             if status == pending["status"] == "validating":
                 refusal = _VALIDATION_INTERRUPTED
             if status == "validating" and refusal is None:
-                return _offer_cut(connection, run, pending)
+                return _offer_cut(connection, run, pending, skipped_group=skipped_group)
             decision = "rejected" if refusal is not None else status
             if decision == "applied":
                 _write_run(
@@ -2048,6 +2050,8 @@ def _offer_cut(
     connection: WorkflowConnection,
     run: WorkflowRun,
     pending: WorkflowRow,
+    *,
+    skipped_group: str | None,
 ) -> tuple[str, list[WorkflowNode]] | None:
     blocker = connection.execute(
         "SELECT 1 FROM workflow_nodes WHERE run_id = ? AND state IN ('queued', 'running', 'waiting') "  # noqa: S608
@@ -2058,6 +2062,8 @@ def _offer_cut(
         return None
     rows = list(map(_node_from_row, _select_node_rows(connection, "run_id = ?", (run.run_id,), light=True)))
     cut = [row for row in sdk_transcript(rows, run.attempt) if mandatory_history(row)]
+    if skipped_group is not None and not _proved_skip_cut(cut, skipped_group):
+        return None
     if (missing := next((row for row in cut if not has_amendment_proof(row)), None)) is not None:
         _close_amendments(connection, run.run_id, "rejected", f"Cannot verify the original request of n{missing.seq}.")
         return None
@@ -2068,6 +2074,32 @@ def _offer_cut(
         (run.epoch, run.run_id, pending["id"]),
     )
     return pending["source"], cut
+
+
+def _proved_skip_cut(cut: list[WorkflowNode], group_key: str) -> bool:
+    """Prove a recorded skip in the reported fan-out at a root or inline saved run() boundary."""
+    groups = {node.key: node for node in cut if node.kind == "group" and node.state is WorkflowNodeState.COMPLETED}
+    fanout = groups.get(group_key)
+    if fanout is None or fanout.request.get("op") not in {"parallel", "foreach"}:
+        return False
+    anchor = fanout
+    while (parent_key := parent_group(anchor.lane)) is not None:
+        parent = groups.get(parent_key)
+        if parent is None or parent.request.get("op") != "run" or parent.members != (anchor.lane,):
+            return False
+        # Strict candidate replay already checks the exact saved-source pin for every enclosing run().
+        anchor = parent
+    if any(not node.lane and node.idx > anchor.idx for node in cut):
+        return False
+    fanout_prefix = f"{fanout.lane}/{fanout.idx}:"
+    # Only the SDK sees which errors escaped; every row, even a handled failure, still needs exact replay.
+    return any(
+        node.lane.startswith(fanout_prefix)
+        and node.kind == "agent"
+        and node.state is WorkflowNodeState.FAILED
+        and (node.error or {}).get("kind") == "skipped"
+        for node in cut
+    )
 
 
 def _set_protection(
@@ -2213,8 +2245,10 @@ def _forget_after(connection: WorkflowConnection, run_id: str, key: str, attempt
     """Mark each earlier-attempt call after *key* dirty so it runs again when reached.
 
     What follows the node in its lane or in a lane opened there, and the same after each group around it, gets
-    `DIRTY_DIGEST` (including live rows from earlier attempts). Explicit reruns (`digest = ''`) and indeterminate
-    rows keep their own digests and rules, and no row of the node's own attempt or a later one is touched.
+    a dirty marker (including live rows from earlier attempts). Agents keep their original identity in the marker
+    so a clean skip can still be replayed after its job settles. Explicit reruns (`digest = ''`) and indeterminate
+    rows keep their own digests and rules.
+    No row of the node's own attempt or a later one is touched.
     """
     # A reservation is attempt zero; the engine creates nodes only after the first attempt starts.
     if attempt <= 1:
@@ -2230,8 +2264,9 @@ def _forget_after(connection: WorkflowConnection, run_id: str, key: str, attempt
             group = parent_group(lane)
         connection.execute(
             """
-            UPDATE workflow_nodes n SET digest = ? WHERE run_id = ?
-            AND state != 'indeterminate' AND digest != '' AND attempt < ? AND protected = 0
+            UPDATE workflow_nodes n SET digest = CASE WHEN kind = 'agent' THEN ? || digest ELSE ? END
+            WHERE run_id = ? AND state != 'indeterminate' AND attempt < ? AND protected = 0
+            AND digest NOT IN ('', ?) AND substr(digest, 1, ?) != ?
             AND EXISTS (
                 SELECT 1 FROM unnest(?::text[], ?::bigint[]) AS g(lane, idx)
                 WHERE (n.lane = g.lane AND n.idx > g.idx)
@@ -2239,19 +2274,39 @@ def _forget_after(connection: WorkflowConnection, run_id: str, key: str, attempt
                       AND COALESCE(substring(substr(n.lane, char_length(g.lane) + 2) FROM '^[+-]{0,1}[0-9]+')::bigint, 0) > g.idx)
             )
             """,
-            (DIRTY_DIGEST, run_id, attempt, lanes, indices),
+            (
+                DIRTY_AGENT_PREFIX,
+                DIRTY_DIGEST,
+                run_id,
+                attempt,
+                DIRTY_DIGEST,
+                len(DIRTY_AGENT_PREFIX),
+                DIRTY_AGENT_PREFIX,
+                lanes,
+                indices,
+            ),
         )
         return
     group = key
     while group is not None:
         lane, index = split_key(group)
         connection.execute(
-            "UPDATE workflow_nodes SET digest = :dirty WHERE run_id = :run "
-            "AND state != 'indeterminate' AND digest != '' "
+            "UPDATE workflow_nodes SET digest = CASE WHEN kind = 'agent' THEN :prefix || digest ELSE :dirty END "
+            "WHERE run_id = :run AND state != 'indeterminate' "
+            "AND digest NOT IN ('', :dirty) AND substr(digest, 1, :prefix_size) != :prefix "
             "AND attempt < :attempt AND protected = 0 "
             "AND ((lane = :lane AND idx > :idx) "
             "OR (substr(lane, 1, :size + 1) = :lane || '/' AND CAST(substr(lane, :size + 2) AS INTEGER) > :idx))",
-            {"dirty": DIRTY_DIGEST, "run": run_id, "attempt": attempt, "lane": lane, "idx": index, "size": len(lane)},
+            {
+                "dirty": DIRTY_DIGEST,
+                "run": run_id,
+                "attempt": attempt,
+                "lane": lane,
+                "idx": index,
+                "size": len(lane),
+                "prefix_size": len(DIRTY_AGENT_PREFIX),
+                "prefix": DIRTY_AGENT_PREFIX,
+            },
         )
         group = parent_group(lane)
 

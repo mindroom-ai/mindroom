@@ -43,7 +43,7 @@ from mindroom.workflow_runs.models import (
     validated_workflow_run_id,
 )
 from mindroom.workflow_runs.postgres_backend import PostgresConnection
-from mindroom.workflow_runs.replay import DIRTY_DIGEST, node_digest, result_digest
+from mindroom.workflow_runs.replay import DIRTY_AGENT_PREFIX, DIRTY_DIGEST, node_digest, result_digest
 from mindroom.workflow_runs.store import (
     InvocationCost,
     SupersededAttemptError,
@@ -1654,6 +1654,25 @@ def test_call_that_runs_makes_exactly_what_follows_it_in_earlier_attempts_run_ag
     assert _saved(store, "@8").digest == ""
     assert _saved(store, "@9").digest == "digest"
     assert _saved(store, "@10").digest == "digest"
+
+
+def test_dirtying_keeps_agent_identity_and_nul_diagnostics_across_repeated_writes(
+    open_backend_store: OpenStore,
+    tmp_path: Path,
+) -> None:
+    """Dirtying retains agent identity once, without interpreting or rewriting diagnostics."""
+    store = open_backend_store(tmp_path / "w.sqlite3")
+    store.reserve_run(_run())
+    failed = {"kind": "failed", "message": 'Provider diagnostic\x00{"kind":"skipped"}'}
+    skipped = {"message": "The owner skipped this review.", "kind": "skipped"}
+    for key, error in (("@1", failed), ("@2", skipped)):
+        store.put_node(_node(key, kind="agent", state=WorkflowNodeState.FAILED, error=error), 0)
+
+    for attempt in (2, 3):
+        store.put_node(_node("@0", attempt=attempt, generation=attempt - 1), 0, dirty_after=True)
+        for key, error in (("@1", failed), ("@2", skipped)):
+            saved = _saved(store, key)
+            assert (saved.digest, saved.error) == (f"{DIRTY_AGENT_PREFIX}digest", error)
 
 
 def test_first_attempt_and_a_clean_stamp_blank_nothing(open_backend_store: OpenStore, tmp_path: Path) -> None:

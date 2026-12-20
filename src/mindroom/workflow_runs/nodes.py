@@ -77,7 +77,6 @@ from mindroom.workflow_runs.models import (
 from mindroom.workflow_runs.peers import finish_inbox, prepare_script_peer, session_turn_message, valid_wait_seconds
 from mindroom.workflow_runs.replay import (
     CALLING_NODE,
-    DIRTY_DIGEST,
     INTERRUPTED,
     NO_AGENTS,
     OWNER_NOT_READY,
@@ -90,6 +89,7 @@ from mindroom.workflow_runs.replay import (
     decide,
     indeterminate,
     is_direct_agent,
+    is_dirty_digest,
     mandatory_history,
     nested_key,
     node_digest,
@@ -268,7 +268,7 @@ def _attempt_run_id(attempt: ScriptRunRecord) -> str:
 
 async def _served_run(engine: WorkflowEngine, attempt: ScriptRunRecord, run_id: str) -> WorkflowRun:
     run = await run_blocking_until_complete(engine.store.get_run, run_id)
-    if run.epoch != engine.launched.get(attempt.run_id):
+    if attempt.run_id != run.script_run_id or engine.launch_for(run) is None:
         msg = f"Attempt {attempt.run_id} is no longer the attempt of {run_id}."
         raise SupersededAttemptError(msg)
     return run
@@ -316,12 +316,20 @@ def _check_recovery_boundary(prefix: Prefix, key: str | None) -> None:
         _recovery_mismatch(prefix, f"Recovered script omitted protected call n{missing.seq}.")
 
 
-async def run_info(engine: WorkflowEngine, attempt: ScriptRunRecord) -> dict[str, object]:
-    """Return what the attempt's script starts from."""
+async def run_info(
+    engine: WorkflowEngine,
+    attempt: ScriptRunRecord,
+    *,
+    supports_skip_cut: bool = False,
+) -> dict[str, object]:
+    """Return what this script starts from and record the optional feature negotiated by this exact attempt."""
     run_id = _attempt_run_id(attempt)
     async with engine.condition(run_id):
         run = await _served_run(engine, attempt, run_id)
+        if supports_skip_cut:
+            engine.launched[attempt.run_id].supports_skip_cut = True
     return {
+        **({"skip_cut": True} if supports_skip_cut else {}),
         "run_id": run.run_id,
         "attempt": run.attempt,
         "args": run.args,
@@ -643,7 +651,10 @@ async def _admit_live(
     digest = node_digest(ordinary.kind, ordinary.args) if turn_ctx is None else turn_ctx.digest
     previous = (
         saved
-        if saved is not None and saved.state is WorkflowNodeState.COMPLETED and saved.digest not in ("", DIRTY_DIGEST)
+        if saved is not None
+        and saved.state is WorkflowNodeState.COMPLETED
+        and saved.digest
+        and not is_dirty_digest(saved.digest)
         else None
     )
     if (
@@ -1810,13 +1821,22 @@ async def finish(
     result: object,
     error: str | None,
     continuation: str | None = None,
+    skipped_group: str | None = None,
 ) -> None:
     """Report under the admission lock, keeping budget cancellation outside that lock."""
     if engine.closed:
         msg = "The workflow gateway is shutting down."
         raise ScriptRuntimeUnavailableError(msg)
-    report = engine.spawn(None, _finish(engine, attempt, result, error, continuation), finishing=True)
+    report = engine.spawn(None, _finish(engine, attempt, result, error, continuation, skipped_group), finishing=True)
     await wait_for_future_until_complete(report)
+
+
+async def _can_offer_skip_cut(engine: WorkflowEngine, run: WorkflowRun) -> bool:
+    try:
+        return (await _recovery_prefix(engine, run)).omitted() is None
+    except WorkflowRunStoreError:
+        # A mismatched recovery can't offer an edit, but the original failure still needs to be recorded.
+        return False
 
 
 async def _finish(
@@ -1825,6 +1845,7 @@ async def _finish(
     result: object,
     error: str | None,
     continuation: str | None,
+    skipped_group: str | None,
 ) -> None:
     run_id = _attempt_run_id(attempt)
     async with _request_route(engine, attempt, continuation) as (run, candidate):
@@ -1850,8 +1871,21 @@ async def _finish(
                     drain_safe=True,
                     compatible=continuation is not None,
                 )
-            else:
-                amendments.write_fence(engine, run, drain_safe=True)
+            elif (
+                skipped_group is not None
+                and continuation is not None
+                and (launch := engine.launch_for(run)) is not None
+                and launch.supports_skip_cut
+                and await _can_offer_skip_cut(engine, run)
+            ):
+                await amendments.offer_at_cut(
+                    engine,
+                    run,
+                    f"skip:{skipped_group}",
+                    skipped_group=skipped_group,
+                    compatible=True,
+                )
+            amendments.write_fence(engine, run, drain_safe=True)
             report = partial(engine.store.update_run, run_id, run.epoch, when=SERVED_RUN_STATES)
             await run_blocking_until_complete(partial(report, result=result, error=error, finished_at=utc_timestamp()))
             if not engine.closed:

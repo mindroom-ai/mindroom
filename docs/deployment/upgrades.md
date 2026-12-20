@@ -16,6 +16,13 @@ Reopen ingress only after all Core processes serving the deployment are on the n
 Do not downgrade in place or allow automatic rollback to an older Core against the upgraded transcript database, even with HTTP closed: the older background worker can settle external calls as native calls.
 To roll back, stop all writers and restore the coordinated pre-upgrade backup before starting the older Core.
 
+## Workflow reviewer skips
+
+Once a reviewer skip has been used, keep a skip-capable backend for that storage, even after the run ends.
+Do not downgrade in place or allow automatic rollback to a backend without skip support: ordinary resume can dispatch the same reviewer again, and recovery after interruption can lose a queued amendment.
+If rollback is required, stop all writers and restore the coordinated offline pre-upgrade backup of configuration and persistent storage before starting the older backend.
+Restoring storage does not undo external effects.
+
 ## Room Files, share queue, and standing sharing rules removal
 
 Before upgrading or recovering data, stop all writers and make offline copies of the full `tracking/room_files/` and `sharing/` directories from the storage root, including the index, blobs, and any SQLite companion files.

@@ -10,13 +10,16 @@ from dataclasses import replace
 import pytest
 
 from mindroom.script_runs.models import ScriptCallRecord, ScriptCallState, ScriptToolGrant
-from mindroom.workflow_runs.models import NodeProtection, WorkflowNode, WorkflowNodeState
+from mindroom.workflow_runs.models import NodeProtection, NodeRequest, WorkflowNode, WorkflowNodeState
 from mindroom.workflow_runs.replay import (
+    DIRTY_AGENT_PREFIX,
     DIRTY_DIGEST,
     Prefix,
     call_outcome,
     decide,
+    is_direct_agent,
     node_digest,
+    ordinary_digest,
     parent_group,
     split_key,
 )
@@ -63,6 +66,42 @@ def test_completed_same_digest_hits_and_live_attaches() -> None:
     assert decide(_done("@0", "d", attempt=1), "d", cached=True) == "hit"
     assert decide(_waiting("@0", "d", attempt=1), "d", cached=True) == "attach"
     assert decide(_running("@0", "d", attempt=1), "d", cached=True) == "attach"
+
+
+@pytest.mark.parametrize("projected", [False, True])
+def test_dirty_agent_identity_only_reuses_a_settled_skip(*, projected: bool) -> None:
+    """Placement projection does not lose direct identity or allow a dirty live call to attach."""
+    args = {"prompt": "Review", "dedicated_worker": True}
+    digest = node_digest("agent", args)
+    saved = replace(
+        _failed_node("@0", f"{DIRTY_AGENT_PREFIX}{digest}", attempt=1),
+        kind="agent",
+        request=args | ({"sandbox": True} if projected else {}),
+        error={"kind": "skipped"},
+    )
+    assert is_direct_agent(saved)
+    assert decide(saved, digest, cached=True) == "hit"
+    assert decide(saved, node_digest("agent", args | {"prompt": "Review again"}), cached=True) == "run"
+    assert decide(replace(saved, digest=""), digest, cached=True) == "run"
+    assert decide(replace(saved, state=WorkflowNodeState.COMPLETED, error=None), digest, cached=True) == "run"
+    live = replace(saved, state=WorkflowNodeState.RUNNING, error=None)
+    assert decide(live, digest, cached=True, reconciled=False) == "reconcile"
+    assert decide(live, digest, cached=True) == "run"
+
+
+def test_dirty_bare_delegation_keeps_its_tool_identity() -> None:
+    """A brokered delegation displays as an agent but cannot replay as a skipped direct agent."""
+    bare = NodeRequest("@0", "tool", {"function": "run_subagent", "arguments": {"task": "Review"}}, {})
+    digest = node_digest("tool", bare.args | {"toolkit": "delegate"})
+    saved = replace(
+        _failed_node("@0", f"{DIRTY_AGENT_PREFIX}{digest}", attempt=1),
+        kind="agent",
+        request={"prompt": "Review"},
+        error={"kind": "skipped"},
+    )
+    assert not is_direct_agent(saved)
+    assert ordinary_digest(bare, saved) == digest
+    assert decide(saved, digest, cached=True) == "run"
 
 
 def test_indeterminate_raises_until_rerun_names_it() -> None:

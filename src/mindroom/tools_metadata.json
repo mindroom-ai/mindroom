@@ -6924,7 +6924,7 @@
       "consumes_workspace_paths": false,
       "default_execution_target": "primary",
       "dependencies": null,
-      "description": "Run durable background Python workflows that fan out agents and tools, cap cost, resume after failures, and accept live steering or amendments",
+      "description": "Run durable Python workflows that fan out agents and tools, cap cost, resume, and support live steering, amendments, and reviewer skips",
       "display_name": "Workflows",
       "docs_url": "https://docs.mindroom.chat/tools/workflows/",
       "executes_code": true,
