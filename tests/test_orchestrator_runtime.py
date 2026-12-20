@@ -6250,6 +6250,58 @@ async def test_shutdown_must_stop_startup_before_releasing_resources(
 
 
 @pytest.mark.asyncio
+async def test_no_api_shutdown_joins_workflow_recovery_before_closing_engine(tmp_path: Path) -> None:
+    """Maintenance cannot enqueue a stop for a closed reply after the engine snapshots its tasks."""
+    context = _script_launch_context(tmp_path)
+    orchestrator = _MultiAgentOrchestrator(
+        runtime_paths=context.runtime_paths,
+        config=context.config,
+        api_enabled=False,
+    )
+    scripts, workflows = orchestrator._script_runtime, orchestrator._workflow_runtime
+    engine = orchestrator.workflow_engine
+    run = await reserve_workflow(
+        WorkflowLimits(),
+        engine,
+        context,
+        "turn:reply:delivery",
+        {"source": "def main(args): return args"},
+    )
+    assert run.state is WorkflowRunState.STARTING
+
+    checking_reply = asyncio.Event()
+    cancelling_reply_check = asyncio.Event()
+    finish_reply_check = asyncio.Event()
+
+    async def reply_open(agent: str, reply: str, delivery: str) -> bool:
+        assert (agent, reply, delivery) == (run.agent_name, "reply", "delivery")
+        checking_reply.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelling_reply_check.set()
+            await finish_reply_check.wait()
+        return False
+
+    workflows.reply_open = reply_open
+    scripts.worker_lease_provider = lambda _locator: None
+    scripts.reconcile_interval_seconds = 0  # Make the first full pass due immediately.
+    stop = None
+    try:
+        await scripts.start()
+        await workflows.start()
+        await asyncio.wait_for(checking_reply.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
+        stop = asyncio.create_task(orchestrator.stop())
+        await asyncio.wait_for(cancelling_reply_check.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
+        assert not engine.closed, "Workflow engine closed before the reply check finished cancelling"
+    finally:
+        finish_reply_check.set()
+        await (orchestrator.stop() if stop is None else stop)
+
+    assert engine.closed
+
+
+@pytest.mark.asyncio
 async def test_dashboard_departure_uses_live_membership_owner(tmp_path: Path) -> None:
     """A dashboard departure shares the current bot's gateway and replacement gate."""
     paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "data", process_env={})

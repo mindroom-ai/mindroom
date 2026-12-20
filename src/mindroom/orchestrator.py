@@ -2079,6 +2079,8 @@ class _MultiAgentOrchestrator:
         # Runners borrow bots' clients, so they end before any bot stops.
         await run_shutdown_step("scheduled_tasks", self.scheduled_tasks.stop())
         await run_shutdown_step("call_transcripts", self._call_transcripts_runtime.stop())
+        # Join the maintenance producer before workflow close snapshots its tasks, even without an API to unbind.
+        await run_shutdown_step("script_runtime_maintenance", self._script_runtime.cancel_maintenance())
         await run_shutdown_step("workflow_runtime", self._workflow_runtime.shutdown())
         await run_shutdown_step(
             "reactive_triggers_script_checks",

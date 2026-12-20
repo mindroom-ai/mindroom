@@ -481,11 +481,15 @@ class ScriptRuntimeLifecycle:
         self.broker.close_call_admission()
         self._api_ready.clear()
         self.manager.gateway_url = ""
+        await self.cancel_maintenance()
+        self._started = False
+
+    async def cancel_maintenance(self) -> None:
+        """Cancel and join startup first, since it can create the maintenance task."""
         startup_task, self._startup_task = self._startup_task, None
         await cancel_task(startup_task)
         maintenance_task, self._maintenance_task = self._maintenance_task, None
         await cancel_task(maintenance_task)
-        self._started = False
 
     async def _maintenance_loop(self) -> None:
         loop = asyncio.get_running_loop()
@@ -1296,10 +1300,7 @@ class ScriptRuntimeLifecycle:
         self.broker.close_call_admission()
         shutdown_deadline = asyncio.get_running_loop().time() + timeout_seconds
         self._start_requested = False
-        startup_task, self._startup_task = self._startup_task, None
-        await cancel_task(startup_task)
-        maintenance_task, self._maintenance_task = self._maintenance_task, None
-        await cancel_task(maintenance_task)
+        await self.cancel_maintenance()
 
         try:
             await run_coroutine_until_complete(self.manager.begin_shutdown())
