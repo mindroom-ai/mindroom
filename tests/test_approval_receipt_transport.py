@@ -58,7 +58,8 @@ def _bot(name: str, *, device: str | None = None) -> MagicMock:
     client = MagicMock(spec=nio.AsyncClient)
     client.user_id = f"@mindroom_{name}:example.org"
     client.device_id = device or f"{name}-device"
-    client.rooms = {_ROOM: MagicMock()}
+    client.rooms = {_ROOM: nio.MatrixRoom(_ROOM, client.user_id)}
+    client.olm = None
     return MagicMock(
         agent_name=name,
         running=True,
