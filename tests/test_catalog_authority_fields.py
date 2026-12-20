@@ -114,6 +114,7 @@ def _catalog(runtime: ToolRuntimeContext) -> PreparedAgentToolCatalog:
 _NON_CATALOG_EDITS: dict[str, Callable[[Config], object]] = {
     "config.database": lambda c: setattr(c.database, "postgres_schema", "shared"),
     "config.judgments": lambda c: c.judgments.__setitem__("fast", LLMJudgmentConfig(provider="llm", model="default")),
+    "config.recall": lambda c: setattr(c.recall, "enabled", True),
     "config.room_defaults": lambda c: setattr(c.room_defaults, "listed", True),
     "config.rooms": lambda c: c.rooms.__setitem__("lobby", RoomConfig(display_name="Lobby")),
     "config.session_storage": lambda c: setattr(c.session_storage, "postgres_schema", "sessions"),
