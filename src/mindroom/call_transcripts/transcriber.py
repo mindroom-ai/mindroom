@@ -36,6 +36,7 @@ class SpeechTranscriber:
         seconds: float,
         mime_type: str = "audio/wav",
         prompt: str | None = None,
+        word_times: bool = False,
     ) -> SpeechResult | None:
         """Return what was said, recording the speech service's usage; None when it could not be transcribed."""
         settings = config.calls.transcripts
@@ -48,6 +49,7 @@ class SpeechTranscriber:
                 mime_type=mime_type,
                 language=languages[0] if languages else None,
                 prompt=prompt if settings.participant_name_hints else None,
+                word_timing_seconds=seconds if word_times else None,
             )
         except AIPolicyError:
             return None
@@ -56,4 +58,4 @@ class SpeechTranscriber:
         if transcript.usage is not None:
             await record_system_usage(transcript.usage, runtime_paths=self.runtime_paths, kind="call_transcript")
         logger.debug("call_transcript_stretch_transcribed", call_id=call_id, user_id=user_id, seconds=seconds)
-        return SpeechResult(text=transcript.text)
+        return SpeechResult(text=transcript.text, words=transcript.words)

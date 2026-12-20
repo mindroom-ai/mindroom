@@ -336,3 +336,58 @@ async def test_transcribe_speech_omits_response_text_from_error_logs(
     assert error_log["status_code"] == 422
     assert "error" not in error_log
     assert private_phrase not in str(logs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_time", ["true", "9" * 5000, "1e500", "-0.1", '"0.1"'])
+async def test_call_word_metadata_cannot_break_plain_stt(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    bad_time: str,
+) -> None:
+    """Invalid optional metadata never turns speech into a transcription failure."""
+    body = f'{{"text":"still here!","words":[{{"word":"still","start":{bad_time},"end":1}}]}}'
+    reply = httpx.Response(200, content=body)
+    requests = _patch_stt(monkeypatch, lambda _: reply)
+    assert await SpeechTranscriber(test_runtime_paths(tmp_path)).transcribe(
+        b"audio",
+        config=_config(),
+        call_id="c",
+        user_id="u",
+        seconds=2,
+        word_times=True,
+    ) == SpeechResult("still here!")
+    assert len(requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_words_align_without_changing_the_stt_request(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Original punctuation survives; repeated ambiguous matches and omitted tokens have no times."""
+    requests = _patch_stt(
+        monkeypatch,
+        lambda _: httpx.Response(
+            200,
+            json={
+                "text": " Wait, wait… actually: YES! ",
+                "words": [{"word": "wait", "start": 0, "end": 0.5}, {"word": "yes", "start": 1, "end": 2}],
+            },
+        ),
+    )
+    config = _config(model="whisper-1", extra_kwargs={"response_format": "verbose_json", "prompt": "custom"})
+    transcriber = SpeechTranscriber(test_runtime_paths(tmp_path))
+    result = await transcriber.transcribe(
+        b"audio",
+        config=config,
+        call_id="c",
+        user_id="u",
+        seconds=2,
+        mime_type="audio/ogg",
+        word_times=True,
+    )
+    assert result is not None
+    assert result.text == "Wait, wait… actually: YES!"
+    assert result.segments == ()
+    assert [(result.text[word.first : word.last], word.start, word.end) for word in result.words] == [("YES!", 1, 2)]
+    [request] = requests
+    assert _form_fields(request) == {"model": "whisper-1", "prompt": "custom", "response_format": "verbose_json"}
+    assert b'name="file"; filename="audio.ogg"\r\nContent-Type: audio/ogg\r\n\r\naudio' in request.read()

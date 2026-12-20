@@ -52,6 +52,7 @@ from mindroom.matrix.mentions import format_message_with_mentions, resolve_entit
 from mindroom.matrix.room_membership import cached_joined_member_ids
 from mindroom.model_defaults import OPENAI_BASE_URL_DEFAULT
 from mindroom.providers import registry as provider_registry
+from mindroom.voice.word_times import SpeechWord, transcription_words
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -561,6 +562,11 @@ def _stt_upload_filename_and_mime_type(mime_type: str | None) -> tuple[str, str]
     return f"audio{extension}", normalized_mime_type
 
 
+def _bounded_stt_int(value: str) -> int | None:
+    """Do not let oversized JSON numbers in optional metadata invalidate the text."""
+    return int(value) if len(value) <= 64 else None
+
+
 def _token_counter(value: object) -> int | None:
     """Reject booleans, negative values, and non-integer counters."""
     return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
@@ -625,6 +631,7 @@ class _SpeechTranscript:
 
     text: str
     usage: HelperUsage | None
+    words: tuple[SpeechWord, ...] = ()
 
 
 async def _transcribe_audio(
@@ -707,6 +714,7 @@ async def transcribe_speech(
     prompt: str | None = None,
     timeout_seconds: float | None = None,
     http_client: httpx.AsyncClient | None = None,
+    word_timing_seconds: float | None = None,
 ) -> _SpeechTranscript | None:
     """Transcribe audio with the ``voice.stt`` speech service, through its OpenAI-compatible API.
 
@@ -721,6 +729,7 @@ async def transcribe_speech(
         prompt: Optional context prompt combined with any configured ``extra_kwargs.prompt``
         timeout_seconds: Optional total deadline in seconds (defaults to ``_STT_TOTAL_TIMEOUT_SECONDS``)
         http_client: Optional pooled HTTP client to reuse without closing
+        word_timing_seconds: Validated audio duration to retain incidental word times, if requested
 
     Returns:
         The transcript, or None if transcription failed
@@ -761,7 +770,8 @@ async def transcribe_speech(
                 logger.error("stt_api_error", status_code=response.status_code)
                 return None
 
-            result = response.json()
+            # Bound optional metadata's integers before conversion; no extra fields are sent to the provider.
+            result = response.json() if word_timing_seconds is None else response.json(parse_int=_bounded_stt_int)
 
         tokens = _transcription_token_usage(result)
         usage = None
@@ -773,7 +783,9 @@ async def transcribe_speech(
                 provider="openai" if config.voice.stt.provider == "openai" and stt_base_url is None else None,
                 created_at=request_started_at,
             )
-        return _SpeechTranscript(text=result.get("text", "").strip(), usage=usage)
+        text = result.get("text", "").strip()
+        words = transcription_words(text, result.get("words"), word_timing_seconds) if word_timing_seconds else ()
+        return _SpeechTranscript(text=text, usage=usage, words=words)
 
     except AIPolicyError:
         raise
