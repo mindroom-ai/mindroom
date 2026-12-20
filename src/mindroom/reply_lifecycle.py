@@ -742,6 +742,7 @@ def claim(request: ClaimRequest, context: ClaimContext) -> Transition:  # noqa: 
             # Claims run under the conversation lock, so a live span here is unmodeled.
             return _unmodeled_claim(reply, current, reason="claim_with_live_span", now_ns=request.now_ns)
         # Finish a fixed claim before the successor may process any of these sources again.
+        # A FINAL enqueue ends its span atomically, so it is safe to settle before checking write debt.
         if current.authored_claimed:
             ending = release(reply, current, now_ns=request.now_ns)
             return replace(ending, outcome=Outcome.DEFERRED)

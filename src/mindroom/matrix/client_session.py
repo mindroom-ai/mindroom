@@ -87,7 +87,7 @@ class _ScopedRoomSend:
     active: bool = True
 
 
-_SCOPED_ROOM_SEND: ContextVar[_ScopedRoomSend | None] = ContextVar("matrix_scoped_room_send", default=None)
+_SCOPED_ROOM_SEND: ContextVar[tuple[_ScopedRoomSend, ...]] = ContextVar("matrix_scoped_room_send", default=())
 
 
 class _RetiredScopedResponse:
@@ -416,7 +416,7 @@ class MindRoomAsyncClient(nio.AsyncClient):
         wire_event_type: str | None = None,
         validate_send: Callable[[], Awaitable[None]] | None = None,
     ) -> Iterator[None]:
-        """Fence each room-event PUT, not nio's preceding member reads or key sharing."""
+        """Add a fence to matching room-event PUTs, not to nio's member reads or key sharing."""
         scope = _ScopedRoomSend(
             self,
             f"/rooms/{quote(room_id, safe='')}/send",
@@ -425,7 +425,7 @@ class MindRoomAsyncClient(nio.AsyncClient):
             wire_event_type,
             validate_send,
         )
-        token = _SCOPED_ROOM_SEND.set(scope)
+        token = _SCOPED_ROOM_SEND.set((*_SCOPED_ROOM_SEND.get(), scope))
         try:
             yield
         finally:
@@ -433,31 +433,32 @@ class MindRoomAsyncClient(nio.AsyncClient):
             _SCOPED_ROOM_SEND.reset(token)
 
     def _room_send_authorization(self, endpoint: str, tx_id: str) -> Callable[[], Awaitable[bool]] | None:
-        scope = _SCOPED_ROOM_SEND.get()
-        if scope is None or scope.client is not self or scope.tx_id != tx_id:
-            return None
         room_endpoint, _, event_type = endpoint.rpartition("/")
-        if not room_endpoint.endswith(scope.endpoint):
-            return None
-        if scope.wire_event_type is not None and event_type != quote(scope.wire_event_type, safe=""):
-            raise MatrixRoomSendAbortedError
-        authorize, validate_send = scope.authorize, scope.validate_send
-        if authorize is None and validate_send is None:
+        scopes = tuple(
+            scope
+            for scope in _SCOPED_ROOM_SEND.get()
+            if scope.client is self and scope.tx_id == tx_id and room_endpoint.endswith(scope.endpoint)
+        )
+        for scope in scopes:
+            if scope.wire_event_type is not None and event_type != quote(scope.wire_event_type, safe=""):
+                raise MatrixRoomSendAbortedError
+        if not any(scope.authorize is not None or scope.validate_send is not None for scope in scopes):
             return None
 
         def allowed() -> bool:
-            return scope.active and (authorize is None or authorize())
+            return all(scope.active and (scope.authorize is None or scope.authorize()) for scope in scopes)
 
         async def check() -> bool:
             if not allowed():
                 return False
-            if validate_send is None:
-                return True
-            try:
-                await validate_send()
-            except Exception as error:
-                raise MatrixRoomSendAbortedError from error
-            return allowed()
+            for validate_send in (scope.validate_send for scope in scopes if scope.validate_send is not None):
+                try:
+                    await validate_send()
+                except Exception as error:
+                    raise MatrixRoomSendAbortedError from error
+                if not allowed():
+                    return False
+            return True
 
         return check
 

@@ -497,6 +497,69 @@ async def test_scoped_room_send_refuses_a_wire_type_change_at_transport() -> Non
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("veto", ["outer-validator", "sync-after-validator", "wire-conflict", "unrelated"])
+async def test_nested_room_send_retains_matching_authority(veto: str) -> None:
+    """A nested scope can add checks, but cannot replace any matching transport fence."""
+    received: list[str] = []
+
+    async def record(request: web.Request) -> web.Response:
+        received.append(request.path)
+        return web.json_response({})
+
+    app = web.Application()
+    app.router.add_put("/{path:.*}", record)
+    allowed = True
+
+    async def outer_validator() -> None:
+        if veto == "outer-validator":
+            msg = "revoked"
+            raise RuntimeError(msg)
+
+    async def revoke() -> None:
+        nonlocal allowed
+        allowed = False
+
+    later = AsyncMock()
+    async with TestServer(app) as server:
+        client = MindRoomAsyncClient(str(server.make_url("")), "@agent:localhost")
+        try:
+            outer_room = "!other:localhost" if veto == "unrelated" else _ROOM_ID
+            outer_wire = "m.room.message" if veto in {"wire-conflict", "unrelated"} else None
+            method, path, data = nio.Api.room_send("", _ROOM_ID, "m.room.encrypted", {}, "tx")
+            with (
+                client.scoped_room_send(
+                    outer_room,
+                    "tx",
+                    lambda: allowed,
+                    wire_event_type=outer_wire,
+                    validate_send=outer_validator,
+                ),
+                client.scoped_room_send(
+                    _ROOM_ID,
+                    "tx",
+                    None,
+                    wire_event_type="m.room.encrypted",
+                    validate_send=revoke if veto == "sync-after-validator" else None,
+                ),
+                client.scoped_room_send(_ROOM_ID, "tx", None, validate_send=later),
+            ):
+                if veto == "unrelated":
+                    response = await client.send(method, path, data)
+                    response.release()
+                else:
+                    with pytest.raises(MatrixRoomSendAbortedError):
+                        await client.send(method, path, data)
+        finally:
+            await client.close()
+    if veto == "unrelated":
+        assert len(received) == 1
+        later.assert_awaited_once()
+    else:
+        assert not received
+        later.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_publisher_keeps_oversized_preview_and_sidecar_provenance_consistent() -> None:
     """An active tool scope cannot add policy to a preview after the publisher uploads its JSON."""
     client = MindRoomAsyncClient("https://example.org", "@mindroom_agent:example.org")

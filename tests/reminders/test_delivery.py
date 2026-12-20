@@ -29,6 +29,9 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator
     from pathlib import Path
 
+    import aiohttp
+    from nio.client.async_client import AsyncDataT
+
     from mindroom.reminders.models import ReminderRecord
     from mindroom.reminders.store import ReminderStore
     from tests.reminders.conftest import Clock
@@ -729,6 +732,39 @@ async def test_ambiguous_replay_refuses_device_changes_or_unsafe_pinned_rooms(
     assert await delivery.send(retry, bots) is DeliveryError.REPLAY_UNSAFE
     assert len(homeserver.puts) == 1
     assert len(homeserver.create_requests) == 1
+
+
+async def test_expired_lease_at_encrypted_put_never_sends(
+    homeserver: _Homeserver,
+    store: ReminderStore,
+    clock: Clock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Expire the lease after nio encrypted the reminder, before the HTTP transport can write it."""
+    claim = await _claim(store, clock)
+    expires = claim.lease_expires_at_ms
+    assert expires is not None
+    original = homeserver.client.send
+    attempted = False
+
+    async def expire_lease(
+        method: str,
+        path: str,
+        data: str | AsyncDataT | None = None,
+        headers: dict[str, str] | None = None,
+        trace_context: object = None,
+        timeout: float | None = None,  # noqa: ASYNC109 - forward nio's HTTP timeout
+    ) -> aiohttp.ClientResponse:
+        nonlocal attempted
+        if method == "PUT" and "/send/m.room.encrypted/" in path:
+            attempted = True
+            clock.now = expires
+        return await original(method, path, data, headers, trace_context, timeout)
+
+    monkeypatch.setattr(homeserver.client, "send", expire_lease)
+    assert await _delivery(store).send(claim, {"helper": homeserver.bot}) is DeliveryError.SEND_FAILED
+    assert attempted
+    assert homeserver.puts == []
 
 
 async def test_actual_wire_send_cannot_fall_back_to_plaintext(

@@ -542,6 +542,51 @@ async def test_edit_row_waits_for_the_create_and_targets_its_event(journal_store
     assert stored.placeholder_only
 
 
+async def test_takeover_settles_an_authored_claim_before_its_placeholder_ack(journal_store: EventJournalStore) -> None:
+    """Only INITIAL remains in flight after an accepted claim; its late placeholder must be redacted."""
+    principal = journal_store.principal(PRINCIPAL)
+    reply, span = await _claimed(principal)
+    await principal.enqueue_reply_row(
+        ReplyRowRequest(
+            reply_id=reply.reply_id,
+            span_id=span.span_id,
+            decide=lambda reply, span: rl.enqueue_initial(
+                reply,
+                span,
+                shown="ph",
+                placeholder_only=True,
+                prepared_revision=reply.revision,
+                now_ns=60,
+            ),
+            placeholder_only=True,
+        ),
+        PreparedReplyRow(payload={"body": "Thinking..."}),
+    )
+    assert await principal.claim_matrix_delivery(delivery_id="$source", stage=DeliveryStage.INITIAL)
+    accepted = await principal.replies.decide(
+        reply_id=reply.reply_id,
+        span_id=span.span_id,
+        author_generation="gen-1",
+        decide=rl.accept_authored_reply,
+    )
+    assert accepted.transition.applied
+
+    await principal.replies.write_generation("gen-2")
+    retry = replace(_request(span_id="span-2"), bot_generation="gen-2", now_ns=70)
+    assert (await principal.replies.claim(retry)).transition.outcome is rl.Outcome.DEFERRED
+    assert not await principal.is_pending("$source")
+    assert await _acknowledge_the_create(principal) == ()
+
+    stored = await principal.replies.load(reply.reply_id)
+    assert stored is not None
+    assert stored.state is ReplyState.GONE
+    assert stored.event_id is None
+    assert stored.redaction_pending == ("$reply",)
+    assert await principal.load_matrix_delivery(delivery_id="$source", stage=DeliveryStage.FINAL) is None
+    assert (await principal.replies.claim(retry)).transition.outcome is rl.Outcome.DUPLICATE
+    assert [item.outcome for item in await principal.replies.spans(reply.reply_id)] == [SpanOutcome.SUPPRESSED]
+
+
 async def test_a_terminal_row_waiting_for_the_create_takes_its_target_from_the_reply(
     journal_store: EventJournalStore,
 ) -> None:
