@@ -52,7 +52,7 @@ from mindroom.tool_system.registry import ToolMetadataValidationError
 from tests.matrix.http_receiver_support import EPOCH, make_bot
 from tests.matrix.http_wire_fixtures import GET_REQUEST
 from tests.memory_plugin_support import PROVIDER_SOURCE
-from tests.runtime_fixture_helpers import bind_runtime_paths
+from tests.runtime_fixture_helpers import bind_runtime_paths, readable_text_sidecar
 from tests.support.matrix_http import matrix_http_client, matrix_identity
 from tests.support.plugins import publish_test_plugins
 from tests.test_plugins import _bump_mtime
@@ -1336,6 +1336,22 @@ def _encrypt_verification_row(matrix: MindRoomAsyncClient, row: dict) -> dict:
     return {**row, "type": kind, "content": content}
 
 
+def _source_verification_rows(matrix: AsyncMock, case: str) -> tuple[dict, dict]:
+    reply = _message_row(timestamp=250, **{"m.relates_to": {"rel_type": "m.thread", "event_id": "$source"}})
+    source = _message_row("$source", timestamp=200)
+    source["sender"] = "@other:example.org" if case == "wrong-author" else ALICE
+    if case == "redacted":
+        source["unsigned"] = {"redacted_because": {}}
+    elif case == "different-thread":
+        source["content"]["m.relates_to"] = {"rel_type": "m.thread", "event_id": "$other"}
+    if case == "agent-authored":
+        source["content"][AGENT_AUTHORED_KEY] = False  # The owner uses presence, not truthiness.
+    if case in {"sidecar-source", "sidecar-reply"}:
+        row = source if case == "sidecar-source" else reply
+        row["content"].update(readable_text_sidecar(matrix, "A standalone message"))
+    return source, reply
+
+
 @pytest.mark.parametrize(
     "case",
     [
@@ -1348,6 +1364,8 @@ def _encrypt_verification_row(matrix: MindRoomAsyncClient, row: dict) -> dict:
         "wrong-author",
         "below-floor",
         "agent-authored",
+        "sidecar-source",
+        "sidecar-reply",
         "observe-message",
         "observe-source",
         "observe-unrelated",
@@ -1359,15 +1377,7 @@ def test_plugin_verifies_the_authenticated_callers_unedited_source(tmp_path: Pat
     matrix = AsyncMock(spec=nio.AsyncClient, user_id=_READER_ID, access_token="")
     matrix.rooms = {ROOM: nio.MatrixRoom(ROOM, _READER_ID)}
     ensure_app_state(app).room_bots = {"agent": _verification_bot(tmp_path, matrix)}
-    reply = _message_row(timestamp=250, **{"m.relates_to": {"rel_type": "m.thread", "event_id": "$source"}})
-    source = _message_row("$source", timestamp=200)
-    source["sender"] = "@other:example.org" if case == "wrong-author" else ALICE
-    if case == "redacted":
-        source["unsigned"] = {"redacted_because": {}}
-    elif case == "different-thread":
-        source["content"]["m.relates_to"] = {"rel_type": "m.thread", "event_id": "$other"}
-    if case == "agent-authored":
-        source["content"][AGENT_AUTHORED_KEY] = False  # The owner uses presence, not truthiness.
+    source, reply = _source_verification_rows(matrix, case)
     edit = _replacement_row("$edit", 225)
     edit["sender"] = ALICE
     edit["content"]["m.relates_to"]["event_id"] = "$source"
@@ -1399,7 +1409,11 @@ def test_plugin_verifies_the_authenticated_callers_unedited_source(tmp_path: Pat
         json=params,
     )
     assert response.status_code == 200, response.text
-    assert (response.json() is not None) == (case in {"root", "observe-unrelated"})
+    assert (response.json() is not None) == (case in {"root", "observe-unrelated", "sidecar-reply"})
+    if case == "sidecar-source":
+        matrix.send.assert_not_awaited()
+    elif case == "sidecar-reply":
+        matrix.send.assert_awaited_once()
 
 
 def test_room_member_dependency_cannot_be_told_whose_membership_to_check(tmp_path: Path) -> None:

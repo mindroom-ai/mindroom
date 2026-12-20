@@ -19,7 +19,7 @@ from mindroom.dispatch_source import MESSAGE_SOURCE_KIND
 from mindroom.helper_usage import record_budgeted_system_usage
 from mindroom.hooks.authored_types import AuthoredReply, AuthoredTurn, IsolatedCompletionError
 from mindroom.hooks.context import AuthoredTurnContext
-from mindroom.hooks.execution import emit_authored_turn
+from mindroom.hooks.execution import emit_authored_turn, hook_targets
 from mindroom.hooks.types import EVENT_TURN_AUTHORED
 from mindroom.matrix.agent_authored import carries_agent_authored_marker
 from mindroom.matrix.client_visible_messages import latest_visible_sources
@@ -207,10 +207,13 @@ def authored_offer_registry(
 ) -> HookRegistry | None:
     """Snapshot authored eligibility before any eager placeholder or ordinary preparation."""
     source = source_request or request
-    registry = locked.deps.tool_runtime.hook_context.registry
+    hooks = locked.deps.tool_runtime.hook_context
+    registry = hooks.registry
     span = current_span()
     if (
-        not registry.has_hooks(EVENT_TURN_AUTHORED)
+        not any(
+            hook_targets(hook, hooks.agent_name, (request.room_id,)) for hook in registry.hooks_for(EVENT_TURN_AUTHORED)
+        )
         or span is None
         or span.span.kind is not SpanKind.TURN
         or live_turn_source() != (source.room_id, source.response_envelope.source_event_id)
@@ -325,7 +328,13 @@ class _Access:
 async def _read_unedited_source(locked: LockedTurns, room_id: str, event_id: str) -> ResolvedVisibleMessage | None:
     """Verify the visible original against the live replacement relations, not a cached transcript."""
     async with asyncio.timeout(10):
-        sources = await latest_visible_sources(locked.deps.runtime.client, room_id, (event_id,), ())
+        sources = await latest_visible_sources(
+            locked.deps.runtime.client,
+            room_id,
+            (event_id,),
+            (),
+            inline_text_only=True,
+        )
         source = sources.get(event_id)
         if source is None or source.latest_event_id != event_id:
             return None

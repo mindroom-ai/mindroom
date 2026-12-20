@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sys
 from collections.abc import MutableMapping
 from dataclasses import dataclass, field
@@ -122,6 +123,18 @@ class FakeMediaResponse:
     def release(self) -> None:
         """Record that the reader gave the connection back."""
         self.released = True
+
+
+def readable_text_sidecar(client: AsyncMock, body: str) -> dict[str, object]:
+    """Serve a real sidecar preview whose authenticated download resolves to an m.text message."""
+    client.send = AsyncMock(return_value=FakeMediaResponse(json.dumps({"msgtype": "m.text", "body": body}).encode()))
+    client.access_token = TEST_ACCESS_TOKEN
+    return {
+        "msgtype": "m.file",
+        "body": "Text preview",
+        "url": "mxc://example.org/text",
+        "io.mindroom.long_text": {"version": 2, "encoding": "matrix_event_content_json"},
+    }
 
 
 async def serve_media_download(download: Callable[..., Awaitable[object]], path: str) -> FakeMediaResponse:

@@ -501,3 +501,4 @@ _.time_base  # aiortc's encoder reads the PyAV media clock.
 server_timestamp_ms  # Public authored-turn server time (src/mindroom/hooks/authored_types.py)
 _.source_is_current  # Public authored-turn source check (src/mindroom/hooks/authored_types.py)
 _.model_route  # Public authored-turn route check (src/mindroom/hooks/authored_types.py)
+_.capture_authority  # Public authored-turn authority capture (src/mindroom/hooks/authored_types.py)

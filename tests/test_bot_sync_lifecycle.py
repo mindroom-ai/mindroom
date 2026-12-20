@@ -27,9 +27,11 @@ from mindroom.hooks.context import service_hook_bindings
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.registry import HookRegistry, HookRegistryState
 from mindroom.hooks.types import EVENT_AGENT_STARTED
+from mindroom.matrix.client_session import MindRoomAsyncClient
 from mindroom.matrix.device_identity import PinnedMatrixDevice
 from mindroom.matrix.http_protocol import now_ms
 from mindroom.matrix.http_receiver import MatrixHttpTarget
+from mindroom.matrix.room_membership import capture_room_dispatch_evidence
 from mindroom.matrix_rtc.call_manager import _RoomCall
 from mindroom.plugin_http import ClientUser, RoomMessenger
 from mindroom.response_admission import ResponseAdmissionRefusedError
@@ -62,6 +64,41 @@ if TYPE_CHECKING:
 
 class TestBotSyncLifecycle(ThreadingBehaviorTestBase):
     """Startup, checkpoint certification, redaction ownership, and drain behavior."""
+
+    @pytest.mark.asyncio
+    async def test_parsed_limited_sync_revokes_owned_room_evidence_before_repair(self, bot: AgentBot) -> None:
+        """The parsed gap is observable even without calls or any admitted repair records."""
+        room_id, other_id = "!room:localhost", "!other:localhost"
+        client = MindRoomAsyncClient("https://unused.invalid", bot.matrix_id.full_id)
+        client.user_id = bot.matrix_id.full_id
+        client.rooms = {rid: nio.MatrixRoom(rid, client.user_id) for rid in (room_id, other_id)}
+        session = MagicMock(spec=DurableSync)
+        client._durable_session = session
+        opened = SimpleNamespace(client=client, session=session)
+        with patch("mindroom.bot.login_agent_owned_session", new=AsyncMock(return_value=opened)):
+            assert await bot._open_owned_matrix_client() is client
+        assert bot.call_manager is None
+        affected = capture_room_dispatch_evidence(client, room_id)
+        unaffected = capture_room_dispatch_evidence(client, other_id)
+        assert affected is not None
+        assert unaffected is not None
+        assert affected()
+        assert unaffected()
+
+        response = nio.SyncResponse.from_dict(
+            {
+                "next_batch": "next",
+                "rooms": {"join": {room_id: {"timeline": {"limited": True, "events": [], "prev_batch": "gap"}}}},
+            },
+        )
+        assert isinstance(response, nio.SyncResponse)
+        assert list(client._iter_to_device(response)) == []
+
+        assert not affected()
+        assert unaffected()
+        current = capture_room_dispatch_evidence(client, room_id)
+        assert current is not None
+        assert current()
 
     @pytest.mark.asyncio
     async def test_start_holds_reactions_until_semantic_dispatch_is_released(self, bot: AgentBot) -> None:

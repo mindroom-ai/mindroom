@@ -31,6 +31,7 @@ from mindroom.matrix.polls import (
     parse_poll_start_content,
     parse_poll_start_event_content,
 )
+from mindroom.matrix.sidecar_content import holds_unresolved_sidecar
 from mindroom.matrix.visible_body import bundled_visible_body_preview, visible_body_from_event_source
 from mindroom.matrix_content_keys import (
     EVENT_NONCE_KEY,
@@ -1044,12 +1045,23 @@ class VerifiedMessageRead:
     revision_nonce: object = field(repr=False)
 
 
+def _is_inline_text_source(event: dict[str, Any]) -> bool:
+    content = event.get("content")
+    return (
+        event.get("type") == "m.room.message"
+        and isinstance(content, dict)
+        and content.get("msgtype") == "m.text"
+        and not holds_unresolved_sidecar(content)
+    )
+
+
 async def read_verified_message(
     client: nio.AsyncClient,
     room_id: str,
     event_id: str,
     *,
     encrypted: bool,
+    inline_text_only: bool = False,
 ) -> VerifiedMessageRead | None:
     """Prove a live message and its newest same-sender edit without cached history or downgraded wire rows."""
     method, path = nio.Api.room_get_event(client.access_token, room_id, event_id)
@@ -1075,6 +1087,7 @@ async def read_verified_message(
         or original.event_id != event_id
         or original.sender != raw["sender"]
         or original.server_timestamp != raw["origin_server_ts"]
+        or (inline_text_only and not _is_inline_text_source(clear))
     ):
         return None
     info = EventInfo.from_event(clear)
@@ -1142,7 +1155,13 @@ async def _fold_verified_message(
     )
 
 
-async def _read_visible_message(client: nio.AsyncClient, room_id: str, event_id: str) -> ResolvedVisibleMessage | None:
+async def _read_visible_message(
+    client: nio.AsyncClient,
+    room_id: str,
+    event_id: str,
+    *,
+    inline_text_only: bool,
+) -> ResolvedVisibleMessage | None:
     """Read one optional visible message, folding the same-sender replacement bundled by Matrix."""
     try:
         method, path = nio.Api.room_get_event(client.access_token, room_id, event_id)
@@ -1150,7 +1169,11 @@ async def _read_visible_message(client: nio.AsyncClient, room_id: str, event_id:
         if not isinstance(response, RawRoomEventResponse):
             return None
         original = room_timeline_event_source(response.event, room_id)
-        if original is None or not (resolved := decrypt_event_with_edit(client, original, room_id=room_id)):
+        if (
+            original is None
+            or not (resolved := decrypt_event_with_edit(client, original, room_id=room_id))
+            or (inline_text_only and not _is_inline_text_source(resolved[0]))
+        ):
             return None
         root, edit = resolved
         if root.get("type") in POLL_START_EVENT_TYPES:
@@ -1175,14 +1198,25 @@ async def latest_visible_sources(
     room_id: str,
     event_ids: Sequence[str],
     history: Sequence[ResolvedVisibleMessage],
+    *,
+    inline_text_only: bool = False,
 ) -> dict[str, ResolvedVisibleMessage]:
-    """Read source revisions from folded history first, then from Matrix's event and bundled edit."""
-    sources = {message.event_id: message for message in history if message.event_id in event_ids}
+    """Read source revisions, bypassing folded history when the original inline text is required."""
+    sources = (
+        {} if inline_text_only else {message.event_id: message for message in history if message.event_id in event_ids}
+    )
     if client is not None:
         with suppress(TimeoutError):
             async with asyncio.timeout(_OPTIONAL_SOURCE_READ_TIMEOUT_SECONDS):
                 for event_id in event_ids:
-                    if event_id not in sources and (message := await _read_visible_message(client, room_id, event_id)):
+                    if event_id not in sources and (
+                        message := await _read_visible_message(
+                            client,
+                            room_id,
+                            event_id,
+                            inline_text_only=inline_text_only,
+                        )
+                    ):
                         sources[event_id] = message
     return {
         event_id: message

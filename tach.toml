@@ -8965,6 +8965,7 @@ depends_on = [
     "mindroom.matrix.event_types",
     "mindroom.matrix.message_content",
     "mindroom.matrix.polls",
+    "mindroom.matrix.sidecar_content",
     "mindroom.matrix.visible_body",
     "mindroom.tool_system.events",
 ]
@@ -9778,6 +9779,7 @@ depends_on = [
     "mindroom.event_journal.legacy_ledger",
     "mindroom.matrix.client_room_admin",
     "mindroom.matrix.client_session",
+    "mindroom.matrix.room_membership",
     "mindroom.matrix.conversation_hydration",
     "mindroom.matrix.conversation_reads",
     "mindroom.matrix.personal_rooms",

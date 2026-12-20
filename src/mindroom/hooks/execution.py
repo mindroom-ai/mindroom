@@ -100,6 +100,7 @@ __all__ = [
     "emit_transform",
     "emit_turn_plan",
     "has_service_bot_ready_hooks",
+    "hook_targets",
     "judgment_observation",
     "service_bot_ready_emission",
 ]
@@ -190,6 +191,13 @@ async def _emitter_runs_room_hooks(event_name: str, context: HookContext) -> boo
     return await lifetime.runs_room_hooks(_scope_room_ids(context), event_name, event_id)
 
 
+def hook_targets(hook: RegisteredHook, agent_name: str | None, room_ids: tuple[str, ...]) -> bool:
+    """Match static agent and room filters before any event-specific policy."""
+    return (hook.agents is None or (agent_name is not None and agent_name in hook.agents)) and (
+        hook.rooms is None or any(room_id in hook.rooms for room_id in room_ids)
+    )
+
+
 def _hook_in_scope(hook: RegisteredHook, context: HookContext, *, service: bool) -> bool:
     # The runtime's own bot:ready runs the service-scoped hooks and no others, and a bot's own runs the others.
     if (hook.scope == "service" and hook.event_name == EVENT_BOT_READY) != service:
@@ -202,17 +210,7 @@ def _hook_in_scope(hook: RegisteredHook, context: HookContext, *, service: bool)
     ):
         return False
 
-    if hook.agents is not None:
-        agent_name = _scope_agent_name(context)
-        if agent_name is None or agent_name not in hook.agents:
-            return False
-
-    if hook.rooms is not None:
-        room_ids = _scope_room_ids(context)
-        if not any(room_id in hook.rooms for room_id in room_ids):
-            return False
-
-    return True
+    return hook_targets(hook, _scope_agent_name(context), _scope_room_ids(context))
 
 
 def _context_logger(hook: RegisteredHook) -> object:

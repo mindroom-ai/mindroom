@@ -49,6 +49,7 @@ from mindroom.usage.stats import collect_admin_usage
 from tests.bot_helpers import _hook_plugin, unique_room_send_responses
 from tests.fakes.scripted_model import ScriptedModel, answer
 from tests.response_runner_helpers import _bot, _noop_typing, _plain_request, _target
+from tests.runtime_fixture_helpers import readable_text_sidecar
 from tests.support.turn_deps import unwrap_extracted_collaborator
 from tests.support.turn_mocks import install_model_providers, patch_response_runner_module
 from tests.test_response_payload_preparation import _preparation
@@ -150,11 +151,11 @@ def _routed_request(request: ResponseRequest) -> ResponseRequest:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("reload", [False, True])
+@pytest.mark.parametrize("case", ["ordinary", "reload", "other-agent", "other-room", "sidecar-source"])
 async def test_ordinary_live_placeholder_keeps_its_model(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    reload: bool,
+    case: str,
 ) -> None:
     """No authored offer may start once the first Matrix write names the ordinary model."""
     bot = _bot(tmp_path)
@@ -162,21 +163,28 @@ async def test_ordinary_live_placeholder_keeps_its_model(
     client = bot.client
     unique_room_send_responses(client)
     runner = unwrap_extracted_collaborator(bot._response_runner)
-    request, _ = _human_request(bot)
+    raw = readable_text_sidecar(client, "A standalone help question") if case == "sidecar-source" else {}
+    request, _ = _human_request(bot, **raw)
     model = ScriptedModel([answer("Ordinary answer")])
     install_model_providers(monkeypatch, {"default": model})
     offers: list[str] = []
 
-    @hook(EVENT_TURN_AUTHORED)
+    agents = ["other"] if case == "other-agent" else None
+    rooms = ["!other:localhost"] if case == "other-room" else None
+
+    @hook(EVENT_TURN_AUTHORED, agents=agents, rooms=rooms)
     async def authored(ctx: AuthoredTurnContext) -> AuthoredReply:
         offers.append(ctx.turn.text)
         return AuthoredReply("Unexpected fixed reply")
+
+    if case in {"other-agent", "other-room", "sidecar-source"}:
+        bot.orchestrator.hook_registry_state.registry = HookRegistry.from_plugins([_hook_plugin("aid", [authored])])
 
     send = client.room_send.side_effect
 
     def publish_after_placeholder(*args: object, **kwargs: object) -> nio.RoomSendResponse:
         response = cast("nio.RoomSendResponse", send(*args, **kwargs))
-        if reload and client.room_send.await_count == 1:
+        if case == "reload" and client.room_send.await_count == 1:
             bot.orchestrator.hook_registry_state.registry = HookRegistry.from_plugins([_hook_plugin("aid", [authored])])
         return response
 
@@ -187,7 +195,12 @@ async def test_ordinary_live_placeholder_keeps_its_model(
     assert offers == []
     assert len(model.requests) == 1
     first = client.room_send.call_args_list[0].kwargs["content"]
-    assert first[AI_RUN_METADATA_KEY]["model"]["config"] == "default"
+    if case != "sidecar-source":
+        assert first[AI_RUN_METADATA_KEY]["model"]["config"] == "default"
+    if case in {"other-agent", "other-room"}:
+        client._send.assert_not_awaited()
+    if case == "sidecar-source":
+        client.send.assert_not_awaited()
 
 
 @pytest.mark.asyncio

@@ -40,6 +40,7 @@ from mindroom.matrix.invited_rooms_store import read_invited_rooms
 from mindroom.matrix.personal_rooms import PersonalRoomService
 from mindroom.matrix.presence import build_agent_status_message, set_presence_status
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
+from mindroom.matrix.room_membership import invalidate_room_dispatch_evidence
 from mindroom.matrix.state import resolve_room_aliases
 from mindroom.matrix.sync_continuity import SyncContinuityStore
 from mindroom.matrix.sync_loop import (
@@ -1484,11 +1485,15 @@ class AgentBot:
         state: Iterable[object],
         timeline: Iterable[object],
     ) -> None:
-        if (
-            client is self.client
-            and self._ingestion_session is not None
-            and (manager := self._call_manager) is not None
-            and manager.sync_evidence_revokes_screen(room_id, boundary=boundary, state=state, timeline=timeline)
+        if client is not self.client or self._ingestion_session is None:
+            return
+        if boundary:
+            invalidate_room_dispatch_evidence(client, room_id)
+        if (manager := self._call_manager) is not None and manager.sync_evidence_revokes_screen(
+            room_id,
+            boundary=boundary,
+            state=state,
+            timeline=timeline,
         ):
             self._revoke_call_screens(room_id)
 
@@ -1905,7 +1910,7 @@ class AgentBot:
 
         await subscribe_sliding_rooms(session, self.config, current_rooms)
 
-    async def _register_call_manager_callbacks(self, client: MindRoomAsyncClient) -> None:  # noqa: C901 - keep registration after the same reload checks
+    async def _register_call_manager_callbacks(self, client: MindRoomAsyncClient) -> None:
         """Build the optional call manager and wire its Matrix callbacks."""
         if self._calls_shutting_down:
             return
@@ -1956,8 +1961,6 @@ class AgentBot:
                     return
             call_manager.update_config(config)
         self._call_manager = call_manager
-        if client is self.client and self._ingestion_session is not None:
-            client.on_sync_room_evidence = self._on_sync_room_evidence
 
         async def on_call_to_device(event: AuthenticatedToDeviceEvent) -> None:
             # Apply consent in the delivering frame; the manager already schedules any I/O.
@@ -2053,6 +2056,7 @@ class AgentBot:
         )
         self.client = opened.client
         self._ingestion_session = opened.session
+        opened.client.on_sync_room_evidence = self._on_sync_room_evidence
         self._sliding_room_demand.clear()
         return opened.client
 

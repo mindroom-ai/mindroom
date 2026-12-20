@@ -273,7 +273,7 @@ async def _verified_source_timestamp(
     *,
     encrypted: bool,
 ) -> int | None:
-    live = await read_verified_message(client, room_id, event_id, encrypted=encrypted)
+    live = await read_verified_message(client, room_id, event_id, encrypted=encrypted, inline_text_only=True)
     if live is None:
         return None
     source = live.message
@@ -281,7 +281,6 @@ async def _verified_source_timestamp(
         source.sender != sender
         or source.latest_event_id != event_id
         or source.timestamp != timestamp
-        or source.content.get("msgtype") != "m.text"
         or carries_agent_authored_marker(source.content)
         or not source.thread_id_known
         or not (source.thread_id == thread_id or (thread_id == event_id and live.can_be_thread_root))

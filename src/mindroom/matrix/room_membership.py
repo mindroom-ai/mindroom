@@ -30,6 +30,7 @@ __all__ = [
     "capture_room_dispatch_evidence",
     "ensure_room_membership_synced",
     "invalidate_membership_lookups",
+    "invalidate_room_dispatch_evidence",
     "joined_mention_entity_names",
     "room_has_only",
     "room_membership_is_complete",
@@ -182,6 +183,13 @@ def capture_room_dispatch_evidence(
         )
 
     return current
+
+
+def invalidate_room_dispatch_evidence(client: nio.AsyncClient, room_id: str) -> None:
+    """Invalidate this room object's evidence as soon as its sync boundary is parsed."""
+    if (room := client.rooms.get(room_id)) is not None and (lookup := _lookups.get(room)) is not None:
+        lookup.snapshot = None
+        lookup.revision += 1
 
 
 def _replacement_target(source: Mapping[str, object]) -> str | None:
