@@ -369,14 +369,15 @@ def grant_operation(
             if not isinstance(remote, str) or not remote.strip():
                 return None
             return ApprovalOperation(approval_binding(config), tool_name, server_id, remote)
+    scope_owner = scope_value = None
     if (action_scope := _action_scoped_tool(config, tool_name, tools=tools, toolkit_name=toolkit_name)) is not None:
         scope_owner, dispatch_arg = action_scope
         dispatch_value = arguments.get(dispatch_arg)
         if not isinstance(dispatch_value, str) or not dispatch_value.strip():
             return None
-        return ApprovalOperation(approval_binding(config), tool_name, scope_owner, dispatch_value.strip())
+        scope_value = dispatch_value.strip()
     toolkit_scope = toolkit_name if tool_name == "run_worker_command" else None
-    return ApprovalOperation(approval_binding(config), tool_name, toolkit_scope=toolkit_scope)
+    return ApprovalOperation(approval_binding(config), tool_name, scope_owner, scope_value, toolkit_scope=toolkit_scope)
 
 
 def approval_timestamp(timestamp_ns: int) -> str:

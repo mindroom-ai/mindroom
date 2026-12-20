@@ -2367,14 +2367,17 @@ def test_plugin_action_scoped_grants_stay_isolated_to_owning_toolkit(tmp_path: P
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("tool_name", "action"), [("dispatch", "create"), ("telegram_send", "message")])
+@pytest.mark.parametrize(
+    ("tool_name", "action"),
+    [("dispatch", "create"), ("telegram_send", "message"), ("run_worker_command", "describe")],
+)
 async def test_plugin_action_scoped_grants_distinguish_same_named_tools_across_toolkits(
     journal_database: Callable[[], EventJournalStore],
     tmp_path: Path,
     tool_name: str,
     action: str,
 ) -> None:
-    """Two plugins declaring action_scoped_grants for the same function name keep distinct grant keys."""
+    """The ledger accepts advertised timed grants and keeps them scoped to both action and toolkit."""
     from mindroom.tool_system.plugins import refresh_plugins  # noqa: PLC0415
 
     issues_root = _write_consolidated_plugin(
@@ -2457,17 +2460,28 @@ async def test_plugin_action_scoped_grants_distinguish_same_named_tools_across_t
     )
     assert timed_grant_operation(config, dispatch_tool, issues_call, tools=registry) == issues_op
     assert timed_grant_operation(config, dispatch_tool, deployments_call, tools=registry) == deployments_op
+    different_action = replace(dispatch_tool, tool_args={"action": "other"})
+    other_action_op = timed_grant_operation(config, different_action, issues_call, tools=registry)
+    assert other_action_op is not None
 
-    # Timed approval covers the same action in issues, but not the same action in deployments.
+    # Only another call of the same action in the same toolkit is auto-approved.
     journal = journal_database()
     manager = _manager(journal, tmp_path)
     try:
         first_issues = await _card(journal, manager, "issues-1", tool_name=tool_name, grant_op=issues_op)
+        store = journal.principal("router@shared")
+        offered = await pending_card(store.approvals, room_id="!room:test", card_event_id=first_issues)
+        assert offered is not None
+        assert (await card_content(store, offered))["auto_approve_options"] == list(AUTO_APPROVE_OPTIONS)
         assert (await _approve(manager, first_issues)).consumed
+        grant = await store.approvals.approval_grant_for_card(room_id="!room:test", card_event_id=first_issues)
+        assert grant is not None
         await _card(journal, manager, "issues-2", tool_name=tool_name, grant_op=issues_op)
         await _card(journal, manager, "deployments-1", tool_name=tool_name, grant_op=deployments_op)
+        await _card(journal, manager, "issues-other", tool_name=tool_name, grant_op=other_action_op)
         assert await _call_row(journal, "issues-2") == ("approved", "@human:test")
         assert await _call_row(journal, "deployments-1") == (None, None)
+        assert await _call_row(journal, "issues-other") == (None, None)
     finally:
         await manager.shutdown()
 
