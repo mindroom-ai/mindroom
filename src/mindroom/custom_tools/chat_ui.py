@@ -492,7 +492,7 @@ class ChatUITools(Toolkit):
         Prefer show_canvas over ASCII art; use ```mermaid fences for simple inline diagrams.
 
         Prefer inline=true in flow (~700px desktop/360px phone), one call per independent example; panel (default) for persistent views/slides/long docs.
-        Copy each returned `place` verbatim between related paragraphs in the final answer, alone between blank lines.
+        Use each returned `place` verbatim between related paragraphs in the final answer, alone between blank lines.
         Themed inline (no raw/width): native controls, minimal CSS; no html/body background/card/title banner/side padding/vh/height:100%; fixed px chart heights; scroll-away restarts (id/name or saveState); next step: update/new.
         Site/app preview: inline=true, raw=true (no Chat styles/vars), width (320-2560, e.g. 1440/390, scaled; overrides inline rules; <=16:10, 568-1080px, vh/scroll work; panel uses own width).
 

@@ -131,7 +131,7 @@ def test_show_canvas_guidance_copies_place_as_a_standalone_paragraph() -> None:
     toolkit = ChatUITools(enable_show_canvas=True)
     description = toolkit_offers(toolkit, "show_canvas").description or ""
     guidance = (
-        "Copy each returned `place` verbatim between related paragraphs in the final answer, alone between blank lines."
+        "Use each returned `place` verbatim between related paragraphs in the final answer, alone between blank lines."
     )
 
     assert "one call per independent example" in description
