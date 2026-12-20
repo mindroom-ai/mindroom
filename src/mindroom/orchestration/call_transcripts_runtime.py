@@ -82,7 +82,8 @@ class CallTranscriptsRuntimeCoordinator:
         """Stop reading and posting through the bots, before any stops or is replaced; calls wait for the next bind."""
         self._bound = False
         if self._service is not None:
-            self._service.configure_remote_speakers(None)
+            # Stop settlement as well as inference, so a deliberately unbound room does not trigger retry backoff.
+            self._service.cancel_writes()
 
     async def stop(self) -> None:
         """Unbind the bots, stop the loop and the service, cancelling a pass and the messages being posted.

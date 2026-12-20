@@ -12,6 +12,7 @@ import nio
 import pytest
 
 from mindroom.call_transcripts.access import CallRefusedError
+from mindroom.call_transcripts.segments import SpeechResult
 from mindroom.call_transcripts.service import CallTranscript, CallTranscriptService, TranscriptMessage
 from mindroom.call_transcripts.store import CallTranscriptStore
 from mindroom.config.calls import CallsConfig, CallTranscriptsConfig
@@ -35,6 +36,7 @@ from mindroom.matrix_content_keys import CALL_TRANSCRIPT_CONTENT_KEY
 from mindroom.orchestration.call_transcripts_runtime import CallTranscriptsRuntimeCoordinator
 from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.startup_errors import PermanentStartupError
+from mindroom.voice.word_times import SpeechWord
 from tests.call_transcripts.test_service import FakeAgentCall, FakeClock, FakeTranscriber, _wav
 from tests.runtime_fixture_helpers import test_runtime_paths
 
@@ -837,6 +839,72 @@ async def _stop_capture_with_speech(
 async def _settle_capture(service: CallTranscriptService) -> None:
     await service.tick()
     await asyncio.gather(*service._settling.values())
+
+
+@pytest.mark.asyncio
+async def test_unbinding_during_diarization_does_not_postpone_transcript(tmp_path: Path) -> None:
+    """A bot restart stops inference and the next bound check posts plain speech without backoff."""
+    paths, clock = test_runtime_paths(tmp_path), FakeClock()
+    config = Config(calls=CallsConfig(transcripts=CallTranscriptsConfig(enabled=True, nemotron_model_dir="/model")))
+    before, after = _router(), _router()
+    user_id = before.client.user_id
+    events = [
+        {"type": "m.room.create", "state_key": "", "sender": user_id, "content": {"room_version": "11"}},
+        *(
+            {"type": "m.room.member", "state_key": member, "sender": member, "content": {"membership": "join"}}
+            for member in (ANN, user_id)
+        ),
+    ]
+    before.client.room_get_state.side_effect = after.client.room_get_state.side_effect = lambda room_id: (
+        nio.RoomGetStateResponse(events=events, room_id=room_id)
+    )
+    before.client.room_send.return_value = nio.RoomSendResponse("$row", ROOM)
+    after.client.room_send.return_value = nio.RoomSendResponse("$sent", ROOM)
+    runtime = _capture_runtime(paths, config, _bots(before), clock)
+    started, stopped = asyncio.Event(), asyncio.Event()
+
+    async def worker(*_args: object) -> None:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            stopped.set()
+
+    try:
+        service = runtime.service()
+        assert service is not None
+        call = await service.join(ROOM, ANN, source_kind="external")
+        await asyncio.gather(*service._settling.values())
+        clock.advance(5)
+        result = SpeechResult("Hello!", words=(SpeechWord(0, 6, 0.16, 0.9),))
+        with patch("mindroom.call_transcripts.transcriber.SpeechTranscriber.transcribe", return_value=result):
+            assert await service.speech(call.id, ANN, audio=_wav(4), started_at=call.started_at, speaker_role="remote")
+        await service.leave(call.id, ANN)
+        clock.advance(31)
+        with patch("mindroom.call_transcripts.diarization._run_worker", side_effect=worker):
+            async with asyncio.timeout(5):
+                await service.tick()
+                await started.wait()
+                [settling] = service._settling.values()
+                runtime.unbind()
+                await asyncio.wait([settling])
+        assert stopped.is_set()
+        store = CallTranscriptStore(paths.storage_root)
+        assert (pending := store.call(call.id)) is not None
+        assert pending.retry_at is None
+
+        _bind(runtime, config, _bots(after))
+        await _settle_capture(service)
+        _assert_capture_posted_once(store, call.id, after)
+        after.client.room_get_state.assert_awaited()
+        [transcript] = [
+            send.kwargs["content"][CALL_TRANSCRIPT_CONTENT_KEY]
+            for send in after.client.room_send.await_args_list
+            if CALL_TRANSCRIPT_CONTENT_KEY in send.kwargs["content"]
+        ]
+        assert transcript["turns"] == [{"sender": ANN, "text": "Hello!", "speaker": "others", "offset_seconds": 0}]
+    finally:
+        await runtime.stop()
 
 
 @pytest.mark.asyncio
