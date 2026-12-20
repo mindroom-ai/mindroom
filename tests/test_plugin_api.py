@@ -749,6 +749,7 @@ _MEMBERS = {
     },
     "mindroom.plugin_api.PluginLifecycle": {
         "context": "(self)",
+        "is_current": "(self)",
         "register_event_source": "(self, source)",
     },
     "mindroom.plugin_api.HookMessageSender": {
@@ -964,7 +965,7 @@ _ELSEWHERE_SIGNATURES = {
 }
 
 # The plugin API version these pins describe, and their digest.
-_PINNED_VERSION = ((1, 72), "17b410b34f94119aea0121edf5787288f94d3917d496533f509e85cd8b3ff24f")
+_PINNED_VERSION = ((1, 72), "2ec9e67272fb1bbb99ca574c82607ce9faba56c53e0d5e40d23ec25b944b6761")
 
 
 def _is_enum(obj: object) -> bool:

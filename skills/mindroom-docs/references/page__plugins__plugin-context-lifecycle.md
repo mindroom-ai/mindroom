@@ -79,10 +79,16 @@ async def lifespan(lifecycle: PluginLifecycle):
 | Member | Value |
 |--------|-------|
 | `plugin_name` | The plugin's manifest `name` |
+| `is_current()` | Whether this lifespan still belongs to the active primary plugin code |
 | `context()` | The plugin's [context](#plugin-context) under the config MindRoom serves now; it raises once that config no longer loads the plugin |
 | `process_state` | A dict that every start of this plugin shares for as long as the MindRoom process runs; a reload cancels no task kept in it |
 | `stop_reason` | Set before the stop code runs: `"reload"` when the plugin's new lifespan already started and can take over `process_state`, `"disabled"` when no new lifespan did because a config change removed or disabled the plugin or its new code failed to load or start, and `"shutdown"` when MindRoom stops, after its agents have stopped |
 | `register_event_source(source)` | Registers an [`EventSource`](#event-sources) on the primary runtime's reactive trigger service, returns its `EventSourceEmitter`, and auto-unregisters it when the lifespan stops |
+
+In an in-flight route or hook, call `lifecycle.is_current()` after the last await before committing or returning work that belongs to this startup.
+It becomes false as soon as replacement or removal is published, even before `stop_reason` is set, and is also false after a failed or stopped lifespan.
+Publications that keep the same primary plugin code do not revoke it.
+This is a synchronous check, not a lock on later effects, and does not change access to `context()` during cleanup.
 
 MindRoom starts each plugin's lifespan once the plugin loads at startup, in the process that runs the agents.
 `mindroom plugins check`, `mindroom config validate`, and `mindroom doctor` import the lifecycle module but never run `lifespan`, and workers never run it either.

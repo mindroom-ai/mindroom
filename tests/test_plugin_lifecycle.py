@@ -26,7 +26,7 @@ from mindroom.hooks.types import EVENT_MESSAGE_RECEIVED
 from mindroom.orchestration.config_updates import ConfigUpdatePlan, plugin_change_paths
 from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.plugin_check import check_plugin
-from mindroom.plugin_lifecycle import PluginLifespans
+from mindroom.plugin_lifecycle import PluginLifecycle, PluginLifespans
 from mindroom.tool_system.plugin_imports import PluginValidationError
 from mindroom.tool_system.plugins import (
     candidate_tool_registry,
@@ -811,6 +811,8 @@ async def test_worker_refresh_keeps_primary_lifespans_services_and_websockets(tm
     try:
         await orchestrator.reload_plugins_now(source="test")
         [primary] = config_plugins(config, runtime_paths).loaded_plugins
+        current = next(iter(orchestrator._plugin_lifespans._running.values())).lifecycle
+        assert current.is_current()
         assert primary.routes_app is not None
         with (
             patch.object(plugin_lifecycle, "stop_started_worker_services") as services,
@@ -832,6 +834,7 @@ async def test_worker_refresh_keeps_primary_lifespans_services_and_websockets(tm
                 await _apply_config_change(orchestrator, config, updated)
                 config = updated
                 assert probe.events == [("start", "demo", 1, None, {})]
+                assert current.is_current()
                 services.assert_not_awaited()
                 sockets.assert_not_awaited()
 
@@ -842,6 +845,49 @@ async def test_worker_refresh_keeps_primary_lifespans_services_and_websockets(tm
             sockets.assert_awaited_once()
     finally:
         await orchestrator.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replacement", ["reload", "failed-start", "disabled"])
+async def test_lifecycle_authority_ends_at_publication(tmp_path: Path, replacement: str) -> None:
+    """Old handlers lose authority at publication, before replacement lifespans or teardown run."""
+    probe = _probe()
+    _write(tmp_path, probe, "demo")
+    config, lifespans = _lifespans(tmp_path, "demo")
+    assert not PluginLifecycle("demo", {}, lifespans.runtime_paths, lambda: config).is_current()
+    await _publish(lifespans)
+    old = lifespans._running["demo"].lifecycle
+    try:
+        assert old.is_current()
+        publish_plugins(replace(lifespans._published))
+        assert old.is_current()  # A memory selector can publish a new generation with the same code.
+        runtime_paths = lifespans.runtime_paths
+        if replacement == "disabled":
+            publish_test_plugins(_config(runtime_paths), runtime_paths)
+        else:
+            lifecycle = (
+                LIFECYCLE
+                if replacement == "reload"
+                else LIFECYCLE.replace(
+                    "    yield\n",
+                    "    _probe.failed = lifecycle\n    raise RuntimeError('Could not start')\n    yield\n",
+                )
+            )
+            _write(tmp_path, probe, "demo", 2, lifecycle=lifecycle)
+            publish_test_plugins(config, runtime_paths)  # Same config object, new code.
+        assert old.stop_reason is None
+        assert not old.is_current()
+        await lifespans.apply_published()
+        assert not old.is_current()
+        if replacement == "failed-start":
+            assert not probe.failed.is_current()
+        if replacement == "reload":
+            current = lifespans._running["demo"].lifecycle
+            assert current.is_current()
+            await lifespans.stop()
+            assert not current.is_current()
+    finally:
+        await lifespans.stop()
 
 
 @pytest.mark.asyncio

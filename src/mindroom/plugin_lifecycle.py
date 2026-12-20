@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import weakref
 from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
@@ -49,6 +50,21 @@ class PluginLifecycle:
     stop_reason: _StopReason | None = field(default=None, init=False)
     _registered_event_sources: list[EventSourceEmitter] = field(default_factory=list, init=False, repr=False)
     _closed: bool = field(default=False, init=False, repr=False)
+
+    _code: weakref.ReferenceType[object] | None = field(default=None, init=False, repr=False)
+
+    def is_current(self) -> bool:
+        """Return whether this lifespan still belongs to the plugin code the primary serves."""
+        if self._code is None or (origin := self._code()) is None:
+            return False
+        view = config_plugins(self._current_config(), self._runtime_paths)
+        primary = view.generation.primary_publication or view.generation
+        return (
+            any(plugin is origin for plugin in primary.plugins.values())
+            and view.plugin_entry(self.plugin_name) is not None
+            and not self._closed
+            and self.stop_reason is None
+        )
 
     def context(self) -> PluginContext:
         """Return the plugin's context under the config MindRoom serves now."""
@@ -203,6 +219,7 @@ class PluginLifespans:
                     self.current_config,
                     self.event_sources,
                 )
+                lifecycle._code = weakref.ref(plugin)
                 running = await _start(plugin.lifespan, lifecycle)
                 if running is not None:
                     self._running[plugin.name] = running
