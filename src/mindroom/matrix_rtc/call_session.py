@@ -148,6 +148,16 @@ class CallSessionDeps:
     begin_bridge_close: Callable[[], None] | None = None
 
 
+@dataclass(slots=True)
+class _CallerFrameKey:
+    member: CallMember
+    sender: nio.AuthenticatedDevice
+    index: int
+    key: bytes = field(repr=False)
+    received_at_ms: int = field(compare=False)
+    token: object = field(default_factory=object, compare=False)
+
+
 @dataclass
 class CallSession:
     """Drives one agent's participation in one room call."""
@@ -159,6 +169,7 @@ class CallSession:
     #: Client UI hint from the profile selected at join time, not sharing authorization.
     native_video: bool = False
     _key_manager: FrameKeyManager = field(init=False)
+    _caller_frame_key: _CallerFrameKey | None = field(default=None, init=False, repr=False)
     _tasks: set[asyncio.Task[None]] = field(default_factory=set, init=False)
     _refresh_iteration: int = field(default=1, init=False)
     _created_ts: int | None = field(default=None, init=False)
@@ -193,6 +204,23 @@ class CallSession:
     def exclusive_sender_key(self, member: CallMember) -> bool:
         """No screen-derived speech while a previously shared voice key could still be active."""
         return not self._stopped and self._key_manager.exclusive_to(member, self._applied_key_generation)
+
+    def current_caller_key(
+        self,
+        member: CallMember,
+        sender: nio.AuthenticatedDevice,
+        index: int,
+    ) -> tuple[object, bytes] | None:
+        """Return only the latest admitted key for this exact private caller and signed device."""
+        current = self._caller_frame_key
+        if current is not None and (current.member, current.sender, current.index) == (member, sender, index):
+            return current.token, current.key
+        return None
+
+    @property
+    def caller_key_token(self) -> object | None:
+        """Check a grant's key generation without retaining the key in consent state."""
+        return self._caller_frame_key.token if self._caller_frame_key is not None else None
 
     @property
     def _local_identity(self) -> str:
@@ -296,6 +324,8 @@ class CallSession:
         """React to remote membership changes (key rotation/sharing)."""
         if self._stopped:
             return
+        if self._caller_frame_key is not None and members != [self._caller_frame_key.member]:
+            self._caller_frame_key = None
         self._members = members
         self._sync_bridge_participants()
         if not self.e2ee_enabled:
@@ -306,10 +336,11 @@ class CallSession:
 
     def vacate_roster(self) -> None:
         """Keep this roster's media and frame keys while the caller's lapsed membership returns."""
+        self._caller_frame_key = None
         if not self._stopped:
             self.deps.bridge.vacate_roster()
 
-    def on_key_received(self, received: ReceivedFrameKey) -> bool:
+    def on_key_received(self, received: ReceivedFrameKey, *, sender: nio.AuthenticatedDevice | None = None) -> bool:
         """Install a current participant's frame key and report roster admission."""
         if self._stopped:
             return True
@@ -334,6 +365,14 @@ class CallSession:
         )
         if inbound is None:
             return True
+        if self.native_video and self.e2ee_enabled and self._members == [member] and sender is not None:
+            current = self._caller_frame_key
+            if current is None or received.received_at_ms >= current.received_at_ms:
+                admitted = _CallerFrameKey(member, sender, inbound.key_index, inbound.key, received.received_at_ms)
+                if current is not None and current == admitted:
+                    current.received_at_ms = admitted.received_at_ms
+                else:
+                    self._caller_frame_key = admitted
         self.deps.bridge.set_frame_key(inbound.participant_identity, inbound.key, inbound.key_index)
         logger.info(
             "call_frame_key_installed",
@@ -379,6 +418,7 @@ class CallSession:
         """Fence the session immediately and start its single owned cleanup task."""
         if self._stop_task is None:
             self._stopped = True
+            self._caller_frame_key = None
             self._stop_task = asyncio.create_task(
                 self._run_stop(),
                 name=f"matrix_rtc_stop_{self.room_id}",

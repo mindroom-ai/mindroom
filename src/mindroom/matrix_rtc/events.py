@@ -111,6 +111,7 @@ def build_membership_content(
     if native_video:
         content["io.mindroom.native_video"] = True
         content["io.mindroom.native_camera"] = True
+        content["io.mindroom.native_ios_screen"] = True
     return content
 
 

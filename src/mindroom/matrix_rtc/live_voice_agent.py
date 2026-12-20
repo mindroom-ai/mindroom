@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any
 from mindroom.background_tasks import wait_for_future_until_complete
 from mindroom.logging_config import exception_frames, get_logger
 from mindroom.matrix_rtc.live_relay import LiveRelay, desktop_turn
-from mindroom.matrix_rtc.screen_share import native_control_action
+from mindroom.matrix_rtc.screen_share import ios_publisher_identity, is_ios_source, native_control_action
 from mindroom.matrix_rtc.screen_track import LatestScreenFrame, ScreenTrack, media_mode_matches, receiver_enabled
 from mindroom.matrix_rtc.spoken_turns import merge_spoken_turns
 from mindroom.matrix_rtc.voice_agent import (
@@ -818,6 +818,7 @@ class LiveVoiceBridge(LiveVoiceSession, RealtimeVoiceBridge):
         on_ready: Callable[[], None] | None = None,
         on_video: Callable[[rtc.VideoFrame, int, Callable[[], bool]], None] | None = None,
         source: ScreenSource = "screen",
+        prepare_receiver: Callable[[], None] | None = None,
     ) -> None:
         if (
             self._roster_vacated
@@ -843,6 +844,7 @@ class LiveVoiceBridge(LiveVoiceSession, RealtimeVoiceBridge):
             on_ready=on_ready,
             on_video=on_video,
             source=source,
+            prepare_receiver=prepare_receiver,
         )
 
     def set_native_screen(
@@ -855,12 +857,20 @@ class LiveVoiceBridge(LiveVoiceSession, RealtimeVoiceBridge):
         on_frame: Callable[[str, int], None],
         *,
         source: ScreenSource = "screen",
+        sender_key: bytes | None = None,
     ) -> None:
         """Subscribe only to the exact publication, keeping its initial sample out of the provider."""
         self.clear_screen()
         self._invalidate_speech()
         session = self._native_session
-        if self._native_interrupted or session is None or not session.video_ready:
+        encrypted_sender = is_ios_source(source) and self._e2ee_enabled
+        if (
+            self._native_interrupted
+            or session is None
+            or not session.video_ready
+            or encrypted_sender != (sender_key is not None)
+            or (sender_key is not None and len(sender_key) != 32)
+        ):
             on_frame(share_id, 0)
             return
         grant = self._native = _NativeScreen(generation, source)
@@ -882,8 +892,25 @@ class LiveVoiceBridge(LiveVoiceSession, RealtimeVoiceBridge):
                 on_frame(share_id, captured)
             self._publish_native(grant)
 
+        def prepare_receiver() -> None:
+            assert sender_key is not None
+            # It is not a MatrixRTC member and must not enter the audio key or roster path.
+            try:
+                self._room.e2ee_manager.key_provider.set_key(ios_publisher_identity(identity, share_id), sender_key, 0)
+            finally:
+                self._restore_data_key()
+
         # Each grant binds its own callbacks; a retired reader cannot report a later grant.
-        self._set_screen(identity, share_id, sid, lost, on_ready=on_ready, on_video=sample, source=source)
+        self._set_screen(
+            identity,
+            share_id,
+            sid,
+            lost,
+            on_ready=on_ready,
+            on_video=sample,
+            source=source,
+            prepare_receiver=prepare_receiver if encrypted_sender else None,
+        )
 
     def admit_native_screen(self, generation: int) -> None:
         """Apply only the parent reply for the current fresh sample generation."""
@@ -983,7 +1010,10 @@ class LiveVoiceBridge(LiveVoiceSession, RealtimeVoiceBridge):
         identity = next(iter(self._participant_identities))
         with suppress(Exception):
             if (
-                len(self._room.remote_participants) == 1
+                (
+                    len(self._room.remote_participants) == 1
+                    or (self._screen is not None and self._screen.allows_ios_publisher(identity))
+                )
                 and self._room.isconnected()
                 and media_mode_matches(self._room, media_e2ee=self._e2ee_enabled)
                 and (not self._e2ee_enabled or identity in self._decrypted)
@@ -996,11 +1026,13 @@ class LiveVoiceBridge(LiveVoiceSession, RealtimeVoiceBridge):
     def set_participant_identities(self, participant_identities: frozenset[str]) -> None:
         """Drop unsettled requests at a roster boundary even when no screen has been shared."""
         if self._roster_vacated or self._participant_identities != participant_identities:
+            self.clear_screen()
             self._invalidate_speech(capture_only=False)
         super().set_participant_identities(participant_identities)
 
     def vacate_roster(self) -> None:
         """The departed caller cannot authorize pending work despite SFU media still being present."""
+        self.clear_screen()
         self._invalidate_speech(capture_only=False)
         super().vacate_roster()
 

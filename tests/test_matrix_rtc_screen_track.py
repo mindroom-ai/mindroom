@@ -695,3 +695,127 @@ async def test_native_child_cannot_release_retired_sample_after_stop(  # noqa: P
         old_stream.release.set()
         assert live._screen is not None
         await live._screen.aclose()
+
+
+@pytest.mark.parametrize("drift", ["extra_track", "third_peer", "parent", "publisher", "stall", "disconnect"])
+async def test_ios_video_sender_is_not_a_speaker_and_loses_its_exact_grant_on_drift(  # noqa: PLR0915 - one synthetic media lifecycle
+    room: _Room,
+    monkeypatch: pytest.MonkeyPatch,
+    drift: str,
+) -> None:
+    """Start can precede the native SFU connection; only the verified parent supplies speech."""
+    local = "@agent:x:A"
+    live = LiveVoiceBridge(local_identity=local, e2ee_enabled=True)
+    live.set_participant_identities(frozenset({_CALLER}))
+    live._room = room
+    room.e2ee_manager.key_provider = MagicMock()
+    live.set_frame_key(local, b"a" * 16, 1)
+    live.set_frame_key(_CALLER, b"b" * 16, 5)
+    live._decrypted.add(_CALLER)
+    publisher_id = f"{_CALLER}-ios-{_SHARE}"
+    publisher = SimpleNamespace(identity=publisher_id, track_publications={})
+    screen_key = bytes(range(32))
+    room.cryptors = [rtc.FrameCryptor(0, publisher_id, _SID, 0, enabled=True)]
+    session = live._native_session = MagicMock(video_ready=True)
+    session.publish_video.return_value = True
+    mic = SimpleNamespace(sid="TR_mic")
+    room.cryptors.append(rtc.FrameCryptor(0, _CALLER, mic.sid, 5, enabled=True))
+    live._audio_input = MagicMock(spec_set=_AuthorizedParticipantAudioInput)
+    live._audio_input.sole_microphone.side_effect = lambda identity: mic if identity == _CALLER else None
+    monkeypatch.setattr("mindroom.matrix_rtc.live_voice_agent._fresh_native_stamp", lambda stamp: stamp == room.now)
+    ready = MagicMock()
+    samples = MagicMock()
+    live.set_native_screen(_CALLER, _SHARE, _SID, 1, ready, samples, source="ios_screen", sender_key=screen_key)
+    assert live._screen is not None
+    try:
+        ready.assert_not_called()
+        assert live._caller_speech_source() == (_CALLER, mic.sid)
+        room.remote_participants[publisher_id] = publisher
+        room.emit("participant_connected", publisher)
+        ready.assert_not_called()
+        publisher.track_publications[_SID] = room.publication
+        room.emit("track_published", room.publication, publisher)
+        ready.assert_called_once_with()
+        room.publication.set_subscribed.assert_called_once_with(True)
+        installs = room.e2ee_manager.key_provider.set_key.call_args_list
+        assert [args for args in installs if args.args[0] == publisher_id] == [call(publisher_id, screen_key, 0)]
+        assert installs[-1] == call(local, b"a" * 16, 1)  # Remote install must not change the voice data slot.
+        track = SimpleNamespace(kind=rtc.TrackKind.KIND_VIDEO, name=_NAME, sid=_SID, muted=False)
+        room.publication.track, room.publication.subscribed = track, True
+        room.emit("track_subscribed", track, room.publication, publisher)
+        await asyncio.wait_for(room.stream.waiting.get(), 2)
+        await room.push(_gradient())
+        samples.assert_called_once_with(_SHARE, room.now)
+        session.publish_video.assert_not_called()
+        live.admit_native_screen(1)
+        valid = session.publish_video.call_args.args[1]
+        assert valid()
+        assert live._caller_speech_source() == (_CALLER, mic.sid)
+        match drift:
+            case "extra_track":
+                extra = MagicMock(spec_set=rtc.RemoteTrackPublication)
+                extra.sid, extra.kind, extra.source, extra.subscribed = (
+                    "TR_extra",
+                    rtc.TrackKind.KIND_AUDIO,
+                    rtc.TrackSource.SOURCE_MICROPHONE,
+                    True,
+                )
+                publisher.track_publications[extra.sid] = extra
+                room.emit("track_published", extra, publisher)
+            case "third_peer":
+                other = SimpleNamespace(identity="other", track_publications={})
+                room.remote_participants[other.identity] = other
+                room.emit("participant_connected", other)
+            case "parent":
+                del room.remote_participants[_CALLER]
+                room.emit("participant_disconnected", room.remote)
+            case "publisher":
+                room.remote_participants[publisher_id] = SimpleNamespace(**vars(publisher))
+            case "stall":
+                room.now += 3001
+            case "disconnect":
+                room.emit("reconnecting")
+        assert not valid()
+        assert not live._screen.active()
+        samples.assert_called_with(_SHARE, 0)
+        room.publication.set_subscribed.assert_called_with(False)
+        session.clear_video.assert_called_once_with()
+        session.stop.assert_not_called()
+        room.remote_participants.pop(publisher_id, None)
+        room.remote_participants.pop("other", None)
+        assert live._caller_speech_source() == (None if drift == "parent" else (_CALLER, mic.sid))
+    finally:
+        await live._screen.aclose()
+
+
+@pytest.mark.parametrize("invalid", ["alias", "parent_track", "source", "name", "sid"])
+async def test_ios_grant_does_not_subscribe_to_a_lookalike(room: _Room, invalid: str) -> None:
+    """An iOS grant is not a general authorization to follow videos from the parent or an alias."""
+    publisher_id = f"{_CALLER}-ios-{_SHARE}"
+    if invalid == "alias":
+        publisher_id += "-other"
+    if invalid == "source":
+        room.publication.source = rtc.TrackSource.SOURCE_CAMERA
+    if invalid == "name":
+        room.publication.name = f"mindroom.ios_app.v1:{_SHARE}"
+    if invalid == "sid":
+        room.publication.sid = "TR_wrong"
+    room.remote_participants[publisher_id] = SimpleNamespace(identity=publisher_id, track_publications={})
+    publisher = room.remote if invalid == "parent_track" else room.remote_participants[publisher_id]
+    publisher.track_publications[room.publication.sid] = room.publication
+    ready = MagicMock()
+    lost, install = MagicMock(), MagicMock()
+    room.screen.authorize(
+        _CALLER,
+        _SHARE,
+        _SID,
+        on_sample=lost,
+        on_video=MagicMock(),
+        on_ready=ready,
+        source="ios_app",
+        prepare_receiver=install,
+    )
+    room.publication.set_subscribed.assert_not_called()
+    ready.assert_not_called()
+    lost.assert_called_once_with(_SHARE, 0)
+    install.assert_not_called()

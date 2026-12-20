@@ -320,6 +320,7 @@ class _LogicalCallState:
         ready: Callable[[], bool],
         ack: Callable[[bool], None],
         native_ready: Callable[[], None] | None = None,
+        parent_key: bytes | None = None,
     ) -> None:
         """Fence at authenticated intent, independent of which backend can actually receive media."""
         if not allowed():
@@ -342,6 +343,7 @@ class _LogicalCallState:
                 ready=ready,
                 ack=ack,
                 native_ready=native_ready,
+                parent_key=parent_key,
             ):
                 return  # Transient startup, sender key or model rebuild: retry the same Start.
         elif active:
@@ -1264,7 +1266,7 @@ class CallManager:
         )
         if parsed is None:
             return
-        share, active, media_e2ee = parsed
+        share, active, media_e2ee, parent_key_index = parsed
         call = self._rooms.get(share.room_id)
         if not call or not call.screen_pair or not call.logical_call or not (session := call.current_session):
             return
@@ -1329,6 +1331,17 @@ class CallManager:
                 room_id=share.room_id,
             )
 
+        sender = event.authenticated_sender
+        admitted = None if parent_key_index is None else session.current_caller_key(remote, sender, parent_key_index)
+        key_token, parent_key = admitted if admitted is not None else (None, None)
+
+        def ready() -> bool:
+            return (
+                call.session is session
+                and (not media_e2ee or session.exclusive_sender_key(remote))
+                and (parent_key_index is None or (key_token is not None and session.caller_key_token is key_token))
+            )
+
         logical.update_screen(
             share,
             bridge=bridge,
@@ -1336,7 +1349,8 @@ class CallManager:
             allowed=allowed,
             ack=acknowledge,
             native_ready=(lambda: acknowledge(True, readiness=True)) if native else None,
-            ready=lambda: call.session is session and (not media_e2ee or session.exclusive_sender_key(remote)),
+            ready=ready,
+            parent_key=parent_key,
         )
 
     async def on_to_device_event(self, event: nio.ToDeviceEvent) -> None:
@@ -1399,7 +1413,7 @@ class CallManager:
         )
         room_call = self._observe(room)
         session = room_call.session
-        if session is not None and session.on_key_received(received):
+        if session is not None and session.on_key_received(received, sender=event.authenticated_sender):
             return
         _queue_pending_key(room_call.pending_keys, received, event)
         self._request_reconcile(room)
@@ -1864,7 +1878,7 @@ class CallManager:
             if (
                 received.received_at_ms < cutoff
                 or not authenticated_sender_is_current(self._client, queued.event)
-                or session.on_key_received(received)
+                or session.on_key_received(received, sender=queued.event.authenticated_sender)
             ):
                 continue
             retained[identity] = queued

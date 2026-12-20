@@ -25,7 +25,7 @@ from mindroom.matrix.device_identity import PinnedMatrixDevice
 from mindroom.matrix_rtc import call_manager, live_desktop
 from mindroom.matrix_rtc.live_relay import LiveRelay
 from mindroom.matrix_rtc.live_voice_agent import _LiveDelegationRunner
-from mindroom.matrix_rtc.screen_share import SCREEN_SHARE_EVENT, ScreenShare
+from mindroom.matrix_rtc.screen_share import NATIVE_SCREEN_SHARE_EVENT, SCREEN_SHARE_EVENT, ScreenShare
 from mindroom.matrix_rtc.screen_track import LatestScreenFrame
 from mindroom.matrix_rtc.voice_agent import VoiceAgentOptions
 from tests import test_matrix_rtc_audio_process as audio
@@ -399,3 +399,122 @@ async def test_screen_intent_fences_every_call_tool_including_earlier_nested_wor
             assert offered == [True, False, False]
         ack.assert_awaited_once()
         assert not ack.await_args.kwargs["content"]["active"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("deliver_frame_keys")
+@pytest.mark.parametrize(("source", "encrypted"), [("ios_app", False), ("ios_screen", True)])
+async def test_ios_grant_uses_the_admitted_parent_key_and_never_changes_the_roster(  # noqa: PLR0915 - one authenticated call lifecycle
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    source: str,
+    encrypted: bool,
+) -> None:
+    """Exercise authenticated Start/Stop, bounded client retry, signed readiness and first-sample age over IPC."""
+    share_id = "5bab3a27-9c5f-4a58-b996-38f5462331bf"
+    client = calls._client()
+    send = AsyncMock()
+    monkeypatch.setattr(call_manager, "send_encrypted_to_device", send)
+    monkeypatch.setattr(call_manager, "build_call_tools", calls._screen_tools)
+    config = _call_config("live", tmp_path, monkeypatch, native=True)
+    start_index = {"parent_key_index": 2} if encrypted else {}
+    mode = {} if encrypted else {"media_e2ee": False}
+
+    def consent(*, active: bool = True, **overrides: object) -> AuthenticatedToDeviceEvent:
+        fields = {"source": source, "share_id": share_id, **(start_index if active else {}), **mode, **overrides}
+        return _event(
+            NATIVE_SCREEN_SHARE_EVENT,
+            _CALL.device_id,
+            v=2,
+            mode="openai_live_video",
+            active=active,
+            **fields,
+        )
+
+    async with audio.proxy_bridge(encrypted=encrypted) as (bridge, children, _):
+        manager = calls._manager(client, cast("calls.FakeBridge", bridge), tmp_path, config)
+        try:
+            await calls._reconcile_roster(
+                manager,
+                client,
+                calls._room(encrypted=encrypted),
+                calls._remote_member_event(),
+                calls._remote_member_event(calls.BOT_USER, calls.BOT_DEVICE),
+                calls._agent_call_state_event(),
+                calls._join_rule_event(),
+            )
+            child = children[0]
+            assert child.options is not None
+            assert child.options.native_video
+            stopped = "0c34c939-49fd-4d76-bb76-ba5e22dd9786"
+            await manager.on_to_device_event(consent(active=False, share_id=stopped))
+            if encrypted:
+                await manager.on_to_device_event(consent())  # No caller key yet.
+                await manager.on_to_device_event(calls._frame_key_event(device_id="ALICESECOND"))
+                await manager.on_to_device_event(calls._sdk_45_frame_key_event(_CALL.device_id, b"B" * 16, 1))
+                await manager.on_to_device_event(consent())  # A valid but different caller slot is insufficient.
+                await manager.on_to_device_event(calls._frame_key_event())
+            await manager.on_to_device_event(consent(share_id=stopped))
+            await bridge.connect(calls.GRANT)  # Drain ordered parent -> child IPC before checking refusals.
+            assert child.native_ready is None
+            send.assert_not_called()
+            await manager.on_to_device_event(consent())
+            await audio._until(lambda: child.native_ready is not None)
+            assert child.native_ready is not None
+            assert child.matched is not None
+            expected_key = bytes.fromhex("cd514e6d2683c89071b11b95eeeb92cfb122ac9af98e05f1b5afdb6f10f9f747")
+            assert child.sender_key == (expected_key if encrypted else None)
+            assert [c for c in child.calls if c[0] == "native_screen"] == [
+                ("native_screen", _CALL.identity, share_id, _CALL.track_sid, 1, source),
+            ]
+            assert {c[1] for c in child.calls if c[0] == "roster"} == {frozenset({_CALL.identity})}
+            assert {c[1] for c in child.calls if c[0] == "key"} <= {
+                _CALL.identity,
+                f"{calls.BOT_USER}:{calls.BOT_DEVICE}",
+            }
+            child.native_ready()
+            await audio._until(lambda: send.await_count == 1)
+            assert bridge.current_screen_share() is None
+            child.matched(share_id, time.monotonic_ns() // 1_000_000)
+            await audio._until(lambda: send.await_count == 2)
+            share = bridge.current_screen_share()
+            assert share == ScreenShare(
+                _CALL.room_id,
+                _CALL.user_id,
+                _CALL.device_id,
+                share_id,
+                _CALL.track_sid,
+                source,
+            )
+            if encrypted:
+                await manager.on_to_device_event(calls._frame_key_event())  # Exact resends don't revoke.
+                assert bridge.current_screen_share() is share
+                await manager.on_to_device_event(calls._sdk_45_frame_key_event(_CALL.device_id, b"C" * 16, 2))
+            else:
+                await manager.on_to_device_event(consent(active=False, source="ios_screen"))
+                assert bridge.current_screen_share() is share
+                await manager.on_to_device_event(consent(active=False))
+            assert bridge.current_screen_share() is None
+            await manager.on_to_device_event(consent())  # A replay never resumes pixels after loss.
+            await audio._until(lambda: send.await_count == 3)
+            assert not child.closed
+            for sent, kind, active in zip(
+                send.await_args_list,
+                ("ready", "ack", "ack"),
+                (True, True, False),
+                strict=True,
+            ):
+                assert sent.args[1] == PinnedMatrixDevice(_CALL.user_id, _CALL.device_id, "signing")
+                assert sent.kwargs["event_type"] == f"io.mindroom.screen_share_{kind}.v2"
+                assert sent.kwargs["content"] == {
+                    "v": 2,
+                    "mode": "openai_live_video",
+                    "source": source,
+                    "room_id": _CALL.room_id,
+                    "device_id": calls.BOT_DEVICE,
+                    "share_id": share_id,
+                    "track_sid": _CALL.track_sid,
+                    "active": active,
+                }
+        finally:
+            await manager.shutdown()

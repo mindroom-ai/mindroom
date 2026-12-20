@@ -87,7 +87,7 @@ def test_only_explicit_false_opts_out_of_media_e2ee(active: bool) -> None:
     """Start and Stop use the same two wire shapes without changing the helper's share identity."""
     for mode in (True, False):
         data = _event(active=active, **({} if mode else {"media_e2ee": False}))
-        assert parse_screen_share(data, _SHARE.user_id, _SHARE.device_id) == (_SHARE, active, mode)
+        assert parse_screen_share(data, _SHARE.user_id, _SHARE.device_id) == (_SHARE, active, mode, None)
 
 
 @pytest.fixture
@@ -244,7 +244,7 @@ def test_native_wire_reuses_publication_identity_without_cross_mode() -> None:
     """The exact v2 event contract cannot be accepted by the stills decoder."""
     native = _event(v=2, mode="openai_live_video", media_e2ee=False)
     assert parse_screen_share(native, _SHARE.user_id, _SHARE.device_id) is None
-    assert parse_screen_share(native, _SHARE.user_id, _SHARE.device_id, native=True) == (_SHARE, True, False)
+    assert parse_screen_share(native, _SHARE.user_id, _SHARE.device_id, native=True) == (_SHARE, True, False, None)
     assert parse_screen_share(_event(), _SHARE.user_id, _SHARE.device_id, native=True) is None
     assert parse_screen_share({**native, "mode": "stills"}, _SHARE.user_id, _SHARE.device_id, native=True) is None
     assert _SHARE.ack_content("agent", active=True, native=True) == {
@@ -270,13 +270,13 @@ def test_visual_share_wire_enforces_source_specific_consent() -> None:
     del screen["source"]
     parsed = parse_screen_share(screen, sender, "ALICEDEV", native=True)
     assert parsed is not None
-    share, _, _ = parsed
+    share, _, _, _ = parsed
     assert share.source == "screen"
     assert share.share_id == screen["share_id"]
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("source", ["screen", "camera"])
+@pytest.mark.parametrize("source", ["screen", "camera", "ios_app", "ios_screen"])
 async def test_native_readiness_precedes_pixels_and_first_admission_is_generation_bound(
     monkeypatch: pytest.MonkeyPatch,
     source: str,
@@ -340,3 +340,61 @@ async def test_native_readiness_precedes_pixels_and_first_admission_is_generatio
 def test_native_control_only_admits_one_explicit_action(speech: str, action: str | None) -> None:
     """A delimited action is not an affirmative reply, mixed task or corrected request."""
     assert native_control_action(speech) == action
+
+
+@pytest.mark.parametrize("source", ["ios_app", "ios_screen"])
+def test_ios_consent_requires_a_v4_grant_and_an_index_only_in_encrypted_start(source: str) -> None:
+    """The wire never carries a key, caller-supplied publisher identity, or index in replies."""
+    start = _event(v=2, mode="openai_live_video", source=source)
+    parse = lambda content: parse_screen_share(content, _SHARE.user_id, _SHARE.device_id, native=True)  # noqa: E731
+    stop = {**start, "active": False}
+    for content, active, encrypted, index in (
+        ({**start, "parent_key_index": 0}, True, True, 0),
+        ({**start, "parent_key_index": 255}, True, True, 255),
+        (stop, False, True, None),
+        ({**start, "media_e2ee": False}, True, False, None),
+        ({**stop, "media_e2ee": False}, False, False, None),
+    ):
+        parsed = parse(content)
+        assert parsed == (replace(_SHARE, source=source), active, encrypted, index)
+        share = parsed[0]
+        assert share.ack_content("agent", active=active, native=True) == {
+            **stop,
+            "device_id": "agent",
+            "active": active,
+        }
+
+    for rejected in (
+        start,
+        *({**start, "parent_key_index": value} for value in (True, False, -1, 256, "0", 0.0, None)),
+        {**stop, "parent_key_index": 0},
+        {**start, "parent_key_index": 0, "media_e2ee": False},
+        {**start, "parent_key_index": 0, "key": "invented"},
+        {**start, "parent_key_index": 0, "identity": "some-alias"},
+        {**start, "parent_key_index": 0, "share_id": "6ba7b810-9dad-11d1-80b4-00c04fd430c8"},
+        {**start, "parent_key_index": 0, "share_id": _SHARE.share_id.upper()},
+        {**start, "parent_key_index": 0, "v": 1},
+    ):
+        assert parse(rejected) is None
+    assert parse_screen_share({**start, "v": 1}, _SHARE.user_id, _SHARE.device_id) is None
+
+
+def test_pending_ios_grant_expires_if_the_audio_child_stops_reporting(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Even with no first sample, a stalled reader cannot remain ready or grant a late Ack."""
+    loop, ack, ready = Mock(), Mock(), Mock()
+    monkeypatch.setattr(asyncio, "get_running_loop", lambda: loop)
+    send = Mock()
+    screen = ScreenConsent(send)
+    share = replace(_SHARE, source="ios_screen")
+    assert screen.update(share, active=True, allowed=lambda: True, ack=ack, native_ready=ready, native_admit=Mock())
+    generation = send.call_args.args[0]["generation"]
+    screen.ready(share.share_id, generation)
+    ready.assert_called_once_with()
+    assert screen.pending(share)
+    delay, expire, *args = loop.call_later.call_args.args
+    assert delay == 15
+    expire(*args)
+    assert not screen.pending(share)
+    screen.sample(share.share_id, _NOW, generation=generation)
+    ack.assert_called_once_with(False)
+    send.assert_called_with({"type": "ClearScreen"})
