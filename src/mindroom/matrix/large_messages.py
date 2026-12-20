@@ -50,6 +50,7 @@ from mindroom.matrix.utf16 import utf16_length
 from mindroom.matrix_content_keys import (
     CALL_TRANSCRIPT_CONTENT_KEY,
     EDIT_REPLACEMENT_ONLY_CONTENT_KEYS,
+    EVENT_NONCE_KEY,
     INLINE_MEDIA_CONTENT_KEY,
     NONTERMINAL_STREAM_STATUSES,
     REASONING_CONTENT_KEY,
@@ -129,7 +130,7 @@ _SIDECAR_ONLY_MINDROOM_KEYS = frozenset(
         STREAM_VISIBLE_BODY_KEY,
     },
 )
-_EDIT_WRAPPER_EXCLUDED_KEYS = _SIDECAR_ONLY_MINDROOM_KEYS | EDIT_REPLACEMENT_ONLY_CONTENT_KEYS
+_EDIT_WRAPPER_EXCLUDED_KEYS = _SIDECAR_ONLY_MINDROOM_KEYS | EDIT_REPLACEMENT_ONLY_CONTENT_KEYS | {EVENT_NONCE_KEY}
 _FILE_FALLBACK_KEYS = ("url", "file", "filename", "info")
 _NONTERMINAL_STREAM_PREVIEW_BYTES = 12000
 _PREVIEW_SHRINK_MARGIN = 0.9
@@ -209,6 +210,8 @@ def _wrap_large_edit(
     if source_msgtype == "m.file":
         _copy_file_edit_fallback_fields(replacement_content, wrapper)
     _copy_edit_wrapper_metadata(source_content, wrapper)
+    if EVENT_NONCE_KEY in content:
+        wrapper[EVENT_NONCE_KEY] = content[EVENT_NONCE_KEY]
     return wrapper
 
 
@@ -549,6 +552,8 @@ def _build_nonterminal_streaming_edit_preview(
             "m.relates_to": content.get("m.relates_to", {}),
         }
         _copy_edit_wrapper_metadata(source_content, modified_content)
+        if EVENT_NONCE_KEY in content:
+            modified_content[EVENT_NONCE_KEY] = content[EVENT_NONCE_KEY]
         if calculate_event_size(modified_content) <= _MATRIX_EVENT_HARD_LIMIT:
             return modified_content
         if preview_limit == 0:
@@ -1225,7 +1230,7 @@ async def prepare_large_message(
         upload_json_sidecar,
         client,
         room_id,
-        content,
+        {key: value for key, value in content.items() if key != EVENT_NONCE_KEY},
         room_encrypted=encrypted_delivery_safe,
         **(
             {"durable": wait_for_upload_outage, "raise_on_failure": True}

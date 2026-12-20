@@ -79,7 +79,7 @@ from mindroom.matrix.large_messages import (
 )
 from mindroom.matrix.mentions import room_message_formatter
 from mindroom.matrix.message_builder import build_message_content, build_reaction_content
-from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT, FrozenContent, TurnOutput, stamped
+from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT, FrozenContent, TurnOutput, stamped, with_event_nonce
 from mindroom.matrix.room_history_reads import (
     find_outbox_delivery_event_id_via_room_messages,
     find_route_event_id_via_room_messages,
@@ -3011,7 +3011,10 @@ class DeliveryGateway:
             reply_id = pending.reply_id
             content = {**content, content_keys.REPLY_ID_CONTENT_KEY: reply_id} if reply_id is not None else content
         payload = attach_inline_media(
-            matrix_delivery_payload(self.deps.outbox.principal_id, pending.delivery_id, pending.stage, content),
+            with_event_nonce(
+                matrix_delivery_payload(self.deps.outbox.principal_id, pending.delivery_id, pending.stage, content),
+                room_encrypted=encryption,
+            ),
             room_id,
             room_encrypted=encryption,
         )

@@ -9,8 +9,8 @@ import sys
 import threading
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
-from unittest.mock import AsyncMock
-from urllib.parse import quote
+from unittest.mock import AsyncMock, patch
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 import aiohttp
 import nio
@@ -18,6 +18,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError
 from fastapi.testclient import TestClient
+from nio import store as nio_store
 from starlette.testclient import WebSocketDenialResponse
 
 from mindroom.api import config_lifecycle, main
@@ -30,9 +31,10 @@ from mindroom.config.main import Config
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import RuntimePaths, resolve_runtime_paths
 from mindroom.http_validation import validation_error_response
+from mindroom.matrix.client_session import MindRoomAsyncClient
 from mindroom.matrix.client_visible_messages import RawRoomEventResponse
 from mindroom.matrix.http_receiver import MatrixHttpTarget
-from mindroom.matrix_content_keys import STREAM_STATUS_KEY
+from mindroom.matrix_content_keys import EVENT_NONCE_KEY, STREAM_STATUS_KEY
 from mindroom.plugin_check import check_plugin
 from mindroom.plugin_testing import load_plugin
 from mindroom.tool_system import plugins as plugins_module
@@ -54,7 +56,6 @@ from tests.support.plugins import publish_test_plugins
 from tests.test_plugins import _bump_mtime
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
     from pathlib import Path
 
     from mindroom.tool_system.plugins import ConfigPlugins
@@ -1081,6 +1082,7 @@ def _verification_state(case: str) -> nio.RoomGetStateResponse:
         ("no-reader", None),
         ("not-joined", None),
         ("reader-left", None),
+        ("late-invite", None),
         ("no-create", None),
         ("malformed-state", None),
         ("duplicate-state", None),
@@ -1101,18 +1103,28 @@ def test_plugin_verifies_exact_message_revision_and_room_state(tmp_path: Path, c
     if case != "no-reader":
         ensure_app_state(app).room_bots = {"agent": SimpleNamespace(running=True, client=matrix)}
     original, edits, revision, thread = _verification_message(case)
-    matrix._send.return_value = RawRoomEventResponse.from_dict(original, ROOM)
 
-    async def replacements(**kwargs: object) -> AsyncIterator[nio.Event | nio.BadEvent]:
-        assert kwargs == {"room_id": ROOM, "event_id": "$message", "rel_type": nio.api.RelationshipType.replacement}
+    async def send(response_type: type, _method: str, path: str, **_kwargs: object) -> object:
+        target = unquote(urlsplit(path).path)
+        if response_type is RawRoomEventResponse:
+            assert target.endswith("/event/$message")
+            return RawRoomEventResponse.from_dict(original, ROOM)
+        assert target.endswith("/relations/$message/m.replace")
         if case == "relations-unavailable":
             msg = "No relations response"
             raise nio.RemoteProtocolError(msg)
-        for edit in edits:
-            yield nio.Event.parse_event(edit)
+        return response_type.from_dict({"chunk": edits})
 
-    matrix.room_get_event_relations = replacements
-    matrix.room_get_state.return_value = _verification_state(case)
+    matrix._send.side_effect = send
+
+    async def read_state(_room_id: str) -> nio.RoomGetStateResponse:
+        state = _verification_state(case)
+        if case == "late-invite":
+            assert matrix._send.await_count == 2
+            state.events[0]["content"]["membership"] = "invite"
+        return state
+
+    matrix.room_get_state.side_effect = read_state
     headers = {} if case == "no-session" else _signed_in(app, "@other:example.org" if case == "not-joined" else ALICE)
     params = {"revision": revision, "user_id": ALICE}
     if thread is not None:
@@ -1128,6 +1140,153 @@ def test_plugin_verifies_exact_message_revision_and_room_state(tmp_path: Path, c
         matrix.room_get_state.assert_awaited_once_with(ROOM)
     else:
         matrix._send.assert_not_awaited()
+
+
+_PROOF_ROUTE = """
+from fastapi import APIRouter, Request
+from pydantic import BaseModel
+
+from mindroom.plugin_http import verified_message_room_state
+
+router = APIRouter()
+
+class VerificationBody(BaseModel):
+    revision: str
+    thread: str | None = None
+    proof: str | None = None
+    source: str | None = None
+    since: int | None = None
+
+@router.post("/rooms/{room_id}/verify")
+async def verify(request: Request, room_id: str, body: VerificationBody):
+    return await verified_message_room_state(
+        request, room_id, event_id="$message", revision_event_id=body.revision,
+        sender_id="@agent:example.org", thread_id=body.thread, event_types=("org.example.policy",),
+        revision_proof=body.proof, source_event_id=body.source, source_timestamp_ms=body.since,
+    )
+"""
+_ORIGINAL_NONCE = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+_REVISION_NONCE = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE"
+_ENCRYPTED_PROOF_VECTOR = "4BejdWqoRevUh96uI_UoWAyEAKWnqMgLwARLQVJORco"
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["valid", "keyless", "wrong-proof", "wrong-caller", "newer-page", "cursor-loop", "clear-edit", "no-nonce"],
+)
+def test_plugin_verifies_encrypted_revision_using_responder_self_read(tmp_path: Path, case: str) -> None:
+    """Read real encrypted nio events through the sending device without exporting its keys."""
+    app, client = _published_client(tmp_path, _PROOF_ROUTE)
+    matrix = MindRoomAsyncClient(
+        "https://unused.invalid",
+        _READER_ID,
+        "DEVICE",
+        config=nio.AsyncClientConfig(encryption_enabled=True, store=nio_store.SqliteMemoryStore),
+    )
+    matrix.restore_login(_READER_ID, "DEVICE", "fixture")
+    matrix.rooms[ROOM] = nio.MatrixRoom(ROOM, _READER_ID, encrypted=True)
+    matrix.rooms[ROOM].members_synced = True
+    assert matrix.olm is not None
+    matrix.olm.create_outbound_group_session(ROOM)
+    matrix.olm.outbound_group_sessions[ROOM].shared = True
+    ensure_app_state(app).room_bots = {"agent": SimpleNamespace(running=True, client=matrix)}
+    original = _message_row(**{EVENT_NONCE_KEY: _ORIGINAL_NONCE})
+    replacement = _replacement_row("$final", 250)
+    if case != "no-nonce":
+        replacement["content"][EVENT_NONCE_KEY] = _REVISION_NONCE
+    wire = [_encrypt_verification_row(matrix, row) for row in (original, replacement, _replacement_row("$later", 300))]
+    if case == "clear-edit":
+        wire[1] = replacement
+
+    async def send(response_type: type, _method: str, path: str, **_kwargs: object) -> object:
+        parsed = urlsplit(path)
+        target = unquote(parsed.path)
+        if response_type is RawRoomEventResponse:
+            assert target.endswith("/event/$message")
+            return RawRoomEventResponse.from_dict(wire[0], ROOM)
+        assert target.endswith("/relations/$message/m.replace")
+        if case == "cursor-loop":
+            return response_type.from_dict({"chunk": [], "next_batch": "second"})
+        if case == "newer-page":
+            if parse_qs(parsed.query).get("from") == ["second"]:
+                return response_type.from_dict({"chunk": [wire[2]]})
+            return response_type.from_dict({"chunk": [wire[1]], "next_batch": "second"})
+        return response_type.from_dict({"chunk": [wire[1]]})
+
+    params = {"revision": "$final"}
+    if case != "keyless":
+        params["proof"] = _ORIGINAL_NONCE if case == "wrong-proof" else _ENCRYPTED_PROOF_VECTOR
+    caller = "@other:example.org" if case == "wrong-caller" else ALICE
+    state = _verification_state("encrypted-room")
+    if caller != ALICE:
+        state.events.append(_state_row("m.room.member", caller, membership="join"))
+    try:
+        with (
+            patch.object(matrix, "_send", send),
+            patch.object(type(matrix), "room_get_filtered_state", AsyncMock(return_value=state)),
+        ):
+            response = client.post(
+                f"/api/plugins/demo/rooms/{quote(ROOM, safe='')}/verify",
+                headers=_signed_in(app, caller),
+                json=params,
+            )
+        assert response.status_code == 200, response.text
+        assert (response.json() is not None) == (case == "valid")
+    finally:
+        assert matrix.store is not None
+        matrix.store.database.close()
+
+
+def _encrypt_verification_row(matrix: MindRoomAsyncClient, row: dict) -> dict:
+    kind, content = matrix.encrypt(ROOM, row["type"], row["content"])
+    assert kind == "m.room.encrypted"
+    assert EVENT_NONCE_KEY not in content
+    return {**row, "type": kind, "content": content}
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["root", "pair-missing", "different-thread", "changed-time", "redacted", "edited", "wrong-author", "below-floor"],
+)
+def test_plugin_verifies_the_authenticated_callers_unedited_source(tmp_path: Path, case: str) -> None:
+    """A reply may be threaded on its source, but the original source and its author must still match."""
+    app, client = _published_client(tmp_path, _PROOF_ROUTE)
+    config, paths = _config(tmp_path)
+    matrix = AsyncMock(spec=nio.AsyncClient, user_id=_READER_ID, access_token="")
+    matrix.rooms = {ROOM: nio.MatrixRoom(ROOM, _READER_ID)}
+    ensure_app_state(app).room_bots = {
+        "agent": SimpleNamespace(running=True, client=matrix, config=config, runtime_paths=paths),
+    }
+    reply = _message_row(timestamp=250, **{"m.relates_to": {"rel_type": "m.thread", "event_id": "$source"}})
+    source = _message_row("$source", timestamp=200)
+    source["sender"] = "@other:example.org" if case == "wrong-author" else ALICE
+    if case == "redacted":
+        source["unsigned"] = {"redacted_because": {}}
+    elif case == "different-thread":
+        source["content"]["m.relates_to"] = {"rel_type": "m.thread", "event_id": "$other"}
+    edit = _replacement_row("$edit", 225)
+    edit["sender"] = ALICE
+    edit["content"]["m.relates_to"]["event_id"] = "$source"
+
+    async def send(response_type: type, _method: str, path: str, **_kwargs: object) -> object:
+        target = unquote(urlsplit(path).path)
+        if response_type is RawRoomEventResponse:
+            return RawRoomEventResponse.from_dict(source if target.endswith("/$source") else reply, ROOM)
+        edits = [edit] if target.endswith("/$source/m.replace") and case == "edited" else []
+        return response_type.from_dict({"chunk": edits})
+
+    matrix._send.side_effect = send
+    matrix.room_get_state.return_value = _verification_state("history-floor" if case == "below-floor" else "original")
+    params: dict[str, str | int] = {"revision": "$message", "thread": "$source", "source": "$source"}
+    if case != "pair-missing":
+        params["since"] = 201 if case == "changed-time" else 200
+    response = client.post(
+        f"/api/plugins/demo/rooms/{quote(ROOM, safe='')}/verify",
+        headers=_signed_in(app),
+        json=params,
+    )
+    assert response.status_code == 200, response.text
+    assert (response.json() is not None) == (case == "root")
 
 
 def test_room_member_dependency_cannot_be_told_whose_membership_to_check(tmp_path: Path) -> None:

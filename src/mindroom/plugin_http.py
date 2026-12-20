@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
 import inspect
+import re
 from collections import Counter
 from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass, field
 from functools import partial
+from hmac import compare_digest
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Annotated, cast, overload
+from typing import TYPE_CHECKING, Annotated, TypeGuard, cast, overload
 
 import nio
 from fastapi import HTTPException, Path, Request, WebSocket, WebSocketDisconnect, status
@@ -57,7 +61,7 @@ from mindroom.event_sources import (
 from mindroom.hooks.state import group_room_state_events
 from mindroom.hooks.types import RoomStateEvent, format_hook_source
 from mindroom.logging_config import get_logger
-from mindroom.matrix.client_visible_messages import latest_visible_sources
+from mindroom.matrix.client_visible_messages import read_verified_message
 from mindroom.matrix.history_visibility import RoomHistory, RoomHistoryState, is_valid_history_timestamp
 from mindroom.matrix.reserved_content import validate_plugin_content_keys
 from mindroom.matrix.room_power import (
@@ -208,6 +212,168 @@ async def require_room_member(request: Request, room_id: Annotated[str, Path()])
     return user
 
 
+# The last symbol of a canonical, unpadded 32-byte base64url value has two zero pad bits.
+_PROOF_VALUE = re.compile(r"[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]")
+
+
+def _valid_proof_value(value: object) -> TypeGuard[str]:
+    return isinstance(value, str) and _PROOF_VALUE.fullmatch(value) is not None
+
+
+def _matches_revision_proof(
+    proof: str,
+    identities: tuple[str, str, str, str, str],
+    original_nonce: object,
+    revision_nonce: object,
+) -> bool:
+    """Check possession of both ciphertext-only nonces, bound to the authenticated identity."""
+    if not _valid_proof_value(original_nonce) or not _valid_proof_value(revision_nonce):
+        return False
+    if any("\0" in identifier for identifier in identities):
+        return False
+    fields = ("mindroom.e2ee.revision.v1", *identities, original_nonce, revision_nonce)
+    expected = base64.urlsafe_b64encode(hashlib.sha256("\0".join(fields).encode()).digest()).rstrip(b"=")
+    return compare_digest(expected, proof.encode("ascii"))
+
+
+async def _verified_message_snapshot(
+    client: nio.AsyncClient,
+    room_id: str,
+    event_types: tuple[str, ...],
+) -> tuple[dict[str, dict[str, RoomStateEvent]], RoomHistoryState, bool] | None:
+    types = tuple(dict.fromkeys((*event_types, *AUTHORIZATION_STATE_TYPES)))
+    response = await read_filtered_room_state(client, room_id, types)
+    if not isinstance(response, nio.RoomGetStateResponse) or not room_state_complete(response, room_id, types):
+        return None
+    snapshot = group_room_state_events(response.events, types)
+    if snapshot is None or any(
+        not row.event_id or row.origin_server_ts is None or not valid_matrix_user_id(row.sender)
+        for bucket in snapshot.values()
+        for row in bucket.values()
+    ):
+        return None
+    state = RoomHistoryState.from_response(response)
+    encryption = snapshot["m.room.encryption"]
+    if state.create_event is None or (
+        encryption and (set(encryption) != {""} or encryption[""].content.get("algorithm") != "m.megolm.v1.aes-sha2")
+    ):
+        return None
+    return snapshot, state, bool(encryption)
+
+
+async def _verified_source_timestamp(
+    client: nio.AsyncClient,
+    room_id: str,
+    event_id: str,
+    timestamp: int,
+    sender: str,
+    thread_id: str | None,
+    *,
+    encrypted: bool,
+) -> int | None:
+    live = await read_verified_message(client, room_id, event_id, encrypted=encrypted)
+    if live is None:
+        return None
+    source = live.message
+    if (
+        source.sender != sender
+        or source.latest_event_id != event_id
+        or source.timestamp != timestamp
+        or source.content.get("msgtype") != "m.text"
+        or not source.thread_id_known
+        or not (source.thread_id == thread_id or (thread_id == event_id and live.can_be_thread_root))
+    ):
+        return None
+    return source.timestamp
+
+
+async def _verified_reply_timestamps(
+    client: nio.AsyncClient,
+    room_id: str,
+    event_id: str,
+    revision_event_id: str,
+    sender_id: str,
+    thread_id: str | None,
+    user_id: str,
+    revision_proof: str | None,
+) -> tuple[int, int] | None:
+    live = await read_verified_message(client, room_id, event_id, encrypted=revision_proof is not None)
+    if live is None:
+        return None
+    reply = live.message
+    if (
+        reply.sender != sender_id
+        or not reply.thread_id_known
+        or reply.thread_id != thread_id
+        or reply.latest_event_id != revision_event_id
+        or (STREAM_STATUS_KEY in reply.content and reply.stream_status not in _TERMINAL_STREAM_STATUSES)
+        or (
+            revision_proof is not None
+            and not _matches_revision_proof(
+                revision_proof,
+                (room_id, event_id, revision_event_id, sender_id, user_id),
+                live.original_nonce,
+                live.revision_nonce,
+            )
+        )
+    ):
+        return None
+    latest = reply.edited_timestamp
+    return (reply.timestamp, latest if latest is not None else reply.timestamp)
+
+
+async def _verified_room_message_snapshot(
+    client: nio.AsyncClient,
+    room_id: str,
+    requested: tuple[str, ...],
+    event_id: str,
+    revision_event_id: str,
+    sender_id: str,
+    thread_id: str | None,
+    user_id: str,
+    revision_proof: str | None,
+    source: tuple[str, int] | None,
+) -> dict[str, dict[str, RoomStateEvent]] | None:
+    expected_encryption = revision_proof is not None
+    reply_timestamps = await _verified_reply_timestamps(
+        client,
+        room_id,
+        event_id,
+        revision_event_id,
+        sender_id,
+        thread_id,
+        user_id,
+        revision_proof,
+    )
+    if reply_timestamps is None:
+        return None
+    timestamps = list(reply_timestamps)
+    if source is not None:
+        source_ts = await _verified_source_timestamp(
+            client,
+            room_id,
+            *source,
+            user_id,
+            thread_id,
+            encrypted=expected_encryption,
+        )
+        if source_ts is None:
+            return None
+        timestamps.append(source_ts)
+    # Snapshot the audience only after potentially slow event, replacement and source reads.
+    loaded = await _verified_message_snapshot(client, room_id, requested)
+    if loaded is None:
+        return None
+    snapshot, state, encrypted = loaded
+    if encrypted != expected_encryption or not {user_id, sender_id} <= state.joined_members.keys():
+        return None
+    for member_id in {user_id, sender_id}:
+        history = await state.history_for(client, room_id, member_id)
+        if history is None or not all(history.allows_timestamp(ts) for ts in timestamps):
+            return None
+    return {event_type: snapshot[event_type] for event_type in requested}
+
+
 async def verified_message_room_state(
     request: Request,
     room_id: str,
@@ -217,59 +383,56 @@ async def verified_message_room_state(
     sender_id: str,
     thread_id: str | None,
     event_types: tuple[str, ...],
+    revision_proof: str | None = None,
+    source_event_id: str | None = None,
+    source_timestamp_ms: int | None = None,
 ) -> dict[str, dict[str, RoomStateEvent]] | None:
-    """Return one state snapshot for a current, visible plaintext message revision.
+    """Verify a live message revision (and optionally its human source) for an authenticated client.
 
-    Answer 401 without an authenticated client. Return None when the exact terminal revision,
-    original placement, or joined caller's visibility cannot be proved. State includes the
-    requested types and ``m.room.member``; this is evidence, not a grant to perform an action.
+    Without a proof, accept only plaintext rooms. In encrypted rooms the caller must prove possession of
+    both decrypted revision nonces. Return selected state and membership, never message content or keys.
     """
     user = await require_client_user(request)
-    requested = (*event_types, "m.room.member")
-    types = tuple(dict.fromkeys((*requested, *AUTHORIZATION_STATE_TYPES)))
-    failed = "Message or room state could not be verified."
+    if (
+        (revision_proof is not None and not _valid_proof_value(revision_proof))
+        or (source_event_id is None) != (source_timestamp_ms is None)
+        or (source_event_id is not None and not is_valid_history_timestamp(source_timestamp_ms))
+    ):
+        return None
+    bots = ensure_app_state(request.app).room_bots
+    bot = joined_bot(bots, room_id, sender_id) if bots is not None else None
+    if bot is None or (client := bot.client) is None:
+        return None
+    source = (
+        (source_event_id, source_timestamp_ms)
+        if source_event_id is not None and source_timestamp_ms is not None
+        else None
+    )
+    if source is not None and not is_human_room_trigger_actor(
+        user.user_id,
+        bot.config,
+        bot.runtime_paths,
+        room_id=room_id,
+    ):
+        return None
+    read = partial(
+        _verified_room_message_snapshot,
+        client,
+        room_id,
+        (*event_types, "m.room.member"),
+        event_id,
+        revision_event_id,
+        sender_id,
+        thread_id,
+        user.user_id,
+        revision_proof,
+        source,
+    )
 
-    async def read(client: nio.AsyncClient) -> dict[str, dict[str, RoomStateEvent]] | None:
-        sources = await latest_visible_sources(client, room_id, (event_id,), history=(), verify_current=True)
-        source = sources.get(event_id)
-        if (
-            source is None
-            or source.event_id != event_id
-            or source.room_id != room_id
-            or source.event_type != "m.room.message"
-            or source.sender != sender_id
-            or not source.thread_id_known
-            or source.thread_id != thread_id
-            or source.latest_event_id != revision_event_id
-            or (STREAM_STATUS_KEY in source.content and source.stream_status not in _TERMINAL_STREAM_STATUSES)
-        ):
-            return None
-
-        response = await read_filtered_room_state(client, room_id, types)
-        if not isinstance(response, nio.RoomGetStateResponse) or not room_state_complete(response, room_id, types):
-            return None
-        snapshot = group_room_state_events(response.events, types)
-        if snapshot is None or any(
-            not row.event_id or row.origin_server_ts is None or not valid_matrix_user_id(row.sender)
-            for bucket in snapshot.values()
-            for row in bucket.values()
-        ):
-            return None
-        state = RoomHistoryState.from_response(response)
-        if state.create_event is None or snapshot["m.room.encryption"]:
-            return None  # The reader's decryption ability would not prove the caller's access.
-        revision_ts = source.timestamp if source.edited_timestamp is None else source.edited_timestamp
-        for member_id in {user.user_id, client.user_id}:
-            history = await state.history_for(client, room_id, member_id)
-            if history is None or not all(
-                is_valid_history_timestamp(ts) and history.allows_timestamp(ts)
-                for ts in (source.timestamp, revision_ts)
-            ):
-                return None
-        return {event_type: snapshot[event_type] for event_type in requested}
-
-    with suppress(HTTPException):  # read_in_room reports unavailable evidence as 503.
-        return await read_in_room(request.app, room_id, read, failed)
+    with suppress(HTTPException):  # Unavailable Matrix evidence must never grant access.
+        snapshot = await bounded_room_read(room_id, read, "Message or room state could not be verified.")
+        if bot.running and bot.client is client and room_id in client.rooms:
+            return snapshot
     return None
 
 

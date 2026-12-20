@@ -17,6 +17,7 @@ from mindroom.logging_config import get_logger
 from mindroom.matrix.client_delivery import (
     DeliveredMatrixEvent,
     can_send_to_encrypted_room,
+    prepare_message_content,
     send_frozen_outcome,
     send_room_event_result,
 )
@@ -29,6 +30,7 @@ from mindroom.matrix.large_messages import (
 from mindroom.matrix.message_builder import build_matrix_edit_content, build_message_content, build_thread_relation
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT, FrozenContent, TurnOutput, stamped
 from mindroom.matrix.room_history_reads import find_outbox_delivery_event_id_via_room_messages
+from mindroom.matrix_content_keys import EVENT_NONCE_KEY
 from mindroom.matrix_identifiers import storable_text
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 
@@ -137,6 +139,38 @@ class ApprovalMatrixTransport:
         bot = self.bots().get(entity_name)
         return None if bot is None else bot.journal_principal().principal_id
 
+    async def _reserve_unavailable_notice(
+        self,
+        client: nio.AsyncClient,
+        store: PrincipalStore,
+        continuation: ApprovalContinuation,
+        reason: str,
+    ) -> str | None:
+        content = build_message_content(
+            reason,
+            thread_event_id=continuation.thread_id,
+            reply_to_event_id=continuation.response_event_id,
+            extra_content={
+                "msgtype": "m.notice",
+                _UNAVAILABLE_NOTICE_APPROVAL_ID_KEY: continuation.approval_id,
+            },
+        )
+
+        prepared = await prepare_message_content(
+            client,
+            continuation.room_id,
+            content,
+            provenance=TurnOutput(continuation.origin.restrictions),
+        )
+        if not isinstance(prepared, dict):
+            return None
+        return await store.approvals.enqueue_unavailable_approval_notice(
+            approval_id=continuation.approval_id,
+            room_id=continuation.room_id,
+            thread_id=continuation.thread_id,
+            payload=prepared,
+        )
+
     async def deliver_unavailable_notice(
         self,
         continuation: ApprovalContinuation,
@@ -157,20 +191,14 @@ class ApprovalMatrixTransport:
         if not can_send_to_encrypted_room(client, continuation.room_id, operation="send_approval_notice"):
             return False
         store = bot.journal_principal()
-        content = build_message_content(
-            reason,
-            thread_event_id=continuation.thread_id,
-            reply_to_event_id=continuation.response_event_id,
-            extra_content={
-                "msgtype": "m.notice",
-                _UNAVAILABLE_NOTICE_APPROVAL_ID_KEY: continuation.approval_id,
-            },
-        )
 
         async def send(claimed: MatrixDelivery) -> str:
             payload = _approval_delivery_content(claimed)
             if continuation.origin.restrictions.is_restricted:
+                nonce = payload.get(EVENT_NONCE_KEY)
                 payload = stamped(payload, TurnOutput(continuation.origin.restrictions))
+                if nonce is not None:  # This is the originally frozen transport nonce, not user content.
+                    payload[EVENT_NONCE_KEY] = nonce
             response = await send_frozen_outcome(
                 client,
                 claimed.room_id,
@@ -187,11 +215,11 @@ class ApprovalMatrixTransport:
         delivery_id = (
             first[1]
             if first is not None
-            else await store.approvals.enqueue_unavailable_approval_notice(
-                approval_id=continuation.approval_id,
-                room_id=continuation.room_id,
-                thread_id=continuation.thread_id,
-                payload=stamped(content, TurnOutput(continuation.origin.restrictions)),
+            else await self._reserve_unavailable_notice(
+                client,
+                store,
+                continuation,
+                reason,
             )
         )
         if delivery_id is None:

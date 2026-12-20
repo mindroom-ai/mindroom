@@ -16,8 +16,10 @@ from typing import TYPE_CHECKING, Any
 from mindroom.matrix.inline_media import copy_referenced_inline_media
 from mindroom.matrix.large_messages import calculate_event_size, is_edit_message
 from mindroom.matrix.message_builder import build_thread_relation, markdown_to_html
+from mindroom.matrix.provenance import with_event_nonce
 from mindroom.matrix_content_keys import (
     COMPACTIONS_CONTENT_KEY,
+    EVENT_NONCE_KEY,
     INLINE_MEDIA_CONTENT_KEY,
     REASONING_CONTENT_KEY,
     REPLY_ID_CONTENT_KEY,
@@ -416,13 +418,16 @@ def _segment_builders(
         )
 
     def continuation_build(chunk: str) -> dict[str, Any]:
-        return _continuation_content(
+        continuation = _continuation_content(
             source,
             chunk,
             thread_id=continuation_thread_id,
             reply_to_event_id=continuation_reply_to_event_id,
             enable_footnotes=enable_footnotes,
         )
+        if EVENT_NONCE_KEY in content:
+            continuation[EVENT_NONCE_KEY] = content[EVENT_NONCE_KEY]  # Reserve the final nonce size.
+        return continuation
 
     return first_build, continuation_build
 
@@ -520,6 +525,7 @@ def segment_matrix_content(
         return None
     if continuations:
         _count_segments(first, first["m.new_content"] if is_edit else first, 1 + len(continuations), first_target)
+    continuations = tuple(with_event_nonce(chunk, room_encrypted=EVENT_NONCE_KEY in content) for chunk in continuations)
     return SegmentedMatrixContent(first=first, continuations=continuations)
 
 

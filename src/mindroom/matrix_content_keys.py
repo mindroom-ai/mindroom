@@ -17,6 +17,7 @@ __all__ = [
     "CONVERSATION_CONTENT_KEY",
     "DURABLE_DELIVERY_ID_KEY",
     "EDIT_REPLACEMENT_ONLY_CONTENT_KEYS",
+    "EVENT_NONCE_KEY",
     "EXTERNAL_TRIGGER_ID_KEY",
     "INLINE_MEDIA_CONTENT_KEY",
     "MEMBER_NOTIFICATION_CONTENT_KEY",
@@ -157,6 +158,7 @@ def collapsed_reply_content(silent: bool) -> dict[str, bool | str]:
     }
 
 
+EVENT_NONCE_KEY = "io.mindroom.event_nonce"
 STREAM_STATUS_KEY = "io.mindroom.stream_status"
 STREAM_STATUS_PENDING = "pending"
 STREAM_STATUS_STREAMING = "streaming"
