@@ -2245,7 +2245,9 @@ def _seed_live_fault_journal(tmp_path: Path, case: str, run_id: str, job: dict[s
             (principal, "pending" if pending else "settled"),
         )
         journal.execute(
-            "INSERT INTO reply_spans VALUES (?, 'span', 'reply', 'turn', '$start', NULL, 'gen', 0, NULL, ?, 1)",
+            """INSERT INTO reply_spans (principal_id, span_id, reply_id, kind, delivery_id, bot_generation,
+               base_sequence, outcome, claimed_at_ns)
+               VALUES (?, 'span', 'reply', 'turn', '$start', 'gen', 0, ?, 1)""",
             (principal, None if pending else "completed"),
         )
         journal.execute(
