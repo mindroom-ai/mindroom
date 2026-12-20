@@ -102,6 +102,14 @@ def _upgrade_projected_event_type(transaction: Transaction, inspector: SchemaIns
     transaction.execute("ALTER TABLE unresolved_edits_with_type RENAME TO unresolved_edits")
 
 
+# LEGACY_COMPAT: spans written before fixed reply claims were stored do not prove a claim.
+# Coverage: tests/test_journal_upgrade_boundary.py::test_pre_authored_claim_spans_default_to_unclaimed.
+def _upgrade_authored_claim(transaction: Transaction, inspector: SchemaInspector) -> None:
+    columns = inspector.columns("reply_spans")
+    if columns and "authored_claimed" not in columns:
+        transaction.execute("ALTER TABLE reply_spans ADD COLUMN authored_claimed BOOLEAN NOT NULL DEFAULT FALSE")
+
+
 type _JournalUpgrade = Callable[[Transaction, SchemaInspector], None]
 
 _JOURNAL_UPGRADES: tuple[_JournalUpgrade, ...] = (
@@ -117,6 +125,7 @@ _JOURNAL_UPGRADES: tuple[_JournalUpgrade, ...] = (
     _upgrade_turn_media_provenance,
     _upgrade_source_disposition,
     _upgrade_projected_event_type,
+    _upgrade_authored_claim,
 )
 
 

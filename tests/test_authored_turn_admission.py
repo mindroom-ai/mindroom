@@ -13,7 +13,7 @@ import pytest
 
 from mindroom import plugin_api
 from mindroom.authorization import ReplyMembershipPendingError
-from mindroom.cancellation import classify_cancel_source
+from mindroom.cancellation import classify_cancel_source, request_task_cancel
 from mindroom.config.cold_cache import ColdCacheConfig
 from mindroom.config.models import ModelConfig
 from mindroom.dispatch_recovery_context import turn_dispatch_recovery_active
@@ -65,10 +65,11 @@ from tests.support.turn_mocks import install_model_providers, patch_response_run
 from tests.test_reply_records_turns import _reply, _span_outcomes, _stop, _streaming_bot
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Callable
     from pathlib import Path
 
     from mindroom.bot import AgentBot
+    from mindroom.event_journal.store import EventJournalStore
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.plugin_api import (
         AfterResponseContext,
@@ -392,12 +393,120 @@ async def test_stop_latched_during_authored_turn_prevents_either_kind_of_answer(
     title.assert_not_called()
     if stage == "final-check":
         settle_fixed.assert_awaited_once()
+        [span] = await bot.journal_principal().replies.spans(reply.reply_id)
+        assert span.authored_claimed
     else:
         settle_fixed.assert_not_awaited()
     deliver.assert_not_awaited()
     assert not model.requests
     assert cancelled == ["cancelled_by_user"]
     assert await _span_outcomes(bot, reply) == [SpanOutcome.CANCELLED]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
+@pytest.mark.parametrize("exit_path", ["shutdown", "takeover", "release", "no-placeholder", "decline"])
+async def test_accepted_authored_turn_is_never_replayed_as_generation(  # noqa: C901, PLR0915
+    tmp_path: Path,
+    journal_database: Callable[[], EventJournalStore],
+    monkeypatch: pytest.MonkeyPatch,
+    exit_path: str,
+) -> None:
+    """Interrupt after the hook returns, then let a successor find any pending source on the same database."""
+    bot = _authored_bot(tmp_path, journal_store=journal_database())
+    successor = _authored_bot(tmp_path, journal_store=journal_database())
+    client = bot.client
+    assert client is not None
+    assert successor.client is not None
+    unique_room_send_responses(client)
+    unique_room_send_responses(successor.client)
+    await bot._reply_runtime.start()
+    mentions = {"m.mentions": {"user_ids": [bot.matrix_id.full_id]}}
+    request, _ = _human_request(bot, **mentions)
+    title = Mock()
+    request = replace(request, queue_prompt_title=title)
+    source_id = request.response_envelope.source_event_id
+    event = _human_event(source_id, mentions)
+    successor.client.rooms = {request.room_id: nio.MatrixRoom(request.room_id, successor.matrix_id.full_id)}
+    successor.client._send = AsyncMock(return_value=RawRoomEventResponse(event))
+    principal = bot.journal_principal()
+    await principal.admit(
+        _inbound_event(request.room_id, event, EventKind.MESSAGE, EventClass.ACTIONABLE),
+        _projected_event(request.room_id, event, EventKind.MESSAGE, self_sender=bot.matrix_id.full_id),
+    )
+    model = ScriptedModel([answer("Ordinary answer")])
+    install_model_providers(monkeypatch, {"default": model})
+    runner = unwrap_extracted_collaborator(bot._response_runner)
+    replay = unwrap_extracted_collaborator(successor._response_runner)
+    if exit_path == "no-placeholder":
+        monkeypatch.setattr(runner, "_has_queued_forced_compaction", AsyncMock(return_value=True))
+    paused = asyncio.Event()
+    offers: list[str] = []
+    relations = client.room_get_event_relations
+
+    async def block(*_args: object, **_kwargs: object) -> None:
+        paused.set()
+        await asyncio.Future()
+
+    async def final_read(*args: object, **kwargs: object) -> AsyncIterator[nio.RoomMessageText]:
+        await block()
+        async for relation in relations(*args, **kwargs):
+            yield relation
+
+    @hook(EVENT_TURN_AUTHORED)
+    async def authored(ctx: AuthoredTurnContext) -> AuthoredReply | None:
+        offers.append(ctx.turn.source_event_id)
+        if exit_path == "decline":
+            return None
+        client.room_get_event_relations = final_read
+        return AuthoredReply("Claimed answer")
+
+    if exit_path == "decline":
+        monkeypatch.setattr(runner, "prepare_response_runtime", block)
+    install_authored_hooks(bot, [authored])
+    install_authored_hooks(successor, [authored])
+    with patch_response_runner_module(
+        typing_indicator=_noop_typing,
+        should_use_streaming=AsyncMock(return_value=False),
+    ):
+        with _live_request(request):
+            async with asyncio.timeout(10):
+                turn = asyncio.create_task(runner.generate_response(request))
+                try:
+                    await paused.wait()
+                finally:
+                    orderly = exit_path in {"shutdown", "takeover", "decline"}
+                    request_task_cancel(turn, process_shutdown=orderly)
+                    if orderly:
+                        with pytest.raises(asyncio.CancelledError):
+                            await turn
+                    else:
+                        assert isinstance(await turn, Owned)
+        assert not model.requests
+        assert await principal.is_pending(source_id) is (exit_path in {"shutdown", "takeover", "decline"})
+        if exit_path == "takeover":
+            # The replacement has claimed the generation but startup has not swept the old current span yet.
+            await successor._reply_runtime.take_ownership()
+            await replay.generate_response(request)
+        else:
+            await successor._take_over_replies()
+            if exit_path == "shutdown":
+                await successor._journal_dispatcher.drain_once()
+                await drain_coalescing(successor)
+            elif await principal.is_pending(source_id):
+                await replay.generate_response(request)
+
+    assert not await principal.is_pending(source_id)
+    assert offers == [source_id]
+    if exit_path == "decline":
+        assert len(model.requests) == 1
+        assert title.call_count == 2
+    else:
+        assert not model.requests
+        title.assert_not_called()
+        successor.client.room_send.assert_not_awaited()
+        assert await _span_outcomes(bot, await _reply(bot)) == [SpanOutcome.SUPPRESSED]
+        assert client.room_send.await_count == int(exit_path != "no-placeholder")
 
 
 @pytest.mark.asyncio

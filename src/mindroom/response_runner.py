@@ -3206,10 +3206,14 @@ class ResponseRunner:
                 participation=participation,
                 span_id=handle.span_id,
             )
-            _raise_if_stopped(handle)
-            # A claim is terminal even if the fixed reply's final authority check withholds delivery.
             if admission is not None and admission.reply is not None:
+                # Finish recording the acceptance even if this preparation task is cancelled.
+                accepted = await run_coroutine_until_complete(handle.runtime.decide(handle, rl.accept_authored_reply))
+                _raise_if_stopped(handle)
+                if not accepted.transition.applied:
+                    return Suppressed(Suppression.HOOK)
                 return _AuthoredFixed(request, FixedReply(admission.reply.text), admission.turn)
+            _raise_if_stopped(handle)
             # A declined callback or unavailable proof may have outlasted the requester's ordinary grant.
             if not await self._authorized_after_authored_offer(request, handle):
                 return Suppressed(Suppression.AUTHORIZATION_REVOKED)

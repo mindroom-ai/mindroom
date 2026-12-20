@@ -450,6 +450,8 @@ async def test_acknowledged_authored_reply_after_owed_delivery(
     row = await principal.load_matrix_delivery(delivery_id=turn.source_event_id, stage=WriteStage.FINAL)
     assert row is not None
     assert row.acknowledged_event_id is None
+    runner.deps.replies.generation += "-restarted"
+    assert turn.source_event_id not in await runner.deps.replies.start()
 
     app = _reply_lookup_app(bot)
     lookup = partial(

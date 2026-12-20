@@ -453,13 +453,20 @@ def claim(
             (*request.sources.pending_event_ids, *request.sources.logical_source_event_ids),
         )
         reply = None if found is None else reply_messages.lock(transaction, principal_id, found.reply_id)
+    last = None if reply is None else reply_spans.load(transaction, principal_id, reply.last_span_id)
     if reply is not None and reply.state is rl.ReplyState.GONE and request.driving_edit_id is None:
-        # A removed reply is never continued; the turn answers again in a new one.
-        reply = None
+        if (
+            last is not None
+            and last.authored_claimed
+            and last.sources.pending_event_ids == request.sources.pending_event_ids
+        ):
+            return AppliedTransition(Transition(rl.Outcome.DUPLICATE, reply), ())
+        # Other removed replies are never continued; the turn answers again in a new one.
+        reply = last = None
     active_generation = reply_messages.active_generation(transaction, principal_id) or request.bot_generation
     context = rl.ClaimContext(
         reply=reply,
-        last_span=None if reply is None else reply_spans.load(transaction, principal_id, reply.last_span_id),
+        last_span=last,
         current_span=(
             None
             if reply is None or reply.current_span_id is None

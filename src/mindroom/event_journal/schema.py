@@ -604,6 +604,7 @@ _TABLES = (
             'completed', 'paused', 'cancelled', 'failed',
             'suppressed', 'restored', 'released', 'superseded', 'lost')),
         claimed_at_ns BIGINT NOT NULL,
+        authored_claimed BOOLEAN NOT NULL DEFAULT FALSE,
         PRIMARY KEY (principal_id, span_id)
     )
     """,

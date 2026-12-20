@@ -146,6 +146,35 @@ async def test_released_journal_upgrades_and_preserves_new_work(legacy_database:
 
 
 @pytest.mark.asyncio
+async def test_pre_authored_claim_spans_default_to_unclaimed(legacy_database: _LegacyDatabase) -> None:
+    """An existing ordinary span still loads and can replay after the schema upgrade."""
+    await legacy_database.open().close()
+    # Reconstruct the previous span shape while keeping the backend's real schema and constraints.
+    column_query = (
+        "SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'reply_spans'"
+        if legacy_database.postgres
+        else "SELECT name FROM pragma_table_info('reply_spans')"
+    )
+    if ("authored_claimed",) in legacy_database.query(column_query):
+        legacy_database.execute("ALTER TABLE reply_spans DROP COLUMN authored_claimed")
+    legacy_database.execute("""
+        INSERT INTO reply_spans (
+            principal_id, span_id, reply_id, kind, delivery_id, bot_generation, base_sequence, claimed_at_ns
+        ) VALUES ('@bot:example.org', 'old-span', 'old-reply', 'turn', '$old', 'old-generation', 0, 1);
+        INSERT INTO reply_span_sources (principal_id, span_id, event_id, role, ordinal) VALUES
+            ('@bot:example.org', 'old-span', '$old', 'pending', 0),
+            ('@bot:example.org', 'old-span', '$old', 'logical', 0);
+    """)
+    reopened = legacy_database.open()
+    try:
+        span = await reopened.principal(_ACCOUNT).replies.span("old-span")
+        assert span is not None
+        assert span.authored_claimed is False
+    finally:
+        await reopened.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("old_epoch", [0, 7])
 async def test_upgrade_preserves_pending_history_repair(legacy_database: _LegacyDatabase, old_epoch: int) -> None:
     """An unresolved historical body stays repairable after membership is rebased."""

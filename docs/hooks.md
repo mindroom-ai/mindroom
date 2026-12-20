@@ -394,6 +394,10 @@ The first valid `AuthoredReply` claims the turn without generating a prompt titl
 Core still checks the fixed reply's authority immediately before delivery and checks its local veto again at first enqueue, where Stop takes precedence.
 If authority is lost after the claim, including when a reload leaves only room-based access or unresolved membership, Core withholds the fixed reply without retrying the turn or falling back to ordinary generation.
 Only an unclaimed turn can proceed through ordinary authorization, which can wait for authoritative room membership.
+MindRoom records its acceptance before preparing to deliver the fixed reply.
+If shutdown, restart, or replacement interrupts an accepted turn before its final reply is queued, recovery settles the source without re-offering the hook or generating an ordinary answer.
+Once the final reply is queued, the normal outbox recovers delivery without running the hook again.
+A plugin's external effects and MindRoom's acceptance are not one transaction, so plugins should make their effects idempotent in case they are interrupted before acceptance is recorded.
 `AuthoredTurn` exposes `turn_id: str`, `author_id: str`, `source_event_id: str`, `server_timestamp_ms: int`, `revision: tuple[int, str]`, `text: str`, `agent_name: str`, `agent_user_id: str`, `model_name: str`, `room_id: str`, and `thread_id: str | None`.
 `AuthoredTurn.span_id: str | None` identifies the actual reply span and is populated on a live offer.
 It is not the turn ID or an outbox delivery ID.

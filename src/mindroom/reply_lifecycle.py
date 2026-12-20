@@ -52,6 +52,7 @@ __all__ = [
     "Transition",
     "WriteFacts",
     "WriteStage",
+    "accept_authored_reply",
     "admits_tool_start",
     "approval_failure_note",
     "approval_released",
@@ -229,6 +230,7 @@ class Span:
     approval_id: str | None = None
     rollback: Rollback | None = None
     outcome: SpanOutcome | None = None
+    authored_claimed: bool = False
 
     @property
     def ended(self) -> bool:
@@ -500,6 +502,15 @@ def _stale_span(reply: Reply, span: Span) -> Transition | None:
     return None
 
 
+def accept_authored_reply(reply: Reply, span: Span) -> Transition:
+    """Record that the current turn accepted a fixed reply, not permission to deliver it."""
+    if (stale := _stale_span(reply, span)) is not None:
+        return stale
+    if span.kind is not SpanKind.TURN or reply.state is not ReplyState.ACTIVE:
+        return _unchanged(Outcome.STALE, reply)
+    return Transition(outcome=Outcome.APPLIED, reply=reply, spans=(replace(span, authored_claimed=True),))
+
+
 def admits_tool_start(reply: Reply, span: Span) -> bool:
     """Return whether a span may start a tool: it still runs as its reply's current span and no Stop waits for it.
 
@@ -730,6 +741,10 @@ def claim(request: ClaimRequest, context: ClaimContext) -> Transition:  # noqa: 
         if current.bot_generation == context.active_generation:
             # Claims run under the conversation lock, so a live span here is unmodeled.
             return _unmodeled_claim(reply, current, reason="claim_with_live_span", now_ns=request.now_ns)
+        # Finish a fixed claim before the successor may process any of these sources again.
+        if current.authored_claimed:
+            ending = release(reply, current, now_ns=request.now_ns)
+            return replace(ending, outcome=Outcome.DEFERRED)
         # A span an older bot instance left current never ends by itself.
         lost = _end(current, SpanOutcome.LOST)
         changed.append(lost)
@@ -1133,7 +1148,7 @@ def stopped(  # noqa: PLR0911
     return _terminal_row(reply, span, write, SpanOutcome.CANCELLED, now_ns, stop_applied=True)
 
 
-def fail(  # noqa: C901, PLR0911
+def fail(  # noqa: C901, PLR0911, PLR0912
     reply: Reply,
     span: Span,
     write: TerminalWrite | None,
@@ -1167,6 +1182,8 @@ def fail(  # noqa: C901, PLR0911
         return stopped(reply, span, write, now_ns=now_ns)
     kept = _kept_answer(reply, span)
     if write.state is ReplyState.ACTIVE:
+        if span.authored_claimed:
+            return suppress(reply, span, reason="suppressed", now_ns=now_ns)
         # The sources return for a retry, which streams into the kept
         # placeholder; a regeneration's retry runs it again with its rollback,
         # and whatever drops the retry instead puts the earlier answer back.
@@ -1255,6 +1272,8 @@ def release(
     if reply.unapplied_stop and span.kind is not SpanKind.APPROVAL_RESUME and reply.current_span_id == span.span_id:
         # A recorded Stop outranks a retry: the sources settle and the reply ends stopped.
         return stopped(reply, span, None, now_ns=now_ns)
+    if span.authored_claimed:
+        return suppress(reply, span, reason="suppressed", now_ns=now_ns)
     return _end_span_only(reply, span, outcome, now_ns)
 
 
@@ -1757,6 +1776,8 @@ def owner_lost(reply: Reply, last: Span, facts: OwnerLostFacts, *, now_ns: int) 
     )
     if not orphaned:
         return _unchanged(Outcome.DUPLICATE, reply)
+    if last.authored_claimed and not last.ended:
+        return release(reply, last, now_ns=now_ns)
     spans: list[Span] = []
     updated = reply
     if last.outcome is None:

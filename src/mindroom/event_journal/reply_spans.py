@@ -24,7 +24,7 @@ __all__ = [
 
 _SPAN_COLUMNS = """
     span_id, reply_id, kind, delivery_id, approval_id, bot_generation,
-    base_sequence, rollback_json, outcome, claimed_at_ns
+    base_sequence, rollback_json, outcome, claimed_at_ns, authored_claimed
 """
 _ROLES = ("pending", "logical", "discovery")
 
@@ -86,6 +86,7 @@ def _span(transaction: Transaction, principal_id: str, row: Row) -> Span:
         approval_id=cast("str | None", row["approval_id"]),
         rollback=_rollback(cast("str | None", row["rollback_json"])),
         outcome=None if outcome is None else SpanOutcome(str(outcome)),
+        authored_claimed=bool(row["authored_claimed"]),
     )
 
 
@@ -155,9 +156,9 @@ def newest_reply_id_for_sources(transaction: Transaction, principal_id: str, eve
 
 
 def save(transaction: Transaction, principal_id: str, span: Span) -> None:
-    """Insert a span and its sources, or fill its write-once outcome or in-place approval."""
+    """Insert a span and its sources or record its outcome, approval, or fixed reply claim."""
     existing = transaction.fetchone(
-        "SELECT outcome FROM reply_spans WHERE principal_id = ? AND span_id = ?",
+        "SELECT outcome, authored_claimed FROM reply_spans WHERE principal_id = ? AND span_id = ?",
         (principal_id, span.span_id),
     )
     if existing is None:
@@ -165,8 +166,8 @@ def save(transaction: Transaction, principal_id: str, span: Span) -> None:
             """
             INSERT INTO reply_spans (
                 principal_id, span_id, reply_id, kind, delivery_id, approval_id,
-                bot_generation, base_sequence, rollback_json, outcome, claimed_at_ns
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                bot_generation, base_sequence, rollback_json, outcome, claimed_at_ns, authored_claimed
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 principal_id,
@@ -180,6 +181,7 @@ def save(transaction: Transaction, principal_id: str, span: Span) -> None:
                 _rollback_json(span.rollback),
                 None if span.outcome is None else span.outcome.value,
                 span.claimed_at_ns,
+                span.authored_claimed,
             ),
         )
         roles = (
@@ -198,6 +200,11 @@ def save(transaction: Transaction, principal_id: str, span: Span) -> None:
                 )
         return
     if span.outcome is None:
+        if span.authored_claimed and not existing["authored_claimed"]:
+            transaction.execute(
+                "UPDATE reply_spans SET authored_claimed = TRUE WHERE principal_id = ? AND span_id = ? AND outcome IS NULL",
+                (principal_id, span.span_id),
+            )
         if span.approval_id is not None:
             # An in-place resume records the first approval without ending the span.
             transaction.execute(
