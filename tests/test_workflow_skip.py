@@ -4,32 +4,41 @@ from __future__ import annotations
 
 import asyncio
 import json
+from contextlib import asynccontextmanager
+from dataclasses import replace
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
 import pytest
 
+from mindroom.matrix.users import AgentMatrixUser
 from mindroom.script_runs.manager import ScriptRunManager
 from mindroom.shell.supervisor import background_script_supervision_supported
+from mindroom.tool_jobs.follow_ups import workflow_control_follow_up_id
+from mindroom.tool_jobs.instances import get_background_runtime
 from mindroom.workflow_runs import engine as engine_module
 from mindroom.workflow_runs import peers
 from mindroom.workflow_runs.models import WorkflowNodeState, WorkflowRunState
 from mindroom.workflow_runs.saved import save_source
 from mindroom.workflow_runs.structured import SCHEMA_TURNS
+from tests.bot_helpers import make_test_agent_bot
 from tests.fakes.scripted_model import Await, answer, calls, tool_call
-from tests.support.common import SETTLE_TIMEOUT_SECONDS
-from tests.test_workflow_local_integration import _amend, _start_job
+from tests.support.common import SETTLE_TIMEOUT_SECONDS, TEST_PASSWORD
+from tests.support.turn_deps import install_runtime_journal_support
+from tests.test_workflow_local_integration import _amend, _serve_stack, _start_job
 from tests.test_workflow_local_integration import local_stack as local_stack  # noqa: PLC0414 - pytest fixture
 from tests.test_workflow_local_integration import parity_stack as parity_stack  # noqa: PLC0414 - pytest fixture
 from tests.tool_job_helpers import intercept_job_saves, wait_for_status
 from tests.workflow_helpers import CallFailed, HeldWrite
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import AsyncIterator, Awaitable, Callable
     from pathlib import Path
 
     from starlette.types import Message, Receive, Scope, Send
 
+    from mindroom.config.database import ResolvedStoreDatabase
+    from mindroom.event_journal.store import EventJournalStore
     from mindroom.tool_jobs.runtime import BackgroundOutcome
     from mindroom.workflow_runs.models import WorkflowNode
     from tests.fakes.scripted_model import ScriptedModel
@@ -332,19 +341,13 @@ async def _working_review(stack: LocalWorkflowStack) -> WorkflowNode:
     return node
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("workflow_database", ["sqlite", "postgres"], indirect=True)
-@pytest.mark.parametrize("skip_requested", [False, True], ids=["stop-only", "skip-then-stop"])
-async def test_stop_before_reviewer_drains_reports_only_an_accepted_skip(
-    parity_stack: LocalWorkflowStack,
+@asynccontextmanager
+async def _draining_reviewer(
+    stack: LocalWorkflowStack,
     monkeypatch: pytest.MonkeyPatch,
-    *,
-    skip_requested: bool,
-) -> None:
-    """A Stop can settle the exact reviewer without a readable job outcome or proof of a clean skip."""
-    stack = parity_stack
+) -> AsyncIterator[tuple[WorkflowNode, asyncio.Event]]:
+    """Start a reviewer that cannot finish draining until the caller releases it."""
     stack.engine.agents = stack._agents
-    monkeypatch.setattr(engine_module, "_STOP_SECONDS", 0.1)
     entered, draining, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
     async def reviewer_turn() -> None:
@@ -363,11 +366,28 @@ from mindroom.workflow import agent, parallel
 def main(args):
     return parallel(lambda: agent("Review"), lambda: "peer answer")
 """
-    await _start_job(stack, source)
-    op_id = None
     try:
+        await _start_job(stack, source)
         await stack.until(entered.is_set)
-        reviewer = await _working_review(stack)
+        yield await _working_review(stack), draining
+    finally:
+        release.set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("workflow_database", ["sqlite", "postgres"], indirect=True)
+@pytest.mark.parametrize("skip_requested", [False, True], ids=["stop-only", "skip-then-stop"])
+async def test_stop_before_reviewer_drains_reports_only_an_accepted_skip(
+    parity_stack: LocalWorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    skip_requested: bool,
+) -> None:
+    """A Stop can settle the exact reviewer without a readable job outcome or proof of a clean skip."""
+    stack = parity_stack
+    monkeypatch.setattr(engine_module, "_STOP_SECONDS", 0.1)
+    op_id = None
+    async with _draining_reviewer(stack, monkeypatch) as (reviewer, draining):
         assert reviewer.handle is not None
         if skip_requested:
             receipt = json.loads(
@@ -390,8 +410,6 @@ def main(args):
         assert saved is not None
         assert saved.state is WorkflowNodeState.INDETERMINATE
         decisions = stack.store.pending_control_decisions()
-    finally:
-        release.set()
     await wait_for_status(stack.jobs, reviewer.handle.ref, "cancelled")
     assert stack.store.pending_control_decisions() == decisions
     if skip_requested:
@@ -404,6 +422,120 @@ def main(args):
         )
     else:
         assert decisions == []
+
+
+async def _restart_without_jobs(
+    stack: LocalWorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    skip_requested: bool,
+) -> tuple[WorkflowNode, str | None]:
+    """Shut down the workflow engine before the reviewer gets a chance to finish draining."""
+    op_id = None
+    async with _draining_reviewer(stack, monkeypatch) as (reviewer, draining):
+        assert reviewer.handle is not None
+        if skip_requested:
+            receipt = json.loads(
+                await stack.call(
+                    "workflow_write",
+                    action="skip",
+                    run_id=stack.run_id,
+                    node_id=f"n{reviewer.seq}",
+                    reason="Private reason",
+                ),
+            )
+            assert receipt["status"] == "requested"
+            op_id = receipt["id"]
+            await stack.until(draining.is_set)
+            job = await stack.jobs.journal.tool_jobs("reader").load_by_id(reviewer.handle.ref)
+            assert job is not None
+            snapshot = json.loads(job.job_json)
+            assert snapshot["status"] == "cancel_requested"
+            assert snapshot["adapter"]["workflow_skip"]["id"] == op_id
+            assert snapshot["adapter"]["workflow_skip"]["attempt"] == reviewer.attempt
+        await stack.engine.close()
+    await stack.restart(jobs_enabled=False)
+    return reviewer, op_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("workflow_database", "journal_database"),
+    [("sqlite", "sqlite"), ("postgres", "postgres")],
+    indirect=True,
+    ids=["sqlite", "postgres"],
+)
+@pytest.mark.parametrize("skip_requested", [False, True], ids=["stop-only", "skip-then-stop"])
+async def test_stop_after_disabling_jobs_hands_off_only_an_accepted_skip(
+    tmp_path: Path,
+    workflow_database: ResolvedStoreDatabase,
+    journal_database: Callable[[], EventJournalStore],
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    skip_requested: bool,
+) -> None:
+    """Only the committed skip is reported, even though Stop cannot determine what the reviewer did."""
+    async with _serve_stack(tmp_path, workflow_database, job_journal=journal_database) as stack:
+        reviewer, op_id = await _restart_without_jobs(stack, monkeypatch, skip_requested=skip_requested)
+        assert get_background_runtime(stack.context.runtime_paths) is None
+        assert stack.store.get_node(stack.run_id, reviewer.key) == reviewer
+        assert reviewer.handle is not None
+        job_id = reviewer.handle.ref
+        journal = journal_database()
+        reader = journal.tool_jobs("reader")
+        before = await reader.load_by_id(job_id)
+        assert before is not None
+
+        async def load_field(requested_id: str, field: str) -> object:
+            assert requested_id == job_id
+            return await journal.load_tool_job_adapter_field(requested_id, field)
+
+        stack.engine.load_job_adapter_field = load_field
+        result = json.loads(await stack.call("workflow_write", action="cancel", run_id=stack.run_id))
+        assert result["status"] == "interrupted"
+        assert await reader.load_by_id(job_id) == before
+        saved = stack.store.get_node(stack.run_id, reviewer.key)
+        assert saved is not None
+        assert saved.state is WorkflowNodeState.INDETERMINATE
+        decisions = stack.store.pending_control_decisions()
+        assert [(d.op_id, d.node_seq, d.attempt, d.outcome) for d in decisions] == (
+            [(op_id, reviewer.seq, reviewer.attempt, "indeterminate")] if skip_requested else []
+        )
+
+        bot = make_test_agent_bot(
+            AgentMatrixUser(
+                agent_name="watcher",
+                user_id="@watcher:example.test",
+                display_name="Watcher",
+                password=TEST_PASSWORD,
+            ),
+            stack.context.config,
+            journal_store=journal,
+        )
+        install_runtime_journal_support(bot)
+        runtime = bot.orchestrator._workflow_runtime
+        resolver = runtime.script_runtime.resolver
+        monkeypatch.setattr(type(resolver), "is_authorized", lambda *_, **__: True)
+        monkeypatch.setattr(type(resolver), "serving_bot", lambda *_: bot)
+        try:
+            principal = bot.journal_principal()
+            await replace(runtime, engine=stack.engine)._handoff_control_decisions()
+            events = await principal.pending()
+            if op_id is not None:
+                [event] = events
+                assert event.event_id == workflow_control_follow_up_id(stack.run_id, op_id)
+                assert "may have had effects" in str(event.source["workflow_control"])
+                assert "Private reason" not in repr(event.source)
+            else:
+                assert events == ()
+
+            await stack.restart(jobs_enabled=True)
+            await stack.recover()
+            assert stack.store.pending_control_decisions() == []
+            await replace(runtime, engine=stack.engine)._handoff_control_decisions()
+            assert await principal.pending() == events
+        finally:
+            runtime.engine.store.close()
 
 
 @pytest.mark.asyncio

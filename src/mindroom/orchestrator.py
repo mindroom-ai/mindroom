@@ -621,7 +621,11 @@ class _MultiAgentOrchestrator:
                 broker=self._script_runtime.broker,
             ),
         )
-        self._workflow_runtime = build_workflow_runtime(self._script_runtime, reply_open=self._reply_delivery_open)
+        self._workflow_runtime = build_workflow_runtime(
+            self._script_runtime,
+            journal_provider=self.event_journal_store,
+            reply_open=self._reply_delivery_open,
+        )
         self._rooms = RoomSetup(
             runtime_paths=self.runtime_paths,
             config_provider=lambda: self.config,

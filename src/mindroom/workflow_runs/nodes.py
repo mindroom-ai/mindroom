@@ -1668,7 +1668,7 @@ async def reconcile(  # noqa: C901, PLR0911, PLR0912 - settle or reattach by the
         state, _, error = indeterminate(node)
         with suppress(SupersededAttemptError):
             await write_turn_usage(engine.store, node, epoch, unreadable_turn_usage(node))
-            await engine.settle_node(node, epoch, state=state, error=error)
+            await engine.settle_node(node, epoch, run=run, state=state, error=error)
     return False
 
 

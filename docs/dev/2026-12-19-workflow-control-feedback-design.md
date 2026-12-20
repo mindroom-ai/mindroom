@@ -7,7 +7,9 @@ Start feedback at durable settlement, not at tool return or workflow completion.
 An edit can apply before the run ends, and a skip may keep a winning answer, fail, or leave unknown effects rather than cleanly stopping the reviewer.
 Record one pending reference alongside the decision and retire it only after deterministic reply-journal admission, so restart cannot lose the wake or admit it twice.
 
-Address the original direct controller in the original conversation and recheck access before delivery.
+Address the original direct controller in the original conversation.
+Recheck access before handing off the report and before starting a new or replayed agent turn.
+Once the answer is committed, ordinary Matrix membership and Stop rules apply.
 A resume job can belong to a different conversation, a direct reply may have no job, and child blocker updates have separate eligibility and acknowledgement rules.
 Use the normal journaled follow-up and its serialization and Stop behavior rather than creating a job or a second delivery lifecycle.
 The wake contains only correlation identifiers and fixed outcome text, never submitted reasons, script source, or reviewer output.

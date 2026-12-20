@@ -225,12 +225,14 @@ class WorkflowEngine:
         clock: Callable[[], float] = time.monotonic,
         *,
         runtime_paths: RuntimePaths,
+        load_job_adapter_field: Callable[[str, str], Awaitable[object]] | None = None,
     ) -> None:
         self.store = store
         self.scripts = scripts
         self.broker = broker
         self.clock = clock
         self.runtime_paths = runtime_paths
+        self.load_job_adapter_field = load_job_adapter_field
         # What agent turns run on, None while there is no job runtime; set by the runtime that knows it.
         self.agents: Callable[[], AgentRuntime | None] = lambda: None
         # What the saved owner of a run may start an attempt with now; set by the runtime that knows the live bots.
@@ -875,9 +877,17 @@ class WorkflowEngine:
         owner = node if "attempt" in changes and changes["attempt"] != node.attempt else None
         return await self._fenced(self.store.update_node, node, epoch, ignore, display_owner=owner, **changes)
 
-    async def settle_node(self, node: WorkflowNode, epoch: int, *, ignore: bool = False, **changes: object) -> bool:
+    async def settle_node(
+        self,
+        node: WorkflowNode,
+        epoch: int,
+        *,
+        run: WorkflowRun | None = None,
+        ignore: bool = False,
+        **changes: object,
+    ) -> bool:
         """Apply a fenced settlement, including an accepted skip even when Stop cannot read the result."""
-        if (skip := accepted_skip(self, node)) is not None:
+        if (skip := await accepted_skip(self, node, run=run)) is not None:
             changes["skip"] = skip
         return await self._fenced(self.store.settle_node, node, epoch, ignore, **changes)
 

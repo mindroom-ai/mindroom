@@ -35,6 +35,7 @@ if TYPE_CHECKING:
     import nio
 
     from mindroom.config.main import Config
+    from mindroom.event_journal.store import EventJournalStore
     from mindroom.orchestration.script_runtime import ScriptRuntimeLifecycle
     from mindroom.workflow_runs.engine import ResumeAccess
     from mindroom.workflow_runs.models import ControlDecision, WorkflowRun
@@ -316,15 +317,21 @@ class WorkflowRuntimeLifecycle:
 def build_workflow_runtime(
     script_runtime: ScriptRuntimeLifecycle,
     *,
+    journal_provider: Callable[[], EventJournalStore],
     reply_open: Callable[[str, str, str], Awaitable[bool]] | None = None,
 ) -> WorkflowRuntimeLifecycle:
     """Construct the workflow store, beside the script store, and the engine on the script runtime's manager and broker."""
     store = open_workflow_run_store(script_runtime.runtime_paths, config=script_runtime.config_provider())
+
+    async def load_job_adapter_field(job_id: str, key: str) -> object:
+        return await journal_provider().load_tool_job_adapter_field(job_id, key)
+
     engine = WorkflowEngine(
         store,
         script_runtime.manager,
         script_runtime.broker,
         runtime_paths=script_runtime.runtime_paths,
+        load_job_adapter_field=load_job_adapter_field,
     )
 
     def client(account: str) -> nio.AsyncClient | None:

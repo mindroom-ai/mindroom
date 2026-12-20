@@ -39,12 +39,13 @@ from tests.tool_job_helpers import wait_for_status
 from tests.workflow_helpers import WorkflowStack, set_run, workflow_stack
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Callable
     from pathlib import Path
 
     from fastapi import FastAPI
 
     from mindroom.config.database import ResolvedStoreDatabase
+    from mindroom.event_journal.store import EventJournalStore
     from mindroom.script_runs.models import ScriptRunRecord
     from mindroom.script_runs.supervised import ScriptSnapshot
     from mindroom.tool_jobs.runtime import BackgroundJob
@@ -136,12 +137,14 @@ async def _serve_stack(
     database: ResolvedStoreDatabase | None = None,
     *,
     extra_tools: tuple[str, ...] = (),
+    job_journal: Callable[[], EventJournalStore] | None = None,
 ) -> AsyncIterator[LocalWorkflowStack]:
     with (
         workflow_stack(
             tmp_path,
             stack_type=LocalWorkflowStack,
             database=database,
+            job_journal=job_journal,
             extra_tools=("workflow", *extra_tools),
             process_env={"MINDROOM_SANDBOX_EXECUTION_MODE": "local"},
         ) as stack,

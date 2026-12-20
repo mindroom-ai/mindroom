@@ -1603,19 +1603,38 @@ async def _post_settled_usage(
             checkpoint.restore(binding.budget, binding.parent_child_id, binding.scope_key)
 
 
-def accepted_skip(engine: WorkflowEngine, node: WorkflowNode) -> tuple[str, int] | None:
+async def accepted_skip(
+    engine: WorkflowEngine,
+    node: WorkflowNode,
+    *,
+    run: WorkflowRun | None = None,
+) -> tuple[str, int] | None:
     """Find accepted skip metadata without reading or claiming the job's outcome."""
     if node.kind != "agent" or node.handle is None or node.handle.kind != "job":
         return None
     op_key, attempt_key = _SKIP_LINKS
     if (op_id := node.links.get(op_key)) is not None:
         return op_id, int(node.links[attempt_key])
-    if int(node.links.get("turn", 1)) != 1 or (runtime := engine.agents()) is None:
+    if int(node.links.get("turn", 1)) != 1:
         return None
-    job = runtime.jobs.retained_job(node.handle.ref)
-    saved = job.adapter.get(_WORKFLOW_SKIP_KEY) if job is not None else None
+    runtime, job_id = engine.agents(), node.handle.ref
+    job = runtime.jobs.retained_job(job_id) if runtime is not None else None
+    if job is not None:
+        saved = job.adapter.get(_WORKFLOW_SKIP_KEY)
+    elif (
+        run is not None
+        and run.run_id == node.run_id
+        and node.handle.dispatched
+        and (load_field := engine.load_job_adapter_field) is not None
+        and job_id == _turn_job_id(run, node.key, node.generation, 1)
+    ):
+        saved = await load_field(job_id, _WORKFLOW_SKIP_KEY)
+    else:
+        return None
     if isinstance(saved, dict) and isinstance(op_id := saved.get("id"), str):
-        return op_id, int(saved.get("attempt", node.attempt))
+        attempt = saved.get("attempt", node.attempt if job is not None else None)
+        if type(attempt) is int:
+            return op_id, attempt
     return None
 
 
@@ -1675,7 +1694,7 @@ async def _settle_turn(
                 corrected = await _correct(
                     engine,
                     run,
-                    _carry_skip(node, accepted_skip(engine, node)),
+                    _carry_skip(node, await accepted_skip(engine, node)),
                     epoch,
                     outcome,
                     turn=turn + 1,
@@ -1708,6 +1727,7 @@ async def _settle_turn(
                 settled = await engine.settle_node(
                     node,
                     epoch,
+                    run=run,
                     state=state,
                     result=result,
                     error=error,
