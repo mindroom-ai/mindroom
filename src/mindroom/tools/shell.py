@@ -492,6 +492,7 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                     managed_description=f"{description} Startup counts toward background_after; set it to 0 to fan out.",
                     literal_arguments=_WORKER_SELECTORS,
                     strict_boolean_arguments=_WORKER_FLAGS,
+                    offer_service=not self._scratch_workers,
                     offer_output_path=not self._scratch_workers,
                     parameters=closed_parameters(
                         self.run_worker_command,

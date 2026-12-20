@@ -45,7 +45,7 @@ from mindroom.orchestration.tool_job_runtime import ToolJobRuntimeCoordinator
 from mindroom.response_turn import AttemptResolved, CompletedAttempt
 from mindroom.terminal.resolution import agent_terminals
 from mindroom.tool_approval_grants import ScheduledCallBinding
-from mindroom.tool_jobs.execution import agent_tool_middleware
+from mindroom.tool_jobs.execution import agent_tool_middleware, job_definitions_hook
 from mindroom.tool_jobs.instances import background_runtime_scope
 from mindroom.tool_jobs.resources import ExecutionResourceReference, current_execution_resources, execution_resources
 from mindroom.tool_jobs.runtime import call_job_id
@@ -2819,6 +2819,8 @@ async def test_off_cluster_scratch_model_services_are_local_only(
         handle = json.loads(str(local.result))
         assert (handle["service"], handle["status"]) == (True, "running")
         if named_workers:
+            named = next(tool for tool in model.requests[0].tools if tool.name == "run_worker_command")
+            assert "service" not in named.parameters["properties"]
             [refused] = remote
             assert refused.is_error
             assert "service" in str(refused.result)
@@ -2955,14 +2957,14 @@ async def test_hybrid_worker_commands_do_not_mint_primary_egress(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("revoke", [False, True])
+@pytest.mark.parametrize("mode", ["command", "revoked", "service"])
 async def test_managed_search_authorizes_eager_shell_worker_discovery(
     runtime_paths: RuntimePaths,
     backend: _FakeBackend,
     monkeypatch: pytest.MonkeyPatch,
-    revoke: bool,
+    mode: str,
 ) -> None:
-    """Run both portable discovery and the discovered worker call under the real live authorizer."""
+    """Portable discovery and managed execution share the worker offer and live authority."""
     config = Config(
         agents={"code": AgentConfig(display_name="Code", tools=["shell"], worker_scope="user_agent", named_workers=1)},
     )
@@ -2980,10 +2982,16 @@ async def test_managed_search_authorizes_eager_shell_worker_discovery(
                 },
             },
         )
-        if revoke
+        if mode == "revoked"
         else config
     )
-    posts = _route_through(monkeypatch, backend)
+    release = threading.Event()
+
+    def respond(_url: str, _request: dict[str, object]) -> dict[str, object]:
+        assert mode != "service" or release.wait(timeout=SETTLE_TIMEOUT_SECONDS)
+        return {"ok": True, "result": "worker"}
+
+    posts = _route_through(monkeypatch, backend, respond)
     runtime = await tool_job_runtime(runtime_paths.storage_root)
     coordinator = ToolJobRuntimeCoordinator(
         runtime_paths=runtime_paths,
@@ -2993,12 +3001,12 @@ async def test_managed_search_authorizes_eager_shell_worker_discovery(
         journal_provider=lambda: runtime.journal,
     )
     runtime.authorize_execution = coordinator.publish_authorizer().authorize_execution
+    arguments = {"worker": "box", "args": "true", **({"service": True} if mode == "service" else {})}
+    context = _tool_context(runtime_paths, config=config)
     model = ScriptedModel(
         [
             calls(tool_call("tool_search", "find", query="run_worker_command")),
-            calls(
-                tool_call("call_tool", "run", name="run_worker_command", arguments={"worker": "box", "args": "true"}),
-            ),
+            calls(tool_call("call_tool", "run", name="run_worker_command", arguments=arguments)),
             answer("done"),
         ],
     )
@@ -3012,9 +3020,10 @@ async def test_managed_search_authorizes_eager_shell_worker_discovery(
         provider=model,
         plugins=config_plugins(config, runtime_paths),
     )
+    assert build.tool_jobs is not None
     try:
         with (
-            tool_runtime_context(_tool_context(runtime_paths, config=config)),
+            tool_runtime_context(context),
             background_runtime_scope(runtime_paths, runtime),
         ):
             async with execution_resources(response=True):
@@ -3022,6 +3031,7 @@ async def test_managed_search_authorizes_eager_shell_worker_discovery(
                     build.spec,
                     [Message(role="user", content="Use a worker.")],
                     hooks=LoopHooks(
+                        before_request=(job_definitions_hook(build.tool_jobs),),
                         tool_middleware=agent_tool_middleware(build),
                         rewrite_tool_calls=resolve_call_tool_calls,
                     ),
@@ -3030,16 +3040,27 @@ async def test_managed_search_authorizes_eager_shell_worker_discovery(
         [discovered, invoked] = record.tools
         assert discovered.tool_name == "tool_search"
         assert invoked.tool_name == "run_worker_command"
-        if revoke:
+        if mode == "revoked":
             assert discovered.is_error
             assert invoked.is_error
             assert not posts
             return
         assert not discovered.is_error, discovered.result
-        assert "run_worker_command" in str(discovered.result)
+        [definition] = json.loads(str(discovered.result))["matches"]
+        assert definition["name"] == "run_worker_command"
         assert not invoked.is_error, invoked.result
-        assert len(posts) == 1
+        assert "service" in definition["parameters"]["properties"]
+        if mode == "service":
+            handle = json.loads(str(invoked.result))
+            assert (handle["service"], handle["status"]) == (True, "running")
+            release.set()
+            waited = await runtime.wait(handle["job_id"], owner=context.execution_identity, depth=0)
+            assert waited.job.status == "completed"
+        [(_, request)] = posts
+        assert request["kwargs"] == {"args": "true"}
+        assert backend.specs[0].sandbox is None
     finally:
+        release.set()
         coordinator.release_instance()
         await runtime.shutdown()
 
