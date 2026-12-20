@@ -67,6 +67,7 @@ class _Cards:
     posted: list[str] = field(default_factory=list)
     """The cards in the room, by the child's call: a call that has its card gets no second one."""
     transport: FakeApprovalTransport = field(default_factory=FakeApprovalTransport)
+    node_key: str = "@0"
 
     async def request_background_approval(
         self,
@@ -85,7 +86,7 @@ class _Cards:
         return decision
 
     def _call(self, call_id: str) -> tuple[str, str]:
-        job = self.stack.node_job("@0")
+        job = self.stack.node_job(self.node_key)
         return tool_job_run_id(job.job_id), child_card_id(delegation_child(job).delegation_id, call_id)
 
     async def decide(self, call_id: str, status: str = "approved") -> None:
@@ -347,6 +348,41 @@ async def test_crash_on_either_side_of_an_approval_decision_does_not_repeat_a_wr
     assert (cards.posted, sorted(gated.counting_tool.lines)) == (["c1", "c2", "c3"], ["a", "b", "c"])
     # One more request: the answer after the approved calls. The task was not sent a second time.
     assert (len(gated.models["watcher"].requests), requests) == (1, 2)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("restart", [False, True], ids=["live-reload", "restart"])
+async def test_fork_approval_cannot_resume_on_replaced_endpoint(gated: WorkflowStack, restart: bool) -> None:
+    """An approved tool cannot resume a fork on a destination not pinned by its cut."""
+    cards: _Cards = gated.cards  # type: ignore[attr-defined]
+    cards.node_key = "@3"
+    gated.child_script(answer("parent finding"), calls(tool_call("append", "held", line="must not write")))
+    prefix: tuple[tuple[str, str, dict[str, object]], ...] = (
+        ("@0", "session", {"name": "parent"}),
+        ("@1", "turn", {"session": "@0", "turn": 1, "message": "investigate"}),
+        ("@2", "session", {"fork": "@0", "turn": 1, "name": "branch"}),
+    )
+    for key, kind, args in prefix:
+        await gated.result(key, kind, args)
+    turn: dict[str, object] = {"session": "@2", "turn": 1, "message": "follow up"}
+    await gated.submit("@3", "turn", turn)
+    await gated.until(lambda: cards.asked == ["held"] and _node(gated, "@3").waiting_on == "approval")
+    assert any(m.content == "parent finding" for m in gated.models["watcher"].requests[-1].messages)
+    if restart:
+        await gated.restart(kill=True)
+    gated.context.config.models["default"].host = "https://replacement.example.test"
+    model = gated.child_script(answer("must not run"))
+    if restart:
+        await gated.continue_agents()
+        assert await gated.recover() == [gated.run_id]
+        for key, kind, args in prefix:
+            assert (await gated.submit(key, kind, args)).cached
+    await cards.decide("held")
+
+    with pytest.raises(NodeFailed, match="model, persona, tools or worker policy changed"):
+        await gated.result("@3", "turn", turn)
+    assert not model.requests
+    assert not gated.counting_tool.lines
 
 
 @pytest.mark.asyncio

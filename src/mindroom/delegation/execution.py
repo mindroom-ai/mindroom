@@ -22,6 +22,7 @@ from mindroom.approval.tool_owners import required_approval_tool_names, validate
 from mindroom.delegation.audit import record_undelivered_child_steering
 from mindroom.delegation.background import DELEGATION_VETOED_KEY, child_snapshot, delegation_job, delegation_outcome
 from mindroom.delegation.cost import SubagentCost, receive_subagent_cost, subagent_cost_metadata
+from mindroom.delegation.fork_policy import FORK_POLICY, fork_policy, require_fork_policy
 from mindroom.delegation.hooks import after_delegation, before_delegation
 from mindroom.delegation.job_approvals import request_child_approvals
 from mindroom.delegation.lifecycle import (
@@ -315,6 +316,7 @@ async def _run_child(
     prompt: str | None = None,
     carried_cost: SubagentCost | None = None,
     steering: SteeringChannel | None = None,
+    fork_policy_digest: str | None = None,
 ) -> _ChildOutcome:
     """Run the reserved child in its execution scope; the caller holds its liveness through settlement.
 
@@ -331,6 +333,12 @@ async def _run_child(
         resume=not fresh,
         steering=steering,
     ) as observation:
+        # Both new work and approved resumes cross this boundary; receipt-only recovery does not.
+        if fork_policy_digest is not None:
+            require_fork_policy(fork_policy_digest, fork_policy(child, config))
+            live = live_delegation_config(config)
+            if live is not config:
+                require_fork_policy(fork_policy_digest, fork_policy(child, live))
         with approval_receipt_call_ids(partial(child_call_id, child.delegation_id)):
             response = await _execute_child(
                 child,
@@ -865,6 +873,7 @@ async def _run_job_child(  # noqa: C901
     prompt: str | None,
     paused: _ChildOutcome | None = None,
     carried_cost: SubagentCost | None = None,
+    fork_policy_digest: str | None = None,
 ) -> tuple[DelegationTerminalStatus, str, str]:
     """Settle a child inside its job, returning its status, result text, and audit receipt separately.
 
@@ -895,6 +904,7 @@ async def _run_job_child(  # noqa: C901
         runtime_paths=runtime_paths,
         refresh_scheduler=refresh_scheduler,
         carried_cost=carried_cost,
+        fork_policy_digest=fork_policy_digest,
     )
     # Settlement stays inside this claim, so recovery cannot take a child that failed before its terminal state.
     async with subagent_liveness(child, runtime_paths), AsyncExitStack() as stack:
@@ -1088,6 +1098,7 @@ def delegation_call_job(  # noqa: C901 - Native workflow file receipts and ordin
                 prompt=prompt,
                 paused=resumed,
                 carried_cost=carried_cost,
+                fork_policy_digest=job.adapter.get(FORK_POLICY),
             )
         except BaseException as error:
             await after_delegation(

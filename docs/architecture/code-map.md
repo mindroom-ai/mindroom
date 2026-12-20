@@ -253,6 +253,7 @@ Matrix sync callback
 | `tool_jobs/wait_note.py` | Generated wait guidance and exact recognition for size-limited tool previews |
 | `tool_jobs/detached.py` | `DetachedSessionJobs` owns the private headless session journal and coalesced notices; `DetachedJobTurn` gates admission and drains active jobs for one send |
 | `delegation/background.py` | A subagent call's job: the child it is known by, its saved snapshot, its outcome, and its cleanup inside the generic execution owner |
+| `delegation/fork_policy.py` | Pinned execution policy for delegated jobs that inherit a workflow session fork |
 | `delegation/steering.py` | Parent-owned in-process mailbox for updates to a running managed subagent turn |
 | `delegation/job_approvals.py` | A child's approval requests, asked through the cards of the job that runs it |
 | `tool_jobs/instances.py` | Per-storage-root settings and lookup of the scoped or published runtime |

@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import json
-from dataclasses import asdict, replace
+from dataclasses import replace
 from functools import partial
 from typing import TYPE_CHECKING, TypedDict, cast
 from uuid import uuid4
 
+from mindroom.delegation.fork_policy import FORK_POLICY, SessionForkError, require_fork_policy
 from mindroom.delegation.state import child_execution_identity
 from mindroom.delegation.storage import open_child_storage, probe_child_storage
 from mindroom.history.types import history_scope_state_from_metadata
@@ -33,26 +34,18 @@ if TYPE_CHECKING:
 
 __all__ = [
     "FORK_HISTORY",
-    "FORK_POLICY",
+    "FORK_SEED",
     "ForkCut",
-    "ForkHistoryError",
     "HistorySlice",
     "extend_fork_history",
     "fork_cut",
-    "fork_policy",
     "pin_turn_history",
-    "require_fork_policy",
     "use_fork_history",
 ]
 
 FORK_HISTORY = "_fork_history"
-FORK_POLICY = "_fork_policy"
+FORK_SEED = "_fork_seed"
 _HISTORY_UNAVAILABLE = "Cannot fork or continue this branch: its exact session history is unavailable or compacted."
-_CONFIG_CHANGED = "Cannot fork or continue this branch: its agent, model, persona, tools or worker policy changed."
-
-
-class ForkHistoryError(ValueError):
-    """A fork cannot use the selected history or execution policy."""
 
 
 class HistorySlice(TypedDict):
@@ -67,42 +60,12 @@ class ForkCut(TypedDict):
 
     policy: str
     history: list[HistorySlice]
+    seeds: list[HistorySlice]
 
 
 def fork_cut(session: WorkflowNode) -> ForkCut | None:
     """Read the cut saved by registration, not the session's mutable dispatch links."""
     return cast("ForkCut | None", session.request.get("fork"))
-
-
-def fork_policy(child: DelegationChild, config: Config) -> str:
-    """Save equality evidence, not configuration or resolved credentials, for a fresh child under this cut."""
-    scoped = config.get_agent(child.child_agent_name)
-    model = config.models.get(child.requested_model_name) or config.models.get(
-        child.requested_model_name.partition("@")[0],
-    )
-    return result_digest(
-        [
-            asdict(replace(child_execution_identity(child), session_id=None)),
-            child.storage_bindings,
-            child.requested_model_name,
-            child.agent_mode,
-            asdict(child.persona) if child.persona is not None else None,
-            child.dedicated_worker,
-            child.worker_resource_profile,
-            asdict(child.worker_sandbox) if child.worker_sandbox is not None else None,
-            scoped.model_dump(mode="json"),
-            config.defaults.model_dump(mode="json"),
-            config.tool_approval.model_dump(mode="json"),
-            model.model_dump(mode="json") if model is not None else None,
-            [entry.model_dump(mode="json") for entry in config.plugins],
-        ],
-    )
-
-
-def require_fork_policy(saved: str | None, actual: str) -> None:
-    """Do not reinterpret a retained cut under a different policy."""
-    if saved != actual:
-        raise ForkHistoryError(_CONFIG_CHANGED)
 
 
 def _message_digest(run: RunRecord) -> str:
@@ -142,21 +105,30 @@ def pin_turn_history(
     return json.dumps(pins, separators=(",", ":"))
 
 
-def extend_fork_history(session: WorkflowNode, turns: Sequence[WorkflowNode]) -> list[HistorySlice]:
-    """Flatten original run pins, even after a branch restarts on a fresh child seeded from them."""
+def extend_fork_history(session: WorkflowNode, turns: Sequence[WorkflowNode], policy: str) -> ForkCut:
+    """Extend a cut with settled turns, retaining proof of the copies the source actually replayed."""
     cut = fork_cut(session)
-    history = [] if cut is None else list(cut["history"])
+    if cut is None:
+        history: list[HistorySlice] = []
+        seeds: list[HistorySlice] = []
+    else:
+        require_fork_policy(cut["policy"], policy)
+        history = list(cut["history"])
+        seeds = list(cut["seeds"])
     child_sessions: set[str] = set()
     for turn in turns:
         pinned: HistorySlice | None = json.loads(turn.links.get(FORK_HISTORY, "null"))
         if pinned is None:
-            raise ForkHistoryError(_HISTORY_UNAVAILABLE)
+            raise SessionForkError(_HISTORY_UNAVAILABLE)
+        require_fork_policy(turn.links.get(FORK_POLICY), policy)
         child_sessions.add(pinned["session_id"])
         history.append(pinned)
+        if FORK_SEED in turn.links:
+            seeds.append(json.loads(turn.links[FORK_SEED]))
     # Ordinary sessions can fall back to a text transcript instead of continuing the old child.
     if cut is None and len(child_sessions) > 1:
-        raise ForkHistoryError(_HISTORY_UNAVAILABLE)
-    return history
+        raise SessionForkError(_HISTORY_UNAVAILABLE)
+    return {"policy": policy, "history": history, "seeds": seeds}
 
 
 def _read_fork_history(
@@ -176,7 +148,7 @@ def _read_fork_history(
             store = probe_child_storage(config, paths, replace(identity, session_id=session_id))
             session = None if store is None else store.load_session(session_id)
             if session is None or session.summary is not None or session.owner_id != child.child_agent_name:
-                raise ForkHistoryError(_HISTORY_UNAVAILABLE)
+                raise SessionForkError(_HISTORY_UNAVAILABLE)
             sessions[session_id] = (
                 session,
                 history_scope_state_from_metadata(session.metadata).pruned_tool_output_map(),
@@ -186,7 +158,7 @@ def _read_fork_history(
         for run_id, digest in part["runs"]:
             pos = index.get(run_id, -1)
             if pos <= last_index.get(session_id, -1):
-                raise ForkHistoryError(_HISTORY_UNAVAILABLE)
+                raise SessionForkError(_HISTORY_UNAVAILABLE)
             last_index[session_id] = pos
             run = session.runs[pos]
             if (
@@ -206,7 +178,7 @@ def _read_fork_history(
                     for msg in run.messages
                 )
             ):
-                raise ForkHistoryError(_HISTORY_UNAVAILABLE)
+                raise SessionForkError(_HISTORY_UNAVAILABLE)
             records.append(run)
     return records
 
@@ -215,24 +187,28 @@ async def use_fork_history(
     child: DelegationChild,
     config: Config,
     paths: RuntimePaths,
-    history: Sequence[HistorySlice],
+    cut: ForkCut,
     *,
     seed: bool,
-) -> None:
+) -> str | None:
     """Verify a cut and, for a fresh child, save only completed typed messages before its job starts."""
-    if not history:
-        return
+    if not cut["history"]:
+        return None
+    # Seed checks precede the later turns in each session but are not themselves replayed again.
+    parts = [*cut["seeds"], *cut["history"]]
     try:
-        records = await asyncio.to_thread(_read_fork_history, child, config, paths, history)
+        records = await asyncio.to_thread(_read_fork_history, child, config, paths, parts)
     except checkpoint_read_errors() as exc:
-        raise ForkHistoryError(_HISTORY_UNAVAILABLE) from exc
+        raise SessionForkError(_HISTORY_UNAVAILABLE) from exc
     if not seed:
-        return
+        return None
+    inherited = records[sum(len(part["runs"]) for part in cut["seeds"]) :]
     identity = child_execution_identity(child)
     session = ConversationSession(session_id=child.session_id, kind="agent", owner_id=child.child_agent_name)
 
-    def write(store: ConversationStore) -> None:
-        for record in records:
+    def write(store: ConversationStore) -> str:
+        pins: HistorySlice = {"session_id": session.session_id, "runs": []}
+        for record in inherited:
             messages = [
                 replace(
                     message,
@@ -251,9 +227,11 @@ async def use_fork_history(
                 messages=messages,
             )
             if store.save_run(session, copied, record_usage=False) != "written":
-                raise ForkHistoryError(_HISTORY_UNAVAILABLE)
+                raise SessionForkError(_HISTORY_UNAVAILABLE)
+            pins["runs"].append((copied.run_id, _message_digest(copied)))
+        return json.dumps(pins, separators=(",", ":"))
 
-    await run_session_storage_operation(
+    return await run_session_storage_operation(
         partial(open_child_storage, config, paths, identity),
         write,
         session_id=child.session_id,

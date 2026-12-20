@@ -10,9 +10,12 @@ import pytest
 import pytest_asyncio
 
 import mindroom.workflow as sdk
+from mindroom.config.budgets import BudgetsConfig
+from mindroom.config.models import ModelPricing
 from mindroom.delegation.background import delegation_child
 from mindroom.delegation.state import child_execution_identity
 from mindroom.delegation.storage import open_child_storage
+from mindroom.history.storage import update_pruned_tool_outputs
 from mindroom.session_storage.store import delete_runs_in_transaction
 from mindroom.workflow_runs.store import WorkflowRunStoreError
 from tests.fakes.scripted_model import Await, answer, calls, tool_call, usage
@@ -243,6 +246,64 @@ async def test_removed_history_cannot_be_seeded_after_registration(stack: Workfl
         await stack.result("@4", "turn", _ask("@2", 1, "what was it?"))
     assert len(model.requests) == 1
     assert _node(stack, "@4").handle is None
+
+
+@pytest.mark.asyncio
+async def test_nested_fork_rejects_pruning_in_the_branch_copy(stack: WorkflowStack) -> None:
+    """The original result still exists, but the immediate source no longer replays it in full."""
+    sentinel = "invented-violet-9105"
+    stack.counting_tool.answers.append(sentinel)
+    call = tool_call("answer", "original-call")
+    model = stack.child_script(calls(call), answer("Done investigating"), answer("branch answer"))
+    await stack.result("@0", "session", {"name": "root"})
+    await stack.result("@1", "turn", _ask("@0", 1, "Investigate"))
+    await stack.result("@2", "session", _fork("@0", 1, "branch"))
+    await stack.result("@3", "turn", _ask("@2", 1, "branch question"))
+    _assert_history(model.requests[-1], call, sentinel, "branch question")
+    await stack.result("@4", "session", _fork("@2", 1, "registered-before-prune"))
+    child = delegation_child(stack.node_job("@3"))
+    storage = open_child_storage(stack.context.config, stack.context.runtime_paths, child_execution_identity(child))
+    session = storage.load_session(child.session_id)
+    assert session is not None
+    inherited = next(message for message in session.runs[0].messages if message.role == "tool")
+    assert inherited.content == sentinel
+    assert update_pruned_tool_outputs(storage, session=session, add_ids=[inherited.id])
+
+    with pytest.raises(WorkflowRunStoreError, match="exact session history is unavailable"):
+        await stack.result("@5", "session", _fork("@2", 1, "registered-after-prune"))
+    with pytest.raises(NodeFailed, match="exact session history is unavailable"):
+        await stack.result("@6", "turn", _ask("@4", 1, "extend nested branch"))
+    # This was a branch-local prune: the original can still be forked.
+    await stack.result("@7", "session", _fork("@0", 1, "other"))
+    assert len(model.requests) == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["transitive", "budget"])
+async def test_fork_rejects_changed_fallback_destination(stack: WorkflowStack, route: str) -> None:
+    """An unchanged requested alias does not authorize a replacement endpoint in either fallback chain."""
+    config = stack.context.config
+    primary = config.models["default"]
+    config.models["backup"] = primary.model_copy(update={"host": "https://original.example.test"})
+    if route == "budget":
+        primary.pricing = ModelPricing(input=1, output=1)
+        config.budgets = BudgetsConfig(monthly_limit_usd=0, fallback_model="backup")
+    else:
+        primary.fallbacks = ["intermediate"]
+        config.models["intermediate"] = primary.model_copy(update={"fallbacks": ["backup"]})
+    model = stack.child_script(answer("first finding"), answer("must not run"))
+    await stack.result("@0", "session", {"name": "root", "model": "default"})
+    await stack.result("@1", "turn", _ask("@0", 1, "investigate"))
+    if route == "budget":
+        assert delegation_child(stack.node_job("@1")).model_name == "backup"
+    await stack.result("@2", "session", _fork("@0", 1, "branch"))
+    live = config.model_copy(deep=True)
+    live.models["backup"].host = "https://replacement.example.test"
+    stack.context = replace(stack.context, config_provider=lambda: live)
+
+    with pytest.raises(NodeFailed, match="model, persona, tools or worker policy changed"):
+        await stack.result("@3", "turn", _ask("@2", 1, "extend"))
+    assert len(model.requests) == 1
 
 
 @pytest.mark.asyncio

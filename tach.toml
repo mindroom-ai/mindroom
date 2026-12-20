@@ -4483,6 +4483,7 @@ depends_on = [
     "mindroom.delegation.background",
     "mindroom.delegation.cost",
     "mindroom.delegation.execution",
+    "mindroom.delegation.fork_policy",
     "mindroom.delegation.lifecycle",
     "mindroom.delegation.recovery",
     "mindroom.delegation.state",
@@ -4543,6 +4544,7 @@ expose = [
 path = "mindroom.workflow_runs.session_forks"
 depends_on = [
     "mindroom.delegation.state",
+    "mindroom.delegation.fork_policy",
     "mindroom.delegation.storage",
     "mindroom.history.types",
     "mindroom.llm",
@@ -4736,6 +4738,7 @@ depends_on = [
     "mindroom.script_runs.policy",
     "mindroom.background_tasks",
     "mindroom.delegation.state",
+    "mindroom.delegation.fork_policy",
     "mindroom.tool_jobs.resources",
     "mindroom.tool_system.tool_function",
     "mindroom.tool_system.worker_routing",
@@ -14598,6 +14601,17 @@ depends_on = [
 visibility = ["mindroom.orchestrator"]
 
 [[modules]]
+path = "mindroom.delegation.fork_policy"
+depends_on = ["mindroom.delegation.state", "mindroom.delegation.storage"]
+visibility = [
+    "mindroom.delegation.continuation",
+    "mindroom.delegation.execution",
+    "mindroom.workflow_runs.agent_nodes",
+    "mindroom.workflow_runs.nodes",
+    "mindroom.workflow_runs.session_forks",
+]
+
+[[modules]]
 path = "mindroom.delegation.execution"
 depends_on = [
     "mindroom.approval.placement",
@@ -14640,6 +14654,7 @@ depends_on = [
     "mindroom.tool_system.tool_function",
     "mindroom.turn_model",
     "mindroom.delegation.cost",
+    "mindroom.delegation.fork_policy",
     "mindroom.logging_config",
     "mindroom.redaction",
     "mindroom.workers.placements",
@@ -14828,6 +14843,7 @@ depends_on = [
 visibility = [
     "mindroom.custom_tools.delegate",
     "mindroom.delegation.execution",
+    "mindroom.delegation.fork_policy",
     "mindroom.delegation.sessions",
     "mindroom.delegation.lifecycle",
     "mindroom.delegation.recovery",
@@ -16428,6 +16444,7 @@ depends_on = [
     "mindroom.delegation.background",
     "mindroom.delegation.cost",
     "mindroom.delegation.execution",
+    "mindroom.delegation.fork_policy",
     "mindroom.delegation.lifecycle",
     "mindroom.delegation.personas",
     "mindroom.delegation.recovery",

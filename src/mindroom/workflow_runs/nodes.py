@@ -16,6 +16,7 @@ from uuid import NAMESPACE_OID, uuid5
 
 from mindroom.approval.placement import approval_arguments
 from mindroom.background_tasks import run_blocking_until_complete, wait_for_future_until_complete
+from mindroom.delegation.fork_policy import SessionForkError
 from mindroom.delegation.state import RUN_SUBAGENT, SubagentPersona
 from mindroom.delegation.workers import parse_delegation_sandbox
 from mindroom.script_runs.broker import ScriptRuntimeUnavailableError
@@ -103,7 +104,7 @@ from mindroom.workflow_runs.replay import (
     wire_digest,
 )
 from mindroom.workflow_runs.saved import WORKFLOWS_DIR, validate_workflow_name
-from mindroom.workflow_runs.session_forks import ForkHistoryError, fork_cut
+from mindroom.workflow_runs.session_forks import fork_cut
 from mindroom.workflow_runs.store import (
     SupersededAttemptError,
     WorkflowRunNotFoundError,
@@ -1162,7 +1163,7 @@ async def _save_fork(engine: WorkflowEngine, run: WorkflowRun, node: WorkflowNod
         raise WorkflowRunStoreError(msg)
     try:
         registered = await register_fork(engine, run, node, fork.parent, fork.earlier)
-    except (AgentNodeError, ForkHistoryError) as exc:
+    except (AgentNodeError, SessionForkError) as exc:
         raise WorkflowRunStoreError(str(exc)) from exc
     return await _save_immediate(engine, run, registered)
 
