@@ -349,13 +349,11 @@ class ApprovalManager:
         self,
         run_id: str,
         call_id: str,
-        tool_name: str,
-        arguments: dict[str, object],
+        digest: str | None,
     ) -> bool:
         """Do not silently change the placement of a previously gated job when policy no longer asks."""
         if self.cards is None:
             return False
-        digest = scratch_approval_digest(tool_name, arguments, self.runtime_paths)
         return await self.cards.approvals.detached_arguments_match(CallKey.detached(run_id, call_id), digest)
 
     async def request_background_approval(
@@ -535,6 +533,7 @@ class ApprovalManager:
             requester_id=binding.requester_id,
             approver_user_id=approver_user_id,
             expires_at_ns=binding.execute_at_ns,
+            fresh_worker=True,
             target_fields={
                 **_scheduled_call_target(binding.task_id, binding.execute_at_ns),
                 "scheduled_window_seconds": SCHEDULED_APPROVAL_WINDOW_NS // 1_000_000_000,
@@ -585,6 +584,7 @@ class ApprovalManager:
             requester_id=call.requester_id,
             approver_user_id=approver_user_id,
             expires_at_ns=call.execute_at_ns + SCHEDULED_APPROVAL_WINDOW_NS,
+            fresh_worker=True,
             target_fields=_scheduled_call_target(call.task_id, call.execute_at_ns),
         )
         if receipt is None:
@@ -640,9 +640,16 @@ class ApprovalManager:
         expires_at_ns: int,
         target_fields: dict[str, object],
         grant_operation: ApprovalOperation | None = None,
+        fresh_worker: bool = False,
     ) -> ApprovalCardReservation | None:
         """Prepare one shared pending-card payload for a typed exact-call target."""
-        arguments, arguments_digest = approval_card_arguments(tool_name, raw_arguments, self.runtime_paths)
+        arguments, arguments_digest = approval_card_arguments(
+            tool_name,
+            raw_arguments,
+            self.runtime_paths,
+            agent_name=agent_name,
+            fresh_worker=fresh_worker,
+        )
         event_arguments = await asyncio.to_thread(_build_event_arguments, arguments)
         content = self._pending_event_content(
             approval_id=approval_id,

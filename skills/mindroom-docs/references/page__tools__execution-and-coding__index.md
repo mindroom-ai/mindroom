@@ -303,7 +303,7 @@ Minimal systemd setup for a MindRoom system service running as `<user>` (uid `<u
 ### Named workers
 
 In [off-cluster scratch mode](https://docs.mindroom.chat/deployment/kubernetes/#off-cluster-scratch-workers) or with [scratch shells beside Docker](https://docs.mindroom.chat/deployment/kubernetes/#explicit-scratch-shells-beside-a-docker-primary), an already trusted local shell keeps `run_shell_command(args="pwd")` on the primary, while `run_worker_command(worker="build", resource_profile="large", args="echo abc > mark")` starts an empty remote workspace that `run_worker_command(worker="build", args="cat mark")` can reuse in the same reply.
-The remote call cannot mount a workspace, opt out of sandboxing, or save output to a local path.
+The remote call cannot mount a workspace, opt out of sandboxing, or use `mindroom_output_path`; capture stdout or request explicit output files instead.
 A remote failure does not run the command locally.
 In this mode, use `service=True` only for local commands; a named scratch call can still use `background_after` to run as a work job.
 Beside Docker, named scratch requires a direct human Matrix message or a batch from the same human account, with any alias still bound to the original requester.
@@ -337,16 +337,16 @@ run_worker_command("e2e-1", "bash e2e/shard.sh 1 2", resource_profile="large", b
   The first call with a name starts a worker, and later calls of the same reply with that name, including its [background jobs](https://docs.mindroom.chat/tools/agent-orchestration/#background-jobs) and its [`mindroom-agent`](https://docs.mindroom.chat/tools/agent-cli/#run-commands-in-named-workers) calls, run in it.
   Another reply's calls with the same name get a worker of their own.
 - `resource_profile` is `small`, `standard`, or `large`, the [background script profiles](https://docs.mindroom.chat/deployment/kubernetes/#worker-settings), and sizes the worker when its name is first used; omitting it gives the worker the normal worker resources.
+  A later call that asks for another size fails.
+  Commands in Kubernetes workers (not Docker workers) get the `sandbox-runner` container's CPU limit in `MINDROOM_WORKER_CPUS` and derived `OMP_NUM_THREADS`, `PYTHON_CPU_COUNT`, and `PYTEST_XDIST_AUTO_NUM_WORKERS` so GNU `nproc` (BusyBox `nproc` ignores `OMP_NUM_THREADS`) and parallel tools match the worker container; `free` still reports the host node, so read `MINDROOM_WORKER_MEMORY_BYTES` or cgroup v2 `/sys/fs/cgroup/memory.max` for the container memory limit.
 - Select an operator-provided software `environment` on the first use of a name, or omit it to inherit the worker's choice (the normal image for a new worker).
 - `inputs` stages files before execution without overwriting worker files, and `outputs` brings them back on success without overwriting agent workspace files.
   Use fresh paths for updated files, or a new worker to stage inputs at the same paths.
 - Use literal non-hidden paths relative to the workspace, not `workdir`, without symlinks in the path or linked files.
   Each direction allows up to eight files, 10 MiB per file and 20 MiB total.
-- An environment or explicit files requires an empty isolated worker without mounts; use a new name if an existing worker shares the workspace.
+- Selecting an environment or transferring explicit files requires an isolated scratch worker without mounts; use a new name if an existing worker shares the workspace.
 - If the configured image changes the worker placement while approval is pending, retry the call for a new approval.
 - If output transfer fails, check the reported files and the command's effects before trying again.
-  A later call that asks for another size fails.
-  Commands in Kubernetes workers (not Docker workers) get the `sandbox-runner` container's CPU limit in `MINDROOM_WORKER_CPUS` and derived `OMP_NUM_THREADS`, `PYTHON_CPU_COUNT`, and `PYTEST_XDIST_AUTO_NUM_WORKERS` so GNU `nproc` (BusyBox `nproc` ignores `OMP_NUM_THREADS`) and parallel tools match the worker container; `free` still reports the host node, so read `MINDROOM_WORKER_MEMORY_BYTES` or cgroup v2 `/sys/fs/cgroup/memory.max` for the container memory limit.
 - The result starts with `[worker: <name>]`, or `[worker: <name>, started]` on the first call to a Deployment or a start MindRoom recorded.
   Kubernetes may replace a pod or restart its container without changing the Deployment.
   The marker does not report those restarts.

@@ -8,8 +8,13 @@ from typing import TYPE_CHECKING, Any
 from mindroom.config.worker_backend import auxiliary_scratch_selected, scratch_workers_enabled
 from mindroom.event_journal.approval_calls import approval_arguments_digest
 from mindroom.workers.backend_kinds import project_scratch_sandbox, requests_dedicated_worker
-from mindroom.workers.backends.kubernetes_config import configured_worker_environments, configured_worker_image
-from mindroom.workers.named import NamedWorkerError, named_worker_approval_lock, parse_named_worker_sandbox
+from mindroom.workers.backends.kubernetes_config import configured_worker_environments
+from mindroom.workers.named import (
+    NamedWorkerError,
+    named_worker_approval_lock,
+    parse_named_worker_sandbox,
+    worker_command_approval_digest,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -17,7 +22,6 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.event_journal.approval_calls import ApprovalCall
     from mindroom.llm.runs import ToolExecution
-    from mindroom.workers.models import WorkerEnvironment, WorkerSandboxConfig
 
 __all__ = [
     "approval_arguments",
@@ -25,14 +29,13 @@ __all__ = [
     "approval_card_arguments",
     "approval_tool_digest",
     "requests_approval_placement",
-    "require_worker_command_approval",
     "scratch_approval_digest",
     "worker_approval_digest",
 ]
 
 
 def requests_approval_placement(name: str, arguments: Mapping[str, object] | None) -> bool:
-    """Only fresh dedicated subagents and named shell calls can have approval-bound scratch placement."""
+    """Recognize dedicated subagent and named-worker placements, including workspace-backed named workers."""
     args = arguments or {}
     return (name == "run_subagent" and requests_dedicated_worker(args)) or (
         name == "run_worker_command" or (name == "run_shell_command" and args.get("worker") is not None)
@@ -49,15 +52,24 @@ def _scratch_placement(name: str, arguments: Mapping[str, object] | None, runtim
     return None
 
 
-def approval_arguments(name: str, arguments: dict[str, Any] | None, runtime_paths: RuntimePaths) -> dict[str, Any]:
+def approval_arguments(
+    name: str,
+    arguments: dict[str, Any] | None,
+    runtime_paths: RuntimePaths,
+    *,
+    agent_name: str | None = None,
+) -> dict[str, Any]:
     """Judge the same public arguments the card shows, never the internal image reference."""
-    return approval_card_arguments(name, arguments, runtime_paths)[0]
+    return approval_card_arguments(name, arguments, runtime_paths, agent_name=agent_name)[0]
 
 
 def approval_card_arguments(
     name: str,
     arguments: Mapping[str, object] | None,
     runtime_paths: RuntimePaths,
+    *,
+    agent_name: str | None = None,
+    fresh_worker: bool = False,
 ) -> tuple[dict[str, Any], str | None]:
     """Project the card preview and its binding from one snapshot before any awaits."""
     placement = _scratch_placement(name, arguments, runtime_paths)
@@ -65,10 +77,16 @@ def approval_card_arguments(
     if name != "run_worker_command":
         effective = project_scratch_sandbox(args, scratch_placement=placement is not None)
         return effective, None if placement is None else approval_arguments_digest(arguments, placement=placement)
-    inherited, locked_sandbox = named_worker_approval_lock(
-        args.get("worker"),
-        auxiliary_scratch=placement == "auxiliary-kubernetes-scratch",
-    ) or (None, None)
+    locked = (
+        None
+        if fresh_worker
+        else named_worker_approval_lock(
+            args.get("worker"),
+            auxiliary_scratch=placement == "auxiliary-kubernetes-scratch",
+            agent_name=agent_name,
+        )
+    )
+    inherited, locked_sandbox = locked or (None, None)
     alias = args.get("environment")
     selected = configured_worker_environments(runtime_paths).get(alias) if isinstance(alias, str) else inherited
     effective = dict(args)
@@ -90,50 +108,20 @@ def approval_card_arguments(
     except NamedWorkerError:
         # Keep invalid options visible to policy and on the card; dispatch will refuse them.
         sandbox = None
-    return effective, _worker_command_digest(args, runtime_paths, selected, sandbox, placement)
-
-
-def _worker_command_digest(
-    arguments: Mapping[str, object],
-    runtime_paths: RuntimePaths,
-    environment: WorkerEnvironment | None,
-    sandbox: WorkerSandboxConfig | None,
-    placement: str | None,
-) -> str:
-    return approval_arguments_digest(
-        {
-            "arguments": dict(arguments),
-            "environment": environment.alias if environment is not None else None,
-            "image": environment.image if environment is not None else configured_worker_image(runtime_paths),
-            "sandbox": sandbox is not None,
-            "mount_dir": sandbox.mount_dir if sandbox is not None else None,
-            "mount_read_only": sandbox.mount_read_only if sandbox is not None else False,
-        },
-        placement=placement or "named-worker",
-    )
-
-
-def require_worker_command_approval(
-    approved_digest: str,
-    arguments: Mapping[str, object],
-    runtime_paths: RuntimePaths,
-    environment: WorkerEnvironment | None,
-    sandbox: WorkerSandboxConfig | None,
-) -> None:
-    """Compare the approved binding to the effective placement under the fleet's admission lock."""
-    placement = _scratch_placement("run_worker_command", arguments, runtime_paths)
-    if approved_digest != _worker_command_digest(arguments, runtime_paths, environment, sandbox, placement):
-        msg = "The named worker placement changed while approval was pending; retry the request."
-        raise NamedWorkerError(msg)
+    return effective, worker_command_approval_digest(args, runtime_paths, selected, sandbox)
 
 
 def approval_tool_digest(
     name: str,
     arguments: Mapping[str, object] | None,
     runtime_paths: RuntimePaths,
+    *,
+    agent_name: str | None = None,
 ) -> str:
     """Bind the original arguments and live placement, not the display or saved sandbox flags."""
-    return scratch_approval_digest(name, arguments, runtime_paths) or approval_arguments_digest(arguments)
+    return approval_card_arguments(name, arguments, runtime_paths, agent_name=agent_name)[
+        1
+    ] or approval_arguments_digest(arguments)
 
 
 def scratch_approval_digest(
@@ -141,7 +129,7 @@ def scratch_approval_digest(
     arguments: Mapping[str, object] | None,
     runtime_paths: RuntimePaths,
 ) -> str | None:
-    """Return the scratch binding or no new constraint on ordinary detached approvals."""
+    """Return an exact placement binding for a named worker or scratch call, if one is required."""
     return approval_card_arguments(name, arguments, runtime_paths)[1]
 
 
@@ -151,6 +139,7 @@ def approval_binds_tool(call: ApprovalCall, tool: ToolExecution, runtime_paths: 
         tool.tool_name,
         tool.tool_args,
         runtime_paths,
+        agent_name=call.invoking_agent,
     )
 
 

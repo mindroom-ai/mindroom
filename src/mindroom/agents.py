@@ -1350,6 +1350,7 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
             headless_workflow=headless_workflow,
             deferred=required_tool_names if minimal_mode and not eager_deferred_tools else None,
             portable_search=portable_deferred_tools,
+            runtime_paths=runtime_paths,
         )
         resolved_tool_configs = {entry.name: entry for entry in selected if entry.name not in disabled_tool_names}
         deferred_configs = {}
@@ -1544,17 +1545,6 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
                         worker = replace(worker, connect=None, instructions=None)
                     implicit_shell_deferral, worker = defer_entry(entry.adapted.name, worker)
                     entry = replace(entry, adapted=worker, deferral=implicit_shell_deferral)
-                    if (
-                        dynamic_tools_entry is None
-                        and portable_deferred_tools
-                        and "dynamic_tools" not in disabled_tool_names | agent_tools.facts.disabled
-                        and agent_tools.tools.available("dynamic_tools")
-                    ):
-                        dynamic_tools_entry = EffectiveToolConfig(
-                            name="dynamic_tools",
-                            tool_config_overrides={},
-                            authored_order=len(resolved_tool_configs),
-                        )
             entries.append(entry)
             if auto_injected_skill_manage and tool_name == "skill_manage":
                 auto_skill_manage_toolkit = entry.toolkit

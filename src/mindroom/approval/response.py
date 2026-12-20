@@ -148,7 +148,12 @@ async def plan_approval_calls(
     decisions: dict[str, tuple[ApprovalDecision | None, float, bool, str | None, str]] = {}
     for tool, invoking_agent in identified:
         toolkit_name = toolkit_owners.get((invoking_agent, tool.tool_name))
-        arguments, placement_digest = approval_card_arguments(tool.tool_name, tool.tool_args, runtime_paths)
+        arguments, placement_digest = approval_card_arguments(
+            tool.tool_name,
+            tool.tool_args,
+            runtime_paths,
+            agent_name=invoking_agent,
+        )
         requires_approval, timeout_seconds = await evaluate_tool_approval(
             config,
             runtime_paths,

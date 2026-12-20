@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
 from mindroom.approval import manager as approval_manager
-from mindroom.approval.placement import requests_approval_placement
+from mindroom.approval.placement import requests_approval_placement, scratch_approval_digest
 from mindroom.approval.response import plan_approval_calls, timed_grant_operation
 from mindroom.approval.tool_approval import BackgroundScriptToolOrigin, resolve_tool_approval_approver
 from mindroom.background_tasks import run_coroutine_until_complete
@@ -95,6 +95,7 @@ async def ask_job_approvals(
                 config=config,
                 runtime_paths=runtime_paths,
                 response_event_id=response_event_id,
+                fresh_call=pre_execution,
             ),
         )
         for tool, call in zip(tools, calls, strict=True)
@@ -255,32 +256,32 @@ async def _decide(
     runtime_paths: RuntimePaths,
     response_event_id: str | None,
     expected_approver: str | None = None,
+    fresh_call: bool = False,
 ) -> BackgroundApprovalDecision:
     """Return a policy decision or post the job's card and wait for its decision."""
     manager = approval_manager.get_approval_store()
     arguments = dict(tool.tool_args or {})
     if call.decision is not None:
-        if call.tool_name == "run_worker_command" and call.human_approval_required is False:
-            return BackgroundApprovalDecision(
-                "approved" if call.approved else "denied",
-                call.reason,
-                arguments_digest=call.arguments_digest,
-            )
-        if (
-            call.approved
-            and requests_approval_placement(call.tool_name, arguments)
-            and (
-                manager is None
-                or not await manager.background_approval_matches(
-                    tool_job_run_id(job_id),
-                    call.tool_call_id,
-                    call.tool_name,
-                    arguments,
+        worker_policy = call.tool_name == "run_worker_command" and call.human_approval_required is False
+        worker_digest = call.arguments_digest if worker_policy else None
+        if call.approved and requests_approval_placement(call.tool_name, arguments):
+            if manager is None:
+                # Only standalone tool jobs cannot be resumed with earlier detached cards.
+                matches = fresh_call and worker_policy
+            else:
+                digest = (
+                    worker_digest
+                    if worker_policy
+                    else scratch_approval_digest(call.tool_name, arguments, runtime_paths)
                 )
-            )
-        ):
-            return BackgroundApprovalDecision("denied", "Saved approval no longer matches the pending placement.")
-        return BackgroundApprovalDecision("approved" if call.approved else "denied", call.reason)
+                matches = await manager.background_approval_matches(tool_job_run_id(job_id), call.tool_call_id, digest)
+            if not matches:
+                return BackgroundApprovalDecision("denied", "Saved approval no longer matches the pending placement.")
+        return BackgroundApprovalDecision(
+            "approved" if call.approved else "denied",
+            call.reason,
+            arguments_digest=worker_digest,
+        )
     approver = resolve_tool_approval_approver(config, runtime_paths, owner.requester_id)
     # A live alias change must not expose the preflight diff to a different person.
     if expected_approver is not None and approver != expected_approver:

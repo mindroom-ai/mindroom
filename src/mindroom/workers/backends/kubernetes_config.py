@@ -26,6 +26,7 @@ from mindroom.private_storage.private_instance_identity_store import (
 from mindroom.runtime_env_policy import (
     CREDENTIALS_ENCRYPTION_KEY_ENV,
     KUBERNETES_WORKER_BACKEND_CONFIG_ENV_BY_KEY,
+    SANDBOX_RUNTIME_ENV_BY_KEY,
     TAILNET_SSH_SECRET_ENV_NAMES,
     WORKER_BACKEND_ENV,
     WORKER_COMPUTER_ENABLED_ENV,
@@ -171,7 +172,7 @@ def _worker_environments(raw: str) -> dict[str, WorkerEnvironment]:
 
 def configured_worker_environments(runtime_paths: RuntimePaths) -> dict[str, WorkerEnvironment]:
     """Read the primary-only environment catalog without building a Kubernetes client."""
-    if runtime_paths.env_flag("MINDROOM_SANDBOX_RUNNER_MODE"):
+    if runtime_paths.env_flag(SANDBOX_RUNTIME_ENV_BY_KEY["runner_mode"]):
         return {}
     return _worker_environments(runtime_paths.env_value(_WORKER_ENVIRONMENTS_ENV, default=""))
 

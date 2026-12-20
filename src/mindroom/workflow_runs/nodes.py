@@ -893,7 +893,7 @@ def _prepare_shell_worker(
         context.execution_identity,
         runtime_paths,
     )
-    worker_name, profile = validate_named_worker_options(worker, resource_profile, require_name=worker is not None)
+    worker_name, profile = validate_named_worker_options(worker, resource_profile)
     if sandbox_config is not None:
         validate_effective_sandbox(runtime_paths, config, owner_scope, private_names, sandbox_config, arguments)
     if worker_name is None:

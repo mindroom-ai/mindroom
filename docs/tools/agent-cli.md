@@ -164,7 +164,7 @@ Use `workers list-environments` to see the available software aliases and `worke
 Repeat `--input PATH` or `--output PATH` for [explicit workspace files](execution-and-coding.md#named-workers); those files travel separately from stdin, stdout, and stderr.
 
 ```bash
-mindroom-agent workers run NAME [--resource-profile small|standard|large] [--sandbox] [--mount-dir DIR] [--mount-read-only] [--timeout SECONDS] [--tail LINES] -- COMMAND [ARG...]
+mindroom-agent workers run NAME [--resource-profile small|standard|large] [--sandbox] [--mount-dir DIR] [--mount-read-only] [--environment ALIAS] [--input PATH]... [--output PATH]... [--timeout SECONDS] [--tail LINES] -- COMMAND [ARG...]
 ```
 
 The command is everything after `--`. Multiple arguments run as the exact argument list. A single argument runs as an executable unless it contains whitespace or shell syntax, in which case Bash interprets it as a command line.

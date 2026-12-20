@@ -38,7 +38,9 @@ from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.dedicated_threads import WORKER_PROXY_CALL_EXECUTOR
 from mindroom.tool_system.tool_function import OUTPUT_PATH_ARGUMENT, normalize_output_path_argument
 from mindroom.tool_system.worker_routing import (
+    build_agent_toolkit_worker_target,
     named_worker_key,
+    normal_worker_key,
     pinned_worker_state_scope_key,
     resolve_worker_key,
     resolved_worker_key_scope,
@@ -50,6 +52,7 @@ from mindroom.workers.backends.kubernetes_config import (
     configured_named_workers_max,
     configured_sandbox_mount_blocking_runtime_class,
     configured_worker_environments,
+    configured_worker_image,
 )
 from mindroom.workers.models import SCRIPT_RESOURCE_PROFILE_NAMES, WorkerSandboxConfig
 from mindroom.workers.runtime import idle_worker_cleanup_runs, lease_configured_primary_worker_manager
@@ -92,12 +95,14 @@ __all__ = [
     "named_worker_owner",
     "named_workers_refusal",
     "parse_named_worker_sandbox",
+    "require_worker_command_approval",
     "resolve_locked_worker_options",
     "resolve_named_worker_scope",
     "sandbox_mount_relative_path",
     "serialize_sandbox_config",
     "validate_effective_sandbox",
     "validate_named_worker_options",
+    "worker_command_approval_digest",
 ]
 
 logger = get_logger(__name__)
@@ -200,7 +205,6 @@ class _NamedWorker:
     resource_profile: ScriptResourceProfileName | None
     sandbox: WorkerSandboxConfig | None = None
     environment: WorkerEnvironment | None = None
-    name: str = ""
     # What the backend ran the worker as when the last call ran in it, and how often that had started.
     start: tuple[str | None, int] | None = None
 
@@ -266,7 +270,6 @@ class _NamedWorkerFleet:
                 effective_profile,
                 effective_sandbox,
                 call.environment,
-                call.name,
             )
         self.runtime_paths = call.runtime_paths
         return worker
@@ -377,19 +380,80 @@ def named_worker_approval_lock(
     worker: object,
     *,
     auxiliary_scratch: bool,
+    agent_name: str | None = None,
 ) -> tuple[WorkerEnvironment | None, WorkerSandboxConfig | None] | None:
     """Read an admitted worker's effective placement without creating a fleet or granting it access."""
     context = get_tool_runtime_context()
-    owner = _current_named_worker_owner() or (context.turn_id if context is not None else None)
-    if owner is None or not isinstance(worker, str):
+    if context is None or not isinstance(worker, str):
+        return None
+    owner = _current_named_worker_owner() or context.turn_id
+    agent = agent_name or context.agent_name
+    if owner is None or agent not in context.config.agents:
+        return None
+    if agent != context.agent_name:
+        context = replace(context, agent_name=agent, transport_agent_name=context.recipient)
+    target = (
+        build_agent_toolkit_worker_target(
+            "user_agent",
+            agent,
+            is_private=False,
+            execution_identity=context.execution_identity,
+            runtime_paths=context.runtime_paths,
+        )
+        if auxiliary_scratch
+        else context.resolve_worker_target()
+    )
+    key = normal_worker_key(target)
+    if key is None:
         return None
     with _lock:
         fleet = _fleets.get((owner, auxiliary_scratch))
-        if fleet is not None:
-            for admitted in fleet.workers.values():
-                if admitted.name == worker:
-                    return admitted.environment, admitted.sandbox
+        if fleet is not None and (admitted := fleet.workers.get(fleet.worker_key(key, worker))) is not None:
+            return admitted.environment, admitted.sandbox
     return None
+
+
+def worker_command_approval_digest(
+    arguments: Mapping[str, object],
+    runtime_paths: RuntimePaths,
+    environment: WorkerEnvironment | None,
+    sandbox: WorkerSandboxConfig | None,
+) -> str:
+    """Bind the original command and its effective placement before admitting a named worker."""
+    # The slim tool registry does not need the approval journal until it binds an exact call.
+    from mindroom.event_journal.approval_calls import approval_arguments_digest  # noqa: PLC0415
+
+    placement = (
+        "off-cluster-scratch"
+        if scratch_workers_enabled(runtime_paths)
+        else "auxiliary-kubernetes-scratch"
+        if auxiliary_scratch_selected(runtime_paths)
+        else "named-worker"
+    )
+    return approval_arguments_digest(
+        {
+            "arguments": dict(arguments),
+            "environment": environment.alias if environment is not None else None,
+            "image": environment.image if environment is not None else configured_worker_image(runtime_paths),
+            "sandbox": sandbox is not None,
+            "mount_dir": sandbox.mount_dir if sandbox is not None else None,
+            "mount_read_only": sandbox.mount_read_only if sandbox is not None else False,
+        },
+        placement=placement,
+    )
+
+
+def require_worker_command_approval(
+    approved_digest: str,
+    arguments: Mapping[str, object],
+    runtime_paths: RuntimePaths,
+    environment: WorkerEnvironment | None,
+    sandbox: WorkerSandboxConfig | None,
+) -> None:
+    """Compare the approved binding to the effective placement under the fleet's admission lock."""
+    if approved_digest != worker_command_approval_digest(arguments, runtime_paths, environment, sandbox):
+        msg = "The named worker placement changed while approval was pending; retry the request."
+        raise NamedWorkerError(msg)
 
 
 def _agent_limit(agent_name: str | None, config: Config | None) -> int:
@@ -528,12 +592,10 @@ def deserialize_sandbox_config(raw: str | None) -> WorkerSandboxConfig | None:
 def validate_named_worker_options(
     name: object,
     resource_profile: object,
-    *,
-    require_name: bool = True,
 ) -> tuple[str | None, ScriptResourceProfileName | None]:
     """Validate named worker ``name`` and ``resource_profile``, raising ``NamedWorkerError`` on bad values."""
     validated_name: str | None = None
-    if require_name or name is not None:
+    if name is not None:
         if not isinstance(name, str) or _NAME_PATTERN.fullmatch(name) is None:
             msg = "worker must be 1 to 32 lowercase letters, digits, or hyphens, and start with a letter or digit."
             raise NamedWorkerError(msg)
@@ -650,11 +712,13 @@ def named_worker_call(
         error_type=NamedWorkerError,
     )
     sandbox_requested = sandbox is True or mount_dir is not None or mount_read_only is True
-    if name is None and resource_profile is None and not sandbox_requested:
+    if name is None and resource_profile is None and not sandbox_requested and environment is None and not isolated:
         return None
     if name is None:
         msg = (
-            "resource_profile sizes a named worker; set worker too."
+            "Worker environments and explicit files require a worker name."
+            if environment is not None or isolated
+            else "resource_profile sizes a named worker; set worker too."
             if resource_profile is not None and not sandbox_requested
             else "sandbox, mount_dir, and mount_read_only configure a named worker; set worker too."
         )
@@ -662,7 +726,7 @@ def named_worker_call(
     refusal = named_workers_refusal(agent_name, config, runtime_paths, auxiliary_scratch=auxiliary_scratch)
     if refusal is not None:
         raise NamedWorkerError(refusal)
-    validated_name, validated_profile = validate_named_worker_options(name, resource_profile, require_name=True)
+    validated_name, validated_profile = validate_named_worker_options(name, resource_profile)
     assert validated_name is not None
     selected = None
     if environment is not None:

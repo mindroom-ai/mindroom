@@ -22,9 +22,10 @@ from mindroom import agents
 from mindroom.agent_cli.minimal_agent import minimal_turn
 from mindroom.agent_cli.minimal_mode_preflight import minimal_mode_problems
 from mindroom.agent_loop.model_loop import LoopHooks
+from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.approval import manager as approval_manager
 from mindroom.approval import response as approval_response
-from mindroom.approval.tool_approval import evaluate_tool_approval
+from mindroom.approval.tool_approval import BackgroundScriptToolOrigin, evaluate_tool_approval
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.approval import ToolApprovalConfig
@@ -38,14 +39,18 @@ from mindroom.event_journal.approval_calls import tool_job_run_id
 from mindroom.event_journal.approval_cards import ApprovalDecisionMetadata
 from mindroom.llm.messages import Message, system_text
 from mindroom.llm.provider import Capabilities
+from mindroom.llm.tool_search import resolve_call_tool_calls
 from mindroom.message_target import MessageTarget
+from mindroom.orchestration.tool_job_runtime import ToolJobRuntimeCoordinator
 from mindroom.response_turn import AttemptResolved, CompletedAttempt
 from mindroom.terminal.resolution import agent_terminals
+from mindroom.tool_approval_grants import ScheduledCallBinding
 from mindroom.tool_jobs.execution import agent_tool_middleware
 from mindroom.tool_jobs.instances import background_runtime_scope
 from mindroom.tool_jobs.resources import ExecutionResourceReference, current_execution_resources, execution_resources
 from mindroom.tool_jobs.runtime import call_job_id
 from mindroom.tool_system import sandbox_proxy as sandbox_proxy_module
+from mindroom.tool_system.invocation import ToolCallContext, run_tool_call
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.registry import builtin_tool_registry
@@ -1019,15 +1024,24 @@ def _runner_shell(paths: RuntimePaths, *, socket_path: str = "", **kwargs: Any) 
         return get_tool_by_name("shell", paths, tools=builtin_tool_registry(), worker_target=None, **kwargs)
 
 
-def _worker_shell(runtime_paths: RuntimePaths) -> tuple[Toolkit, ResolvedWorkerTarget]:
+def _worker_shell(
+    runtime_paths: RuntimePaths,
+    config: Config = _CONFIG,
+    name: str = "code",
+) -> tuple[Toolkit, ResolvedWorkerTarget]:
     """Build the primary Kubernetes shell toolkit and its ordinary worker target."""
-    target = resolve_worker_target("user_agent", "code", _identity(), private_agent_names=frozenset())
+    target = resolve_worker_target(
+        "user_agent",
+        name,
+        replace(_identity(), agent_name=name),
+        private_agent_names=frozenset(),
+    )
     shell = get_tool_by_name(
         "shell",
         runtime_paths,
         tools=builtin_tool_registry(),
         runs_in_worker=True,
-        runtime_config=_CONFIG,
+        runtime_config=config,
         worker_target=target,
     )
     return shell, target
@@ -1216,6 +1230,122 @@ async def test_worker_job_policy_can_approve_without_a_card(
         assert len(posts) == 1
     finally:
         await runtime.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_worker_job_auto_policy_checks_earlier_detached_approval(
+    runtime_paths: RuntimePaths,
+    backend: _FakeBackend,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The same job call may resume after the image and its approval policy have changed."""
+    shell, _ = _worker_shell(runtime_paths)
+    worker = toolkit_job_tools(shell, authored_name="shell")["run_worker_command"]
+    actor = job_actor(replace(worker, function=replace(worker.function, gate=ToolGate.JOB)), name="code")
+    posts = _route_through(monkeypatch, backend)
+    context = _tool_context(runtime_paths)
+    owner = context.execution_identity
+    assert owner.room_id is not None
+    assert owner.requester_id is not None
+    runtime = await tool_job_runtime(runtime_paths.storage_root)
+    cards = runtime.journal.principal("router@shared")
+    await admit_room_membership(cards, owner.room_id, "join")
+
+    def manager_for(paths: RuntimePaths) -> approval_manager.ApprovalManager:
+        async def send(delivery: MatrixDelivery) -> str:
+            return "$" + delivery.delivery_id + ("-edit" if delivery.edits_event_id is not None else "")
+
+        return approval_manager_for_test(
+            paths,
+            cards=cards,
+            prepare_approval_event=AsyncMock(side_effect=lambda _r, _t, content, _s: content),
+            send_approval_delivery=send,
+            responder_principal_id=lambda _name: cards.principal_id,
+        )
+
+    old_paths = replace(
+        runtime_paths,
+        process_env={**runtime_paths.process_env, "MINDROOM_KUBERNETES_WORKER_IMAGE": "runner:old"},
+    )
+    old_manager, manager = manager_for(old_paths), manager_for(runtime_paths)
+    monkeypatch.setattr(approval_manager, "get_approval_store", lambda: manager)
+    args = {"worker": "box", "args": "true"}
+    run_id = tool_job_run_id(call_job_id(owner, "run", "call"))
+    try:
+        async with asyncio.TaskGroup() as tasks:
+            pending = tasks.create_task(
+                old_manager.request_background_approval(
+                    origin=BackgroundScriptToolOrigin(
+                        run_id,
+                        "call",
+                        owner.requester_id,
+                        "shell",
+                        "run_worker_command",
+                    ),
+                    owner_kind="job",
+                    room_id=owner.room_id,
+                    thread_id=owner.resolved_thread_id,
+                    agent_name="code",
+                    requester_id=owner.requester_id,
+                    approver_user_id=owner.requester_id,
+                    tool_name="run_worker_command",
+                    arguments=args,
+                    timeout_seconds=20,
+                ),
+            )
+            card_id = f"$script-approval:{run_id}:call"
+            await wait_for_pending_card(cards.approvals, room_id=owner.room_id, card_event_id=card_id)
+            await resolve_card_event(
+                cards.approvals,
+                room_id=owner.room_id,
+                card_event_id=card_id,
+                requested_status="approved",
+                reason=None,
+                metadata=ApprovalDecisionMetadata(resolved_by=owner.requester_id, resolved_at="now"),
+            )
+        assert pending.result().status == "approved"
+        with tool_runtime_context(context), background_runtime_scope(runtime_paths, runtime):
+            async with execution_resources(response=True):
+                outcome = await call_job_tool(actor, "run_worker_command", args)
+        assert outcome.is_error
+        assert "Saved approval" in str(outcome.content)
+        assert not posts
+    finally:
+        await old_manager.shutdown()
+        await manager.shutdown()
+        await runtime.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["before_start", "before_dispatch"])
+async def test_retained_named_worker_rechecks_live_route(
+    runtime_paths: RuntimePaths,
+    backend: _FakeBackend,
+    monkeypatch: pytest.MonkeyPatch,
+    phase: str,
+) -> None:
+    """A retained worker shell must still be routed at admission and after provisioning."""
+    worker, _ = _shell(runtime_paths)
+    revoked = _CONFIG.model_copy(
+        update={"agents": {"code": _CONFIG.agents["code"].model_copy(update={"worker_tools": []})}},
+    )
+    live = revoked if phase == "before_start" else _CONFIG
+    posts = _route_through(monkeypatch, backend)
+    ensure = backend.ensure_worker
+
+    def revoke_after_start(*args: Any, **kwargs: Any) -> WorkerHandle:  # noqa: ANN401 - fake backend seam
+        nonlocal live
+        handle = ensure(*args, **kwargs)
+        live = revoked
+        return handle
+
+    monkeypatch.setattr(backend, "ensure_worker", revoke_after_start)
+    with tool_runtime_context(replace(_tool_context(runtime_paths), config_provider=lambda: live)):
+        async with execution_resources(response=True, jobs_enabled=False):
+            with pytest.raises(NamedWorkerError, match="worker-routed shell"):
+                await worker(worker="box", args="true")
+    assert len(backend.specs) == int(phase == "before_dispatch")
+    assert not posts
 
 
 @pytest.mark.asyncio
@@ -2684,7 +2814,7 @@ async def test_shell_and_worker_have_closed_separate_routes(
     assert posts[1][1]["kwargs"] == {"args": "true"}
 
 
-@pytest.mark.parametrize("mode", ["portable", "native", "no-search", "filtered"])
+@pytest.mark.parametrize("mode", ["portable", "native", "no-search", "filtered", "ineligible"])
 def test_eager_shell_only_defers_the_worker_command(runtime_paths: RuntimePaths, mode: str) -> None:
     """Worker discovery appears even when no other toolkit is deferred, without duplicating the ordinary shell."""
     config = Config(
@@ -2693,7 +2823,7 @@ def test_eager_shell_only_defers_the_worker_command(runtime_paths: RuntimePaths,
                 display_name="Code",
                 tools=["shell"],
                 worker_scope="user_agent",
-                named_workers=1,
+                named_workers=0 if mode == "ineligible" else 1,
             ),
         },
     )
@@ -2719,10 +2849,100 @@ def test_eager_shell_only_defers_the_worker_command(runtime_paths: RuntimePaths,
         build.request_template.deferred_tools.names if mode == "portable" else frozenset()
     )
     assert "run_shell_command" in definitions
-    assert ("run_worker_command" in build.spec.functions) == (mode != "filtered")
+    assert ("run_worker_command" in build.spec.functions) == (mode not in {"filtered", "ineligible"})
     assert {"tool_search", "call_tool"}.issubset(definitions) == (mode == "portable")
     assert ("run_worker_command" in definitions) == (mode in {"native", "no-search"})
     assert ("run_worker_command" in build.request_template.deferred_tools.names) == (mode in {"portable", "native"})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("revoke", [False, True])
+async def test_managed_search_authorizes_eager_shell_worker_discovery(
+    runtime_paths: RuntimePaths,
+    backend: _FakeBackend,
+    monkeypatch: pytest.MonkeyPatch,
+    revoke: bool,
+) -> None:
+    """Run both portable discovery and the discovered worker call under the real live authorizer."""
+    config = Config(
+        agents={"code": AgentConfig(display_name="Code", tools=["shell"], worker_scope="user_agent", named_workers=1)},
+    )
+    persist_entity_accounts(config, runtime_paths)
+    live = (
+        config.model_copy(
+            update={
+                "agents": {
+                    "code": AgentConfig(
+                        display_name="Code",
+                        tools=[{"shell": {"exclude_tools": ["run_worker_command"]}}],
+                        worker_scope="user_agent",
+                        named_workers=1,
+                    ),
+                },
+            },
+        )
+        if revoke
+        else config
+    )
+    posts = _route_through(monkeypatch, backend)
+    runtime = await tool_job_runtime(runtime_paths.storage_root)
+    coordinator = ToolJobRuntimeCoordinator(
+        runtime_paths=runtime_paths,
+        config_provider=lambda: live,
+        bot_provider=lambda _name: None,
+        agent_reply_memberships=AgentReplyMembershipIndex(),
+        journal_provider=lambda: runtime.journal,
+    )
+    runtime.authorize_execution = coordinator.publish_authorizer().authorize_execution
+    model = ScriptedModel(
+        [
+            calls(tool_call("tool_search", "find", query="run_worker_command")),
+            calls(
+                tool_call("call_tool", "run", name="run_worker_command", arguments={"worker": "box", "args": "true"}),
+            ),
+            answer("done"),
+        ],
+    )
+    build = agents.create_agent(
+        "code",
+        config,
+        runtime_paths,
+        _identity(),
+        knowledge=None,
+        model=turn_model(config, runtime_paths, "code"),
+        provider=model,
+        plugins=config_plugins(config, runtime_paths),
+    )
+    try:
+        with (
+            tool_runtime_context(_tool_context(runtime_paths, config=config)),
+            background_runtime_scope(runtime_paths, runtime),
+        ):
+            async with execution_resources(response=True):
+                _, record = await run_loop(
+                    build.spec,
+                    [Message(role="user", content="Use a worker.")],
+                    hooks=LoopHooks(
+                        tool_middleware=agent_tool_middleware(build),
+                        rewrite_tool_calls=resolve_call_tool_calls,
+                    ),
+                    request_template=build.request_template,
+                )
+        [discovered, invoked] = record.tools
+        assert discovered.tool_name == "tool_search"
+        assert invoked.tool_name == "run_worker_command"
+        if revoke:
+            assert discovered.is_error
+            assert invoked.is_error
+            assert not posts
+            return
+        assert not discovered.is_error, discovered.result
+        assert "run_worker_command" in str(discovered.result)
+        assert not invoked.is_error, invoked.result
+        assert len(posts) == 1
+    finally:
+        coordinator.release_instance()
+        await runtime.shutdown()
 
 
 @pytest.mark.asyncio
@@ -2776,6 +2996,144 @@ async def test_worker_followup_uses_its_locked_environment_alias(
             else:
                 required, _ = await evaluate_tool_approval(config, paths, "run_worker_command", args, "code", None)
                 assert required
+
+
+@pytest.mark.asyncio
+async def test_same_name_for_two_team_members_keeps_each_worker_approval_placement(
+    runtime_paths: RuntimePaths,
+    backend: _FakeBackend,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Members share their fleet owner but never inherit another member's worker placement."""
+    from mindroom.approval.placement import approval_card_arguments  # noqa: PLC0415
+
+    paths = replace(
+        runtime_paths,
+        process_env={
+            **runtime_paths.process_env,
+            "MINDROOM_KUBERNETES_WORKER_ENVIRONMENTS_JSON": json.dumps(
+                {
+                    alias: {"image": "runner/tools@sha256:" + digit * 64, "description": alias}
+                    for alias, digit in (("one", "a"), ("two", "b"))
+                },
+            ),
+        },
+    )
+    members = {name: _CONFIG.agents["code"].model_copy(update={"display_name": name}) for name in ("code", "helper")}
+    config = Config(
+        agents=members,
+        tool_approval=ToolApprovalConfig.model_validate(
+            {
+                "rules": [
+                    {"match": "run_worker_command", "arguments": {"environment": "two"}, "action": "require_approval"},
+                ],
+            },
+        ),
+    )
+    posts = _route_through(monkeypatch, backend)
+    args = {"worker": "box", "args": "true"}
+    parent = _tool_context(paths, config=config)
+    async with execution_resources(response=True, jobs_enabled=False):
+        for name, alias in (("code", "one"), ("helper", "two")):
+            context = replace(parent, agent_name=name)
+            shell, _ = _worker_shell(paths, config, name)
+            worker = _offered_entrypoint(shell, "run_worker_command")
+            with tool_runtime_context(context):
+                await worker(**args, environment=alias)
+        with tool_runtime_context(parent):
+            preview, digest = approval_card_arguments("run_worker_command", args, paths, agent_name="helper")
+            assert preview.get("environment") == "two"
+            required, _ = await evaluate_tool_approval(config, paths, "run_worker_command", args, "helper", None)
+            assert required
+        with tool_runtime_context(replace(parent, agent_name="helper")):
+            result = await run_tool_call(
+                toolkit_job_tools(shell, authored_name="shell")["run_worker_command"].function,
+                args,
+                ToolCallContext(
+                    run_id="one-reply",
+                    session_id="session-1",
+                    user_id=parent.requester_id,
+                    human_approved=True,
+                    approved_worker_digest=digest,
+                ),
+                middleware=(),
+            )
+            assert result.succeeded, result.failure_text
+    assert posts[0][1]["worker_key"] != posts[1][1]["worker_key"]
+    assert posts[1][1]["worker_key"] == posts[2][1]["worker_key"]
+
+
+@pytest.mark.asyncio
+async def test_scheduled_worker_card_does_not_inherit_the_scheduling_reply_worker(
+    runtime_paths: RuntimePaths,
+    backend: _FakeBackend,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An omitted selector on a scheduled call belongs to the fresh reply where it will run."""
+    paths = replace(
+        runtime_paths,
+        process_env={
+            **runtime_paths.process_env,
+            "MINDROOM_KUBERNETES_WORKER_ENVIRONMENTS_JSON": json.dumps(
+                {
+                    "tools": {"image": "runner/tools@sha256:" + "a" * 64, "description": "Extra tools"},
+                },
+            ),
+        },
+    )
+    worker, _ = _shell(paths)
+    _route_through(monkeypatch, backend)
+    runtime = await tool_job_runtime(paths.storage_root)
+    cards = runtime.journal.principal("router@shared")
+    context = _tool_context(paths)
+    owner = context.execution_identity
+    assert owner.room_id is not None
+    assert owner.resolved_thread_id is not None
+    assert owner.requester_id is not None
+    await admit_room_membership(cards, owner.room_id, "join")
+
+    async def send(delivery: MatrixDelivery) -> str:
+        return "$" + delivery.delivery_id
+
+    manager = approval_manager_for_test(
+        paths,
+        cards=cards,
+        prepare_approval_event=AsyncMock(side_effect=lambda _r, _t, content, _s: content),
+        send_approval_delivery=send,
+        responder_principal_id=lambda _name: cards.principal_id,
+    )
+    args = {"worker": "box", "args": "true"}
+    binding = ScheduledCallBinding(
+        task_id="task",
+        room_id=owner.room_id,
+        thread_id=owner.resolved_thread_id,
+        requester_id=owner.requester_id,
+        agent_name=owner.agent_name,
+        toolkit_name="shell",
+        tool_name="run_worker_command",
+        arguments_json=json.dumps(args),
+        workflow_digest="a" * 64,
+        execute_at_ns=time.time_ns() + 60_000_000_000,
+    )
+    try:
+        with tool_runtime_context(context):
+            async with execution_resources(response=True, jobs_enabled=False):
+                await worker(**args, environment="tools")
+                assert await manager.request_scheduled_call_approval(
+                    binding,
+                    approver_user_id=owner.requester_id,
+                    scheduled_for_text="soon",
+                    any_arguments_offered=False,
+                )
+        card = await wait_for_pending_card(
+            cards.approvals,
+            room_id=owner.room_id,
+            card_event_id="$scheduled-approval:task",
+        )
+        assert (await card_content(cards, card))["arguments"] == args
+    finally:
+        await manager.shutdown()
+        await runtime.shutdown()
 
 
 @pytest.mark.asyncio

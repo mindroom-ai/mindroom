@@ -276,7 +276,8 @@ workers:
 
 #### Worker settings
 
-`MINDROOM_KUBERNETES_WORKER_ENVIRONMENTS_JSON` is a primary-only JSON object, empty by default, mapping lowercase aliases to `{"image": "repository@sha256:…", "description": "Public software description"}`.
+`MINDROOM_KUBERNETES_WORKER_ENVIRONMENTS_JSON` is a primary-only JSON object, empty by default, mapping aliases to `{"image": "repository@sha256:…", "description": "Public software description"}`.
+An alias must match `[a-z][a-z0-9-]{0,31}`: a lowercase letter followed by up to 31 lowercase letters, digits, or hyphens.
 Use an image that runs the deployment's compatible MindRoom runner, pinned by digest, with the extra software already installed.
 A selected image runs only in empty isolated named workers, without the agent's workspace mounts or credentials.
 Default workers and named workers without a selected environment use the normal worker image.
@@ -449,12 +450,14 @@ Writes to these tmpfs volumes count against the writing container's memory limit
 Size the worker's memory profile for the command and its files together.
 The pod retains its separate `ephemeral-storage` request and limit of `2Gi` by default, or the explicit `MINDROOM_KUBERNETES_WORKER_TMP_SIZE_LIMIT` if set.
 See [Named workers](../tools/execution-and-coding.md#named-workers) and [Dedicated workers](../tools/agent-orchestration.md#dedicated-workers) for placement at the call site.
-Scratch includes no files from the primary and its files are lost when the pod is removed.
+Scratch starts without files from the primary, except for files explicitly staged with `inputs`.
+Files left in scratch are lost when the pod is removed; use `outputs` to bring back the files you need.
 Scratch workers expose opaque IDs and status in Kubernetes; use pod status and probes for availability and the authorized response or primary logs for detailed failures.
 The runner sends command output back to the primary, not to container logs.
 These defaults do not hide activity from privileged cluster observers, restrict what programs can transmit, or promise zero retention; they do not change what MindRoom normally stores on the primary or in Matrix.
 
-**Approve once** applies to the exact call shown, but a [timed grant](../tool-approval.md#auto-approval-for-a-few-minutes) covers the operation across eligible local and remote calls, not just the placement shown on the card.
+Explicit worker commands that need approval can only be approved for the exact call shown.
+For eligible subagent calls, a [timed grant](../tool-approval.md#auto-approval-for-a-few-minutes) covers the operation across eligible local and remote calls, not just the placement shown on the card.
 
 #### Explicit scratch shells beside a Docker primary
 

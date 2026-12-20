@@ -117,6 +117,7 @@ def locally_allowed(
         depth=depth,
         room_tools=turn_keeps_room_tools(owner),
         portable_search=True,
+        runtime_paths=runtime_paths,
     )
     entry = next(
         (

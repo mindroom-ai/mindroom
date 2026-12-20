@@ -726,6 +726,7 @@ visibility = [
     "mindroom.tool_jobs.publication",
     "mindroom.workflow_runs.agent_nodes",
     "mindroom.tool_jobs.detached",
+    "mindroom.workers.named",
 ]
 
 [[modules]]
@@ -10913,7 +10914,6 @@ depends_on = ["mindroom.tool_system.declarations", "mindroom.logging_config"]
 [[modules]]
 path = "mindroom.tool_system.worker_media"
 depends_on = [
-    "mindroom.inline_byte_limits",
     "mindroom.llm",
     "mindroom.tool_system.media_transport",
     "mindroom.tool_system.tool_function",
@@ -11379,7 +11379,6 @@ depends_on = [
 [[modules]]
 path = "mindroom.tool_system.sandbox_proxy"
 depends_on = [
-    "mindroom.approval.placement",
     "mindroom.workers.command_files",
     "mindroom.ai_policy",
     "mindroom.egress_broker.env",
@@ -11531,6 +11530,7 @@ depends_on = []
 [[modules]]
 path = "mindroom.tool_system.agent_tools"
 depends_on = [
+    "mindroom.workers.named",
     "mindroom.ai_policy",
     "mindroom.tool_system.declarations",
     "mindroom.runtime_env_policy",
@@ -22755,6 +22755,7 @@ depends_on = ["mindroom.tls_trust"]
 [[modules]]
 path = "mindroom.workers.named"
 depends_on = [
+    "mindroom.event_journal",
     "mindroom.background_tasks",
     "mindroom.config.resolution",
     "mindroom.logging_config",

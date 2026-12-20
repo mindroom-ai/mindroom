@@ -21,7 +21,6 @@ from typing import TYPE_CHECKING, Any, cast
 import httpx
 
 from mindroom.ai_policy import narrowed_ai_policy
-from mindroom.approval.placement import require_worker_command_approval
 from mindroom.browser.call_limit import browser_request_budget_seconds
 from mindroom.config.worker_backend import (
     WorkerBackendError,
@@ -112,6 +111,7 @@ from mindroom.workers.named import (
     ensure_named_worker,
     named_shell_refusal,
     named_worker_call,
+    require_worker_command_approval,
     sandbox_mount_relative_path,
 )
 from mindroom.workers.placements import (
@@ -1123,7 +1123,14 @@ def _call_proxy_sync(  # noqa: C901, PLR0912, PLR0915 - one worker lease owns ex
     proxy_config = sandbox_proxy_config(runtime_paths)
     if auxiliary_scratch:
         proxy_config = replace(proxy_config, proxy_url=None, proxy_token=None)
-    authorize_named_shell = functools.partial(_check_live_named_shell, stand_ins, auxiliary_scratch=auxiliary_scratch)
+    authorize_named_shell = functools.partial(
+        _check_live_named_shell,
+        stand_ins,
+        auxiliary_scratch=auxiliary_scratch,
+        require_grant=files is not None,
+    )
+    if named is not None and files is None:
+        authorize_named_shell()
     transfer, deliver = (
         _prepare_command_files(
             files,
@@ -1173,7 +1180,7 @@ def _call_proxy_sync(  # noqa: C901, PLR0912, PLR0915 - one worker lease owns ex
         finally:
             if started_at is not None and (wait_ms := round((monotonic() - started_at) * 1000)) >= 1000:
                 report_tool_metadata(worker_wait_ms=wait_ms)
-        if auxiliary_scratch or transfer is not None:
+        if named is not None:
             authorize_named_shell()
         if transfer is not None:
             assert admitted_sandbox == WorkerSandboxConfig()
@@ -1350,8 +1357,8 @@ def _dispatch_named_shell_sync(
     )
 
 
-def _check_live_named_shell(stand_ins: WorkerStandIns, *, auxiliary_scratch: bool) -> None:
-    """Recheck named-worker eligibility and exact authority before transferring bytes or using auxiliary scratch."""
+def _check_live_named_shell(stand_ins: WorkerStandIns, *, auxiliary_scratch: bool, require_grant: bool) -> None:
+    """Recheck the live route; file transfers and auxiliary scratch also require an exact live grant."""
     if auxiliary_scratch:
         context, config = _live_auxiliary_shell_reply(stand_ins)
         agent_name = context.agent_name
@@ -1369,7 +1376,8 @@ def _check_live_named_shell(stand_ins: WorkerStandIns, *, auxiliary_scratch: boo
     )
     if refusal := named_shell_refusal(agent_name, config, paths, routed=routed):
         raise NamedWorkerError(refusal)
-    _check_named_shell_authority()
+    if auxiliary_scratch or require_grant:
+        _check_named_shell_authority()
 
 
 def _live_auxiliary_shell_reply(stand_ins: WorkerStandIns) -> tuple[ToolRuntimeContext, Config]:

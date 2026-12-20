@@ -482,7 +482,7 @@ async def evaluate_tool_approval(
         config.tool_approval.timeout_days * 86400 if default_timeout_seconds is None else default_timeout_seconds
     )
     if not arguments_projected:
-        arguments = approval_arguments(tool_name, arguments, runtime_paths)
+        arguments = approval_arguments(tool_name, arguments, runtime_paths, agent_name=agent_name)
     requires_approval, timeout_seconds = await _evaluate_rules(
         config,
         runtime_paths,
