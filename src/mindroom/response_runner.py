@@ -1788,7 +1788,7 @@ class ResponseRunner:
         request: ResponseRequest,
         *,
         response_kind: str,
-        coroutine: Coroutine[Any, Any, T | _TerminalClaimedSource],
+        coroutine: Coroutine[Any, Any, T | _TerminalClaimedSource | Suppressed],
     ) -> T | Owned:
         """Run post-placeholder turn preparation inside a span-registered task; settle cleanly on span cancel."""
         result = await self.locked.run_stoppable(request, coroutine, delivery_started=False)
@@ -1799,6 +1799,14 @@ class ResponseRunner:
                     handle,
                     terminal_source_decision(source_deleted=result.source_deleted),
                 )
+            return Owned()
+        if isinstance(result, Suppressed):
+            await self._end_unanswered(
+                request,
+                FinalDeliveryOutcome(ending=result),
+                response_kind=response_kind,
+                post_response_outcome=ResponseOutcome(),
+            )
             return Owned()
         if isinstance(result, FinalDeliveryOutcome):
             await self._finalize_unanswered(request, result, response_kind=response_kind)
@@ -2166,7 +2174,7 @@ class ResponseRunner:
         )
         self.locked.start_stop_button(request, new_placeholder_event_id or existing_event_id(request))
 
-        async def prepare_turn() -> _LockedTurn | _AuthoredFixed | SourceFate | _TerminalClaimedSource:
+        async def prepare_turn() -> _LockedTurn | _AuthoredFixed | SourceFate | _TerminalClaimedSource | Suppressed:
             try:
                 prepared = await self._prepare_claimed_request(
                     request,
@@ -3112,7 +3120,7 @@ class ResponseRunner:
         history_scope: HistoryScope,
         execution_identity: ToolExecutionIdentity,
         participation: ParticipationGate | None,
-    ) -> _LockedTurn | _AuthoredFixed:
+    ) -> _LockedTurn | _AuthoredFixed | Suppressed:
         """Prepare an admitted agent turn: its model, runtime, effects, and the stream that runs it."""
         config = self.deps.runtime.config
         kickoff = await contact_kickoff_item(config, self.deps.runtime_paths, request.response_envelope)
@@ -3144,8 +3152,18 @@ class ResponseRunner:
             self.deps.runtime.orchestrator.workflow_engine.store if replay and not request.requires_model_loop else None
         )
         saved = await asyncio.to_thread(store.run_at_origin, origin) if store is not None else None
-        resolve = partial(resolve_turn_plan, participation=participation, replay=replay)
-        plan = None if saved else await resolve(self.deps.tool_runtime, request, runtime_model, execution_identity)
+        plan = (
+            None
+            if saved
+            else await resolve_turn_plan(
+                self.deps.tool_runtime,
+                request,
+                runtime_model,
+                execution_identity,
+                participation=participation,
+                replay=replay,
+            )
+        )
         selection = None if request.requires_model_loop else saved or (plan.workflow if plan else None)
         planned_model = plan.model_name if plan else None
         admission = None
@@ -3172,6 +3190,9 @@ class ResponseRunner:
                 participation=participation,
                 span_id=handle.span_id,
             )
+            # A declined callback or unavailable proof may have outlasted the requester's ordinary grant.
+            if not await self.locked.request_remains_authorized(request):
+                return Suppressed(Suppression.AUTHORIZATION_REVOKED)
             if admission is not None and admission.reply is not None:
                 return _AuthoredFixed(request, FixedReply(admission.reply.text), admission.turn)
         _queue_ordinary_prompt_title(source_request)

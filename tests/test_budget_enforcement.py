@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from contextlib import contextmanager
 from dataclasses import replace
@@ -32,8 +33,8 @@ from mindroom.llm.errors import QUOTA_EXHAUSTED, CodexIncludedUsageExhausted, Pr
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest, complete
 from mindroom.memory.functions import MemoryPromptParts
-from mindroom.plugin_api import EVENT_MESSAGE_AFTER_RESPONSE, EVENT_TURN_AUTHORED, hook
-from mindroom.post_response_effects import PostResponseEffectsDeps
+from mindroom.plugin_api import EVENT_MESSAGE_AFTER_RESPONSE, EVENT_MESSAGE_CANCELLED, EVENT_TURN_AUTHORED, hook
+from mindroom.post_response_effects import PostResponseEffectsDeps, ResponseOutcome
 from mindroom.providers import registry as provider_registry
 from mindroom.providers.identity import model_identity
 from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
@@ -55,7 +56,7 @@ from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.support.turn_deps import unwrap_extracted_collaborator
 from tests.support.turn_mocks import completed_ai_response_mock, install_model_providers, patch_response_runner_module
 from tests.teams.squad import built_team, team_spec
-from tests.test_authored_turn import _human_request, _live_request
+from tests.test_authored_turn import _authored_bot, _human_request, _live_request
 from tests.test_delegate_tools import _delegate_runtime_context, _make_config, _runtime_paths
 
 if TYPE_CHECKING:
@@ -63,7 +64,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.constants import RuntimePaths
-    from mindroom.plugin_api import AfterResponseContext, AuthoredTurnContext
+    from mindroom.plugin_api import AfterResponseContext, AuthoredTurnContext, CancelledResponseContext
     from mindroom.response_runner import ResponseRunner
     from mindroom.teams.members import BuiltTeam
 
@@ -123,7 +124,7 @@ async def test_a_completed_reply_adds_its_cost_for_its_requester(
     monkeypatch: pytest.MonkeyPatch,
     streaming: bool,
 ) -> None:
-    bot = _bot(tmp_path)
+    bot = _authored_bot(tmp_path)
     coordinator = unwrap_extracted_collaborator(bot._response_runner)
     config = coordinator.deps.runtime.config
     _budget(config, monthly_limit_usd=0.01)
@@ -180,6 +181,68 @@ def _budgets_with_spend(
     set_month_spend(monitor, {_ALICE: spend_usd})
     monkeypatch.setattr(coordinator.deps.runtime.orchestrator, "_budgets", monitor)
     return monitor
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owed_first", [False, True], ids=["ordinary", "owed"])
+async def test_lifecycle_charges_once_across_cancelled_hook_refinalization(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    owed_first: bool,
+) -> None:
+    """A cancelled observer really propagates and finalization retries before any answer is visible."""
+    bot = _bot(tmp_path)
+    coordinator = unwrap_extracted_collaborator(bot._response_runner)
+    monitor = _budgets_with_spend(coordinator, monkeypatch, 23.0)
+    request = _plain_request(_target())
+    lifecycle = coordinator.locked.build_lifecycle(request, response_kind="ai")
+    observing = asyncio.Event()
+    failures: list[tuple[str | None, float]] = []
+
+    @hook(EVENT_MESSAGE_CANCELLED)
+    async def cancelled(ctx: CancelledResponseContext) -> None:
+        assert ctx.info.visible_response_event_id is None
+        failures.append((ctx.info.failure_reason, monitor._spend_usd(_ALICE)))
+        if len(failures) == 1:
+            observing.set()
+            await asyncio.Future()
+
+    bot.orchestrator.hook_registry_state.registry = HookRegistry.from_plugins([_hook_plugin("test", [cancelled])])
+    priced = FinalDeliveryOutcome(
+        ending=Failed(FailureCause.DELIVERY_FAILED),
+        extra_content={AI_RUN_METADATA_KEY: {"run_id": "run-1", "cost": {"usd": "0.25"}}},
+    )
+
+    def deps() -> PostResponseEffectsDeps:
+        return PostResponseEffectsDeps(
+            logger=coordinator.deps.logger,
+            record_response_cost=coordinator.locked.response_cost_recorder(_ALICE, request.requested_at),
+        )
+
+    if owed_first:
+        await lifecycle.finalize(
+            replace(priced, ending=Owed()),
+            build_post_response_outcome=lambda _: ResponseOutcome(),
+            post_response_deps=deps,
+        )
+        assert monitor._spend_usd(_ALICE) == 23.25
+    async with asyncio.timeout(10), asyncio.TaskGroup() as tasks:
+        settling = tasks.create_task(
+            coordinator.locked._finalize_locked_outcome(
+                lifecycle,
+                priced,
+                post_response_outcome=ResponseOutcome(),
+                post_response_deps=deps,
+            ),
+        )
+        await observing.wait()
+        settling.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await settling
+    assert [reason for reason, _ in failures] == ["delivery_failed", "interrupted"]
+    assert [spend for _, spend in failures] == [23.25, 23.25]
+    assert monitor._spend_usd(_ALICE) == 23.25
 
 
 @pytest.mark.parametrize(

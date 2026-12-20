@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import replace
 from typing import TYPE_CHECKING
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import nio
@@ -21,29 +22,221 @@ from mindroom.event_journal.models import (
     IngestionRecordAdmission,
     IngestionRecordDisposition,
 )
+from mindroom.hooks import authored as authored_hooks
 from mindroom.hooks.registry import HookRegistry
 from mindroom.matrix.client_visible_messages import RawRoomEventResponse
 from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
-from mindroom.plugin_api import EVENT_TURN_AUTHORED, AuthoredReply, hook
+from mindroom.matrix.room_membership import capture_room_dispatch_evidence, observe_sync_room_changes
+from mindroom.matrix_content_keys import STREAM_STATUS_KEY, STREAM_STATUS_PENDING
+from mindroom.plugin_api import (
+    EVENT_MESSAGE_AFTER_RESPONSE,
+    EVENT_TURN_AUTHORED,
+    EVENT_TURN_RESOLVE_PLAN,
+    AuthoredReply,
+    hook,
+)
+from mindroom.reply_scope import current_span
+from mindroom.response_sources import Owned
+from tests.access_schema_support import (
+    OBSERVER_USER_ID,
+    joined_members_response,
+    member_event,
+    membership_index,
+    refresh_memberships,
+    with_responder_access,
+)
 from tests.bot_helpers import _hook_plugin, unique_room_send_responses
 from tests.fakes.scripted_model import ScriptedModel, answer
 from tests.response_runner_helpers import _bot, _config, _noop_typing
-from tests.runtime_fixture_helpers import runtime_paths_for
+from tests.runtime_fixture_helpers import make_matrix_client_mock, runtime_paths_for
 from tests.support.turn_deps import unwrap_extracted_collaborator
 from tests.support.turn_inputs import drain_coalescing
 from tests.support.turn_mocks import install_model_providers, patch_response_runner_module
-from tests.test_authored_turn import _human_event, _human_request, _live_request
+from tests.test_authored_turn import _authored_bot, _human_event, _human_request, _live_request
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from mindroom.plugin_api import AuthoredTurnContext
+    from mindroom.bot import AgentBot
+    from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
+    from mindroom.plugin_api import AfterResponseContext, AuthoredTurn, AuthoredTurnContext, TurnPlanContext
+    from mindroom.reply_scope import SpanHandle
+    from mindroom.reply_turn.locked_turn import LockedTurns
+
+
+async def _publish_reply_room_grant(bot: AgentBot, room_id: str, grant_room: str) -> None:
+    if grant_room == "current":
+        observer = make_matrix_client_mock()
+        observer.joined_rooms.return_value = nio.JoinedRoomsResponse(rooms=[room_id])
+        observer.joined_members.return_value = joined_members_response(room_id, "@user:localhost")
+        await refresh_memberships(bot.orchestrator.agent_reply_memberships, bot.config, bot.runtime_paths, observer)
+    elif grant_room == "cross":
+        bot.orchestrator.agent_reply_memberships = await membership_index(bot.config, {"grant": {"@user:localhost"}})
+        # Process parsed evidence on the control account without publishing a new grant snapshot yet.
+        grant_room_id = "!grant:example.com"
+        observer = make_matrix_client_mock(user_id=OBSERVER_USER_ID)
+        observer.rooms = {grant_room_id: nio.MatrixRoom(grant_room_id, OBSERVER_USER_ID)}
+        observed = capture_room_dispatch_evidence(observer, grant_room_id)
+        assert observed is not None
+        assert observed()
+        observe_sync_room_changes(
+            observer,
+            grant_room_id,
+            state=[member_event("@user:localhost", "leave", previous="join")],
+            timeline=[],
+        )
+        assert not observed()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
+@pytest.mark.parametrize(
+    ("room_grant", "grant"),
+    [
+        ("current", "none"),
+        ("cross", "none"),
+        ("none", "users"),
+        ("none", "admin"),
+        ("current", "users"),
+        ("cross", "users"),
+        ("current", "revoked_during_planning"),
+    ],
+)
+async def test_only_explicit_reply_access_offers_an_authored_turn(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    room_grant: str,
+    grant: str,
+) -> None:
+    """Membership alone still gets an ordinary answer, without even running the optional source proof."""
+    bot = _bot(tmp_path)
+    request, _ = _human_request(bot)
+    unique_room_send_responses(bot.client)
+    with_responder_access(
+        bot.config,
+        bot.agent_name,
+        current_room_members=room_grant == "current",
+        members_of_rooms=["grant"] if room_grant == "cross" else [],
+        users=["@us*:localhost"] if grant in {"users", "revoked_during_planning"} else [],
+    )
+    if grant == "admin":
+        bot.config.administrators = ["@user:localhost"]
+    await _publish_reply_room_grant(bot, request.room_id, room_grant)
+
+    runner = unwrap_extracted_collaborator(bot._response_runner)
+    assert await runner.locked.request_remains_authorized(request)
+    read = AsyncMock(wraps=authored_hooks._read_unedited_source)
+    monkeypatch.setattr(authored_hooks, "_read_unedited_source", read)
+    model = ScriptedModel([answer("Ordinary answer")])
+    install_model_providers(monkeypatch, {"default": model})
+    offered: list[AuthoredTurn] = []
+    answers: list[tuple[str, AuthoredTurn | None]] = []
+
+    @hook(EVENT_TURN_AUTHORED)
+    async def authored(ctx: AuthoredTurnContext) -> None:
+        offered.append(ctx.turn)
+
+    @hook(EVENT_MESSAGE_AFTER_RESPONSE)
+    async def after(ctx: AfterResponseContext) -> None:
+        answers.append((ctx.result.response_text, ctx.authored_turn))
+
+    @hook(EVENT_TURN_RESOLVE_PLAN)
+    async def revoke(_ctx: TurnPlanContext) -> None:
+        span = current_span()
+        assert span is not None
+        assert span.reply_model is None  # The early registry admitted the offer.
+        live = bot.config.model_copy(deep=True)
+        with_responder_access(live, bot.agent_name, current_room_members=True)
+        bot.orchestrator.config = live
+
+    hooks = [authored, after, revoke] if grant == "revoked_during_planning" else [authored, after]
+    bot.orchestrator.hook_registry_state.registry = HookRegistry.from_plugins([_hook_plugin("aid", hooks)])
+    with (
+        _live_request(request),
+        patch_response_runner_module(typing_indicator=_noop_typing, should_use_streaming=AsyncMock(return_value=False)),
+    ):
+        assert isinstance(await runner.generate_response(request), Owned)
+    assert len(model.requests) == 1
+    if grant in {"users", "admin"}:
+        [turn] = offered
+        assert answers == [("Ordinary answer", turn)]
+    else:
+        assert offered == []
+        read.assert_not_awaited()
+        assert answers == [("Ordinary answer", None)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
+@pytest.mark.parametrize("stage", ["declined", "unavailable", "fixed"])
+async def test_revoked_reply_access_after_authored_attempt_never_reaches_title_or_model(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stage: str,
+) -> None:
+    """A claimed reply settles quietly when its grant is revoked with the offer still in flight."""
+    bot = _bot(tmp_path)
+    assert bot.client is not None
+    unique_room_send_responses(bot.client)
+    with_responder_access(bot.config, bot.agent_name, users=["@user:localhost"])
+    request, _ = _human_request(bot)
+    title = Mock()
+    request = replace(request, queue_prompt_title=title)
+    runner = unwrap_extracted_collaborator(bot._response_runner)
+    model = ScriptedModel([answer("Ordinary answer")])
+    install_model_providers(monkeypatch, {"default": model})
+    entered, release = asyncio.Event(), asyncio.Event()
+    handles: list[SpanHandle] = []
+    offered: list[str] = []
+
+    async def hold() -> None:
+        handle = current_span()
+        assert handle is not None
+        handles.append(handle)
+        entered.set()
+        await release.wait()
+
+    async def unavailable(_locked: LockedTurns, _room_id: str, _event_id: str) -> ResolvedVisibleMessage | None:
+        await hold()
+        raise OSError
+
+    @hook(EVENT_TURN_AUTHORED)
+    async def authored(ctx: AuthoredTurnContext) -> AuthoredReply | None:
+        offered.append(ctx.turn.turn_id)
+        await hold()
+        return AuthoredReply("Public reply") if stage == "fixed" else None
+
+    if stage == "unavailable":
+        monkeypatch.setattr(authored_hooks, "_read_unedited_source", unavailable)
+    bot.orchestrator.hook_registry_state.registry = HookRegistry.from_plugins([_hook_plugin("aid", [authored])])
+    with (
+        _live_request(request),
+        patch_response_runner_module(typing_indicator=_noop_typing, should_use_streaming=AsyncMock(return_value=False)),
+    ):
+        async with asyncio.timeout(10), asyncio.TaskGroup() as tasks:
+            turn = tasks.create_task(runner.generate_response(request))
+            await entered.wait()
+            live = bot.config.model_copy(deep=True)
+            with_responder_access(live, bot.agent_name)
+            bot.orchestrator.config = live
+            release.set()
+
+    assert isinstance(turn.result(), Owned)
+    assert offered == ([] if stage == "unavailable" else [request.turn_id])
+    title.assert_not_called()
+    assert not model.requests
+    [handle] = handles
+    assert handle.exited
+    assert [call.kwargs["content"].get(STREAM_STATUS_KEY) for call in bot.client.room_send.await_args_list] == [
+        STREAM_STATUS_PENDING,
+    ]
+    assert [call.args[1] for call in bot.client.room_redact.await_args_list] == ["$sent1"]
 
 
 @pytest.mark.asyncio
 async def test_journal_offers_only_the_first_live_admission(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Dispatch a live event, its redelivery, and pending journal work without a live admission."""
-    bot = _bot(tmp_path)
+    bot = _authored_bot(tmp_path)
     assert bot.client is not None
     unique_room_send_responses(bot.client)
     room = nio.MatrixRoom("!room:localhost", bot.matrix_id.full_id)
@@ -167,7 +360,7 @@ async def test_rich_authority_matches_the_original_plain_command(
     offers: bool,
 ) -> None:
     """The stock leading pill has a structured responder ID; other links and hidden text are not authority."""
-    bot = _bot(tmp_path)
+    bot = _authored_bot(tmp_path)
     assert bot.client is not None
     unique_room_send_responses(bot.client)
     runner = unwrap_extracted_collaborator(bot._response_runner)
@@ -218,7 +411,7 @@ async def test_authored_turn_uses_only_verified_structured_mentions(
     expected: tuple[str, ...] | None,
 ) -> None:
     """The exact structured IDs are distinct from the turn's display prefix and responder."""
-    bot = _bot(tmp_path)
+    bot = _authored_bot(tmp_path)
     unique_room_send_responses(bot.client)
     runner = unwrap_extracted_collaborator(bot._response_runner)
     content = {} if mentions is None else {"m.mentions": mentions}
@@ -241,7 +434,7 @@ async def test_authored_turn_uses_only_verified_structured_mentions(
 @pytest.mark.parametrize("rich", [False, True])
 async def test_authored_turn_rechecks_structured_mentions_and_rich_authority(tmp_path: Path, *, rich: bool) -> None:
     """Changing only the structured mentions or rich body invalidates the source on recheck."""
-    bot = _bot(tmp_path)
+    bot = _authored_bot(tmp_path)
     assert bot.client is not None
     client = bot.client
     unique_room_send_responses(client)
@@ -280,7 +473,7 @@ async def test_authored_turn_never_runs_after_cold_cache_judging(
     explicit_model: bool,
 ) -> None:
     """A known model can settle a fixed answer, but a model-assisted route never offers the hook."""
-    bot = _bot(tmp_path)
+    bot = _authored_bot(tmp_path)
     runner = unwrap_extracted_collaborator(bot._response_runner)
     unique_room_send_responses(bot.client)
     request, _ = _human_request(bot, thread_id="$event")

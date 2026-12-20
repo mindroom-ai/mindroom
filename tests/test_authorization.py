@@ -18,6 +18,7 @@ from mindroom.authorization import (
     is_sender_allowed_for_responder,
     responder_candidate_entities_from_cached_room,
     responder_candidate_entities_with_membership_refresh,
+    sender_has_explicit_reply_access,
 )
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.main import Config
@@ -65,6 +66,7 @@ def test_explicit_user_and_alias_can_use_responder(tmp_path: Path) -> None:
 
     assert _allowed("@owner:example.com", config, memberships)
     assert _allowed("@bridge-owner:example.com", config, memberships)
+    assert sender_has_explicit_reply_access("@bridge-owner:example.com", "talent", config, runtime_paths_for(config))
     assert not _allowed("@outsider:example.com", config, memberships)
 
 
@@ -201,6 +203,7 @@ async def test_other_agent_account_needs_access_while_own_account_is_admitted(tm
 
     config.agents["talent"].access = ResponderAccessConfig(members_of_rooms=[])
     assert _allowed(ids["talent"].full_id, config, memberships)
+    assert not sender_has_explicit_reply_access(ids["talent"].full_id, "talent", config, runtime_paths_for(config))
     assert not _allowed(scout_id, config, memberships)
 
     config.agents["talent"].access = ResponderAccessConfig(members_of_rooms=[], users=[scout_id])

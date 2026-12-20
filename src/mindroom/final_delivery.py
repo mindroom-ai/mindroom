@@ -60,6 +60,8 @@ class Suppression(StrEnum):
     PARTICIPATION_DECLINED = "participation_declined"
     # Fires no hook: the turn could not decide whether to take part, so it stays quiet and fails.
     PARTICIPATION_FAILED = "participation_failed"
+    # Fires no hook: the source no longer has reply access.
+    AUTHORIZATION_REVOKED = "authorization_revoked"
     HOOK = "suppressed_by_hook"
     SILENT_NO_REPORT = "silent_no_report"
     EMPTY_PROMPT = "empty_prompt"
@@ -153,7 +155,11 @@ def hook_failure_reason(ending: TurnEnding) -> str | None:
     match ending:
         case Cancelled(source=source):
             return cancel_failure_reason(source)
-        case Suppressed(reason=Suppression.PARTICIPATION_DECLINED | Suppression.PARTICIPATION_FAILED):
+        case Suppressed(
+            reason=Suppression.PARTICIPATION_DECLINED
+            | Suppression.PARTICIPATION_FAILED
+            | Suppression.AUTHORIZATION_REVOKED,
+        ):
             return None
         case Suppressed(reason=reason):
             return reason.value

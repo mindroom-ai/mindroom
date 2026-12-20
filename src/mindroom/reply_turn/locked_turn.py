@@ -403,25 +403,19 @@ class LockedTurns:
         request: ResponseRequest,
         *,
         reply_entity_names: tuple[str, ...] = (),
-        membership_checks: list[Callable[[], bool]] | None = None,
     ) -> bool:
         """Recheck one requester after serialized lifecycle admission."""
         requester_id = request.response_envelope.requester_id
-        runtime = self.deps.runtime
-        config, index = runtime.config, runtime.agent_reply_memberships
-        checks: list[Callable[[], bool]] | None = [] if membership_checks is not None else None
+        config = self.deps.runtime.config
         if requester_remains_authorized(
             requester_id,
             request.room_id,
             owner_entity_name=self.deps.agent_name,
             config=config,
             runtime_paths=self.deps.runtime_paths,
-            membership_index=index,
+            membership_index=self.deps.runtime.agent_reply_memberships,
             reply_entity_names=reply_entity_names,
-            membership_checks=checks,
         ):
-            if membership_checks is not None and checks:
-                membership_checks.extend((lambda: runtime.agent_reply_memberships is index, *checks))
             return True
         self.deps.logger.info(
             "response_suppressed_after_authorization_revocation",

@@ -157,40 +157,20 @@ class AgentReplyMembershipIndex:
         joined_rooms: Sequence[str],
         config: Config,
         runtime_paths: RuntimePaths,
-        *,
-        current_room_id: str | None = None,
-        membership_checks: list[Callable[[], bool]] | None = None,
     ) -> bool:
-        """Allow membership in any relevant room, optionally retaining its exact granting rows."""
-        if not joined_rooms and current_room_id is None:
-            return False
+        """Return whether a sender is joined to any ready configured grant room."""
         snapshot = self._snapshot
         if snapshot.policy_signature != _agent_reply_membership_policy_signature(config):
             return False
         allowed_room_keys = frozenset(joined_rooms)
-        matching = (
-            room
-            for room in snapshot.rooms
-            if room.ready
-            and (
-                room.room_key in allowed_room_keys or (current_room_id is not None and room.room_id == current_room_id)
-            )
+        return any(
+            room.ready
+            and room.room_key in allowed_room_keys
             and _raw_membership_matches_sender(room.raw_joined_user_ids, sender_id, config, runtime_paths)
+            for room in snapshot.rooms
         )
-        if membership_checks is None:
-            return next(matching, None) is not None
-        grants = {id(room): room for room in matching}
-        if not grants:
-            return False
 
-        def still_granted() -> bool:
-            # Keep the rows alive and compare identity: an equal post-rejoin row is new evidence.
-            return any(grants.get(id(room)) is room for room in self._snapshot.rooms)
-
-        membership_checks.append(still_granted)
-        return True
-
-    def is_current_room_member(  # privata: ignore — preserve the standalone current-room grant reader.
+    def is_current_room_member(
         self,
         sender_id: str,
         room_id: str,
@@ -198,7 +178,15 @@ class AgentReplyMembershipIndex:
         runtime_paths: RuntimePaths,
     ) -> bool:
         """Return whether the authoritative snapshot joins a sender to one current room."""
-        return self.is_allowed(sender_id, (), config, runtime_paths, current_room_id=room_id)
+        snapshot = self._snapshot
+        if snapshot.policy_signature != _agent_reply_membership_policy_signature(config):
+            return False
+        return any(
+            room.ready
+            and room.room_id == room_id
+            and _raw_membership_matches_sender(room.raw_joined_user_ids, sender_id, config, runtime_paths)
+            for room in snapshot.rooms
+        )
 
     def knows_joined_rooms(self) -> bool:
         """Return whether the snapshot knows the observers' rooms, which an invalidation or a failed room list unsets."""
@@ -721,14 +709,9 @@ async def _build_authoritative_snapshot(
             rooms.append(_unready_room(room_key, None, reason="managed_room_unresolved"))
             continue
         room_id = managed_room.room_id
-        if (row := rows_by_room_id.get(room_id)) is None:
-            row = rows_by_room_id[room_id] = await room_membership(room_key, room_id)
-        else:
-            sibling = replace(row, room_key=room_key)
-            previous = reusable_rooms.get((room_key, room_id))
-            reused = row is reusable_rooms.get((row.room_key, room_id))
-            row = previous if reused and previous is not None and previous == sibling else sibling
-        rooms.append(row)
+        if room_id not in rows_by_room_id:
+            rows_by_room_id[room_id] = await room_membership(room_key, room_id)
+        rooms.append(replace(rows_by_room_id[room_id], room_key=room_key))
     if requires_current_rooms:
         current_room_ids = sorted(joined_user_ids_by_room_id.keys() - {room.room_id for room in rooms})
         rooms.extend([await room_membership(None, room_id) for room_id in current_room_ids])

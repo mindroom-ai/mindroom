@@ -10423,6 +10423,7 @@ path = "mindroom.hooks.authored"
 depends_on = [
     "mindroom.agent_loop.helper",
     "mindroom.ai_policy",
+    "mindroom.authorization",
     "mindroom.constants",
     "mindroom.dispatch_recovery_context",
     "mindroom.dispatch_source",

@@ -1276,6 +1276,7 @@ class ResponseLifecycle:
         # How the last finalization settled the turn; None until one ran.
         self._turn_end: TurnOutcome | Literal["paused"] | None = None
         self._telemetry = telemetry
+        self._response_cost_applied = False
 
     async def start_turn(self, *, resumed: bool) -> None:
         """Emit ``turn:started``, or ``turn:resumed`` when the turn's approval resumes it."""
@@ -1324,6 +1325,12 @@ class ResponseLifecycle:
             routing_metadata=end.routing_metadata,
         )
 
+    def _apply_response_cost_once(self, effects: PostResponseEffectsDeps, outcome: FinalDeliveryOutcome) -> None:
+        """Charge before observers, even when a cancelled observer causes this lifecycle to finalize again."""
+        if not self._response_cost_applied:
+            self._response_cost_applied = True
+            effects.apply_response_cost(outcome)
+
     def _raise_if_process_shutdown(self) -> None:
         """Stop best-effort lifecycle work once orderly process shutdown owns cancellation."""
         if self.deps.process_shutdown_requested():
@@ -1369,7 +1376,7 @@ class ResponseLifecycle:
         effects = None
         with self._tolerated_after_visible_delivery(response_event_id):
             effects = post_response_deps()
-            effects.apply_response_cost(final_delivery_outcome)
+            self._apply_response_cost_once(effects, final_delivery_outcome)
             if final_delivery_outcome.completed:
                 if (
                     response_event_id is not None
@@ -1421,7 +1428,7 @@ class ResponseLifecycle:
         ):
             try:
                 effects = post_response_deps()
-                effects.apply_response_cost(final_delivery_outcome)
+                self._apply_response_cost_once(effects, final_delivery_outcome)
                 await apply_post_response_effects(final_delivery_outcome, post_response_outcome, effects)
             except asyncio.CancelledError:
                 if self.deps.process_shutdown_requested():

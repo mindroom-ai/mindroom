@@ -15,6 +15,7 @@ from mindroom.authorization import (
     is_sender_allowed_for_agent_credential_management,
     is_sender_allowed_for_agent_reply_in_room,
     is_sender_allowed_for_entity_replies_in_room,
+    sender_has_explicit_reply_access,
 )
 from mindroom.config.main import Config
 from mindroom.constants import ROUTER_AGENT_NAME
@@ -125,6 +126,7 @@ def test_an_administrator_cannot_message_a_generated_agent(tmp_path: Path, agent
     config = _config(tmp_path)
 
     assert not _replies(ADMIN, agent_name, config)
+    assert not sender_has_explicit_reply_access(ADMIN, agent_name, config, runtime_paths_for(config))
 
 
 @pytest.mark.asyncio
@@ -157,6 +159,7 @@ def test_an_administrator_the_template_admits_is_admitted(tmp_path: Path) -> Non
     config.agents[PERSONAL].access.users.append(ADMIN)
 
     assert _replies(ADMIN, PERSONAL, config)
+    assert sender_has_explicit_reply_access(ADMIN, PERSONAL, config, runtime_paths_for(config))
 
 
 @pytest.mark.parametrize("entity_name", ["helper", "creator", "shared_only", ROUTER_AGENT_NAME])
@@ -181,6 +184,7 @@ def test_an_administrator_cannot_reach_a_personal_agent_through_a_team(tmp_path:
     config = _config(tmp_path)
 
     assert not _replies(ADMIN, "with_personal", config)
+    assert not sender_has_explicit_reply_access(ADMIN, "with_personal", config, runtime_paths_for(config))
     config.teams["with_personal"].access = config.agents[PERSONAL].access.model_copy(update={"users": [ADMIN]})
     assert _replies(ADMIN, "with_personal", config)
 

@@ -25104,6 +25104,8 @@ Custom events default to 1000 ms.
 
 `mindroom.plugin_api.AuthoredTurnContext` is a hook context with `turn: AuthoredTurn`.
 An authored hook has signature `async def handle(ctx: AuthoredTurnContext) -> AuthoredReply | None`, with `AuthoredReply(text: str)` selecting the public answer.
+Authored offers require the requester to match the responder's `access.users` or qualify for its administrator access.
+`access.current_room_members` and `access.members_of_rooms` can admit a normal reply, but membership alone never offers `turn:authored` or supplies `AfterResponseContext.authored_turn`.
 `AuthoredTurn` exposes `turn_id: str`, `author_id: str`, `source_event_id: str`, `server_timestamp_ms: int`, `revision: tuple[int, str]`, `text: str`, `agent_name: str`, `agent_user_id: str`, `model_name: str`, `room_id: str`, and `thread_id: str | None`.
 `AuthoredTurn.span_id: str | None` identifies the actual reply span and is populated on a live offer.
 It is not the turn ID or an outbox delivery ID.
