@@ -120,6 +120,7 @@ from mindroom.workers.placements import placement_for_session
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+    from contextlib import AbstractContextManager
 
     from mindroom.approval.resume import ContinueRun, ResumeEvents
     from mindroom.config.main import Config
@@ -334,20 +335,19 @@ async def _run_child(
         resume=not fresh,
         steering=steering,
     ) as observation:
-
-        def check_config(candidate: Config) -> None:
-            require_fork_policy(fork_policy_digest, fork_policy(child, candidate))
-
+        guard: AbstractContextManager[None] = nullcontext()
         # Both new work and approved resumes cross this boundary; receipt-only recovery does not.
         if fork_policy_digest is not None:
+
+            def check_config(candidate: Config) -> None:
+                require_fork_policy(fork_policy_digest, fork_policy(child, candidate))
+
             check_config(config)
             live = live_delegation_config(config)
             if live is not config:
                 check_config(live)
-        # Compaction can select a new config snapshot between provider requests in the same turn.
-        guard = (
-            summary_config_guard(child.session_id, check_config) if fork_policy_digest is not None else nullcontext()
-        )
+            # Compaction can select a new config snapshot between provider requests in the same turn.
+            guard = summary_config_guard(child.session_id, check_config)
         with guard, approval_receipt_call_ids(partial(child_call_id, child.delegation_id)):
             response = await _execute_child(
                 child,

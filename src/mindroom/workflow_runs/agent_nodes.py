@@ -103,7 +103,7 @@ from mindroom.workflow_runs.session_forks import (
     extend_fork_history,
     fork_cut,
     pin_turn_history,
-    prepare_fork_turn,
+    prepare_session_turn,
     verify_fork_history,
 )
 from mindroom.workflow_runs.store import SupersededAttemptError, WorkflowRunStoreError
@@ -791,21 +791,25 @@ async def launch_child(  # noqa: C901, PLR0915 - one ordered dispatch and author
             previous=previous,
             remaining_usd=inf if budget is None else budget.remaining_for_child(cap_parent),
         )
-        policy, seeded = None, None
-        if session is not None:
-            policy = fork_policy(child, authorized)
-            if cut is not None:
-                seeded = await prepare_fork_turn(
+        try:
+            fork_links = (
+                await prepare_session_turn(
                     store,
                     node,
                     session,
                     child,
                     authorized,
                     context.runtime_paths,
-                    policy,
+                    attempt=run.attempt,
                     correction=correction is not None,
                 )
-                require_fork_policy(policy, fork_policy(child, context.current_config))
+                if session is not None
+                else {}
+            )
+            if cut is not None:
+                require_fork_policy(cut["policy"], fork_policy(child, context.current_config))
+        except SessionForkError as exc:
+            raise AgentNodeError(str(exc)) from exc
         child.workflow_run_id, child.workflow_node_key, child.workflow_generation = (
             run.run_id,
             node.key,
@@ -828,8 +832,7 @@ async def launch_child(  # noqa: C901, PLR0915 - one ordered dispatch and author
             # And what the call resolved to, which its arguments need not name.
             "agent": child.child_agent_name,
             "model": child.model_name,
-            **({FORK_POLICY: policy} if policy is not None else {}),
-            **({FORK_SEED: seeded} if seeded is not None else {}),
+            **fork_links,
             **({"turn": turn, "made": made} if turn > 1 else {}),
             **{
                 key: node.links[key]
@@ -1573,10 +1576,9 @@ async def dispatch_agent(
             follow_up=follow_up,
             session=session,
         )
-    except (AgentNodeError, SessionForkError) as exc:
+    except AgentNodeError as exc:
         # Nothing ran. The node is saved already when the job runtime refused the job it names.
-        stop = exc.stop_reason if isinstance(exc, AgentNodeError) else None
-        links = {"stop_reason": stop} if stop else None
+        links = {"stop_reason": exc.stop_reason} if exc.stop_reason else None
         return await engine.refuse_dispatch(node, run.epoch, {"kind": "refused", "message": str(exc)}, links=links)
     except BaseException:
         # The start failed in some other way, or the request was cancelled. A node that names its job already
@@ -1909,7 +1911,7 @@ async def _correct(
             if not block:
                 raise
             await asyncio.sleep(RECHECK_SECONDS)
-        except (AgentNodeError, SessionForkError) as exc:
+        except AgentNodeError as exc:
             said = _with_partial(str(exc), partial_diagnostic)
             refused: Outcome = WorkflowNodeState.FAILED, None, {"kind": "refused", "message": said}
             return unless_proven(
@@ -1917,7 +1919,7 @@ async def _correct(
                 made,
                 refused,
                 said if partial_diagnostic else None,
-            ), exc.stop_reason if isinstance(exc, AgentNodeError) else None
+            ), exc.stop_reason
 
 
 async def node_waits(

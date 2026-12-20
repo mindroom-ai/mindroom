@@ -28,6 +28,7 @@ from mindroom.event_journal.approval_cards import ApprovalDecisionMetadata
 from mindroom.event_journal.opening import _event_journal_sqlite_path
 from mindroom.event_journal.tool_jobs import TERMINAL_STATUSES
 from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
+from mindroom.script_runs.broker import ScriptRuntimeUnavailableError
 from mindroom.tool_jobs.instances import get_background_runtime
 from mindroom.workflow_runs import engine as engine_module
 from mindroom.workflow_runs.models import WorkflowNodeState, WorkflowRunState
@@ -40,6 +41,7 @@ from tests.tool_job_helpers import (
     reserve_job_card,
     wait_for_status,
 )
+from tests.workflow_fork_helpers import ask, fork
 from tests.workflow_helpers import NodeFailed, WorkflowStack, workflow_stack
 
 if TYPE_CHECKING:
@@ -383,6 +385,53 @@ async def test_fork_approval_cannot_resume_on_replaced_endpoint(gated: WorkflowS
         await gated.result("@3", "turn", turn)
     assert not model.requests
     assert not gated.counting_tool.lines
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("finish_before_replay", [True, False], ids=["reconcile", "reattach"])
+async def test_later_fork_ask_can_correct_after_restart(gated: WorkflowStack, finish_before_replay: bool) -> None:
+    """Correction must use the branch prefix replayed by this attempt, even if the job comes from the old one."""
+    cards: _Cards = gated.cards  # type: ignore[attr-defined]
+    cards.node_key = "@4"
+    gated.child_script(answer("parent finding"), answer("branch finding"), calls(tool_call("append", "held", line="x")))
+    prefix = (
+        ("@0", "session", {"name": "parent"}),
+        ("@1", "turn", ask("@0", 1, "Investigate")),
+        ("@2", "session", fork("@0", 1, "branch")),
+        ("@3", "turn", ask("@2", 1, "Extend")),
+    )
+    for key, kind, args in prefix:
+        await gated.result(key, kind, args)
+    turn = ask("@2", 2, "Is the finding conclusive?") | {"schema": {"type": "boolean"}}
+    await gated.submit("@4", "turn", turn)
+    await gated.until(lambda: _node(gated, "@4").waiting_on == "approval")
+    original_job = gated.node_job("@4").job_id
+
+    await gated.kill()
+    model = gated.child_script(answer("not a boolean"), answer("true"))
+    await gated.continue_agents()
+    assert await gated.recover() == [gated.run_id]
+    for key, kind, args in prefix:
+        assert (await gated.submit(key, kind, args)).cached
+    assert _node(gated, "@3").attempt == _node(gated, "@2").attempt > _node(gated, "@4").attempt
+    if finish_before_replay:
+        await cards.decide("held")
+        await gated.until(lambda: gated.node_job("@4").status == "completed")
+        with pytest.raises(ScriptRuntimeUnavailableError, match="correct"):
+            await gated.submit("@4", "turn", turn)
+        receipt = await gated.submit("@4", "turn", turn)
+    else:
+        receipt = await gated.submit("@4", "turn", turn)
+        assert receipt.state == "waiting"
+        await cards.decide("held")
+
+    assert (await gated.settled(receipt)).result is True
+    assert _node(gated, "@4").generation == 1
+    assert gated.node_job("@4").job_id != original_job
+    assert gated.counting_tool.lines == ["x"]
+    _, repair = model.requests
+    answers = [message.content for message in repair.messages if message.role == "assistant" and not message.tool_calls]
+    assert answers == ["parent finding", "branch finding", "not a boolean"]
 
 
 @pytest.mark.asyncio

@@ -14,7 +14,7 @@ from mindroom.delegation.state import child_execution_identity
 from mindroom.delegation.storage import open_child_storage
 from mindroom.mcp.config import MCPServerConfig
 from mindroom.workflow_runs.store import WorkflowRunStoreError
-from tests.fakes.scripted_model import Await, answer, calls, tool_call
+from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.fakes.summary_model import summary_model
 from tests.support.turn_mocks import install_model_providers
 from tests.workflow_fork_helpers import ask, configure_model_switch, fork
@@ -48,6 +48,74 @@ async def test_fork_only_switches_to_a_pinned_model(stack: WorkflowStack, change
         assert all(
             any(message.content == "Parent finding" for message in request.messages) for request in model.requests[1:]
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("widened", [True, False], ids=["widened", "narrowed"])
+async def test_branch_switch_respects_initial_and_live_allowlist(stack: WorkflowStack, widened: bool) -> None:
+    """Only the current model receives inherited history after a mid-turn allowlist reload."""
+    switch = configure_model_switch(stack)
+    config = stack.context.config
+    caller_name = stack.context.agent_name
+    both = ["default", "alternate"]
+    config.agents[caller_name].allowed_subagent_models = ["default"] if widened else both
+    live = config
+    stack.context = replace(stack.context, config_provider=lambda: live)
+
+    async def reload_allowlist() -> None:
+        nonlocal live
+        live = config.model_copy(deep=True)
+        live.agents[caller_name].allowed_subagent_models = both if widened else ["default"]
+
+    alternate = ScriptedModel([answer("wrong destination")])
+    stack.models["alternate"] = alternate
+    model = stack.child_script(
+        answer("parent finding"),
+        [Await(reload_allowlist), *calls(switch)],
+        answer("branch finding"),
+    )
+    await stack.result("@0", "session", {"name": "parent", "model": "default"})
+    await stack.result("@1", "turn", ask("@0", 1, "Investigate"))
+    await stack.result("@2", "session", fork("@0", 1, "branch"))
+
+    assert await stack.result("@3", "turn", ask("@2", 1, "Extend")) == "branch finding"
+    assert not alternate.requests
+    continued = model.requests[-1]
+    assert any(message.content == "parent finding" for message in continued.messages)
+    (receipt,) = [message for message in continued.messages if message.tool_call_id == "switch"]
+    assert "Model is not allowed" in receipt.get_content_string()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("changed", [True, False], ids=["mixed-policy", "same-policy"])
+async def test_mixed_policy_source_correction_cannot_be_forked(stack: WorkflowStack, changed: bool) -> None:
+    """A repaired ordinary answer still succeeds; it only forms a cut if both runs used the same policy."""
+    config = live = stack.context.config
+    stack.context = replace(stack.context, config_provider=lambda: live)
+
+    async def reload_destination() -> None:
+        nonlocal live
+        if changed:
+            live = config.model_copy(deep=True)
+            live.models["default"].host = "https://replacement.example.test"
+
+    model = stack.child_script([Await(reload_destination), *answer("not a boolean")], answer("true"), answer("branch"))
+    await stack.result("@0", "session", {"name": "parent"})
+    assert await stack.result("@1", "turn", ask("@0", 1, "Investigate") | {"schema": {"type": "boolean"}}) is True
+    if changed:
+        with pytest.raises(WorkflowRunStoreError, match="Cannot fork"):
+            await stack.result("@2", "session", fork("@0", 1, "branch"))
+        live = config
+        with pytest.raises(WorkflowRunStoreError, match="Cannot fork"):
+            await stack.result("@2", "session", fork("@0", 1, "branch"))
+        assert len(model.requests) == 2
+    else:
+        await stack.result("@2", "session", fork("@0", 1, "branch"))
+        assert await stack.result("@3", "turn", ask("@2", 1, "Extend")) == "branch"
+        assert [message.content for message in model.requests[-1].messages if message.role == "assistant"] == [
+            "not a boolean",
+            "true",
+        ]
 
 
 @pytest.mark.asyncio
@@ -86,6 +154,7 @@ async def test_fork_refuses_widened_global_tool_config(stack: WorkflowStack, too
 async def test_fork_rejects_changed_fallback_destination(stack: WorkflowStack, route: str) -> None:
     """An unchanged requested alias does not authorize a replacement endpoint in either fallback chain."""
     config = stack.context.config
+    config.agents[stack.context.agent_name].allowed_subagent_models = ["default"]
     primary = config.models["default"]
     config.models["backup"] = primary.model_copy(update={"host": "https://original.example.test"})
     if route == "budget":
@@ -118,6 +187,7 @@ async def test_fork_compaction_uses_only_pinned_destinations(
 ) -> None:
     """The first branch ask can compact inherited history only on the pinned routes."""
     config = stack.context.config
+    config.agents[stack.context.agent_name].allowed_subagent_models = ["default"]
     config.models["default"] = ModelConfig(provider="openai", id="child-model", context_window=12_000)
     config.models["summary"] = ModelConfig(
         provider="openai",

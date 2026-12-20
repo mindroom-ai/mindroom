@@ -17,6 +17,7 @@ if TYPE_CHECKING:
 
     import pytest
 
+    from mindroom.llm.provider import ModelRequest
     from tests.workflow_helpers import WorkflowStack
 
 
@@ -28,6 +29,25 @@ def ask(session: str, turn: int, message: str) -> dict[str, object]:
 def fork(session: str, turn: int, name: str) -> dict[str, object]:
     """Build the wire arguments for a session fork."""
     return {"fork": session, "turn": turn, "name": name}
+
+
+def assert_tool_history(
+    request: ModelRequest,
+    original_call: dict[str, Any],
+    sentinel: str,
+    latest: str,
+    *absent: str,
+) -> None:
+    """Check that a branch sees one original typed tool exchange and only its own follow-up."""
+    messages = request.messages
+    replayed_calls = [call for message in messages for call in message.tool_calls or ()]
+    assert replayed_calls == [original_call]
+    results = [message for message in messages if message.role == "tool"]
+    assert [(message.tool_call_id, message.content) for message in results] == [("original-call", sentinel)]
+    text = "\n".join(str(message.content) for message in messages if message.role in ("user", "assistant"))
+    assert all(wanted in text for wanted in ("Investigate", "Done investigating", latest))
+    assert "Earlier conversation:" not in text
+    assert not any(value in text for value in absent)
 
 
 def configure_model_switch(stack: WorkflowStack) -> dict[str, Any]:

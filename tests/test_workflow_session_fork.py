@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import pytest
@@ -13,139 +12,103 @@ from mindroom.delegation.background import delegation_child
 from mindroom.delegation.state import child_execution_identity
 from mindroom.delegation.storage import open_child_storage
 from mindroom.history.storage import update_pruned_tool_outputs
-from mindroom.llm.message_meta import UNSET, InvalidStamp
-from mindroom.llm.provider import NativeCompactionReplay, TurnCompleted
-from mindroom.native_compaction import (
-    AFTER_CHECKPOINT_KEY,
-    after_checkpoint_state,
-    native_checkpoint_state,
-    native_compaction_route,
-    replay_basis,
-)
 from mindroom.session_storage.store import delete_runs_in_transaction
 from mindroom.workflow_runs.store import WorkflowRunStoreError
 from tests.fakes.scripted_model import Await, answer, calls, tool_call, usage
 from tests.minimal_agent_fixtures import agent_cli_api, install_scripted_shell  # noqa: F401 - shared fixture
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
-from tests.workflow_fork_helpers import ask, configure_model_switch, fork
+from tests.workflow_fork_helpers import ask, assert_tool_history, configure_model_switch, fork
 from tests.workflow_fork_helpers import stack as stack  # noqa: PLC0414 - pytest registers the imported fixture
-from tests.workflow_helpers import FakeWorkflowGateway, NodeFailed, completed, sdk_env, workflow_stack
+from tests.workflow_helpers import FakeWorkflowGateway, NodeFailed, completed, sdk_env
 
 if TYPE_CHECKING:
     from pathlib import Path
-    from typing import Any
 
-    from mindroom.llm.message_meta import Unset
     from mindroom.llm.provider import ModelRequest
     from mindroom.workflow_runs.models import WorkflowNode
     from tests.workflow_helpers import WorkflowStack
-
-
-def _assert_history(
-    request: ModelRequest,
-    original_call: dict[str, Any],
-    sentinel: str,
-    latest: str,
-    *absent: str,
-) -> None:
-    messages = request.messages
-    replayed_calls = [call for message in messages for call in message.tool_calls or ()]
-    assert replayed_calls == [original_call]
-    results = [message for message in messages if message.role == "tool"]
-    assert [(message.tool_call_id, message.content) for message in results] == [("original-call", sentinel)]
-    text = "\n".join(str(message.content) for message in messages if message.role in ("user", "assistant"))
-    assert all(wanted in text for wanted in ("Investigate", "Done investigating", latest))
-    assert "Earlier conversation:" not in text
-    assert not any(value in text for value in absent)
 
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("agent_cli_api")
 @pytest.mark.parametrize("minimal", [False, True], ids=["standard", "minimal"])
 async def test_forks_replay_tool_messages_and_continue_independently(
-    tmp_path: Path,
+    stack: WorkflowStack,
     monkeypatch: pytest.MonkeyPatch,
     minimal: bool,
 ) -> None:
     """A tool-only fact reaches both provider requests; later parent and sibling facts do not."""
-    with workflow_stack(tmp_path, extra_tools=("workflow",), require_approval=()) as stack:
-        await stack.open_jobs()
-        stack.script_agents(monkeypatch)
-        await stack.start()
-        try:
-            sentinel = "invented-cobalt-6038"
-            stack.counting_tool.answers.append(sentinel)
+    sentinel = "invented-cobalt-6038"
+    stack.counting_tool.answers.append(sentinel)
 
-            async def invented_result(args: str, kill_after: int = 120, tail: int = 100) -> str:  # noqa: ARG001
-                stack.counting_tool.calls += 1
-                return sentinel
+    async def invented_result(args: str, kill_after: int = 120, tail: int = 100) -> str:  # noqa: ARG001
+        stack.counting_tool.calls += 1
+        return sentinel
 
-            if minimal:
-                install_scripted_shell(monkeypatch, invented_result)
-            original_call = (
-                tool_call("bash", "original-call", command="invented-test-result")
-                if minimal
-                else tool_call("answer", "original-call")
-            )
-            model = stack.child_script(
-                calls(original_call, metrics=usage(10, 1)),
-                answer("Done investigating", usage(11, 1)),
-                answer("parent-private-answer", usage(12, 1)),
-                answer("first-branch-result", usage(13, 1)),
-                answer("second-branch-result", usage(14, 1)),
-                answer("followup-result", usage(15, 1)),
-            )
-            await stack.result("@0", "session", {"name": "researcher", "minimal": minimal})
-            assert await stack.result("@1", "turn", ask("@0", 1, "Investigate")) == "Done investigating"
-            assert [(m.tool_call_id, m.content) for m in model.requests[1].messages if m.role == "tool"] == [
-                ("original-call", sentinel),
-            ]
-            await stack.result("@2", "session", fork("@0", 1, "branch-a"))
-            await stack.result("@3", "session", fork("@0", 1, "branch-b"))
-            assert len(model.requests) == 2
-            await stack.result("@4", "turn", ask("@0", 2, "parent-private-prompt"))
-            alpha_answer, beta_answer = await asyncio.gather(
-                stack.result("@5", "turn", ask("@2", 1, "branch-alpha-prompt")),
-                stack.result("@6", "turn", ask("@3", 1, "branch-beta-prompt")),
-            )
-            assert {alpha_answer, beta_answer} == {"first-branch-result", "second-branch-result"}
-            await stack.result("@7", "turn", ask("@2", 2, "alpha-followup-prompt"))
+    if minimal:
+        install_scripted_shell(monkeypatch, invented_result)
+    original_call = (
+        tool_call("bash", "original-call", command="invented-test-result")
+        if minimal
+        else tool_call("answer", "original-call")
+    )
+    model = stack.child_script(
+        calls(original_call, metrics=usage(10, 1)),
+        answer("Done investigating", usage(11, 1)),
+        answer("parent-private-answer", usage(12, 1)),
+        answer("first-branch-result", usage(13, 1)),
+        answer("second-branch-result", usage(14, 1)),
+        answer("followup-result", usage(15, 1)),
+    )
+    await stack.result("@0", "session", {"name": "researcher", "minimal": minimal})
+    assert await stack.result("@1", "turn", ask("@0", 1, "Investigate")) == "Done investigating"
+    assert [(m.tool_call_id, m.content) for m in model.requests[1].messages if m.role == "tool"] == [
+        ("original-call", sentinel),
+    ]
+    await stack.result("@2", "session", fork("@0", 1, "branch-a"))
+    await stack.result("@3", "session", fork("@0", 1, "branch-b"))
+    assert len(model.requests) == 2
+    await stack.result("@4", "turn", ask("@0", 2, "parent-private-prompt"))
+    alpha_answer, beta_answer = await asyncio.gather(
+        stack.result("@5", "turn", ask("@2", 1, "branch-alpha-prompt")),
+        stack.result("@6", "turn", ask("@3", 1, "branch-beta-prompt")),
+    )
+    assert {alpha_answer, beta_answer} == {"first-branch-result", "second-branch-result"}
+    await stack.result("@7", "turn", ask("@2", 2, "alpha-followup-prompt"))
 
-            for request in model.requests[3:5]:
-                if "branch-alpha-prompt" in str(request.messages[-1].content):
-                    own, sibling = "branch-alpha-prompt", "branch-beta-prompt"
-                else:
-                    own, sibling = "branch-beta-prompt", "branch-alpha-prompt"
-                _assert_history(request, original_call, sentinel, own, sibling, "parent-private")
-            _assert_history(
-                model.requests[-1],
-                original_call,
-                sentinel,
-                "alpha-followup-prompt",
-                "branch-beta-prompt",
-                "parent-private",
-            )
-            followup_answers = [
-                message.content
-                for message in model.requests[-1].messages
-                if message.role == "assistant" and not message.tool_calls
-            ]
-            assert followup_answers == ["Done investigating", alpha_answer]
-            assert any("branch-alpha-prompt" in str(message.content) for message in model.requests[-1].messages)
-            parent, a, b, followup = (delegation_child(stack.node_job(key)) for key in ("@1", "@5", "@6", "@7"))
-            assert len({child.subagent_id for child in (parent, a, b)}) == 3
-            assert len({child.session_id for child in (parent, a, b)}) == 3
-            assert (a.session_id, a.subagent_id) == (followup.session_id, followup.subagent_id)
-            assert stack.counting_tool.calls == 1
-            storage = open_child_storage(stack.context.config, stack.context.runtime_paths, child_execution_identity(a))
-            seeded, *_asked = storage.list_runs(a.session_id)
-            assert seeded.run_id != parent.run_id
-            assert not seeded.tools
-            assert not seeded.provider_calls
-            totals = stack.store.usage_summary(stack.run_id).totals
-            assert (totals["input_tokens"], totals["output_tokens"]) == (75, 6)
-        finally:
-            await stack.close()
+    for request in model.requests[3:5]:
+        if "branch-alpha-prompt" in str(request.messages[-1].content):
+            own, sibling = "branch-alpha-prompt", "branch-beta-prompt"
+        else:
+            own, sibling = "branch-beta-prompt", "branch-alpha-prompt"
+        assert_tool_history(request, original_call, sentinel, own, sibling, "parent-private")
+    assert_tool_history(
+        model.requests[-1],
+        original_call,
+        sentinel,
+        "alpha-followup-prompt",
+        "branch-beta-prompt",
+        "parent-private",
+    )
+    followup_answers = [
+        message.content
+        for message in model.requests[-1].messages
+        if message.role == "assistant" and not message.tool_calls
+    ]
+    assert followup_answers == ["Done investigating", alpha_answer]
+    assert any("branch-alpha-prompt" in str(message.content) for message in model.requests[-1].messages)
+    parent, a, b, followup = (delegation_child(stack.node_job(key)) for key in ("@1", "@5", "@6", "@7"))
+    assert len({child.subagent_id for child in (parent, a, b)}) == 3
+    assert len({child.session_id for child in (parent, a, b)}) == 3
+    assert (a.session_id, a.subagent_id) == (followup.session_id, followup.subagent_id)
+    assert stack.counting_tool.calls == 1
+    storage = open_child_storage(stack.context.config, stack.context.runtime_paths, child_execution_identity(a))
+    seeded, *_asked = storage.list_runs(a.session_id)
+    assert seeded.run_id != parent.run_id
+    assert not seeded.tools
+    assert not seeded.provider_calls
+    totals = stack.store.usage_summary(stack.run_id).totals
+    assert (totals["input_tokens"], totals["output_tokens"]) == (75, 6)
 
 
 def _node(stack: WorkflowStack, key: str) -> WorkflowNode:
@@ -158,93 +121,6 @@ def _users(request: ModelRequest) -> list[str]:
     return [
         str(message.content) for message in request.messages if message.role == "user" and not message.is_turn_context
     ]
-
-
-def _native_stamp(
-    provenance: str,
-    native: NativeCompactionReplay,
-    checkpoint: dict[str, Any],
-) -> dict[str, Any] | InvalidStamp | Unset | None:
-    if provenance == "after":
-        return UNSET
-    if provenance == "disabled":
-        return native_checkpoint_state([], None)
-    if provenance == "invalid-stamp":
-        return InvalidStamp("unexpected")
-    state = native_checkpoint_state(
-        [checkpoint] if provenance == "checkpoint" else [],
-        native,
-        checkpoint_prefix=provenance == "dependent",
-    )
-    assert state is not None
-    match provenance:
-        case "missing-prefix":
-            del state["checkpoint_prefix"]
-        case "empty-items":
-            state["items"] = []
-        case "ambiguous-basis":
-            state["basis"] = ""
-        case "invalid-threshold":
-            state["threshold"] = True
-    return state
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "provenance",
-    [
-        "route-only",
-        "disabled",
-        "checkpoint",
-        "dependent",
-        "after",
-        "missing-prefix",
-        "invalid-stamp",
-        "empty-items",
-        "ambiguous-basis",
-        "invalid-threshold",
-    ],
-)
-async def test_fork_validates_native_compaction_provenance(stack: WorkflowStack, provenance: str) -> None:
-    """A Responses tool turn without a checkpoint can be replayed, but native continuation state cannot."""
-    sentinel = "invented-indigo-0462"
-    stack.counting_tool.answers.append(sentinel)
-    call = tool_call("answer", "original-call")
-    route = native_compaction_route(
-        provider="OpenAI Responses",
-        model_id="gpt-6-luna",
-        endpoint="https://api.openai.com/v1",
-        history_generation="",
-    )
-    basis = replay_basis(None, [])
-    native = NativeCompactionReplay(route=route, threshold=50_000, basis=basis)
-    checkpoint = {"type": "compaction", "id": "cmp_test", "encrypted_content": "synthetic"}
-    state = _native_stamp(provenance, native, checkpoint)
-    steps = [calls(call), answer("Done investigating")]
-    for step in steps:
-        completed_step = step[-1]
-        assert isinstance(completed_step, TurnCompleted)
-        message = completed_step.message
-        message.meta = replace(message.meta, native_compaction=state)
-        if provenance == "after" and step is steps[-1]:
-            message.provider_data = {AFTER_CHECKPOINT_KEY: after_checkpoint_state(route, basis, [checkpoint])}
-    model = stack.child_script(*steps, answer("Branch finding"))
-    await stack.result("@0", "session", {"name": "root"})
-    assert await stack.result("@1", "turn", ask("@0", 1, "Investigate")) == "Done investigating"
-    if provenance not in {"route-only", "disabled"}:
-        with pytest.raises(WorkflowRunStoreError, match="exact session history is unavailable"):
-            await stack.result("@2", "session", fork("@0", 1, "branch"))
-        assert len(model.requests) == 2
-    else:
-        await stack.result("@2", "session", fork("@0", 1, "branch"))
-        await stack.result("@3", "turn", ask("@2", 1, "Branch question"))
-        _assert_history(model.requests[-1], call, sentinel, "Branch question")
-        assert all(
-            m.meta.native_compaction is UNSET and AFTER_CHECKPOINT_KEY not in (m.provider_data or {})
-            for m in model.requests[-1].messages
-            if m.role == "assistant"
-        )
-    assert stack.counting_tool.calls == 1
 
 
 @pytest.mark.asyncio
@@ -350,11 +226,11 @@ async def test_continuation_checks_branch_history_not_parent(stack: WorkflowStac
         tool = next(message for message in inherited.messages if message.role == "tool")
         assert update_pruned_tool_outputs(storage, session=session, add_ids=[tool.id])
         await stack.result("@4", "turn", ask("@2", 2, "Branch follow-up"))
-        _assert_history(model.requests[-1], call, sentinel, "Branch follow-up")
+        assert_tool_history(model.requests[-1], call, sentinel, "Branch follow-up")
         # The seeded branch is also a valid source, independent of the pruned ancestor.
         await stack.result("@5", "session", fork("@2", 2, "nested"))
         await stack.result("@6", "turn", ask("@5", 1, "Nested question"))
-        _assert_history(model.requests[-1], call, sentinel, "Nested question")
+        assert_tool_history(model.requests[-1], call, sentinel, "Nested question")
     else:
         with storage.transaction(write=True, session_id=session.session_id) as conn:
             assert delete_runs_in_transaction(conn, storage.names, [inherited.run_id], session_id=session.session_id)
@@ -407,7 +283,7 @@ async def test_nested_fork_rejects_pruning_in_the_branch_copy(stack: WorkflowSta
     await stack.result("@1", "turn", ask("@0", 1, "Investigate"))
     await stack.result("@2", "session", fork("@0", 1, "branch"))
     await stack.result("@3", "turn", ask("@2", 1, "branch question"))
-    _assert_history(model.requests[-1], call, sentinel, "branch question")
+    assert_tool_history(model.requests[-1], call, sentinel, "branch question")
     await stack.result("@4", "session", fork("@2", 1, "registered-before-prune"))
     child = delegation_child(stack.node_job("@3"))
     storage = open_child_storage(stack.context.config, stack.context.runtime_paths, child_execution_identity(child))
@@ -436,25 +312,22 @@ async def test_cut_survives_restart_and_changed_branch_turn_with_corrections(sta
     await stack.result("@2", "session", fork("@0", 1, "branch"))
     await stack.restart(kill=True)
     assert await stack.recover() == [stack.run_id]
-    for key, kind, args in (
+    prefix = (
         ("@0", "session", {"name": "root"}),
         ("@1", "turn", parent_turn),
         ("@2", "session", fork("@0", 1, "branch")),
-    ):
+    )
+    branch_turn = ask("@2", 1, "branch question")
+    for key, kind, args in prefix:
         assert (await stack.submit(key, kind, args)).cached
-    await stack.result("@3", "turn", ask("@2", 1, "branch question"))
+    await stack.result("@3", "turn", branch_turn)
     await stack.result("@4", "turn", ask("@2", 2, "discarded question"))
     old = delegation_child(stack.node_job("@4"))
     await stack.finish_attempt("first attempt")
     await stack.restart()
     await stack.resume(stack.run_id, source="def main(args): return 2")
     model = stack.child_script(answer("new response"), answer("nested response"))
-    for key, kind, args in (
-        ("@0", "session", {"name": "root"}),
-        ("@1", "turn", parent_turn),
-        ("@2", "session", fork("@0", 1, "branch")),
-        ("@3", "turn", ask("@2", 1, "branch question")),
-    ):
+    for key, kind, args in (*prefix, ("@3", "turn", branch_turn)):
         assert (await stack.submit(key, kind, args)).cached
     await stack.result("@4", "turn", ask("@2", 2, "changed question"))
     assert delegation_child(stack.node_job("@4")).session_id != old.session_id

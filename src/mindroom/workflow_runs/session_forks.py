@@ -9,7 +9,7 @@ from functools import partial
 from typing import TYPE_CHECKING, TypedDict, cast
 from uuid import uuid4
 
-from mindroom.delegation.fork_policy import FORK_POLICY, SessionForkError, require_fork_policy
+from mindroom.delegation.fork_policy import FORK_POLICY, SessionForkError, fork_policy, require_fork_policy
 from mindroom.delegation.state import child_execution_identity
 from mindroom.delegation.storage import (
     delegation_storage_config,
@@ -49,7 +49,7 @@ __all__ = [
     "extend_fork_history",
     "fork_cut",
     "pin_turn_history",
-    "prepare_fork_turn",
+    "prepare_session_turn",
     "verify_fork_history",
 ]
 
@@ -241,20 +241,6 @@ def _can_copy(run: RunRecord, pruned: Mapping[str, int]) -> bool:
     )
 
 
-async def _load_history(
-    child: DelegationChild,
-    config: Config,
-    paths: RuntimePaths,
-    cut: ForkCut,
-    *,
-    local: bool = False,
-) -> list[RunRecord]:
-    try:
-        return await asyncio.to_thread(_read_fork_history, child, config, paths, cut["history"], local=local)
-    except checkpoint_read_errors() as exc:
-        raise SessionForkError(_HISTORY_UNAVAILABLE) from exc
-
-
 async def verify_fork_history(
     child: DelegationChild,
     config: Config,
@@ -262,30 +248,40 @@ async def verify_fork_history(
     cut: ForkCut,
     *,
     local: bool = False,
-) -> None:
-    """Verify pinned rows without copying them."""
-    await _load_history(child, config, paths, cut, local=local)
+) -> list[RunRecord]:
+    """Verify and return pinned rows without copying them."""
+    try:
+        return await asyncio.to_thread(_read_fork_history, child, config, paths, cut["history"], local=local)
+    except checkpoint_read_errors() as exc:
+        raise SessionForkError(_HISTORY_UNAVAILABLE) from exc
 
 
-async def prepare_fork_turn(
+async def prepare_session_turn(
     store: WorkflowRunStore,
     node: WorkflowNode,
     session: WorkflowNode,
     child: DelegationChild,
     config: Config,
     paths: RuntimePaths,
-    policy: str,
     *,
+    attempt: int,
     correction: bool,
-) -> str | None:
-    """Verify a retained branch's own history, or seed a new child from the exact settled prefix."""
+) -> dict[str, str]:
+    """Pin the turn's policy and verify or seed the exact replay prefix for a fork."""
+    policy = fork_policy(child, config)
+    links = {FORK_POLICY: policy}
+    if fork_cut(session) is None:
+        # Repair ordinary answers without attesting to old runs under a different policy.
+        return {} if correction and node.links.get(FORK_POLICY) != policy else links
+
     turns = await asyncio.to_thread(store.session_turns, node.run_id, session.key)
     boundary = cast("int", node.request["turn"])
+    # A recovered job can still name an earlier attempt than the replayed prefix.
     earlier = sorted(
         (
             turn
             for turn in turns
-            if turn.attempt == node.attempt
+            if turn.attempt == attempt
             and turn.state is WorkflowNodeState.COMPLETED
             and not turn.stale
             and cast("int", turn.request["turn"]) < boundary
@@ -293,15 +289,16 @@ async def prepare_fork_turn(
         key=lambda turn: (cast("int", turn.request["turn"]), turn.seq),
     )
     if correction:
+        if child.previous_delegation_id is None:
+            msg = "Cannot correct this branch: its previous child is unavailable."
+            raise SessionForkError(msg)
         earlier.append(node)
-    if correction and child.previous_delegation_id is None:
-        msg = "Cannot correct this branch: its previous child is unavailable."
-        raise SessionForkError(msg)
     cut = extend_fork_history(session, earlier, policy)
     if child.previous_delegation_id is not None:
         await verify_fork_history(child, config, paths, cut, local=True)
-        return None
-    return await _seed_history(child, config, paths, cut)
+    elif (seeded := await _seed_history(child, config, paths, cut)) is not None:
+        links[FORK_SEED] = seeded
+    return links
 
 
 async def _seed_history(
@@ -311,7 +308,7 @@ async def _seed_history(
     cut: ForkCut,
 ) -> str | None:
     """Copy only verified completed typed messages into a fresh child before its job starts."""
-    inherited = await _load_history(child, config, paths, cut)
+    inherited = await verify_fork_history(child, config, paths, cut)
     if not inherited:
         return None
     identity = child_execution_identity(child)
