@@ -14611,10 +14611,11 @@ visibility = ["mindroom.orchestrator"]
 
 [[modules]]
 path = "mindroom.delegation.fork_policy"
-depends_on = ["mindroom.delegation.state", "mindroom.delegation.storage"]
+depends_on = ["mindroom.delegation.state", "mindroom.delegation.storage", "mindroom.workers.placements"]
 visibility = [
     "mindroom.ai",
     "mindroom.delegation.execution",
+    "mindroom.delegation.workers",
     "mindroom.workflow_runs.agent_nodes",
     "mindroom.workflow_runs.nodes",
     "mindroom.workflow_runs.session_forks",
@@ -22069,6 +22070,7 @@ depends_on = [
     "mindroom.agent_cli.shell_contract",
     "mindroom.approval.tool_approval",
     "mindroom.background_tasks",
+    "mindroom.delegation.fork_policy",
     "mindroom.delegation.state",
     "mindroom.logging_config",
     "mindroom.runtime_resolution",

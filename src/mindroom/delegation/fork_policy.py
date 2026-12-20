@@ -9,12 +9,20 @@ from typing import TYPE_CHECKING
 
 from mindroom.delegation.state import child_execution_identity
 from mindroom.delegation.storage import freeze_delegation_storage
+from mindroom.workers.placements import placement_for_session
 
 if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.delegation.state import DelegationChild
 
-__all__ = ["FORK_POLICY", "SessionForkError", "fork_policy", "require_fork_policy", "validate_fork_policy"]
+__all__ = [
+    "FORK_POLICY",
+    "SessionForkError",
+    "executed_fork_policy",
+    "fork_policy",
+    "require_fork_policy",
+    "validate_fork_policy",
+]
 
 FORK_POLICY = "_fork_policy"
 
@@ -51,20 +59,21 @@ def fork_policy(child: DelegationChild, config: Config) -> str:
     The primary's environment (such as OPENAI_BASE_URL) and network are outside this evidence.
     """
     scoped = config.resolve_agent(child.child_agent_name)
+    caller = config.get_agent(child.caller_agent_name)
     policy = [
         asdict(replace(child_execution_identity(child), session_id=None)),
         child.storage_bindings,
         freeze_delegation_storage(config, (child.caller_agent_name, child.child_agent_name)),
         child.agent_mode,
         asdict(child.persona) if child.persona is not None else None,
-        child.dedicated_worker,
+        (child.dedicated_worker, caller.dedicated_subagent_workers) if child.dedicated_worker else False,
         child.worker_resource_profile,
         asdict(child.worker_sandbox) if child.worker_sandbox is not None else None,
         config.get_agent(child.child_agent_name).model_dump(mode="json"),
         scoped.memory_backend,
         scoped.tools.tool_names,
         scoped.tools.injected,
-        config.get_agent(child.caller_agent_name).allow_ai_tags,
+        caller.allow_ai_tags,
         config.ai_policy.model_dump(mode="json") if config.ai_policy is not None else None,
         {name: (server.include_tools, server.exclude_tools) for name, server in config.mcp_servers.items()},
         config.defaults.model_dump(mode="json"),
@@ -73,6 +82,13 @@ def fork_policy(child: DelegationChild, config: Config) -> str:
         [entry.model_dump(mode="json") for entry in config.plugins],
     ]
     return hashlib.sha256(json.dumps(policy, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def executed_fork_policy(child: DelegationChild, config: Config) -> str | None:
+    """Attest only to the dedicated placement actually bound to this execution."""
+    if child.dedicated_worker and placement_for_session(child.session_id) is None:
+        return None
+    return fork_policy(child, config)
 
 
 def require_fork_policy(saved: str | None, actual: str) -> None:

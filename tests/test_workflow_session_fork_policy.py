@@ -10,11 +10,14 @@ import pytest
 from mindroom.config.budgets import BudgetsConfig
 from mindroom.config.models import CompactionConfig, ModelConfig, ModelPricing, ToolConfigEntry
 from mindroom.delegation.background import delegation_child
+from mindroom.delegation.lifecycle import running_child_run
 from mindroom.delegation.sessions import SubagentSessionError, reserve_subagent_turn
 from mindroom.delegation.state import child_execution_identity
 from mindroom.delegation.storage import open_child_storage
 from mindroom.delegation.targets import resolve_follow_up_target
 from mindroom.mcp.config import MCPServerConfig
+from mindroom.workers.placements import placement_for_session
+from mindroom.workers.runtime import idle_worker_cleanup_owner
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.fakes.summary_model import summary_model
 from tests.support.turn_mocks import install_model_providers
@@ -215,6 +218,63 @@ async def test_fork_refuses_widened_global_tool_config(stack: WorkflowStack, too
     with pytest.raises(NodeFailed, match="model, persona, tools or worker policy changed"):
         await stack.result("@2", "turn", ask("@1", 1, "Continue"))
     assert not model.requests
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["grant-revoked", "placement-unavailable", "ordinary-fallback"])
+async def test_fork_pins_dedicated_worker_placement(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str) -> None:
+    """The bound placement, not just the requested worker, must agree with a fork's policy."""
+    with workflow_stack(
+        tmp_path,
+        extra_tools=("workflow",),
+        other_agents=("helper",),
+        delegate_to=("helper",),
+        process_env={"MINDROOM_WORKER_BACKEND": "docker", "MINDROOM_WORKER_CLEANUP_INTERVAL_SECONDS": "30"},
+        require_approval=(),
+    ) as sibling:
+        config = live = sibling.context.config
+        caller = sibling.context.agent_name
+        config.agents[caller].dedicated_subagent_workers = True
+        sibling.context = replace(sibling.context, config_provider=lambda: live)
+        await sibling.open_jobs()
+        sibling.script_agents(monkeypatch)
+        await sibling.start()
+
+        async def check_fallback() -> None:
+            current = running_child_run()
+            assert current is not None
+            assert placement_for_session(current.child.session_id) is None
+
+        model = sibling.child_script(answer("Source"), answer("Branch"), agent="helper")
+        try:
+            with idle_worker_cleanup_owner():
+                await sibling.result("@0", "session", {"name": "parent", "agent": "helper", "dedicated_worker": True})
+                await sibling.result("@1", "turn", ask("@0", 1, "Investigate"))
+                if case != "ordinary-fallback":
+                    await sibling.result("@2", "session", fork("@0", 1, "branch"))
+                    await sibling.result("@3", "turn", ask("@2", 1, "Explore"))
+                if case == "grant-revoked":
+                    live = config.model_copy(deep=True)
+                    live.agents[caller].dedicated_subagent_workers = False
+                    model = sibling.child_script(answer("Fallback"), agent="helper")
+                    with pytest.raises(NodeFailed, match=r"worker policy changed|dedicated worker"):
+                        await sibling.result("@4", "turn", ask("@2", 2, "Continue"))
+                    assert not model.requests
+            if case == "placement-unavailable":
+                model = sibling.child_script(answer("Fallback"), agent="helper")
+                with pytest.raises(NodeFailed, match="dedicated worker"):
+                    await sibling.result("@4", "turn", ask("@2", 2, "Continue"))
+                assert not model.requests
+            elif case == "ordinary-fallback":
+                sibling.child_script([Await(check_fallback), *answer("Ordinary fallback")], agent="helper")
+                assert await sibling.result("@2", "turn", ask("@0", 2, "Continue")) == "Ordinary fallback"
+                with (
+                    idle_worker_cleanup_owner(),
+                    pytest.raises(NodeFailed, match="exact session history is unavailable"),
+                ):
+                    await sibling.result("@3", "session", fork("@0", 2, "branch"))
+        finally:
+            await sibling.close()
 
 
 @pytest.mark.asyncio
