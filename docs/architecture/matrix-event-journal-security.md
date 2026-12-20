@@ -22,6 +22,7 @@ A redaction one login observes is applied to the projection, pending journal row
   Settlement blanks it and keeps the row as proof the event already had its one turn, and context-only events are admitted settled without a payload.
   Unreadable history keeps only a settled envelope identity without its ciphertext, so a later decryption can add conversation context but never make the event actionable.
   Graph learning binds a source's first reply claim to an opaque scope fingerprint and records the run that delivered an acknowledged final answer, unless the source has a memory-mutation veto.
+  A fresh typed memory write proposal vetoes learning from a singleton source even if policy or a tool limit refuses the call, so automatic learning cannot circumvent a refusal to save it explicitly.
   These fields survive reply retention without storing any extra message text or tool arguments.
 - `visible_messages.content_json` holds the current visible body of each logical message and keeps no edit history.
   Redacting a message deletes its row and its held edits, and redacting the revision on screen clears the body in the same transaction, after which no read returns that message until a refetch installs the server's replacement.

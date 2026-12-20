@@ -1881,8 +1881,6 @@ depends_on = [
     "mindroom.tool_jobs.execution",
     "mindroom.tool_jobs.notices",
     "mindroom.tool_system.runtime_context",
-    "mindroom.tool_system.call_record",
-    "mindroom.reply_scope",
     "mindroom.tool_system.tool_hooks",
     "mindroom.usage.storage",
     "mindroom.custom_tools.read_tool_output",
@@ -11233,11 +11231,12 @@ visibility = [
 path = "mindroom.tool_system.call_record"
 depends_on = ["mindroom.tool_system.tool_function"]
 visibility = [
+    "mindroom.agent_loop",
     "mindroom.custom_tools.code_mode",
-    "mindroom.loop_hooks",
     "mindroom.reply_scope",
     "mindroom.tool_jobs.execution",
     "mindroom.tool_jobs.runtime",
+    "mindroom.tool_system.agent_tool_calls",
     "mindroom.tool_system.tool_hooks",
 ]
 
@@ -12345,6 +12344,7 @@ depends_on = [
     "mindroom.goal_mode",
     "mindroom.tool_system.tool_access",
     "mindroom.llm",
+    "mindroom.tool_system.call_record",
     "mindroom.tool_system.context_bound_streams",
     "mindroom.tool_system.invocation",
     "mindroom.tool_system.tool_function",
@@ -16724,6 +16724,7 @@ depends_on = [
     "mindroom.agent_cli.shell_contract",
     "mindroom.agent_loop",
     "mindroom.tool_jobs.control",
+    "mindroom.tool_system.call_record",
     "mindroom.tool_system.dedicated_threads",
     "mindroom.tool_system.runtime_context",
     "mindroom.tool_system.tool_access",

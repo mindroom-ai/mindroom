@@ -989,7 +989,10 @@ def fail_row(
     return applied
 
 
-def _veto_memory_learning(transaction: Transaction, principal_id: str, span: Span) -> None:
+def _veto_memory_proposal(transaction: Transaction, principal_id: str, reply_id: str, span_id: str) -> bool:
+    reply, span = lock_reply_and_span(transaction, principal_id, reply_id, span_id)
+    if not rl.admits_tool_start(reply, span):
+        return False
     sources = span.sources.discovery_event_ids or span.sources.logical_source_event_ids
     if len(sources) == 1:
         transaction.execute(
@@ -999,13 +1002,6 @@ def _veto_memory_learning(transaction: Transaction, principal_id: str, span: Spa
             """,
             (principal_id, sources[0]),
         )
-
-
-def _veto_memory_proposal(transaction: Transaction, principal_id: str, reply_id: str, span_id: str) -> bool:
-    reply, span = lock_reply_and_span(transaction, principal_id, reply_id, span_id)
-    if not rl.admits_tool_start(reply, span):
-        return False
-    _veto_memory_learning(transaction, principal_id, span)
     return True
 
 
@@ -1017,7 +1013,6 @@ def _start_tool_call(
     call_id: str,
     entry_json: str,
     now_ns: int,
-    memory_mutation: bool = False,
 ) -> bool:
     """Record a tool call before it runs only while its span may still start one; return whether it may run."""
     span = reply_spans.load(transaction, principal_id, span_id)
@@ -1032,8 +1027,6 @@ def _start_tool_call(
         entry_json=entry_json,
         now_ns=now_ns,
     )
-    if memory_mutation:
-        _veto_memory_learning(transaction, principal_id, span)
     return True
 
 
@@ -1151,7 +1144,7 @@ class ReplyStore(PrincipalRows):
         return await self._read(_memory_answers, room_id, candidates)
 
     async def veto_memory_proposal(self, reply_id: str, span_id: str) -> bool:
-        """Veto singleton evidence before checkpointing a native write that requires approval."""
+        """Veto singleton evidence for a fresh memory write proposal, only while this span is current."""
         return await self._write(_veto_memory_proposal, reply_id, span_id)
 
     async def start_tool_call(
@@ -1161,7 +1154,6 @@ class ReplyStore(PrincipalRows):
         call_id: str,
         entry_json: str,
         now_ns: int,
-        memory_mutation: bool = False,
     ) -> bool:
         """Record a tool call before the tool runs, when its span may still start one; return whether it may run."""
         return await self._write(
@@ -1170,7 +1162,6 @@ class ReplyStore(PrincipalRows):
             call_id=call_id,
             entry_json=entry_json,
             now_ns=now_ns,
-            memory_mutation=memory_mutation,
         )
 
     async def record_tool_call(self, *, span_id: str, call_id: str, entry_json: str, now_ns: int) -> None:

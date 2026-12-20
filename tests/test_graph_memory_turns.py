@@ -24,6 +24,7 @@ from mindroom.knowledge_graph.clients import MindRoomLLMClient
 from mindroom.knowledge_graph.ingestion import KnowledgeGraphIngestionWorker
 from mindroom.knowledge_graph.scope import graph_scope
 from mindroom.knowledge_graph.store import GraphitiStore, set_knowledge_graph_store
+from mindroom.llm.provider import TurnCompleted
 from mindroom.llm.runs import RunStatus
 from mindroom.matrix.message_content import MXC_TEXT_MAX_BYTES
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
@@ -338,6 +339,51 @@ async def test_graph_mutation_excludes_the_source_across_replay(
     store = _FakeStore()
     assert await _pass(_turn_worker(turn, store), config, now=time.time() + 5)
     assert not store.episodes
+
+
+@pytest.mark.asyncio
+async def test_graph_ignores_cut_off_memory_call_replayed_in_history(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Taking over a reply does not admit an old write-looking call that the output limit already refused."""
+    running = asyncio.Event()
+    proposal = tool_call("memory", "cut-off", action="add", content="Orchard")
+    *steps, completed = calls(proposal)
+    assert isinstance(completed, TurnCompleted)
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=True,
+        tools=["calculator", "memory"],
+        scripts={
+            "default": [
+                calls(tool_call("calculate", "check", action="multiply", a=2, b=3)),
+                [*steps, replace(completed, stop_reason="output_limit")],
+                _streams_then_blocks("Working on it.", running),
+                answer("Finished"),
+            ],
+        },
+    )
+    _enable_matrix_graph(turn)
+    text = "I work at Orchard"
+    request = replace(
+        _plain_request(_target()),
+        prompt=text,
+        original_human_prompts=((_SOURCE, text),),
+        matrix_run_metadata={MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: [_SOURCE]},
+    )
+    await _shut_down_after_showing(turn, running, "Working on it.", request=request)
+    await _restart_reply_runtime(turn)
+    assert await turn.runner.generate_response(request) == Owned()
+    final = await turn.final()
+    assert final is not None
+    assert final.acknowledged_event_id is not None
+    replay = turn.models["default"].requests[-1]
+    assert any(proposal in (message.tool_calls or ()) for message in replay.messages)
+    store = _FakeStore()
+    assert await _pass(_turn_worker(turn, store), turn.bot.config, now=time.time() + 5)
+    assert [episode.name for _, episode, _ in store.episodes] == [f"memory_human {_SOURCE}"]
 
 
 @pytest.mark.asyncio

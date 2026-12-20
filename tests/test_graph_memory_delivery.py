@@ -9,18 +9,22 @@ from typing import TYPE_CHECKING
 import nio
 import pytest
 
+from mindroom.agent_loop.tools import MAX_CONSECUTIVE_TOOL_FAILURES
 from mindroom.approval.tool_approval import shutdown_approval_runtime
 from mindroom.config.models import ToolConfigEntry
 from mindroom.event_journal.approval_calls import CallKey
 from mindroom.event_journal.approval_cards import ApprovalDecisionMetadata
 from mindroom.event_journal.models import EventClass, EventKind
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.types import EVENT_TOOL_BEFORE_BATCH, EVENT_TOOL_BEFORE_CALL
 from mindroom.llm.runs import RunStatus
 from mindroom.response_sources import Owned
 from mindroom.run_metadata_keys import GRAPH_MEMORY_INPUT_KEY, MATRIX_SOURCE_EVENT_IDS_METADATA_KEY
 from tests.approval_continuation_helpers import dispatch_approval
-from tests.fakes.scripted_model import answer, calls, tool_call
+from tests.fakes.scripted_model import answer, calls, raw_tool_call, tool_call
 from tests.journal_helpers import admit_dispatch_event
 from tests.response_runner_helpers import _plain_request, _target
+from tests.support.plugins import publish_hook_plugin
 from tests.test_graph_memory_turns import _enable_matrix_graph, _turn_worker
 from tests.test_knowledge_graph_ingestion import _FakeStore, _pass
 from tests.test_reply_endings_characterization import _REQUESTER, _ROOM, _SOURCE, _require_echo_approval, _turn
@@ -28,6 +32,7 @@ from tests.test_reply_endings_characterization import _REQUESTER, _ROOM, _SOURCE
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from mindroom.hooks.context import ToolBeforeBatchContext, ToolBeforeCallContext
     from mindroom.reply_turn.request import ResponseRequest
 
 
@@ -125,6 +130,131 @@ async def test_nested_memory_action_only_vetoes_writes(
     assert [episode.name for _, episode, _ in store.episodes] == (
         [f"memory_human {_SOURCE}"] if action == "search" else []
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("refusal", "action"),
+    [
+        *(
+            (refusal, action)
+            for refusal in ("native-batch", "native-call", "nested-call", "limit", "breaker")
+            for action in ("add", "search")
+        ),
+        ("native-batch", "update"),
+        ("nested-call", "delete"),
+    ],
+)
+async def test_graph_honors_memory_write_refused_before_tool_start(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    action: str,
+    refusal: str,
+) -> None:
+    """A declined write is still a save proposal; declining a read does not veto the source."""
+    reason = "Memory is unavailable for this request."
+
+    @hook(EVENT_TOOL_BEFORE_BATCH)
+    async def before_batch(ctx: ToolBeforeBatchContext) -> None:
+        for call in ctx.calls:
+            if call.tool_name == "memory":
+                call.decline(reason)
+
+    @hook(EVENT_TOOL_BEFORE_CALL)
+    async def before_call(ctx: ToolBeforeCallContext) -> None:
+        if ctx.tool_name == "memory":
+            ctx.decline(reason)
+
+    args = {
+        "add": {"content": "I work at Orchard"},
+        "update": {"memory_id": "orchard", "content": "I work at Orchard"},
+        "delete": {"memory_id": "orchard"},
+        "search": {"query": "Orchard"},
+    }[action]
+    proposal = tool_call("memory", "proposal", action=action, **args)
+    tools: list[str | ToolConfigEntry] = ["memory"]
+    prior = []
+    batch = calls(proposal)
+    detail = reason
+    if refusal == "nested-call":
+        tools = ["code_mode", ToolConfigEntry(name="memory", defer="code_mode")]
+        code = f"tool('memory.memory', action={action!r}, **{args!r})"
+        batch = calls(tool_call("code_mode", "proposal", code=code))
+    elif refusal == "limit":
+        tools.append("calculator")
+        batch = calls(tool_call("calculate", "first", action="multiply", a=2, b=3), proposal)
+        detail = "Tool call limit reached"
+    elif refusal == "breaker":
+        prior = [
+            calls(tool_call("memory", f"read-{i}", action="search", query="Orchard"))
+            for i in range(MAX_CONSECUTIVE_TOOL_FAILURES)
+        ]
+        detail = "with no success in between, so this call was not executed"
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=False,
+        tools=tools,
+        scripts={"default": [*prior, batch, answer("I didn't save anything.")]},
+    )
+    _enable_matrix_graph(turn)
+    if refusal == "limit":
+        turn.bot.config.agents["general"].max_tool_calls_per_turn = 1
+    hooks = [before_batch] if refusal == "native-batch" else [before_call]
+    turn.bot.orchestrator.hook_registry_state.registry = publish_hook_plugin(
+        turn.bot.config,
+        turn.bot.runtime_paths,
+        "decline-memory",
+        hooks,
+    ).hooks
+
+    request = _statement_request("Please keep this for later: I work at Orchard")
+    assert await turn.runner.generate_response(request) == Owned()
+    [run] = turn.agent_runs()
+    result = next(message for message in run.messages if message.role == "tool" and message.tool_call_id == "proposal")
+    assert detail in result.get_content_string()
+    assert run.terminal_answer() == "I didn't save anything."
+    final = await turn.final()
+    assert final is not None
+    assert final.acknowledged_event_id is not None
+
+    store = _FakeStore()
+    assert await _pass(_turn_worker(turn, store), turn.bot.config, now=time.time() + 5)
+    assert [episode.name for _, episode, _ in store.episodes] == (
+        [f"memory_human {_SOURCE}"] if action == "search" else []
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["unknown", "undecodable", "wrong-type", "nested-wrong-type"])
+async def test_graph_ignores_a_memory_call_without_a_valid_offered_write(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    kind: str,
+) -> None:
+    """A write-looking payload is not a typed proposal when the call is unknown or malformed."""
+    proposal = tool_call("memory", "proposal", action="add", content=42 if kind == "wrong-type" else "Orchard")
+    tools: list[str | ToolConfigEntry] = [] if kind == "unknown" else ["memory"]
+    if kind == "undecodable":
+        proposal = raw_tool_call("memory", "proposal", '{"action":"add","content":')
+    elif kind == "nested-wrong-type":
+        tools = ["code_mode", ToolConfigEntry(name="memory", defer="code_mode")]
+        proposal = tool_call("code_mode", "proposal", code="tool('memory.memory', action='add', content=42)")
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=False,
+        tools=tools,
+        scripts={"default": [calls(proposal), answer("Not saved.")]},
+    )
+    _enable_matrix_graph(turn)
+    assert await turn.runner.generate_response(_statement_request("I work at Orchard")) == Owned()
+    final = await turn.final()
+    assert final is not None
+    assert final.acknowledged_event_id is not None
+    store = _FakeStore()
+    assert await _pass(_turn_worker(turn, store), turn.bot.config, now=time.time() + 5)
+    assert [episode.name for _, episode, _ in store.episodes] == [f"memory_human {_SOURCE}"]
 
 
 @pytest.mark.asyncio

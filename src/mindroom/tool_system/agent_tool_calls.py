@@ -23,6 +23,7 @@ from mindroom.config.worker_backend import auxiliary_scratch_selected
 from mindroom.llm.events import ReportedCall
 from mindroom.llm.runs import RunRequirement
 from mindroom.tool_jobs.control import job_owns_execution
+from mindroom.tool_system.call_record import is_memory_write, record_memory_write_proposal
 from mindroom.tool_system.dedicated_threads import JOB_CALL_EXECUTOR
 from mindroom.tool_system.invocation import CallResult, model_tool_outcome, run_tool_call
 from mindroom.tool_system.progress import structured_result_requested
@@ -273,7 +274,7 @@ class PreparedAgentToolCatalog:
         authorize: Callable[[], Awaitable[None]] | None,
         *,
         exclusive: bool = True,
-        admit: Callable[[], AgentToolCallStep | AgentToolCallWaiting | None] | None = None,
+        admit: Callable[[], Awaitable[AgentToolCallStep | AgentToolCallWaiting | None]] | None = None,
     ) -> AsyncIterator[AgentToolCallStep | AgentToolCallWaiting | None]:
         """Run ``admit`` under the authority gate; yield its early event, if any, while pinning the catalog."""
         async with self._lock:
@@ -281,7 +282,10 @@ class PreparedAgentToolCatalog:
             if authorize is not None:
                 await authorize()
                 self._check_binding(binding)
-            early = admit() if admit is not None else None
+            early = None
+            if admit is not None:
+                early = await admit()
+                self._check_binding(binding)
             self._active_calls += 1
             self._idle.clear()
             if exclusive:
@@ -628,7 +632,7 @@ def execute_agent_shell_call(
     )
 
 
-def _admit_call(
+async def _admit_call(
     binding: PreparedAgentToolBinding,
     call_id: str,
     arguments: dict[str, object],
@@ -649,6 +653,8 @@ def _admit_call(
             validate_tool_arguments(validation_parameters, arguments, nullable_optional_parameters=nullable)
     except InvalidToolArgumentsError as exc:
         return _failure(binding, call_id, arguments, _invalid_arguments_reason(binding, arguments) or str(exc))
+    if requirement is None and is_memory_write(binding.function, arguments):
+        await record_memory_write_proposal()
     limit = catalog.max_tool_calls_per_turn
     if limit is not None and catalog._call_count >= limit:
         return _failure(binding, call_id, arguments, "Tool call limit reached")

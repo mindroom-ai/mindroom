@@ -55,7 +55,7 @@ from mindroom.reply_presentation import (
 )
 from mindroom.response_sources import ResponseSources
 from mindroom.stop import SpanRegistry
-from mindroom.tool_system.call_record import is_memory_mutation, recording_tool_calls, tool_call_summary_only
+from mindroom.tool_system.call_record import recording_tool_calls, tool_call_summary_only
 from mindroom.tool_system.context_scope import current_tool_call
 from mindroom.tool_system.events import (
     ToolTraceEntry,
@@ -326,6 +326,13 @@ class _SpanToolCalls:
     runtime: ReplyRuntime
     preview_limits: ToolTracePreviewLimits
 
+    async def memory_write_proposed(self) -> None:
+        handle = current_span()
+        if handle is None:
+            return
+        if not await self.runtime.store.replies.veto_memory_proposal(handle.reply_id, handle.span_id):
+            raise asyncio.CancelledError
+
     async def started(self, tool_name: str, args: Mapping[str, object]) -> str | None:
         handle = current_span()
         if handle is None:
@@ -337,7 +344,6 @@ class _SpanToolCalls:
             call_id=call_id,
             entry_json=_entry_json(replace(entry, type="tool_call_started")),
             now_ns=time.time_ns(),
-            memory_mutation=is_memory_mutation(tool_name, args),
         ):
             # A Stop committed before this start, or the span ended: the tool must not run. A synchronous tool's
             # hooks run on a thread the Stop's cancellation never reaches, so this refusal is what stops it.

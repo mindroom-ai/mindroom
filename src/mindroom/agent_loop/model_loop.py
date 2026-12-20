@@ -32,6 +32,7 @@ from mindroom.agent_loop.tools import (
     dispatch_tool_calls,
     failed_answer,
     failing_tool_stop_text,
+    has_memory_write_proposal,
     ignored_refusal,
     media_follow_up,
     plan_tool_batch,
@@ -70,6 +71,7 @@ from mindroom.llm.request_identity import request_prefixes
 from mindroom.llm.runs import RUN_LOOP_STOP_DETAIL, RUN_LOOP_STOP_REASON, RunRecord, RunRequirement, joined_texts
 from mindroom.logging_config import get_logger
 from mindroom.native_compaction import native_replay
+from mindroom.tool_system.call_record import record_memory_write_proposal
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.context_scope import turn_disallows_tools
 from mindroom.turn_restrictions import NO_TOOLS_DENIAL_MESSAGE
@@ -878,8 +880,7 @@ async def _run_tool_batch(
             else call
             for call, planned_call in zip(message.tool_calls, batch.calls, strict=True)
         ]
-        if hooks.plan_tool_batch is not None and batch.planned:
-            batch = await _plan_with_hook(hooks.plan_tool_batch, state, batch)
+        batch = await _plan_fresh_batch(hooks.plan_tool_batch, state, batch)
     _record_batch(record, batch)
     await _after_turn(hooks, state, request, message)
     _notify_usage_updated(hooks, state)
@@ -940,9 +941,11 @@ def _tool_batch_answers(
     raise error
 
 
-async def _plan_with_hook(plan: PlanToolBatchHook, state: LoopState, batch: ToolBatch) -> ToolBatch:
+async def _plan_fresh_batch(plan: PlanToolBatchHook | None, state: LoopState, batch: ToolBatch) -> ToolBatch:
     try:
-        return await plan(state, batch)
+        if has_memory_write_proposal(batch, state.offered.functions):
+            await record_memory_write_proposal()
+        return await plan(state, batch) if plan is not None and batch.planned else batch
     except asyncio.CancelledError:
         # The assistant message is already in history. Record this batch so recovery cannot match a reused call ID
         # to an earlier execution or treat a call we never dispatched as potentially having run.
