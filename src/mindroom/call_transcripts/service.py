@@ -1148,6 +1148,8 @@ class CallTranscriptService:
             try:
                 await self._external.require(call, deadline=deadline)
                 async with asyncio.timeout_at(deadline):
+                    # A config published during preflight invalidates the old capture before infer can consume it.
+                    self.configure_remote_speakers(self._config_provider())
                     splits = await self._remote_speech.infer(call.id, lines, self._clock())
                 if splits is None:
                     return lines  # No inference ran; the preflight already authorized ordinary publication.

@@ -394,6 +394,45 @@ async def test_pass_adds_only_a_bounded_preflight_to_ordinary_authorization(
 
 
 @pytest.mark.asyncio
+async def test_model_removed_during_preflight_never_starts_worker(
+    meeting: tuple[World, _TimedSTT, _Worker],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A published model-only change fences retained audio even before the runtime rebinds."""
+    world, _, worker = meeting
+    call = await world.service.join(ROOM, ANN, source_kind="external")
+    world.clock.advance(6)
+    await _remote_speech(world, call.id)
+    await world.service.leave(call.id, ANN)
+    await world.settled()
+
+    checking, release = asyncio.Event(), asyncio.Event()
+    external_room = world.room.external_room
+
+    async def gated(room_id: str, user_id: str, *, viewer_id: str | None = None) -> ExternalRoom | None:
+        checking.set()
+        await release.wait()
+        return await external_room(room_id, user_id, viewer_id=viewer_id)
+
+    monkeypatch.setattr(world.room, "external_room", gated)
+    world.clock.advance(DELAY)
+    await world.service.tick()
+    try:
+        await asyncio.wait_for(checking.wait(), 5)
+        world.config = _config(None)
+        release.set()
+        await asyncio.wait_for(world.settled(), 5)
+        assert not worker.started.is_set()
+        [message] = world.room.transcripts
+        [turn] = message.transcript.turns
+        assert turn.text == "Hello!"
+        assert turn.remote_speaker is None
+    finally:
+        release.set()
+        await world.service.stop()
+
+
+@pytest.mark.asyncio
 async def test_optional_split_write_failure_rolls_back_and_keeps_original_text(
     meeting: tuple[World, _TimedSTT, _Worker],
 ) -> None:
