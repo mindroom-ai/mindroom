@@ -202,7 +202,7 @@ async def _cancel(
     reserved: tuple[BackgroundJob, ...] = ()
     delivered = False
 
-    def reserve_cancel(job: BackgroundJob) -> None:
+    async def reserve_cancel(job: BackgroundJob) -> None:
         nonlocal reserved
         assert session is not None
         reserved = session.reserve_notices((job,))

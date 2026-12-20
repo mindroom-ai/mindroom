@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
+from mindroom.script_runs.manager import ScriptRunManager
 from mindroom.shell.supervisor import background_script_supervision_supported
 from mindroom.workflow_runs import peers
 from mindroom.workflow_runs.models import WorkflowNodeState, WorkflowRunState
@@ -295,6 +296,83 @@ async def _working_review(stack: LocalWorkflowStack) -> WorkflowNode:
     node = review()
     assert node is not None
     return node
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("workflow_database", ["sqlite", "postgres"], indirect=True)
+async def test_durable_revocation_rejects_fresh_skip_but_keeps_its_prior_receipt(
+    parity_stack: LocalWorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Plugin reload revokes calls before it cleans up the workflow and its reviewers."""
+    stack = parity_stack
+    stack.engine.agents = stack._agents
+    entered, release = asyncio.Queue[None](), asyncio.Event()
+
+    async def hang() -> None:
+        entered.put_nowait(None)
+        try:
+            await asyncio.Future()
+        finally:
+            await release.wait()
+
+    stack.child_script(*([Await(hang), *answer("never")] for _ in range(2)))
+    stack.script_agents(monkeypatch)
+    handle = await _start_job(
+        stack,
+        "from mindroom.workflow import agent, parallel\n\n"
+        'def main(args): return parallel(lambda: agent("A"), lambda: agent("B"))\n',
+    )
+    run_id = handle["run_id"]
+
+    def reviewers() -> list[WorkflowNode]:
+        return [node for node in stack.store.nodes(run_id) if node.handle and node.handle.dispatched]
+
+    try:
+        await stack.until(lambda: entered.qsize() == 2 and len(reviewers()) == 2)
+        accepted, fresh = reviewers()
+        assert fresh.handle is not None
+        before = stack.jobs.retained_job(fresh.handle.ref)
+        assert before is not None
+        assert before.status == "running"
+        receipt = await stack.call(
+            "workflow_write",
+            action="skip",
+            run_id=run_id,
+            node_id=f"n{accepted.seq}",
+            reason="Enough",
+            call_id="prior",
+        )
+        run = stack.store.get_run(run_id)
+        assert run.script_run_id is not None
+        assert isinstance(stack.scripts, ScriptRunManager)
+        revoked = await asyncio.to_thread(stack.scripts.request_revocation, run.script_run_id, reason="Plugin reload")
+        assert not revoked.accepts_calls
+        assert stack.engine.launch_for(run) is not None
+
+        with pytest.raises(CallFailed, match="no longer accepting live controls"):
+            await stack.call(
+                "workflow_write",
+                action="skip",
+                run_id=run_id,
+                node_id=f"n{fresh.seq}",
+                reason="Too late",
+                call_id="new",
+            )
+        assert stack.jobs.retained_job(fresh.handle.ref) == before
+        assert (
+            await stack.call(
+                "workflow_write",
+                action="skip",
+                run_id=run_id,
+                node_id=f"n{accepted.seq}",
+                reason="Enough",
+                call_id="prior",
+            )
+            == receipt
+        )
+    finally:
+        release.set()
 
 
 @pytest.mark.asyncio

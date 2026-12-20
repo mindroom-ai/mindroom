@@ -79,7 +79,6 @@ from mindroom.workflow_runs.limits import budget_exceeded, run_usage
 from mindroom.workflow_runs.models import (
     LIVE_NODE_STATES,
     RECHECK_SECONDS,
-    SERVED_RUN_STATES,
     DispatchHandle,
     WorkflowNode,
     WorkflowNodeState,
@@ -816,13 +815,13 @@ async def skip_agent(
         raise WorkflowRunStoreError(_SKIP_TARGET)
     refusal = engine.live_control_refusal(run)
 
-    def admit(job: BackgroundJob) -> None:
+    async def admit(job: BackgroundJob) -> None:
         saved = job.adapter.get(_WORKFLOW_SKIP_KEY)
         if isinstance(saved, dict) and saved.get("id") == op_id:
             return  # The same delivery never retargets a later job or changes the saved reason.
         if (
-            run.epoch != epoch
-            or run.state not in SERVED_RUN_STATES
+            not await run_blocking_until_complete(engine.attempt_is_live, run)
+            or run.epoch != epoch
             or run.finished_at is not None
             or engine.is_stopping(run.run_id, epoch=run.epoch)
         ):
