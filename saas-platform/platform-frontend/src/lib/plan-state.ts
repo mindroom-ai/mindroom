@@ -23,7 +23,10 @@ export function currentPlanTier(subscription: PlanFields | null | undefined): Su
 
 /** What an account whose plan cannot run an instance does next, as a sentence opener and a button. */
 export function planAction(state: Exclude<PlanState, 'active'>): { step: string; label: string; href: string } {
-  return state === 'none'
-    ? { step: 'A subscription is required', label: 'View billing', href: '/dashboard/billing' }
-    : { step: 'Add or restore billing', label: 'Open billing', href: '/dashboard/billing' }
+  if (state === 'none') return { step: 'A subscription is required', label: 'View billing', href: '/dashboard/billing' }
+  return {
+    step: state === 'ended' ? 'Check whether you can restore billing' : 'Add or restore billing',
+    label: 'Open billing',
+    href: '/dashboard/billing',
+  }
 }

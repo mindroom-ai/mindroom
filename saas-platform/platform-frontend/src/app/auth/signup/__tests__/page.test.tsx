@@ -11,7 +11,7 @@ jest.mock('@/components/auth/auth-wrapper', () => ({
 
 describe('SignupPage', () => {
   it.each([undefined, 'byok', 'hobby', 'pro'])('pauses direct signup with plan %s', async plan => {
-    render(await SignupPage({ searchParams: Promise.resolve({ plan }) }))
+    render(await SignupPage({ searchParams: Promise.resolve({ plan, redirect_to: undefined }) }))
 
     expect(screen.getByText(/isn’t accepting new customers/)).toBeInTheDocument()
     expect(screen.getByRole('link', { name: 'Sign in' })).toHaveAttribute('href', '/auth/login')

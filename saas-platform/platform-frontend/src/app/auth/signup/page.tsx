@@ -5,7 +5,7 @@ import { getServerRuntimeConfig } from '@/lib/runtime-config'
 import { headers } from 'next/headers'
 import Link from 'next/link'
 
-export default async function SignupPage({ searchParams }: { searchParams: Promise<{ plan?: string; redirect_to?: string }> }) {
+export default async function SignupPage({ searchParams }: { searchParams: Promise<{ redirect_to?: string }> }) {
   const { redirect_to } = await searchParams
   const { platformDomain } = getServerRuntimeConfig({ requireSupabase: false })
   const { nextTarget, switchQuery } = authPageRedirect(redirect_to, platformDomain)

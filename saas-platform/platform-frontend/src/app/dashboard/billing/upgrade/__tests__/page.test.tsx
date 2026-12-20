@@ -1,11 +1,11 @@
 import { fireEvent, render, screen } from '@testing-library/react'
 import '@testing-library/jest-dom'
 import UpgradePage from '../page'
-import { getPricingConfig } from '@/lib/api'
+import { createCheckoutSession, getPricingConfig, listInstances } from '@/lib/api'
 import { useSubscription } from '@/hooks/useSubscription'
 
 jest.mock('@/hooks/useSubscription', () => ({ useSubscription: jest.fn() }))
-jest.mock('@/lib/api', () => ({ getPricingConfig: jest.fn(), createCheckoutSession: jest.fn() }))
+jest.mock('@/lib/api', () => ({ getPricingConfig: jest.fn(), listInstances: jest.fn(), createCheckoutSession: jest.fn() }))
 jest.mock('@/lib/logger', () => ({ logger: { error: jest.fn() } }))
 
 const plan = (name: string, recommended: boolean) => ({
@@ -27,11 +27,12 @@ const pricing = {
   discounts: { annual_percentage: 20 },
 }
 
-const lapsedHobby = () => ({ tier: 'hobby', status: 'cancelled', can_run_instances: false, stripe_subscription_ended: true })
+const lapsedHobby = () => ({ account_id: 'owner', tier: 'hobby', status: 'cancelled', can_run_instances: false, stripe_subscription_ended: true })
 
 describe('UpgradePage', () => {
   beforeEach(() => {
     jest.clearAllMocks()
+    ;(listInstances as jest.Mock).mockResolvedValue({ instances: [{ status: 'stopped', lifecycle_stopped_at: '2026-12-01' }] })
     window.history.pushState({}, '', '/dashboard/billing/upgrade')
     ;(getPricingConfig as jest.Mock).mockResolvedValue(pricing)
     ;(useSubscription as jest.Mock).mockReturnValue({ subscription: lapsedHobby(), loading: false })
@@ -51,7 +52,7 @@ describe('UpgradePage', () => {
   })
 
   it("preselects a lapsed customer's own plan rather than the recommended one", async () => {
-    ;(useSubscription as jest.Mock).mockReturnValue({ subscription: { tier: 'byok', status: 'cancelled', can_run_instances: false, stripe_subscription_ended: true }, loading: false })
+    ;(useSubscription as jest.Mock).mockReturnValue({ subscription: { account_id: 'owner', tier: 'byok', status: 'cancelled', can_run_instances: false, stripe_subscription_ended: true }, loading: false })
 
     render(<UpgradePage />)
 
@@ -108,13 +109,57 @@ describe('UpgradePage', () => {
     expect(screen.queryByText(/free trial/)).not.toBeInTheDocument()
   })
 
+  it('does not mistake a failed subscription load for a pause', async () => {
+    ;(useSubscription as jest.Mock).mockReturnValue({ subscription: null, loading: false })
+    const { rerender } = render(<UpgradePage />)
+
+    expect(await screen.findByText(/could not load your subscription/i)).toBeInTheDocument()
+    expect(screen.queryByText(/subscriptions are paused/i)).not.toBeInTheDocument()
+
+    ;(useSubscription as jest.Mock).mockReturnValue({ subscription: lapsedHobby(), loading: false })
+    rerender(<UpgradePage />)
+    expect(await screen.findByText(/Selected:/)).toHaveTextContent('Hobby')
+  })
+
+  it('hides checkout for an ended plan after teardown', async () => {
+    ;(listInstances as jest.Mock).mockResolvedValue({ instances: [{ status: 'deprovisioned' }] })
+    render(<UpgradePage />)
+
+    expect(await screen.findByRole('link', { name: 'Self-host MindRoom' })).toHaveAttribute('href', '/#self-host')
+    expect(screen.queryByRole('button', { name: /Checkout/ })).not.toBeInTheDocument()
+  })
+
+  it('keeps recovery when a retained workspace follows a removed one', async () => {
+    ;(listInstances as jest.Mock).mockResolvedValue({ instances: [{ status: 'deprovisioned' }, { status: 'stopped' }] })
+    render(<UpgradePage />)
+
+    await screen.findByText(/Selected:/)
+    expect(screen.getByText(/if your workspace is still retained/i)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Continue to Checkout' })).toBeEnabled()
+  })
+
+  it('shows self-hosting and support when checkout reports a pause', async () => {
+    ;(createCheckoutSession as jest.Mock).mockResolvedValue({ paused: true })
+    render(<UpgradePage />)
+
+    await screen.findByText(/Selected:/)
+    fireEvent.click(screen.getByRole('button', { name: 'Continue to Checkout' }))
+
+    expect(await screen.findByRole('status')).toHaveTextContent(/new hosted subscriptions are paused/i)
+    expect(screen.getByRole('link', { name: 'Self-host MindRoom' })).toHaveAttribute('href', '/#self-host')
+    expect(screen.getByRole('link', { name: 'contact support' })).toHaveAttribute('href', 'mailto:support@mindroom.chat')
+    expect(screen.queryByRole('button', { name: /Checkout/ })).not.toBeInTheDocument()
+  })
+
   it('does not offer checkout to a free account following a plan link', async () => {
     window.history.pushState({}, '', '/dashboard/billing/upgrade?plan=pro')
     ;(useSubscription as jest.Mock).mockReturnValue({ subscription: { tier: 'free' }, loading: false })
 
     render(<UpgradePage />)
 
-    expect(await screen.findByText(/isn’t accepting new customers/)).toBeInTheDocument()
+    expect(await screen.findByText(/new hosted subscriptions are paused/i)).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: 'Self-host MindRoom' })).toHaveAttribute('href', '/#self-host')
+    expect(listInstances).not.toHaveBeenCalled()
     expect(screen.queryByRole('heading', { name: 'Pro' })).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: /Checkout/ })).not.toBeInTheDocument()
   })
