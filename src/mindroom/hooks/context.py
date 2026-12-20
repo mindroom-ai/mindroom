@@ -492,7 +492,7 @@ class FinalResponseDraft:
 
 @dataclass(frozen=True, slots=True)
 class ResponseResult:
-    """Final outcome with the visible root and, when proven, the exact Matrix write."""
+    """Final outcome with the visible root and, when proven, a single Matrix write for the answer."""
 
     response_text: str
     response_event_id: str

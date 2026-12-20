@@ -967,6 +967,41 @@ async def test_a_turn_that_creates_its_own_reply_reports_sent(
     }
 
 
+@pytest.mark.parametrize("edit", [False, True], ids=["create", "edit"])
+@pytest.mark.parametrize("split", [False, True], ids=["unsplit", "split"])
+async def test_reply_revision_requires_one_frozen_write(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    edit: bool,
+    split: bool,
+) -> None:
+    """Native sends stay intact, but can only identify the complete answer with one revision when unsplit."""
+    body = "A finding.\n\n" * 8_000 + "Last finding." if split else "A finding."
+    turn = await _turn(tmp_path, monkeypatch, streaming=False, scripts={"default": [answer(body)]})
+    turn.bot.config.defaults.large_message_strategy = "split"
+    if not edit:
+        monkeypatch.setattr(turn.runner, "_has_queued_forced_compaction", AsyncMock(return_value=True))
+
+    assert await turn.runner.generate_response(_plain_request(_target())) == Owned()
+    final = await turn.final()
+    assert final is not None
+    assert final.acknowledged_event_id is not None
+    assert final.edits_event_id == ("$sent0" if edit else None)
+    bodies = turn.homeserver.bodies[1:] if edit else turn.homeserver.bodies
+    assert (len(bodies) > 1) is split
+    assert "".join(bodies) == body
+    assert (await turn.reply()).state is rl.ReplyState.COMPLETED
+    assert not await turn.pending()
+
+    live = turn.hooks.payload("after")
+    restored = await turn.runner.approvals._approval_outcome_from_delivery(final)
+    assert live["text"] == restored.final_visible_body == body
+    assert live["event_id"] == restored.event_id == "$sent0"
+    assert live["delivery_kind"] == restored.delivery_kind == ("edited" if edit else "sent")
+    expected_revision = None if split else final.acknowledged_event_id
+    assert (live["revision_id"], restored.event_revision_id) == (expected_revision, expected_revision)
+
+
 async def test_a_final_only_answer_that_edits_its_own_stream_placeholder_reports_edited(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

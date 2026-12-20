@@ -1264,7 +1264,7 @@ class ApprovalContinuationRunner:
         return FinalDeliveryOutcome(
             ending=ending,
             event_id=event_id,
-            event_revision_id=acknowledged_event_id if isinstance(ending, Completed) else None,
+            event_revision_id=delivery.single_event_revision_id if isinstance(ending, Completed) else None,
             is_visible_response=True,
             final_visible_body=body,
             delivery_kind="edited" if delivery.edits_event_id is not None else "sent",

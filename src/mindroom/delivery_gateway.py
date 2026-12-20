@@ -35,6 +35,7 @@ from mindroom.event_journal.matrix_delivery import (
     SendDelivery,
     StuckDelivery,
 )
+from mindroom.event_journal.models import MATRIX_SEGMENT_PAYLOADS_RESULT_KEY
 from mindroom.event_journal.outbox import RUN_SUCCEEDED_RESULT_KEY, matrix_delivery_payload
 from mindroom.event_journal.projection import ProjectedEvent, replacement_target, thread_root
 from mindroom.event_journal.replies import (
@@ -188,7 +189,6 @@ __all__ = [
 logger = get_logger(__name__)
 
 _BEFORE_RESPONSE_HOOK_FAILURE_TEXT = "Response failed. Please retry."
-_SEGMENT_PAYLOADS_RESULT_KEY = "io.mindroom.matrix_segment_payloads"
 
 
 type _FailedDeliveries = Mapping[tuple[str, DeliveryStage], StuckDelivery]
@@ -206,8 +206,8 @@ def _continuation_payloads(result: Mapping[str, object] | None) -> tuple[dict[st
     """Read the frozen continuation list from an outbox result, if present."""
     if result is None:
         return ()
-    raw_payloads = result.get(_SEGMENT_PAYLOADS_RESULT_KEY, [])
-    assert isinstance(raw_payloads, list), f"corrupt outbox result: {_SEGMENT_PAYLOADS_RESULT_KEY} is not a list"
+    raw_payloads = result.get(MATRIX_SEGMENT_PAYLOADS_RESULT_KEY, [])
+    assert isinstance(raw_payloads, list), f"corrupt outbox result: {MATRIX_SEGMENT_PAYLOADS_RESULT_KEY} is not a list"
     return tuple(dict(cast("dict[str, Any]", payload)) for payload in raw_payloads)
 
 
@@ -582,9 +582,9 @@ class _PreparedAnswer:
 
 @dataclass(frozen=True, slots=True)
 class _DeliveredReplyEvent(DeliveredMatrixEvent):
-    """A durable reply row: event_id remains the visible root, distinct from the write's receipt."""
+    """A durable reply row: event_id remains the visible root even without a single-write revision."""
 
-    event_revision_id: str
+    event_revision_id: str | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -593,7 +593,7 @@ class _DeliveredText:
 
     event_id: str
     body: str
-    event_revision_id: str
+    event_revision_id: str | None
 
 
 @dataclass(frozen=True)
@@ -1285,10 +1285,22 @@ class DeliveryGateway:
             captured = dict(prepared.payload)
         else:
             captured = cast("_ResponseIntent", prepared.response_intent)["content"]
+        try:
+            frozen = await self.deps.outbox.load_matrix_delivery(
+                delivery_id=delivery.enqueue.delivery_id,
+                stage=delivery.enqueue.stage,
+            )
+        except Exception:
+            self.deps.logger.exception(
+                "Could not verify the acknowledged reply row",
+                delivery_id=delivery.enqueue.delivery_id,
+            )
+            frozen = None
+        revision_id = None if frozen is None else frozen.single_event_revision_id
         return _DeliveredReplyEvent(
             event_id,
-            await self._acknowledged_content(delivery.enqueue.delivery_id, delivery.enqueue.stage, captured),
-            delivery.event_id,
+            captured if frozen is None or frozen.payload is None else dict(frozen.payload),
+            revision_id if revision_id == delivery.event_id else None,
         )
 
     async def _acknowledge_reply_compactions(self, recorder: ReplyCompactions, row: ReplyRowEnqueue) -> None:
@@ -3051,7 +3063,7 @@ class DeliveryGateway:
         result = pending.result
         if segmented is not None:
             prepared = segmented.first
-            result = {**(result or {}), _SEGMENT_PAYLOADS_RESULT_KEY: list(segmented.continuations)}
+            result = {**(result or {}), MATRIX_SEGMENT_PAYLOADS_RESULT_KEY: list(segmented.continuations)}
             self.deps.logger.info(
                 "Prepared lossless Matrix response segmentation",
                 delivery_id=pending.delivery_id,

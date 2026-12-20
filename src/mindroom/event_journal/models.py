@@ -21,6 +21,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "FOLLOW_UP_ID_PREFIX",
+    "MATRIX_SEGMENT_PAYLOADS_RESULT_KEY",
     "RUNTIME_SOURCE_KINDS",
     "TURN_BACKED_KINDS",
     "WORKFLOW_CONTROL_FOLLOW_UP_ID_PREFIX",
@@ -58,6 +59,8 @@ __all__ = [
     "UnreadableMatrixDelivery",
     "VisibleMessage",
 ]
+
+MATRIX_SEGMENT_PAYLOADS_RESULT_KEY = "io.mindroom.matrix_segment_payloads"
 
 
 class IngestionConsumerBindingError(RuntimeError):
@@ -524,6 +527,18 @@ class MatrixDelivery:
     def permanently_failed(self) -> bool:
         """Return whether this immutable payload has a terminal refusal."""
         return self.permanent_failure_reason is not None
+
+    @property
+    def single_event_revision_id(self) -> str | None:
+        """Identify the acknowledged write only when the frozen output has no continuation events."""
+        if (
+            self.payload is None
+            or self.retired
+            or self.permanently_failed
+            or (self.result is not None and self.result.get(MATRIX_SEGMENT_PAYLOADS_RESULT_KEY, []) != [])
+        ):
+            return None
+        return self.acknowledged_event_id
 
     @property
     def resolved(self) -> bool:

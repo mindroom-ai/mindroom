@@ -788,7 +788,8 @@ ResponseResult(
 ```
 
 In `message:after_response`, `ctx.result.response_event_id` identifies the original visible Matrix event, even when the reply was edited.
-Use `ctx.result.response_event_revision_id` to bind to the exact answer: it is the original event ID on a direct send, the terminal `m.replace` event ID on an edit (including when the streamed reply's `delivery_kind` is `"sent"`), or `None` when the exact write is not proven.
+Use `ctx.result.response_event_revision_id` to bind to an answer delivered in one proven Matrix write: it is the original event ID on a direct send or the terminal `m.replace` event ID on an edit (including when the streamed reply's `delivery_kind` is `"sent"`).
+It is `None` when MindRoom splits the answer across multiple events or cannot prove the write; `response_event_id` still identifies the visible root and `response_text` still contains the answer.
 
 `TurnIntent` is one of `"user_message"`, `"managed_message"`, `"router_handoff"`, `"router_notice"`, `"scheduled_fire"`, `"external_trigger"`, `"hook_message"`, `"hook_dispatch"`, `"trusted_internal_relay"`, or `"job_follow_up"`.
 `origin.may_dispatch_without_mention` is true for `hook_dispatch`, `external_trigger`, `router_handoff`, and `scheduled_fire` turns.
