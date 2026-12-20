@@ -175,7 +175,11 @@ class _Access:
         try:
             if self.route() == route and await self.source_current():
                 with isolated_model_logging():
-                    async with IsolatedHttpClient(route, prepare_dispatch) as client:
+                    async with IsolatedHttpClient(
+                        route,
+                        prepare_dispatch,
+                        source_current=self.source_current,
+                    ) as client:
                         provider = await asyncio.to_thread(build_isolated_model_provider, config, paths, route, client)
                         result = await complete_prompt_with_failed_usage(
                             provider,

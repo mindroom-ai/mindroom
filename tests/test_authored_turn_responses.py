@@ -7,8 +7,8 @@ import json
 from contextlib import suppress
 from dataclasses import replace
 from typing import TYPE_CHECKING
-from unittest.mock import AsyncMock
 
+import nio
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
@@ -24,8 +24,10 @@ from mindroom.plugin_api import (
 )
 from mindroom.providers.isolated import IsolatedHttpClient
 from mindroom.usage.stats import collect_admin_usage
+from tests.access_schema_support import joined_members_response, member_event, refresh_memberships
 from tests.bot_helpers import _hook_plugin, unique_room_send_responses
 from tests.response_runner_helpers import _bot, _noop_typing
+from tests.runtime_fixture_helpers import make_matrix_client_mock
 from tests.support.turn_deps import unwrap_extracted_collaborator
 from tests.support.turn_mocks import patch_response_runner_module
 from tests.test_authored_turn import _chat_stream, _human_request, _source_edit
@@ -36,15 +38,29 @@ if TYPE_CHECKING:
     from typing import Literal
 
     import httpx2
-    import nio
 
     from mindroom.llm.provider import ModelProvider, ModelRequest, StreamEvent
     from mindroom.plugin_api import AfterResponseContext, AuthoredTurnContext
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
 @pytest.mark.parametrize("api", ["chat_completions", "responses"])
-@pytest.mark.parametrize("revocation", [None, "edit", "requester", "source", "observer", "observer_cancel", "headers"])
+@pytest.mark.parametrize(
+    "revocation",
+    [
+        None,
+        "edit",
+        "requester",
+        "source",
+        "observer",
+        "observer_cancel",
+        "headers",
+        "headers_edit",
+        "headers_requester",
+        "headers_source",
+    ],
+)
 async def test_isolated_after_response_wire_is_stateless(  # noqa: C901, PLR0915 - one wire flow across dispatch stages
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -57,6 +73,13 @@ async def test_isolated_after_response_wire_is_stateless(  # noqa: C901, PLR0915
     runner = unwrap_extracted_collaborator(bot._response_runner)
     config = runner.deps.runtime.config
     request, _ = _human_request(bot)
+    paths = runner.deps.runtime_paths
+    memberships = runner.deps.runtime.agent_reply_memberships
+    observer = make_matrix_client_mock()
+    observer.joined_rooms.return_value = nio.JoinedRoomsResponse(rooms=[request.room_id])
+    observer.joined_members.return_value = joined_members_response(request.room_id, request.user_id)
+    await refresh_memberships(memberships, config, paths, observer)
+    assert await runner.locked.request_remains_authorized(request)
     operation = "responses" if api == "responses" else "chat/completions"
     received = bytearray()
     wire_started, wire_finished = asyncio.Event(), asyncio.Event()
@@ -64,8 +87,16 @@ async def test_isolated_after_response_wire_is_stateless(  # noqa: C901, PLR0915
     refused: list[IsolatedCompletionError] = []
     cancelled = False
     paused, resume = asyncio.Event(), asyncio.Event()
-    barrier = {"edit": "authorize", "requester": "authorize", "observer_cancel": "observer"}.get(revocation, revocation)
-    proof_issued, consent, edited = False, True, False
+    barrier = {
+        "edit": "authorize",
+        "requester": "authorize",
+        "observer_cancel": "observer",
+        "headers_edit": "headers",
+        "headers_requester": "headers",
+    }.get(revocation, revocation)
+    expect_headers = barrier in {"headers", "headers_source"}
+    headers_written = False
+    authorizations, consent, edited = 0, True, False
 
     async def pause(stage: str) -> None:
         if stage == barrier:
@@ -73,8 +104,8 @@ async def test_isolated_after_response_wire_is_stateless(  # noqa: C901, PLR0915
             await resume.wait()
 
     async def replacements(*_args: object, **_kwargs: object) -> AsyncIterator[nio.RoomMessageText]:
-        if proof_issued:
-            await pause("source")
+        if authorizations:
+            await pause("headers_source" if headers_written else "source")
         if edited:
             yield _source_edit()
 
@@ -98,14 +129,16 @@ async def test_isolated_after_response_wire_is_stateless(  # noqa: C901, PLR0915
     send = IsolatedHttpClient.send
 
     async def trace(event: str, _info: Mapping[str, object]) -> None:
+        nonlocal headers_written
         if event == "http11.send_request_headers.complete":
+            headers_written = True
             await pause("headers")
 
     async def traced_send(client: IsolatedHttpClient, request: httpx2.Request, *, stream: bool) -> httpx2.Response:
         request.extensions["trace"] = trace
         return await send(client, request, stream=stream)
 
-    if barrier == "headers":
+    if expect_headers:
         monkeypatch.setattr(IsolatedHttpClient, "send", traced_send)
 
     async def wire(req: web.Request) -> web.Response:
@@ -147,9 +180,9 @@ async def test_isolated_after_response_wire_is_stateless(  # noqa: C901, PLR0915
         return consent
 
     async def authorize() -> Callable[[], bool]:
-        nonlocal proof_issued
+        nonlocal authorizations
         await pause("authorize")
-        proof_issued = True
+        authorizations += 1
         return still_consents
 
     @hook(EVENT_MESSAGE_AFTER_RESPONSE)
@@ -188,24 +221,31 @@ async def test_isolated_after_response_wire_is_stateless(  # noqa: C901, PLR0915
                 turn = tasks.create_task(runner.generate_response(request))
                 if revocation is not None:
                     await paused.wait()
-                    if revocation == "edit":
+                    if expect_headers:
+                        await wire_started.wait()
+                    if revocation in {"edit", "headers_edit"}:
                         edited = True
-                    elif revocation == "requester":
-                        monkeypatch.setattr(runner.locked, "request_remains_authorized", AsyncMock(return_value=False))
+                    elif revocation in {"requester", "headers_requester"}:
+                        assert memberships.apply_member_event(
+                            config,
+                            request.room_id,
+                            member_event(request.user_id, "leave", previous="join"),
+                            control_user_id=observer.user_id,
+                        )
+                        assert not await runner.locked.request_remains_authorized(request)
                     elif revocation == "observer_cancel":
                         turn.cancel()
                     else:
-                        if barrier == "headers":
-                            await wire_started.wait()
                         consent = False
                     resume.set()
-                    if barrier == "headers":
+                    if expect_headers:
                         await wire_finished.wait()
 
+    assert authorizations == 1
     assert cancelled is (revocation == "observer_cancel")
     if revocation is not None:
         assert received == b""
-        assert wire_started.is_set() is (barrier == "headers")
+        assert wire_started.is_set() is expect_headers
         assert completions == []
         assert len(refused) == (revocation != "observer_cancel")
         return
@@ -216,6 +256,6 @@ async def test_isolated_after_response_wire_is_stateless(  # noqa: C901, PLR0915
     assert "previous_response_id" not in body
     assert "Public answer" in json.dumps(body["input" if api == "responses" else "messages"])
     assert completions == (["Translated answer"] if api == "responses" else ["Isolated answer"])
-    usage = collect_admin_usage(config=config, runtime_paths=runner.deps.runtime_paths, include_requests=True)
+    usage = collect_admin_usage(config=config, runtime_paths=paths, include_requests=True)
     assert usage.totals.total_tokens == 13
     assert usage.session_count == 0

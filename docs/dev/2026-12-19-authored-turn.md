@@ -23,7 +23,8 @@ After checking the route, call `await turn.complete(prompt: str, *, route: Isola
 The required `authorize` callback runs after request preparation and returns `None` if the plugin cannot verify current consent and the live room audience.
 Otherwise it returns a synchronous predicate that reads the plugin's local revocation state without I/O or side effects and returns literal `True` only while that proof is still valid.
 Core verifies the current source revision, replacement relations, and requester after awaiting the plugin's proof, so an edit during the plugin lookup still refuses dispatch.
-Core checks the predicate and live host policy again after recording the attempt and when handing the private body to the HTTP transport, which can already have sent headers.
+Core rechecks the predicate and live host policy after recording the attempt.
+After the HTTP transport has opened the connection and written headers, Core repeats the live source and requester checks, then rechecks live host policy and the predicate before releasing the private body.
 A missing, invalid, or failing proof refuses the body without logging its error details.
 This is not an atomic snapshot of Matrix and plugin state: a change that has not been observed locally or occurs after the transport has taken the body cannot recall it.
 `IsolatedCompletionError` is the payload-free refusal or failure, and cancellation still propagates as `asyncio.CancelledError`.

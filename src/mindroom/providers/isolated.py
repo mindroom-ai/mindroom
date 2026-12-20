@@ -178,12 +178,13 @@ async def _ignore_send(_body: Mapping[str, Any]) -> None:
 class _GuardedBody(httpx2.AsyncByteStream):
     payload: bytes
     validate: Callable[[], bool] | None
+    source_current: Callable[[], Awaitable[bool]]
 
-    def require_current(self) -> None:
+    def require_current(self, *, source_is_current: bool = True) -> None:
         task = asyncio.current_task()
         if task is not None and task.cancelling():
             raise asyncio.CancelledError
-        allowed = self.validate is not None and self.validate() is True
+        allowed = source_is_current is True and self.validate is not None and self.validate() is True
         if task is not None and task.cancelling():
             raise asyncio.CancelledError
         if not allowed:
@@ -192,8 +193,8 @@ class _GuardedBody(httpx2.AsyncByteStream):
 
     @override
     async def __aiter__(self) -> AsyncIterator[bytes]:
-        # The transport pulls this after opening the connection and writing headers.
-        self.require_current()
+        # Opening the connection and writing headers can outlast the earlier source proof.
+        self.require_current(source_is_current=await self.source_current())
         yield self.payload
 
 
@@ -204,10 +205,13 @@ class IsolatedHttpClient(httpx2.AsyncClient):
         self,
         route: IsolatedModelRoute,
         prepare_dispatch: Callable[[], Awaitable[Callable[[], bool] | None]],
+        *,
+        source_current: Callable[[], Awaitable[bool]],
     ) -> None:
         super().__init__(trust_env=False, follow_redirects=False)
         self.route = route
         self._prepare_dispatch = prepare_dispatch
+        self._source_current = source_current
         self._on_dispatch = _ignore_send
         self._sent = False
 
@@ -241,7 +245,7 @@ class IsolatedHttpClient(httpx2.AsyncClient):
         ):
             msg = "Isolated model dispatch refused."
             raise ValueError(msg)
-        guarded = _GuardedBody(payload, await self._prepare_dispatch())
+        guarded = _GuardedBody(payload, await self._prepare_dispatch(), self._source_current)
         guarded.require_current()
         self._sent = True
         await self._on_dispatch(body)
