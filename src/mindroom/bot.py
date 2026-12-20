@@ -1513,6 +1513,19 @@ class AgentBot:
         """Return whether this bot's receive loop has caught up, so its account observes room members."""
         return self.orchestrator.agent_reply_membership_sync.observer_is_open(self.matrix_id.full_id)
 
+    def room_observer_session(self) -> DurableSync | None:
+        """Return the owned Matrix session while its room membership observer is open."""
+        session = self._ingestion_session
+        if (
+            session is None
+            or session.client is not self.client
+            or session.closing
+            or session.poisoned
+            or not self.observes_room_members
+        ):
+            return None
+        return session
+
     @property
     def can_receive_matrix_http(self) -> bool:
         """Return whether this bot is eligible for room-scoped Matrix HTTP discovery."""

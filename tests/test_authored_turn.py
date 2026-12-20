@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from dataclasses import replace
 from functools import partial
@@ -11,6 +12,7 @@ from unittest.mock import AsyncMock, Mock
 
 import nio
 import pytest
+import pytest_asyncio
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 from fastapi import FastAPI, HTTPException, Request
@@ -18,6 +20,7 @@ from nio.durable import RecordKind, SyncRecord
 
 from mindroom import plugin_http
 from mindroom.ai import stream_agent_response
+from mindroom.api import room_reads
 from mindroom.api.app_state import EmbeddedRuntime, ensure_app_state
 from mindroom.api.client_sessions import client_session_store
 from mindroom.config.agent import AgentConfig
@@ -31,6 +34,7 @@ from mindroom.hooks import authored as authored_hooks
 from mindroom.hooks.registry import HookRegistry
 from mindroom.journal_dispatch import _route_as_message
 from mindroom.matrix.client_visible_messages import RawRoomEventResponse
+from mindroom.matrix.durable_ingestion import _consume_one_ingestion_batch
 from mindroom.matrix.room_membership import invalidate_membership_lookups
 from mindroom.matrix_content_keys import ROUTE_EVENT_TYPE, STREAM_STATUS_KEY
 from mindroom.plugin_api import (
@@ -69,11 +73,13 @@ from tests.authored_turn_helpers import (
 from tests.bot_helpers import unique_room_send_responses
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import entity_ids
+from tests.journal_helpers import membership_position
 from tests.response_runner_helpers import _noop_typing, _target
 from tests.runtime_fixture_helpers import readable_text_sidecar
 from tests.support.delivery import parsed_route
 from tests.support.turn_deps import unwrap_extracted_collaborator
 from tests.support.turn_mocks import install_model_providers, patch_response_runner_module
+from tests.test_durable_ingestion_runtime import _consume_frame, _owned_session, _rooms_frame
 from tests.test_response_payload_preparation import _preparation
 
 if TYPE_CHECKING:
@@ -81,6 +87,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     import httpx2
+    from nio.durable import DurableSync
 
     from mindroom.bot import AgentBot
     from mindroom.event_journal.store import EventJournalStore
@@ -528,18 +535,140 @@ async def _assert_reply_lookup_vetoes(
         assert await read() is None
 
 
+async def _admit_authored_sync(bot: AgentBot, session: DurableSync) -> None:
+    async with asyncio.timeout(5):
+        while await _consume_one_ingestion_batch(session, bot.journal_principal(), account_id=session.client.user_id):
+            pass
+
+
+@pytest_asyncio.fixture
+async def authored_ack_owner(
+    tmp_path: Path,
+    journal_store: EventJournalStore,
+) -> AsyncIterator[tuple[AgentBot, DurableSync]]:
+    """Admit an initial join from a real owned source, keeping the fake send transport for delivery."""
+    bot = _authored_bot(tmp_path, journal_store=journal_store)
+    bot.running = True
+    delivery_client = bot.client
+    async with _owned_session(bot) as session:
+        bot.mark_sync_loop_started()
+        await _consume_frame(bot, session, _rooms_frame("initial", bot.rooms))
+        assert bot.orchestrator.agent_reply_membership_sync.observer_frame_settled(session.client.user_id)
+        bot.client = delivery_client
+        yield bot, session
+
+
+async def _assert_reply_lookup_across_rejoin(
+    bot: AgentBot,
+    session: DurableSync,
+    room_id: str,
+    read: Callable[[], Awaitable[tuple[str, str] | None]],
+) -> None:
+    principal = bot.journal_principal()
+    admitted = await membership_position(principal, room_id)
+    assert admitted.membership == "join"
+    original = session.client.rooms[room_id]
+    own_event = {"type": "m.room.member", "sender": session.client.user_id, "state_key": session.client.user_id}
+    leave = {**own_event, "event_id": "$leave", "origin_server_ts": 2, "content": {"membership": "leave"}}
+    rejoin = {**own_event, "event_id": "$rejoin", "origin_server_ts": 3, "content": {"membership": "join"}}
+    frame = json.loads(_rooms_frame("rejoined", [room_id]))
+    frame["rooms"]["join"][room_id]["timeline"]["events"] = [leave, rejoin]
+    await session._accept_response(json.dumps(frame).encode())
+    assert session.client.rooms[room_id] is not original
+    assert await session.next_batch() is not None
+    assert await membership_position(principal, room_id) == admitted
+    while_retained = await read()
+
+    await _admit_authored_sync(bot, session)
+    current = await membership_position(principal, room_id)
+    assert current.membership == "join"
+    assert current.membership_epoch > admitted.membership_epoch
+    assert await read() is None
+    assert while_retained is None, "old ACK must not cross a producer-observed rejoin"
+
+
+async def _assert_ack_observer_vetoes(
+    bot: AgentBot,
+    session: DurableSync,
+    read: Callable[[], Awaitable[tuple[str, str] | None]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    blocked = AsyncMock(side_effect=asyncio.Event().wait)
+    with monkeypatch.context() as patch:
+        patch.setattr(room_reads, "_ROOM_READ_TIMEOUT_SECONDS", 0)
+        patch.setattr(session, "next_batch", blocked)
+        assert await read() is None
+        blocked.assert_awaited_once()
+
+    async def lose_owner_after_read(
+        _room_id: str,
+        reader: Callable[[], Awaitable[tuple[str, str] | None]],
+        _failure: str,
+    ) -> tuple[str, str] | None:
+        result = await reader()
+        assert result == ("$placeholder", "$answer")
+        patch.setattr(bot, "_ingestion_session", None)
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(plugin_http, "bounded_room_read", lose_owner_after_read)
+        assert await read() is None
+
+    bot.invalidate_agent_reply_memberships(reason="test_observer_closed")
+    assert await read() is None
+    bot.mark_sync_loop_started()
+    assert bot.orchestrator.agent_reply_membership_sync.observer_frame_settled(session.client.user_id)
+    assert await read() == ("$placeholder", "$answer")
+
+
+async def _assert_recovered_authored_ack(
+    bot: AgentBot,
+    session: DurableSync,
+    turn: AuthoredTurn,
+    body: str,
+    *,
+    split: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app = _reply_lookup_app(bot)
+    lookup = partial(
+        plugin_http.acknowledged_authored_reply,
+        room_id=turn.room_id,
+        sender_id=turn.agent_user_id,
+        source_event_id=turn.source_event_id,
+        source_timestamp_ms=turn.server_timestamp_ms,
+        span_id=turn.span_id,
+        thread_id=turn.thread_id,
+    )
+    read = partial(lookup, _as_reply_reader(app, turn.author_id))
+    with monkeypatch.context() as patch:
+        patch.setattr(bot, "client", session.client)
+        assert await read() is None
+    assert (await bot._delivery_gateway.recover_deliveries()).recovered == 1
+    monkeypatch.setattr(bot, "client", session.client)
+    await _assert_reply_lookup_vetoes(
+        app,
+        turn,
+        lookup,
+        expected=None if split else ("$placeholder", "$answer"),
+        body=body,
+        monkeypatch=monkeypatch,
+    )
+    if not split:
+        await _assert_ack_observer_vetoes(bot, session, read, monkeypatch)
+        await _assert_reply_lookup_across_rejoin(bot, session, turn.room_id, read)
+
+
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("enforce_turn_authorization")
 @pytest.mark.parametrize("split", [False, True], ids=["one-event", "split"])
 async def test_acknowledged_authored_reply_after_owed_delivery(
-    tmp_path: Path,
-    journal_store: EventJournalStore,
+    authored_ack_owner: tuple[AgentBot, DurableSync],
     monkeypatch: pytest.MonkeyPatch,
     split: bool,
 ) -> None:
     """The read uses the actual authored span and recovered FINAL without replaying the live hooks."""
-    bot = _authored_bot(tmp_path, journal_store=journal_store)
-    bot.running = True
+    bot, session = authored_ack_owner
     bot.config.defaults.large_message_strategy = "split"
     request, timestamp = _human_request(bot)
     runner = unwrap_extracted_collaborator(bot._response_runner)
@@ -595,26 +724,7 @@ async def test_acknowledged_authored_reply_after_owed_delivery(
     runner.deps.replies.generation += "-restarted"
     assert turn.source_event_id not in await runner.deps.replies.start()
 
-    app = _reply_lookup_app(bot)
-    lookup = partial(
-        plugin_http.acknowledged_authored_reply,
-        room_id=turn.room_id,
-        sender_id=turn.agent_user_id,
-        source_event_id=turn.source_event_id,
-        source_timestamp_ms=turn.server_timestamp_ms,
-        span_id=span_id,
-        thread_id=turn.thread_id,
-    )
-    assert await lookup(_as_reply_reader(app, turn.author_id)) is None
-    assert (await bot._delivery_gateway.recover_deliveries()).recovered == 1
-    await _assert_reply_lookup_vetoes(
-        app,
-        turn,
-        lookup,
-        expected=None if split else ("$placeholder", "$answer"),
-        body=body,
-        monkeypatch=monkeypatch,
-    )
+    await _assert_recovered_authored_ack(bot, session, turn, body, split=split, monkeypatch=monkeypatch)
     assert not after_calls
 
 
