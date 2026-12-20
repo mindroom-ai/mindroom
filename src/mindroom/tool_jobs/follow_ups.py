@@ -8,16 +8,17 @@ from typing import TYPE_CHECKING
 
 from mindroom.delegation.parent_updates import latest_blocker_seq
 from mindroom.dispatch_source import MESSAGE_SOURCE_KIND
-from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
+from mindroom.event_journal.models import (
+    FOLLOW_UP_ID_PREFIX,
+    WORKFLOW_CONTROL_FOLLOW_UP_ID_PREFIX,
+    EventClass,
+    EventKind,
+    InboundEvent,
+)
 from mindroom.hooks.context import MessageEnvelope
 from mindroom.message_target import MessageTarget
 from mindroom.tool_jobs.conversation_key import ConversationKey
-from mindroom.tool_jobs.runtime import (
-    FOLLOW_UP_ID_PREFIX,
-    WORKFLOW_CONTROL_FOLLOW_UP_ID_PREFIX,
-    job_turn_restrictions,
-    parent_channel,
-)
+from mindroom.tool_jobs.runtime import job_turn_restrictions, parent_channel
 from mindroom.turn_origin import SenderKind, TurnIntent, TurnOrigin, TurnTrust
 from mindroom.turn_restrictions import UNATTENDED_TURN_RESTRICTIONS, TurnRestrictions
 

@@ -13,7 +13,7 @@ import pytest
 from mindroom import reply_lifecycle as rl
 from mindroom.event_journal.models import EventKind
 from mindroom.message_target import MessageTarget
-from mindroom.tool_jobs.follow_ups import next_follow_up_id
+from mindroom.tool_jobs.follow_ups import next_follow_up_id, workflow_control_follow_up_id
 from mindroom.tool_jobs.runtime import BackgroundOutcome
 from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.worker_routing import serialize_tool_execution_identity
@@ -23,6 +23,7 @@ from mindroom.workflow_runs.models import Amendment, WorkflowRunState
 from tests.access_schema_support import joined_members_response, with_responder_access
 from tests.bot_helpers import unique_room_send_responses
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
+from tests.journal_membership_helpers import admit_room_membership
 from tests.response_runner_helpers import _bot, _noop_typing
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.support.turn_deps import unwrap_extracted_collaborator
@@ -42,6 +43,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.bot import AgentBot
+    from mindroom.event_journal.replies import AppliedTransition, ReplyStore
     from mindroom.event_journal.store import EventJournalStore
     from mindroom.orchestration.workflow_runtime import WorkflowRuntimeLifecycle
     from mindroom.response_turn import ResponseTurnContext
@@ -222,6 +224,56 @@ async def test_control_follow_up_does_not_answer_after_revocation_or_stop(
         await runner._run_job_follow_up(event)
     stream.assert_not_called()
     assert not await principal.is_pending(event.event_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
+@pytest.mark.parametrize("rejoin", [False, True], ids=["departed", "rejoined"])
+async def test_departure_retires_a_control_report_before_it_can_claim(
+    tmp_path: Path,
+    journal_database: Callable[[], EventJournalStore],
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    rejoin: bool,
+) -> None:
+    """An explicit requester grant cannot carry a decision across the bot's room membership."""
+    bot = _bot(tmp_path, journal_store=journal_database())
+    bot.config.agents["general"].tools = ["workflow"]
+    key = _runner_key(bot)
+    with_responder_access(bot.config, key.recipient, users=[key.requester_id])
+    await bot._take_over_replies()
+    unique_room_send_responses(bot.client)
+    principal = bot.journal_principal()
+    await admit_room_membership(principal, key.room_id, "join")
+    decision_id = workflow_control_follow_up_id("run", "proposal")
+    await bot.admit_job_follow_up(key, decision_id, workflow_control="The amendment was rejected.")
+    await bot.admit_job_follow_up(key, "job-follow-up:ordinary")
+    decision = await principal.load_event(decision_id)
+    assert decision is not None
+    claim = type(principal.replies).claim
+    pending_after_departure: list[bool] = []
+
+    async def depart_before_claim(
+        replies: ReplyStore,
+        request: rl.ClaimRequest,
+        *,
+        existing_event_id: str | None = None,
+    ) -> AppliedTransition:
+        await admit_room_membership(principal, key.room_id, "leave")
+        pending_after_departure.append(await principal.is_pending(decision_id))
+        if rejoin:
+            await admit_room_membership(principal, key.room_id, "join")
+        return await claim(replies, request, existing_event_id=existing_event_id)
+
+    monkeypatch.setattr(type(principal.replies), "claim", depart_before_claim)
+    runner = unwrap_extracted_collaborator(bot._response_runner)
+    stream = Mock(side_effect=AssertionError("A departed decision cannot start a model turn"))
+    with patch_response_runner_module(stream_agent_response=stream, typing_indicator=_noop_typing):
+        await runner._run_job_follow_up(decision)
+    assert await principal.replies.for_sources((decision_id,)) is None
+    stream.assert_not_called()
+    assert pending_after_departure == [False]
+    assert await principal.is_pending("job-follow-up:ordinary")
 
 
 @pytest.mark.asyncio

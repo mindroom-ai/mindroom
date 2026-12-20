@@ -37,7 +37,7 @@ from mindroom.delegation.background import carried_job_cost
 from mindroom.dispatch_source import is_automation_source_kind
 from mindroom.entity_resolution import entity_identity_registry, persisted_bot_user_ids
 from mindroom.error_handling import log_reply_error, model_error_labels
-from mindroom.event_journal.models import EventKind
+from mindroom.event_journal.models import WORKFLOW_CONTROL_FOLLOW_UP_ID_PREFIX, EventKind
 from mindroom.final_delivery import (
     AwaitingApproval,
     Cancelled,
@@ -998,9 +998,12 @@ class ResponseRunner:
         # The journal offered the preparing Matrix replay first. Let it take its FIFO place without holding
         # replacement admission. The normal locked due check still decides who reports the jobs.
         await self.lifecycle_coordinator.wait_for_replay_preparation(key.room_id, key.thread_id, self.deps.runtime)
-        workflow_control = event.source.get("workflow_control")
-        if not isinstance(workflow_control, str):
-            workflow_control = None
+        workflow_control = None
+        if event.event_id.startswith(WORKFLOW_CONTROL_FOLLOW_UP_ID_PREFIX):
+            workflow_control = event.source.get("workflow_control")
+            if not isinstance(workflow_control, str):
+                await self.deps.settle_ignored_sources((event.event_id,))
+                return
         runtime = get_background_runtime(self.deps.runtime_paths)
         blocker = event.source.get("subagent_update") is True
         if workflow_control is None and runtime is not None:
@@ -1200,7 +1203,6 @@ class ResponseRunner:
             response_envelope=envelope,
             sources=ResponseSources((follow_up_id,), (follow_up_id,)),
             follow_up_key=key,
-            workflow_control_follow_up=workflow_control is not None,
             user_id=key.requester_id,
             # The follow-up's runs name it as their source, so the replay of one a restart cut short continues them.
             matrix_run_metadata={MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: [follow_up_id]},

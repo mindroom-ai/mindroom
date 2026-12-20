@@ -48,6 +48,7 @@ from .membership_state import claim_membership_epoch, current_membership_epoch, 
 from .models import (
     RUNTIME_SOURCE_KINDS,
     TURN_BACKED_KINDS,
+    WORKFLOW_CONTROL_FOLLOW_UP_ID_PREFIX,
     AdmissionFacts,
     AdmissionResult,
     DeliveryProjectionPendingError,
@@ -847,9 +848,9 @@ def _advance_membership_epoch(
     # survive, as everything above does, because they are still the proof that
     # these events already had their one turn.
     #
-    # Only the turn-backed kinds and reactions already claimed by an interactive
-    # response. Other reactions do not enqueue an answer and still owe their
-    # hook work. A redaction in particular still owes real cleanup -- removing
+    # Settle turn-backed kinds, workflow decisions, and reactions already claimed by an interactive
+    # response. Ordinary job wakes and other reactions keep their independent pending work. A
+    # redaction in particular still owes real cleanup -- removing
     # the redacted request from durable turn and session state -- and sweeping
     # it up here would drop that work silently and let the redacted content
     # survive in later context.
@@ -860,6 +861,7 @@ def _advance_membership_epoch(
         WHERE principal_id = ? AND room_id = ? AND state = 'pending'
           AND (
             kind IN ({_TURN_BACKED_KIND_PLACEHOLDERS})
+            OR (kind = ? AND substr(event_id, 1, ?) = ?)
             OR (kind = ? AND semantic_consumer = ?)
           )
         """,  # noqa: S608 - placeholders are generated, values are still bound
@@ -868,6 +870,9 @@ def _advance_membership_epoch(
             principal_id,
             room_id,
             *_TURN_BACKED_KIND_VALUES,
+            EventKind.JOB_FOLLOW_UP.value,
+            len(WORKFLOW_CONTROL_FOLLOW_UP_ID_PREFIX),
+            WORKFLOW_CONTROL_FOLLOW_UP_ID_PREFIX,
             EventKind.REACTION.value,
             SemanticConsumer.INTERACTIVE_REACTION.value,
         ),
@@ -984,7 +989,7 @@ def admit_snapshotting_source(
     Batch admission snapshots only the actionable events it admits, after their disposition, so it calls ``_admit``.
     """
     needs_membership = event.kind in {EventKind.COMPACTION, EventKind.TURN_RERUN} or (
-        event.kind is EventKind.JOB_FOLLOW_UP and "workflow_control" in event.source
+        event.kind is EventKind.JOB_FOLLOW_UP and event.event_id.startswith(WORKFLOW_CONTROL_FOLLOW_UP_ID_PREFIX)
     )
     if needs_membership and claim_active(transaction, principal_id, room_id=event.room_id) is None:
         return AdmissionResult.MEMBERSHIP_FENCED

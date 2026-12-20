@@ -38,6 +38,7 @@ from mindroom.delegation.parent_updates import (
 )
 from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.event_journal.approval_calls import JOB_ENDED_REASON, REPLY_STOPPED_REASON
+from mindroom.event_journal.models import FOLLOW_UP_ID_PREFIX, WORKFLOW_CONTROL_FOLLOW_UP_ID_PREFIX
 from mindroom.event_journal.tool_jobs import (
     TERMINAL_STATUSES,
     ToolJobExistsError,
@@ -85,13 +86,11 @@ __all__ = [
     "CLOSED_DETACHED_ADMISSION",
     "DESKTOP_PAIRING_REF_KEY",
     "DETACHED_WORKFLOW_ADMISSION",
-    "FOLLOW_UP_ID_PREFIX",
     "JOB_ID_LENGTH",
     "JOB_TURN_RESTRICTIONS_KEY",
     "PRE_EXECUTION_APPROVAL_KEY",
     "SOURCE_TURN_FIELDS",
     "SOURCE_TURN_KEY",
-    "WORKFLOW_CONTROL_FOLLOW_UP_ID_PREFIX",
     "AcknowledgeWait",
     "BackgroundJob",
     "BackgroundOutcome",
@@ -166,8 +165,6 @@ DESKTOP_PAIRING_REF_KEY = "desktop_pairing_ref"
 SOURCE_TURN_KEY = "source_turn"
 # A distinct key makes the hook_source in a normalized source_turn provenance only.
 JOB_TURN_RESTRICTIONS_KEY = "job_turn_restrictions"
-FOLLOW_UP_ID_PREFIX = "job-follow-up:"
-WORKFLOW_CONTROL_FOLLOW_UP_ID_PREFIX = f"{FOLLOW_UP_ID_PREFIX}workflow-control:"
 _LEGACY_WATCH_HOOK_SOURCE_KEY = "watch_hook_source"
 _JOB_POLICY_KEYS = {JOB_TURN_RESTRICTIONS_KEY, _LEGACY_WATCH_HOOK_SOURCE_KEY}
 _SOURCE_TURN_TEXT = ("automation_origin", "hook_source", "correlation_id", "turn_id")
