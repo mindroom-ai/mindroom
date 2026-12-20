@@ -28,6 +28,7 @@ __all__ = [
     "ScriptResourceProfile",
     "ScriptResourceProfileName",
     "ScriptResourceProfiles",
+    "WorkerEnvironment",
     "WorkerHandle",
     "WorkerLaunchConfig",
     "WorkerMaintenanceResult",
@@ -135,6 +136,15 @@ class WorkerSandboxConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class WorkerEnvironment:
+    """An operator-selected runner image, locked at named-worker admission."""
+
+    alias: str
+    image: str
+    description: str = field(compare=False, repr=False)
+
+
+@dataclass(frozen=True, slots=True)
 class WorkerSpec:
     """Stable worker request resolved from worker-routing semantics.
 
@@ -153,6 +163,7 @@ class WorkerSpec:
     wait_for_setup: bool = field(default=True, compare=False)
     # The authorized self-copy agent when mount_dir needs to narrow a shared user scope.
     sandbox_agent_name: str | None = None
+    environment: WorkerEnvironment | None = None
 
 
 @dataclass(frozen=True, slots=True)

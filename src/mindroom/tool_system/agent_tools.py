@@ -21,6 +21,7 @@ from mindroom.tool_system.settings import (
     validate_authored_tool_entry_overrides,
 )
 from mindroom.workers.models import SANDBOX_ALLOWED_TOOLKITS
+from mindroom.workers.named import named_shell_refusal
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
@@ -201,6 +202,7 @@ class AgentTools:
         headless_workflow: bool = False,
         deferred: Iterable[str] | None = None,
         portable_search: bool = False,
+        runtime_paths: RuntimePaths | None = None,
     ) -> tuple[EffectiveToolConfig, ...]:
         """Return the toolkits a turn may build, in the order it builds them.
 
@@ -230,7 +232,20 @@ class AgentTools:
             for entry in self._visible_authored(attached)
         ]
         injected = list(self.facts.injected)
-        if portable_search and any(entry.defer is True for entry in deferred_entries):
+        if (
+            portable_search
+            and "dynamic_tools" not in self.facts.disabled
+            and self._available("dynamic_tools")
+            and (
+                any(entry.defer is True for entry in deferred_entries)
+                or (
+                    runtime_paths is not None
+                    and any(
+                        not entry.defer and self.offers_named_worker_command(entry, runtime_paths) for entry in entries
+                    )
+                )
+            )
+        ):
             injected.append("dynamic_tools")
         names = [entry.name for entry in entries]
         for tool_name in injected:
@@ -251,6 +266,30 @@ class AgentTools:
             if (entry.name != "delegate" or depth < MAX_DELEGATION_DEPTH)
             and (room_tools or not self._needs_room(entry.name) or (headless_workflow and entry.name == "workflow"))
         )
+
+    def offers_named_worker_command(
+        self,
+        entry: EffectiveToolConfig,
+        paths: RuntimePaths,
+        target: ResolvedWorkerTarget | None = None,
+    ) -> bool:
+        """Check routing and function filters before advertising an unbuilt named shell."""
+        if (
+            entry.name != "shell"
+            or entry.name in self.facts.disabled
+            or not self._available(entry.name)
+            or paths.env_flag(SANDBOX_RUNTIME_ENV_BY_KEY["runner_mode"])
+        ):
+            return False
+        routed = self.ordinary_tool_route(entry.name, tool_placement(paths, self.tools))
+        agent_name = target.routing_agent_name if target is not None else self.facts.agent_name
+        if routed is None or named_shell_refusal(agent_name, self.config, paths, routed=routed) is not None:
+            return False
+        try:
+            functions, _ = self.functions_for(entry, paths, target)
+        except (OSError, TypeError, ValueError):
+            return False
+        return functions is not None and "run_worker_command" in functions
 
     def ordinary_candidates(
         self,

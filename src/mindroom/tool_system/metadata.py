@@ -34,7 +34,7 @@ from mindroom.tool_system.worker_routing import (
     supports_tool_name_for_worker_scope,
     unsupported_shared_only_integration_message,
 )
-from mindroom.workers.named import shell_offers_named_workers
+from mindroom.workers.named import named_shell_refusal
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -284,11 +284,9 @@ def get_tool_by_name(
             init_kwargs["allow_without_worker"] = (
                 runtime_config is not None and runtime_config.defaults.allow_shell_without_worker
             )
-            named = not (sandbox_required or in_sandbox_request) and shell_offers_named_workers(
-                routing_agent_name,
-                runtime_config,
-                runtime_paths,
-                routed=routed,
+            named = (
+                not (sandbox_required or in_sandbox_request)
+                and named_shell_refusal(routing_agent_name, runtime_config, runtime_paths, routed=routed) is None
             )
             hybrid_shell = named and not routed
             init_kwargs["named_workers"] = named
@@ -323,7 +321,12 @@ def get_tool_by_name(
             raise ToolMetadataValidationError(msg)
         offered = offered_function_names(
             available,
-            include_tools=include_tools,
+            # A shell allowlist can opt into placement without preventing ordinary shell when workers are unavailable.
+            include_tools=(
+                [name for name in include_tools if name != "run_worker_command"]
+                if tool_name == "shell" and include_tools is not None and "run_worker_command" not in available
+                else include_tools
+            ),
             exclude_tools=exclude_tools,
             declared_functions=declared,
         )
@@ -345,6 +348,7 @@ def get_tool_by_name(
                 sandbox_required=sandbox_required,
                 expected_sandbox=worker_sandbox,
                 honor_primary_placement=tool_name != "shell" or hybrid_shell,
+                allow_worker_file_output=routed or init_kwargs.get("local_sandbox") != "read_only",
             )
             if routed or hybrid_shell
             else None,

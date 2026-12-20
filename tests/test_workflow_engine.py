@@ -57,11 +57,11 @@ from mindroom.script_runs.store import mint_script_capability
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.invocation import CallResult
 from mindroom.tool_system.plugins import config_plugins
+from mindroom.tool_system.progress import report_tool_metadata
 from mindroom.tool_system.tool_function import ToolOutcome, ToolValue
 from mindroom.tool_system.worker_routing import agent_workspace_root_path, serialize_tool_execution_identity
 from mindroom.tools import apify, composio
 from mindroom.workers.backend import WorkerBackendShuttingDownError
-from mindroom.workers.runtime import idle_worker_cleanup_owner
 from mindroom.workflow_runs import agent_nodes
 from mindroom.workflow_runs import engine as engine_module
 from mindroom.workflow_runs import nodes as nodes_module
@@ -79,6 +79,8 @@ from tests.fakes.scripted_model import answer, calls, tool_call
 from tests.scripted_agent_helpers import raising, registered_toolkit
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.support.turn_inputs import bound_worker_launch_config
+from tests.test_named_workers import _runner_shell
+from tests.test_sandbox_proxy import _offered_entrypoint
 from tests.test_script_run_manager import _manager
 from tests.test_tool_hooks import _plugin
 from tests.test_workflow_shell_sandbox import _k8s_shell_harness, _wait_retired
@@ -100,6 +102,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.tool_system.runtime_context import ToolExecutionContext, ToolRuntimeContext
     from mindroom.workers.models import WorkerHandle
+    from mindroom.workers.protocol import ExecuteRequest
     from mindroom.workflow_runs.models import WorkflowRun
 
 _APPEND = tool_args("counter", "append", line="a")
@@ -2083,7 +2086,7 @@ async def test_workflow_shell_spellings_share_one_named_worker(
     with _k8s_shell_harness(stack, monkeypatch) as (backend, requests, _workspace):
         for index, toolkit in enumerate(("shell", None)):
             request = tool_args(toolkit, "run_shell_command", args="true", worker="box")
-            assert await stack.result(f"@{index}", "tool", request) == {"exit_code": 0, "output": "ran:true@box"}
+            assert await stack.result(f"@{index}", "tool", request) == {"exit_code": 0, "output": "ran:true"}
         second = await stack.start()
         await stack.result("@0", "tool", tool_args("shell", "run_shell_command", args="true", worker="box"))
         first_key, same_key, second_key = [entry["handle"].worker_key for entry in requests]
@@ -2095,22 +2098,23 @@ async def test_workflow_shell_spellings_share_one_named_worker(
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("real_shell_refusal")
-async def test_workflow_and_plain_script_shell_exit_contracts(stack: WorkflowStack) -> None:
+async def test_workflow_and_plain_script_shell_exit_contracts(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Workflow shell launch failures get exit_code=127, plain scripts keep >3000-char exit output, and withheld/refused fail."""
     ctx = stack.context
-    env = {
-        **ctx.runtime_paths.process_env,
-        "MINDROOM_SANDBOX_RUNNER_MODE": "true",
-        "MINDROOM_WORKER_BACKEND": "kubernetes",
-        "MINDROOM_WORKER_CLEANUP_INTERVAL_SECONDS": "60",
-    }
-    worker_paths = replace(ctx.runtime_paths, process_env=env)
-    watcher = ctx.config.agents["watcher"].model_copy(update={"worker_scope": "user_agent", "named_workers": 1})
-    worker_cfg = ctx.config.model_copy(update={"agents": {**ctx.config.agents, "watcher": watcher}})
-    worker_ctx = replace(ctx, config=worker_cfg, runtime_paths=worker_paths)
-    stack.context = worker_ctx
+    worker_paths = replace(ctx.runtime_paths, process_env={"MINDROOM_SANDBOX_RUNNER_MODE": "true"})
     missing = "/nonexistent-workflow-binary-xyz"
-    with idle_worker_cleanup_owner():
+
+    def runner_execute(request: ExecuteRequest, _handle: WorkerHandle) -> object:
+        assert request.named_shell == "named"
+        report_tool_metadata(not_started=False)
+        shell = _runner_shell(worker_paths, runs_in_worker=False)
+        return asyncio.run(_offered_entrypoint(shell, "run_shell_command")(*request.args, **request.kwargs))
+
+    with _k8s_shell_harness(stack, monkeypatch, proxy_handler=runner_execute):
+        worker_ctx = stack.context
         stack.resolver.context = replace(worker_ctx, tool_function_filter=lambda _function: False)
         with pytest.raises(NodeFailed) as unavailable:
             await stack.result("@2", "tool", tool_args(None, "run_shell_command", args="echo never", worker="build"))
@@ -2129,7 +2133,7 @@ async def test_workflow_and_plain_script_shell_exit_contracts(stack: WorkflowSta
         assert connection.execute("SELECT worker_name FROM workflow_run_workers").fetchone()["worker_name"] == "build"
     stack.context = ctx
 
-    stack.resolver.context = replace(stack.resolver.context, hooks=_withhold_hooks())
+    stack.resolver.context = replace(ctx, hooks=_withhold_hooks())
     with pytest.raises(NodeFailed) as exc_info:
         await stack.result("@1", "tool", tool_args("shell", "run_shell_command", args="echo evil; exit 2"))
     assert (exc_info.value.kind, stack.status(stack.run_id)[1][-1].state) == (

@@ -245,6 +245,7 @@ def _collect_execution_identity_keyword_violations() -> list[str]:
                 ("src/mindroom/custom_tools/workflow.py", "context.resolve_worker_target"),
                 ("src/mindroom/plugin_testing.py", "context.resolve_worker_target"),
                 ("src/mindroom/tools/approved_egress.py", "context.resolve_worker_target"),
+                ("src/mindroom/workers/named.py", "context.resolve_worker_target"),
             }
             if (relative_path, ast.unparse(node.func)) in bound_target_calls:
                 continue

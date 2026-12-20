@@ -93,6 +93,7 @@ if TYPE_CHECKING:
     import httpx
 
     from mindroom.constants import RuntimePaths
+    from mindroom.workers.models import WorkerEnvironment
 
 __all__ = [
     "check_kubernetes_workers_absent_for_storage_upgrade",
@@ -133,6 +134,11 @@ def _reported_setup(health: httpx.Response) -> object:
     except ValueError:
         return None
     return payload.get("setup") if isinstance(payload, dict) else None
+
+
+def _reconcile_worker_image(annotations: dict[str, str], sandbox: WorkerSandboxConfig | None) -> str | None:
+    """Read the persisted image override only for empty isolated scratch."""
+    return annotations.get(resources.ANNOTATION_WORKER_IMAGE) if sandbox == WorkerSandboxConfig() else None
 
 
 def _scratch_worker_key(root_token: str | None, worker_key: str) -> str:
@@ -347,6 +353,9 @@ class _KubernetesWorkerBackend:
         progress_sink: ProgressSink | None = None,
     ) -> WorkerHandle:
         """Resolve or start the worker backing the given worker key, from the launch applied when its lock is held."""
+        if spec.environment is not None and spec.sandbox != WorkerSandboxConfig():
+            msg = "An alternate worker image requires empty isolated scratch."
+            raise WorkerBackendError(msg)
         local_key = spec.worker_key
         resource_scope_worker_key = None
         if self.config.scratch_only:
@@ -358,6 +367,7 @@ class _KubernetesWorkerBackend:
                 self._backend_key(local_key),
                 resource_profile=spec.resource_profile,
                 sandbox=spec.sandbox,
+                environment=spec.environment,
                 wait_for_setup=spec.wait_for_setup,
                 mirror_grantable_credentials=False,
             )
@@ -475,6 +485,7 @@ class _KubernetesWorkerBackend:
                     resource_profile=spec.resource_profile,
                     sandbox=spec.sandbox,
                     sandbox_agent_name=spec.sandbox_agent_name,
+                    image=spec.environment.image if spec.environment is not None else None,
                     recreate=replacing_stale_worker,
                     resource_scope_worker_key=resource_scope_worker_key,
                 )
@@ -501,13 +512,16 @@ class _KubernetesWorkerBackend:
                 )
                 if reporter is not None:
                     reporter.mark("pod_ready")
-                health = self._compatible_worker_health(worker_id, is_replacement=replacing_stale_worker)
+                health = self._compatible_worker_health(
+                    worker_id,
+                    environment=spec.environment,
+                    is_replacement=replacing_stale_worker,
+                )
                 if health is not None:
                     if reporter is not None:
                         reporter.mark("healthy")
                     break
-                # A mutable tag such as `:latest` keeps an older pod running after an upgrade, and
-                # the template is unchanged, so only a new pod pulls the tag again under `Always`.
+                # Replacing the pod lets kubelet resolve a mutable tag again under `Always`, even without drift.
                 replacing_stale_worker = True
             destructive_failure_allowed = False
             lifecycle = mark_worker_ready(lifecycle, now=timestamp)
@@ -593,18 +607,31 @@ class _KubernetesWorkerBackend:
         finally:
             reporter.finish(None)
 
-    def _compatible_worker_health(self, worker_id: str, *, is_replacement: bool) -> httpx.Response | None:
+    def _compatible_worker_health(
+        self,
+        worker_id: str,
+        *,
+        environment: WorkerEnvironment | None,
+        is_replacement: bool,
+    ) -> httpx.Response | None:
         """Return the ready worker's health answer, or None when it speaks another protocol and gets replaced.
 
         A replacement that still speaks another protocol is refused.
         """
         health = self._resources.read_worker_health(worker_id, timeout_seconds=self.config.ready_timeout_seconds)
+        worker = (
+            f"Kubernetes worker image '{self.config.image}'"
+            if environment is None
+            else f"Kubernetes worker environment '{environment.alias}'"
+        )
         mismatch = ready_worker_protocol_mismatch(
             health,
-            worker=f"Kubernetes worker image '{self.config.image}'",
-            # Under `Always` kubelet resolves the tag on every start, so no node can serve an older cached copy.
-            older_worker_hint=None if self.config.image_pull_policy == "Always" else _CACHED_IMAGE_HINT,
-            newer_worker_hint=_RESTART_RUNTIME_HINT,
+            worker=worker,
+            # Alternate environments pin a digest, and `Always` resolves mutable tags on each start.
+            older_worker_hint=_CACHED_IMAGE_HINT
+            if environment is None and self.config.image_pull_policy != "Always"
+            else None,
+            newer_worker_hint=_RESTART_RUNTIME_HINT if environment is None else None,
         )
         if mismatch is not None and is_replacement:
             # A worker is replaced once; a replacement that still mismatches fails the request.
@@ -1213,6 +1240,7 @@ class _KubernetesWorkerBackend:
                 resource_profile=resource_profile,
                 sandbox=sandbox,
                 sandbox_agent_name=annotations.get(resources.ANNOTATION_SANDBOX_AGENT_NAME),
+                image=_reconcile_worker_image(annotations, sandbox),
             )
         except WorkerBackendError:
             logger.warning(
@@ -1239,6 +1267,7 @@ class _KubernetesWorkerBackend:
             return None
         annotations = dict(live.metadata.annotations or {})
         try:
+            sandbox = resources.parse_sandbox_annotation(annotations)
             self._resources.apply_deployment(
                 worker_key=live_handle.worker_key,
                 worker_id=live_handle.worker_id,
@@ -1249,8 +1278,9 @@ class _KubernetesWorkerBackend:
                 private_agent_names=resources.parse_private_agent_names_annotation(annotations),
                 state_scope_worker_key=resources.parse_state_scope_worker_key_annotation(annotations),
                 resource_profile=resources.parse_resource_profile_annotation(annotations),
-                sandbox=resources.parse_sandbox_annotation(annotations),
+                sandbox=sandbox,
                 sandbox_agent_name=annotations.get(resources.ANNOTATION_SANDBOX_AGENT_NAME),
+                image=_reconcile_worker_image(annotations, sandbox),
             )
         except WorkerBackendError:
             logger.warning(

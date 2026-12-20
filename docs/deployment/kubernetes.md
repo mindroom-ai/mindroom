@@ -276,6 +276,13 @@ workers:
 
 #### Worker settings
 
+`MINDROOM_KUBERNETES_WORKER_ENVIRONMENTS_JSON` is a primary-only JSON object, empty by default, mapping aliases to `{"image": "repository@sha256:…", "description": "Public software description"}`.
+With Helm, set this catalog on the primary via `env.extra`, not `workers.kubernetes.extraEnv`.
+An alias must match `[a-z][a-z0-9-]{0,31}`: a lowercase letter followed by up to 31 lowercase letters, digits, or hyphens.
+Use an image that runs the deployment's compatible MindRoom runner, pinned by digest, with the extra software already installed.
+A selected image runs only in empty isolated named workers, without the agent's workspace mounts or credentials.
+Default workers and named workers without a selected environment use the normal worker image.
+
 The runtime chart sets these environment variables from its values; set them directly when deploying the backend without Helm.
 Further options, such as extra labels, annotations, volumes, containers, and the seccomp profile, are in `cluster/k8s/runtime/values.yaml` and `src/mindroom/workers/backends/kubernetes_config.py`.
 
@@ -444,12 +451,15 @@ Writes to these tmpfs volumes count against the writing container's memory limit
 Size the worker's memory profile for the command and its files together.
 The pod retains its separate `ephemeral-storage` request and limit of `2Gi` by default, or the explicit `MINDROOM_KUBERNETES_WORKER_TMP_SIZE_LIMIT` if set.
 See [Named workers](../tools/execution-and-coding.md#named-workers) and [Dedicated workers](../tools/agent-orchestration.md#dedicated-workers) for placement at the call site.
-Scratch includes no files from the primary and its files are lost when the pod is removed.
+Scratch starts without files from the primary.
+Only `run_worker_command` can stage explicit `inputs` and bring back selected `outputs`; a dedicated subagent returns its answer, not its scratch files.
+Files left in scratch are lost when the pod is removed.
 Scratch workers expose opaque IDs and status in Kubernetes; use pod status and probes for availability and the authorized response or primary logs for detailed failures.
 The runner sends command output back to the primary, not to container logs.
 These defaults do not hide activity from privileged cluster observers, restrict what programs can transmit, or promise zero retention; they do not change what MindRoom normally stores on the primary or in Matrix.
 
-**Approve once** applies to the exact call shown, but a [timed grant](../tool-approval.md#auto-approval-for-a-few-minutes) covers the operation across eligible local and remote calls, not just the placement shown on the card.
+Explicit worker commands that need approval can only be approved for the exact call shown.
+For eligible subagent calls, a [timed grant](../tool-approval.md#auto-approval-for-a-few-minutes) covers the operation across eligible local and remote calls, not just the placement shown on the card.
 
 #### Explicit scratch shells beside a Docker primary
 
@@ -461,7 +471,7 @@ The agent needs `defaults.allow_shell_without_worker: true`, explicit `worker_to
 This lane is only for top-level interactive Matrix replies to messages directly written by one verified human Matrix account.
 A bridge alias must still resolve to the same human requester when the command is dispatched.
 Ordinary responder access does not make routed handoffs, bots, automated relays, or batches from different Matrix accounts eligible for scratch, even when the accounts share a requester.
-In an eligible reply, explicitly name a [shell worker](../tools/execution-and-coding.md#named-workers) to use empty Kubernetes scratch for that reply; omitting `worker` or passing null keeps the ordinary local shell.
+In an eligible reply, use [`run_worker_command`](../tools/execution-and-coding.md#named-workers) to run in empty Kubernetes scratch; ordinary `run_shell_command` stays local.
 This opt-in does not give subagents, workflows, scripts, or detached calls a scratch route, and a failed remote call never falls back to local execution or Docker.
 
 ## Backup and Restore

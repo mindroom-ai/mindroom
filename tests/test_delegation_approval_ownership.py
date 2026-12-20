@@ -109,7 +109,7 @@ async def test_approved_delegated_shell_reaches_the_childs_named_worker(
     entity_ids(config, paths)
     identity = _identity()
     args = {"args": ["printf", "approved"], "worker": "child-build"}
-    child = ScriptedModel([calls(tool_call("run_shell_command", "child-shell", **args)), answer("Child finished.")])
+    child = ScriptedModel([calls(tool_call("run_worker_command", "child-shell", **args)), answer("Child finished.")])
     parent = ScriptedModel(
         [calls(tool_call("run_subagent", "delegate", agent_name="child", task="Run it")), answer("Done.")],
     )
@@ -144,9 +144,9 @@ async def test_approved_delegated_shell_reaches_the_childs_named_worker(
             thread_id=identity.thread_id,
         )
         [call] = plan.calls
-        assert (call.invoking_agent, call.toolkit_name, call.tool_name) == ("child", "shell", "run_shell_command")
+        assert (call.invoking_agent, call.toolkit_name, call.tool_name) == ("child", "shell", "run_worker_command")
         assert (call.human_approval_required, call.decision) == (True, None)
-        assert call.arguments_digest == approval_tool_digest(call.tool_name, args, paths)
+        assert call.arguments_digest == approval_tool_digest("run_worker_command", args, paths, toolkit_name="shell")
         result = await resume(
             approval_executor(config, paths),
             paused,
@@ -168,14 +168,14 @@ async def test_approved_delegated_shell_reaches_the_childs_named_worker(
     assert worker.state_scope_worker_key == pinned_worker_state_scope_key(worker.worker_key) == child_scope
     assert pinned_worker_kind(worker.worker_key) == "named"
     [(_, request)] = posts
+    assert request["function_name"] == "run_shell_command"
+    assert request["kwargs"] == {"args": args["args"]}
     if scratch:
         assert request["worker_key"] == "opaque-runner-1" != worker.worker_key
-        assert request["kwargs"]["worker"] == "scratch"
         assert request["execution_identity"] is request["routing_agent_name"] is request["config_snapshot"] is None
         assert (request["base_dir"], request["private_agent_names"]) == (None, [])
     else:
         assert request["worker_key"] == worker.worker_key
-        assert request["kwargs"]["worker"] == "child-build"
         assert request["routing_agent_name"] == "child"
         assert request["execution_identity"]["requester_id"] == identity.requester_id
     assert await _retired(backend) == [worker.worker_key]

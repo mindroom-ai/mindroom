@@ -185,18 +185,20 @@ async def test_auxiliary_reply_requires_human_authorship_at_matrix_ingress(
         idle_worker_cleanup_owner(auxiliary_scratch=True),
         tool_runtime_context(replace(context, _matrix_reply_available=True)),
     ):
-        offered = toolkit_function(_shell(paths, config), "run_shell_command")
-        assert offered is not None
+        offered = toolkit_function(_shell(paths, config), "run_worker_command")
         allowed = source in {"person", "alias"}
-        assert ("worker" in offered.parameters["properties"]) is allowed
+        assert (offered is not None) is allowed
         if not allowed:
             with tool_runtime_context(reply):
-                retained = _offered_entrypoint(_shell(paths, config), "run_shell_command")
+                retained = _offered_entrypoint(_shell(paths, config), "run_worker_command")
             with pytest.raises(named.NamedWorkerError, match="live top-level interactive reply"):
                 await retained(args="true", worker="backend")
             if source == "steward":
                 assert facts.human_route
-                assert await retained(args="printf local") == "local"
+                assert (
+                    await _offered_entrypoint(_shell(paths, config), "run_shell_command")(args="printf local")
+                    == "local"
+                )
         if source == "alias":
             assert facts.run_requester_id == person
             retained_reply = named.auxiliary_scratch_reply("code")
@@ -278,7 +280,7 @@ async def _assert_retained_alias_dispatch(
             backend.after_listing = reclassify
         async with execution_resources(response=True):
             result = await run_tool_call(
-                build.spec.functions["run_shell_command"],
+                build.spec.functions["run_worker_command"],
                 {"args": "printf never", "worker": "backend"},
                 _run_context(reply).call_context("reclassified"),
                 middleware=agent_tool_middleware(build),
@@ -342,7 +344,7 @@ async def test_deferred_cli_named_shell_rechecks_room_grant_after_warmup(
     with idle_worker_cleanup_owner(auxiliary_scratch=state != "no-cleanup"), tool_runtime_context(reply):
         build = build_agent(paths, config, reply, minimal=True)
         assert build.tool_jobs is not None
-        assert "run_shell_command" not in build.tool_jobs.tools
+        assert "run_worker_command" not in build.tool_jobs.tools
         async with execution_resources(response=True):
             catalog = await prepare_minimal_catalog(
                 build,
@@ -351,7 +353,13 @@ async def test_deferred_cli_named_shell_rechecks_room_grant_after_warmup(
                 delegation_depth=0,
             )
             try:
-                binding = await catalog.bind(ToolKey("shell", "run_shell_command"))
+                if state == "no-cleanup":
+                    with pytest.raises(ValueError, match="has no function 'run_worker_command'"):
+                        await catalog.bind(ToolKey("shell", "run_worker_command"))
+                    assert not posts
+                    assert not backend.specs
+                    return
+                binding = await catalog.bind(ToolKey("shell", "run_worker_command"))
                 target = reply.resolve_worker_target()
                 events = [
                     event
@@ -366,12 +374,6 @@ async def test_deferred_cli_named_shell_rechecks_room_grant_after_warmup(
                 await catalog.close()
     outcome = events[-1]
     assert isinstance(outcome, AgentToolCallStep)
-    if state == "no-cleanup":
-        assert outcome.call.is_error
-        assert "Auxiliary scratch named shells require idle-worker cleanup" in str(outcome.call.result)
-        assert not posts
-        assert not backend.specs
-        return
     if state == "revoked":
         assert outcome.call.is_error
         assert "Current authorization no longer permits" in str(outcome.call.result)
@@ -410,7 +412,7 @@ async def test_native_auxiliary_shell_keeps_its_exact_grant_without_background_j
             run = _run_context(reply)
             async with execution_resources(response=True):
                 result = await run_tool_call(
-                    build.spec.functions["run_shell_command"],
+                    build.spec.functions["run_worker_command"],
                     {"args": "printf never", "worker": "backend"},
                     run.call_context("named"),
                     middleware=agent_tool_middleware(build),
@@ -498,7 +500,7 @@ async def test_approved_auxiliary_shell_and_followup_use_the_rebuilt_worker(  # 
                     operation="tools.call",
                     call_id=uuid4(),
                     toolkit="shell",
-                    function="run_shell_command",
+                    function="run_worker_command",
                     arguments=initial if command == "cli-initial" else followup,
                 ),
             )
@@ -516,8 +518,8 @@ async def test_approved_auxiliary_shell_and_followup_use_the_rebuilt_worker(  # 
     else:
         opening = [
             calls(
-                tool_call("run_shell_command", "initial", **initial),
-                tool_call("run_shell_command", "followup", **followup),
+                tool_call("run_worker_command", "initial", **initial),
+                tool_call("run_worker_command", "followup", **followup),
             ),
         ]
     model = ScriptedModel([*opening, answer("Done.")])
@@ -603,7 +605,7 @@ async def test_approved_auxiliary_shell_and_followup_use_the_rebuilt_worker(  # 
                 turn_id=restored.turn_id,
             )
             # Approval resumes have no inherited turn context.
-            result = await approval_executor(live, paths).continue_run(
+            continuation_run = approval_executor(live, paths).continue_run(
                 restored,
                 paused_answer=PausedAnswer(text=paused.response_text, tool_trace=paused.tool_trace),
                 tool_context=replace(rebuilt, _matrix_reply_available=True),
@@ -613,6 +615,13 @@ async def test_approved_auxiliary_shell_and_followup_use_the_rebuilt_worker(  # 
                 system_enrichment_items=(),
                 cli_approval_scope=resume_cli() if minimal else None,
             )
+            if author_becomes_bot:
+                with pytest.raises(RuntimeError, match="no longer has its original toolkit"):
+                    await continuation_run
+                assert not backend.specs
+                assert not posts
+                return
+            result = await continuation_run
     finally:
         coordinator.release_instance()
     assert isinstance(result, CompletedApprovalRun), (
@@ -620,10 +629,6 @@ async def test_approved_auxiliary_shell_and_followup_use_the_rebuilt_worker(  # 
         len(model.requests),
         len(posts),
     )
-    if author_becomes_bot:
-        assert not backend.specs
-        assert not posts
-        return
     assert len(posts) == 2, result.response_text
     first, second = backend.specs
     assert first == second
@@ -638,6 +643,6 @@ async def test_approved_auxiliary_shell_and_followup_use_the_rebuilt_worker(  # 
     if minimal:
         assert "mindroom-agent workers run NAME -- COMMAND" in system_text(model.requests[-1].messages)
     else:
-        shell = next(tool for tool in model.requests[-1].tools if tool.name == "run_shell_command")
+        shell = next(tool for tool in model.requests[-1].tools if tool.name == "run_worker_command")
         assert "worker" in shell.parameters["properties"]
     assert await _retired(backend) == [first.worker_key]

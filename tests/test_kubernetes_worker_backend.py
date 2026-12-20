@@ -91,6 +91,7 @@ from mindroom.workers.backends.kubernetes_resources import (
     _ANNOTATION_STARTUP_MANIFEST_HASH,
     _ANNOTATION_STATE_SCOPE_WORKER_KEY,
     ANNOTATION_TEMPLATE_HASH,
+    ANNOTATION_WORKER_IMAGE,
     ANNOTATION_WORKER_KEY,
     parse_sandbox_annotation,
     worker_auth_token,
@@ -98,6 +99,7 @@ from mindroom.workers.backends.kubernetes_resources import (
 from mindroom.workers.in_flight import worker_call_in_flight
 from mindroom.workers.models import (
     LABEL_WORKER_SANDBOX,
+    WorkerEnvironment,
     WorkerHandle,
     WorkerLaunchConfig,
     WorkerReadyProgress,
@@ -1385,6 +1387,49 @@ def test_kubernetes_worker_omits_runtime_class_when_unset(tmp_path: Path) -> Non
     backend.ensure_worker(_spec(_TEST_SCOPED_WORKER_KEY_A), now=10.0)
 
     assert "runtimeClassName" not in apps_api.created_bodies[0]["spec"]["template"]["spec"]
+
+
+def test_alternate_image_only_changes_the_selected_empty_worker(tmp_path: Path) -> None:
+    """Selecting software never changes the default worker or mounts its workspace in the selected pod."""
+    paths = resolve_primary_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "storage")
+    backend, apps, _ = _backend(runtime_paths=paths)
+    image = "runner/tools@sha256:" + "a" * 64
+    environment = WorkerEnvironment("tools", image, "Extra tools")
+    named_key = named_worker_key(_TEST_SCOPED_WORKER_KEY_A, "a" * 32)
+    with pytest.raises(WorkerBackendError, match="empty isolated scratch"):
+        backend.ensure_worker(WorkerSpec(named_key, environment=environment))
+    backend.ensure_worker(_spec(_TEST_SCOPED_WORKER_KEY_A))
+    alternate = WorkerSpec(named_key, sandbox=WorkerSandboxConfig(), environment=environment)
+    backend.ensure_worker(alternate)
+    default, selected = [body["spec"]["template"]["spec"] for body in apps.created_bodies]
+    assert default["containers"][0]["image"] == backend.config.image
+    assert selected["containers"][0]["image"] == image
+    mounts = selected["containers"][0]["volumeMounts"]
+    assert not any("agents/" in mount.get("subPath", "") for mount in mounts)
+    assert all(mount["readOnly"] for mount in mounts if ".shared_credentials" in mount.get("subPath", ""))
+    backend.ensure_worker(alternate)
+    assert len(apps.created_bodies) == 2
+
+
+def test_idle_reconciliation_keeps_the_selected_isolated_worker_image(tmp_path: Path) -> None:
+    """A template rebuild at zero replicas must render the same isolated image that drift detection saw."""
+    paths = resolve_primary_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "storage")
+    backend, apps, _ = _backend(runtime_paths=paths, reconcile_pod_templates=True)
+    image = "runner/tools@sha256:" + "a" * 64
+    key = named_worker_key(_TEST_SCOPED_WORKER_KEY_A, "a" * 32)
+    spec = WorkerSpec(key, sandbox=WorkerSandboxConfig(), environment=WorkerEnvironment("tools", image, "Extra tools"))
+    handle = backend.ensure_worker(spec, now=10.0)
+    deployment = apps.deployments[handle.worker_id]
+    deployment.spec.replicas = 0
+    deployment.metadata.annotations["mindroom.ai/worker-status"] = "idle"
+    deployment.metadata.annotations[ANNOTATION_TEMPLATE_HASH] = "stale-hash"
+
+    idle = backend._handle_from_deployment(deployment, now=20.0)
+    assert backend._reconcile_worker_deployment(idle, now=20.0) is not None
+    rebuilt = apps.created_bodies[-1]
+    assert rebuilt["spec"]["replicas"] == 0
+    assert rebuilt["spec"]["template"]["spec"]["containers"][0]["image"] == image
+    assert rebuilt["metadata"]["annotations"][ANNOTATION_WORKER_IMAGE] == image
 
 
 def test_kubernetes_worker_pod_uses_image_pull_secrets_only_when_configured(tmp_path: Path) -> None:
@@ -6528,6 +6573,31 @@ def test_kubernetes_stale_worker_refusal_under_always_blames_no_cached_copy() ->
     assert len(apps_api.created_bodies) == 2
 
 
+@pytest.mark.parametrize("protocol_offset", [-1, 1], ids=["older", "newer"])
+def test_kubernetes_incompatible_alternate_worker_names_only_its_public_alias(protocol_offset: int) -> None:
+    """A digest-pinned environment's mismatch names its alias and gives no mutable-tag troubleshooting hint."""
+    backend, apps_api, _core_api = _backend()
+    image = "runner/tools@sha256:" + "a" * 64
+    environment = WorkerEnvironment("tools", image, "Extra tools")
+    key = named_worker_key(_TEST_SCOPED_WORKER_KEY_A, "a" * 32)
+    protocol = WORKER_PROTOCOL_VERSION + protocol_offset
+    _answer_worker_health(backend, lambda: protocol)
+
+    with pytest.raises(WorkerBackendError, match=f"got {protocol} ") as exc:
+        backend.ensure_worker(WorkerSpec(key, sandbox=WorkerSandboxConfig(), environment=environment), now=10.0)
+
+    reason = str(exc.value)
+    assert reason.startswith("Kubernetes worker environment 'tools' is incompatible")
+    assert "runner/tools" not in reason
+    assert "sha256:" not in reason
+    assert backend.config.image not in reason
+    assert "mutable tag" not in reason
+    assert "pull policy" not in reason
+    assert len(apps_api.created_bodies) == 2
+    deployment = next(iter(apps_api.deployments.values()))
+    assert deployment.metadata.annotations["mindroom.ai/failure-reason"] == reason
+
+
 @pytest.mark.parametrize("image_pull_policy", ["IfNotPresent", "Always"])
 def test_kubernetes_newer_worker_refusal_says_to_run_the_primary_on_its_release(image_pull_policy: str) -> None:
     """A worker that started from a newer tag than the primary is refused with the fix on the primary's side."""
@@ -8932,6 +9002,10 @@ def test_kubernetes_sandbox_reconcile_preserves_sandbox_and_blocks_extra_label(
     deployment = apps_api.deployments[handle.worker_id]
     deployment.spec.replicas = 0
     deployment.metadata.annotations["mindroom.ai/worker-status"] = "idle"
+    deployment.metadata.annotations[ANNOTATION_WORKER_IMAGE] = "runner/tools@sha256:" + "a" * 64
+    idle = backend._handle_from_deployment(deployment, now=20.0)
+    assert backend._reconcile_worker_deployment(idle, now=20.0) is None
+
     deployment.metadata.annotations[ANNOTATION_TEMPLATE_HASH] = "stale-hash"
 
     assert (
@@ -8946,6 +9020,7 @@ def test_kubernetes_sandbox_reconcile_preserves_sandbox_and_blocks_extra_label(
     reconciled = backend._reconcile_worker_deployment(backend._handle_from_deployment(deployment, now=20.0), now=20.0)
     assert reconciled is not None
     reconciled_body = apps_api.created_bodies[-1]
+    assert reconciled_body["spec"]["template"]["spec"]["containers"][0]["image"] == backend.config.image
     assert reconciled_body["metadata"]["labels"][LABEL_WORKER_SANDBOX] == "true"
     assert parse_sandbox_annotation(reconciled_body["metadata"]["annotations"]) == sandbox
     workspace_mounts = [

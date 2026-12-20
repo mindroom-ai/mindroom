@@ -1,6 +1,7 @@
 # Named workers
 
-A shell call that sets `worker="<name>"` runs in a worker of its own beside the agent's normal worker, so one reply or one shell script spreads commands over several pods without a model turn for each.
+A call to `run_worker_command` runs in a separate worker named by the caller, so one reply or one shell script can spread commands over several pods without a model turn for each.
+The [December 19 explicit worker commands design](2026-12-19-explicit-worker-commands-design.md) supersedes the original decision to put the selector on `run_shell_command`; the protocol notes below record the transport's evolution.
 
 ## Problem
 
@@ -10,11 +11,12 @@ Neither lets an agent's own shell run a command on a pod it chooses, which is wh
 ## Decisions
 
 - **A named worker is a dedicated subagent worker without the subagent.**
-  Its key inserts one `named=<id>` part where a subagent's worker has `subagent=<id>`, with the normal worker as its state scope, so mounts, credentials, per-requester resources, runner tokens, NetworkPolicy, and the runner's own resolution of a pinned key apply unchanged.
+  In the original workspace-backed design, its key inserted one `named=<id>` part where a subagent's worker had `subagent=<id>`, with the normal worker as its state scope, so mounts, credentials, per-requester resources, runner tokens, NetworkPolicy, and the runner's own resolution of a pinned key applied unchanged.
   The key helpers treat both kinds as one, so a third kind is a new literal, not new branches.
-- **The argument is on `run_shell_command`, not a new tool.**
-  The shell is already what `mindroom-agent` calls from inside a command, so one argument serves a model step, a background job, and a shell script, under the approval rules, hooks, call limits, and audit trail every shell call has.
-  `file` and `python` take no `worker`: every worker of an agent mounts the same workspace, and a named worker runs Python through its shell.
+- **`run_worker_command` takes `worker`; ordinary `run_shell_command` has no worker selector.**
+  Model steps and background jobs can call it directly, while shell scripts in the reply can call it via `mindroom-agent workers run`.
+  Both routes use the applicable approval rules, hooks, call limits, and audit trail.
+  `file` and `python` take no `worker` selector; use `run_worker_command` to run Python in a named worker.
 - **A reply owns its named workers, and nothing about them is stored.**
   The fleet is found by the turn ID the reply's tool context carries, which its own calls, its background jobs, and its CLI calls share while a subagent's turn has another, and it is released the way the reply's CLI grant is: at the end of the turn, or when the last background job the turn started settles.
   After a crash the only truth is what the cluster runs, which cleanup reads, so a durable fleet record could only disagree with it.
@@ -47,7 +49,7 @@ Neither lets an agent's own shell run a command on a pod it chooses, which is wh
   The `started` marker uses that same identity to report a new or replaced Deployment. It does not report Kubernetes replacing a pod or restarting a container within an unchanged Deployment.
   A late failure from an earlier pod in the same Deployment can still stop its replacement.
 - **`workers run` wraps `tools call` and streams the command's raw bytes.**
-  The submit sets `stream` on the CLI operation, not a tool argument, so approval, hooks, the audit record and named-worker admission see the same `run_shell_command` call as before.
+  The submit sets `stream` on the CLI operation, not a tool argument, so approval, hooks, the audit record and named-worker admission see the same `run_worker_command` call they would see without streaming.
   The primary then sends `stream_io` on the worker's execute request (worker protocol 10). The runner launches the command itself, with the launch the shell tool builds for that call (`command_launch`, as a terminal's shell is launched), on pipes of its own in a new session at idle priority, and puts `started`, `out`, `err` and `exit` frames on the execute stream before the result line.
   The call's result, receipt and tool trace hold only the exit line and the byte counts.
   `GET /api/agent-cli/calls/{id}/stream` relays those frames as NDJSON with warm-up `progress`, a `keepalive` every 5 s, and the settled receipt as its last line.
@@ -73,7 +75,11 @@ Neither lets an agent's own shell run a command on a pod it chooses, which is wh
   A delegate call whose child waits for approval is deferred the same way, and ends `cancelled` as interrupted, since its child may have run.
   The CLI holds a signal from the moment its handlers are installed until the submit request returns, so its cancel never overtakes its submit; a signal held through a refused submit ends the CLI as that signal and cancels nothing.
   A second signal restores the default handler and ends the CLI at once; during the submit that is before the CLI can send a cancel or print a call ID, so an admitted command runs on to its `--timeout`.
-  It exits with the command's exit code, using `124` for timeout, `125` only for pre-submit failures, any `4xx` answer to the submit (the call was never admitted; this includes a `408` or `429` from a proxy in front of MindRoom), and named-worker refusals (a `NamedWorkerError`, or a `worker` or `resource_profile` argument the agent's shell does not offer), `126` and `127` for non-executable and missing binaries, `255` for every other post-submit failure or unknown outcome (don't blindly retry), `128 + signal` when the CLI is signalled while it submits or reads before the command's exit arrived, `141` when its stdout is closed, and `2` for usage errors, with all CLI messages on stderr beside the command's own (rewriting warm-up progress in place on a TTY), or dropped with it when stderr is closed or fails a write, which changes neither stdout nor the exit code.
+  It exits with the command's exit code, using `124` for timeout, `126` and `127` for non-executable and missing binaries, and `128 + signal` when signalled before the command's exit arrived.
+  The CLI exits `141` when local stdout is closed, `1` for any other local stdout write failure, and `2` for usage errors.
+  Exit `125` covers pre-submit failures, any `4xx` submit refusal (including a proxy's `408` or `429`), and typed named-worker refusals before execution, including arguments rejected by the offered `run_worker_command` schema.
+  Exit `255` covers remaining CLI failures at or after submission and unknown command outcomes; do not blindly retry it.
+  CLI messages go to stderr beside the command's own, rewriting warm-up progress in place on a TTY, and are dropped when stderr is closed or writes fail, without changing stdout or the exit code.
   The cancel notice and the other closing lines are printed after the CLI's signal handlers are removed, so a signal during a blocked write stops the CLI as it does on any program.
   A delegated child's worker progress and refusals are not bound to the delegate call's receipt.
   It reads the exit code and the stop at the time limit from the `exit` frame, which follows the last output frame, so a command's exit is known only once all of its output was written.

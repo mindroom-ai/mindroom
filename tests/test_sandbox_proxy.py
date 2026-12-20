@@ -8800,9 +8800,16 @@ def test_proxy_shell_scope_keeps_bounded_deadline_under_job_control(monkeypatch:
         deadline: float | None,
         cancellation: worker_proxy_client_module.WorkerCallCancellation | None,
         on_frame: Callable[[dict[str, object]], None] | None = None,
+        max_line: int | None = None,
     ) -> dict[str, object] | None:
         deadlines.append(deadline)
-        return original_read(response, deadline=deadline, cancellation=cancellation, on_frame=on_frame)
+        return original_read(
+            response,
+            deadline=deadline,
+            cancellation=cancellation,
+            on_frame=on_frame,
+            max_line=max_line,
+        )
 
     paths = _configure_proxy_runtime(
         monkeypatch,

@@ -1040,7 +1040,8 @@ async def test_approved_team_member_shell_reaches_its_named_worker(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The team resumes the persisted member shell call before running its follow-up."""
-    from mindroom.event_journal.approval_calls import ApprovalCall, approval_arguments_digest  # noqa: PLC0415
+    from mindroom.approval.placement import approval_tool_digest  # noqa: PLC0415
+    from mindroom.event_journal.approval_calls import ApprovalCall  # noqa: PLC0415
     from mindroom.workers import named  # noqa: PLC0415
     from mindroom.workers.runtime import idle_worker_cleanup_owner  # noqa: PLC0415
     from tests.test_named_workers import (  # noqa: PLC0415
@@ -1055,9 +1056,11 @@ async def test_approved_team_member_shell_reaches_its_named_worker(
         tmp_path,
         monkeypatch,
         leader=[delegate("call-team", "checker", "Run it"), answer("Done.")],
-        checker=[calls(tool_call("run_shell_command", "call-shell", **args)), answer("Approved.")],
+        checker=[calls(tool_call("run_worker_command", "call-shell", **args)), answer("Approved.")],
         approval_rules=[ApprovalRuleConfig(match="run_shell_command", action="require_approval")],
     )
+    checker_model = team.models["checker-model"]
+    checker_model.capabilities = replace(checker_model.capabilities, native_tool_search=True)
     team.runtime_paths = replace(
         team.runtime_paths,
         process_env={
@@ -1067,8 +1070,10 @@ async def test_approved_team_member_shell_reaches_its_named_worker(
             "MINDROOM_SANDBOX_PROXY_TOKEN": "test-token",
         },
     )
+    team.orchestrator.runtime_paths = team.runtime_paths
     checker = team.config.agents["checker"]
     checker.tools = ["shell"]
+    checker.worker_tools = ["shell"]
     checker.worker_scope = "user_agent"
     checker.named_workers = 1
     team.runtime = replace(team.runtime, runtime_paths=team.runtime_paths, turn_id="named-team-approval")
@@ -1085,15 +1090,16 @@ async def test_approved_team_member_shell_reaches_its_named_worker(
         assert posts == []
         paused = raised.value.paused
         assert paused.toolkit_owners == {
+            ("checker", "run_worker_command"): "shell",
             ("checker", "run_shell_command"): "shell",
             ("checker", "read_tool_output"): "read_tool_output",
         }
         call = ApprovalCall(
             tool_call_id="call-shell",
-            tool_name="run_shell_command",
+            tool_name="run_worker_command",
             invoking_agent="checker",
             toolkit_name="shell",
-            arguments_digest=approval_arguments_digest(args),
+            arguments_digest=approval_tool_digest("run_worker_command", args, team.runtime_paths, toolkit_name="shell"),
             expires_at_ns=2**62,
         )
         result = await team.resume(paused, approved=True, approvals=(call,))

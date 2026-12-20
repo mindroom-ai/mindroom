@@ -26,6 +26,7 @@ from mindroom.private_storage.private_instance_identity_store import (
 from mindroom.runtime_env_policy import (
     CREDENTIALS_ENCRYPTION_KEY_ENV,
     KUBERNETES_WORKER_BACKEND_CONFIG_ENV_BY_KEY,
+    SANDBOX_RUNTIME_ENV_BY_KEY,
     TAILNET_SSH_SECRET_ENV_NAMES,
     WORKER_BACKEND_ENV,
     WORKER_COMPUTER_ENABLED_ENV,
@@ -52,6 +53,7 @@ from mindroom.workers.models import (
     LABEL_WORKER_SANDBOX,
     SCRIPT_RESOURCE_PROFILE_NAMES,
     WORKER_SSH_PORT,
+    WorkerEnvironment,
 )
 
 if TYPE_CHECKING:
@@ -67,6 +69,8 @@ __all__ = [
     "KubernetesWorkerBackendConfig",
     "configured_named_workers_max",
     "configured_sandbox_mount_blocking_runtime_class",
+    "configured_worker_environments",
+    "configured_worker_image",
     "kubernetes_backend_cleanup_signature",
     "kubernetes_backend_config_signature",
     "resolve_kubeconfig_paths",
@@ -130,6 +134,49 @@ _CPU_REQUEST_ENV = KUBERNETES_WORKER_BACKEND_CONFIG_ENV_BY_KEY["cpu_request"]
 _CPU_LIMIT_ENV = KUBERNETES_WORKER_BACKEND_CONFIG_ENV_BY_KEY["cpu_limit"]
 _TMP_SIZE_LIMIT_ENV = KUBERNETES_WORKER_BACKEND_CONFIG_ENV_BY_KEY["tmp_size_limit"]
 _USER_RESOURCES_JSON_ENV = KUBERNETES_WORKER_BACKEND_CONFIG_ENV_BY_KEY["user_resources_json"]
+_WORKER_ENVIRONMENTS_ENV = KUBERNETES_WORKER_BACKEND_CONFIG_ENV_BY_KEY["worker_environments_json"]
+_ENVIRONMENT_ALIAS = re.compile(r"[a-z][a-z0-9-]{0,31}")
+_PINNED_IMAGE = re.compile(r"[a-z0-9][a-z0-9./:_-]{0,254}@sha256:[a-f0-9]{64}")
+
+
+def _worker_environments(raw: str) -> dict[str, WorkerEnvironment]:
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        parsed = None
+    msg = f"{_WORKER_ENVIRONMENTS_ENV} must map simple aliases to digest-pinned images and short public descriptions."
+    if not isinstance(parsed, dict) or len(parsed) > 32:
+        raise WorkerBackendError(msg)
+    result = {}
+    for alias, entry in sorted(parsed.items()):
+        if (
+            not _ENVIRONMENT_ALIAS.fullmatch(alias)
+            or not isinstance(entry, dict)
+            or entry.keys() != {"image", "description"}
+        ):
+            raise WorkerBackendError(msg)
+        image, description = entry["image"], entry["description"]
+        if (
+            not isinstance(image, str)
+            or not _PINNED_IMAGE.fullmatch(image)
+            or not isinstance(description, str)
+            or not 1 <= len(description.strip()) <= 120
+            or not description.isprintable()
+        ):
+            raise WorkerBackendError(msg)
+        result[alias] = WorkerEnvironment(alias, image, description.strip())
+    return result
+
+
+def configured_worker_environments(runtime_paths: RuntimePaths) -> dict[str, WorkerEnvironment]:
+    """Read the primary-only environment catalog without building a Kubernetes client."""
+    if runtime_paths.env_flag(SANDBOX_RUNTIME_ENV_BY_KEY["runner_mode"]):
+        return {}
+    return _worker_environments(runtime_paths.env_value(_WORKER_ENVIRONMENTS_ENV, default=""))
+
+
 _SCRIPT_RESOURCE_PROFILES_JSON_ENV = KUBERNETES_WORKER_BACKEND_CONFIG_ENV_BY_KEY["script_resource_profiles_json"]
 _DEFAULT_SCRIPT_RESOURCE_PROFILE_ENV = KUBERNETES_WORKER_BACKEND_CONFIG_ENV_BY_KEY["default_script_resource_profile"]
 _ENABLE_SERVICE_LINKS_ENV = KUBERNETES_WORKER_BACKEND_CONFIG_ENV_BY_KEY["enable_service_links"]
@@ -647,11 +694,12 @@ class KubernetesWorkerBackendConfig:
         """Build Kubernetes worker configuration from one explicit runtime context."""
         env = runtime_env_values(runtime_paths)
         namespace = read_env(env, _NAMESPACE_ENV) or read_env(env, _POD_NAMESPACE_ENV) or "default"
-        image = read_env(env, _IMAGE_ENV)
+        image = configured_worker_image(runtime_paths)
         if not image:
             msg = f"{_IMAGE_ENV} must be set when {WORKER_BACKEND_ENV}=kubernetes."
             raise WorkerBackendError(msg)
 
+        _worker_environments(read_env(env, _WORKER_ENVIRONMENTS_ENV))
         scratch_url_template = read_env(env, _SCRATCH_URL_ENV) or None
         storage_pvc_name = read_env(env, _STORAGE_PVC_ENV) or ""
         if not storage_pvc_name and scratch_url_template is None:
@@ -725,6 +773,11 @@ class KubernetesWorkerBackendConfig:
             named_workers_max=configured_named_workers_max(runtime_paths),
             setup_timeout_seconds=read_float_env(env, _SETUP_TIMEOUT_ENV, _DEFAULT_SETUP_TIMEOUT_SECONDS),
         )
+
+
+def configured_worker_image(runtime_paths: RuntimePaths) -> str | None:
+    """Read the default Kubernetes runner image without loading unrelated backend settings."""
+    return (runtime_paths.env_value(_IMAGE_ENV) or "").strip() or None
 
 
 def configured_named_workers_max(runtime_paths: RuntimePaths) -> int:

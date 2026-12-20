@@ -2747,8 +2747,9 @@ async def test_off_cluster_dedicated_child_of_local_agent_has_only_sandbox_tools
         provider=provider,
         plugins=plugins,
     )
-    assert "worker" in primary.spec.functions["run_shell_command"].parameters["properties"]
-    assert "run_shell_command" not in worker_only.spec.functions
+    assert "worker" not in primary.spec.functions["run_shell_command"].parameters["properties"]
+    assert "worker" in primary.spec.functions["run_worker_command"].parameters["properties"]
+    assert not {"run_shell_command", "run_worker_command"} & set(worker_only.spec.functions)
     build = create_agent(
         "leader",
         cfg,
@@ -2763,7 +2764,9 @@ async def test_off_cluster_dedicated_child_of_local_agent_has_only_sandbox_tools
     )
     run = build.spec.functions["run_shell_command"]
     assert "worker" not in run.parameters["properties"]
-    assert not {"run_unsandboxed_shell_command", "view_file", "run_subagent"} & set(build.spec.functions)
+    assert not {"run_worker_command", "run_unsandboxed_shell_command", "view_file", "run_subagent"} & set(
+        build.spec.functions,
+    )
     with pytest.raises(RuntimeError, match="requires an active sandbox placement"):
         await run.entrypoint(args="pwd")
 
