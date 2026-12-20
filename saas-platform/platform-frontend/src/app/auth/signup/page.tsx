@@ -5,29 +5,37 @@ import { getServerRuntimeConfig } from '@/lib/runtime-config'
 import { headers } from 'next/headers'
 import Link from 'next/link'
 
-export default async function SignupPage({ searchParams }: { searchParams: Promise<{ plan?: string; redirect_to?: string }> }) {
-  const { plan, redirect_to } = await searchParams
-  // Without an auth continuation, keep the plan picked on the landing page preselected.
-  let redirectTo = plan
-    ? `/auth/callback?next=${encodeURIComponent(`/dashboard/billing/upgrade?plan=${encodeURIComponent(plan)}`)}`
-    : undefined
-  let switchHref = '/auth/login'
+export default async function SignupPage({ searchParams }: { searchParams: Promise<{ redirect_to?: string }> }) {
+  const { redirect_to } = await searchParams
+  const { platformDomain } = getServerRuntimeConfig({ requireSupabase: false })
+  const { nextTarget, switchQuery } = authPageRedirect(redirect_to, platformDomain)
 
-  if (redirect_to) {
-    const { platformDomain } = getServerRuntimeConfig({ requireSupabase: false })
-    const { nextTarget, switchQuery } = authPageRedirect(redirect_to, platformDomain)
-    const host = (await headers()).get('host')
-    const base = platformDomain ? `https://app.${platformDomain}` : (host ? `https://${host}` : '')
-    redirectTo = `${base}/auth/callback?next=${encodeURIComponent(nextTarget)}`
-    switchHref += switchQuery
+  if (!switchQuery) {
+    return (
+      <AuthShell
+        title="Hosted MindRoom"
+        subtitle="Hosted MindRoom isn’t accepting new customers."
+        switchText="Already a customer?"
+        switchHref="/auth/login"
+        switchLabel="Sign in"
+      >
+        <Link href="/#self-host" className="block rounded-lg bg-white/10 py-3 text-center font-medium hover:bg-white/15">
+          Self-host MindRoom
+        </Link>
+      </AuthShell>
+    )
   }
+
+  const host = (await headers()).get('host')
+  const base = platformDomain ? `https://app.${platformDomain}` : (host ? `https://${host}` : '')
+  const redirectTo = `${base}/auth/callback?next=${encodeURIComponent(nextTarget)}`
 
   return (
     <AuthShell
-      title="Create your MindRoom"
-      subtitle="Start with a hosted workspace and bring agents into rooms."
+      title="Join a workspace"
+      subtitle="Create an account with the email address your invitation was sent to."
       switchText="Already have an account?"
-      switchHref={switchHref}
+      switchHref={`/auth/login${switchQuery}`}
       switchLabel="Sign in"
       footer={(
         <>

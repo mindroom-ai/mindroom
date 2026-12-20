@@ -11,11 +11,6 @@ export function isDowngrade(plans: PricingConfig['plans'], currentTier: string |
   return currentTier !== null && candidateRank >= 0 && candidateRank < planRank(plans, currentTier)
 }
 
-/** Days of free trial a customer's first plan starts with, or 0 when trials are off. */
-export function trialDays(pricing: Pick<PricingConfig, 'trial'>): number {
-  return pricing.trial.enabled ? pricing.trial.days : 0
-}
-
 /** A subscription's recorded Stripe price per billing cycle, such as `$96/year`, with cents only when it has them. */
 export function formatRecordedPrice(cents: number, billingCycle: Subscription['billing_cycle']): string {
   const dollars = cents % 100 === 0 ? String(cents / 100) : (cents / 100).toFixed(2)
