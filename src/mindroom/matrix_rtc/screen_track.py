@@ -451,7 +451,8 @@ class ScreenTrack:
         parent, publisher, approved = self._ios_peers
         participants = self._room.remote_participants
         return (
-            len(participants) == 2
+            approved is not None
+            and len(participants) == 2
             and participants.get(identity) is parent
             and participants.get(publisher.identity) is publisher
             and all(

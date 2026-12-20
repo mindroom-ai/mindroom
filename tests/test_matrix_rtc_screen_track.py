@@ -730,7 +730,10 @@ async def _assert_fresh_spoken_request(live: LiveVoiceBridge, mic_sid: str) -> N
         assert (identifier, turn.text, turn.source) == ("fresh", request, (_CALLER, mic_sid))
 
 
-@pytest.mark.parametrize("drift", ["extra_track", "third_peer", "parent", "publisher", "stall", "disconnect", "stop"])
+@pytest.mark.parametrize(
+    "drift",
+    ["extra_track", "third_peer", "parent", "publisher", "stall", "disconnect", "stop", "stop_before_publish"],
+)
 async def test_ios_video_sender_is_not_a_speaker_and_loses_its_exact_grant_on_drift(  # noqa: PLR0915 - one synthetic media lifecycle
     room: _Room,
     monkeypatch: pytest.MonkeyPatch,
@@ -769,6 +772,12 @@ async def test_ios_video_sender_is_not_a_speaker_and_loses_its_exact_grant_on_dr
         room.remote_participants[publisher_id] = publisher
         room.emit("participant_connected", publisher)
         ready.assert_not_called()
+        if drift == "stop_before_publish":
+            live.clear_screen()
+            samples.assert_called_once_with(_SHARE, 0)
+            assert live._caller_speech_source() is None
+            return
+        assert live._caller_speech_source() is None
         publisher.track_publications[_SID] = room.publication
         room.emit("track_published", room.publication, publisher)
         ready.assert_called_once_with()
