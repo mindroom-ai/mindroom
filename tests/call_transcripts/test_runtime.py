@@ -841,6 +841,73 @@ async def _settle_capture(service: CallTranscriptService) -> None:
     await asyncio.gather(*service._settling.values())
 
 
+async def _end_timed_capture(service: CallTranscriptService, clock: FakeClock, *, personal_only: bool = False) -> str:
+    """Leave a call with timed remote speech due to settle at the next tick."""
+    call = await service.join(ROOM, ANN, source_kind="external", personal_only=personal_only)
+    await asyncio.gather(*service._settling.values())
+    clock.advance(5)
+    result = SpeechResult("Hello!", words=(SpeechWord(0, 6, 0.16, 0.9),))
+    with patch("mindroom.call_transcripts.transcriber.SpeechTranscriber.transcribe", return_value=result):
+        assert await service.speech(call.id, ANN, audio=_wav(4), started_at=call.started_at, speaker_role="remote")
+    await service.leave(call.id, ANN)
+    await asyncio.gather(*service._settling.values())
+    clock.advance(31)
+    return call.id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["model-reload", "unavailable"])
+async def test_private_recheck_after_diarization_distinguishes_reload_from_failure(tmp_path: Path, change: str) -> None:
+    """Only a genuine private Matrix failure postpones settlement, not a model-only publication during the read."""
+    paths, config, agent, _ = _private_capture(tmp_path)
+    config.calls.transcripts.nemotron_model_dir = "/model"
+    clock = FakeClock()
+    runtime = _capture_runtime(paths, config, {"assistant": agent}, clock)
+    runtime.config_provider = lambda: config
+    checking, release = asyncio.Event(), asyncio.Event()
+    reads = 0
+
+    async def visibility(room_id: str) -> nio.RoomGetVisibilityResponse | nio.RoomGetVisibilityError:
+        nonlocal reads
+        reads += 1
+        if reads == 2:  # Preflight has succeeded; hold the post-inference private check.
+            checking.set()
+            await release.wait()
+            if change == "unavailable":
+                return nio.RoomGetVisibilityError("unavailable")
+        return nio.RoomGetVisibilityResponse(room_id, "private")
+
+    try:
+        service = runtime.service()
+        assert service is not None
+        call_id = await _end_timed_capture(service, clock, personal_only=True)
+        agent.client.room_get_visibility.side_effect = visibility
+        with patch("mindroom.call_transcripts.diarization._run_worker", return_value=bytes([7] * 50)) as worker:
+            async with asyncio.timeout(5):
+                await service.tick()
+                await checking.wait()
+                [settling] = service._settling.values()
+                if change == "model-reload":
+                    settings = config.calls.transcripts.model_copy(update={"nemotron_model_dir": None})
+                    config = config.model_copy(update={"calls": CallsConfig(transcripts=settings)})
+                    runtime.apply_published_config(config)
+                release.set()
+                await asyncio.wait([settling])
+            worker.assert_awaited_once()
+        store = CallTranscriptStore(paths.storage_root)
+        pending = store.call(call_id)
+        assert pending is not None
+        assert pending.retry_at == (clock() + 60 if change == "unavailable" else None)
+        assert pending.transcript_done_at is None
+        if pending.retry_at is not None:
+            clock.advance(pending.retry_at - clock())
+        agent.client.room_send.return_value = nio.RoomSendResponse("$sent", ROOM)
+        await _settle_capture(service)
+        _assert_capture_posted_once(store, call_id, agent)
+    finally:
+        await runtime.stop()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("model_dir", [None, "/model"])
 async def test_temporary_unbind_does_not_restart_native_notes(tmp_path: Path, model_dir: str | None) -> None:
@@ -942,16 +1009,8 @@ async def test_unbinding_during_diarization_does_not_postpone_transcript(  # noq
     try:
         service = runtime.service()
         assert service is not None
-        call = await service.join(ROOM, ANN, source_kind="external")
-        await asyncio.gather(*service._settling.values())
-        clock.advance(5)
-        result = SpeechResult("Hello!", words=(SpeechWord(0, 6, 0.16, 0.9),))
-        with patch("mindroom.call_transcripts.transcriber.SpeechTranscriber.transcribe", return_value=result):
-            assert await service.speech(call.id, ANN, audio=_wav(4), started_at=call.started_at, speaker_role="remote")
-        await service.leave(call.id, ANN)
-        await asyncio.gather(*service._settling.values())
+        call_id = await _end_timed_capture(service, clock)
         before.client.room_get_state.side_effect = room_state
-        clock.advance(31)
         with patch("mindroom.call_transcripts.diarization._run_worker", side_effect=worker) as infer:
             async with asyncio.timeout(5):
                 await service.tick()
@@ -964,14 +1023,14 @@ async def test_unbinding_during_diarization_does_not_postpone_transcript(  # noq
             assert infer.await_count == (phase != "preflight")
         assert stopped.is_set()
         store = CallTranscriptStore(paths.storage_root)
-        assert (pending := store.call(call.id)) is not None
+        assert (pending := store.call(call_id)) is not None
         assert pending.retry_at is None
         assert pending.transcript_done_at is None
 
         if phase == "worker":
             _bind(runtime, config, _bots(after))
         await _settle_capture(service)
-        _assert_capture_posted_once(store, call.id, after)
+        _assert_capture_posted_once(store, call_id, after)
         after.client.room_get_state.assert_awaited()
         [transcript] = [
             send.kwargs["content"][CALL_TRANSCRIPT_CONTENT_KEY]

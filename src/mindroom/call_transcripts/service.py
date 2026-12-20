@@ -773,14 +773,13 @@ class CallTranscriptService:
         )
 
     def configure_remote_speakers(self, config: Config | None) -> None:
-        """Fence retained audio and worker results across runtime changes, including an unbind."""
-        self._remote_speech.configure(config)
-
-    def unbind_remote_speakers(self) -> None:
-        """Discard media and end stale optional attempts without interrupting ordinary writes or paid notes."""
-        self.configure_remote_speakers(None)
-        for task in self._remote_speaker_passes:
-            task.cancel()
+        """Invalidate stale optional attempts on config changes or unbind, without cancelling ordinary settlement."""
+        if self._remote_speech.configure(config) and self._remote_speaker_passes:
+            for task in self._remote_speaker_passes:
+                task.cancel()
+            # An in-flight pass can itself observe the new config before it would next suspend.
+            if asyncio.current_task() in self._remote_speaker_passes:
+                raise asyncio.CancelledError
 
     def cancel_writes(self) -> None:
         """Cancel the calls' Matrix writes in progress at once: each is made after the next start, and posted once."""
@@ -799,24 +798,25 @@ class CallTranscriptService:
 
         Returns the call as it is then, None if it is gone.
         """
-        async with self._room_lock(call.room_id):
-            now = self._clock()
-            fresh = await asyncio.to_thread(self._store.call, call.id)
-            if fresh is None:
-                return None
-            if fresh.ended_at is None:
-                fresh = await self._end_if_empty(fresh, now)
-            reason = self._lost_cause(fresh, now)
-            if (reason is not None or _past_a_day(fresh, now)) and (task := self._settling.get(fresh.id)) is not None:
-                # A write still under way, such as a stalled upload or row edit, is stopped before the message is given
-                # up, and at the day's end whatever it is.
+        while True:
+            async with self._room_lock(call.room_id):
+                now = self._clock()
+                fresh = await asyncio.to_thread(self._store.call, call.id)
+                if fresh is None:
+                    return None
+                if fresh.ended_at is None:
+                    fresh = await self._end_if_empty(fresh, now)
+                reason = self._lost_cause(fresh, now)
+                task = self._settling.get(fresh.id) if reason is not None or _past_a_day(fresh, now) else None
+                if task is None:
+                    if reason is not None:
+                        await self._finish(fresh, given_up=reason)
+                        fresh = await self._fresh(fresh.id)
+                    self._settle(fresh, now)
+                    return fresh
                 task.cancel()
-                await asyncio.gather(task, return_exceptions=True)
-            if reason is not None:
-                await self._finish(fresh, given_up=reason)
-                fresh = await self._fresh(fresh.id)
-            self._settle(fresh, now)
-            return fresh
+            # Stop the write before giving up, but let any accepted revocation take the lock while it drains.
+            await asyncio.gather(task, return_exceptions=True)
 
     def _lost_cause(self, call: StoredCall, now: float) -> str | None:
         """Return why the ended call's pending message can no longer be posted, None if it still can be."""
@@ -1144,12 +1144,12 @@ class CallTranscriptService:
         await self._post_message(call, message, with_notes=notes is not None)
 
     async def _with_remote_speakers(self, call: StoredCall, lines: list[StoredLine]) -> list[StoredLine]:
-        """Authorize external settlement, scoping unbind cancellation to the optional pre-notes attempt."""
+        """Authorize external settlement, scoping lifecycle cancellation to the optional pre-notes attempt."""
         self.configure_remote_speakers(self._config_provider())
         if not self._remote_speech.collects(call.id, self._clock()):
             await self._external.require(call)
             return lines
-        # Cover both Matrix checks, not just inference: a temporary unbind is not a failed write.
+        # Cover both Matrix checks, not just inference: invalidation is not a failed write.
         owner = asyncio.current_task()
         assert owner is not None
         self._remote_speaker_passes.add(owner)
@@ -1161,7 +1161,6 @@ class CallTranscriptService:
     async def _run_remote_speaker_pass(self, call: StoredCall, lines: list[StoredLine]) -> list[StoredLine]:
         """Authorize external settlement, with a bounded optional speaker pass outside the room lock."""
         assert call.ended_at is not None
-        generation = self._remote_speech.generation
         loop = asyncio.get_running_loop()
         deadline = loop.time() + REMOTE_PASS_SECONDS
         splits = None
@@ -1189,11 +1188,7 @@ class CallTranscriptService:
             async with asyncio.timeout_at(deadline) as budget, self._room_lock(call.room_id):
                 self.configure_remote_speakers(self._config_provider())
                 fresh = await self._external.require_unrevoked(call)
-                if (
-                    generation is not self._remote_speech.generation
-                    or not self._transcript_due(fresh, self._clock())
-                    or _past_a_day(fresh, self._clock())
-                ):
+                if not self._transcript_due(fresh, self._clock()) or _past_a_day(fresh, self._clock()):
                     return lines
                 # The bounded transaction owns its deadline once started, so a successful commit always supplies
                 # the lines used for the first send. Lifecycle cancellation still drains it without sending.
@@ -1294,8 +1289,12 @@ class CallTranscriptService:
         # Once loss of access is confirmed, recording that decision is no longer optional.
         if (owner := asyncio.current_task()) is not None:
             self._remote_speaker_passes.discard(owner)
-        async with self._room_lock(call.room_id):
-            await self._finish(call, given_up="external-destination-changed", revoke_privacy=True)
+
+        async def revoke() -> None:
+            async with self._room_lock(call.room_id):
+                await self._finish(call, given_up="external-destination-changed", revoke_privacy=True)
+
+        await run_coroutine_until_complete(revoke())
 
     async def _call_for(
         self,

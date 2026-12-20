@@ -27,6 +27,7 @@ from tests.runtime_fixture_helpers import test_runtime_paths
 if TYPE_CHECKING:
     from collections.abc import Sequence
     from pathlib import Path
+    from typing import Literal
 
     from mindroom.call_transcripts.store import StoredLine
 
@@ -91,6 +92,20 @@ class _Worker:
             return b"\x07" * (sum(chunk.samples + chunk.separator for chunk in chunks) // FRAME_SAMPLES)
         finally:
             self.stopped.set()
+
+
+class _ObservedLock(asyncio.Lock):
+    """Signal when an acquisition reaches the real room lock while another task holds it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.waiting = asyncio.Event()
+
+    async def acquire(self) -> Literal[True]:
+        """Keep normal lock ordering while exposing when a waiter queues."""
+        if self.locked():
+            self.waiting.set()
+        return await super().acquire()
 
 
 @pytest.fixture
@@ -355,6 +370,69 @@ async def test_inflight_attribution_is_fenced_by_lifecycle_and_fresh_privacy(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("interrupt", ["disable", "day-cutoff"])
+async def test_confirmed_revocation_survives_cancellation_waiting_for_room_lock(
+    meeting: tuple[World, _TimedSTT, _Worker],
+    monkeypatch: pytest.MonkeyPatch,
+    interrupt: str,
+) -> None:
+    """A confirmed audience change must be recorded even while disable or expiry stops settlement."""
+    world, _, worker = meeting
+    world.room.known_personal = True
+    world.room.members = {ANN, world.room.personal_assistant}
+    call = await world.service.join(ROOM, ANN, source_kind="external", personal_only=True)
+    world.clock.advance(6)
+    await _remote_speech(world, call.id)
+    await world.service.leave(call.id, ANN)
+    await world.settled()
+    ended = await world.service._fresh(call.id)
+    lock = _ObservedLock()
+    monkeypatch.setitem(world.service._room_locks, ROOM, lock)
+    worker.gate = asyncio.Event()
+    world.clock.advance(DELAY)
+    await world.service.tick()
+    [settling] = world.service._settling.values()
+    try:
+        async with asyncio.timeout(5):
+            await worker.started.wait()
+            async with lock:
+                if interrupt == "day-cutoff":
+                    world.clock.advance(86_400)
+                    # Queue expiry before revocation: it must not drain a lock waiter while holding that lock.
+                    checking = asyncio.create_task(world.service._check(ended))
+                    await lock.waiting.wait()
+                    lock.waiting.clear()
+                else:
+                    checking = None
+                world.room.members.add(BOB)
+                worker.gate.set()
+                await lock.waiting.wait()
+                if interrupt == "disable":
+                    orchestrator = _MultiAgentOrchestrator(
+                        runtime_paths=test_runtime_paths(world.tmp_path),
+                        config=world.config,
+                    )
+                    orchestrator._call_transcripts_runtime._service = world.service
+                    world.config = _config(enabled=False)
+                    orchestrator._publish_config(ConfigUpdatePlan(new_config=world.config), None)
+            await asyncio.wait([settling])
+            if checking is not None:
+                await checking
+        stored = world.store.call(call.id)
+        assert stored is not None
+        assert stored.privacy_revoked
+        assert world.store.lines(call.id) == []
+
+        world.room.members.remove(BOB)
+        world.config = _config()
+        await world.tick()
+        assert world.notes.transcripts == world.room.transcripts == []
+    finally:
+        worker.gate.set()
+        await world.service.stop()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("cap", [False, True])
 async def test_other_calls_do_not_queue_and_running_media_counts_against_the_global_limit(
     meeting: tuple[World, _TimedSTT, _Worker],
@@ -459,10 +537,13 @@ async def test_model_removed_during_preflight_never_starts_worker(
     await world.service.tick()
     try:
         await asyncio.wait_for(checking.wait(), 5)
+        [settling] = world.service._settling.values()
         world.config = _config(None)
         release.set()
-        await asyncio.wait_for(world.settled(), 5)
+        await asyncio.wait_for(asyncio.wait([settling]), 5)
         assert not worker.started.is_set()
+        assert not world.room.transcripts
+        await world.tick()
         [message] = world.room.transcripts
         [turn] = message.transcript.turns
         assert turn.text == "Hello!"
@@ -506,6 +587,7 @@ async def test_published_model_removal_stops_work_before_rebinding(
     await world.service.tick()
     try:
         await asyncio.wait_for((pack_started if phase == "pack" else worker.started).wait(), 5)
+        [settling] = world.service._settling.values()
         world.config = _config(None)
         orchestrator._publish_config(ConfigUpdatePlan(new_config=world.config), None)
         pack_release.set()
@@ -513,8 +595,10 @@ async def test_published_model_removal_stops_work_before_rebinding(
             worker.gate.set()
         else:
             await asyncio.wait_for(worker.stopped.wait(), 2)
-        await asyncio.wait_for(world.settled(), 5)
+        await asyncio.wait_for(asyncio.wait([settling]), 5)
         assert worker.started.is_set() == (phase == "worker")
+        assert not world.room.transcripts
+        await world.tick()
         [message] = world.room.transcripts
         assert [(turn.remote_speaker, turn.text) for turn in message.transcript.turns] == [(None, "Hello!")]
     finally:

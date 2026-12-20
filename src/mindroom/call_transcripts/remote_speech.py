@@ -48,20 +48,19 @@ class RemoteSpeech:
         self._pending: dict[str, _Capture] = {}
         self._active: tuple[str, float, asyncio.Task[_Splits]] | None = None
         self._used = 0
-        self.generation = object()
 
-    def configure(self, config: Config | None) -> None:
-        """Invalidate all retained audio and running work when settings change or the service is unbound."""
+    def configure(self, config: Config | None) -> bool:
+        """Invalidate retained audio and running work on config change or unbind, returning whether it changed."""
         settings = None if config is None else config.calls.transcripts
         directory = settings.nemotron_model_dir if settings is not None and settings.enabled else None
         if config is self._config and directory == self._directory:
-            return
+            return False
         for call_id in list(self._pending):
             self.discard(call_id)
         if self._active is not None:
             self.discard(self._active[0])
         self._config, self._directory = config, directory
-        self.generation = object()
+        return True
 
     def begin(self, call_id: str, now: float) -> None:
         """Admit a new external call only; an abandoned capture is never recreated by later speech."""
