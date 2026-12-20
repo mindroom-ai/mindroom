@@ -33,6 +33,7 @@ def _config(model: str | None = "/local/model", *, enabled: bool = True) -> Conf
 @dataclass
 class _TimedSTT(FakeTranscriber):
     seen: list[bool] = field(default_factory=list)
+    timings: list[tuple[float, float]] | None = None
 
     async def transcribe(
         self,
@@ -58,10 +59,9 @@ class _TimedSTT(FakeTranscriber):
         )
         if plain is None or not word_times:
             return plain
-        words = [
-            {"word": word, "start": index * 4 + 0.16, "end": index * 4 + 0.9}
-            for index, word in enumerate(plain.text.split())
-        ]
+        tokens = plain.text.split()
+        timings = self.timings or [(index * 4 + 0.16, index * 4 + 0.9) for index in range(len(tokens))]
+        words = [{"word": word, "start": start, "end": end} for word, (start, end) in zip(tokens, timings, strict=True)]
         return SpeechResult(plain.text, words=transcription_words(plain.text, {"words": words}, seconds))
 
 
@@ -177,6 +177,33 @@ async def test_late_remote_speakers_are_final_only_and_stable_after_restart(  # 
         release.set()
         await poll
         await world.service.stop()
+
+
+@pytest.mark.asyncio
+async def test_zero_duration_word_keeps_touching_confident_neighbors(
+    meeting: tuple[World, _TimedSTT, _Worker],
+) -> None:
+    """Persist an anonymous boundary without using any of the adjacent measured speech for it."""
+    world, stt, _ = meeting
+    call = await world.service.join(ROOM, ANN, source_kind="external")
+    world.clock.advance(6)
+    stt.text = "Go, go? Home!"
+    stt.timings = [(0.08, 0.48), (0.48, 0.48), (0.48, 1.2)]
+    original = await _remote_speech(world, call.id)
+    await world.service.leave(call.id, ANN)
+    await world.settled()
+    world.room.failed_transcript_posts = 1
+    world.clock.advance(DELAY)
+    await world.tick()
+
+    first, boundary, last = world.store.lines(call.id)
+    assert first.said_at == original.said_at
+    assert boundary.said_at == last.said_at == original.said_at + 0.48
+    assert first.seconds > 0
+    assert boundary.seconds == 0
+    assert last.seconds > 0
+    [notes] = world.notes.transcripts
+    assert [(turn.remote_speaker, turn.text) for turn in notes.turns] == [(1, "Go,"), (None, "go?"), (1, "Home!")]
 
 
 @pytest.mark.asyncio
@@ -329,31 +356,39 @@ async def test_other_calls_do_not_queue_and_running_media_counts_against_the_glo
 
 
 @pytest.mark.asyncio
-async def test_optional_post_inference_access_check_shares_the_pass_budget(
+@pytest.mark.parametrize("slow_check", ["before-worker", "after-worker"])
+async def test_pass_adds_only_a_bounded_preflight_to_ordinary_authorization(
     meeting: tuple[World, _TimedSTT, _Worker],
     monkeypatch: pytest.MonkeyPatch,
+    slow_check: str,
 ) -> None:
-    """A slow optional freshness check cannot delay ordinary notes or delivery beyond the pass deadline."""
+    """A slow read uses the optional budget or authorizes notes, but never adds a second check after the pass."""
     world, _, worker = meeting
-    checked = asyncio.Event()
+    pre_notes_checks = 0
+    slow_check_completed = False
     external_room = world.room.external_room
 
-    async def stalled(room_id: str, user_id: str, *, viewer_id: str | None = None) -> ExternalRoom | None:
-        if worker.stopped.is_set() and not checked.is_set():
-            checked.set()
-            await asyncio.Event().wait()
+    async def slow(room_id: str, user_id: str, *, viewer_id: str | None = None) -> ExternalRoom | None:
+        nonlocal pre_notes_checks, slow_check_completed
+        if not world.notes.started.is_set():
+            pre_notes_checks += 1
+            if pre_notes_checks == (1 if slow_check == "before-worker" else 2):
+                await asyncio.sleep(0.25)
+                slow_check_completed = True
         return await external_room(room_id, user_id, viewer_id=viewer_id)
 
-    monkeypatch.setattr(world.room, "external_room", stalled)
-    monkeypatch.setattr("mindroom.call_transcripts.service.REMOTE_PASS_SECONDS", 0.1)
     call = await world.service.join(ROOM, ANN, source_kind="external")
     world.clock.advance(6)
     await _remote_speech(world, call.id)
     await world.service.leave(call.id, ANN)
     await world.settled()
+    monkeypatch.setattr(world.room, "external_room", slow)
+    monkeypatch.setattr("mindroom.call_transcripts.service.REMOTE_PASS_SECONDS", 0.15)
     world.clock.advance(DELAY)
-    await asyncio.wait_for(world.tick(), 2)
-    assert checked.is_set()
+    await asyncio.wait_for(world.tick(), 5)
+    assert pre_notes_checks == 2
+    assert slow_check_completed == (slow_check == "after-worker")
+    assert worker.stopped.is_set() == (slow_check == "after-worker")
     [message] = world.room.transcripts
     assert [turn.remote_speaker for turn in message.transcript.turns] == [None]
 

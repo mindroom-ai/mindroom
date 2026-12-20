@@ -3263,6 +3263,7 @@ async def test_unknown_remote_label_keeps_valid_segments(world: World, label: ob
     [
         ("Hello there", (SpeechSegment(-1, 2000, "Hello there", 1),)),
         ("Hello there", (SpeechSegment(10, 10, "Hello there", 1),)),
+        ("Hello there", (SpeechSegment(0, 1000, "Hello", 1), SpeechSegment(1000, 1000, "there"))),
         ("Hello there", (SpeechSegment(0, 2001, "Hello there", 1),)),
         ("Hello there", (SpeechSegment(500, 1000, "Hello", 1), SpeechSegment(0, 500, "there", 2))),
         ("Hello there", (SpeechSegment(0, 1000, "Hello", 1), SpeechSegment(999, 1500, "there", 2))),
@@ -3271,7 +3272,18 @@ async def test_unknown_remote_label_keeps_valid_segments(world: World, label: ob
         ("Hello there", (SpeechSegment(0, 2000, "there Hello", 1),)),
         (" ".join(["word"] * 65), tuple(SpeechSegment(i * 10, (i + 1) * 10, "word", 1) for i in range(65))),
     ],
-    ids=["negative", "empty-span", "past-audio", "unordered", "overlap", "blank", "partial", "mismatch", "too-many"],
+    ids=[
+        "negative",
+        "empty-span",
+        "empty-anonymous-span",
+        "past-audio",
+        "unordered",
+        "overlap",
+        "blank",
+        "partial",
+        "mismatch",
+        "too-many",
+    ],
 )
 async def test_bad_remote_split_keeps_one_full_others_line(
     world: World,

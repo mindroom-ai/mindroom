@@ -373,7 +373,11 @@ class CallTranscriptStore:
             for key, segments in splits.items():
                 line = remote[key]
                 assert line.text is not None
-                validated = validated_segments(SpeechResult(line.text, segments), seconds=line.seconds)
+                validated = validated_segments(
+                    SpeechResult(line.text, segments),
+                    seconds=line.seconds,
+                    allow_untimed=True,
+                )
                 if (
                     time.monotonic() >= deadline
                     or not validated

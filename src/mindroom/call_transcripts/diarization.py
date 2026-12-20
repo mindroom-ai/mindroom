@@ -178,7 +178,7 @@ def _word_label(word: SpeechWord, cells: bytes, origin: int, labels: dict[int, i
     return labels.get(channel) if end > start and 5 * good >= 4 * (end - start) else None
 
 
-def _split_words(placed: _Placement, cells: bytes, labels: dict[int, int]) -> tuple[SpeechSegment, ...]:  # noqa: C901
+def _split_words(placed: _Placement, cells: bytes, labels: dict[int, int]) -> tuple[SpeechSegment, ...]:
     text = placed.clip.line.text
     assert text is not None
     words = {word.first: word for word in placed.clip.words}
@@ -193,14 +193,8 @@ def _split_words(placed: _Placement, cells: bytes, labels: dict[int, int]) -> tu
         if not marks:
             marks.append((0, 0.0, label))
         elif label != marks[-1][2]:
-            at = previous_end if word is None else word.start
-            if at > marks[-1][1]:
-                marks.append((token.start(), at, label))
-            else:
-                # No measured space for the intervening text; leave the whole inseparable stretch anonymous.
-                index, start, _ = marks.pop()
-                if not marks or marks[-1][2] is not None:
-                    marks.append((index, start, None))
+            # An untimed run can have no measured space between its confidently timed neighbors.
+            marks.append((token.start(), previous_end if word is None else word.start, label))
         if word is not None:
             previous_end = word.end
     seconds = placed.clip.line.seconds
@@ -208,7 +202,7 @@ def _split_words(placed: _Placement, cells: bytes, labels: dict[int, int]) -> tu
     if endpoint / 1000 > seconds:
         endpoint = math.nextafter(endpoint, 0)
     segments = tuple(
-        SpeechSegment(start * 1000, end * 1000 if index < len(text) else endpoint, text[first:index].rstrip(), label)
+        SpeechSegment(min(start * 1000, endpoint), min(end * 1000, endpoint), text[first:index].rstrip(), label)
         for (first, start, label), (index, end, _) in pairwise([*marks, (len(text), seconds, None)])
     )
     if not any(segment.remote_speaker is not None for segment in segments):
@@ -216,4 +210,4 @@ def _split_words(placed: _Placement, cells: bytes, labels: dict[int, int]) -> tu
     # The existing renderer joins lines with one space. Abstain rather than changing whitespace at an unusual split.
     if " ".join(segment.text for segment in segments) != text:
         return ()
-    return validated_segments(SpeechResult(text, segments), seconds=seconds)
+    return validated_segments(SpeechResult(text, segments), seconds=seconds, allow_untimed=True)

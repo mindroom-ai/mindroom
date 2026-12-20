@@ -1086,7 +1086,6 @@ class CallTranscriptService:
             lines = await asyncio.to_thread(self._store.lines, call.id)
         external = call.source_kind == "external"
         if external:
-            await self._external.require(call)
             lines = await self._with_remote_speakers(call, lines)
         duration = round(call.ended_at - call.started_at)
         turns = _turns(lines, started_at=call.started_at if external else None, duration=duration)
@@ -1138,24 +1137,38 @@ class CallTranscriptService:
         await self._post_message(call, message, with_notes=notes is not None)
 
     async def _with_remote_speakers(self, call: StoredCall, lines: list[StoredLine]) -> list[StoredLine]:
-        """Complete the optional pass outside the room lock, then guard its durable publication input."""
+        """Authorize external settlement, with a bounded optional speaker pass outside the room lock."""
         assert call.ended_at is not None
         self.configure_remote_speakers(self._config_provider())
         generation = self._remote_speech.generation
         loop = asyncio.get_running_loop()
         deadline = loop.time() + REMOTE_PASS_SECONDS
+        splits = None
+        if self._remote_speech.collects(call.id, self._clock()):
+            try:
+                await self._external.require(call, deadline=deadline)
+                async with asyncio.timeout_at(deadline):
+                    splits = await self._remote_speech.infer(call.id, lines, self._clock())
+                if splits is None:
+                    return lines  # No inference ran; the preflight already authorized ordinary publication.
+            except TimeoutError:
+                pass
+            except CallRefusedError as refusal:
+                if refusal.code != "unavailable":
+                    raise
+            finally:
+                self._remote_speech.discard(call.id)
+
+        # The ordinary pre-notes authorization also rechecks the audience after inference, even on fallback.
+        await self._external.require(call)
+        if not splits or loop.time() >= deadline:
+            return lines
         try:
-            async with asyncio.timeout_at(deadline):
-                splits = await self._remote_speech.infer(call.id, lines, self._clock())
-            if splits is None:
-                return lines
-            await self._external.require(call, deadline=deadline)
             async with asyncio.timeout_at(deadline) as budget, self._room_lock(call.room_id):
                 self.configure_remote_speakers(self._config_provider())
                 fresh = await self._external.require_unrevoked(call)
                 if (
-                    not splits
-                    or generation is not self._remote_speech.generation
+                    generation is not self._remote_speech.generation
                     or not self._transcript_due(fresh, self._clock())
                     or _past_a_day(fresh, self._clock())
                 ):
@@ -1177,13 +1190,8 @@ class CallTranscriptService:
                 return lines if updated is None else updated
         except TimeoutError:
             pass
-        except CallRefusedError as refusal:
-            if refusal.code != "unavailable":
-                raise
         except sqlite3.Error:
             logger.warning("call_remote_speaker_write_failed")
-        # Ordinary publication still needs fresh eligibility before notes if the optional pass timed out or failed.
-        await self._external.require(call)
         return lines
 
     async def _post_message(self, call: StoredCall, message: TranscriptMessage, *, with_notes: bool) -> None:
