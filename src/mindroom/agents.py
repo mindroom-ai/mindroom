@@ -129,7 +129,6 @@ from mindroom.tool_system.worker_routing import (
 )
 from mindroom.tools.filesystem import with_view_file_hint
 from mindroom.workers.backend_kinds import worker_mounts_agent_workspace
-from mindroom.workers.named import named_shell_refusal
 from mindroom.workspaces import MIND_TEMPLATE_CONTEXT_FILES, MIND_WORKSPACE_TEMPLATE, ensure_workspace_template
 
 if TYPE_CHECKING:
@@ -1533,6 +1532,7 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
                 wire_deferred_tools
                 and not minimal_mode
                 and tool_name == "shell"
+                and not tool_entry.initial
                 and entry.adapted.model_visible
                 and entry.deferral is None
             ):
@@ -1844,15 +1844,13 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
             )
             or (
                 # A deferred shell is not built yet; use the same routing and policy checks as its schema.
-                "shell" in deferred_configs
-                and (target := agent_runtime.execution.worker_target) is not None
-                and named_shell_refusal(
-                    target.routing_agent_name,
-                    config,
+                (deferred_shell := deferred_configs.get("shell")) is not None
+                and (narrowed_tools is None or persona_allows(narrowed_tools, "shell", "run_worker_command"))
+                and agent_tools.offers_named_worker_command(
+                    deferred_shell,
                     runtime_paths,
-                    routed=agent_tools.runs_in_worker("shell", placement),
+                    agent_runtime.execution.worker_target,
                 )
-                is None
             )
         ),
         prompt_tools=prompt_tools,

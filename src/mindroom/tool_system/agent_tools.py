@@ -240,7 +240,9 @@ class AgentTools:
                 any(entry.defer is True for entry in deferred_entries)
                 or (
                     runtime_paths is not None
-                    and any(self._defers_worker_shell(entry, runtime_paths) for entry in entries)
+                    and any(
+                        not entry.defer and self.offers_named_worker_command(entry, runtime_paths) for entry in entries
+                    )
                 )
             )
         ):
@@ -265,20 +267,28 @@ class AgentTools:
             and (room_tools or not self._needs_room(entry.name) or (headless_workflow and entry.name == "workflow"))
         )
 
-    def _defers_worker_shell(self, entry: EffectiveToolConfig, paths: RuntimePaths) -> bool:
-        """Eager shell can be the only source of deferred tools via its explicit worker command."""
+    def offers_named_worker_command(
+        self,
+        entry: EffectiveToolConfig,
+        paths: RuntimePaths,
+        target: ResolvedWorkerTarget | None = None,
+    ) -> bool:
+        """Check routing and function filters before advertising an unbuilt named shell."""
         if (
             entry.name != "shell"
-            or entry.defer == "code_mode"
+            or entry.name in self.facts.disabled
+            or not self._available(entry.name)
             or paths.env_flag(SANDBOX_RUNTIME_ENV_BY_KEY["runner_mode"])
         ):
             return False
         routed = self.ordinary_tool_route(entry.name, tool_placement(paths, self.tools))
-        if routed is None or named_shell_refusal(self.facts.agent_name, self.config, paths, routed=routed) is not None:
+        agent_name = target.routing_agent_name if target is not None else self.facts.agent_name
+        if routed is None or named_shell_refusal(agent_name, self.config, paths, routed=routed) is not None:
             return False
-        metadata = self.tools.get(entry.name)
-        assert metadata is not None
-        functions, _ = offered_functions(metadata, entry.tool_config_overrides, runs_in_worker=routed)
+        try:
+            functions, _ = self.functions_for(entry, paths, target)
+        except (OSError, TypeError, ValueError):
+            return False
         return functions is not None and "run_worker_command" in functions
 
     def ordinary_candidates(

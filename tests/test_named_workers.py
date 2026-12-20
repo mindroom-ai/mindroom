@@ -50,11 +50,13 @@ from mindroom.tool_jobs.instances import background_runtime_scope
 from mindroom.tool_jobs.resources import ExecutionResourceReference, current_execution_resources, execution_resources
 from mindroom.tool_jobs.runtime import call_job_id
 from mindroom.tool_system import sandbox_proxy as sandbox_proxy_module
+from mindroom.tool_system import tool_hooks
 from mindroom.tool_system.invocation import ToolCallContext, run_tool_call
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import tool_runtime_context
+from mindroom.tool_system.tool_environment import ToolEnvironment
 from mindroom.tool_system.tool_function import ToolGate, ToolOutcome
 from mindroom.tool_system.toolkits import adapt_toolkit, toolkit_function
 from mindroom.tool_system.worker_proxy_client import WorkerCallCancellation, execute_worker_proxy_request
@@ -1798,6 +1800,46 @@ def test_a_minimal_agent_is_told_of_named_workers_only_when_it_may_run_them(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("filters", "offered"),
+    [({}, True), ({"include_tools": ["run_shell_command"]}, False), ({"exclude_tools": ["run_worker_command"]}, False)],
+)
+async def test_minimal_deferred_shell_advertises_only_offered_workers(
+    runtime_paths: RuntimePaths,
+    filters: dict[str, list[str]],
+    offered: bool,
+) -> None:
+    """The bootstrap's CLI hint must agree with the deferred factory's actual shell surface."""
+    config = Config(
+        models={"default": ModelConfig(provider="openai", id="test-model")},
+        agents={
+            "code": AgentConfig(
+                display_name="Code",
+                tools=[{"shell": {"defer": True, **filters}}],
+                worker_tools=["shell"],
+                named_workers=1,
+                worker_scope="user_agent",
+            ),
+        },
+    )
+    persist_entity_accounts(config, runtime_paths)
+    build = agents.create_agent(
+        "code",
+        config,
+        runtime_paths,
+        _identity(),
+        agent_mode="minimal",
+        knowledge=None,
+        model=turn_model(config, runtime_paths, "code"),
+        plugins=config_plugins(config, runtime_paths),
+    )
+    shell = next(entry for entry in build.surface.deferred if entry.name == "shell")
+    assert any(fn.name == "run_worker_command" for fn in (await shell.materialize()).functions) is offered
+    turn = minimal_turn(build, session_preamble="", transient_memory="", system_enrichment=(), transient_enrichment=())
+    assert ("mindroom-agent workers run NAME -- COMMAND" in system_text(turn.system_messages)) is offered
+
+
+@pytest.mark.asyncio
 async def test_a_shell_outside_a_worker_refuses_to_name_one(tmp_path: Path) -> None:
     """A shell that runs in MindRoom's own process has no worker to route a named call to."""
     runtime_paths = resolve_primary_runtime_paths(
@@ -2814,14 +2856,17 @@ async def test_shell_and_worker_have_closed_separate_routes(
     assert posts[1][1]["kwargs"] == {"args": "true"}
 
 
-@pytest.mark.parametrize("mode", ["portable", "native", "no-search", "filtered", "ineligible"])
+@pytest.mark.parametrize(
+    "mode",
+    ["portable", "native", "no-search", "filtered", "ineligible", "initial-native", "initial-portable"],
+)
 def test_eager_shell_only_defers_the_worker_command(runtime_paths: RuntimePaths, mode: str) -> None:
     """Worker discovery appears even when no other toolkit is deferred, without duplicating the ordinary shell."""
     config = Config(
         agents={
             "code": AgentConfig(
                 display_name="Code",
-                tools=["shell"],
+                tools=[{"shell": {"defer": True, "initial": True}}] if mode.startswith("initial-") else ["shell"],
                 worker_scope="user_agent",
                 named_workers=0 if mode == "ineligible" else 1,
             ),
@@ -2835,7 +2880,7 @@ def test_eager_shell_only_defers_the_worker_command(runtime_paths: RuntimePaths,
         _identity(),
         knowledge=None,
         model=turn_model(config, runtime_paths, "code"),
-        provider=ScriptedModel([], capabilities=Capabilities(native_tool_search=mode == "native")),
+        provider=ScriptedModel([], capabilities=Capabilities(native_tool_search=mode.endswith("native"))),
         plugins=config_plugins(config, runtime_paths),
         tool_function_filter=lambda fn: (
             fn.name
@@ -2846,13 +2891,67 @@ def test_eager_shell_only_defers_the_worker_command(runtime_paths: RuntimePaths,
         ),
     )
     definitions = set(build.spec.model_functions) - (
-        build.request_template.deferred_tools.names if mode == "portable" else frozenset()
+        build.request_template.deferred_tools.names if mode.endswith("portable") else frozenset()
     )
     assert "run_shell_command" in definitions
     assert ("run_worker_command" in build.spec.functions) == (mode not in {"filtered", "ineligible"})
     assert {"tool_search", "call_tool"}.issubset(definitions) == (mode == "portable")
-    assert ("run_worker_command" in definitions) == (mode in {"native", "no-search"})
+    assert ("run_worker_command" in definitions) == (
+        mode in {"native", "no-search", "initial-native", "initial-portable"}
+    )
     assert ("run_worker_command" in build.request_template.deferred_tools.names) == (mode in {"portable", "native"})
+
+
+@pytest.mark.asyncio
+async def test_hybrid_worker_commands_do_not_mint_primary_egress(
+    scratch_paths: RuntimePaths,
+    backend: _FakeBackend,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The same agent gets primary egress for ordinary shell, not for an explicit scratch command."""
+    _, config = _scratch_shell(scratch_paths)
+    config.agents["code"].tools = ["shell"]
+    persist_entity_accounts(config, scratch_paths)
+    mint = AsyncMock(return_value=ToolEnvironment())
+    monkeypatch.setattr(tool_hooks, "_primary_shell_broker_environment", mint)
+    mints_at_dispatch: list[int] = []
+
+    def respond(_url: str, _request: dict[str, object]) -> dict[str, object]:
+        mints_at_dispatch.append(mint.await_count)
+        return {"ok": True, "result": "worker"}
+
+    _route_through(monkeypatch, backend, respond)
+    model = ScriptedModel(
+        [
+            calls(tool_call("run_worker_command", "remote", worker="box", args="true")),
+            calls(tool_call("run_shell_command", "local", args="printf local")),
+            answer("done"),
+        ],
+    )
+    build = agents.create_agent(
+        "code",
+        config,
+        scratch_paths,
+        _identity(),
+        knowledge=None,
+        model=turn_model(config, scratch_paths, "code"),
+        provider=model,
+        plugins=config_plugins(config, scratch_paths),
+        tool_function_filter=lambda fn: fn.name not in {"tool_search", "call_tool"},
+    )
+    with tool_runtime_context(_tool_context(scratch_paths, config=config)):
+        async with execution_resources(response=True, jobs_enabled=False):
+            _, record = await run_loop(
+                build.spec,
+                [Message(role="user", content="Use both shells.")],
+                hooks=LoopHooks(tool_middleware=agent_tool_middleware(build)),
+                request_template=build.request_template,
+            )
+    [remote, local] = record.tools
+    assert not remote.is_error, remote.result
+    assert local.result == "local"
+    assert mints_at_dispatch == [0]
+    mint.assert_awaited_once()
 
 
 @pytest.mark.asyncio

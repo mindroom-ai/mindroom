@@ -140,11 +140,9 @@ type _ToolApprovalGate = Callable[[BackgroundScriptToolOrigin, str, dict[str, An
 
 
 logger = get_logger(__name__)
-# The shell command call, by toolkit and function: the one call a temporary secret is a variable of, and the call whose
-# command gets the egress broker's env when it runs in the primary.
-_SHELL_COMMANDS = {
-    ("shell", name) for name in ("run_shell_command", "run_unsandboxed_shell_command", "run_worker_command")
-}
+# A worker-only call can use conversation variables, but its broker environment comes from the worker proxy.
+_PRIMARY_SHELL_COMMANDS = {("shell", "run_shell_command"), ("shell", "run_unsandboxed_shell_command")}
+_SHELL_COMMANDS = _PRIMARY_SHELL_COMMANDS | {("shell", "run_worker_command")}
 
 
 @dataclass(slots=True)
@@ -1070,7 +1068,9 @@ async def _execute_bridge(  # noqa: C901, PLR0915
     if given and (registered_toolkit, tool_name) in _SHELL_COMMANDS:
         environment = environment.then(ToolEnvironment(values=given))
     # The egress broker's env goes over everything else, as the sandbox proxy puts it over a worker call's own.
-    if (registered_toolkit, tool_name) in _SHELL_COMMANDS and egress_broker_enabled(resolved_context.runtime_paths):
+    if (registered_toolkit, tool_name) in _PRIMARY_SHELL_COMMANDS and egress_broker_enabled(
+        resolved_context.runtime_paths,
+    ):
         broker_env = await _primary_shell_broker_environment(resolved_context)
         environment = environment.then(broker_env)
     else:
