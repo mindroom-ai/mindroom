@@ -127,6 +127,7 @@ __all__ = [
     "AgentNodeError",
     "AgentRuntime",
     "BudgetCheckpoint",
+    "accepted_skip",
     "await_child",
     "delegated_request",
     "dispatch_agent",
@@ -187,6 +188,7 @@ _EARLIER_TURN = "cut:"
 _TIMED_OUT = "The agent did not finish in time and was stopped."
 _WORKFLOW_TIMED_OUT_KEY = "workflow_timed_out"
 _WORKFLOW_SKIP_KEY = "workflow_skip"
+_SKIP_LINKS = ("workflow_skip_id", "workflow_skip_attempt")
 _SKIP_TARGET = "Skip needs a running standalone agent call inside parallel() or foreach()."
 _SKIPPED = "The owner skipped this review."
 _UNCERTAIN_SKIP = "The owner requested a skip, but the review may have run tools or its effects could not be verified."
@@ -749,6 +751,7 @@ async def launch_child(
             "agent": target.agent_name,
             "model": child.model_name,
             **({"turn": turn, "made": made} if turn > 1 else {}),
+            **{key: node.links[key] for key in _SKIP_LINKS if correction is not None and key in node.links},
         }
         node = replace(node, state=WorkflowNodeState.RUNNING, handle=handle, links=links)
         if (saved := await asyncio.to_thread(store.save_dispatched, node, epoch)) is None or (
@@ -842,7 +845,7 @@ async def skip_agent(
         owner=owner,
         depth=run.depth,
         before_cancel=admit,
-        adapter_patch={_WORKFLOW_SKIP_KEY: {"id": op_id, "reason": reason}},
+        adapter_patch={_WORKFLOW_SKIP_KEY: {"id": op_id, "reason": reason, "attempt": run.attempt}},
     )
 
 
@@ -1600,6 +1603,49 @@ async def _post_settled_usage(
             checkpoint.restore(binding.budget, binding.parent_child_id, binding.scope_key)
 
 
+async def accepted_skip(
+    engine: WorkflowEngine,
+    node: WorkflowNode,
+    *,
+    run: WorkflowRun | None = None,
+) -> tuple[str, int] | None:
+    """Find accepted skip metadata without reading or claiming the job's outcome."""
+    if node.kind != "agent" or node.handle is None or node.handle.kind != "job":
+        return None
+    op_key, attempt_key = _SKIP_LINKS
+    if (op_id := node.links.get(op_key)) is not None:
+        return op_id, int(node.links[attempt_key])
+    if int(node.links.get("turn", 1)) != 1:
+        return None
+    runtime, job_id = engine.agents(), node.handle.ref
+    job = runtime.jobs.retained_job(job_id) if runtime is not None else None
+    if job is not None:
+        saved = job.adapter.get(_WORKFLOW_SKIP_KEY)
+    elif (
+        run is not None
+        and run.run_id == node.run_id
+        and node.handle.dispatched
+        and (load_field := engine.load_job_adapter_field) is not None
+        and job_id == _turn_job_id(run, node.key, node.generation, 1)
+    ):
+        saved = await load_field(job_id, _WORKFLOW_SKIP_KEY)
+    else:
+        return None
+    if isinstance(saved, dict) and isinstance(op_id := saved.get("id"), str):
+        attempt = saved.get("attempt", node.attempt if job is not None else None)
+        if type(attempt) is int:
+            return op_id, attempt
+    return None
+
+
+def _carry_skip(node: WorkflowNode, skip: tuple[str, int] | None) -> WorkflowNode:
+    if skip is None:
+        return node
+    op_id, attempt = skip
+    marker = dict(zip(_SKIP_LINKS, (op_id, str(attempt)), strict=True))
+    return replace(node, links=node.links | marker)
+
+
 async def _settle_turn(
     engine: WorkflowEngine,
     run: WorkflowRun,
@@ -1629,8 +1675,7 @@ async def _settle_turn(
     made = bool(node.links.get("made")) or any(
         used.get("mutating_tool_calls") or used.get("mutation_unknown") for _, _, used in usage.entries
     )
-    further = None
-    settled = False
+    further, settled = None, False
     try:
         with suppress(SupersededAttemptError):
             await _post_settled_usage(engine.store, runtime.jobs, run, node, usage, epoch=epoch)
@@ -1649,7 +1694,7 @@ async def _settle_turn(
                 corrected = await _correct(
                     engine,
                     run,
-                    node,
+                    _carry_skip(node, await accepted_skip(engine, node)),
                     epoch,
                     outcome,
                     turn=turn + 1,
@@ -1682,6 +1727,7 @@ async def _settle_turn(
                 settled = await engine.settle_node(
                     node,
                     epoch,
+                    run=run,
                     state=state,
                     result=result,
                     error=error,

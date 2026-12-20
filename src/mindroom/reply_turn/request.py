@@ -11,6 +11,7 @@ from uuid import uuid4
 
 from mindroom.authorization import is_sender_allowed_for_entity_replies_in_room
 from mindroom.constants import ATTACHMENT_IDS_KEY
+from mindroom.event_journal.models import WORKFLOW_CONTROL_FOLLOW_UP_ID_PREFIX
 from mindroom.matrix.typing import typing_indicator
 from mindroom.mid_turn import MidTurnMode
 from mindroom.owner_run_options import OwnerRun, owner_run_invocation
@@ -183,6 +184,11 @@ class ResponseRequest:
         if self.sources.pending_event_ids[0] != self.response_envelope.source_event_id:
             message = "ResponseRequest first pending event must equal the envelope source event"
             raise ValueError(message)
+
+    @property
+    def workflow_control_follow_up(self) -> bool:
+        """Whether this turn owes a workflow decision instead of a job wake."""
+        return self.response_envelope.source_event_id.startswith(WORKFLOW_CONTROL_FOLLOW_UP_ID_PREFIX)
 
     @property
     def requires_model_loop(self) -> bool:

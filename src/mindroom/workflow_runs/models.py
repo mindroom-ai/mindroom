@@ -27,6 +27,7 @@ __all__ = [
     "TERMINAL_RUN_STATES",
     "UNSETTLED_NODE_STATES",
     "Amendment",
+    "ControlDecision",
     "DispatchHandle",
     "NodeProtection",
     "NodeReceipt",
@@ -274,6 +275,17 @@ class Amendment:
     to_digest: str
     status: str = "queued"
     detail: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ControlDecision:
+    """A settled live control awaiting reply-journal admission."""
+
+    run_id: str
+    op_id: str
+    outcome: str
+    node_seq: int | None = None
+    attempt: int | None = None
 
 
 @dataclass(frozen=True, slots=True)

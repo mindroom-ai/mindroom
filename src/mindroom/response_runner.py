@@ -37,7 +37,7 @@ from mindroom.delegation.background import carried_job_cost
 from mindroom.dispatch_source import is_automation_source_kind
 from mindroom.entity_resolution import entity_identity_registry, persisted_bot_user_ids
 from mindroom.error_handling import log_reply_error, model_error_labels
-from mindroom.event_journal.models import EventKind
+from mindroom.event_journal.models import WORKFLOW_CONTROL_FOLLOW_UP_ID_PREFIX, EventKind
 from mindroom.final_delivery import (
     AwaitingApproval,
     Cancelled,
@@ -998,14 +998,20 @@ class ResponseRunner:
         # The journal offered the preparing Matrix replay first. Let it take its FIFO place without holding
         # replacement admission. The normal locked due check still decides who reports the jobs.
         await self.lifecycle_coordinator.wait_for_replay_preparation(key.room_id, key.thread_id, self.deps.runtime)
+        workflow_control = None
+        if event.event_id.startswith(WORKFLOW_CONTROL_FOLLOW_UP_ID_PREFIX):
+            workflow_control = event.source.get("workflow_control")
+            if not isinstance(workflow_control, str):
+                await self.deps.settle_ignored_sources((event.event_id,))
+                return
         runtime = get_background_runtime(self.deps.runtime_paths)
         blocker = event.source.get("subagent_update") is True
-        if runtime is not None:
+        if workflow_control is None and runtime is not None:
             active = follow_up_jobs(await runtime.active_blocker_jobs(key))
             ended = follow_up_jobs(await runtime.ended_jobs(key))
             # The child can finish before the queued turn runs; then the normal collect prompt applies.
             blocker = bool(active) and (blocker or not ended)
-        request = self._job_follow_up_request(key, event.event_id, blocker=blocker)
+        request = self._job_follow_up_request(key, event.event_id, blocker=blocker, workflow_control=workflow_control)
         fate = await self._generate_job_follow_up(request)
         if isinstance(fate, Unclaimed):
             await self.deps.settle_ignored_sources((event.event_id,))
@@ -1112,12 +1118,24 @@ class ResponseRunner:
         """
         key = request.follow_up_key
         assert key is not None
+        replies = self.deps.replies.store.replies
+        if request.workflow_control_follow_up:
+            # A user reply can collect ended jobs, but cannot report this independently journaled decision.
+            config = self.deps.runtime.config
+            if key.recipient not in config.agents or not room_turn_offers(
+                config,
+                key.recipient,
+                "workflow",
+                include_code_mode_only=False,
+            ):
+                return False
+            reply = await replies.for_sources((request.response_envelope.source_event_id,))
+            return reply is None or not reply.terminal
         waiting = not key.silent and self.lifecycle_coordinator.has_waiting_messages_from(
             request.response_envelope.target,
             key.requester_id,
         )
         runtime = get_background_runtime(self.deps.runtime_paths)
-        replies = self.deps.replies.store.replies
         if not waiting and runtime is not None:
             jobs = follow_up_jobs(await runtime.ended_jobs(key))
             if await unheld_jobs(jobs, replies):
@@ -1129,12 +1147,15 @@ class ResponseRunner:
         return reply is not None and not reply.terminal
 
     async def _tighten_follow_up_request(self, request: ResponseRequest) -> ResponseRequest:
-        """Persist the jobs' current denials before the locked turn can read or acknowledge them."""
+        """Persist the follow-up's restrictions before the locked turn can claim its reply."""
         key = request.follow_up_key
         assert key is not None
         envelope = request.response_envelope
         restrictions = envelope.origin.restrictions
-        if (runtime := get_background_runtime(self.deps.runtime_paths)) is not None:
+        if request.workflow_control_follow_up:
+            # A fixed decision needs no tools and must not pause for approval.
+            restrictions = TurnRestrictions.combine((restrictions, TurnRestrictions(no_tools=True)))
+        elif (runtime := get_background_runtime(self.deps.runtime_paths)) is not None:
             # Even jobs that cannot wake a follow-up may still be collected or send an update to it.
             updates = await runtime.active_parent_update_jobs(key)
             ended = await runtime.ended_jobs(key)
@@ -1154,12 +1175,19 @@ class ResponseRunner:
         follow_up_id: str,
         *,
         blocker: bool = False,
+        workflow_control: str | None = None,
     ) -> ResponseRequest:
         """Build the turn that reports a conversation's ended jobs in a new reply; its start note lists the jobs."""
         prompt_name = "BACKGROUND_JOBS_SILENT_FOLLOW_UP_PROMPT" if key.silent else "BACKGROUND_JOBS_FOLLOW_UP_PROMPT"
         if blocker:
             prompt_name = "SUBAGENT_UPDATE_FOLLOW_UP_PROMPT"
-        prompt = self.deps.runtime.config.get_prompt(prompt_name)
+        prompt = (
+            self.deps.runtime.config.get_prompt(prompt_name)
+            if workflow_control is None
+            else "[RUNTIME UPDATE, NOT A USER MESSAGE] " + workflow_control + " "
+            "Briefly report this decision in the conversation without treating it as a final workflow report. "
+            "Do not repeat the control or wait for the workflow. Leave other job results for their own follow-up."
+        )
         requester_entity_name = entity_identity_registry(
             self.deps.runtime.config,
             self.deps.runtime_paths,

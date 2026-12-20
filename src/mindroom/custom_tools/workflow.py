@@ -154,14 +154,16 @@ Live controls return inline; omit `background_after`.
   No hook or checkpoint is needed: validation starts before a new top-level durable call or successful return from `main`, without interrupting active calls, groups, or nested workflows.
   A pending peer or human wait can delay that boundary indefinitely.
   Recorded SDK effects aren't repeated and the budget isn't reset; direct Python side effects aren't protected.
-  A `queued` receipt isn't acceptance; poll `workflow_read(action="get", run_id=run_id)` for the proposal ID in `amendments` to see `applied`, `rejected` (original stays in charge), or `overtaken`.
+  A `queued` receipt isn't acceptance. The original owning agent gets an automatic follow-up when the amendment settles, if it can still respond there with workflow access.
+  If you need to verify the outcome, use `workflow_read(action="get", run_id=run_id)` and match the proposal ID in `amendments`: `applied`, `rejected` (original stays in charge), or `overtaken`.
 - To use enough completed reviews, find the running standalone agent with `workflow_read(action="get")`, then use `action="node"` for its `branch.group_id` and zero-based `branch.index`.
   Unless the script already handles the intended skip, FIRST use amend to queue a full replacement wrapping the identical group (or enclosing saved `run()`) in `except PartialFailure as e`.
   Require the expected failed index and `AgentError(kind="skipped")` in `e.errors`, re-raise other errors, and use `e.results` with its original indexes.
-  THEN call `workflow_write(action="skip", run_id=run_id, node_id="n10", reason="Nine reviews suffice")`; pass the observed `attempt` after the first attempt.
+  THEN call `workflow_write(action="skip", run_id=run_id, node_id="n10", reason="Nine reviews suffice")` without waiting for amend to apply; pass the observed `attempt` after the first attempt.
   Skip requests stop only that reviewer, not sessions, proxy calls or schema correction turns; they neither undo tools nor replace a real answer.
   Give reviewers material upfront or use known read-only tools: even `git diff` via a general shell can make a stop indeterminate.
-  Check `workflow_read(action="node")` for the actual outcome and `get` for the amendment decision and final report; `requested` isn't a skip result.
+  `requested` isn't a skip result. The same automatic follow-up reports the reviewer's actual outcome.
+  To verify, use `workflow_read(action="node", run_id=run_id, node_id=node_id)` and check that the node is from the requested attempt; use `get` for the amendment decision and final report.
   A clean skip can offer the amendment when the group has joined, not during it; without a handler, an uncaught skip still fails the run.
 
 Before (tests are running, review has not started):
@@ -897,6 +899,18 @@ def _amendment_receipt(amendment: Amendment) -> dict[str, object]:
     return receipt
 
 
+def _amendment_ack(amendment: Amendment) -> dict[str, str]:
+    receipt = {"id": amendment.id, "status": amendment.status}
+    if amendment.status in ("queued", "validating"):
+        receipt["message"] = (
+            "Amendment not applied yet. The owning agent is notified automatically when it settles if it still has "
+            "access. If you need a reviewer skip, request it now; don't wait for this amendment to apply."
+        )
+    elif amendment.status == "rejected" and amendment.detail is not None:
+        receipt["detail"] = amendment.detail
+    return receipt
+
+
 def _control_reason(reason: str, *, subject: str) -> str:
     reason = reason.strip()
     if len(reason) > 1000 or "\0" in reason:
@@ -916,7 +930,7 @@ async def _live_control(action: str, run_id: str, arguments: dict[str, Any]) -> 
     if action == "amend":
         prior = await run_blocking_until_complete(engine.store.amendment, run_id, op_id)
         if prior is not None:
-            return json.dumps({"run_id": run_id, **_amendment_receipt(prior)})
+            return json.dumps({"run_id": run_id, **_amendment_ack(prior)})
         if run.state not in SERVED_RUN_STATES or run.finished_at is not None:
             msg = "This workflow is no longer accepting live controls."
             raise WorkflowRunStoreError(msg)
@@ -945,10 +959,18 @@ async def _live_control(action: str, run_id: str, arguments: dict[str, Any]) -> 
                     refusal=refusal,
                 ),
             )
+            receipt["message"] = "Delivered to the workflow inbox; not proof the script read or acted on it."
         else:
             digest = hashlib.sha256(source.encode()).hexdigest()
-            proposed = Amendment(op_id, current.epoch, context.requester_id, reason, current.source_digest, digest)
-            receipt = _amendment_receipt(
+            proposed = Amendment(
+                op_id,
+                current.epoch,
+                context.requester_id,
+                reason,
+                current.source_digest,
+                digest,
+            )
+            receipt = _amendment_ack(
                 await run_blocking_until_complete(
                     partial(
                         engine.store.propose_amendment,
@@ -981,7 +1003,17 @@ async def _live_skip(
             msg = "The skip targets a different attempt. Read the current run before requesting a skip."
             raise WorkflowRunStoreError(msg)
         await skip_agent(engine, current, node_id, op_id=op_id, reason=reason, epoch=run.epoch)
-    receipt = {"run_id": run.run_id, "id": op_id, "node_id": node_id, "attempt": attempt, "status": "requested"}
+    receipt = {
+        "run_id": run.run_id,
+        "id": op_id,
+        "node_id": node_id,
+        "attempt": attempt,
+        "status": "requested",
+        "message": (
+            "Stop requested; reviewer not yet confirmed skipped. The owning agent is notified automatically "
+            "of the outcome if it still has access."
+        ),
+    }
     return json.dumps(receipt)
 
 

@@ -325,6 +325,9 @@ Detached, delegated, indirect, unattended, and restricted callers cannot borrow 
 An amendment replays in the existing worker, with recorded SDK operations read-only until the server accepts the prefix and fences the old continuation.
 This fence does not confine arbitrary Python or undo effects outside the SDK; the worker remains the security boundary.
 Room workflow progress and tool trace previews do not include proposed source, amendment or skip reasons, or owner mail.
+The automatic workflow control notice injected into the original conversation contains only fixed outcome text and internal correlation IDs, never proposed source, reasons, or child output.
+Access is checked before handoff and before starting or replaying the tool-free agent turn that receives the notice.
+Once the Matrix answer is committed, ordinary membership and Stop rules govern delivery.
 Standard interactive approval sends a separate card to the conversation and may include the submitted source, reason or message for review.
 A shared-room approval card is not a private channel.
 Its scripts run in a dedicated worker when a worker backend is configured, and never fall back to the host when that backend is down.

@@ -20,8 +20,10 @@ if TYPE_CHECKING:
     from .replies import PostCommitEffect
 
 __all__ = [
+    "FOLLOW_UP_ID_PREFIX",
     "RUNTIME_SOURCE_KINDS",
     "TURN_BACKED_KINDS",
+    "WORKFLOW_CONTROL_FOLLOW_UP_ID_PREFIX",
     "AdmissionFacts",
     "AdmissionResult",
     "ConversationCursor",
@@ -127,6 +129,10 @@ class EventKind(StrEnum):
 TURN_BACKED_KINDS = frozenset({EventKind.MESSAGE, EventKind.MEDIA, EventKind.SCHEDULE_TRIGGER, EventKind.ROUTE})
 # Runtime sources admitted by MindRoom itself rather than Matrix sync; nothing for Matrix ingress to parse.
 RUNTIME_SOURCE_KINDS = frozenset({EventKind.JOB_FOLLOW_UP, EventKind.COMPACTION, EventKind.TURN_RERUN})
+
+FOLLOW_UP_ID_PREFIX = "job-follow-up:"
+# Unlike an ordinary job wake, this source belongs to the exact membership that admitted the decision.
+WORKFLOW_CONTROL_FOLLOW_UP_ID_PREFIX = f"{FOLLOW_UP_ID_PREFIX}workflow-control:"
 
 
 class SemanticConsumer(StrEnum):

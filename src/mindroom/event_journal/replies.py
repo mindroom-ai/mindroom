@@ -28,7 +28,7 @@ from mindroom.reply_lifecycle import (
 from . import approval_continuations, goals, journal, outbox, reply_messages, reply_spans, turn_rows
 from .identity import agent_of_principal
 from .membership_state import claim_membership_epoch
-from .models import EventKind
+from .models import WORKFLOW_CONTROL_FOLLOW_UP_ID_PREFIX, EventKind
 from .principal_rows import PrincipalRows
 
 if TYPE_CHECKING:
@@ -418,6 +418,23 @@ def claim(
     The reply is the one a selection's acknowledgement span belongs to, else
     the one bound to ``existing_event_id``, else the one owning the sources.
     """
+    source_id = request.sources.pending_event_ids[0]
+    admitted = None
+    if source_id.startswith(WORKFLOW_CONTROL_FOLLOW_UP_ID_PREFIX):
+        # Order the claim against departure: lock the admitted membership before taking a reply lock.
+        admitted = journal.admitted_membership_owner(transaction, principal_id, source_id)
+        if (
+            admitted is None
+            or admitted[0] != request.room_id
+            or not claim_membership_epoch(
+                transaction,
+                principal_id,
+                room_id=request.room_id,
+                expected_membership_epoch=admitted[1],
+            )
+            or not journal.is_pending(transaction, principal_id, source_id)
+        ):
+            return AppliedTransition(Transition(rl.Outcome.DUPLICATE, None), ())
     interactive = (
         None
         if request.interactive_span_id is None
@@ -454,7 +471,7 @@ def claim(
     )
     if reply is None or request.driving_edit_id is not None:
         # A new reply, or a regeneration of one, writes in the membership the message driving it was admitted in.
-        admitted = journal.admitted_membership_owner(transaction, principal_id, request.sources.pending_event_ids[0])
+        admitted = admitted or journal.admitted_membership_owner(transaction, principal_id, source_id)
         if admitted is not None:
             request = replace(request, membership_epoch=admitted[1])
     return apply(transaction, principal_id, rl.claim(request, context))
