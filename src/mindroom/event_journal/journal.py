@@ -106,6 +106,7 @@ __all__ = [
     "settle_runtime_sources_of",
     "settle_turn_sources",
     "store_generation",
+    "take_live_turn_admission",
     "unfinished_room_history_recovery_principals",
     "unsettled_event_ids",
     "validate_ingestion_batch_admission",

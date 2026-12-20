@@ -19,7 +19,7 @@ from mindroom.helper_usage import record_budgeted_system_usage, record_system_us
 from mindroom.llm.runs import RunRecord
 from mindroom.llm.usage import HelperUsage, MessageMetrics, ProviderCall, RequestUsage, RunMetrics, TokenCounts
 from mindroom.providers.identity import model_identity
-from mindroom.session_storage.agent_storage import create_session_storage
+from mindroom.session_storage.agent_storage import create_session_storage, create_state_storage
 from mindroom.session_storage.types import ConversationSession
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from mindroom.usage.stats import collect_admin_usage, collect_private_usage, collect_self_usage
@@ -219,7 +219,6 @@ async def test_paid_system_usage_cancels_only_after_storage_and_live_charge(
     )
     opened, release = asyncio.Event(), threading.Event()
     loop = asyncio.get_running_loop()
-    original = helper_usage.create_state_storage
     storage_configs: list[Config | None] = []
 
     def delayed_open(
@@ -233,7 +232,7 @@ async def test_paid_system_usage_cancels_only_after_storage_and_live_charge(
         storage_configs.append(config)
         loop.call_soon_threadsafe(opened.set)
         assert release.wait(timeout=SETTLE_TIMEOUT_SECONDS)
-        return original(storage_name, state_root, owner, runtime_paths=runtime_paths, config=config)
+        return create_state_storage(storage_name, state_root, owner, runtime_paths=runtime_paths, config=config)
 
     monkeypatch.setattr(helper_usage, "create_state_storage", delayed_open)
     task = asyncio.create_task(

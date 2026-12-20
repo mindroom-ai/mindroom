@@ -3145,11 +3145,13 @@ class ResponseRunner:
         planned_model = plan.model_name if plan else None
         admission = None
         # Turns that still need a judge cannot identify their route without first sending the text to a model.
-        if (
+        offer_authored = (
             selection is None
             and history_scope.kind != "team"
+            and may_offer_authored_turn(source_request)
             and (planned_model is not None or self._cold_cache_route(request, runtime_model, request.thread_id) is None)
-        ):
+        )
+        if offer_authored:
             admission = await offer_authored_turn(
                 self.locked,
                 source_request,
@@ -3165,10 +3167,10 @@ class ResponseRunner:
             if admission is not None and admission.reply is not None:
                 return _AuthoredFixed(request, FixedReply(admission.reply.text), admission.turn)
         _queue_ordinary_prompt_title(source_request)
-        # An authored callback can outlast the ordinary locked model snapshot.
+        # Even an authored proof that withholds the callback can outlast the locked model snapshot.
         active_model_name = (
             None
-            if selection or planned_model or admission is not None
+            if selection or planned_model or offer_authored
             else await self._cold_cache_model(request, runtime_model=runtime_model, thread_id=request.thread_id)
         )
         if request.pipeline_timing is not None:

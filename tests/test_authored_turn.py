@@ -20,6 +20,7 @@ from mindroom.config.budgets import BudgetsConfig
 from mindroom.config.models import ModelConfig, ModelPricing
 from mindroom.dispatch_recovery_context import turn_dispatch_recovery_scope
 from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND
+from mindroom.hooks import authored as authored_hooks
 from mindroom.hooks.registry import HookRegistry
 from mindroom.matrix.client_visible_messages import RawRoomEventResponse
 from mindroom.plugin_api import (
@@ -50,7 +51,9 @@ if TYPE_CHECKING:
     import httpx2
 
     from mindroom.bot import AgentBot
+    from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.plugin_api import AfterResponseContext, AuthoredTurnContext
+    from mindroom.reply_turn.locked_turn import LockedTurns
     from mindroom.reply_turn.request import ResponseRequest
 
 
@@ -548,3 +551,60 @@ async def test_ordinary_answer_resolves_the_live_model_after_authored_declines(
     assert len(original.requests) == same_alias
     assert len(alternative.requests) == (not same_alias)
     assert observed == [("Original answer" if same_alias else "Live answer", True)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("remove_old_model", [False, True])
+async def test_authored_proof_withheld_after_reload_does_not_pin_the_old_model(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    remove_old_model: bool,
+) -> None:
+    """A config replacement during the Matrix proof withholds the hook and selects the live ordinary model."""
+    bot = _bot(tmp_path)
+    runner = unwrap_extracted_collaborator(bot._response_runner)
+    unique_room_send_responses(bot.client)
+    request, _ = _human_request(bot, thread_id="$event")
+    config = runner.deps.runtime.config
+    config.models["previous"] = ModelConfig(provider="openai", id="previous-model")
+    config.agents["general"].model = "previous"
+    live = config.model_copy(deep=True)
+    live.agents["general"].model = "default"
+    if remove_old_model:
+        live.models.pop("previous")
+    old, current = ScriptedModel([answer("Old answer")]), ScriptedModel([answer("Live answer")])
+    install_model_providers(monkeypatch, {"previous": old, "default": current})
+
+    reading, release = asyncio.Event(), asyncio.Event()
+    read_original = authored_hooks._read_unedited_source
+
+    async def paused_read(locked: LockedTurns, room_id: str, event_id: str) -> ResolvedVisibleMessage | None:
+        reading.set()
+        await release.wait()
+        return await read_original(locked, room_id, event_id)
+
+    monkeypatch.setattr(authored_hooks, "_read_unedited_source", paused_read)
+    offers: list[str] = []
+    replies: list[tuple[str, bool]] = []
+
+    @hook(EVENT_TURN_AUTHORED)
+    async def authored(ctx: AuthoredTurnContext) -> None:
+        offers.append(ctx.turn.model_name)
+
+    @hook(EVENT_MESSAGE_AFTER_RESPONSE)
+    async def after(ctx: AfterResponseContext) -> None:
+        replies.append((ctx.result.response_text, ctx.authored_turn is None))
+
+    bot.orchestrator.hook_registry_state.registry = HookRegistry.from_plugins([_hook_plugin("aid", [authored, after])])
+    with _live_request(request), patch_response_runner_module(typing_indicator=_noop_typing):
+        async with asyncio.timeout(10), asyncio.TaskGroup() as tasks:
+            tasks.create_task(runner.generate_response(request))
+            await reading.wait()
+            bot.orchestrator.config = live
+            release.set()
+
+    assert offers == []
+    assert not old.requests
+    assert len(current.requests) == 1
+    assert replies == [("Live answer", True)]
