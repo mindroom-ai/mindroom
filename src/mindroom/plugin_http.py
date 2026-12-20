@@ -54,9 +54,11 @@ from mindroom.event_sources import (
     EventSourceReceiptReadError,
     normalize_receipt_filters,
 )
-from mindroom.hooks.types import format_hook_source
+from mindroom.hooks.state import group_room_state_events
+from mindroom.hooks.types import RoomStateEvent, format_hook_source
 from mindroom.logging_config import get_logger
-from mindroom.matrix.history_visibility import RoomHistory
+from mindroom.matrix.client_visible_messages import latest_visible_sources
+from mindroom.matrix.history_visibility import RoomHistory, RoomHistoryState, is_valid_history_timestamp
 from mindroom.matrix.reserved_content import validate_plugin_content_keys
 from mindroom.matrix.room_power import (
     ROOM_ADMIN_POWER_LEVEL,
@@ -66,8 +68,16 @@ from mindroom.matrix.room_power import (
 )
 from mindroom.matrix.room_reconciliation import room_state_snapshot_from_events
 from mindroom.matrix.room_thread_mode import reconcile_room_thread_mode
-from mindroom.matrix_content_keys import MEMBER_NOTIFICATION_CONTENT_KEY, is_member_notification
-from mindroom.matrix_filtered_state import read_filtered_room_state
+from mindroom.matrix_content_keys import (
+    MEMBER_NOTIFICATION_CONTENT_KEY,
+    STREAM_STATUS_CANCELLED,
+    STREAM_STATUS_COMPLETED,
+    STREAM_STATUS_ERROR,
+    STREAM_STATUS_INTERRUPTED,
+    STREAM_STATUS_KEY,
+    is_member_notification,
+)
+from mindroom.matrix_filtered_state import AUTHORIZATION_STATE_TYPES, read_filtered_room_state, room_state_complete
 from mindroom.oauth.credential_lifecycle import resolve_oauth_credential_context
 from mindroom.oauth.providers import OAuthProviderError
 from mindroom.oauth.service import current_oauth_access_token, oauth_provider_service_account_configured
@@ -148,6 +158,7 @@ __all__ = [
     "runtime_room_reader",
     "stream_room_reader",
     "tool_room_plaintext_power",
+    "verified_message_room_state",
     "worker_relay",
 ]
 
@@ -163,6 +174,14 @@ _SESSION_ENDED_CLOSE_CODE = 4401
 _NOT_A_MEMBER = "Not a member of this room."
 _MAX_NOTIFY_MENTIONS = 32
 _PLAINTEXT_POWER_FAILED = "Room encryption and power could not be verified; try again."
+_TERMINAL_STREAM_STATUSES = frozenset(
+    {
+        STREAM_STATUS_CANCELLED,
+        STREAM_STATUS_COMPLETED,
+        STREAM_STATUS_ERROR,
+        STREAM_STATUS_INTERRUPTED,
+    },
+)
 
 
 @dataclass(frozen=True)
@@ -187,6 +206,71 @@ async def require_room_member(request: Request, room_id: Annotated[str, Path()])
     user = await require_client_user(request)
     await admission_room_members(request, user.user_id, room_id)
     return user
+
+
+async def verified_message_room_state(
+    request: Request,
+    room_id: str,
+    *,
+    event_id: str,
+    revision_event_id: str,
+    sender_id: str,
+    thread_id: str | None,
+    event_types: tuple[str, ...],
+) -> dict[str, dict[str, RoomStateEvent]] | None:
+    """Return one state snapshot for a current, visible plaintext message revision.
+
+    Answer 401 without an authenticated client. Return None when the exact terminal revision,
+    original placement, or joined caller's visibility cannot be proved. State includes the
+    requested types and ``m.room.member``; this is evidence, not a grant to perform an action.
+    """
+    user = await require_client_user(request)
+    requested = (*event_types, "m.room.member")
+    types = tuple(dict.fromkeys((*requested, *AUTHORIZATION_STATE_TYPES)))
+    failed = "Message or room state could not be verified."
+
+    async def read(client: nio.AsyncClient) -> dict[str, dict[str, RoomStateEvent]] | None:
+        sources = await latest_visible_sources(client, room_id, (event_id,), history=(), verify_current=True)
+        source = sources.get(event_id)
+        if (
+            source is None
+            or source.event_id != event_id
+            or source.room_id != room_id
+            or source.event_type != "m.room.message"
+            or source.sender != sender_id
+            or not source.thread_id_known
+            or source.thread_id != thread_id
+            or source.latest_event_id != revision_event_id
+            or (STREAM_STATUS_KEY in source.content and source.stream_status not in _TERMINAL_STREAM_STATUSES)
+        ):
+            return None
+
+        response = await read_filtered_room_state(client, room_id, types)
+        if not isinstance(response, nio.RoomGetStateResponse) or not room_state_complete(response, room_id, types):
+            return None
+        snapshot = group_room_state_events(response.events, types)
+        if snapshot is None or any(
+            not row.event_id or row.origin_server_ts is None or not valid_matrix_user_id(row.sender)
+            for bucket in snapshot.values()
+            for row in bucket.values()
+        ):
+            return None
+        state = RoomHistoryState.from_response(response)
+        if state.create_event is None or snapshot["m.room.encryption"]:
+            return None  # The reader's decryption ability would not prove the caller's access.
+        revision_ts = source.timestamp if source.edited_timestamp is None else source.edited_timestamp
+        for member_id in {user.user_id, client.user_id}:
+            history = await state.history_for(client, room_id, member_id)
+            if history is None or not all(
+                is_valid_history_timestamp(ts) and history.allows_timestamp(ts)
+                for ts in (source.timestamp, revision_ts)
+            ):
+                return None
+        return {event_type: snapshot[event_type] for event_type in requested}
+
+    with suppress(HTTPException):  # read_in_room reports unavailable evidence as 503.
+        return await read_in_room(request.app, room_id, read, failed)
+    return None
 
 
 @asynccontextmanager

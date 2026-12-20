@@ -5,11 +5,12 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Collection, Mapping, Sequence
-from contextlib import suppress
+from contextlib import aclosing, suppress
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, TypeGuard
 
 import nio
+from nio.api import RelationshipType
 from nio.responses import Response, verify
 from nio.schemas import Schemas
 
@@ -920,15 +921,76 @@ class RawRoomEventResponse(Response):
         return cls(event)
 
 
-async def _read_visible_message(client: nio.AsyncClient, room_id: str, event_id: str) -> ResolvedVisibleMessage | None:
+_MAX_VERIFIED_REPLACEMENT_EVENTS = 1000
+
+
+async def _verify_visible_message(
+    client: nio.AsyncClient,
+    room_id: str,
+    visible: list[VisibleRoomMessage],
+) -> ResolvedVisibleMessage | None:
+    """Fold all direct replacements as well as the bundle, refusing a truncated or unreadable proof."""
+    original = visible[0]
+    info = EventInfo.from_event(original.source)
+    relation = original.source["content"].get("m.relates_to", {})
+    if (
+        info.is_edit
+        or not isinstance(relation, dict)
+        or (info.is_thread and (info.thread_id is None or not info.thread_id.startswith("$")))
+    ):
+        return None
+    relations = client.room_get_event_relations(
+        room_id=room_id,
+        event_id=original.event_id,
+        rel_type=RelationshipType.replacement,
+    )
+    async with aclosing(relations):
+        for _ in range(_MAX_VERIFIED_REPLACEMENT_EVENTS):
+            if (event := await anext(relations, None)) is None:
+                break
+            if not isinstance(sender := event.source.get("sender"), str):
+                return None
+            if sender != original.sender:
+                continue  # Only the original sender can replace it.
+            source = room_timeline_event_source(event, room_id)
+            if source is not None and source.get("type") not in ("m.room.message", "m.room.encrypted"):
+                continue  # Replacements cannot change the event type.
+            if (
+                source is None
+                or not is_visible_room_message(event)
+                or (EventInfo.from_event(source).original_event_id != original.event_id)
+            ):
+                return None
+            visible.append(event)
+        else:
+            return None
+    message = (await resolve_latest_visible_messages(visible, client)).get(original.event_id)
+    newest = max(visible[1:], key=lambda event: (event.server_timestamp, event.event_id), default=original)
+    if message is None or message.latest_event_id != newest.event_id:
+        return None  # An unreadable edit must not turn into proof of the original.
+    message.room_id = room_id
+    return message
+
+
+async def _read_visible_message(
+    client: nio.AsyncClient,
+    room_id: str,
+    event_id: str,
+    *,
+    verify_current: bool,
+) -> ResolvedVisibleMessage | None:
     """Read one optional visible message, folding the same-sender replacement bundled by Matrix."""
     try:
         method, path = nio.Api.room_get_event(client.access_token, room_id, event_id)
         response = await client._send(RawRoomEventResponse, method, path, response_data=(room_id,))
-        if not isinstance(response, RawRoomEventResponse):
-            return None
-        original = room_timeline_event_source(response.event, room_id)
-        if original is None or not (resolved := decrypt_event_with_edit(client, original, room_id=room_id)):
+        original = (
+            room_timeline_event_source(response.event, room_id) if isinstance(response, RawRoomEventResponse) else None
+        )
+        if (
+            original is None
+            or (verify_current and original.get("type") != "m.room.message")
+            or not (resolved := decrypt_event_with_edit(client, original, room_id=room_id))
+        ):
             return None
         root, edit = resolved
         if root.get("type") in POLL_START_EVENT_TYPES:
@@ -937,6 +999,8 @@ async def _read_visible_message(client: nio.AsyncClient, room_id: str, event_id:
         visible = [event for event in events if is_visible_room_message(event)]
         if not visible or len(visible) != len(events) or visible[0].event_id != event_id:
             return None
+        if verify_current:
+            return await _verify_visible_message(client, room_id, visible)
         message = (await resolve_latest_visible_messages(visible, client)).get(event_id)
         # An unreadable replacement must not make the original look like the current revision.
         return message if message is not None and message.latest_event_id == visible[-1].event_id else None
@@ -953,14 +1017,20 @@ async def latest_visible_sources(
     room_id: str,
     event_ids: Sequence[str],
     history: Sequence[ResolvedVisibleMessage],
+    *,
+    verify_current: bool = False,
 ) -> dict[str, ResolvedVisibleMessage]:
-    """Read source revisions from folded history first, then from Matrix's event and bundled edit."""
-    sources = {message.event_id: message for message in history if message.event_id in event_ids}
+    """Read source revisions, or bypass history and require a complete live replacement read."""
+    sources = (
+        {} if verify_current else {message.event_id: message for message in history if message.event_id in event_ids}
+    )
     if client is not None:
         with suppress(TimeoutError):
             async with asyncio.timeout(_OPTIONAL_SOURCE_READ_TIMEOUT_SECONDS):
                 for event_id in event_ids:
-                    if event_id not in sources and (message := await _read_visible_message(client, room_id, event_id)):
+                    if event_id not in sources and (
+                        message := await _read_visible_message(client, room_id, event_id, verify_current=verify_current)
+                    ):
                         sources[event_id] = message
     return {
         event_id: message

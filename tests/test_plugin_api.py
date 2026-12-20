@@ -908,6 +908,7 @@ _HTTP_EXPORTS = [
     "runtime_room_reader",
     "stream_room_reader",
     "tool_room_plaintext_power",
+    "verified_message_room_state",
     "worker_relay",
 ]
 _TESTING_EXPORTS = ["LoadedPlugin", "Room", "SentMessage", "TurnRefused", "load_plugin"]
@@ -943,6 +944,9 @@ _ELSEWHERE_SIGNATURES = {
     "mindroom.plugin_http.stream_room_reader": "(websocket, user, room_id)",
     "mindroom.plugin_http.TerminalError": "(status_code, detail)",
     "mindroom.plugin_http.tool_room_plaintext_power": "(context)",
+    "mindroom.plugin_http.verified_message_room_state": (
+        "(request, room_id, *, event_id, revision_event_id, sender_id, thread_id, event_types)"
+    ),
     "mindroom.terminal.session.TerminalInfo": "(id, cols, rows, alive, exit_code, created_at)",
     "mindroom.plugin_http.WorkerRelay": "()",
     "mindroom.plugin_http.worker_relay": "(connection, target)",
@@ -953,7 +957,7 @@ _ELSEWHERE_SIGNATURES = {
 }
 
 # The plugin API version these pins describe, and their digest.
-_PINNED_VERSION = ((1, 72), "6d4a06b4db1e521f8d3711f956dfefde3b81afd26afa75ce701e5601b95d13b4")
+_PINNED_VERSION = ((1, 72), "747c807df51a37ccccac329c07b795ec9ec3d0a67a4ebc5cf0b2ec2d8cc3d003")
 
 
 def _is_enum(obj: object) -> bool:

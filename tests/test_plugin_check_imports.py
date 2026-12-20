@@ -272,7 +272,7 @@ def test_plugins_check_cli_strict_accepts_a_plugin_that_imports_only_the_plugin_
         "from mindroom.custom_tools.google_service import GoogleCloudToolkit\n"
         "from mindroom.memory import refresh_agent_memory_search, write_scope_markdown_file\n"
         "from mindroom.plugin_api import hook\n"
-        "from mindroom.plugin_http import ClientUser, require_client_user, require_room_member\n",
+        "from mindroom.plugin_http import ClientUser, require_client_user, require_room_member, verified_message_room_state\n",
     )
 
     result = runner.invoke(app, ["plugins", "check", "--strict", str(plugin_root)])

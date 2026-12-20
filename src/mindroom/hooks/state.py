@@ -30,6 +30,7 @@ __all__ = [
     "chain_hook_room_state_putters",
     "chain_hook_room_state_queriers",
     "chain_hook_room_state_snapshot_queriers",
+    "group_room_state_events",
 ]
 
 
@@ -107,12 +108,22 @@ async def _query_hook_room_state_snapshot(
     resp = await read_filtered_room_state(client, room_id, event_types)
     if isinstance(resp, RoomGetStateError) or not isinstance(resp.events, list):
         return None
-    grouped: dict[str, dict[str, RoomStateEvent]] = {event_type: {} for event_type in event_types}
     # MindRoom's client filters malformed entries before exposing nio's events list.
     dropped_types = getattr(resp, "dropped_state_event_types", ())
-    if getattr(resp, "has_dropped_untyped_state_event", False) is True or not grouped.keys().isdisjoint(dropped_types):
+    if getattr(resp, "has_dropped_untyped_state_event", False) is True or not set(event_types).isdisjoint(
+        dropped_types,
+    ):
         return None
-    for ev in resp.events:
+    return group_room_state_events(resp.events, event_types)
+
+
+def group_room_state_events(
+    events: list[dict[str, Any]],
+    event_types: tuple[str, ...],
+) -> dict[str, dict[str, RoomStateEvent]] | None:
+    """Keep metadata separate from content and reject malformed or duplicate entries of selected types."""
+    grouped: dict[str, dict[str, RoomStateEvent]] = {event_type: {} for event_type in event_types}
+    for ev in events:
         if not isinstance(ev, dict) or not isinstance(ev_type := ev.get("type"), str):
             return None
         if (bucket := grouped.get(ev_type)) is None:
