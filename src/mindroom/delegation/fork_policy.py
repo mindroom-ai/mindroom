@@ -24,17 +24,24 @@ class SessionForkError(ValueError):
 
 
 def _model_routes(child: DelegationChild, config: Config, summary: str | None) -> dict[str, object]:
-    # The turn can switch to any model the caller allows. Pin the route set, not the mutable selected alias.
+    # Being reachable as a fallback does not authorize explicit selection of that model.
     allowed = config.get_agent(child.caller_agent_name).allowed_subagent_models
+    budget_fallback = None if config.budgets is None else config.budgets.fallback_model
     roots = set(config.models) if allowed is None else set(allowed)
-    if config.budgets is not None:
-        roots.add(config.budgets.fallback_model)
+    if budget_fallback is not None:
+        roots.add(budget_fallback)
     # Manual compaction can use the configured model even when automatic compaction is disabled.
     if summary is not None:
         roots.add(summary)
     refs = roots | {ref for root in roots if root in config.models for ref in config.fallback_references(root)}
     return {
-        ref: model.model_dump(mode="json") if (model := config.models.get(ref)) is not None else None for ref in refs
+        "explicit": None if allowed is None else sorted(set(allowed)),
+        "budget_fallback": budget_fallback,
+        "summary": summary,
+        "routes": {
+            ref: model.model_dump(mode="json") if (model := config.models.get(ref)) is not None else None
+            for ref in refs
+        },
     }
 
 

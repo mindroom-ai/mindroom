@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from mindroom.config.budgets import BudgetsConfig
-from mindroom.config.models import CompactionConfig, ModelConfig, ModelPricing
+from mindroom.config.models import CompactionConfig, ModelConfig, ModelPricing, ToolConfigEntry
 from mindroom.delegation.background import delegation_child
 from mindroom.delegation.sessions import SubagentSessionError, reserve_subagent_turn
 from mindroom.delegation.state import child_execution_identity
@@ -21,9 +21,11 @@ from tests.fakes.summary_model import summary_model
 from tests.support.turn_mocks import install_model_providers
 from tests.workflow_fork_helpers import ask, configure_model_switch, fork
 from tests.workflow_fork_helpers import stack as stack  # noqa: PLC0414 - pytest registers the imported fixture
-from tests.workflow_helpers import NodeFailed
+from tests.workflow_helpers import NodeFailed, workflow_stack
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from tests.workflow_helpers import WorkflowStack
 
 
@@ -186,6 +188,46 @@ async def test_fork_refuses_widened_global_tool_config(stack: WorkflowStack, too
     with pytest.raises(NodeFailed, match="model, persona, tools or worker policy changed"):
         await stack.result("@2", "turn", ask("@1", 1, "Continue"))
     assert not model.requests
+
+
+@pytest.mark.asyncio
+async def test_fork_refuses_explicit_model_grant_for_an_existing_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unchanged destination closure does not let a sibling choose a fallback explicitly after reload."""
+    with workflow_stack(
+        tmp_path,
+        extra_tools=("workflow",),
+        other_agents=("helper",),
+        delegate_to=("helper",),
+        require_approval=(),
+    ) as sibling:
+        config = sibling.context.config
+        caller = sibling.context.agent_name
+        config.agents[caller].allowed_subagent_models = ["default"]
+        config.agents["helper"].tools.append(ToolConfigEntry(name="thread_model"))
+        config.models["default"].fallbacks = ["backup"]
+        config.models["backup"] = ModelConfig(provider="openai", id="backup-model")
+        switch = tool_call("thread_model", "switch", action="switch", model_name="backup", when="after-toolcall")
+        await sibling.open_jobs()
+        sibling.script_agents(monkeypatch)
+        model = sibling.child_script(answer("source finding"), calls(switch), answer("branch finding"), agent="helper")
+        await sibling.start()
+        try:
+            session = {"name": "parent", "agent": "helper", "model": "default"}
+            await sibling.result("@0", "session", session)
+            assert await sibling.result("@1", "turn", ask("@0", 1, "Investigate")) == "source finding"
+            await sibling.result("@2", "session", fork("@0", 1, "branch"))
+
+            live = config.model_copy(deep=True)
+            live.agents[caller].allowed_subagent_models = ["default", "backup"]
+            sibling.context = replace(sibling.context, config_provider=lambda: live)
+            with pytest.raises(NodeFailed, match="model, persona, tools or worker policy changed"):
+                await sibling.result("@3", "turn", ask("@2", 1, "Explore the finding"))
+            assert len(model.requests) == 1
+        finally:
+            await sibling.close()
 
 
 @pytest.mark.asyncio
