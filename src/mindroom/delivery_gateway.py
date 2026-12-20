@@ -2993,6 +2993,10 @@ class DeliveryGateway:
                 new_content=content,
                 new_text=intent.get("new_text") or str(content.get("body", "")),
             )
+        else:
+            # Stamp the original create, not the persisted intent or any later revision.
+            reply_id = pending.reply_id
+            content = {**content, content_keys.REPLY_ID_CONTENT_KEY: reply_id} if reply_id is not None else content
         payload = attach_inline_media(
             matrix_delivery_payload(self.deps.outbox.principal_id, pending.delivery_id, pending.stage, content),
             room_id,
