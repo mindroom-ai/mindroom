@@ -30,7 +30,7 @@ from mindroom.api.client_sessions import SESSION_PROTOCOL, client_session_store
 from mindroom.api.config_lifecycle import ApiSnapshot, ApiState
 from mindroom.api.connection_agents import AgentToolContext
 from mindroom.api.plugin_routes import mount_plugin_routes
-from mindroom.authorization import is_sender_allowed_for_agent_reply_in_room
+from mindroom.authorization import is_sender_allowed_for_agent_reply_in_room, sender_has_explicit_reply_access
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.config.tool_aliases import canonical_tool_name
 from mindroom.constants import resolve_runtime_paths
@@ -539,6 +539,8 @@ class LoadedPlugin:
         if canonical_human_requester_id(sender, self.config, self.runtime_paths) is None:
             msg = "An authored turn needs a human sender."
             raise TurnRefused(msg)
+        if not sender_has_explicit_reply_access(sender, context.agent_name, self.config, self.runtime_paths):
+            return None
 
         async def current() -> bool:
             return True

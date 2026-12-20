@@ -267,6 +267,13 @@ def _bind_hook_context(
         replacement_kwargs["error"] = _snapshot_tool_observer_error(context.error)
     if isinstance(context, MessageEnrichContext | SystemEnrichContext):
         replacement_kwargs["_items"] = []
+    if (
+        isinstance(context, AfterResponseContext)
+        and (turn := context.authored_turn) is not None
+        and not turn._authority()
+    ):
+        # An earlier observer may have outlasted the authored grant, not the public reply.
+        replacement_kwargs["authored_turn"] = None
     if isinstance(context, TurnLifecycleContext):
         replacement_kwargs["routing_metadata"] = deepcopy(context.routing_metadata)
     if isinstance(context, ScheduleFiredContext):

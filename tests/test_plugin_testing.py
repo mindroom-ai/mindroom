@@ -385,6 +385,66 @@ async def test_authored_harness_refreshes_and_preserves_both_vetoes(plugin: Load
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("grant", ["current", "cross", "static", "glob", "alias", "admin", "denied"])
+async def test_authored_harness_requires_explicit_reply_access(tmp_path: Path, grant: str) -> None:
+    """Only explicit grants offer the hook; room grants still admit ordinary calls and ordinary denial still raises."""
+    access: dict[str, object] = {
+        "current_room_members": grant == "current",
+        "members_of_rooms": ["grant"] if grant == "cross" else [],
+        "users": ["@al*:example.org"] if grant == "glob" else [ALICE] if grant in {"static", "alias"} else [],
+    }
+    sender = "@bridge:example.org" if grant == "alias" else ALICE
+    agent = {**CONFIG["agents"]["helper"], "access": access, "rooms": ["grant"] if grant == "cross" else []}
+    config = {
+        "agents": {"helper": agent},
+        "administrators": [ALICE] if grant == "admin" else [],
+        "authorization": {"aliases": {ALICE: [sender]} if grant == "alias" else {}},
+    }
+    route = IsolatedModelRoute(
+        model_name="default",
+        provider="openai",
+        model_id="fixture",
+        api="chat_completions",
+        endpoint="http://127.0.0.1:1/v1/chat/completions",
+    )
+    prompts: list[str] = []
+
+    async def complete(_route: IsolatedModelRoute, prompt: str, _instructions: Sequence[str]) -> str:
+        prompts.append(prompt)
+        return "fake answer"
+
+    with load_plugin(EXAMPLE, tmp_path, config=config, settings=SETTINGS) as plugin:
+        directory = entity_directory(plugin.config, plugin.runtime_paths)
+        (helper,) = (user for user, entity in directory.items() if entity.name == "helper")
+        plugin.add_room(ROOM, members={sender: "Alice", helper: "Helper"})
+        if grant == "cross":
+            plugin.add_room("!grant:example.org", key="grant", members={ALICE: "Alice", helper: "Helper"})
+        fire = {"agent": "helper", "sender": sender, "room": ROOM, "body": "hello"}
+
+        async def authored() -> object:
+            return await plugin.fire(
+                "turn:authored",
+                **fire,
+                mention_user_ids=(helper,),
+                model_route=route,
+                complete=complete,
+            )
+
+        if grant == "denied":
+            with pytest.raises(TurnRefused):
+                await authored()
+        else:
+            items = await plugin.fire("message:enrich", **fire, target_entity_name="helper", target_member_names=None)
+            assert [item.text for item in items] == [f"Greet {ALICE} with Howdy."]
+            if grant in {"current", "cross"}:
+                assert await authored() is None
+            else:
+                assert await authored() == AuthoredReply("2: fake answer")
+
+    assert prompts == (["hello"] if grant in {"static", "glob", "alias", "admin"} else [])
+
+
+@pytest.mark.asyncio
 async def test_a_sender_the_agent_does_not_admit_is_refused_and_nothing_runs(plugin: LoadedPlugin) -> None:
     """Bob, whom the agent's access does not admit, and Alice outside the room are refused a call and a message."""
     room = plugin.add_room(ROOM, members={ALICE: "Alice", BOB: "Bob"})

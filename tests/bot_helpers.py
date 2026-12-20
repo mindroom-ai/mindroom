@@ -318,7 +318,11 @@ def unique_room_send_responses(client: MagicMock, *, prefix: str = "$sent") -> N
     a fixed mocked response would make every send look like the same event.
     """
     counter = iter(range(1, 1_000_000))
-    client.room_send.side_effect = lambda *_args, **_kwargs: _room_send_response(f"{prefix}{next(counter)}")
+
+    def room_send(room_id: str, *_args: object, **_kwargs: object) -> nio.RoomSendResponse:
+        return nio.RoomSendResponse(event_id=f"{prefix}{next(counter)}", room_id=room_id)
+
+    client.room_send.side_effect = room_send
 
 
 def _matrix_room(

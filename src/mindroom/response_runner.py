@@ -27,7 +27,7 @@ from mindroom.approval.response import continuation_response_kind, continuation_
 from mindroom.authorization import ReplyMembershipPendingError
 from mindroom.background_tasks import run_blocking_until_complete, run_coroutine_until_complete
 from mindroom.bot_runtime_view import RunPhase
-from mindroom.cancellation import classify_cancel_source, current_task_is_process_shutdown
+from mindroom.cancellation import USER_STOP_CANCEL_MSG, classify_cancel_source, current_task_is_process_shutdown
 from mindroom.config.judgment_resolution import cold_cache
 from mindroom.config.resolution import entity_timezone, show_reasoning, show_tool_calls
 from mindroom.contacts.turns import contact_kickoff_item, contact_room, contact_turn_instructions, contact_turn_tools
@@ -3110,6 +3110,13 @@ class ResponseRunner:
             return resolved_model
         return selected
 
+    async def _authorized_after_authored_offer(self, request: ResponseRequest, handle: SpanHandle) -> bool:
+        """Recheck ordinary access, letting a latched Stop win even if the callback swallowed cancellation."""
+        still_authorized = await self.locked.request_remains_authorized(request)
+        if handle.stopped():
+            raise asyncio.CancelledError(USER_STOP_CANCEL_MSG)
+        return still_authorized
+
     async def _prepare_agent_turn(  # noqa: C901 - ordered planning, authored admission, and stream preparation
         self,
         request: ResponseRequest,
@@ -3191,7 +3198,7 @@ class ResponseRunner:
                 span_id=handle.span_id,
             )
             # A declined callback or unavailable proof may have outlasted the requester's ordinary grant.
-            if not await self.locked.request_remains_authorized(request):
+            if not await self._authorized_after_authored_offer(request, handle):
                 return Suppressed(Suppression.AUTHORIZATION_REVOKED)
             if admission is not None and admission.reply is not None:
                 return _AuthoredFixed(request, FixedReply(admission.reply.text), admission.turn)
