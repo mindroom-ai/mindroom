@@ -10316,8 +10316,9 @@ async def test_limited_sync_fences_screen_before_history_page(  # noqa: C901, PL
     )
     monkeypatch.setattr(opened.client, "send", AsyncMock(side_effect=AssertionError("unexpected Matrix HTTP")))
     monkeypatch.setattr(opened.client, "get_openid_token", _client().get_openid_token)
-    bot.client, durable = opened.client, opened.session
-    bot._ingestion_session = durable
+    monkeypatch.setattr("mindroom.bot.login_agent_owned_session", AsyncMock(return_value=opened))
+    assert await bot._open_owned_matrix_client() is opened.client
+    durable = opened.session
     skip_crypto_maintenance(durable)
     sender = nio.AsyncClient("https://localhost", "@alice:example.org", device_id="ALICEDEV", store_path=str(tmp_path))
     sender.restore_login("@alice:example.org", "ALICEDEV", "test")
