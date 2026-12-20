@@ -21,7 +21,6 @@ You can run all of it yourself: the chat app, the server, and the AI backend.
 
 [:lucide-rocket: Get started](https://docs.mindroom.chat/getting-started/){ .md-button .md-button--primary }
 [:lucide-play: See it in action](https://docs.mindroom.chat/showcase/){ .md-button }
-[:lucide-cloud: Try hosted MindRoom](https://mindroom.chat/#hosted){ .md-button }
 [:lucide-arrow-right-left: Coming from OpenClaw?](https://docs.mindroom.chat/openclaw/){ .md-button }
 
 </div>
@@ -496,7 +495,6 @@ Pick one setup:
 | [Full stack Docker Compose](#full-stack-docker-compose) | You want everything on your own machine: dashboard, Matrix homeserver, and chat app |
 | [Agent-managed NixOS container](#advanced-agent-managed-nixos-container) | You want an agent to manage its own persistent machine while the host controls what it can see |
 | [Manual install](#manual-install-with-your-own-matrix-homeserver) | You already run a Matrix homeserver |
-| [Hosted MindRoom](https://mindroom.chat/#hosted) | You want nothing to install, and MindRoom runs your agents for you |
 
 
 
@@ -4038,7 +4036,7 @@ Set these fields under `defaults.compaction`, an agent's `compaction`, or a team
 | `replay_window_tokens` | int, >= 1 | `null` | Cap replayed history and compaction planning below the model's real `context_window` without lowering the provider request limit. The smaller of the two applies; when the model window is unknown, this value alone sets the replay window |
 | `reserve_tokens` | int, >= 0 | `16384` | Headroom kept free for the current prompt, tool definitions, and output; set it at least to the model's maximum output tokens, including any thinking budget |
 | `model` | string | `null` | Model config name used to write summaries; `null` uses the active model. Must define its own `context_window` |
-| `timeout_seconds` | float, > 0 | `600` | Maximum seconds for each summary request; a shorter provider timeout still applies |
+| `timeout_seconds` | float, > 0 | `600` | Maximum seconds for each summary request; shorter provider timeouts and the 60-second idle ceiling still apply |
 
 An agent or team `compaction` block overrides `defaults.compaction` field by field, and setting a field to `null` clears the inherited value.
 Setting either threshold in an override replaces an inherited value of the other.
@@ -6649,20 +6647,22 @@ calls:
     assistant: openai-live
 ```
 
-### Showing the agent a screen
 
-In a private, invite-only MatrixRTC call from a supported MindRoom Chat Mac client, choose the option to share with the agent and select a source.
+
+### Sharing a screen or camera with the agent
+
+Share only in a private, invite-only MatrixRTC call with the agent.
 Sharing uses the call room's existing encryption mode.
-In a call without end-to-end encryption the media server can read or alter audio and screen video, so share only if you trust it.
+In a call without end-to-end encryption the media server can read or alter audio and shared video, so share only if you trust it.
 [Live desktop actions](https://docs.mindroom.chat/tools/desktop/#live-window-assistance-in-a-private-call) require separate consent and stay end-to-end encrypted even when call media is not.
 Stop sharing to keep talking without sending more frames.
 Sharing does not grant desktop control, and the agent does not receive screen audio.
 The `realtime` and `cascaded` profiles decline the share without interrupting voice.
-A generic screen track is not enough in either sharing mode.
+A generic screen or camera track is not enough in either sharing mode.
 On any profile, once the agent verifies your request to share, the call cannot use ordinary paired desktop or browser commands, even if sharing fails, you stop, or the call reconnects.
 Only the caller and agent may be joined to the call room, with one device each in the call.
-A change of participants or encryption mode, failed encryption, a muted or stalled screen, or a disconnect ends the share.
-If your screen stalls, start sharing again once the connection is stable.
+A change of participants or encryption mode, failed encryption, a muted or stalled video source, or a disconnect ends the share.
+If the view stalls, start sharing again once the connection is stable.
 Joining from a second device can disable sharing for the rest of the call, even after that device leaves.
 To resume sharing in that case, leave the private call on all devices and rejoin on just one.
 
@@ -6672,6 +6672,7 @@ End the call and start a new one to switch devices.
 
 #### Stills for delegated questions
 
+Stills are screen-only: on a supported MindRoom Chat Mac client, choose still sharing in the screen picker and select a source.
 Use a `live` profile with a vision-capable GPT-5 or newer delegate on the official OpenAI Responses or Codex endpoint, not a custom endpoint or text-only model.
 For example, point the profile's `agent_model` at an OpenAI model with `api: responses` and `id: gpt-5.4`, rather than the Anthropic model in the example above.
 Requests that prewarm a cache, explicitly extend retention or disable generation cannot carry a still.
@@ -6688,22 +6689,27 @@ Do not share information you would not send to these services.
 
 When native video is enabled, MindRoom installs the `matrix_live_video` extra alongside `matrix_calls` at agent startup unless auto-install is disabled.
 For a manual install, use `pip install "mindroom[matrix_calls,matrix_live_video]"` or `uv sync --extra matrix_calls --extra matrix_live_video`.
-Use a profile with native video enabled and choose the separate OpenAI live viewing option in the Mac picker.
+Use a profile with native video enabled, then explicitly choose what to share with OpenAI:
+
+- **Screen:** On a supported MindRoom Chat Mac client, choose OpenAI live viewing in the screen picker and select a window or a whole display.
+  Sharing a whole display can expose newly visible content, including other windows and the menu bar.
+- **Camera:** On a client that supports in-call camera sharing with agents, choose Camera and confirm sharing with OpenAI.
+
+Only one source can be shared at a time.
 Ask questions about the live view naturally.
 Ask for ordinary delegated work, such as research, memory, or a speaking-rate change, in your own words, including after Stop.
 If an ordinary request goes unanswered, check whether it took effect before asking again.
-Before you request screen sharing, ordinary spoken requests can also use the agent's usual paired Desktop and browser tools if configured and permitted.
-You can still explicitly choose still sharing instead of live viewing; a failed native share never falls back to stills.
-Use a [separate spoken request](#spoken-requests-for-paired-window-actions) for paired window control.
-The OpenAI live viewing option sends live video of the selected window to GPT-Live even during silence, so it can follow changes and comment without another spoken prompt.
-Readiness only lets the Mac begin capture; the active sharing indicator waits until the agent admits the first fresh frame, not until the model sees or understands it.
-If native sharing cannot be confirmed, the Mac stops the attempt without switching to stills.
-Screen contents and the model's commentary do not authorize delegated work; ask for it explicitly aloud.
+Before you request sharing, ordinary spoken requests can also use the agent's usual paired Desktop and browser tools if configured and permitted.
+Paired control is available only for an eligible shared window and requires a [separate spoken request](#spoken-requests-for-paired-window-actions).
+GPT-Live receives live video of the selected source even during silence, so it can follow changes and comment without another spoken prompt.
+The active sharing indicator waits until the agent admits the first fresh frame, not until the model sees or understands it.
+If native sharing cannot be confirmed, sharing stops without switching to stills.
+Neither the live view nor the model's commentary authorizes delegated work; ask for it explicitly aloud.
 Native viewing does not attach screen stills to delegated requests.
 
 Stop ends the live view but cannot recall frames already sent.
 While the same authorized speech session lasts, GPT-Live can still use what it saw before Stop or a protected-window interruption as historical context, not as a current view.
-A new share requires a fresh approval in the Mac picker.
+A new share requires a fresh approval for the selected source.
 MindRoom does not save the video or replay it to a replacement session.
 The session requests `store: false`, which does not guarantee that the provider retains nothing.
 
@@ -6885,9 +6891,9 @@ Write `origin` before each call, because the agent reads it when it joins.
 ## Transcripts and memory
 
 Calls write a markdown transcript as they go.
-MindRoom stops adding speech to the live, saved and posted transcripts at the first admitted native-video frame or the first delegated request with an admitted still.
+MindRoom stops adding speech to the live, saved, and posted transcripts at the first admitted native-video frame from a screen or camera, or at the first delegated request with an admitted screen still.
 This lasts for the rest of the call, even after sharing stops or the agent reconnects, and even if native viewing never leads to a delegated request.
-This keeps later spoken references to the screen out of the original room or thread.
+This keeps later spoken references to the shared view out of the original room or thread.
 The file, and the copy Mem0 stores, keep the order in which speech arrived, each line stamped with the time it arrived.
 
 | Agent | Transcript location |
@@ -7079,7 +7085,7 @@ A lingering membership keeps the agent in the call, and counted as active work b
 
 ## Limitations
 
-- No camera video, outgoing video, or generic screen shares; [screen assistance](#showing-the-agent-a-screen) requires the private `live` call path.
+- No outgoing video from the agent or generic screen or camera shares; [explicit sharing](#sharing-a-screen-or-camera-with-the-agent) requires the private `live` call path.
 - One human Matrix user per call, possibly on several devices.
 - Cascaded speech services must be OpenAI-compatible transcription and speech endpoints.
 - Legacy 1:1 `m.call.*` calls (non-MatrixRTC) are not supported.
@@ -7534,6 +7540,8 @@ The room header's **Canvas** button lists the conversation's canvases, newest up
 With `inline=True`, `show_canvas` shows the page in the conversation itself, at the width of a reply, instead of in the panel; its height follows the content.
 Agents prefer it for anything the user should see or answer in the flow: charts, diagrams, mockups, pickers, short forms, and multi-step questions.
 They use the panel for what stays open beside the conversation: dashboards, slides, long documents, and pages the user returns to.
+When the agent places a canvas link between paragraphs of its reply, Chat shows the inline page there instead of in a separate row.
+If the reply does not place the page, it remains available from its own notice.
 An inline page sends answers and keeps inputs and saved state like a panel canvas.
 Chat never opens the panel for it; **Open canvas** shows it there, and the thread then shows "Shown in the panel" in its place.
 Updates keep a canvas inline.
@@ -7615,6 +7623,8 @@ Each copy stays in the room's history like a message, and logging out does not r
 ## Update a canvas
 
 `show_canvas` returns the canvas `event_id`.
+For a new inline canvas bound to the current reply, it also returns a Markdown `place` link, which the agent copies verbatim as its own paragraph with blank lines around it.
+An update does not return another `place` link.
 Calling `show_canvas` again with `canvas_event_id` set to that ID replaces the page in place, for the next step of a flow or a new version of a file the agent edited, and the conversation keeps one card.
 An update may leave out `title` to keep the title the canvas was first shown with.
 An open panel switches to the new page at once, unless the user has been working in it; then Chat shows "*agent* updated this panel." with a **Load update** button, so unsent work is not lost.
@@ -11211,6 +11221,7 @@ workflow_write(action="start", source=None, path=None, name=None, args=None, tit
 workflow_write(action="cancel", run_id=...)
 workflow_write(action="steer", run_id=..., message=...)
 workflow_write(action="amend", run_id=..., source=None, path=None, reason=...)
+workflow_write(action="skip", run_id=..., node_id="n10", reason=..., attempt=None)
 workflow_write(action="resume", run_id=..., source=None, path=None, rerun=None, max_cost_usd=None)
 workflow_write(action="save", run_id=..., name=..., description=None)
 ```
@@ -11257,8 +11268,8 @@ A run that another call resumed since belongs to that call: the earlier one neit
 ## Steer Or Amend A Live Run
 
 The original requester can intervene in a root run through the owning agent's own Matrix bot in the exact room and thread, with current direct workflow tool access and the usual approval and hook policy.
-Calls through a team, including an ad hoc team, cannot steer or amend, and a direct turn cannot control a run started through a team's bot or another agent's bot.
-An interactive approval card for either action can expose the submitted arguments to the room, even though the workflow progress card does not.
+Calls through a team, including an ad hoc team, cannot use live controls, and a direct turn cannot control a run started through a team's bot or another agent's bot.
+An interactive approval card for a live control can expose the submitted arguments to the room, even though the workflow progress card does not.
 These calls return inline; omit `background_after`.
 Headless sessions, unattended or indirect calls, delegated children, and restricted turns cannot use them.
 
@@ -11266,7 +11277,10 @@ Headless sessions, unattended or indirect calls, delegated children, and restric
   Only the script inbox receives this owner mail, including saved code called inline with `run()`, not an agent or session named `script`.
   The delivery receipt does not mean that the script read or acted on the instruction.
 - `amend` queues a complete replacement script (`source` or workspace `path`) and a short `reason`, without editing the original file.
-  There can be one pending proposal per run; poll `workflow_read(action="get", run_id=...)` for `applied`, `rejected`, or `overtaken` rather than treating `queued` as acceptance.
+  There can be one pending proposal per run, and `queued` is not acceptance.
+  An automatic follow-up tells the original owning agent in the original thread when the proposal settles, provided the agent and requester still have access there.
+  To verify an outcome if no feedback arrives, use `workflow_read(action="get", run_id=...)` and match the proposal ID in `amendments` for `applied`, `rejected`, or `overtaken`.
+  This list shows only the ten most recent proposals.
 
 For example, queue a replacement that inserts a benchmark before review while the existing tests run.
 Keep the code that leads to the test and all other completed calls the same.
@@ -11288,6 +11302,42 @@ The replacement runs on a separate thread, so avoid Python features that require
 An explicit [resume](#resume-a-run) remains the way to rerun past calls deliberately.
 These guarantees cover recorded workflow SDK calls, not file writes, subprocesses, or other side effects done directly in Python.
 
+
+### Skip a running reviewer
+
+Find the running standalone `agent()` call with `workflow_read(action="get", run_id=...)`, then use `action="node"` to read its `branch.group_id` and zero-based `branch.index` in `parallel()` or `foreach()`.
+This also works when a fan-out item calls the reviewer through an inline saved `run()`.
+If the current script handles the intended skip, request it directly; otherwise **first** queue a complete `amend` that wraps the identical group or its enclosing saved `run()` with a handler like this, using the reported index:
+
+```python
+from mindroom.workflow import AgentError, PartialFailure
+
+try:
+    results = run_reviews()  # Keep the same parallel() or foreach() calls.
+except PartialFailure as exc:
+    error = exc.errors.get(9)
+    if set(exc.errors) != {9} or not isinstance(error, AgentError) or error.kind != "skipped":
+        raise
+    results = exc.results
+```
+
+For nested fan-outs, follow the recorded branch indexes through each enclosing `PartialFailure` before accepting the innermost skip.
+**Then** call `workflow_write(action="skip", run_id=..., node_id="n10", reason="Nine reviews suffice")` without waiting for the amendment to apply, supplying the observed `attempt` if it is not the first attempt.
+This targets one currently running reviewer, not sessions, proxy calls, or a structured answer's correction turn.
+Older workflow workers refuse the skip without stopping the reviewer.
+A `requested` receipt is not proof of a skip.
+The original owning agent gets an automatic follow-up on the reviewer's outcome, subject to the same access checks as amendment feedback.
+If no feedback arrives, inspect `workflow_read(action="node", run_id=..., node_id=...)` and confirm the current retained node is from the requested attempt.
+These reads are not a complete audit log.
+An answer that won the race is kept, and the pending amendment can still apply at an ordinary cut.
+A stop with unknown effects is not a clean skip or an undo.
+If a reviewer may need to be skipped, give it the review material upfront or use known read-only tools.
+Even `git diff` through a general shell tool can count as a possible write and prevent a clean skip.
+The skip-specific cut opens only after the group has settled and the original would fail from the skip alone.
+An uncaught failure without an accepted replacement still fails the run, with the other results retained at their original positions.
+Ordinary resume of the same call reuses a clean skip; use explicit `rerun` to retry it deliberately.
+Keep a skip-capable backend when recovering or resuming workflows with recorded skips, including runs that have already ended.
+An older backend can dispatch the same reviewer again on ordinary resume or lose a queued amendment during recovery after interruption.
 
 ## What The Script Can Call
 
@@ -11407,16 +11457,17 @@ Every call of a run takes the same check before it is saved or sent: the run's s
 That holds for `tool()`, for an agent behind `tool("delegate", ...)`, for `agent()`, and for each attempt.
 A call made while that access cannot be answered yet, for example while the bot is restarting, waits and is asked again.
 
-A turn that fails raises `AgentError`, whose `kind` says how: `failed`, `cancelled`, `timeout`, `schema`, `refused`, `interrupted`, or `indeterminate`.
+A turn that fails raises `AgentError`, whose `kind` says how: `failed`, `cancelled`, `skipped`, `timeout`, `schema`, `refused`, `interrupted`, or `indeterminate`.
 A turn that may not start, for example because the model name is unknown or the agent may not reply to the requester, is `refused` with the sentence `run_subagent` gives.
 `tools`, `skills` or `knowledge` without `system_prompt` is refused with `tools, skills and knowledge narrow a copy only together with system_prompt=.`
 If `name="reviewer"` is a configured agent but `agent_name` is omitted, the run logs `name="reviewer" only labels or addresses the node; it does not select an agent. Use agent_name="reviewer" to run that agent.`
 Stopping one agent from the Sub-agents panel fails only that call with kind `cancelled`; the run goes on.
-An agent that had started a tool call ends `indeterminate` instead, however its turn ended: it failed, it ran out of its `timeout`, or it was stopped, alone or with its run.
+A [reviewer skip](#skip-a-running-reviewer) that proves a clean stop raises `AgentError(kind="skipped")`, even if the reviewer had completed a read-only call.
+A failed, timed-out, or stopped turn that may have written ends `indeterminate` instead; this also applies to a requested skip when the outcome or effects are unknown.
 On an indeterminate agent call, `exc.cause == "timeout"` explains that the turn ran out of time; `exc.cause` is otherwise `None`.
 `exc.kind` still governs replay safety: `indeterminate` means check for side effects before retrying, regardless of `exc.cause`.
 No resume runs it again without `rerun`.
-A turn whose record shows that it started no tool call keeps its kind and runs again on resume.
+A turn proved not to have written keeps its failure kind; a clean skip stays skipped instead of running again on ordinary resume.
 A Stop while background jobs are off cannot read an agent's turn, so an agent that was given a job ends `indeterminate` then too.
 A Stop of the run asks all its agents to end at once and waits up to 30 seconds for them together, then reads what each agent did.
 
@@ -11455,7 +11506,8 @@ It needs no special tool, so it works with every model, in standard and in minim
 - An answer without a JSON value, or with one that does not match, is corrected by the same agent in a further turn: `Your answer did not match the schema: <error>. Reply with only the corrected fenced json block.`
   The agent keeps its conversation, each turn is a job and a [cost](#cost) entry of its own, and the turns share the call's `timeout`.
 - After 5 turns the call raises `AgentError` with kind `schema`: `Agent '<name>' did not return JSON matching the schema after 5 attempts. Last error: <error>.`
-  A resume runs it again, unless one of its turns started a tool call: then the call is `indeterminate`, as any call that may have written.
+  A resume runs it again unless a tool call in any turn may have written, in which case it is `indeterminate` and must be named in `rerun` to run again.
+  A recorded read-only tool call does not by itself prevent replay.
   The same holds when a further turn fails, is cancelled, times out or is cut off by a restart: what an earlier turn did still counts.
 - `schema` and `output_path` cannot be used together, since the file would hold an answer before it is checked.
   Such a call fails with kind `schema` before any agent starts.
@@ -11814,15 +11866,16 @@ def main(args):
 A run that has not ended is refused with `Run <id> is still running. Cancel it first.`
 Switching into or out of [off-cluster scratch mode](https://docs.mindroom.chat/deployment/kubernetes/#off-cluster-scratch-workers) requires starting a new run instead of resuming an existing one, even with `rerun`.
 The next attempt runs the script from the top, and each call gets its saved result instead of running again.
-Resume retries only calls proven not to have started.
-A call that may have written (a tool that raised, an agent that made tool calls) is `indeterminate`: check its effect, then name it in `rerun`.
+Resume retries failed or cancelled calls whose records rule out writes, except intentional skips.
+A call that may have written is `indeterminate`: check its effect, then name it in `rerun`.
 
 - A call that completed with the same arguments returns its saved result at once.
-- A call that failed or was cancelled before its tool was started, or an agent before it started a tool call, runs again.
-  Any other call that did not complete is `indeterminate`: no write is made twice unless `rerun` names its call.
-- In each sequence of calls, the first call that runs again makes every call after it run again too, because it may have changed what they see.
+- A failed or cancelled call ordinarily runs again when its record rules out writes.
+- An intentionally skipped reviewer with the same call identity raises the recorded `AgentError(kind="skipped")` again, even when an earlier result changes.
+  An explicit `rerun` or changing the review prompt allows a new review.
+- In each sequence of calls, the first call that runs again makes later calls run again too, apart from retained skips and indeterminate calls.
   Each item of a `foreach` and each function of a `parallel` is a sequence of its own, so one item that runs again leaves the other items alone; the calls after that fan-out run again.
-- A `cached=False` call always runs again; the calls after it are reused when it returns the same result as before, compared whole and as JSON, so `1` and `1.0` differ.
+- A `tool()` or `shell()` call with `cached=False` always runs again; the calls after it are reused when it returns the same result as before, compared whole and as JSON, so `1` and `1.0` differ.
   That also holds when the call's arguments were edited, as long as no call before it ran again and `rerun` does not name it.
 - A call that ended `indeterminate` raises a `WorkflowError` with `kind="indeterminate"` on every attempt, whatever its arguments are now (`AgentError` for agent turns, `ToolError` for tools).
   Check its effect, then name it in `rerun`, for example `workflow_write(action="resume", run_id=..., rerun=["n4"])`, to run it again; `workflow_read(action="get", run_id=..., nodes="failed")` lists the IDs.
@@ -16188,6 +16241,7 @@ None of the actions touches the user's own computer or browser:
 The Computer, Canvas, and Members panels share one place on the screen, so opening one replaces whichever is open.
 Requests made in a thread are posted in that thread; requests made at room level stay at room level.
 A sent request returns `UI action request sent.`
+A new inline canvas bound to the current reply also returns a [placement link](https://docs.mindroom.chat/canvases/#update-a-canvas).
 
 ## Show the worker browser
 
@@ -20933,6 +20987,9 @@ It uses a per-requester-and-agent scratch key without changing the agent's norma
 Dispatch requires a live tool grant at admission and again after worker startup.
 An exact approval for that auxiliary lane is distinct from one for exclusive Kubernetes scratch, and auxiliary runner authentication is separate from Docker's.
 Scratch launches have no primary state or credential mirror and never take a workspace mount, shared files, attachments, Agent Keys, CLI grants, or a local output path.
+Both scratch modes expose opaque worker identities for resource naming, runner admission, and expiry, while authorization and the true requester, agent, and worker scope stay on the primary.
+Cluster metadata can correlate activity for an opaque worker and named-worker scope without containing the underlying identities.
+Runner diagnostics do not persist command content in Kubernetes annotations or container logs, and scratch files go to memory-backed volumes; see [Off-cluster scratch workers](https://docs.mindroom.chat/deployment/kubernetes/#off-cluster-scratch-workers) for operator limits.
 The Kubernetes machine identity provisions workers but never authenticates runner requests; each runner has its own token and is reached over private certificate-verified HTTPS without redirects.
 The cluster operator owns admission, namespace and network isolation, and independent expiry, including resources left by a failed launch.
 
@@ -20953,19 +21010,19 @@ Graph memory keeps its exact notes, corrections and forget markers in primary-on
 Primary-owned agent and private-instance state lives in `agent_state/`: sessions and their recovery files, Mem0 history and Chroma databases, primary-routed browser profiles and artifacts, private-instance call transcripts stored outside workspaces, and retained legacy state.
 For shared agents without file memory, voice call transcripts still live under `calls/<agent>/`, outside worker mounts.
 [Live call vision](https://docs.mindroom.chat/voice-calls/#showing-the-agent-a-screen) additionally requires an invite-only call room with exactly the intended agent and authorized caller joined, a caller-authored agent-call marker, and one active MatrixRTC device each.
-A pinned Olm opt-in must match the LiveKit participant, fresh share ID, exact screen publication, approved viewing mode and call media encryption mode; the agent acknowledges the first fresh sample over Olm, not via room state.
+A pinned Olm opt-in must match the LiveKit participant, fresh share ID, exact publication, selected screen or camera source, approved viewing mode and call media encryption mode; the agent acknowledges the first fresh sample over Olm, not via room state.
 Native viewing requires separate consent from stills, and its readiness message releases capture without acknowledging that a sample was admitted or seen by GPT-Live.
 In an end-to-end encrypted call the receiver checks the installed key and enabled receiver cryptor; the SDK reports decryption state per participant, not an independent proof for each frame.
-A roster gap, key failure or publication loss revokes the screen without the voice roster's grace period.
+A roster gap, key failure or publication loss revokes the view without the voice roster's grace period.
 In stills mode a delegated response may use one volatile JPEG up to five seconds old, never as a tool grant, saved attachment, retry input, or request-log field.
 Native viewing sends frames to the Live speech session, not as stills in delegated requests, and neither stores nor replays those frames.
 Stopping revokes pending reads, not bytes already sent to a provider or historical context in the same Live session.
 Image-bearing Responses requests and native Live sessions set `store: false`; this is not a guarantee against provider retention.
-Without media E2EE the caller trusts the media server not to read or alter speech and screen video.
-In either mode the paired helper and agent separately authenticate and end-to-end encrypt live commands, images, replies and cancellations; local permissions and confirmation still apply.
+Without media E2EE the caller trusts the media server not to read or alter speech and shared video.
+Only window sharing can grant paired control, for which the helper and agent separately authenticate and end-to-end encrypt live commands, images, replies and cancellations; local permissions and confirmation still apply.
 In an encrypted call the active outbound voice key must have been exposed only to the sharing device; a pending rotation does not count.
 After the first admitted still or native-video frame only that device may receive voice or media keys for the logical call, including after Stop or reconnect.
-Subsequent speech is withheld from transcript consumers for the rest of the logical call; ordinary agent text and tool history can still describe the screen.
+Subsequent speech is withheld from transcript consumers for the rest of the logical call; ordinary agent text and tool history can still describe the view.
 The authoritative private-instance owner records, invited-room and pending-invite ledgers, personal-room records, conversation modes, auto-approve windows, shared-directory membership, and contacts live in primary-only `tracking/`.
 Private workspace mount reservations also live in `tracking/`, and writes inside a reserved dedicated mount cannot activate the instance.
 The Desktop pairing discovery publisher keeps a restart marker in `tracking/` without storing any credentials, user IDs, or pairing details in it.
@@ -21181,13 +21238,16 @@ A worker isolates the unconfined tools that support worker routing (`shell`, `do
 The rest require the primary runtime and cannot run in a worker (`claude_agent`, `duckdb`, `pandas`, `sql`, `composio`, `browserbase`, and `stdio` MCP servers), so enable them only for agents trusted with everything the primary runtime can reach.
 `script` also runs in the primary process, but there it only reads the one source file it launches, from the agent workspace through no-follow descriptors whatever the agent's `file_access`, so it declares no file access; its scripts run on the worker backend.
 `workflow` runs in the primary process in the same way: for a start, edit, or live amendment by path it reads the one workspace source file using the authorized script source reader, and declares no file access.
-Live steering and amendment require the initiating requester and agent, matching the saved Matrix recipient, room, resolved thread, and session, with current tool access under normal policy and approvals.
+Live steering, amendment, and skip require the initiating requester and agent, matching the saved Matrix recipient, room, resolved thread, and session, with current tool access under normal policy and approvals.
 The saved recipient must be the agent itself, and callers in a team history scope cannot intervene even if that agent is the team's Matrix responder.
 An ad hoc team using the agent's own bot can leave the same saved owner as a direct start, because the team scope is available on the live call but not on the saved run.
 Detached, delegated, indirect, unattended, and restricted callers cannot borrow the run's grants.
 An amendment replays in the existing worker, with recorded SDK operations read-only until the server accepts the prefix and fences the old continuation.
 This fence does not confine arbitrary Python or undo effects outside the SDK; the worker remains the security boundary.
-Room workflow progress and tool trace previews do not include proposed source, the reason, or owner mail.
+Room workflow progress and tool trace previews do not include proposed source, amendment or skip reasons, or owner mail.
+The automatic workflow control notice injected into the original conversation contains only fixed outcome text and internal correlation IDs, never proposed source, reasons, or child output.
+Access is checked before handoff and before starting or replaying the tool-free agent turn that receives the notice.
+Once the Matrix answer is committed, ordinary membership and Stop rules govern delivery.
 Standard interactive approval sends a separate card to the conversation and may include the submitted source, reason or message for review.
 A shared-room approval card is not a private channel.
 Its scripts run in a dedicated worker when a worker backend is configured, and never fall back to the host when that backend is down.
@@ -27853,9 +27913,10 @@ The call that started it shows `worker <name>: preparing (<n>s)` while it waits 
 A command that streams its output, as `workers run` does, and a viewer that only shows the worker do not wait for that: the worker launches such a command itself, without the tool runtime.
 The tool runtime imports the plugins that set [`worker_preload`](https://docs.mindroom.chat/plugins/#importing-once-per-worker) once for all the worker's calls.
 
-Each worker's `/tmp` is disk-backed, and exceeding its size limit evicts that worker pod rather than refusing writes.
+On ordinary PVC-backed workers, `/tmp` is disk-backed, and exceeding its size limit evicts the pod rather than refusing writes.
+Tool subprocesses on those workers get a `TMPDIR` on persistent storage, so only explicit `/tmp` paths use the temporary volume.
 `MINDROOM_KUBERNETES_WORKER_TMP_SIZE_LIMIT` (for example `4Gi`) also requests and limits the same amount of container `ephemeral-storage`, which clusters such as GKE Autopilot otherwise cap at 1 GiB.
-On ordinary PVC-backed workers, tool subprocesses get a `TMPDIR` on persistent storage, so only explicit `/tmp` paths use the temporary volume.
+Off-cluster scratch workers use [memory-backed temporary storage](#off-cluster-scratch-workers) instead.
 
 Each Kubernetes worker's `sandbox-runner` container (not sidecars or the pod as a whole; Docker workers do not get these) receives its own limits from the Kubernetes downward API as `MINDROOM_KUBERNETES_POD_CPU_LIMIT` (CPU limit rounded up to whole CPUs, or node allocatable when no limit is set) and `MINDROOM_KUBERNETES_POD_MEMORY_LIMIT_BYTES` (memory limit in bytes, or node allocatable when unset).
 From those container markers, tool subprocesses, background scripts, plugin services, and `.mindroom/worker-env.sh` hooks receive `MINDROOM_WORKER_CPUS`, `MINDROOM_WORKER_MEMORY_BYTES`, `OMP_NUM_THREADS`, `PYTHON_CPU_COUNT`, and `PYTEST_XDIST_AUTO_NUM_WORKERS`, so GNU coreutils `nproc` (the worker image; BusyBox `nproc` ignores `OMP_NUM_THREADS`), OpenMP/BLAS, Python 3.13+ `os.cpu_count()`/`os.process_cpu_count()`, and `pytest -n auto` match the worker container instead of the node while keeping the runner process's own thread-pool budget unchanged.
@@ -27929,6 +27990,10 @@ Disable `thread_workers` for every agent before enabling this backend, because c
 
 Before changing the worker backend, Kubernetes namespace, or scratch mode, finish or cancel and drain background scripts and workflows under the old configuration.
 Worker ownership does not transfer to the new configuration, so start new workflow runs rather than resuming the old ones.
+Before upgrading from a release that put local identities in scratch worker metadata, drain the old scratch calls and retire their workers; the new primary does not adopt them, and cleanup and independent expiry can still remove them.
+Removing old workers does not remove data already retained by cluster logs or backups.
+Before rotating the scratch runner token, finish or cancel and drain active scratch work, then stop the old primary before starting the new one with the new token.
+Do not overlap primaries managing the same scratch worker namespace during rotation, because a primary can retire workers using the other token.
 
 1. Run the primary with `MINDROOM_WORKER_BACKEND=kubernetes`, `MINDROOM_KUBERNETES_WORKER_IMAGE`, `MINDROOM_KUBERNETES_WORKER_NAMESPACE`, the runner authentication setting above, and idle-worker cleanup enabled.
    Set `MINDROOM_KUBERNETES_SCRATCH_WORKER_URL_TEMPLATE` to a private HTTPS URL prefix, such as `https://{worker}.scratch.example.org` or `https://scratch.example.org/workers/{worker}`.
@@ -27971,11 +28036,15 @@ defaults:
 
 Use an already trusted local shell; enabling scratch mode neither grants local shell access nor moves an existing worker-only shell onto the primary.
 `MINDROOM_KUBERNETES_NAMED_WORKERS_MAX` caps named workers and dedicated sandbox children together per deployment (default `16`, or `0` to disable both), in addition to agent and namespace quotas.
-Each worker starts with a 1 GiB work volume and a separate temporary volume bounded by `MINDROOM_KUBERNETES_WORKER_TMP_SIZE_LIMIT` (default `1Gi`).
-The per-volume maxima are not guaranteed to be usable together: the work volume, temporary volume, writable container layers, and logs share an aggregate `ephemeral-storage` request and limit of `2Gi` by default.
-Setting `MINDROOM_KUBERNETES_WORKER_TMP_SIZE_LIMIT` explicitly sets both the temporary volume maximum and that full shared request and limit.
+Each scratch worker has a 1 GiB memory-backed work volume and a separate memory-backed temporary volume bounded by `MINDROOM_KUBERNETES_WORKER_TMP_SIZE_LIMIT` (default `1Gi`).
+Writes to these tmpfs volumes count against the writing container's memory limit, so a worker can run out of memory before filling either volume.
+Size the worker's memory profile for the command and its files together.
+The pod retains its separate `ephemeral-storage` request and limit of `2Gi` by default, or the explicit `MINDROOM_KUBERNETES_WORKER_TMP_SIZE_LIMIT` if set.
 See [Named workers](https://docs.mindroom.chat/tools/execution-and-coding/#named-workers) and [Dedicated workers](https://docs.mindroom.chat/tools/agent-orchestration/#dedicated-workers) for placement at the call site.
-Scratch includes no files from the primary and can be lost when the pod restarts.
+Scratch includes no files from the primary and its files are lost when the pod is removed.
+Scratch workers expose opaque IDs and status in Kubernetes; use pod status and probes for availability and the authorized response or primary logs for detailed failures.
+The runner sends command output back to the primary, not to container logs.
+These defaults do not hide activity from privileged cluster observers, restrict what programs can transmit, or promise zero retention; they do not change what MindRoom normally stores on the primary or in Matrix.
 
 **Approve once** applies to the exact call shown, but a [timed grant](https://docs.mindroom.chat/tool-approval/#auto-approval-for-a-few-minutes) covers the operation across eligible local and remote calls, not just the placement shown on the card.
 
@@ -31266,6 +31335,13 @@ Reopen ingress only after all Core processes serving the deployment are on the n
 Do not downgrade in place or allow automatic rollback to an older Core against the upgraded transcript database, even with HTTP closed: the older background worker can settle external calls as native calls.
 To roll back, stop all writers and restore the coordinated pre-upgrade backup before starting the older Core.
 
+## Workflow reviewer skips
+
+Once a reviewer skip has been used, keep a skip-capable backend for that storage, even after the run ends.
+Do not downgrade in place or allow automatic rollback to a backend without skip support: ordinary resume can dispatch the same reviewer again, and recovery after interruption can lose a queued amendment.
+If rollback is required, stop all writers and restore the coordinated offline pre-upgrade backup of configuration and persistent storage before starting the older backend.
+Restoring storage does not undo external effects.
+
 ## Room Files, share queue, and standing sharing rules removal
 
 Before upgrading or recovering data, stop all writers and make offline copies of the full `tracking/room_files/` and `sharing/` directories from the storage root, including the index, blobs, and any SQLite companion files.
@@ -33657,13 +33733,15 @@ MindRoom is open source.
 
 The iOS app may request access to:
 
-- **Microphone**: to record voice messages
-- **Camera**: to capture photos/videos for chat attachments
-- **Photo Library**: to select media to send
-- **Photo Library Add Access**: to save media to your device
-- **Local Network**: to connect to a local/self-hosted Matrix homeserver on your network
+- **Microphone**: to record voice messages and speak in calls.
+- **Camera**: to capture photos or videos for chat attachments and share live video in calls on supported clients.
+- **Photo Library**: to select media to send.
+- **Photo Library Add Access**: to save media to your device.
+- **Local Network**: to connect to a local/self-hosted Matrix homeserver on your network.
 
 These permissions are only used to provide the corresponding app features.
+In a supported private agent call, live camera video is sent to OpenAI only after you explicitly confirm in-call sharing.
+See [native viewing in voice calls](https://docs.mindroom.chat/voice-calls/#native-viewing-with-gpt-live-12) for requirements and what happens after you stop sharing.
 
 ## Browser Extension
 

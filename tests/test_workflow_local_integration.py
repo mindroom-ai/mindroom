@@ -39,12 +39,13 @@ from tests.tool_job_helpers import wait_for_status
 from tests.workflow_helpers import WorkflowStack, set_run, workflow_stack
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Callable
     from pathlib import Path
 
     from fastapi import FastAPI
 
     from mindroom.config.database import ResolvedStoreDatabase
+    from mindroom.event_journal.store import EventJournalStore
     from mindroom.script_runs.models import ScriptRunRecord
     from mindroom.script_runs.supervised import ScriptSnapshot
     from mindroom.tool_jobs.runtime import BackgroundJob
@@ -120,9 +121,13 @@ async def local_stack(tmp_path: Path) -> AsyncIterator[LocalWorkflowStack]:
 
 
 @pytest_asyncio.fixture
-async def parity_stack(tmp_path: Path, workflow_database: ResolvedStoreDatabase) -> AsyncIterator[LocalWorkflowStack]:
+async def parity_stack(
+    tmp_path: Path,
+    workflow_database: ResolvedStoreDatabase,
+    request: pytest.FixtureRequest,
+) -> AsyncIterator[LocalWorkflowStack]:
     """Serve the local worker through the exact same gateway on both databases."""
-    async with _serve_stack(tmp_path, workflow_database) as stack:
+    async with _serve_stack(tmp_path, workflow_database, extra_tools=getattr(request, "param", ())) as stack:
         yield stack
 
 
@@ -130,13 +135,17 @@ async def parity_stack(tmp_path: Path, workflow_database: ResolvedStoreDatabase)
 async def _serve_stack(
     tmp_path: Path,
     database: ResolvedStoreDatabase | None = None,
+    *,
+    extra_tools: tuple[str, ...] = (),
+    job_journal: Callable[[], EventJournalStore] | None = None,
 ) -> AsyncIterator[LocalWorkflowStack]:
     with (
         workflow_stack(
             tmp_path,
             stack_type=LocalWorkflowStack,
             database=database,
-            extra_tools=("workflow",),
+            job_journal=job_journal,
+            extra_tools=("workflow", *extra_tools),
             process_env={"MINDROOM_SANDBOX_EXECUTION_MODE": "local"},
         ) as stack,
         bound_worker_launch_config(stack.context.config),
@@ -370,6 +379,10 @@ async def _start_job(stack: LocalWorkflowStack, source: str, **arguments: object
     return handle
 
 
+async def _amend(stack: LocalWorkflowStack, run_id: str, *, source: str, reason: str) -> dict[str, str]:
+    return json.loads(await stack.call("workflow_write", action="amend", run_id=run_id, source=source, reason=reason))
+
+
 async def _ended_job(stack: LocalWorkflowStack, job_id: str) -> BackgroundJob:
     async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
         return (await stack.jobs.wait(job_id, owner=stack.context.execution_identity, depth=0)).job
@@ -557,11 +570,19 @@ async def test_report_during_orderly_drain_survives_restart(  # noqa: PLR0915 - 
         result: object,
         error: str | None,
         continuation: str | None = None,
+        skipped_group: str | None = None,
     ) -> None:
         finishing.set()
         await drain.wait()
         try:
-            await finish(engine, attempt, result=result, error=error, continuation=continuation)
+            await finish(
+                engine,
+                attempt,
+                result=result,
+                error=error,
+                continuation=continuation,
+                skipped_group=skipped_group,
+            )
         except Exception as exc:
             if not reported.done():
                 reported.set_exception(exc)

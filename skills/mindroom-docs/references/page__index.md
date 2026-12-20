@@ -15,7 +15,6 @@ You can run all of it yourself: the chat app, the server, and the AI backend.
 
 [:lucide-rocket: Get started](https://docs.mindroom.chat/getting-started/){ .md-button .md-button--primary }
 [:lucide-play: See it in action](https://docs.mindroom.chat/showcase/){ .md-button }
-[:lucide-cloud: Try hosted MindRoom](https://mindroom.chat/#hosted){ .md-button }
 [:lucide-arrow-right-left: Coming from OpenClaw?](https://docs.mindroom.chat/openclaw/){ .md-button }
 
 </div>

@@ -144,7 +144,9 @@ class _SavedSourceMissingError(WorkflowError):
 
 
 class AgentError(WorkflowError):
-    """kind: failed | cancelled | denied | timeout | schema | refused | interrupted | indeterminate."""
+    """kind: failed | cancelled | skipped | denied | timeout | schema | refused | interrupted | indeterminate."""
+
+    _recorded_skip = False
 
 
 class ToolError(WorkflowError):
@@ -178,6 +180,8 @@ class PartialFailure(WorkflowError):  # noqa: N818 - the name the workflow's aut
     `items` is the original foreach() input list in input order, retaining the original items at failed positions,
     or None for parallel().
     """
+
+    _skipped_group: str | None = None
 
     def __init__(self, results: list[object], errors: dict[int, BaseException], items: list[object] | None) -> None:
         named = [f"[{position}] {_describe(errors[position])}" for position in sorted(errors)[:_MAX_NAMED_FAILURES]]
@@ -305,6 +309,7 @@ class _Gateway:
         self._transport = ScriptGatewayTransport(timeout_seconds=_HTTP_TIMEOUT_SECONDS)
         self._prefix = f"workflow/{urllib.parse.quote(self._transport.run_id, safe='')}"
         self._retry_lock = threading.Lock()
+        self.supports_skip_cut = False
         self._stopped = threading.Event()
         self._exit_code: int | None = None
         # A successful reply in one lane needn't end another lane's failure streak.
@@ -316,11 +321,11 @@ class _Gateway:
         route: str,
         body: dict[str, object] | None = None,
         *,
-        state: str | None = None,
+        headers: dict[str, str] | None = None,
         wait: int | None = None,
         initial_handshake: bool = False,
     ) -> object:
-        headers = {} if state is None else {"X-Workflow-State": state}
+        headers = {} if headers is None else headers
         continuation = _local.continuation
         faults = 0
         diagnosis: str | None = None
@@ -429,7 +434,10 @@ class _Gateway:
         raise _GatewayExit(self._exit_code)
 
     def run_info(self, *, fresh_attempt: bool = False) -> dict[str, object]:
-        return cast("dict[str, object]", self._request("GET", "run", initial_handshake=fresh_attempt))
+        response = self._request("GET", "run", headers={"X-Workflow-Skip-Cut": "true"}, initial_handshake=fresh_attempt)
+        info = cast("dict[str, object]", response)
+        self.supports_skip_cut = info.get("skip_cut") is True
+        return info
 
     def source(self, name: str, *, key: str) -> bytes:
         route = f"sources/{urllib.parse.quote(name, safe='')}?{urllib.parse.urlencode({'key': key})}"
@@ -452,7 +460,8 @@ class _Gateway:
     def poll(self, node_id: str, *, state: str | None = None) -> dict[str, object]:
         """Return the node's receipt, held by the gateway until the node changes or the wait is over."""
         route = f"nodes/{urllib.parse.quote(node_id, safe='')}"
-        return cast("dict[str, object]", self._request("GET", route, state=state, wait=_NODE_WAIT_SECONDS))
+        headers = None if state is None else {"X-Workflow-State": state}
+        return cast("dict[str, object]", self._request("GET", route, headers=headers, wait=_NODE_WAIT_SECONDS))
 
     def result(self, node_id: str) -> object:
         return self._request("GET", f"results/{urllib.parse.quote(node_id, safe='')}")
@@ -463,8 +472,11 @@ class _Gateway:
     def status(self, text: str | None) -> None:
         self._request("POST", "status", {"text": text})
 
-    def finish(self, *, result: object = None, error: str | None = None) -> None:
-        self._request("POST", "finish", {"result": result} if error is None else {"error": error})
+    def finish(self, *, result: object = None, error: str | None = None, skipped_group: str | None = None) -> None:
+        body: dict[str, object] = {"result": result} if error is None else {"error": error}
+        if skipped_group is not None:
+            body["skipped_group"] = skipped_group
+        self._request("POST", "finish", body)
 
 
 def _refusal(exc: GatewayHTTPError, *, route: str) -> BaseException:
@@ -544,11 +556,14 @@ def _failure(receipt: dict[str, object], error_type: type[WorkflowError]) -> Wor
     details = cast("dict[str, object]", receipt.get("error") or {})
     message = str(details.get("message") or f"The call ended {receipt['state']}.")
     raw_cause = details.get("cause")
-    return error_type(
+    error = error_type(
         message,
         kind=str(details.get("kind") or receipt["state"]),
         cause=raw_cause if isinstance(raw_cause, str) and raw_cause else None,
     )
+    if isinstance(error, AgentError) and error.kind == "skipped":
+        error._recorded_skip = True
+    return error
 
 
 def _check_options(function: str, given: Iterable[str], allowed: frozenset[str]) -> None:
@@ -987,8 +1002,17 @@ def _fan_out(
     if lanes.stopped:
         raise lanes.stopped[0]
     if lanes.errors:
-        raise PartialFailure(lanes.results, lanes.errors, items)
+        failure = PartialFailure(lanes.results, lanes.errors, items)
+        if all(_recorded_skip(error) for error in lanes.errors.values()):
+            failure._skipped_group = key
+        raise failure
     return lanes.results
+
+
+def _recorded_skip(error: BaseException) -> bool:
+    return (isinstance(error, AgentError) and error._recorded_skip) or (
+        isinstance(error, PartialFailure) and error._skipped_group is not None
+    )
 
 
 @dataclass(slots=True)
@@ -1495,8 +1519,12 @@ def _execute_main(gateway: _Gateway, read_source: Callable[[], bytes], script: _
         if not isinstance(error, Exception) or script.successor is not None:
             raise
         text = traceback.format_exc()
-        sys.stderr.write(text)
-        gateway.finish(error=text.encode()[-_ERROR_BYTES:].decode(errors="ignore"))
+        group = error._skipped_group if isinstance(error, PartialFailure) and gateway.supports_skip_cut else None
+        if group is None:
+            sys.stderr.write(text)
+        gateway.finish(error=text.encode()[-_ERROR_BYTES:].decode(errors="ignore"), skipped_group=group)
+        if group is not None:
+            sys.stderr.write(text)
         raise SystemExit(1) from None
     finally:
         _local.continuation = previous

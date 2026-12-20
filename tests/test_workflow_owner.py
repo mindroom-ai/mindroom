@@ -64,7 +64,7 @@ if TYPE_CHECKING:
     from mindroom.workflow_runs.engine import ResumeAccess
     from mindroom.workflow_runs.models import WorkflowRun
     from mindroom.workflow_runs.replay import Outcome
-    from mindroom.workflow_runs.store import WorkflowConnection
+    from mindroom.workflow_runs.store import WorkflowConnection, WorkflowRow
 
 SCRIPT = "def main(args):\n    return 'counted'\n"
 _A = tool_args("counter", "append", line="a")
@@ -559,7 +559,11 @@ async def test_live_controls_do_not_borrow_the_owners_grants(stack: WorkflowStac
         replace(ctx, target=replace(ctx.target, session_id=DETACHED_SESSION_ID)),
         replace(ctx, target=replace(ctx.target, session_id="different-session")),
     ]
-    for action, arguments in [("amend", {"source": SCRIPT, "reason": "edit"}), ("steer", {"message": "instruction"})]:
+    for action, arguments in [
+        ("amend", {"source": SCRIPT, "reason": "edit"}),
+        ("steer", {"message": "instruction"}),
+        ("skip", {"node_id": "n10", "reason": "review"}),
+    ]:
         for other in other_contexts:
             with pytest.raises(CallFailed, match=r"same conversation|No workflow run"):
                 await stack.call("workflow_write", action=action, run_id=stack.run_id, context=other, **arguments)
@@ -1004,7 +1008,11 @@ async def _live_membership(
         tool_runtime_support=SimpleNamespace(context_for_identity=resolve),
     )
     resolver = _LiveScriptRuntimeResolver(context.runtime_paths, lambda _name: bot, lambda _run: None)  # type: ignore[arg-type]
-    script_runtime = SimpleNamespace(resolver=resolver, config_provider=lambda: config)
+    script_runtime = SimpleNamespace(
+        resolver=resolver,
+        config_provider=lambda: config,
+        workflow_control_changed=asyncio.Event(),
+    )
     lifecycle = WorkflowRuntimeLifecycle(engine=stack.engine, script_runtime=script_runtime)  # type: ignore[arg-type]
     await lifecycle.start()
     assert lifecycle._access(_run(stack)) is context
@@ -1317,10 +1325,16 @@ async def test_offer_retry_rechecks_shutdown_before_sealing_cut(
     offer = store_module._offer_cut
     calls = 0
 
-    def roll_back(*args: Any) -> tuple[str, list[WorkflowNode]] | None:  # noqa: ANN401 - store callback arguments
+    def roll_back(
+        connection: WorkflowConnection,
+        run: WorkflowRun,
+        pending: WorkflowRow,
+        *,
+        skipped_group: str | None,
+    ) -> tuple[str, list[WorkflowNode]] | None:
         nonlocal calls
         calls += 1
-        result = offer(*args)
+        result = offer(connection, run, pending, skipped_group=skipped_group)
         if calls == 1:
             raise SerializationFailure
         return result

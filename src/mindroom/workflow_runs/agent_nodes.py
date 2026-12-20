@@ -89,13 +89,14 @@ from mindroom.workflow_runs.replay import (
     RUN_ENDED,
     TIMED_PREFIX,
     Outcome,
+    fanout_branch,
     indeterminate,
     is_direct_agent,
     may_have_written,
     receipt,
     unless_proven,
 )
-from mindroom.workflow_runs.store import SupersededAttemptError
+from mindroom.workflow_runs.store import SupersededAttemptError, WorkflowRunStoreError
 from mindroom.workflow_runs.structured import (
     SCHEMA_TURNS,
     SchemaError,
@@ -126,6 +127,7 @@ __all__ = [
     "AgentNodeError",
     "AgentRuntime",
     "BudgetCheckpoint",
+    "accepted_skip",
     "await_child",
     "delegated_request",
     "dispatch_agent",
@@ -137,6 +139,7 @@ __all__ = [
     "node_work_left",
     "schema_failure",
     "settle_agent",
+    "skip_agent",
     "unreadable_turn_usage",
     "wait_for_agent",
     "works",
@@ -184,6 +187,11 @@ _CORRECTING = "The agent of this call is correcting its answer. Try again in a m
 _EARLIER_TURN = "cut:"
 _TIMED_OUT = "The agent did not finish in time and was stopped."
 _WORKFLOW_TIMED_OUT_KEY = "workflow_timed_out"
+_WORKFLOW_SKIP_KEY = "workflow_skip"
+_SKIP_LINKS = ("workflow_skip_id", "workflow_skip_attempt")
+_SKIP_TARGET = "Skip needs a running standalone agent call inside parallel() or foreach()."
+_SKIPPED = "The owner skipped this review."
+_UNCERTAIN_SKIP = "The owner requested a skip, but the review may have run tools or its effects could not be verified."
 
 # Ledger entries one agent turn adds: (ledger_key, attempt, usage_payload).
 type _TurnUsage = list[tuple[int | str, int, dict[str, object]]]
@@ -743,6 +751,7 @@ async def launch_child(
             "agent": target.agent_name,
             "model": child.model_name,
             **({"turn": turn, "made": made} if turn > 1 else {}),
+            **{key: node.links[key] for key in _SKIP_LINKS if correction is not None and key in node.links},
         }
         node = replace(node, state=WorkflowNodeState.RUNNING, handle=handle, links=links)
         if (saved := await asyncio.to_thread(store.save_dispatched, node, epoch)) is None or (
@@ -778,6 +787,66 @@ async def launch_child(
             links=session_links,
         )
     return node
+
+
+async def skip_agent(
+    engine: WorkflowEngine,
+    run: WorkflowRun,
+    node_id: str,
+    *,
+    op_id: str,
+    reason: str,
+    epoch: int,
+) -> None:
+    """Target one exact job under the run condition, letting the job owner arbitrate competing outcomes."""
+    node = await run_blocking_until_complete(engine.store.node_by_id, run.run_id, node_id)
+    runtime = engine.agents()
+    if (
+        node is None
+        or node.stale
+        or node.attempt != run.attempt
+        or node.handle is None
+        or node.handle.kind != "job"
+        or not node.handle.dispatched
+        or not is_direct_agent(node)
+        or node.handle.ref != _turn_job_id(run, node.key, node.generation, 1)
+        or runtime is None
+        or runtime.jobs.retained_job(node.handle.ref) is None
+    ):
+        raise WorkflowRunStoreError(_SKIP_TARGET)
+    if await run_blocking_until_complete(fanout_branch, node, engine.store.get_node) is None:
+        raise WorkflowRunStoreError(_SKIP_TARGET)
+    refusal = engine.live_control_refusal(run)
+
+    async def admit(job: BackgroundJob) -> None:
+        saved = job.adapter.get(_WORKFLOW_SKIP_KEY)
+        if isinstance(saved, dict) and saved.get("id") == op_id:
+            return  # The same delivery never retargets a later job or changes the saved reason.
+        if (
+            not await run_blocking_until_complete(engine.attempt_is_live, run)
+            or run.epoch != epoch
+            or run.finished_at is not None
+            or engine.is_stopping(run.run_id, epoch=run.epoch)
+        ):
+            msg = "This workflow is no longer accepting live controls."
+            raise WorkflowRunStoreError(msg)
+        if detail := refusal():
+            raise WorkflowRunStoreError(detail)
+        if node.state is not WorkflowNodeState.RUNNING or job.status != "running":
+            raise WorkflowRunStoreError(_SKIP_TARGET)
+        launch = engine.launch_for(run)
+        if launch is None or not launch.supports_skip_cut:
+            msg = "This workflow's worker SDK does not support skipping a running reviewer."
+            raise WorkflowRunStoreError(msg)
+
+    owner = parse_tool_execution_identity_payload(run.execution_identity)
+    await runtime.jobs.cancel(
+        node.handle.ref,
+        owner=owner,
+        depth=run.depth,
+        before_cancel=admit,
+        adapter_patch={_WORKFLOW_SKIP_KEY: {"id": op_id, "reason": reason, "attempt": run.attempt}},
+    )
 
 
 async def await_child(
@@ -1001,7 +1070,7 @@ async def _job_outcome(  # noqa: C901 - one settlement across current and cut-sh
     final_attempt = _final_attempt(job, reading, node)
     tool_evidence: ChildToolEvidence = {}
     vetoed = job.adapter.get(DELEGATION_VETOED_KEY) is True
-    records = [
+    records: list[Decoded[RunRecord | None]] = [
         Decoded(None)
         if turn is child and vetoed
         else await read_child_evidence(
@@ -1073,6 +1142,7 @@ async def _job_outcome(  # noqa: C901 - one settlement across current and cut-sh
     )
     result = await _job_result(job, runtime.jobs)
     outcome = _read_child_end(job, node, child, record, tool_evidence, unread=unread, result=result)
+    outcome = _skip_outcome(job, outcome, turns, records)
     if child.budget_stopped:
         outcome = replace(
             outcome,
@@ -1084,11 +1154,48 @@ async def _job_outcome(  # noqa: C901 - one settlement across current and cut-sh
         outcome,
         unstarted=outcome.kind == "interrupted"
         and not any(tool_evidence.values())
-        and all(
-            entry.complete and entry.value is not None and not (entry.value.metadata or {}).get(WORKFLOW_PEER_ACK_SEQS)
-            for entry in records
-        ),
+        and _complete_without_peer_acks(records),
     ), _SettledUsage(usage, receipts)
+
+
+def _complete_without_peer_acks(records: Sequence[Decoded[RunRecord | None]]) -> bool:
+    return all(
+        entry.complete and entry.value is not None and not (entry.value.metadata or {}).get(WORKFLOW_PEER_ACK_SEQS)
+        for entry in records
+    )
+
+
+def _skip_outcome(
+    job: BackgroundJob,
+    outcome: _ChildOutcome,
+    turns: Sequence[DelegationChild],
+    records: Sequence[Decoded[RunRecord | None]],
+) -> _ChildOutcome:
+    """Classify only the outcome of the job whose cancellation won the owner's request."""
+    if job.adapter.get(_WORKFLOW_SKIP_KEY) is None or outcome.kind not in {"cancelled", "failed"}:
+        return outcome
+    child, record = turns[-1], records[-1].value
+    if (
+        child.budget_stopped
+        or job.adapter.get(DELEGATION_VETOED_KEY) is True
+        or outcome.stop_reason not in (None, "cancelled")
+        or (record is not None and reload_stopped_child_result(child, record))
+    ):
+        return outcome
+    # _read_child_end already ruled out started writes, including tool evidence from predecessors.
+    # The job retains all of its continued turns; a predecessor not covered by those checkpoints is unknown.
+    observed = {entry.value.run_id for entry in records if entry.value is not None}
+    clean = (
+        _never_started_without_record(turns, child, job, final=True)
+        if record is None
+        else _complete_without_peer_acks(records)
+        and all(predecessor_run_ids(entry.value.metadata) <= observed for entry in records if entry.value is not None)
+    )
+    if not clean:
+        return _ChildOutcome("indeterminate", _with_partial(_UNCERTAIN_SKIP, outcome.text))
+    if outcome.kind == "cancelled":
+        return _ChildOutcome("skipped", _SKIPPED)
+    return outcome
 
 
 def _read_child_end(
@@ -1342,7 +1449,7 @@ def _turn_outcome(
             budget_stopped=outcome.budget_stopped,
             partial_diagnostic=text if kind == "output_limit" else None,
         )
-    if kind == "indeterminate" or node.links.get("made"):
+    if kind == "indeterminate" or node.links.get("made") or (kind == "skipped" and made):
         if kind == "interrupted":
             # Only the correction turn didn't start a tool call; the earlier turn may already have written.
             return indeterminate(node)
@@ -1496,6 +1603,49 @@ async def _post_settled_usage(
             checkpoint.restore(binding.budget, binding.parent_child_id, binding.scope_key)
 
 
+async def accepted_skip(
+    engine: WorkflowEngine,
+    node: WorkflowNode,
+    *,
+    run: WorkflowRun | None = None,
+) -> tuple[str, int] | None:
+    """Find accepted skip metadata without reading or claiming the job's outcome."""
+    if node.kind != "agent" or node.handle is None or node.handle.kind != "job":
+        return None
+    op_key, attempt_key = _SKIP_LINKS
+    if (op_id := node.links.get(op_key)) is not None:
+        return op_id, int(node.links[attempt_key])
+    if int(node.links.get("turn", 1)) != 1:
+        return None
+    runtime, job_id = engine.agents(), node.handle.ref
+    job = runtime.jobs.retained_job(job_id) if runtime is not None else None
+    if job is not None:
+        saved = job.adapter.get(_WORKFLOW_SKIP_KEY)
+    elif (
+        run is not None
+        and run.run_id == node.run_id
+        and node.handle.dispatched
+        and (load_field := engine.load_job_adapter_field) is not None
+        and job_id == _turn_job_id(run, node.key, node.generation, 1)
+    ):
+        saved = await load_field(job_id, _WORKFLOW_SKIP_KEY)
+    else:
+        return None
+    if isinstance(saved, dict) and isinstance(op_id := saved.get("id"), str):
+        attempt = saved.get("attempt", node.attempt if job is not None else None)
+        if type(attempt) is int:
+            return op_id, attempt
+    return None
+
+
+def _carry_skip(node: WorkflowNode, skip: tuple[str, int] | None) -> WorkflowNode:
+    if skip is None:
+        return node
+    op_id, attempt = skip
+    marker = dict(zip(_SKIP_LINKS, (op_id, str(attempt)), strict=True))
+    return replace(node, links=node.links | marker)
+
+
 async def _settle_turn(
     engine: WorkflowEngine,
     run: WorkflowRun,
@@ -1525,8 +1675,7 @@ async def _settle_turn(
     made = bool(node.links.get("made")) or any(
         used.get("mutating_tool_calls") or used.get("mutation_unknown") for _, _, used in usage.entries
     )
-    further = None
-    settled = False
+    further, settled = None, False
     try:
         with suppress(SupersededAttemptError):
             await _post_settled_usage(engine.store, runtime.jobs, run, node, usage, epoch=epoch)
@@ -1545,7 +1694,7 @@ async def _settle_turn(
                 corrected = await _correct(
                     engine,
                     run,
-                    node,
+                    _carry_skip(node, await accepted_skip(engine, node)),
                     epoch,
                     outcome,
                     turn=turn + 1,
@@ -1578,6 +1727,7 @@ async def _settle_turn(
                 settled = await engine.settle_node(
                     node,
                     epoch,
+                    run=run,
                     state=state,
                     result=result,
                     error=error,

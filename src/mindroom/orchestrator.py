@@ -622,7 +622,11 @@ class _MultiAgentOrchestrator:
                 broker=self._script_runtime.broker,
             ),
         )
-        self._workflow_runtime = build_workflow_runtime(self._script_runtime, reply_open=self._reply_delivery_open)
+        self._workflow_runtime = build_workflow_runtime(
+            self._script_runtime,
+            journal_provider=self.event_journal_store,
+            reply_open=self._reply_delivery_open,
+        )
         self._rooms = RoomSetup(
             runtime_paths=self.runtime_paths,
             config_provider=lambda: self.config,
@@ -1417,6 +1421,7 @@ class _MultiAgentOrchestrator:
             for observer in self.agent_bots.values():
                 observer.personal_room_target_ready()
         self.turn_recovery.schedule()
+        self._workflow_runtime.wake_control_feedback()
 
     def _personal_room_root_space_ready(self) -> None:
         if self._stopping:
@@ -1431,6 +1436,7 @@ class _MultiAgentOrchestrator:
         outcome = await self.agent_reply_memberships.refresh(config, self.runtime_paths, observers)
         if outcome != "voided":
             self.turn_recovery.schedule()
+            self._workflow_runtime.wake_control_feedback()
         await self.agent_reply_membership_sync.apply_grant_change(refresh_outcome=outcome)
         return outcome
 

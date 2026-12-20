@@ -41,7 +41,7 @@ from mindroom.tool_system.agent_tools import room_turn_offers
 from mindroom.tool_system.runtime_context import with_derived_turn_restrictions
 from mindroom.tool_system.worker_routing import durable_conversation_scope
 from mindroom.workflow_runs import interactions, nodes
-from mindroom.workflow_runs.agent_nodes import AgentRuntime, node_prompt, node_work_left, works
+from mindroom.workflow_runs.agent_nodes import AgentRuntime, accepted_skip, node_prompt, node_work_left, works
 from mindroom.workflow_runs.budget_recovery import BudgetRecovery
 from mindroom.workflow_runs.limits import (
     WorkflowLimits,
@@ -148,6 +148,14 @@ class _Places:
 
 
 @dataclass(slots=True)
+class _LaunchedAttempt:
+    """One live script's epoch and capabilities attested in its startup handshake."""
+
+    epoch: int
+    supports_skip_cut: bool = False
+
+
+@dataclass(slots=True)
 class _RunState:
     """All live in-process coordination state for one active workflow run."""
 
@@ -217,12 +225,14 @@ class WorkflowEngine:
         clock: Callable[[], float] = time.monotonic,
         *,
         runtime_paths: RuntimePaths,
+        load_job_adapter_field: Callable[[str, str], Awaitable[object]] | None = None,
     ) -> None:
         self.store = store
         self.scripts = scripts
         self.broker = broker
         self.clock = clock
         self.runtime_paths = runtime_paths
+        self.load_job_adapter_field = load_job_adapter_field
         # What agent turns run on, None while there is no job runtime; set by the runtime that knows it.
         self.agents: Callable[[], AgentRuntime | None] = lambda: None
         # What the saved owner of a run may start an attempt with now; set by the runtime that knows the live bots.
@@ -236,7 +246,7 @@ class WorkflowEngine:
         self.served_by: Callable[[WorkflowRun], str | None] = lambda run: run.agent_name
         # The attempts this engine started, each with the epoch its run got when it began: all it may ever write
         # with. No other attempt is served: one an earlier primary left is a leftover process.
-        self.launched: dict[str, int] = {}
+        self.launched: dict[str, _LaunchedAttempt] = {}
         self.validations: dict[str, Validation] = {}
         self.replays: dict[str, Prefix] = {}
         self.closed = False
@@ -833,10 +843,15 @@ class WorkflowEngine:
                     return True
         return False
 
+    def launch_for(self, run: WorkflowRun) -> _LaunchedAttempt | None:
+        """Return the matching launch of this exact run epoch, if still owned here."""
+        launch = self.launched.get(run.script_run_id or "")
+        return launch if launch is not None and launch.epoch == run.epoch else None
+
     def attempt_is_live(self, run: WorkflowRun) -> bool:
         """An attempt is live only while this engine owns it and its script still accepts calls."""
         script_run_id = run.script_run_id
-        if run.state not in SERVED_RUN_STATES or script_run_id is None or self.launched.get(script_run_id) != run.epoch:
+        if run.state not in SERVED_RUN_STATES or script_run_id is None or self.launch_for(run) is None:
             return False
         with suppress(ScriptRunNotFoundError):
             return self.scripts.store.get_run(script_run_id).accepts_calls
@@ -862,8 +877,18 @@ class WorkflowEngine:
         owner = node if "attempt" in changes and changes["attempt"] != node.attempt else None
         return await self._fenced(self.store.update_node, node, epoch, ignore, display_owner=owner, **changes)
 
-    async def settle_node(self, node: WorkflowNode, epoch: int, *, ignore: bool = False, **changes: object) -> bool:
-        """Apply a fenced `settle_node` off the event loop."""
+    async def settle_node(
+        self,
+        node: WorkflowNode,
+        epoch: int,
+        *,
+        run: WorkflowRun | None = None,
+        ignore: bool = False,
+        **changes: object,
+    ) -> bool:
+        """Apply a fenced settlement, including an accepted skip even when Stop cannot read the result."""
+        if (skip := await accepted_skip(self, node, run=run)) is not None:
+            changes["skip"] = skip
         return await self._fenced(self.store.settle_node, node, epoch, ignore, **changes)
 
     async def refuse_dispatch(
@@ -1131,7 +1156,7 @@ class WorkflowEngine:
                 state.charged_at = None
                 self._gc(run.run_id)
         else:
-            self.launched[attempt.run_id] = launched.epoch
+            self.launched[attempt.run_id] = _LaunchedAttempt(launched.epoch)
             self.spawn(run.run_id, self.watch_time(run.run_id, launched.epoch, hours))
         return launched
 

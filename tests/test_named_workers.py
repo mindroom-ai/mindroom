@@ -41,11 +41,13 @@ from mindroom.tool_system.toolkits import adapt_toolkit, toolkit_function
 from mindroom.tool_system.worker_proxy_client import execute_worker_proxy_request
 from mindroom.tool_system.worker_routing import (
     ToolExecutionIdentity,
+    named_worker_key,
     pinned_worker_kind,
     pinned_worker_state_scope_key,
     resolve_worker_target,
 )
 from mindroom.workers import named as named_module
+from mindroom.workers.backend import WorkerBackendDefaults
 from mindroom.workers.backends import kubernetes as kubernetes_backend_module
 from mindroom.workers.models import WorkerHandle, WorkerSandboxConfig, WorkerSpec
 from mindroom.workers.named import (
@@ -63,7 +65,7 @@ from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import persist_entity_accounts
 from tests.runtime_fixture_helpers import make_conversation_reader_mock, make_relation_lookup
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
-from tests.test_kubernetes_worker_backend import _FakeAppsApi, _named_backend
+from tests.test_kubernetes_worker_backend import _FakeAppsApi, _named_backend, _wire_fake_apis
 from tests.test_response_turn import _collect_turn, _ctx
 from tests.test_sandbox_proxy import (
     _offered_entrypoint,
@@ -90,7 +92,7 @@ _ALICE = "v1:default:user_agent:@alice:example.org:code"
 _BOB = "v1:default:user_agent:@bob:example.org:code"
 
 
-class _FakeBackend:
+class _FakeBackend(WorkerBackendDefaults):
     """A backend that runs named workers in memory, recording what it starts and removes."""
 
     backend_name = "kubernetes"
@@ -141,6 +143,7 @@ class _FakeBackend:
                     # the backend runs it as.
                     startup_count=1,
                     incarnation=f"uid-{len(self.specs)}",
+                    runner_worker_key=f"opaque-runner-{len(self.specs)}",
                 )
                 self.workers[spec.worker_key] = existing
             return existing
@@ -1770,21 +1773,33 @@ async def test_a_named_worker_counts_against_the_limit_until_it_is_removed(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("scratch", [False, True], ids=["workspace", "scratch"])
 async def test_named_workers_a_restart_left_behind_count_until_the_first_maintenance_pass_removes_them(
     runtime_paths: RuntimePaths,
+    scratch_paths: RuntimePaths,
     tmp_path: Path,
+    scratch: bool,
 ) -> None:
     """No reply can reach a named worker an earlier process started, so the first pass removes it, whatever its age."""
     config = Config(agents={"code": AgentConfig(display_name="Code", named_workers=1, worker_scope="user_agent")})
     before_restart, apps_api, core_api = _named_backend(tmp_path)
+    if scratch:
+        runtime_paths = scratch_paths
+        config.defaults.allow_shell_without_worker = True
+        config.agents["code"].worker_tools = []
+        before_restart.config = before_restart._resources.config = replace(
+            before_restart.config,
+            scratch_url_template="https://workers.example.org/{worker}",
+        )
     async with execution_resources(response=True):
         left_behind = _run(before_restart, _call(runtime_paths, "a", config=config))
     # Long unused, as after a primary that was down for a while.
     _annotate(apps_api, left_behind, last_used_at="0.0")
     left_behind_root = before_restart.storage_root / before_restart._state_subpath(left_behind.worker_key)
-    assert left_behind_root.is_dir()
+    assert left_behind_root.is_dir() is not scratch
 
     restarted, _apps_api, _core_api = _named_backend(tmp_path, process_started_at=time.time())
+    restarted.config = restarted._resources.config = before_restart.config
     restarted._resources.apps_api, restarted._resources.core_api = apps_api, core_api
     async with execution_resources(response=True):
         with pytest.raises(NamedWorkerError, match="already has 1 of the 1 named workers"):
@@ -2256,6 +2271,59 @@ def scratch_paths(runtime_paths: RuntimePaths) -> RuntimePaths:
     )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("legacy", [False, True], ids=["rotated-token", "same-token-upgrade"])
+async def test_named_scratch_reclaims_its_quota_after_upgrade_or_rotation(
+    scratch_paths: RuntimePaths,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    legacy: bool,
+) -> None:
+    """A new reply can start at full quota after restart, but only once the stale pod's slot is free."""
+    before, apps, core = _named_backend(tmp_path)
+    backend_config = replace(
+        before.config,
+        scratch_url_template="https://workers.example.org/{worker}",
+        named_workers_max=1,
+    )
+    before.config = before._resources.config = backend_config
+    before.named_workers_max = backend_config.named_workers_max
+    with monkeypatch.context() as patch:
+        if legacy:
+            patch.setattr(before, "_backend_key", lambda key: key)
+        old = before.ensure_worker(WorkerSpec(named_worker_key(_ALICE, "a" * 32), sandbox=WorkerSandboxConfig()))
+    before.shutdown()
+    after, _, _ = _named_backend(tmp_path)
+    after.config = after._resources.config = backend_config
+    after.named_workers_max = backend_config.named_workers_max
+    if not legacy:
+        after.auth_token = after._resources.auth_token = "rotated-test-token"  # noqa: S105
+    _wire_fake_apis(after, apps, core)
+    monkeypatch.setattr(
+        named_module,
+        "lease_configured_primary_worker_manager",
+        lambda _paths: _static_worker_manager_lease(after),
+    )
+    create = apps.create_namespaced_deployment
+
+    def create_in_single_pod_namespace(namespace: str, body: dict[str, Any]) -> object:
+        assert not apps.deployments, "The old pod must be gone before provisioning its replacement."
+        return create(namespace, body)
+
+    monkeypatch.setattr(apps, "create_namespaced_deployment", create_in_single_pod_namespace)
+    config = _CONFIG.model_copy(deep=True)
+    config.agents["code"].worker_tools = []
+    async with execution_resources(response=True):
+        current = _run(after, _call(scratch_paths, "build", config=config))
+        assert current.status == "ready"
+        assert current.auth_token != old.auth_token
+        assert set(apps.deployments) == set(core.services) == set(core.secrets) == {current.worker_id}
+        assert apps.deleted_bodies == [{"propagationPolicy": "Foreground", "preconditions": {"uid": old.incarnation}}]
+        with pytest.raises(NamedWorkerError, match="deployment already has its limit of 1 named workers"):
+            _run(after, _call(scratch_paths, "other", config=config))
+    assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS)
+
+
 def _scratch_shell(paths: RuntimePaths, *, named_workers: int = 2) -> tuple[Toolkit, Config]:
     config = _CONFIG.model_copy(deep=True)
     config.agents["code"].worker_tools = []
@@ -2311,7 +2379,7 @@ async def test_off_cluster_scratch_shell_is_local_unless_named(
             ):
                 assert await run(args="printf local", **flags) == "local"
             first = await run(args="echo abc > mark", worker="build", resource_profile="large")
-            again = await run(args="cat mark", worker="build")
+            again = await run("cat mark", None, None, "build")
             assert first == "[worker: build, started]\n"
             assert again == "[worker: build]\nabc"
             child = get_tool_by_name(
@@ -2358,6 +2426,11 @@ async def test_off_cluster_scratch_shell_is_local_unless_named(
     assert posts[0][0] == posts[1][0] != posts[2][0]
     assert all(request["sandbox"] and not request["execution_env"] for _, request in posts)
     assert "/local-only/bin" not in repr(posts)
+    assert posts[0][1]["kwargs"]["worker"] == posts[1][1]["args"][3] == "scratch"
+    for _, request in posts:
+        assert str(request["worker_key"]).startswith("opaque-runner-")
+        assert request["execution_identity"] is request["routing_agent_name"] is request["config_snapshot"] is None
+        assert request["private_agent_names"] == []
     first_spec, reused, child_spec = backend.specs
     assert first_spec == reused
     assert pinned_worker_kind(child_spec.worker_key) == "subagent"
@@ -2399,7 +2472,7 @@ async def test_off_cluster_scratch_model_calls_keep_literal_worker_names(
     monkeypatch: pytest.MonkeyPatch,
     worker: str,
 ) -> None:
-    """Provider strings that resemble JSON null must still reach the worker, not the primary shell."""
+    """Provider strings that resemble JSON null still select a named worker, not the primary shell."""
     shell, config = _scratch_shell(scratch_paths)
     actor = job_actor(*toolkit_job_tools(shell, authored_name="shell").values(), name="code")
     posts = _route_through(monkeypatch, backend)
@@ -2424,7 +2497,7 @@ async def test_off_cluster_scratch_model_calls_keep_literal_worker_names(
     assert not local.is_error
     assert local.result == "local"
     [(_, request)] = posts
-    assert request["kwargs"]["worker"] == worker
+    assert request["kwargs"]["worker"] == "scratch"
 
 
 @pytest.mark.asyncio

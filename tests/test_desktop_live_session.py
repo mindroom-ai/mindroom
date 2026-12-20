@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import asdict
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, Mock
@@ -84,7 +84,11 @@ class _Link:
         self.agent = LiveDesktop(client, self.media, self.pairing, lambda: True)
         self.messages: list[str] = []
         self.parameters = {
-            **asdict(self.share),
+            "room_id": self.share.room_id,
+            "user_id": self.share.user_id,
+            "device_id": self.share.device_id,
+            "share_id": self.share.share_id,
+            "track_sid": self.share.track_sid,
             "agent_user_id": _PIN.user_id,
             "agent_device_id": _PIN.device_id,
             "source": _SOURCE,
@@ -167,6 +171,15 @@ async def test_paired_encrypted_window_and_barge_in(link: _Link, monkeypatch: py
     assert await link.agent.observe()
     assert link.olm.await_count == 2
     assert not link.host.bridge._journal.has_pending_responses()
+
+
+async def test_desktop_offer_rejects_a_camera_publication(link: _Link) -> None:
+    """A valid window offer cannot borrow a camera publication with the same identity and SID."""
+    link.media.current_screen_share.return_value = replace(link.share, source="camera")
+    await link.agent.offer(_event(_MAC, link.helper._offer))
+    assert link.agent.closed
+    link.media.bind_desktop.assert_not_called()
+    link.olm.assert_not_awaited()
 
 
 def _watch_observation_arrival(link: _Link, monkeypatch: pytest.MonkeyPatch) -> asyncio.Future[object]:

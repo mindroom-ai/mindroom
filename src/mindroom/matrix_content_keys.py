@@ -24,6 +24,7 @@ __all__ = [
     "NON_TURN_META_NOTICE_CONTENT_KEYS",
     "REACTIVE_TRIGGER_ID_KEY",
     "REASONING_CONTENT_KEY",
+    "REPLY_ID_CONTENT_KEY",
     "RESOLVED_IN_TURN_KEY",
     "ROOM_THREAD_MODE_EVENT_TYPE",
     "ROUTE_DISPOSITION_KEY",
@@ -189,6 +190,8 @@ COMPACTION_NOTICE_CONTENT_KEY = "io.mindroom.compaction"
 COMPACTIONS_CONTENT_KEY = "io.mindroom.compactions"
 SKILL_REVIEW_NOTICE_CONTENT_KEY = "io.mindroom.skill_review"
 TODO_POKE_CONTENT_KEY = "io.mindroom.todo_poke"
+# Opaque correlation for an original primary reply, not an authorization token.
+REPLY_ID_CONTENT_KEY = "io.mindroom.reply_id"
 UI_ACTION_CONTENT_KEY = "io.mindroom.ui_action"
 MEMBER_NOTIFICATION_CONTENT_KEY = "io.mindroom.member_notification"
 # MindRoom runtime meta notices that are never conversation turns (excludes thread summaries).

@@ -34,6 +34,7 @@ from mindroom.workflow_runs.models import (
     SERVED_RUN_STATES,
     TERMINAL_RUN_STATES,
     Amendment,
+    ControlDecision,
     DispatchHandle,
     NodeProtection,
     WorkflowNode,
@@ -45,11 +46,13 @@ from mindroom.workflow_runs.models import (
 )
 from mindroom.workflow_runs.postgres_backend import (
     AMENDMENT_SCHEMA,
+    CONTROL_FEEDBACK_SCHEMA,
     PostgresBackend,
     PostgresConnection,
     PostgresSchemaError,
 )
 from mindroom.workflow_runs.replay import (
+    DIRTY_AGENT_PREFIX,
     DIRTY_DIGEST,
     has_amendment_proof,
     mandatory_history,
@@ -256,6 +259,7 @@ class WorkflowRunStore:
         self._is_postgres = postgres is not None
         # Told the run of each write that changed what the run shows, after the write is saved, on the writer's thread.
         self.on_change: Callable[[str], None] | None = None
+        self.on_control_decision: Callable[[], None] | None = None
         self._settlement_lock = Lock()
         self._settlement_listeners: dict[str, _SettlementListener] = {}
         # On the writer's thread, just before committing a new reservation or change of owner.
@@ -487,7 +491,14 @@ class WorkflowRunStore:
             updated = _write_run(connection, run, edits | ({"epoch": epoch + 1} if moves else {}))
             return self._committing_admission(updated, changed_owner=taker is not None)
 
-        return self.write(update, changed=run_id)
+        return self.write(
+            update,
+            changed=run_id,
+            control_may_settle=(
+                changes.get("finished_at") is not None
+                or changes.get("state") in TERMINAL_RUN_STATES | {WorkflowRunState.STARTING}
+            ),
+        )
 
     def amendments(self, run_id: str, limit: int = 10) -> list[Amendment]:
         """Read the most recent proposal receipts without loading source."""
@@ -527,12 +538,7 @@ class WorkflowRunStore:
             _insert(
                 connection,
                 "INSERT INTO workflow_amendments",
-                asdict(proposal)
-                | {
-                    "run_id": run_id,
-                    "source": source,
-                    "created_at": utc_timestamp(),
-                },
+                asdict(proposal) | {"run_id": run_id, "source": source, "created_at": utc_timestamp()},
             )
             _append_log(connection, run_id, "Workflow amendment queued.")
             return proposal
@@ -553,6 +559,7 @@ class WorkflowRunStore:
         admit: Callable[[], str | None],
         *,
         offered: Sequence[WorkflowNode] = (),
+        skipped_group: str | None = None,
     ) -> tuple[str, list[WorkflowNode]] | str | None:
         """Persist an exact cut or settle its proposal under the same run fence."""
 
@@ -570,7 +577,7 @@ class WorkflowRunStore:
             if status == pending["status"] == "validating":
                 refusal = _VALIDATION_INTERRUPTED
             if status == "validating" and refusal is None:
-                return _offer_cut(connection, run, pending)
+                return _offer_cut(connection, run, pending, skipped_group=skipped_group)
             decision = "rejected" if refusal is not None else status
             if decision == "applied":
                 _write_run(
@@ -590,7 +597,27 @@ class WorkflowRunStore:
             _close_amendments(connection, run.run_id, decision, refusal)
             return decision
 
-        return self.write(decide, run_id=run.run_id, changed=run.run_id)
+        return self.write(decide, run_id=run.run_id, changed=run.run_id, control_may_settle=True)
+
+    def pending_control_decisions(self) -> list[ControlDecision]:
+        """Read the outbox, not the workflow history or any freeform data from its decisions."""
+        with self.read_connection() as connection:
+            rows = connection.execute(
+                "SELECT f.run_id, f.op_id, f.node_seq, f.attempt, "
+                "coalesce(f.outcome, a.status) AS outcome "
+                "FROM workflow_control_feedback f LEFT JOIN workflow_amendments a ON a.run_id = f.run_id AND a.id = f.op_id "
+                "ORDER BY f.run_id, f.op_id",
+            ).fetchall()
+        return [ControlDecision(r["run_id"], r["op_id"], r["outcome"], r["node_seq"], r["attempt"]) for r in rows]
+
+    def retire_control_decision(self, decision: ControlDecision) -> None:
+        """Remove the pending reference after durable handoff or confirmed loss of access."""
+        self.write(
+            lambda db: db.execute(
+                "DELETE FROM workflow_control_feedback WHERE run_id = ? AND op_id = ?",
+                (decision.run_id, decision.op_id),
+            ),
+        )
 
     def protected_nodes(self, run_id: str) -> list[WorkflowNode]:
         """Read the durable recovery prefix without loading request and result payloads."""
@@ -708,9 +735,11 @@ class WorkflowRunStore:
         self,
         run_id: str,
         write: Callable[[WorkflowConnection], tuple[T, _SettlementListener | None]],
+        *,
+        control_may_settle: bool = False,
     ) -> T:
         """Fire the listener captured by the fenced write only after commit."""
-        result, settled = self.write(write, run_id=run_id)
+        result, settled = self.write(write, run_id=run_id, control_may_settle=control_may_settle)
         if result and self.on_change is not None:
             self.on_change(run_id)
         if settled is not None:
@@ -923,6 +952,7 @@ class WorkflowRunStore:
         dirty_after: bool = False,
         waiting_result: Callable[[WorkflowConnection], object | None] | None = None,
         abandoned: bool = False,
+        skip: tuple[str, int] | None = None,
     ) -> bool:
         """Record how *generation* of a node ended, for the holder of *epoch*; false when it moved on or has an outcome.
 
@@ -988,6 +1018,21 @@ class WorkflowRunStore:
                     key,
                 ),
             )
+            if skip is not None and not proven:
+                op_id, attempt = skip
+                kind = (error or {}).get("kind")
+                _insert(
+                    connection,
+                    "INSERT INTO workflow_control_feedback",
+                    {
+                        "run_id": run_id,
+                        "op_id": op_id,
+                        "node_seq": saved["seq"],
+                        "attempt": attempt,
+                        "outcome": "skipped" if kind == "skipped" else state,
+                    },
+                    suffix="ON CONFLICT DO NOTHING",
+                )
             _write_spill(connection, run_id, saved["seq"], generation, spill)
             _count_progress(connection, run_id, state, settled=bool(saved["counts_settlement"]))
             if dirty_after:
@@ -995,7 +1040,7 @@ class WorkflowRunStore:
             # Capture the listener while fenced, not later when a new job could already own this run.
             return True, self._settlement_listener(run_id) if saved["counts_settlement"] else None
 
-        return self._write_notifying(run_id, settle)
+        return self._write_notifying(run_id, settle, control_may_settle=skip is not None)
 
     def result_size(self, node: WorkflowNode) -> int:
         """Return the encoded size for ordinary bounded reads, not as amendment evidence."""
@@ -1595,6 +1640,7 @@ class WorkflowRunStore:
         *,
         run_id: str | None = None,
         changed: str | None = None,
+        control_may_settle: bool = False,
     ) -> T:
         """Run a retry-safe DB operation, publishing a local change only after the successful commit."""
 
@@ -1605,6 +1651,8 @@ class WorkflowRunStore:
         result = run_with_retry(transact) if self.is_postgres else transact()
         if changed is not None and self.on_change is not None:
             self.on_change(changed)
+        if control_may_settle and (wake := self.on_control_decision) is not None:
+            wake()
         return result
 
 
@@ -1638,7 +1686,9 @@ def _prune_candidates(
     locking = " ORDER BY run_id FOR NO KEY UPDATE" if pg and lock else ""
     rows = connection.execute(
         f"SELECT run_id, job_id, finished_at, parent_run_id FROM workflow_runs "  # noqa: S608
-        f"WHERE state IN ({_TERMINAL_STATE_PLACEHOLDERS}) AND finished_at IS NOT NULL{scope}{locking}",
+        f"WHERE state IN ({_TERMINAL_STATE_PLACEHOLDERS}) AND finished_at IS NOT NULL{scope} "
+        "AND NOT EXISTS (SELECT 1 FROM workflow_control_feedback f WHERE f.run_id = workflow_runs.run_id)"
+        f"{locking}",
         params,
     )
     return {
@@ -2048,6 +2098,8 @@ def _offer_cut(
     connection: WorkflowConnection,
     run: WorkflowRun,
     pending: WorkflowRow,
+    *,
+    skipped_group: str | None,
 ) -> tuple[str, list[WorkflowNode]] | None:
     blocker = connection.execute(
         "SELECT 1 FROM workflow_nodes WHERE run_id = ? AND state IN ('queued', 'running', 'waiting') "  # noqa: S608
@@ -2058,6 +2110,8 @@ def _offer_cut(
         return None
     rows = list(map(_node_from_row, _select_node_rows(connection, "run_id = ?", (run.run_id,), light=True)))
     cut = [row for row in sdk_transcript(rows, run.attempt) if mandatory_history(row)]
+    if skipped_group is not None and not _proved_skip_cut(cut, skipped_group):
+        return None
     if (missing := next((row for row in cut if not has_amendment_proof(row)), None)) is not None:
         _close_amendments(connection, run.run_id, "rejected", f"Cannot verify the original request of n{missing.seq}.")
         return None
@@ -2068,6 +2122,32 @@ def _offer_cut(
         (run.epoch, run.run_id, pending["id"]),
     )
     return pending["source"], cut
+
+
+def _proved_skip_cut(cut: list[WorkflowNode], group_key: str) -> bool:
+    """Prove a recorded skip in the reported fan-out at a root or inline saved run() boundary."""
+    groups = {node.key: node for node in cut if node.kind == "group" and node.state is WorkflowNodeState.COMPLETED}
+    fanout = groups.get(group_key)
+    if fanout is None or fanout.request.get("op") not in {"parallel", "foreach"}:
+        return False
+    anchor = fanout
+    while (parent_key := parent_group(anchor.lane)) is not None:
+        parent = groups.get(parent_key)
+        if parent is None or parent.request.get("op") != "run" or parent.members != (anchor.lane,):
+            return False
+        # Strict candidate replay already checks the exact saved-source pin for every enclosing run().
+        anchor = parent
+    if any(not node.lane and node.idx > anchor.idx for node in cut):
+        return False
+    fanout_prefix = f"{fanout.lane}/{fanout.idx}:"
+    # Only the SDK sees which errors escaped; every row, even a handled failure, still needs exact replay.
+    return any(
+        node.lane.startswith(fanout_prefix)
+        and node.kind == "agent"
+        and node.state is WorkflowNodeState.FAILED
+        and (node.error or {}).get("kind") == "skipped"
+        for node in cut
+    )
 
 
 def _set_protection(
@@ -2089,11 +2169,16 @@ def _set_protection(
 
 
 def _close_amendments(connection: WorkflowConnection, run_id: str, status: str, detail: str | None) -> None:
-    changed = connection.execute(
-        "UPDATE workflow_amendments SET status = ?, detail = ?, source = NULL WHERE run_id = ? AND source IS NOT NULL",
+    saved = connection.execute(
+        "UPDATE workflow_amendments SET status = ?, detail = ?, source = NULL WHERE run_id = ? AND source IS NOT NULL "
+        "RETURNING id",
         (status, detail, run_id),
-    )
-    if changed.rowcount:
+    ).fetchone()
+    if saved is not None:
+        connection.execute(
+            "INSERT INTO workflow_control_feedback (run_id, op_id) VALUES (?, ?)",
+            (run_id, saved["id"]),
+        )
         _append_log(connection, run_id, f"Workflow amendment {status}.")
 
 
@@ -2213,8 +2298,10 @@ def _forget_after(connection: WorkflowConnection, run_id: str, key: str, attempt
     """Mark each earlier-attempt call after *key* dirty so it runs again when reached.
 
     What follows the node in its lane or in a lane opened there, and the same after each group around it, gets
-    `DIRTY_DIGEST` (including live rows from earlier attempts). Explicit reruns (`digest = ''`) and indeterminate
-    rows keep their own digests and rules, and no row of the node's own attempt or a later one is touched.
+    a dirty marker (including live rows from earlier attempts). Agents keep their original identity in the marker
+    so a clean skip can still be replayed after its job settles. Explicit reruns (`digest = ''`) and indeterminate
+    rows keep their own digests and rules.
+    No row of the node's own attempt or a later one is touched.
     """
     # A reservation is attempt zero; the engine creates nodes only after the first attempt starts.
     if attempt <= 1:
@@ -2230,8 +2317,9 @@ def _forget_after(connection: WorkflowConnection, run_id: str, key: str, attempt
             group = parent_group(lane)
         connection.execute(
             """
-            UPDATE workflow_nodes n SET digest = ? WHERE run_id = ?
-            AND state != 'indeterminate' AND digest != '' AND attempt < ? AND protected = 0
+            UPDATE workflow_nodes n SET digest = CASE WHEN kind = 'agent' THEN ? || digest ELSE ? END
+            WHERE run_id = ? AND state != 'indeterminate' AND attempt < ? AND protected = 0
+            AND digest NOT IN ('', ?) AND substr(digest, 1, ?) != ?
             AND EXISTS (
                 SELECT 1 FROM unnest(?::text[], ?::bigint[]) AS g(lane, idx)
                 WHERE (n.lane = g.lane AND n.idx > g.idx)
@@ -2239,19 +2327,39 @@ def _forget_after(connection: WorkflowConnection, run_id: str, key: str, attempt
                       AND COALESCE(substring(substr(n.lane, char_length(g.lane) + 2) FROM '^[+-]{0,1}[0-9]+')::bigint, 0) > g.idx)
             )
             """,
-            (DIRTY_DIGEST, run_id, attempt, lanes, indices),
+            (
+                DIRTY_AGENT_PREFIX,
+                DIRTY_DIGEST,
+                run_id,
+                attempt,
+                DIRTY_DIGEST,
+                len(DIRTY_AGENT_PREFIX),
+                DIRTY_AGENT_PREFIX,
+                lanes,
+                indices,
+            ),
         )
         return
     group = key
     while group is not None:
         lane, index = split_key(group)
         connection.execute(
-            "UPDATE workflow_nodes SET digest = :dirty WHERE run_id = :run "
-            "AND state != 'indeterminate' AND digest != '' "
+            "UPDATE workflow_nodes SET digest = CASE WHEN kind = 'agent' THEN :prefix || digest ELSE :dirty END "
+            "WHERE run_id = :run AND state != 'indeterminate' "
+            "AND digest NOT IN ('', :dirty) AND substr(digest, 1, :prefix_size) != :prefix "
             "AND attempt < :attempt AND protected = 0 "
             "AND ((lane = :lane AND idx > :idx) "
             "OR (substr(lane, 1, :size + 1) = :lane || '/' AND CAST(substr(lane, :size + 2) AS INTEGER) > :idx))",
-            {"dirty": DIRTY_DIGEST, "run": run_id, "attempt": attempt, "lane": lane, "idx": index, "size": len(lane)},
+            {
+                "dirty": DIRTY_DIGEST,
+                "run": run_id,
+                "attempt": attempt,
+                "lane": lane,
+                "idx": index,
+                "size": len(lane),
+                "prefix_size": len(DIRTY_AGENT_PREFIX),
+                "prefix": DIRTY_AGENT_PREFIX,
+            },
         )
         group = parent_group(lane)
 
@@ -2629,6 +2737,10 @@ def _add_abandoned_generation(connection: sqlite3.Connection) -> None:
         connection.execute("ALTER TABLE workflow_nodes ADD COLUMN abandoned INTEGER NOT NULL DEFAULT 0")
 
 
+def _add_control_feedback(connection: sqlite3.Connection) -> None:
+    connection.execute(CONTROL_FEEDBACK_SCHEMA)
+
+
 # Each entry upgrades the database by one schema version; the stored version is how many have run.
 _MIGRATIONS: tuple[Callable[[sqlite3.Connection], None] | None, ...] = (
     _create_schema,
@@ -2641,5 +2753,6 @@ _MIGRATIONS: tuple[Callable[[sqlite3.Connection], None] | None, ...] = (
     _add_run_settlement_revision,
     _add_amendments,
     _add_abandoned_generation,
+    _add_control_feedback,
 )
 SCHEMA_VERSION = len(_MIGRATIONS)

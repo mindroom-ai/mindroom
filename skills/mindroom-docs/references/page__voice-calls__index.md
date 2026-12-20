@@ -160,20 +160,22 @@ calls:
     assistant: openai-live
 ```
 
-### Showing the agent a screen
 
-In a private, invite-only MatrixRTC call from a supported MindRoom Chat Mac client, choose the option to share with the agent and select a source.
+
+### Sharing a screen or camera with the agent
+
+Share only in a private, invite-only MatrixRTC call with the agent.
 Sharing uses the call room's existing encryption mode.
-In a call without end-to-end encryption the media server can read or alter audio and screen video, so share only if you trust it.
+In a call without end-to-end encryption the media server can read or alter audio and shared video, so share only if you trust it.
 [Live desktop actions](https://docs.mindroom.chat/tools/desktop/#live-window-assistance-in-a-private-call) require separate consent and stay end-to-end encrypted even when call media is not.
 Stop sharing to keep talking without sending more frames.
 Sharing does not grant desktop control, and the agent does not receive screen audio.
 The `realtime` and `cascaded` profiles decline the share without interrupting voice.
-A generic screen track is not enough in either sharing mode.
+A generic screen or camera track is not enough in either sharing mode.
 On any profile, once the agent verifies your request to share, the call cannot use ordinary paired desktop or browser commands, even if sharing fails, you stop, or the call reconnects.
 Only the caller and agent may be joined to the call room, with one device each in the call.
-A change of participants or encryption mode, failed encryption, a muted or stalled screen, or a disconnect ends the share.
-If your screen stalls, start sharing again once the connection is stable.
+A change of participants or encryption mode, failed encryption, a muted or stalled video source, or a disconnect ends the share.
+If the view stalls, start sharing again once the connection is stable.
 Joining from a second device can disable sharing for the rest of the call, even after that device leaves.
 To resume sharing in that case, leave the private call on all devices and rejoin on just one.
 
@@ -183,6 +185,7 @@ End the call and start a new one to switch devices.
 
 #### Stills for delegated questions
 
+Stills are screen-only: on a supported MindRoom Chat Mac client, choose still sharing in the screen picker and select a source.
 Use a `live` profile with a vision-capable GPT-5 or newer delegate on the official OpenAI Responses or Codex endpoint, not a custom endpoint or text-only model.
 For example, point the profile's `agent_model` at an OpenAI model with `api: responses` and `id: gpt-5.4`, rather than the Anthropic model in the example above.
 Requests that prewarm a cache, explicitly extend retention or disable generation cannot carry a still.
@@ -199,22 +202,27 @@ Do not share information you would not send to these services.
 
 When native video is enabled, MindRoom installs the `matrix_live_video` extra alongside `matrix_calls` at agent startup unless auto-install is disabled.
 For a manual install, use `pip install "mindroom[matrix_calls,matrix_live_video]"` or `uv sync --extra matrix_calls --extra matrix_live_video`.
-Use a profile with native video enabled and choose the separate OpenAI live viewing option in the Mac picker.
+Use a profile with native video enabled, then explicitly choose what to share with OpenAI:
+
+- **Screen:** On a supported MindRoom Chat Mac client, choose OpenAI live viewing in the screen picker and select a window or a whole display.
+  Sharing a whole display can expose newly visible content, including other windows and the menu bar.
+- **Camera:** On a client that supports in-call camera sharing with agents, choose Camera and confirm sharing with OpenAI.
+
+Only one source can be shared at a time.
 Ask questions about the live view naturally.
 Ask for ordinary delegated work, such as research, memory, or a speaking-rate change, in your own words, including after Stop.
 If an ordinary request goes unanswered, check whether it took effect before asking again.
-Before you request screen sharing, ordinary spoken requests can also use the agent's usual paired Desktop and browser tools if configured and permitted.
-You can still explicitly choose still sharing instead of live viewing; a failed native share never falls back to stills.
-Use a [separate spoken request](#spoken-requests-for-paired-window-actions) for paired window control.
-The OpenAI live viewing option sends live video of the selected window to GPT-Live even during silence, so it can follow changes and comment without another spoken prompt.
-Readiness only lets the Mac begin capture; the active sharing indicator waits until the agent admits the first fresh frame, not until the model sees or understands it.
-If native sharing cannot be confirmed, the Mac stops the attempt without switching to stills.
-Screen contents and the model's commentary do not authorize delegated work; ask for it explicitly aloud.
+Before you request sharing, ordinary spoken requests can also use the agent's usual paired Desktop and browser tools if configured and permitted.
+Paired control is available only for an eligible shared window and requires a [separate spoken request](#spoken-requests-for-paired-window-actions).
+GPT-Live receives live video of the selected source even during silence, so it can follow changes and comment without another spoken prompt.
+The active sharing indicator waits until the agent admits the first fresh frame, not until the model sees or understands it.
+If native sharing cannot be confirmed, sharing stops without switching to stills.
+Neither the live view nor the model's commentary authorizes delegated work; ask for it explicitly aloud.
 Native viewing does not attach screen stills to delegated requests.
 
 Stop ends the live view but cannot recall frames already sent.
 While the same authorized speech session lasts, GPT-Live can still use what it saw before Stop or a protected-window interruption as historical context, not as a current view.
-A new share requires a fresh approval in the Mac picker.
+A new share requires a fresh approval for the selected source.
 MindRoom does not save the video or replay it to a replacement session.
 The session requests `store: false`, which does not guarantee that the provider retains nothing.
 
@@ -396,9 +404,9 @@ Write `origin` before each call, because the agent reads it when it joins.
 ## Transcripts and memory
 
 Calls write a markdown transcript as they go.
-MindRoom stops adding speech to the live, saved and posted transcripts at the first admitted native-video frame or the first delegated request with an admitted still.
+MindRoom stops adding speech to the live, saved, and posted transcripts at the first admitted native-video frame from a screen or camera, or at the first delegated request with an admitted screen still.
 This lasts for the rest of the call, even after sharing stops or the agent reconnects, and even if native viewing never leads to a delegated request.
-This keeps later spoken references to the screen out of the original room or thread.
+This keeps later spoken references to the shared view out of the original room or thread.
 The file, and the copy Mem0 stores, keep the order in which speech arrived, each line stamped with the time it arrived.
 
 | Agent | Transcript location |
@@ -590,7 +598,7 @@ A lingering membership keeps the agent in the call, and counted as active work b
 
 ## Limitations
 
-- No camera video, outgoing video, or generic screen shares; [screen assistance](#showing-the-agent-a-screen) requires the private `live` call path.
+- No outgoing video from the agent or generic screen or camera shares; [explicit sharing](#sharing-a-screen-or-camera-with-the-agent) requires the private `live` call path.
 - One human Matrix user per call, possibly on several devices.
 - Cascaded speech services must be OpenAI-compatible transcription and speech endpoints.
 - Legacy 1:1 `m.call.*` calls (non-MatrixRTC) are not supported.

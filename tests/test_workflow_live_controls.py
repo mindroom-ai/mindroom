@@ -20,7 +20,7 @@ from mindroom.workflow_runs.models import NodeProtection, WorkflowNode, Workflow
 from mindroom.workflow_runs.saved import save_source
 from tests.fakes.scripted_model import Await, answer, usage
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
-from tests.test_workflow_local_integration import _kill_at, _start_job
+from tests.test_workflow_local_integration import _amend, _kill_at, _start_job
 from tests.test_workflow_local_integration import local_stack as local_stack  # noqa: PLC0414 - pytest fixture
 from tests.test_workflow_local_integration import parity_stack as parity_stack  # noqa: PLC0414 - pytest fixture
 from tests.tool_job_helpers import wait_for_status
@@ -54,10 +54,6 @@ def _hold_tool(stack: LocalWorkflowStack, *, line: str | None = None) -> tuple[a
 
     stack.counting_tool.after_effect = hold
     return reached, release
-
-
-async def _amend(stack: LocalWorkflowStack, run_id: str, *, source: str, reason: str) -> dict[str, str]:
-    return json.loads(await stack.call("workflow_write", action="amend", run_id=run_id, source=source, reason=reason))
 
 
 @pytest.mark.asyncio
@@ -105,6 +101,11 @@ def main(args):
             reason="Benchmark before review",
         )
         assert receipt["status"] == "queued"
+        assert receipt["run_id"] == run.run_id
+        assert set(receipt) == {"run_id", "id", "status", "message"}
+        assert "not applied" in receipt["message"]
+        assert "request it now" in receipt["message"]
+        assert "automatically" in receipt["message"]
     finally:
         release.set()
     done = await local_stack.engine.wait(run.run_id)
@@ -268,7 +269,10 @@ def main(args):
         if restart != "unamended":
             [receipt] = stack.store.amendments(run_id)
             assert receipt.status == "queued"
-    await stack.call("workflow_write", action="steer", run_id=run_id, message="steered")
+    steered = json.loads(await stack.call("workflow_write", action="steer", run_id=run_id, message="steered"))
+    assert steered["delivered"] == 1
+    assert "inbox" in steered["message"]
+    assert "not proof" in steered["message"]
     done = await stack.engine.wait(run_id)
     await wait_for_status(stack.jobs, handle["job_id"], "completed")
     if restart == "unamended":
@@ -1115,7 +1119,15 @@ def main(args):
             '    return "original"',
             '    try:\n        _gateway().source("sub", key="@1")\n    except Exception:\n        pass\n    raise RuntimeError("after prefetch")',
         )
-        await _amend(parity_stack, run.run_id, source=candidate, reason="Review")
+        proposal = {
+            "action": "amend",
+            "run_id": run.run_id,
+            "source": candidate,
+            "reason": "Review",
+            "call_id": "prefetch-edit",
+        }
+        queued = json.loads(await parity_stack.call("workflow_write", **proposal))
+        assert queued["status"] == "queued"
     finally:
         release.set()
     done = await parity_stack.engine.wait(run.run_id)
@@ -1125,6 +1137,12 @@ def main(args):
         "rejected",
         "Candidate changed or could not read an original saved workflow.",
     )
+    assert json.loads(await parity_stack.call("workflow_write", **proposal)) == {
+        "run_id": run.run_id,
+        "id": queued["id"],
+        "status": "rejected",
+        "detail": decision.detail,
+    }
     assert parity_stack.store.get_source(run.run_id, 1, "sub") is None
     assert parity_stack.store.get_node(run.run_id, "@1") is None
 

@@ -72,6 +72,7 @@ class _StatusBody(_WireModel):
 class _FinishBody(_WireModel):
     result: JsonValue = None
     error: str | None = None
+    skipped_group: str | None = Field(default=None, pattern=r"^[^@]*@\d{1,19}$", max_length=4096)
 
 
 def bind_workflow_engine(app: FastAPI, engine: WorkflowEngine | None) -> None:
@@ -165,11 +166,14 @@ async def _parse[Body: _WireModel](request: Request, body_type: type[Body], limi
 
 
 @router.get("/run")
-async def run_info(authenticated: _Attempt) -> dict[str, object]:
-    """Return the run's ID, attempt number and arguments."""
+async def run_info(
+    authenticated: _Attempt,
+    x_workflow_skip_cut: Annotated[bool, Header()] = False,
+) -> dict[str, object]:
+    """Return the run's ID, attempt, arguments, and acknowledgment of skip-cut support if advertised."""
     engine, attempt = authenticated
     with _refusals():
-        return await nodes.run_info(engine, attempt)
+        return await nodes.run_info(engine, attempt, supports_skip_cut=x_workflow_skip_cut)
 
 
 @router.get("/sources/{name}")
@@ -297,5 +301,12 @@ async def finish(request: Request, authenticated: _Attempt, continuation: _Conti
     if isinstance(body, Response):
         return body
     with _refusals():
-        await nodes.finish(engine, attempt, result=body.result, error=body.error, continuation=continuation)
+        await nodes.finish(
+            engine,
+            attempt,
+            result=body.result,
+            error=body.error,
+            continuation=continuation,
+            skipped_group=body.skipped_group,
+        )
     return JSONResponse({})

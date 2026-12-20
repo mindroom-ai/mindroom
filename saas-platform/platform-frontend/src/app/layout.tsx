@@ -11,7 +11,7 @@ const jetbrainsMono = JetBrains_Mono({ weight: "500", subsets: ["latin"], variab
 
 const title = "MindRoom: open-source AI agents in a chat app you can self-host";
 const description =
-  "AI agents that know you and your work, in a chat app anyone can use. Open source (Apache 2.0), any model, local or cloud. Run it yourself or let us host it.";
+  "AI agents that know you and your work, in a chat app anyone can use. Open source (Apache 2.0), any model, local or cloud. Self-host the whole stack.";
 
 export const metadata: Metadata = {
   metadataBase: new URL("https://app.mindroom.chat"),

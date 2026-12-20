@@ -103,7 +103,7 @@ from mindroom.turn_model import TurnModel
 from mindroom.workers.backends.docker import _DockerWorkerBackend
 from mindroom.workers.backends.local import _LocalWorkerBackend
 from mindroom.workers.backends.static_runner import StaticSandboxRunnerBackend
-from mindroom.workers.models import WorkerSandboxConfig, WorkerSpec
+from mindroom.workers.models import WorkerHandle, WorkerSandboxConfig, WorkerSpec
 from mindroom.workers.named import NamedWorkerError, named_worker_call, resolve_locked_worker_options
 from mindroom.workers.placements import DedicatedWorkerPlacement, dedicated_worker_placement
 from mindroom.workers.protocol import WORKER_PROTOCOL_VERSION
@@ -2245,7 +2245,17 @@ def _record_sandbox_proxy_requests(monkeypatch: pytest.MonkeyPatch) -> list[tupl
     """Patch sandbox_proxy dispatch to record worker requests without touching Kubernetes."""
     worker_requests: list[tuple[str, str]] = []
     backend = MagicMock()
-    backend.ensure_worker.side_effect = lambda spec, **_kwargs: _k8s_spec(spec.worker_key)
+    backend.ensure_worker.side_effect = lambda spec, **_kwargs: WorkerHandle(
+        worker_id="worker",
+        worker_key=spec.worker_key,
+        endpoint="https://worker.example.org/api/sandbox-runner/execute",
+        auth_token=None,
+        status="ready",
+        backend_name="kubernetes",
+        last_used_at=0,
+        created_at=0,
+        runner_worker_key="opaque-runner-key",
+    )
 
     class _Lease:
         def __enter__(self) -> MagicMock:

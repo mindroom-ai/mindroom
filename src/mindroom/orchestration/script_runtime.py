@@ -7,6 +7,7 @@ import ipaddress
 import math
 import socket
 import threading
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Literal, Protocol
@@ -404,6 +405,9 @@ class ScriptRuntimeLifecycle:
     reconcile_interval_seconds: float = 30.0
     # Runs after each pass has recorded which runs ended; the workflow engine ends its runs from it.
     after_reconcile: Callable[[], Awaitable[None]] | None = None
+    # Workflow decisions wake this same loop without reconciling every script attempt again.
+    reconcile_workflow_controls: Callable[[], Awaitable[None]] | None = None
+    workflow_control_changed: asyncio.Event = field(default_factory=asyncio.Event, init=False, repr=False)
     _api_ready: asyncio.Event = field(default_factory=asyncio.Event, init=False, repr=False)
     _started: bool = field(default=False, init=False, repr=False)
     _start_requested: bool = field(default=False, init=False, repr=False)
@@ -484,14 +488,27 @@ class ScriptRuntimeLifecycle:
         self._started = False
 
     async def _maintenance_loop(self) -> None:
+        loop = asyncio.get_running_loop()
+        next_pass = loop.time() + self.reconcile_interval_seconds
         while self._started:
-            await asyncio.sleep(self.reconcile_interval_seconds)
+            with suppress(TimeoutError):
+                async with asyncio.timeout_at(next_pass):
+                    await self.workflow_control_changed.wait()
             if not self._started:
                 return
+            self.workflow_control_changed.clear()
+            due = loop.time() >= next_pass
             try:
-                await self._run_complete_pass()
+                if due:
+                    await self._run_complete_pass()
+                elif self.reconcile_workflow_controls is not None:
+                    async with asyncio.timeout(self.pass_timeout_seconds / 2):
+                        await self.reconcile_workflow_controls()
             except Exception:
                 logger.exception("script_maintenance_cycle_failed")
+            finally:
+                if due:
+                    next_pass = loop.time() + self.reconcile_interval_seconds
 
     async def _refresh_worker_backend(
         self,

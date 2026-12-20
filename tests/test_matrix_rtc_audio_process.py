@@ -15,7 +15,7 @@ from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
@@ -33,6 +33,8 @@ from mindroom.matrix_rtc.audio_protocol import (
     read_frame,
 )
 from mindroom.matrix_rtc.focus import SfuGrant
+from mindroom.matrix_rtc.live_desktop import LiveDesktop, delegated_desktop
+from mindroom.matrix_rtc.live_relay import desktop_turn
 from mindroom.matrix_rtc.screen_share import (
     ScreenShare,
     current_native_control,
@@ -52,6 +54,8 @@ from tests.providers.openai_family_support import openai_family_adapter
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable
+
+    from mindroom.matrix_rtc.screen_share import ScreenSource
 
 _SRC = Path(__file__).resolve().parents[1] / "src"
 _AGENT_STACK = ("aiortc", "agno", "nio", "mindroom.agents", "mindroom.matrix_rtc.call_manager", "mindroom.memory")
@@ -170,9 +174,11 @@ class FakeLiveBridge:
         generation: int,
         ready: Callable[[], None],
         callback: Callable[[str, int], None],
+        *,
+        source: str = "screen",
     ) -> None:
         """Expose independent publication readiness and sample events to the test."""
-        self.calls.append(("native_screen", identity, share, sid, generation))
+        self.calls.append(("native_screen", identity, share, sid, generation, source))
         self.native_ready = ready
         self.matched = callback
 
@@ -1140,6 +1146,57 @@ async def test_screen_delegation_requires_a_matched_sample_and_speech_under_the_
         await request("what do you see?", None)
         assert observed == [(None, None), (share, jpeg), (None, None), (None, None)]
         assert child.latest is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["screen", "camera"])
+async def test_native_window_request_delegates_desktop_for_screen_but_not_camera(
+    source: ScreenSource,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Even with the same current desktop binding and explicit request, a camera cannot grant control."""
+    share = ScreenShare("!call:x", "@alice:x", "ALICE", "018baf70-bbef-4a09-8842-e63dd23b12db", "TR_shared", source)
+    desktop = Mock(spec=LiveDesktop)
+    prompt = "MindRoom, ask the agent to click the blue button, end request"
+    binding = "bound-turn"
+    ready = asyncio.Event()
+
+    async def respond(text: str, _tools: object) -> CallAgentResponse:
+        assert text == prompt
+        assert desktop_turn.get() == binding
+        assert delegated_desktop.get() is (desktop if source == "screen" else None)
+        return CallAgentResponse("reply")
+
+    async with proxy_bridge() as (bridge, media, _children):
+        bridge.live_desktop = desktop
+        # Keep the binding current for both cases so only admission of the source decides the grant.
+        monkeypatch.setattr(bridge, "current_desktop_turn", lambda: desktop_turn.get() == binding)
+        await bridge.start_agent(
+            replace(
+                _main_side().options(),
+                model="gpt-live-1.2",
+                respond=respond,
+                native_video=True,
+                on_native_exposure=lambda _device: None,
+            ),
+        )
+        bridge.set_participant_identities(frozenset({share.identity}))
+        assert bridge.update_screen(share, active=True, allowed=lambda: True, native_ready=ready.set)
+        child = media[0]
+        await _until(lambda: child.native_ready is not None)
+        assert child.native_ready is not None
+        assert child.matched is not None
+        assert child.options is not None
+        child.native_ready()
+        await asyncio.wait_for(ready.wait(), 5)
+        child.matched(share.share_id, time.monotonic_ns() // 1_000_000)
+        await _until(lambda: bridge.current_screen_share() is share)
+
+        token = desktop_turn.set(binding)
+        try:
+            assert (await asyncio.wait_for(child.options.respond(prompt, None), 5)).text == "reply"
+        finally:
+            desktop_turn.reset(token)
 
 
 @pytest.mark.asyncio

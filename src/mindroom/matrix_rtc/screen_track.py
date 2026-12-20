@@ -16,6 +16,8 @@ if TYPE_CHECKING:
     from livekit import rtc
     from livekit.rtc.room import EventTypes
 
+    from mindroom.matrix_rtc.screen_share import ScreenSource
+
 __all__ = ["LatestScreenFrame", "ScreenTrack", "media_mode_matches", "receiver_enabled"]
 
 _PENDING_MS = 15_000
@@ -45,6 +47,7 @@ class _Consent:
     on_sample: Callable[[str, int], None] = field(compare=False)
     on_ready: Callable[[], None] | None = field(default=None, compare=False)
     on_video: Callable[[rtc.VideoFrame, int, Callable[[], bool]], None] | None = field(default=None, compare=False)
+    source: ScreenSource = "screen"
 
 
 def media_mode_matches(room: rtc.Room, *, media_e2ee: bool) -> bool:
@@ -169,17 +172,23 @@ class ScreenTrack:
         on_sample: Callable[[str, int], None],
         on_ready: Callable[[], None] | None = None,
         on_video: Callable[[rtc.VideoFrame, int, Callable[[], bool]], None] | None = None,
+        source: ScreenSource = "screen",
     ) -> None:
         """Accept only a caller-validated Olm opt-in for the current call."""
         if self._closed:
             return
-        consent = _Consent(identity, share_id, track_sid, on_sample, on_ready, on_video)
+        consent = _Consent(identity, share_id, track_sid, on_sample, on_ready, on_video, source)
         if consent == self._consent:
             return  # A duplicate must not extend the deadline.
         self.clear()
         self._consent = consent
         try:
-            if not identity or not track_sid or str(UUID(share_id)) != share_id:
+            if (
+                not identity
+                or not track_sid
+                or str(UUID(share_id)) != share_id
+                or (source == "camera" and on_video is None)
+            ):
                 self.clear()
                 return
             self._expire_at(_now_ms() + _PENDING_MS)
@@ -197,11 +206,13 @@ class ScreenTrack:
         self.clear()
 
     def _matches(self, pub: rtc.RemoteTrackPublication, consent: _Consent) -> bool:
+        sources = self._rtc.TrackSource
+        expected = sources.SOURCE_CAMERA if consent.source == "camera" else sources.SOURCE_SCREENSHARE
         return (
             pub.sid == consent.track_sid
-            and pub.name == f"mindroom.screen.v1:{consent.share_id}"
+            and pub.name == f"mindroom.{consent.source}.v1:{consent.share_id}"
             and pub.kind == self._rtc.TrackKind.KIND_VIDEO
-            and pub.source == self._rtc.TrackSource.SOURCE_SCREENSHARE
+            and pub.source == expected
             and not pub.muted
         )
 

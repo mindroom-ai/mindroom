@@ -509,6 +509,7 @@ def test_codec_round_trips_ai_run_and_decodes_legacy_json_without_ai_run() -> No
     [
         ("workflow_write", {"action": "amend", "source": "opaque-text", "reason": "opaque-text"}),
         ("workflow_write", {"action": "steer", "message": "opaque-text"}),
+        ("workflow_write", {"action": "skip", "node_id": "n10", "reason": "opaque-text"}),
         ("workflow_read", {"action": "get", "messages": True}),
         ("call_tool", {"name": "workflow.workflow_write", "arguments": {"action": "steer", "message": "opaque-text"}}),
     ],

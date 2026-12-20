@@ -2559,6 +2559,8 @@ async def test_workflow_help_teaches_the_sdk_and_lists_available_agents_models_a
         "description",
         "message",
         "reason",
+        "node_id",
+        "attempt",
     }
     assert functions["workflow_write"].parameters["required"] == ["action"]
 
@@ -2638,7 +2640,16 @@ async def test_workflow_help_shows_how_to_change_a_running_workflow(stack: Workf
     """Check live-control hints in the help and offered description, and parse the help's examples."""
     guide = await stack.call("workflow_read", action="help")
     live_help, _, _ = guide.partition("\nAdvanced workflow reference")
-    for hint in ('action="steer"', "inbox()", 'action="amend"', "include_source=True", "amendments", "overtaken"):
+    for hint in (
+        'action="steer"',
+        "inbox()",
+        'action="amend"',
+        'action="skip"',
+        'AgentError(kind="skipped")',
+        "include_source=True",
+        "amendments",
+        "overtaken",
+    ):
         assert hint in live_help
 
     examples = live_help.split("```python\n")[1:]
@@ -2650,7 +2661,7 @@ async def test_workflow_help_shows_how_to_change_a_running_workflow(stack: Workf
         assert any(isinstance(node, ast.FunctionDef) and node.name == "main" for node in tree.body)
 
     description = toolkit_offers(WorkflowTools(), "workflow_write").description or ""
-    for hint in ("`steer`", "`amend`", "include_source=True", "`queued`", 'workflow_read(action="help")'):
+    for hint in ("`steer`", "`amend`", "`skip`", "include_source=True", "`queued`", 'workflow_read(action="help")'):
         assert hint in description
 
 

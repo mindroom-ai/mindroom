@@ -27,6 +27,8 @@ from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.sandbox_proxy import WorkerStandIns, _resolve_named_shell_dispatch
 from mindroom.tool_system.worker_routing import (
     build_agent_toolkit_worker_target,
+    pinned_worker_kind,
+    pinned_worker_state_scope_key,
     resolve_worker_key,
     shared_storage_root,
     visible_workspace_roots,
@@ -176,6 +178,8 @@ async def test_named_shell_scratch_approval_survives_same_mode_retry(
         try:
             await stack.submit("@0", "tool", tool_args(None, "run_shell_command", args="check", worker="box"))
             await stack.until(lambda: len(stack.resolver.asks) == 1)
+            locked = _persisted_lock(stack.store, stack.run_id, "box")
+            assert locked is not None
             run = stack.store.get_run(stack.run_id)
             await stack.scripts.end(
                 stack.attempt.run_id,
@@ -189,13 +193,25 @@ async def test_named_shell_scratch_approval_survives_same_mode_retry(
             await stack.until(lambda: len(stack.resolver.asks) == 2 or requests)
             assert not requests
             gate.set()
-            assert (await stack.settled(retry)).result == {"output": "ran:check@box", "exit_code": 0}
+            expected_result = {"output": "ran:check@scratch", "exit_code": 0}
+            assert (await stack.settled(retry)).result == expected_result
+            assert _persisted_lock(stack.store, stack.run_id, "box") == locked
             [spec] = backend.specs
             assert spec.sandbox == WorkerSandboxConfig()
+            assert locked.owner_scope == resolve_worker_key("user_agent", stack.context.execution_identity)
+            assert spec.state_scope_worker_key == pinned_worker_state_scope_key(spec.worker_key) == locked.owner_scope
+            assert pinned_worker_kind(spec.worker_key) == "named"
+            [exchange] = requests
+            request, handle = exchange["request"], exchange["handle"]
+            assert handle.worker_key == spec.worker_key
+            assert request.worker_key == handle.runner_worker_key != spec.worker_key
+            assert (request.sandbox, request.kwargs["worker"]) == (True, "scratch")
+            assert request.execution_identity is request.routing_agent_name is request.config_snapshot is None
+            assert (request.base_dir, request.private_agent_names) == (None, [])
             await stack.finish_attempt(error="replay the completed call")
             await stack.resume(stack.run_id)
             replay = await stack.submit("@0", "tool", tool_args(None, "run_shell_command", args="check", worker="box"))
-            assert (replay.cached, replay.result) == (True, {"output": "ran:check@box", "exit_code": 0})
+            assert (replay.cached, replay.result) == (True, expected_result)
             assert (len(stack.resolver.asks), len(requests)) == (2, 1)
         finally:
             gate.set()

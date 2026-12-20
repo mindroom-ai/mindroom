@@ -10,7 +10,6 @@ Pick one setup:
 | [Full stack Docker Compose](#full-stack-docker-compose) | You want everything on your own machine: dashboard, Matrix homeserver, and chat app |
 | [Agent-managed NixOS container](#advanced-agent-managed-nixos-container) | You want an agent to manage its own persistent machine while the host controls what it can see |
 | [Manual install](#manual-install-with-your-own-matrix-homeserver) | You already run a Matrix homeserver |
-| [Hosted MindRoom](https://mindroom.chat/#hosted) | You want nothing to install, and MindRoom runs your agents for you |
 
 
 

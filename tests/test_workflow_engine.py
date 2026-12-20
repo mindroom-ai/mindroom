@@ -173,6 +173,7 @@ def _script_runtime(stack: WorkflowStack) -> SimpleNamespace:
     """Return what the workflow lifecycle reads of the script runtime it follows."""
     return SimpleNamespace(
         after_reconcile=None,
+        workflow_control_changed=asyncio.Event(),
         retention_seconds=3600.0,
         pass_timeout_seconds=30.0,
         runtime_paths=stack.context.runtime_paths,

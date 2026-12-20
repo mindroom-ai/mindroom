@@ -402,35 +402,33 @@ async def test_compaction_timeout_cleanup_detaches_after_grace_window() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("padding", [0, 8_000], ids=["at-floor", "shrink"])
 async def test_compaction_call_timeout_falls_back_in_runtime(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    padding: int,
 ) -> None:
-    async def slow() -> None:
-        await asyncio.sleep(0.05)
-
+    """A request that times out can still store a smaller retry when the input is above the retry floor."""
+    call = _ProviderCall()
+    provider = summary_model([Await(call.blocking)], "merged summary", default=None)
     config, runtime_paths = _make_config(
         tmp_path,
-        compaction=CompactionOverrideConfig(
-            enabled=True,
-            timeout_seconds=0.01,
-        ),
+        compaction=CompactionOverrideConfig(enabled=True, timeout_seconds=2.0),
         context_window=64_000,
     )
     storage = create_session_storage("test_agent", config, runtime_paths, execution_identity=None)
-    session = _session(
-        "session-1",
-        runs=[
-            _completed_run("run-1"),
-            _completed_run("run-2"),
-            _completed_run("run-3"),
-            _completed_run("run-4"),
+    run = _completed_run(
+        "run-1",
+        messages=[
+            Message(role="user", content="question " + "u" * padding),
+            Message(role="assistant", content="answer " + "a" * padding),
         ],
     )
+    session = _session("session-1", runs=[run])
     session.metadata = with_force_compaction(session.metadata)
     seed_session(storage, session)
 
-    install_model_providers(monkeypatch, {"default": summary_model([Await(slow), *summary_steps("merged summary")])})
+    install_model_providers(monkeypatch, {"default": provider})
     with capture_logs() as logs:
         prepared = await prepare_history_for_run_for_test(
             agent_name="test_agent",
@@ -442,17 +440,27 @@ async def test_compaction_call_timeout_falls_back_in_runtime(
             storage=storage,
             session=session,
         )
+        await asyncio.wait_for(call.cancelled.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
         await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS)
 
     persisted = storage.load_session("session-1")
     assert persisted is not None
-    assert persisted.summary is None
-    assert len(persisted.runs) == 4
     assert read_scope_state(persisted).force_compact_before_next_run is False
-    assert prepared.compaction_reply_outcome == "timeout"
-    events = [entry["event"] for entry in logs]
-    assert "Compaction failed; continuing without compaction" in events
-    assert "Timed-out compaction request" not in events
+    if padding:
+        assert prepared.compaction_reply_outcome == "success"
+        first, retry = provider.requests
+        assert len(retry.messages[-1].get_content_string()) < len(first.messages[-1].get_content_string())
+        assert persisted.summary is not None
+        assert persisted.summary.text == "merged summary"
+        assert persisted.runs == []
+    else:
+        assert prepared.compaction_reply_outcome == "timeout"
+        assert len(provider.requests) == 1
+        assert persisted.summary is None
+        assert [run.run_id for run in persisted.runs] == ["run-1"]
+        events = [entry["event"] for entry in logs]
+        assert "Compaction failed; continuing without compaction" in events
+        assert "Timed-out compaction request" not in events
 
 
 def test_build_summary_input_advances_past_oversized_oldest_run() -> None:
