@@ -9,16 +9,18 @@ from typing import Annotated
 
 import pytest
 from aiohttp import web
-from fastapi import Depends, FastAPI
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse
 from fastapi.testclient import TestClient
 
+from mindroom import plugin_http
 from mindroom.api import client_sessions, config_lifecycle
 from mindroom.api.app_state import ensure_app_state
 from mindroom.api.client_sessions import ClientSessionStore
 from mindroom.api.main import _RuntimeDashboardCorsMiddleware
 from mindroom.config.main import Config
 from mindroom.constants import resolve_runtime_paths
+from mindroom.matrix.authenticated_user import AUTHENTICATED_USER_SCOPE_KEY, AuthenticatedMatrixUser
 from mindroom.plugin_http import ClientUser, require_client_user
 
 OPENID_TOKEN = {
@@ -341,6 +343,69 @@ class Clock:
     def __call__(self) -> float:
         """Return the current fake time."""
         return self.now
+
+
+@pytest.mark.parametrize("end", ["sign-out", "expires", "prune", "lookup", "per-user", "capacity"])
+def test_queued_client_session_guard_uses_exact_live_session(end: str) -> None:
+    """The HTTP loop captures a guard, then a different thread checks it without touching the session store."""
+    app = FastAPI()
+    app.include_router(client_sessions.router)
+    clock = Clock()
+    store = ClientSessionStore(clock=clock, capacity=2, per_user_capacity=1)
+    ensure_app_state(app).client_sessions = store
+    user = "@alice:example.org"
+    session = store.create(user)
+    guards: list[Callable[[], bool]] = []
+
+    @app.post("/queue")
+    async def queue(request: Request, caller: Annotated[ClientUser, Depends(require_client_user)]) -> None:
+        guards.append(plugin_http.client_session_guard(request, user_id=caller.user_id))
+
+    headers = {"Authorization": f"Bearer {session.token}"}
+    with TestClient(app) as http:
+        assert http.post("/queue", headers=headers).is_success
+        [guard] = guards
+        assert session.token not in repr(guard)
+        assert guard()
+        assert http.portal is not None
+        if end == "sign-out":
+            assert http.delete("/api/client-sessions", headers=headers).status_code == 204
+        elif end == "per-user":
+            http.portal.call(store.create, user)
+        elif end == "capacity":
+            for other in ("@bob:example.org", "@carol:example.org"):
+                http.portal.call(store.create, other)
+        else:
+            clock.now = session.expires_at
+            if end == "prune":
+                http.portal.call(store.create, "@bob:example.org")
+            elif end == "lookup":
+                assert http.portal.call(store.lookup, session.token) is None
+        if end != "expires":
+            # Proof stays revoked even after a clock correction.
+            clock.now = 1000.0
+            assert not guard()
+            http.portal.call(store.create, user)
+        assert not guard()
+        if end == "expires":
+            assert not session.revoked.is_set(), "A worker veto must not prune the expired session."
+
+
+@pytest.mark.parametrize("mode", ["wrong-user", "no-bearer", "olm", "olm-with-bearer"])
+def test_client_session_guard_rejects_other_authority(mode: str) -> None:
+    """Queued direct-HTTP writes cannot borrow a different user or an internal transport's identity."""
+    app = FastAPI()
+    session = client_sessions.client_session_store(app).create("@alice:example.org")
+    scope = {"type": "http", "app": app, "headers": []}
+    if mode in {"wrong-user", "olm-with-bearer"}:
+        scope["headers"] = [(b"authorization", f"Bearer {session.token}".encode())]
+    if mode in {"olm", "olm-with-bearer"}:
+        scope[AUTHENTICATED_USER_SCOPE_KEY] = AuthenticatedMatrixUser(session.user_id, "DEVICE", "key")
+    user = "@bob:example.org" if mode == "wrong-user" else session.user_id
+    with pytest.raises(HTTPException) as refused:
+        plugin_http.client_session_guard(Request(scope), user_id=user)
+    assert refused.value.status_code == 401
+    assert refused.value.headers == {"WWW-Authenticate": "Bearer"}
 
 
 def test_session_repr_leaves_out_its_token() -> None:

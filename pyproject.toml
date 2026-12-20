@@ -811,6 +811,7 @@ exclude_also = [ '^\s*\.\.\.$' ]
   "TerminalError",
   "WorkerRelay",
   "WorkerTerminals",
+  "client_session_guard",
 ]
 # Compatibility exports for health policy moved out of script_check.
 "mindroom.reactive_triggers.script_check" = [

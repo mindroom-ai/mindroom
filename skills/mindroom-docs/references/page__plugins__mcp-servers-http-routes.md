@@ -74,6 +74,15 @@ Either way the user is always the session's own: no parameter of the request can
 It reads live membership through the Matrix client of a running MindRoom bot in the room, and answers 403 unless the user is joined.
 It answers 503 when membership is unavailable: `No running MindRoom bot is in this room.` lasts until a bot joins the room, `Room membership lookup failed; try again.` means the Matrix call failed or timed out, and `Room membership is unavailable.` means the API is served without MindRoom's bots, as outside `mindroom run` or while it stops.
 
+### Guarding queued HTTP writes
+
+On the direct HTTP request's loop, call `client_session_guard(request, user_id=user.user_id)` from `mindroom.plugin_http` with the authenticated user returned by `require_client_user` or another authenticated dependency.
+It returns a synchronous `Callable[[], bool]` tied to the exact bearer session and answers 401 for an invalid, expired, or mismatched session or an internal Matrix request.
+Call the guard after any queue or lock wait, immediately before authorizing the write; it is safe to call in a worker thread and does not retain the bearer token.
+The guard is false once the session expires, is revoked, or is evicted, even if the same user signs in again.
+It does not authorize the write, verify room access, stop an existing HTTP stream, or cancel a write already handed off.
+Plugins using it declare `"mindroom_plugin_api": "1.73"`.
+
 ### Reading a room
 
 A route that shows a room's people, checks their power, reads or changes the room's modes, or shows what happened in the room depends on `require_room_reader` instead.

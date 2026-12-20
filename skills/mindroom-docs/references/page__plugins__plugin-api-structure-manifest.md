@@ -5,6 +5,7 @@
 
 `PLUGIN_API_VERSION` in `mindroom.plugin_api` is the version, as `(major, minor)`, of what this page and [Hooks](https://docs.mindroom.chat/hooks/) let plugins use: the manifest format, and the names they say to import from `mindroom.plugin_api` and the other modules they name.
 A change that only adds to the API bumps the minor version, so a plugin written for an earlier minor of the same major keeps working.
+Plugin API 1.73 adds [`client_session_guard`](#guarding-queued-http-writes) for work queued by a direct HTTP route.
 Plugin API 1.72 adds `turn:authored`, an isolated completion capability, `AfterResponseContext.authored_turn` for a verified live turn whose reply reached Matrix, and `ResponseResult.response_event_revision_id` to identify the answer revision when one Matrix event proves the write.
 See the [authored-turn contract](https://docs.mindroom.chat/hooks/#authored-turns) for signatures, the required revocable authorizer, and supported routes.
 It also adds [`verified_message_room_state`](#verifying-a-message-and-reading-room-state) and [`acknowledged_authored_reply`](#finding-an-acknowledged-authored-reply) for authenticated plugin routes.

@@ -224,6 +224,7 @@ It does not parse `SKILL.md` contents or evaluate skill eligibility, and it does
 
 `PLUGIN_API_VERSION` in `mindroom.plugin_api` is the version, as `(major, minor)`, of what this page and [Hooks](hooks.md) let plugins use: the manifest format, and the names they say to import from `mindroom.plugin_api` and the other modules they name.
 A change that only adds to the API bumps the minor version, so a plugin written for an earlier minor of the same major keeps working.
+Plugin API 1.73 adds [`client_session_guard`](#guarding-queued-http-writes) for work queued by a direct HTTP route.
 Plugin API 1.72 adds `turn:authored`, an isolated completion capability, `AfterResponseContext.authored_turn` for a verified live turn whose reply reached Matrix, and `ResponseResult.response_event_revision_id` to identify the answer revision when one Matrix event proves the write.
 See the [authored-turn contract](hooks.md#authored-turns) for signatures, the required revocable authorizer, and supported routes.
 It also adds [`verified_message_room_state`](#verifying-a-message-and-reading-room-state) and [`acknowledged_authored_reply`](#finding-an-acknowledged-authored-reply) for authenticated plugin routes.
@@ -1232,6 +1233,15 @@ A route that finds its room some other way awaits `require_room_member(request, 
 Either way the user is always the session's own: no parameter of the request can name another.
 It reads live membership through the Matrix client of a running MindRoom bot in the room, and answers 403 unless the user is joined.
 It answers 503 when membership is unavailable: `No running MindRoom bot is in this room.` lasts until a bot joins the room, `Room membership lookup failed; try again.` means the Matrix call failed or timed out, and `Room membership is unavailable.` means the API is served without MindRoom's bots, as outside `mindroom run` or while it stops.
+
+### Guarding queued HTTP writes
+
+On the direct HTTP request's loop, call `client_session_guard(request, user_id=user.user_id)` from `mindroom.plugin_http` with the authenticated user returned by `require_client_user` or another authenticated dependency.
+It returns a synchronous `Callable[[], bool]` tied to the exact bearer session and answers 401 for an invalid, expired, or mismatched session or an internal Matrix request.
+Call the guard after any queue or lock wait, immediately before authorizing the write; it is safe to call in a worker thread and does not retain the bearer token.
+The guard is false once the session expires, is revoked, or is evicted, even if the same user signs in again.
+It does not authorize the write, verify room access, stop an existing HTTP stream, or cancel a write already handed off.
+Plugins using it declare `"mindroom_plugin_api": "1.73"`.
 
 ### Reading a room
 

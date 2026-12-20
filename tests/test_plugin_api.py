@@ -902,6 +902,7 @@ _HTTP_EXPORTS = [
     "acknowledged_authored_reply",
     "client_origins",
     "client_rooms",
+    "client_session_guard",
     "client_stream",
     "client_user_oauth_access_token",
     "event_source_delivery_receipts",
@@ -940,6 +941,7 @@ _ELSEWHERE_SIGNATURES = {
     ),
     "mindroom.plugin_http.client_origins": "(connection)",
     "mindroom.plugin_http.client_rooms": "(request, candidates)",
+    "mindroom.plugin_http.client_session_guard": "(request, *, user_id)",
     "mindroom.plugin_http.client_stream": "(websocket, room_id, *, admit, allow_native_bearer, on_invalidation)",
     "mindroom.plugin_http.client_user_oauth_access_token": "(request, user, provider_id, agent_name)",
     "mindroom.plugin_http.event_source_delivery_receipts": "(request, user, source_id, *, event_id, dedupe_key, trigger_id, room_id)",
@@ -969,7 +971,7 @@ _ELSEWHERE_SIGNATURES = {
 }
 
 # The plugin API version these pins describe, and their digest.
-_PINNED_VERSION = ((1, 72), "92b55aa6c87f60454b0ea5cb04f19d564bcb7f75ee5f6b83efefe3521c8bb8ec")
+_PINNED_VERSION = ((1, 73), "77ae3872fe0f9b7058151b5c433aa503767b6c7b0e8bfc698a530b8cd51dbbcb")
 
 
 def _is_enum(obj: object) -> bool:

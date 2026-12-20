@@ -6,6 +6,7 @@ import asyncio
 import secrets
 import time
 from dataclasses import dataclass, field
+from threading import Event
 from typing import TYPE_CHECKING
 
 from fastapi import APIRouter, FastAPI, HTTPException, Request, WebSocket
@@ -30,6 +31,7 @@ __all__ = [
     "ClientSessionStore",
     "allowed_client_origin",
     "authenticated_client_user_id",
+    "client_session_guard",
     "client_session_store",
     "client_sessions_health",
     "exchange_openid_token",
@@ -43,7 +45,7 @@ __all__ = [
 ]
 
 CLIENT_SESSION_TTL_SECONDS = 3600
-# About 13 MB when full; high enough that sign-ins evict only their own user's sessions in practice.
+# High enough that sign-ins evict only their own user's sessions in practice.
 _CLIENT_SESSION_CAPACITY = 10_000
 _CLIENT_SESSIONS_PER_USER = 8
 _BEARER_PREFIX = "bearer "
@@ -65,6 +67,7 @@ class ClientSession:
     revoked: asyncio.Event = field(default_factory=asyncio.Event, repr=False, compare=False)
     # Some users of this store bind sessions to their client and deployment origins.
     origins: tuple[str, str] | None = None
+    _invalidated: Event = field(default_factory=Event, init=False, repr=False, compare=False)
 
 
 class ClientSessionStore:
@@ -90,7 +93,9 @@ class ClientSessionStore:
 
     def revoke(self, token: str) -> None:
         """End ``token``'s session at once; the token must name a stored session."""
-        session = self._sessions.pop(token)
+        session = self._sessions[token]
+        session._invalidated.set()
+        del self._sessions[token]
         tokens = self._tokens_by_user[session.user_id]
         tokens.remove(token)
         if not tokens:
@@ -147,6 +152,22 @@ def presented_session(request: Request) -> ClientSession:
     return _bearer_session(request)
 
 
+def client_session_guard(request: Request, *, user_id: str) -> Callable[[], bool]:
+    """Capture a worker-safe veto for the exact direct bearer session on the HTTP loop, or answer 401."""
+    if AUTHENTICATED_USER_SCOPE_KEY in request.scope:
+        raise _client_session_required()
+    session = presented_session(request)
+    if session.user_id != user_id:
+        raise _client_session_required()
+    clock = client_session_store(request.app).clock
+    expires_at, invalidated = session.expires_at, session._invalidated
+
+    def current() -> bool:
+        return clock() < expires_at and not invalidated.is_set()
+
+    return current
+
+
 def presented_ws_session(websocket: WebSocket) -> ClientSession:
     """Return the native websocket's live bearer session after the route checks its transport policy."""
     return _bearer_session(websocket)
@@ -189,8 +210,12 @@ def _live_session(app: FastAPI, token: str) -> ClientSession:
     store = ensure_app_state(app).client_sessions
     session = store.lookup(token) if store is not None else None
     if session is None:
-        raise HTTPException(401, "Missing, invalid or expired client session.", headers={"WWW-Authenticate": "Bearer"})
+        raise _client_session_required()
     return session
+
+
+def _client_session_required() -> HTTPException:
+    return HTTPException(401, "Missing, invalid or expired client session.", headers={"WWW-Authenticate": "Bearer"})
 
 
 def allowed_client_origin(websocket: WebSocket) -> bool:
