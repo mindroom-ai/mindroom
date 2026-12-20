@@ -17,7 +17,7 @@ Choose a task or match the URL fragment:
   `#oauth-providers` `#additional-google-workspaces` `#google-cloud-tools` `#additional-atlassian-connections`
 
 - MCP servers & HTTP routes: `page__plugins__mcp-servers-http-routes.md`
-  `#mcp-servers` `#http-routes` `#reading-a-room` `#posting-to-a-room` `#an-agents-terminals` `#the-callers-own-connections` `#websocket-routes`
+  `#mcp-servers` `#http-routes` `#reading-a-room` `#verifying-a-message-and-reading-room-state` `#posting-to-a-room` `#an-agents-terminals` `#the-callers-own-connections` `#websocket-routes`
 
 - Plugin context & lifecycle: `page__plugins__plugin-context-lifecycle.md`
   `#plugin-context` `#plugin-lifecycle`

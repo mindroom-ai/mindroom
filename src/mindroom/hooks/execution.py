@@ -455,7 +455,11 @@ async def emit_authored_turn(registry: HookRegistry, context: AuthoredTurnContex
                 break
             offered = True
             invocation = await _invoke_hook(hook, _bind_hook_context(registry, hook, context))
-            if isinstance(reply := invocation.value, AuthoredReply) and isinstance(reply.text, str) and reply.text.strip():
+            if (
+                isinstance(reply := invocation.value, AuthoredReply)
+                and isinstance(reply.text, str)
+                and reply.text.strip()
+            ):
                 return offered, reply
         return offered, None
     finally:
