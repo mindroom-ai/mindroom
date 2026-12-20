@@ -122,7 +122,7 @@ describe('BillingPage', () => {
     expect(await screen.findByText(shown)).toBeInTheDocument()
   })
 
-  it('shows an account without a plan as No plan with a way to choose one', async () => {
+  it('hides purchase options for an account without a plan', async () => {
     ;(useSubscription as jest.Mock).mockReturnValue({
       subscription: { tier: 'free', status: 'active', stripe_subscription_id: null },
       loading: false,
@@ -139,8 +139,9 @@ describe('BillingPage', () => {
     expect(screen.queryByText('$0/month')).not.toBeInTheDocument()
     expect(screen.queryByText('Active')).not.toBeInTheDocument()
     expect(screen.queryByText('Plan Includes:')).not.toBeInTheDocument()
-    expect(screen.getByRole('link', { name: 'Choose a plan' })).toHaveAttribute('href', '/dashboard/billing/upgrade')
-    expect(screen.getByText(/Choose a plan to run a hosted MindRoom instance\./)).toBeInTheDocument()
+    expect(screen.getByText(/isn’t accepting new customers/)).toBeInTheDocument()
+    expect(screen.queryByText('Available Plans')).not.toBeInTheDocument()
+    expect(screen.queryByText(/Choose a plan/i)).not.toBeInTheDocument()
     expect(screen.queryByText(/free trial/i)).not.toBeInTheDocument()
   })
 

@@ -110,14 +110,14 @@ describe('InstancePage', () => {
     expect(screen.queryByRole('heading', { name: 'Members' })).not.toBeInTheDocument()
   })
 
-  it('asks an account without a plan to choose one', async () => {
+  it('points an account without a plan to billing', async () => {
     ;(useSubscription as jest.Mock).mockReturnValue({ subscription: { tier: 'free', can_run_instances: false, stripe_subscription_ended: true }, loading: false })
     ;(listInstances as jest.Mock).mockResolvedValue({ instances: [] })
 
     render(<InstancePage />)
 
-    expect(await screen.findByRole('button', { name: 'Choose a plan' })).toBeInTheDocument()
-    expect(screen.getByText(/Choose a plan to run a hosted instance\./)).toBeInTheDocument()
+    expect(await screen.findByRole('button', { name: 'View billing' })).toBeInTheDocument()
+    expect(screen.getByText(/A subscription is required to run a hosted instance\./)).toBeInTheDocument()
   })
 
   it('does not stringify a missing subdomain in instance details or support mailto body', async () => {

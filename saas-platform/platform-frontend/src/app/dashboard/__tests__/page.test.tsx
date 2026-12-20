@@ -55,8 +55,7 @@ describe('DashboardPage', () => {
 
     expect(await screen.findByText('Welcome! You have access to shared MindRoom workspaces.')).toBeInTheDocument()
     expect(screen.getByRole('heading', { name: 'Shared Workspaces' })).toBeInTheDocument()
-    expect(screen.getByRole('link', { name: 'Want your own hosted MindRoom? Choose a plan' }))
-      .toHaveAttribute('href', '/dashboard/billing/upgrade')
+    expect(screen.queryByRole('link', { name: /choose a plan/i })).not.toBeInTheDocument()
     expect(screen.queryByText(/currently offline/)).not.toBeInTheDocument()
     expect(screen.queryByRole('heading', { name: 'Quick Actions' })).not.toBeInTheDocument()
     expect(setupAccount).not.toHaveBeenCalled()

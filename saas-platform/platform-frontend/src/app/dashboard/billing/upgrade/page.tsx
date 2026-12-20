@@ -5,7 +5,7 @@ import { useRouter } from 'next/navigation'
 import { Check, ArrowLeft, Sparkles } from 'lucide-react'
 import { useSubscription } from '@/hooks/useSubscription'
 import { currentPlanTier, planState } from '@/lib/plan-state'
-import { isDowngrade, planRank, trialDays } from '@/lib/pricing-config'
+import { isDowngrade, planRank } from '@/lib/pricing-config'
 import { createCheckoutSession, getPricingConfig, type PricingConfig } from '@/lib/api'
 import { logger } from '@/lib/logger'
 
@@ -29,7 +29,7 @@ export default function UpgradePage() {
   useEffect(() => {
     // Pre-select a plan, keeping any plan already chosen. An account still on a plan accepts only an upgrade
     // named in `?plan=`; otherwise take that plan, then the plan Stripe ended, then the recommended one.
-    if (loading || !pricingConfig) return
+    if (loading || !pricingConfig || planState(subscription) === 'none') return
     const currentTier = currentPlanTier(subscription)
     const requestedPlan = new URLSearchParams(window.location.search).get('plan')
     const { plans } = pricingConfig
@@ -39,9 +39,8 @@ export default function UpgradePage() {
     if (currentTier) {
       initialPlan = isPlan(requestedPlan) && planRank(plans, requestedPlan) > planRank(plans, currentTier) ? requestedPlan : undefined
     } else {
-      const endedPlan = planState(subscription) === 'ended' ? subscription?.tier : null
       const recommendedPlan = Object.entries(plans).find(([_, plan]) => plan.recommended)?.[0]
-      initialPlan = [requestedPlan, endedPlan, recommendedPlan].find(isPlan)
+      initialPlan = [requestedPlan, subscription?.tier, recommendedPlan].find(isPlan)
     }
     if (initialPlan) {
       setSelectedPlan(current => current ?? initialPlan)
@@ -79,6 +78,10 @@ export default function UpgradePage() {
     )
   }
 
+  if (planState(subscription) === 'none') {
+    return <p className="p-6 dark:text-white">Hosted MindRoom isn’t accepting new customers.</p>
+  }
+
   if (!pricingConfig) {
     return (
       <div className="flex items-center justify-center h-screen">
@@ -88,7 +91,6 @@ export default function UpgradePage() {
   }
 
   const activeTier = currentPlanTier(subscription)
-  const trialDayCount = trialDays(pricingConfig)
   const discountPercentage = pricingConfig.discounts?.annual_percentage || 20
 
   // Keep the pricing config order, omitting the no-plan state.
@@ -303,9 +305,6 @@ export default function UpgradePage() {
       <div className="mt-8 p-4 bg-blue-50 dark:bg-blue-900/20 border border-blue-200 dark:border-blue-800 rounded-lg">
         <h4 className="font-semibold text-blue-900 dark:text-blue-300 mb-2">Good to know</h4>
         <ul className="text-sm text-blue-800 dark:text-blue-400 space-y-1">
-          {planState(subscription) === 'none' && trialDayCount > 0 && (
-            <li>• Your first plan starts with a {trialDayCount}-day free trial</li>
-          )}
           <li>• Cancel or change your plan anytime</li>
           <li>• {billingCycle === 'yearly' ? `Save ${discountPercentage}% with annual billing` : `Switch to yearly billing and save ${discountPercentage}%`}</li>
           <li>• An upgrade starts a new billing period right away</li>

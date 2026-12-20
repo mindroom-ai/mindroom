@@ -108,14 +108,14 @@ describe('UpgradePage', () => {
     expect(screen.queryByText(/free trial/)).not.toBeInTheDocument()
   })
 
-  it('offers a paid checkout to a first-time customer when new trials are disabled', async () => {
-    ;(getPricingConfig as jest.Mock).mockResolvedValue({ ...pricing, trial: { ...pricing.trial, enabled: false } })
+  it('does not offer checkout to a free account following a plan link', async () => {
+    window.history.pushState({}, '', '/dashboard/billing/upgrade?plan=pro')
     ;(useSubscription as jest.Mock).mockReturnValue({ subscription: { tier: 'free' }, loading: false })
 
     render(<UpgradePage />)
 
-    expect(await screen.findByText(/Selected:/)).toHaveTextContent('Selected: Hobby')
-    expect(screen.getByRole('button', { name: 'Continue to Checkout' })).toBeEnabled()
-    expect(screen.queryByText(/free trial/)).not.toBeInTheDocument()
+    expect(await screen.findByText(/isn’t accepting new customers/)).toBeInTheDocument()
+    expect(screen.queryByRole('heading', { name: 'Pro' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /Checkout/ })).not.toBeInTheDocument()
   })
 })

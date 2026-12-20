@@ -5,7 +5,7 @@ import { useSubscription, type Subscription } from '@/hooks/useSubscription'
 import { createPortalSession, getPricingConfig, type PricingConfig } from '@/lib/api'
 import { logger } from '@/lib/logger'
 import Link from 'next/link'
-import { formatRecordedPrice, isDowngrade, trialDays } from '@/lib/pricing-config'
+import { formatRecordedPrice, isDowngrade } from '@/lib/pricing-config'
 import { currentPlanTier, planState } from '@/lib/plan-state'
 import { DashboardLoader } from '@/components/dashboard/DashboardLoader'
 import { Loader2, CreditCard, Check, RefreshCw } from 'lucide-react'
@@ -72,7 +72,6 @@ export default function BillingPage() {
   const state = planState(subscription)
   const hasPlan = state !== 'none'
   const activePlanTier = currentPlanTier(subscription)
-  const trialDayCount = trialDays(pricingConfig)
   const currentPlan = pricingConfig.plans[subscription?.tier || 'free']
   const features = currentPlan?.features || []
   const tierInfo = {
@@ -170,9 +169,9 @@ export default function BillingPage() {
 
             {!hasPlan && (
               <p className="text-sm text-gray-600 dark:text-gray-400 mb-4">
-                Choose a plan to run a hosted MindRoom instance{trialDayCount > 0 ? `; your first plan starts with a ${trialDayCount}-day free trial` : ''}.{' '}
-                <Link href="/dashboard/billing/upgrade" className="font-semibold text-brand-700 hover:underline dark:text-brand-400">
-                  Choose a plan
+                Hosted MindRoom isn’t accepting new customers.{' '}
+                <Link href="/#self-host" className="font-semibold text-brand-700 hover:underline dark:text-brand-400">
+                  Self-host MindRoom
                 </Link>
               </p>
             )}
@@ -282,7 +281,7 @@ export default function BillingPage() {
       </div>
 
       {/* Payment Method */}
-      <div className="bg-white dark:bg-gray-800 rounded-lg p-6 shadow-sm">
+      {hasPlan && <div className="bg-white dark:bg-gray-800 rounded-lg p-6 shadow-sm">
         <h2 className="text-xl font-bold mb-4 dark:text-white">Payment Method</h2>
         {activePlanTier && subscription?.stripe_subscription_id ? (
           <>
@@ -309,10 +308,10 @@ export default function BillingPage() {
             </button>
           </>
         )}
-      </div>
+      </div>}
 
-      {/* Available Plans - Show for all users */}
-      <div className="bg-white dark:bg-gray-800 rounded-lg p-6 shadow-sm">
+      {/* Available Plans */}
+      {hasPlan && <div className="bg-white dark:bg-gray-800 rounded-lg p-6 shadow-sm">
         <h2 className="text-xl font-bold mb-4 dark:text-white">Available Plans</h2>
         <div className="grid md:grid-cols-3 gap-4">
           {Object.entries(pricingConfig.plans)
@@ -370,7 +369,7 @@ export default function BillingPage() {
             View all plans and billing options →
           </button>
         </div>
-      </div>
+      </div>}
     </div>
   )
 }

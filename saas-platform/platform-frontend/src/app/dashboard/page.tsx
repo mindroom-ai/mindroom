@@ -10,7 +10,6 @@ import { DashboardLoader } from '@/components/dashboard/DashboardLoader'
 import { Card } from '@/components/ui/Card'
 import { useEffect, useState } from 'react'
 import { useRouter } from 'next/navigation'
-import Link from 'next/link'
 import { listMyMemberships, setSsoCookie, setupAccount, type SharedWorkspace } from '@/lib/api'
 import { planState } from '@/lib/plan-state'
 import { logger } from '@/lib/logger'
@@ -132,11 +131,6 @@ export default function DashboardPage() {
         </div>
       )}
       {!!workspaces?.length && <SharedWorkspacesCard workspaces={workspaces} />}
-      {sharedOnly && (
-        <Link href="/dashboard/billing/upgrade" className="inline-block text-sm text-gray-600 underline underline-offset-2 hover:text-gray-900 dark:text-gray-400 dark:hover:text-gray-200">
-          Want your own hosted MindRoom? Choose a plan
-        </Link>
-      )}
     </div>
   )
 }
