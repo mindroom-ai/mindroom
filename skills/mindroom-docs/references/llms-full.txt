@@ -4264,7 +4264,8 @@ If semantic search is unavailable, `memory` search reports the failure and can s
 If the graph database itself is unavailable, you can still save notes and manage saved notes and existing corrections by ID.
 
 Restarts retain the graph and notes.
-Raising `knowledge_graph.generation` or changing to an incompatible embedder starts a fresh learned graph without backfill and keeps explicit notes and corrections.
+A new `knowledge_graph.generation` or incompatible embedder combination starts a learned graph without backfill and keeps explicit notes and corrections.
+Switching back to an earlier generation and embedder combination reuses its learned graph and ingestion progress if retained; switching does not erase them.
 
 ## Backend: `mem0`
 

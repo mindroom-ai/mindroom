@@ -587,6 +587,7 @@ def execute_agent_tool_call(
     authorize: Callable[[], Awaitable[None]] | None = None,
     requirement: RunRequirement | None = None,
     validation_parameters: Mapping[str, object] | None = None,
+    observe_memory_proposal: bool = True,
 ) -> AsyncIterator[AgentToolCallEvent]:
     """Execute a prepared call without a provider request or transcript insertion.
 
@@ -594,6 +595,7 @@ def execute_agent_tool_call(
     events require the response owner's control adapter; never bypass pause checks.
     Closing/cancelling waits for the synchronous leaves a call started before releasing the catalog.
     Validation and argument-error hints use the binding schema unless the caller supplies its own projection.
+    A host that observes fresh proposals before its own admission gates must not observe them again here.
     """
     return _execute_agent_tool_call(
         binding,
@@ -602,6 +604,7 @@ def execute_agent_tool_call(
         authorize=authorize,
         requirement=requirement,
         validation_parameters=validation_parameters,
+        observe_memory_proposal=observe_memory_proposal,
     )
 
 
@@ -638,6 +641,8 @@ async def _admit_call(
     arguments: dict[str, object],
     requirement: RunRequirement | None,
     validation_parameters: Mapping[str, object] | None,
+    *,
+    observe_memory_proposal: bool,
 ) -> AgentToolCallStep | AgentToolCallWaiting | None:
     """Validate, plan, and charge the call under the catalog's admission lock."""
     catalog = binding.catalog
@@ -653,7 +658,7 @@ async def _admit_call(
             validate_tool_arguments(validation_parameters, arguments, nullable_optional_parameters=nullable)
     except InvalidToolArgumentsError as exc:
         return _failure(binding, call_id, arguments, _invalid_arguments_reason(binding, arguments) or str(exc))
-    if requirement is None and is_memory_write(binding.function, arguments):
+    if observe_memory_proposal and requirement is None and is_memory_write(binding.function, arguments):
         await record_memory_write_proposal()
     limit = catalog.max_tool_calls_per_turn
     if limit is not None and catalog._call_count >= limit:
@@ -719,6 +724,7 @@ async def _execute_agent_tool_call(
     authorize: Callable[[], Awaitable[None]] | None = None,
     requirement: RunRequirement | None = None,
     validation_parameters: Mapping[str, object] | None = None,
+    observe_memory_proposal: bool = True,
 ) -> AsyncIterator[AgentToolCallEvent]:
     catalog = binding.catalog
     # The call runs with the arguments it was admitted with, whatever the caller does with its dict later.
@@ -728,7 +734,14 @@ async def _execute_agent_tool_call(
         binding,
         authorize,
         exclusive=binding.function.controls_run,
-        admit=lambda: _admit_call(binding, call_id, arguments, requirement, validation_parameters),
+        admit=lambda: _admit_call(
+            binding,
+            call_id,
+            arguments,
+            requirement,
+            validation_parameters,
+            observe_memory_proposal=observe_memory_proposal,
+        ),
     ) as early:
         if early is not None:
             yield early

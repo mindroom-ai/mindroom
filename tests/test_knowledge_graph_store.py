@@ -66,6 +66,8 @@ if TYPE_CHECKING:
     from graphiti_core.prompts.models import Message
     from pydantic import BaseModel
 
+    from mindroom.knowledge_graph.store import _OpenGraph
+
 ALPHA = GraphScope(agent_name="mind", execution_identity=None, graph_name="kg_" + "a" * 24)
 BETA = GraphScope(agent_name="mind", execution_identity=None, graph_name="kg_" + "b" * 24)
 GAMMA = replace(ALPHA, graph_name="kg_" + "c" * 24)
@@ -1454,6 +1456,33 @@ async def test_queued_shared_graph_memory_scope_becomes_stale_when_private(store
 
     with pytest.raises(StaleGraphScopeError):
         await asyncio.wait_for(store._run(borrow_after_reload()), timeout=15)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("edit", [False, True])
+async def test_graph_memory_scope_is_rechecked_after_cold_open(
+    store: GraphitiStore,
+    monkeypatch: pytest.MonkeyPatch,
+    edit: bool,
+) -> None:
+    """A scope change while the database is opening must prevent the leased operation."""
+    config = store._config_provider()
+    config.agents["mind"].memory_backend = "graph"
+    scope = graph_scope("mind", config, store._runtime_paths, None)
+    updated = config.model_copy(deep=True)
+    updated.knowledge_graph.generation += 1
+    original = store._open_graph
+
+    async def open_during_reload(name: str, embedder: MindRoomEmbedder) -> _OpenGraph:
+        opened = await original(name, embedder)
+        store._config_provider = lambda: updated
+        return opened
+
+    monkeypatch.setattr(store, "_open_graph", open_during_reload)
+    operation = AsyncMock()
+    with pytest.raises(StaleGraphScopeError):
+        await store._run_scoped(scope, operation, edit=edit)
+    operation.assert_not_awaited()
 
 
 @pytest.mark.asyncio

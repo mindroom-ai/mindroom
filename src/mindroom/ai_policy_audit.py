@@ -469,13 +469,19 @@ def _memory_sites(config: Config) -> Iterator[_Site]:
     if memory.auto_flush.enabled and "file" in backends:
         yield _Site("memory.auto_flush.extractor.model", "memory", memory.auto_flush.extractor.model)
     uses_mem0 = "mem0" in (backends or {memory.backend}) or any(team_uses_mem0(config, name) for name in config.teams)
-    graph = config.memory.backend == "graph" or bool(config.graph_store_agents())
+    graph_agents = config.graph_store_agents()
+    graph = config.memory.backend == "graph" or bool(graph_agents)
     if semantic_embedder_configured(config):
         yield _Site("memory.embedder", "embedding", embedder)
     if uses_mem0:
         yield _Site("memory.llm", "memory", mem0_llm)
     yield from _scoped_mem0_sites(config, embedder, mem0_llm)
     yield _Site("knowledge_graph.model", "memory", config.knowledge_graph.model if graph else None)
+    for name in graph_agents:
+        if _has_zone(config, name):
+            site = _agent_site(name)
+            yield _Site(f"{site}.knowledge_graph.model", "memory", config.knowledge_graph.model, owner=name)
+            yield _Site(f"{site}.memory.embedder", "embedding", embedder, owner=name)
     for name, base in config.knowledge_bases.items():
         if base.mode == "semantic":
             yield _Site(f"knowledge_bases.{name}.chunk_context_model", "memory", base.chunk_context_model)

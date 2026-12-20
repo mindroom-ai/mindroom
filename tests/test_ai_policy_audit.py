@@ -1879,6 +1879,39 @@ def test_strict_audits_scoped_mem0_destinations_including_implicit_llm(
     assert "agents.local.memory.llm" not in team_primary
 
 
+def test_strict_audits_graph_destinations_under_each_agent_zone(tmp_path: Path) -> None:
+    """Global permission does not grant a graph-using agent access outside its own zone."""
+    source = {
+        "ai_policy": {"default": ["local", "remote"]},
+        "models": {
+            "default": {"provider": "ollama", "id": "local", "tags": ["local"]},
+            "extract": {"provider": "openai", "id": "extract", "tags": ["remote"]},
+        },
+        "agents": {
+            "local": {"display_name": "Local", "allow_ai_tags": ["local"]},
+            "research": {
+                "display_name": "Research",
+                "allow_ai_tags": ["local"],
+                "knowledge_graph": True,
+                "memory_backend": "none",
+            },
+            "open": {"display_name": "Open"},
+        },
+        "memory": {"backend": "graph", "embedder": {"provider": "ollama", "tags": ["remote"]}},
+        "knowledge_graph": {"model": "extract"},
+    }
+    report = _strict_report(_write_config(tmp_path, source), exit_code=1)
+    primary = _primary_by_site(report)
+    assert {site for site, row in primary.items() if row["verdict"] == "BLOCK"} == {
+        f"agents.{agent}.{site}"
+        for agent in ("local", "research")
+        for site in ("knowledge_graph.model", "memory.embedder")
+    }
+    for site in ("knowledge_graph.model", "memory.embedder"):
+        assert primary[site]["verdict"] == "ALLOW"
+        assert f"agents.open.{site}" not in primary
+
+
 @pytest.mark.parametrize("global_policy", [None, {"default": ["local", "external"]}])
 def test_strict_audits_reactive_trigger_triage_under_target_scope(
     tmp_path: Path,

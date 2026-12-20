@@ -405,7 +405,28 @@ class KnowledgeGraphIngestionWorker:
             [unreadable.error for unreadable in scan.unreadable],
         )
 
-    async def _ingest(  # noqa: C901 - both episode kinds share one cursor and retry path
+    async def _unredacted(
+        self,
+        scope: GraphScope,
+        state: _GraphState,
+        sessions: dict[str, IngestionSessionState],
+        session: DueConversation,
+        now: float,
+    ) -> list[LoggedRun] | None:
+        try:
+            kept = await unredacted(session, scope.agent_name, self.redacted_event_ids)
+            if kept is not None or not scope.memory:
+                return kept
+            msg = "Redaction decisions are unavailable"
+            raise RuntimeError(msg)  # noqa: TRY301 - unavailable and failed checks share backoff
+        except Exception as exc:
+            # One conversation whose redactions cannot be checked must not stop the agent's others.
+            self._hold_failure(scope, "Knowledge graph ingestion could not check a conversation for redactions", exc)
+            _back_off(sessions.setdefault(session.session_id, _new_session_state()), now)
+            await self._persist(scope.graph_name, state)
+            return None
+
+    async def _ingest(  # noqa: C901, PLR0911, PLR0912 - both episode kinds share one cursor and retry path
         self,
         config: Config,
         scope: GraphScope,
@@ -422,14 +443,7 @@ class KnowledgeGraphIngestionWorker:
         or the first episode failed and waits for its retry.
         """
         settings = config.knowledge_graph.ingest
-        try:
-            kept = await unredacted(session, scope.agent_name, self.redacted_event_ids)
-        except Exception as exc:
-            # One conversation whose redactions cannot be checked must not stop the agent's others.
-            self._hold_failure(scope, "Knowledge graph ingestion could not check a conversation for redactions", exc)
-            _back_off(sessions.setdefault(session.session_id, _new_session_state()), now)
-            await self._persist(scope.graph_name, state)
-            kept = None
+        kept = await self._unredacted(scope, state, sessions, session, now)
         if kept is None:
             return None
         kinds = ("memory_human",) if scope.memory else _EPISODE_KINDS
@@ -476,6 +490,14 @@ class KnowledgeGraphIngestionWorker:
                     display_names=display_names,
                 )
             for rendered in (episode for episode in episodes if episode.progress > marker):
+                if scope.memory:
+                    # While waiting for ACKs or a previous extraction, a redaction can remove this suffix.
+                    checked = await self._unredacted(scope, state, sessions, session, now)
+                    if checked is None:
+                        return False if added else None
+                    kept = checked
+                    if not kept or rendered.progress[0] > kept[-1].seq:
+                        break
                 if self.config_provider() is not config:
                     return clean if added else None
                 usage = UsageTarget(

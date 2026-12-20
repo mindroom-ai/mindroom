@@ -301,7 +301,11 @@ def _lost_sources(
     if set(deleted).isdisjoint(sources.discovery_event_ids):
         return False
     # Only reruns depend on every discovered source without owning any of them.
-    event = journal.load(transaction, principal_id, sources.pending_event_ids[0])
+    return _is_rerun_source(transaction, principal_id, sources.pending_event_ids[0])
+
+
+def _is_rerun_source(transaction: Transaction, principal_id: str, event_id: str) -> bool:
+    event = journal.load(transaction, principal_id, event_id)
     return event is not None and event.kind is EventKind.TURN_RERUN
 
 
@@ -1023,12 +1027,21 @@ def _veto_memory_proposal(transaction: Transaction, principal_id: str, reply_id:
         return False
     sources = span.sources.discovery_event_ids or span.sources.logical_source_event_ids
     if len(sources) == 1:
+        source = sources[0]
+        # A routed original is evidence; a reaction rerun only names the original for redaction discovery.
+        if source not in span.sources.logical_source_event_ids and _is_rerun_source(
+            transaction,
+            principal_id,
+            span.sources.pending_event_ids[0],
+        ):
+            return True
         transaction.execute(
             """
             UPDATE journal_events SET memory_mutation = TRUE
-            WHERE principal_id = ? AND event_id = ? AND first_memory_scope NOT IN ('', '-') AND NOT memory_mutation
+            WHERE principal_id = ? AND event_id = ? AND first_memory_scope NOT IN ('', '-')
+              AND memory_answer_run_id IS NULL AND NOT memory_mutation
             """,
-            (principal_id, sources[0]),
+            (principal_id, source),
         )
     return True
 

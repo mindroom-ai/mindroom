@@ -15,6 +15,7 @@ if TYPE_CHECKING:
     from mindroom.tool_system.tool_function import ToolFunction
 
 __all__ = [
+    "MEMORY_WRITE_ACTIONS",
     "is_memory_write",
     "record_call",
     "record_memory_write_proposal",
@@ -51,12 +52,15 @@ class _ToolCallRecorder(Protocol):
 _recorder: ContextVar[_ToolCallRecorder | None] = ContextVar("mindroom_tool_call_recorder", default=None)
 
 
+MEMORY_WRITE_ACTIONS = ("add", "update", "delete")
+
+
 def is_memory_write(function: ToolFunction, arguments: Mapping[str, object]) -> bool:
     """Identify a write action of the canonical memory tool."""
     return (
         function.registered_toolkit == "memory"
         and function.name == "memory"
-        and arguments.get("action") in ("add", "update", "delete")
+        and arguments.get("action") in MEMORY_WRITE_ACTIONS
     )
 
 

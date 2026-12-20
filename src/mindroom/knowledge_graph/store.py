@@ -596,6 +596,7 @@ class GraphitiStore:
     ) -> T:
         async def leased() -> T:
             async with self._graphiti_client(scope) as graphiti:
+                self._require_scope(scope, self._config_provider())
                 return await operation(graphiti)
 
         async def locked() -> T:
