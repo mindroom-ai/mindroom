@@ -406,6 +406,7 @@ async def test_pinned_openai_embedder_rejects_invalid_indices(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("default_httpx_ca")
 @pytest.mark.parametrize("ca_source", ["file", "directory"])
 async def test_pinned_openai_embedder_honors_runtime_ca_without_proxy_discovery(
     tmp_path: Path,
