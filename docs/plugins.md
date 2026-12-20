@@ -1424,6 +1424,8 @@ The caller must authenticate as the source author, and the exact responder must 
 The lookup returns `(event_id, revision_event_id)` for the latest completed reply to that exact source when its non-placeholder final write is acknowledged as one Matrix event.
 `expected_body` is optional and, if given, must exactly match the wording in that frozen final write.
 It returns `None` when the proof is unavailable, including a pending or split delivery or when the human event is only a steward discovery source.
+It can also return `None` temporarily while the responder's owned sync session has retained batches waiting to be consumed, even if those batches concern other rooms.
+Retry after sync catches up; a reply from an earlier room membership still returns `None`.
 Recovery does not replay any live hook, and this lookup neither sends a message nor returns any content or journal records.
 Use [`verified_message_room_state`](#verifying-a-message-and-reading-room-state) independently to verify the live revision, source, history access, and room state before releasing any content.
 Plugins using this helper declare `"mindroom_plugin_api": "1.72"`.
