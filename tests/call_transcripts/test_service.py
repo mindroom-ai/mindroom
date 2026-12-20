@@ -307,9 +307,10 @@ class FakeTranscriber:
         seconds: float,
         mime_type: str = "audio/wav",
         prompt: str | None = None,
+        word_times: bool = False,
     ) -> SpeechResult | None:
         """Record the request and answer ``text``."""
-        del config
+        del config, word_times
         assert audio.startswith({"audio/wav": b"RIFF", "audio/ogg": b"OggS"}[mime_type])
         self.requests.append((call_id, user_id, seconds))
         self.audio_types.append(mime_type)

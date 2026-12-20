@@ -48,3 +48,12 @@ def test_call_transcripts_refuse_unknown_fields() -> None:
     """A misspelled setting fails instead of being ignored."""
     with pytest.raises(ValidationError, match="notes_models"):
         CallTranscriptsConfig.model_validate({"notes_models": "notes"})
+
+
+def test_nemotron_requires_an_explicit_absolute_model_directory() -> None:
+    """The single opt-in is a local directory, not a command or implicit download."""
+    assert CallTranscriptsConfig().nemotron_model_dir is None
+    assert CallTranscriptsConfig(nemotron_model_dir="/local/model").nemotron_model_dir == "/local/model"
+    for invalid in ("", "models/nemotron", "https://example.org/model"):
+        with pytest.raises(ValidationError, match="absolute"):
+            CallTranscriptsConfig(nemotron_model_dir=invalid)

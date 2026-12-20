@@ -66,14 +66,19 @@ class CallTranscriptsRuntimeCoordinator:
     def bind_if_ready(self, config: Config, bots: Mapping[str, AgentBot]) -> None:
         """Start the loop, and read and post through the running bots while call transcripts are on."""
         self._loop.start()
-        if not config.calls.transcripts.enabled and self._service is not None:
-            # Writes under way stop now, and none is sent while call transcripts are off.
-            self._service.cancel_writes()
+        if self._service is not None:
+            if config.calls.transcripts.enabled:
+                self._service.configure_remote_speakers(config)
+            else:
+                # Writes under way stop now, and none is sent while call transcripts are off.
+                self._service.cancel_writes()
         self._bound = config.calls.transcripts.enabled and any(bot.running for bot in bots.values())
 
     def unbind(self) -> None:
         """Stop reading and posting through the bots, before any stops or is replaced; calls wait for the next bind."""
         self._bound = False
+        if self._service is not None:
+            self._service.configure_remote_speakers(None)
 
     async def stop(self) -> None:
         """Unbind the bots, stop the loop and the service, cancelling a pass and the messages being posted.

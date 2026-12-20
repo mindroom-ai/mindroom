@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import math
+import sqlite3
 import time
 from collections import deque
 from dataclasses import dataclass, replace
@@ -19,9 +20,11 @@ from mindroom.ai_policy import retained_destination
 from mindroom.background_tasks import create_background_task, run_coroutine_until_complete
 from mindroom.call_transcripts import access
 from mindroom.call_transcripts.access import CallRefusedError
+from mindroom.call_transcripts.diarization import REMOTE_PASS_SECONDS, RemoteClip
 from mindroom.call_transcripts.external_access import ExternalAccess, ExternalRoomReader
 from mindroom.call_transcripts.hints import participant_prompt
 from mindroom.call_transcripts.ogg_opus import InvalidOggOpusError, OggOpusTooLongError, ogg_opus_seconds
+from mindroom.call_transcripts.remote_speech import RemoteSpeech
 from mindroom.call_transcripts.segments import MAX_REMOTE_SPEAKER, validated_segments
 from mindroom.call_transcripts.store import StoredLine
 from mindroom.logging_config import get_logger
@@ -367,6 +370,7 @@ class _Transcriber(Protocol):
         seconds: float,
         mime_type: str = "audio/wav",
         prompt: str | None = None,
+        word_times: bool = False,
     ) -> SpeechResult | None:
         """Return what was said in ``audio``, None when it could not be transcribed."""
         ...
@@ -415,6 +419,7 @@ class CallTranscriptService:
         self._settling: dict[str, asyncio.Task[None]] = {}
         """Each call's one task making its Matrix writes, by call, so no call's writes wait for another's."""
         self._written_notes: dict[str, str] = {}
+        self._remote_speech = RemoteSpeech()
 
     def accepts_ogg_opus(self) -> bool:
         """Whether the operator has enabled Ogg/Opus for the currently configured STT endpoint."""
@@ -469,6 +474,9 @@ class CallTranscriptService:
             )
             await asyncio.to_thread(self._store.record_presence, call.id, user_id, at=now)
             if started:
+                if source_kind == "external":
+                    self.configure_remote_speakers(self._config_provider())
+                    self._remote_speech.begin(call.id, now)
                 logger.info("call_transcript_call_started", room_id=room_id, call_id=call.id)
             self._settle(call, now)
             return _call_view(call, await self._present(call, now))
@@ -565,6 +573,8 @@ class CallTranscriptService:
                     user for user, checked_in_at in present.items() if now - checked_in_at <= _PRESENCE_SECONDS
                 )
                 prompt = participant_prompt(user_id, active, name_for)
+            self.configure_remote_speakers(self._config_provider())
+            word_times = speaker_role == "remote" and self._remote_speech.collects(call.id, now)
             self._speaking.append(call.id)
         try:
             result = await self._transcribe(
@@ -575,6 +585,7 @@ class CallTranscriptService:
                 seconds=seconds,
                 mime_type=mime_type,
                 prompt=prompt,
+                word_times=word_times,
             )
             if result is not None and result.text == "":
                 # Speech-to-text heard no words: nothing is missing from the transcript, so there is no gap either.
@@ -615,6 +626,9 @@ class CallTranscriptService:
                         speaker_role=speaker_role,
                     )
                 line = await run_coroutine_until_complete(write)
+                if word_times and line is not None and result is not None and not segments:
+                    self.configure_remote_speakers(self._config_provider())
+                    self._remote_speech.retain(RemoteClip(line, audio, result.words), self._clock())
         finally:
             # In flight through the whole commit, even if the upload request is cancelled during the write.
             self._speaking.remove(call.id)
@@ -694,7 +708,9 @@ class CallTranscriptService:
             people.add(view.paused_by)
         names = await self._room.display_names(room_id, people)
         if viewer_id is None:
-            await self._external.require_unrevoked(call)
+            fresh = await self._external.require_unrevoked(call)
+            if fresh.ended_at is not None:
+                return LiveCall(call=None, lines=(), names={})
         elif (await self._external.require(call, viewer_id=viewer_id)).ended_at is not None:
             return LiveCall(call=None, lines=(), names={})
         return LiveCall(call=view, lines=lines, names=dict.fromkeys(people) if names is None else names)
@@ -706,6 +722,8 @@ class CallTranscriptService:
         calls, and starts each call's writes in its one task, so no slow write holds up another call or the next check.
         Returns the seconds to wait before the next tick: at most 15, less when a transcript message falls due sooner.
         """
+        self.configure_remote_speakers(self._config_provider())
+        self._remote_speech.expire(self._clock())
         due: list[float] = []
         for call in await asyncio.to_thread(self._store.calls):
             try:
@@ -727,6 +745,7 @@ class CallTranscriptService:
         is given up, deleting the call's lines; finished calls are forgotten. Nothing else changes, so calls carry on
         once call transcripts are back on. A call that cannot be checked is logged, and the others still are.
         """
+        self.configure_remote_speakers(None)
         for call in await asyncio.to_thread(self._store.calls):
             try:
                 await self._check_while_off(call)
@@ -752,8 +771,13 @@ class CallTranscriptService:
             ended_before=now - _GIVE_UP_AFTER_SECONDS,
         )
 
+    def configure_remote_speakers(self, config: Config | None) -> None:
+        """Fence retained audio and worker results across runtime changes, including an unbind."""
+        self._remote_speech.configure(config)
+
     def cancel_writes(self) -> None:
         """Cancel the calls' Matrix writes in progress at once: each is made after the next start, and posted once."""
+        self.configure_remote_speakers(None)
         for task in self._settling.values():
             task.cancel()
 
@@ -825,7 +849,9 @@ class CallTranscriptService:
 
     async def _end(self, call: StoredCall) -> StoredCall:
         """End a live call when it was last heard from; return it ended."""
-        await asyncio.to_thread(self._store.end_call, call.id, at=await self._last_heard(call))
+        ended_at = await self._last_heard(call)
+        await asyncio.to_thread(self._store.end_call, call.id, at=ended_at)
+        self._remote_speech.end(call.id, ended_at)
         logger.info("call_transcript_call_ended", room_id=call.room_id, call_id=call.id)
         return await self._fresh(call.id)
 
@@ -927,6 +953,7 @@ class CallTranscriptService:
         seconds: float,
         mime_type: str,
         prompt: str | None = None,
+        word_times: bool = False,
     ) -> SpeechResult | None:
         """Transcribe a stretch, giving up after 60 seconds so a stuck speech service cannot hold back the call."""
         try:
@@ -944,6 +971,7 @@ class CallTranscriptService:
                     seconds=seconds,
                     mime_type=mime_type,
                     prompt=prompt,
+                    word_times=word_times,
                 )
         except TimeoutError:
             logger.warning("call_transcript_transcription_timed_out", call_id=call_id, seconds=seconds)
@@ -992,12 +1020,14 @@ class CallTranscriptService:
                     return
                 await self._settle_step(call, attempt_at)
         except CallRefusedError as refusal:
+            self._remote_speech.discard(call_id)
             assert call is not None
             if refusal.code == "unavailable":
                 await self._postpone(call, reason="external-destination-unavailable", attempt_at=attempt_at)
             else:
                 self._written_notes.pop(call_id, None)
         except Exception:
+            self._remote_speech.discard(call_id)
             logger.exception("call_transcript_write_failed", call_id=call_id)
             if call is not None:
                 await self._postpone(call, reason="error", attempt_at=attempt_at)
@@ -1057,6 +1087,7 @@ class CallTranscriptService:
         external = call.source_kind == "external"
         if external:
             await self._external.require(call)
+            lines = await self._with_remote_speakers(call, lines)
         duration = round(call.ended_at - call.started_at)
         turns = _turns(lines, started_at=call.started_at if external else None, duration=duration)
         if not turns and all(line.reason != "not-transcribed" for line in lines):
@@ -1105,6 +1136,55 @@ class CallTranscriptService:
             transcript=transcript,
         )
         await self._post_message(call, message, with_notes=notes is not None)
+
+    async def _with_remote_speakers(self, call: StoredCall, lines: list[StoredLine]) -> list[StoredLine]:
+        """Complete the optional pass outside the room lock, then guard its durable publication input."""
+        assert call.ended_at is not None
+        self.configure_remote_speakers(self._config_provider())
+        generation = self._remote_speech.generation
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + REMOTE_PASS_SECONDS
+        try:
+            async with asyncio.timeout_at(deadline):
+                splits = await self._remote_speech.infer(call.id, lines, self._clock())
+            if splits is None:
+                return lines
+            await self._external.require(call, deadline=deadline)
+            async with asyncio.timeout_at(deadline) as budget, self._room_lock(call.room_id):
+                self.configure_remote_speakers(self._config_provider())
+                fresh = await self._external.require_unrevoked(call)
+                if (
+                    not splits
+                    or generation is not self._remote_speech.generation
+                    or not self._transcript_due(fresh, self._clock())
+                    or _past_a_day(fresh, self._clock())
+                ):
+                    return lines
+                # The bounded transaction owns its deadline once started, so a successful commit always supplies
+                # the lines used for the first send. Lifecycle cancellation still drains it without sending.
+                store_deadline = time.monotonic() + (deadline - loop.time())
+                budget.reschedule(None)
+                updated = await run_coroutine_until_complete(
+                    asyncio.to_thread(
+                        self._store.replace_remote_speech,
+                        call.id,
+                        ended_at=call.ended_at,
+                        originals=lines,
+                        splits=splits,
+                        deadline=store_deadline,
+                    ),
+                )
+                return lines if updated is None else updated
+        except TimeoutError:
+            pass
+        except CallRefusedError as refusal:
+            if refusal.code != "unavailable":
+                raise
+        except sqlite3.Error:
+            logger.warning("call_remote_speaker_write_failed")
+        # Ordinary publication still needs fresh eligibility before notes if the optional pass timed out or failed.
+        await self._external.require(call)
+        return lines
 
     async def _post_message(self, call: StoredCall, message: TranscriptMessage, *, with_notes: bool) -> None:
         """Post the call's message and finish it, or hold it a minute; notes then title the row's thread."""
@@ -1158,6 +1238,7 @@ class CallTranscriptService:
         ``event_id`` is the transcript linked from the row, if any; ``given_up`` explains a delivery abandoned.
         Once begun it is completed, its log included, though its task is cancelled meanwhile.
         """
+        self._remote_speech.discard(call.id)
 
         async def finish() -> None:
             speech_seconds = await asyncio.to_thread(

@@ -635,6 +635,7 @@ Matrix sync callback
 | `commands/config_commands.py` | Chat-based config commands (`!config`) |
 | `commands/config_confirmation.py` | Interactive config confirmation workflows |
 | `voice/handler.py` | Voice message download, transcription, mention normalization, and ASR cleanup; `transcribe_speech`, shared by voice messages, call transcripts, and dictation |
+| `voice/word_times.py` | Bounded alignment of incidental STT word times onto original transcript tokens |
 | `voice/wav.py` | The duration of an uploaded stretch of speech, read from its 16-bit PCM mono WAV header |
 | `voice/openai_realtime_speech.py` | OpenAI text-to-speech through the Realtime API, shared by voice messages, the `openai` toolkit, and cascaded calls |
 | `call_transcripts/service.py` | The rules of a call between people: who is in it, who may join or act on it, Pause, speech and its limits, its end, and each call's one task posting its row, its transcript message and the row's edits for the end and that message; and a call with an agent read as a live call, after any call between people in its room |
@@ -644,6 +645,9 @@ Matrix sync callback
 | `call_transcripts/routes.py` | `/api/call-transcripts/v1` over client sessions or Matrix HTTP: exact destination verification, native join, external start or heartbeat, leave, pause, speech, and live lines; 404 while transcripts are off, except live agent calls |
 | `call_transcripts/transcriber.py` | Speech-to-text of one stretch of a call through `transcribe_speech`, recording its usage |
 | `call_transcripts/segments.py` | Upload-relative speech results and validation of optional remote splits without losing transcript text |
+| `call_transcripts/remote_speech.py` | Bounded RAM retention and the single cancellable post-meeting slot for external remote uploads |
+| `call_transcripts/diarization.py` | Anonymous audio framing and conservative projection of exclusive evidence onto timed words |
+| `call_transcripts/nemotron_worker.py` | Isolated offline CPU decoder and inference entrypoint for pinned Nemotron 3 artifacts |
 | `call_transcripts/notes.py` | A finished call's notes from `calls.transcripts.notes_model`: what it was about, decisions, action items, and open questions |
 | `matrix_rtc/realtime_tts.py` | LiveKit TTS for cascaded calls on `gpt-realtime` models |
 | `matrix_rtc/live_webrtc.py` | Native GPT-Live WebRTC session for audio and consented video, with caller-bound delegation and media revocation |

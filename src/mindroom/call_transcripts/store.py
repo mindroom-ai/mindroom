@@ -8,15 +8,16 @@ method is one short transaction, so callers on the event loop run it in a thread
 from __future__ import annotations
 
 import sqlite3
+import time
 import uuid
 from contextlib import closing, contextmanager, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Literal, cast
 
-from mindroom.call_transcripts.segments import MAX_REMOTE_SPEAKER
+from mindroom.call_transcripts.segments import MAX_REMOTE_SPEAKER, SpeechResult, validated_segments
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Sequence
+    from collections.abc import Iterator, Mapping, Sequence
     from pathlib import Path
 
     from mindroom.call_transcripts.segments import SpeechSegment
@@ -326,8 +327,8 @@ class CallTranscriptStore:
                 id=uuid.uuid4().hex,
                 call_id=call_id,
                 user_id=user_id,
-                said_at=said_at + segment.start_ms / 1000.0,
-                seconds=(segment.end_ms - segment.start_ms) / 1000.0,
+                said_at=start,
+                seconds=seconds,
                 kind="speech",
                 text=segment.text,
                 reason=None,
@@ -335,12 +336,72 @@ class CallTranscriptStore:
                 remote_speaker=segment.remote_speaker,
             )
             for segment in segments
+            for start, seconds in [_time_remote_segment(said_at, segment)]
         ]
         with suppress(_SpeechBatchRefusedError), self._transaction() as connection:
             for line in lines:
                 if not _insert_line(connection, line):
                     raise _SpeechBatchRefusedError
             return lines[0] if lines else None
+        return None
+
+    def replace_remote_speech(
+        self,
+        call_id: str,
+        *,
+        ended_at: float,
+        originals: Sequence[StoredLine],
+        splits: Mapping[str, tuple[SpeechSegment, ...]],
+        deadline: float,
+    ) -> list[StoredLine] | None:
+        """Apply only validated splits to an unchanged, ended external transcript before its first send."""
+        with suppress(_SpeechBatchRefusedError), self._transaction(timeout=0) as connection:
+            connection.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
+            call = connection.execute(
+                "SELECT 1 FROM calls WHERE id = ? AND source_kind = 'external' AND ended_at = ?"
+                " AND transcript_done_at IS NULL AND NOT privacy_revoked",
+                (call_id, ended_at),
+            ).fetchone()
+            lines = _ordered_lines(connection, call_id)
+            if call is None:
+                return None
+            if lines != list(originals):
+                return lines
+            remote = {line.id: line for line in lines if line.kind == "speech" and line.speaker_role == "remote"}
+            if not splits.keys() <= remote.keys() or any(line.remote_speaker is not None for line in remote.values()):
+                return None
+            for key, segments in splits.items():
+                line = remote[key]
+                assert line.text is not None
+                validated = validated_segments(SpeechResult(line.text, segments), seconds=line.seconds)
+                if (
+                    time.monotonic() >= deadline
+                    or not validated
+                    or " ".join(segment.text for segment in validated) != line.text
+                ):
+                    raise _SpeechBatchRefusedError
+                first, *rest = validated
+                start, seconds = _time_remote_segment(line.said_at, first)
+                connection.execute(
+                    "UPDATE lines SET said_at = ?, seconds = ?, text = ?, remote_speaker = ? WHERE id = ?",
+                    (start, seconds, first.text, first.remote_speaker, line.id),
+                )
+                for segment in rest:
+                    start, seconds = _time_remote_segment(line.said_at, segment)
+                    piece = replace(
+                        line,
+                        id=uuid.uuid4().hex,
+                        said_at=start,
+                        seconds=seconds,
+                        text=segment.text,
+                        remote_speaker=segment.remote_speaker,
+                    )
+                    if not _insert_line(connection, piece):
+                        raise _SpeechBatchRefusedError
+            updated = _ordered_lines(connection, call_id)
+            if time.monotonic() >= deadline:
+                raise _SpeechBatchRefusedError
+            return updated
         return None
 
     def add_gap(
@@ -399,12 +460,7 @@ class CallTranscriptStore:
         A line ``after`` that is not one of the call's counts as none, so all are returned.
         """
         with closing(self._connect()) as connection:
-            rows = connection.execute(
-                "SELECT * FROM lines WHERE call_id = ?"
-                " AND rowid > coalesce((SELECT rowid FROM lines WHERE id = ? AND call_id = ?), 0) ORDER BY rowid",
-                (call_id, after, call_id),
-            ).fetchall()
-        return [_line(row) for row in rows]
+            return _ordered_lines(connection, call_id, after=after)
 
     def record_presence(self, call_id: str, user_id: str, *, at: float, left: bool = False) -> None:
         """Record that ``user_id``'s app checked in to the call at ``at``, and whether it left then.
@@ -438,9 +494,9 @@ class CallTranscriptStore:
             connection.execute(statement, parameters)
 
     @contextmanager
-    def _transaction(self) -> Iterator[sqlite3.Connection]:
+    def _transaction(self, *, timeout: float = 10) -> Iterator[sqlite3.Connection]:
         """Run the block as one write transaction, committing when it exits normally."""
-        with closing(self._connect()) as connection:
+        with closing(self._connect(timeout=timeout)) as connection:
             connection.execute("BEGIN IMMEDIATE")
             try:
                 yield connection
@@ -449,9 +505,9 @@ class CallTranscriptStore:
                 raise
             connection.execute("COMMIT")
 
-    def _connect(self) -> sqlite3.Connection:
+    def _connect(self, *, timeout: float = 10) -> sqlite3.Connection:
         # Do not enable WAL: runtime storage may use network filesystems or single-file backups.
-        connection = sqlite3.connect(self.path, timeout=10, isolation_level=None)
+        connection = sqlite3.connect(self.path, timeout=timeout, isolation_level=None)
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys = ON")
         return connection
@@ -518,6 +574,21 @@ def _end_pause(connection: sqlite3.Connection, call_id: str, *, at: float) -> No
             reason="paused",
         ),
     )
+
+
+def _time_remote_segment(said_at: float, segment: SpeechSegment) -> tuple[float, float]:
+    return said_at + segment.start_ms / 1000, (segment.end_ms - segment.start_ms) / 1000
+
+
+def _ordered_lines(connection: sqlite3.Connection, call_id: str, *, after: str | None = None) -> list[StoredLine]:
+    return [
+        _line(row)
+        for row in connection.execute(
+            "SELECT * FROM lines WHERE call_id = ?"
+            " AND rowid > coalesce((SELECT rowid FROM lines WHERE id = ? AND call_id = ?), 0) ORDER BY rowid",
+            (call_id, after, call_id),
+        )
+    ]
 
 
 def _insert_line(connection: sqlite3.Connection, line: StoredLine) -> bool:

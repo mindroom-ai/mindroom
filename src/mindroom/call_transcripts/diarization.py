@@ -24,9 +24,9 @@ if TYPE_CHECKING:
     from mindroom.call_transcripts.store import StoredLine
     from mindroom.voice.word_times import SpeechWord
 
-__all__ = ["RemoteClip", "attribute_remote"]
+__all__ = ["REMOTE_PASS_SECONDS", "RemoteClip", "attribute_remote"]
 
-_BUDGET_SECONDS = 40.0
+REMOTE_PASS_SECONDS = 40.0
 _MIN_EVIDENCE_FRAMES = math.ceil(3 * RATE / FRAME_SAMPLES)
 _CHILD_ENV = {
     "CUDA_VISIBLE_DEVICES": "",
@@ -72,7 +72,7 @@ class _Placement:
 async def attribute_remote(model_dir: Path, clips: Sequence[RemoteClip]) -> dict[str, tuple[SpeechSegment, ...]]:
     """Return validated splits, leaving all other lines unchanged; the single deadline includes worker launch."""
     try:
-        async with asyncio.timeout(_BUDGET_SECONDS):
+        async with asyncio.timeout(REMOTE_PASS_SECONDS):
             chunks, placements = await run_blocking_until_complete(_pack, clips)
             if not any(placed.clip.words and not placed.replayed for placed in placements):
                 return {}
@@ -101,7 +101,8 @@ def _pack(clips: Sequence[RemoteClip]) -> tuple[list[_AudioChunk], list[_Placeme
         cursor = first + samples
         packed.append(_AudioChunk(clip.audio, samples, separator))
         placements.append(_Placement(clip, first, cursor, duplicates[digest] > 1))
-        last_end = clip.line.said_at + clip.line.seconds
+        end = clip.line.said_at + clip.line.seconds
+        last_end = end if last_end is None else max(last_end, end)
     return packed, placements
 
 
