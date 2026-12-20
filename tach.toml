@@ -9700,12 +9700,12 @@ expose = [
 
 [[modules]]
 path = "mindroom.matrix_rtc.screen_share"
-depends_on = ["mindroom.llm"]
-visibility = ["mindroom.matrix_rtc.audio_process", "mindroom.matrix_rtc.call_manager", "mindroom.matrix_rtc.call_tools", "mindroom.matrix_rtc.live_voice_agent"]
+depends_on = ["mindroom.llm", "mindroom.matrix_rtc.audio_protocol"]
+visibility = ["mindroom.matrix_rtc.audio_process", "mindroom.matrix_rtc.call_manager", "mindroom.matrix_rtc.call_tools", "mindroom.matrix_rtc.live_voice_agent", "mindroom.matrix_rtc.screen_track"]
 
 [[modules]]
 path = "mindroom.matrix_rtc.screen_track"
-depends_on = []
+depends_on = ["mindroom.matrix_rtc.screen_share"]
 visibility = ["mindroom.matrix_rtc.live_voice_agent"]
 
 [[modules]]
