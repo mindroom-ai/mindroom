@@ -30,7 +30,7 @@ from mindroom.config.models import ModelConfig, ModelPricing, ReasoningConfig
 from mindroom.constants import resolve_runtime_paths
 from mindroom.error_handling import describe_reply_error
 from mindroom.history.request_size import RequestSizer
-from mindroom.history.summary_call import CompactionDeadline, generate_compaction_summary
+from mindroom.history.summary_call import generate_compaction_summary
 from mindroom.llm import errors
 from mindroom.llm.errors import (
     DLP_BLOCKED,
@@ -1014,7 +1014,7 @@ async def test_compaction_summary_stream_is_pinned_even_on_quota() -> None:
             model=_with_fallbacks(primary, fallback),
             summary_input="Conversation.",
             summary_prompt="Summarize.",
-            deadline=CompactionDeadline(10),
+            timeout_seconds=10,
             on_usage=None,
         )
     assert not fallback.requests

@@ -38,7 +38,7 @@ from mindroom.constants import resolve_runtime_paths
 from mindroom.credentials.manager import get_runtime_shared_credentials_manager
 from mindroom.error_handling import describe_reply_error
 from mindroom.history.request_size import RequestSizer
-from mindroom.history.summary_call import CompactionDeadline, generate_compaction_summary
+from mindroom.history.summary_call import generate_compaction_summary
 from mindroom.hooks.enrichment import continuation_notice_message, runtime_enrichment_message
 from mindroom.llm.errors import (
     MALFORMED_TOOL_CALL,
@@ -3403,7 +3403,7 @@ async def test_openrouter_responses_never_sends_an_unset_store_as_true(
         model=provider,
         summary_input="Conversation",
         summary_prompt="Summarize",
-        deadline=CompactionDeadline(10),
+        timeout_seconds=10,
         on_usage=None,
     )
 

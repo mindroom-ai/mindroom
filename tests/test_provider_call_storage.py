@@ -12,7 +12,7 @@ from mindroom.agent_loop.model_loop import NO_HOOKS, run_model_loop
 from mindroom.agent_loop.spec import RunContext
 from mindroom.agent_loop.tools import PreparedTools
 from mindroom.history.compaction import scope_usage_recorder
-from mindroom.history.summary_call import CompactionDeadline, request_compaction_summary
+from mindroom.history.summary_call import request_compaction_summary
 from mindroom.history.types import HistoryScope
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest
@@ -142,7 +142,7 @@ async def test_helper_and_compaction_ledger_keep_attempts_beside_usage(tmp_path:
     await request_compaction_summary(
         model=model,
         request=template,
-        deadline=CompactionDeadline(3),
+        timeout_seconds=3,
         on_usage=scope_usage_recorder(store, "scope"),
     )
 

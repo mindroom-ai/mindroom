@@ -43,7 +43,6 @@ from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.history import compaction as history_compaction
 from mindroom.history import idle_compaction, native_checkpoint
 from mindroom.history.idle_compaction import idle_compaction_window, resolve_idle_prompt_cache_policy
-from mindroom.history.native import warm_native_basis
 from mindroom.history.reply_compactions import ReplyCompactionLifecycle, ReplyCompactions
 from mindroom.history.session_context import (
     create_scope_session_storage,
@@ -58,7 +57,6 @@ from mindroom.history.storage import (
     remove_history_of_redacted_events,
     set_pending_idle_compaction,
 )
-from mindroom.history.summary_fork import build_scope_fork
 from mindroom.history.summary_message import compaction_summary_message
 from mindroom.history.types import HistoryScope
 from mindroom.history.warm_frames import _clear_fork_frames, remember_fork_frame, warm_frame_key
@@ -1760,38 +1758,6 @@ async def test_idle_timeout_cap_bounds_lock_hold_and_releases_resources(
         assert session.summary is None
     else:
         assert not after_checkpoint_items(session.runs[-1].messages[-1], route)
-    assert not case.bot.lifecycle.is_conversation_busy(_ROOM, _THREAD)
-    assert case.bot.response_admission_gate.close_if_idle()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("warm_idle", ["native"], indirect=True)
-async def test_native_idle_skips_fork_projection_when_basis_validation_expires(
-    warm_idle: _WarmIdle,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Expired basis validation releases the conversation lock without projecting a fork."""
-    case, _store, _model, _route = warm_idle
-    elapsed = 0.0
-
-    def expire_after_basis(*args: Any) -> str:  # noqa: ANN401
-        nonlocal elapsed
-        basis = warm_native_basis(*args)
-        assert basis is not None
-        elapsed = idle_compaction._IDLE_COMPACTION_MAX_TIMEOUT_SECONDS
-        return basis
-
-    build_fork = Mock(wraps=build_scope_fork)
-    monkeypatch.setattr("mindroom.history.runtime.warm_native_basis", expire_after_basis)
-    monkeypatch.setattr("mindroom.history.summary_call.monotonic", lambda: elapsed)
-    monkeypatch.setattr("mindroom.history.runtime.build_scope_fork", build_fork)
-    case.note()
-    case.now += 204
-    with capture_logs() as logs:
-        await case.due()
-
-    assert build_fork.call_count == 0
-    assert any(entry["event"] == "Idle compaction timed out" for entry in logs)
     assert not case.bot.lifecycle.is_conversation_busy(_ROOM, _THREAD)
     assert case.bot.response_admission_gate.close_if_idle()
 

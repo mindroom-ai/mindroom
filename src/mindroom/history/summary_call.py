@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, replace
-from time import monotonic
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from mindroom.cancellation import request_task_cancel
@@ -52,8 +51,6 @@ if TYPE_CHECKING:
 
 __all__ = [
     "DEFAULT_SUMMARY_RETRY_POLICY",
-    "CompactionDeadline",
-    "CompactionDeadlineExceededError",
     "CompactionForkToolCallError",
     "CompactionSummaryIncompleteError",
     "CompactionSummaryOutputLimitError",
@@ -87,31 +84,8 @@ class SummaryUsageRecorder(Protocol):
         ...
 
 
-class CompactionDeadlineExceededError(TimeoutError):
-    """The operation's time budget ran out, rather than a provider timing out on its own."""
-
-
-class CompactionDeadline:
-    """One monotonic time budget shared by all the work of a compaction operation."""
-
-    def __init__(self, timeout_seconds: float) -> None:
-        self.timeout_seconds = timeout_seconds
-        self._expires_at = monotonic() + timeout_seconds
-
-    @property
-    def expired(self) -> bool:
-        """Return whether there is no time left to begin more compaction work."""
-        return monotonic() >= self._expires_at
-
-    def remaining(self) -> float:
-        """Return positive time left, or stop compaction before starting more work."""
-        remaining = self._expires_at - monotonic()
-        if remaining <= 0:
-            raise self._timeout_error()
-        return remaining
-
-    def _timeout_error(self) -> CompactionDeadlineExceededError:
-        return CompactionDeadlineExceededError(f"compaction summary timed out after {self.timeout_seconds}s")
+class _CompactionSummaryTimeoutError(TimeoutError):
+    """The compaction-owned wall deadline expired; independent of provider wording."""
 
 
 class SummaryBudgetExceededError(RuntimeError):
@@ -178,7 +152,7 @@ class SummaryRetryPolicy:
 
     def should_shrink(self, error: Exception) -> bool:
         """Return whether rebuilding a smaller summary input may resolve the failure."""
-        return isinstance(error, _TYPED_SHRINKABLE_ERRORS) and not isinstance(error, CompactionDeadlineExceededError)
+        return isinstance(error, _TYPED_SHRINKABLE_ERRORS)
 
     def retry_budget(
         self,
@@ -273,7 +247,6 @@ async def _request_summary(
     model: ModelProvider,
     request: ModelRequest,
     provider_done: asyncio.Future[None],
-    deadline: CompactionDeadline,
     on_usage: SummaryUsageRecorder | None,
     committed_work: asyncio.Event | None,
 ) -> ModelTurn:
@@ -284,7 +257,6 @@ async def _request_summary(
     calls: list[ProviderCall] = []
     request = replace(request, provider_call_sink=ProviderCallSink(record=calls.append))
     try:
-        deadline.remaining()
         events = model.stream(request)
         async with closing_async_stream(events):
             async for event in events:
@@ -317,32 +289,30 @@ async def _request_compaction_turn(
     *,
     model: ModelProvider,
     request: ModelRequest,
-    deadline: CompactionDeadline,
+    timeout_seconds: float,
     on_usage: SummaryUsageRecorder | None,
     committed_work: asyncio.Event | None = None,
 ) -> ModelTurn:
     """Bound one compaction request and persist usage before the caller validates the result."""
-    attempt_deadline = AttemptDeadlineError()
-    request = replace(
-        request,
-        overrides=replace(request.overrides, allow_fallbacks=False),
-        deadline_error=attempt_deadline,
-    )
+    deadline = AttemptDeadlineError()
+    request = replace(request, overrides=replace(request.overrides, allow_fallbacks=False), deadline_error=deadline)
     # Portable summaries build a fresh request that must respect the turn's tool policy.
     if turn_disallows_tools():
         request = request.without_tools()
     provider_done: asyncio.Future[None] = asyncio.get_running_loop().create_future()
-    remaining = deadline.remaining()
     response_task = asyncio.create_task(
-        _request_summary(model, request, provider_done, deadline, on_usage, committed_work),
+        _request_summary(model, request, provider_done, on_usage, committed_work),
         name="compaction_summary_request",
     )
     try:
-        done, _pending = await asyncio.wait({provider_done}, timeout=remaining)
+        done, _pending = await asyncio.wait({provider_done}, timeout=timeout_seconds)
         if provider_done not in done:
-            error = attempt_deadline.error
+            error = deadline.error
             _cancel_and_detach(response_task, reason="timeout")
-            raise error if error is not None else deadline._timeout_error()
+            if error is not None:
+                raise error
+            msg = f"compaction summary timed out after {timeout_seconds}s"
+            raise _CompactionSummaryTimeoutError(msg)
         turn = await asyncio.shield(response_task)
     except asyncio.CancelledError:
         _cancel_and_detach(response_task, reason="outer_cancellation")
@@ -355,7 +325,7 @@ async def request_native_compaction(
     *,
     model: ModelProvider,
     request: ModelRequest,
-    deadline: CompactionDeadline,
+    timeout_seconds: float,
     on_usage: SummaryUsageRecorder,
 ) -> tuple[dict[str, Any], MessageMetrics]:
     """Request one replayable checkpoint and reject incomplete, rewritten, or non-compaction replies."""
@@ -363,7 +333,7 @@ async def request_native_compaction(
     turn = await _request_compaction_turn(
         model=model,
         request=request,
-        deadline=deadline,
+        timeout_seconds=timeout_seconds,
         on_usage=on_usage,
     )
     item = on_demand_checkpoint_item(checkpoint_items(turn.message, request.native_compaction.route))
@@ -383,7 +353,7 @@ async def request_compaction_summary(
     *,
     model: ModelProvider,
     request: ModelRequest,
-    deadline: CompactionDeadline,
+    timeout_seconds: float,
     on_usage: SummaryUsageRecorder | None,
     reject_tool_calls: bool = False,
     committed_work: asyncio.Event | None = None,
@@ -392,7 +362,7 @@ async def request_compaction_summary(
     turn = await _request_compaction_turn(
         model=model,
         request=request,
-        deadline=deadline,
+        timeout_seconds=timeout_seconds,
         on_usage=on_usage,
         committed_work=committed_work,
     )
@@ -435,7 +405,7 @@ async def generate_compaction_summary(
     model: ModelProvider,
     summary_input: str,
     summary_prompt: str,
-    deadline: CompactionDeadline,
+    timeout_seconds: float,
     on_usage: SummaryUsageRecorder | None,
     keep_thinking_setting: bool = False,
     committed_work: asyncio.Event | None = None,
@@ -457,7 +427,7 @@ async def generate_compaction_summary(
     return await request_compaction_summary(
         model=model,
         request=request,
-        deadline=deadline,
+        timeout_seconds=timeout_seconds,
         on_usage=on_usage,
         committed_work=committed_work,
     )

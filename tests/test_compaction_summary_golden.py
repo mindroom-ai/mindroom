@@ -17,7 +17,6 @@ from mindroom.history.policy import resolve_history_preparation_inputs
 from mindroom.history.runtime import _compact_stored_scope
 from mindroom.history.session_context import ScopeSessionContext
 from mindroom.history.storage import read_scope_state
-from mindroom.history.summary_call import CompactionDeadline
 from mindroom.history.types import HistoryScope, with_force_compaction
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus
@@ -101,7 +100,6 @@ async def test_the_compaction_summary_request_equals_the_golden(tmp_path: Path) 
             before_tokens=0,
             runs_before=1,
             lifecycle=None,
-            deadline=CompactionDeadline(60),
         )
 
     summary_request = golden["requests"][-1]
