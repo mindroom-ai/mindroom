@@ -48,6 +48,7 @@ from mindroom.conversation_resolver import MessageContext
 from mindroom.custom_tools import chat_ui, computer_announcement
 from mindroom.delivery_gateway import ResponseIdentity
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
+from mindroom.dispatch_recovery_context import turn_dispatch_recovery_scope
 from mindroom.dispatch_source import MESSAGE_SOURCE_KIND, SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.entity_resolution import current_entity_id
 from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
@@ -1246,6 +1247,7 @@ async def test_a_contact_turn_cannot_offer_a_plugin_authored_reply(tmp_path: Pat
 
     bot.orchestrator.hook_registry_state.registry = HookRegistry.from_plugins([_hook_plugin("aid", [authored])])
     request = _request(room_id)
+    assert (contact_room(config, paths, room_id, "mind_bob") is not None) == (room_id == CONTACT_ROOM)
     origin = replace(message_origin(sender_id=CO_OWNER), _human_authored=True)
     request = replace(request, response_envelope=replace(request.response_envelope, origin=origin))
     event = nio.RoomMessageText.from_dict(
@@ -1259,9 +1261,12 @@ async def test_a_contact_turn_cannot_offer_a_plugin_authored_reply(tmp_path: Pat
         },
     )
     bot.client._send = AsyncMock(return_value=RawRoomEventResponse(event))
-    with patch_response_runner_module(
-        should_use_streaming=AsyncMock(return_value=False),
-        stream_agent_response=streamed_answer(AsyncMock(return_value="Friday works.")),
+    with (
+        turn_dispatch_recovery_scope(active=True, live_source=(room_id, EVENT_ID)),
+        patch_response_runner_module(
+            should_use_streaming=AsyncMock(return_value=False),
+            stream_agent_response=streamed_answer(AsyncMock(return_value="Friday works.")),
+        ),
     ):
         await bot._response_runner.generate_response(request)
 

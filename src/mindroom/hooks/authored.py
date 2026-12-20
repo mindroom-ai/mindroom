@@ -39,6 +39,7 @@ if TYPE_CHECKING:
     from mindroom.bot_runtime_view import BotRuntimeView
     from mindroom.config.main import Config
     from mindroom.hooks.context import HookContextSupport
+    from mindroom.hooks.registry import HookRegistry
     from mindroom.llm.usage import HelperUsage
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.participation import ParticipationGate
@@ -51,7 +52,7 @@ _TEXT_FIELDS = frozenset(
     {"body", "msgtype", "format", "formatted_body", "m.mentions", "m.relates_to", MID_TURN_MODE_KEY},
 )
 
-__all__ = ["AuthoredAdmission", "may_offer_authored_turn", "offer_authored_turn"]
+__all__ = ["AuthoredAdmission", "authored_offer_registry", "offer_authored_turn"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -144,9 +145,31 @@ def _structured_mentions(source: ResolvedVisibleMessage) -> tuple[str, ...] | No
     return tuple(exact)
 
 
-def may_offer_authored_turn(request: ResponseRequest) -> bool:
-    """Flag a live source that can still receive an authored reply before ordinary modeling."""
-    return live_turn_source() == (request.room_id, request.response_envelope.source_event_id)
+def authored_offer_registry(
+    locked: LockedTurns,
+    request: ResponseRequest,
+    *,
+    source_request: ResponseRequest | None = None,
+) -> HookRegistry | None:
+    """Snapshot authored eligibility before any eager placeholder or ordinary preparation."""
+    source = source_request or request
+    registry = locked.deps.tool_runtime.hook_context.registry
+    span = current_span()
+    if (
+        not registry.has_hooks(EVENT_TURN_AUTHORED)
+        or span is None
+        or span.span.kind is not SpanKind.TURN
+        or live_turn_source() != (source.room_id, source.response_envelope.source_event_id)
+        or request.contact is not None
+        or request.disposition is not None
+        or request.edit_regeneration
+        or request.existing_event_id is not None
+        or request.rerun_of_event_id is not None
+        or request.interactive_span_id is not None
+        or request.has_media
+    ):
+        return None
+    return registry
 
 
 @dataclass(frozen=True, slots=True)
@@ -273,26 +296,15 @@ async def offer_authored_turn(
     source_request: ResponseRequest,
     request: ResponseRequest,
     *,
+    registry: HookRegistry,
     model_scope: ModelScope,
     budget: TurnBudget,
     participation: ParticipationGate | None,
 ) -> AuthoredAdmission | None:
     """Prove one fresh source and invoke only the hooks that can run for this admitted agent."""
     hooks = locked.deps.tool_runtime.hook_context
-    registry = hooks.registry
-    span = current_span()
     if (
-        not registry.has_hooks(EVENT_TURN_AUTHORED)
-        or span is None
-        or span.span.kind is not SpanKind.TURN
-        or not may_offer_authored_turn(source_request)
-        or request.contact is not None
-        or request.disposition is not None
-        or request.edit_regeneration
-        or request.existing_event_id is not None
-        or request.rerun_of_event_id is not None
-        or request.interactive_span_id is not None
-        or request.has_media
+        authored_offer_registry(locked, request, source_request=source_request) is not registry
         or (participation is not None and not participation.approved)
         or (proof := _origin(source_request)) is None
     ):

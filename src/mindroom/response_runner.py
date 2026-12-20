@@ -57,7 +57,7 @@ from mindroom.history.runtime import compact_scope_now
 from mindroom.history.session_context import load_scope_session, load_scrubbed_scope_session
 from mindroom.history.storage import has_queued_force_compaction, read_scope_state
 from mindroom.history.turn_recorder import TurnRecorder
-from mindroom.hooks.authored import may_offer_authored_turn, offer_authored_turn
+from mindroom.hooks.authored import authored_offer_registry, offer_authored_turn
 from mindroom.hooks.execution import bot_judgment_observation
 from mindroom.judgment.cold_cache import idle_seconds_before_turn, select_cold_cache_model
 from mindroom.llm.message_meta import EMPTY_META, MessageMeta
@@ -201,6 +201,7 @@ if TYPE_CHECKING:
     from mindroom.event_journal.models import JournalEvent
     from mindroom.history.types import CompactionLifecycle, HistoryScope
     from mindroom.hooks.authored_types import AuthoredTurn
+    from mindroom.hooks.registry import HookRegistry
     from mindroom.hooks.types import EnrichmentItem
     from mindroom.knowledge.search import AgentKnowledge
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
@@ -2146,10 +2147,11 @@ class ResponseRunner:
         # A planner (or resumed workflow) may answer without a model.
         replay = handle is not None and handle.span.kind is rl.SpanKind.REPLAY
         has_planner = has_turn_planners(self.deps.tool_runtime)
+        authored_registry = authored_offer_registry(self.locked, request) if team is None else None
         self._set_span_reply_model(
             placeholder_model_name
             if team is not None
-            or (not may_offer_authored_turn(request) and (request.requires_model_loop or not (has_planner or replay)))
+            or (authored_registry is None and (request.requires_model_loop or not (has_planner or replay)))
             else None,
         )
         activate_run(participation)
@@ -2196,6 +2198,7 @@ class ResponseRunner:
                     return await self._prepare_agent_turn(
                         prepared,
                         source_request=request,
+                        authored_registry=authored_registry,
                         runtime_model=runtime_model,
                         history_scope=history_scope,
                         execution_identity=execution_identity,
@@ -3103,6 +3106,7 @@ class ResponseRunner:
         request: ResponseRequest,
         *,
         source_request: ResponseRequest,
+        authored_registry: HookRegistry | None,
         runtime_model: TurnModel,
         history_scope: HistoryScope,
         execution_identity: ToolExecutionIdentity,
@@ -3148,7 +3152,7 @@ class ResponseRunner:
         offer_authored = (
             selection is None
             and history_scope.kind != "team"
-            and may_offer_authored_turn(source_request)
+            and authored_registry is not None
             and (planned_model is not None or self._cold_cache_route(request, runtime_model, request.thread_id) is None)
         )
         if offer_authored:
@@ -3156,6 +3160,7 @@ class ResponseRunner:
                 self.locked,
                 source_request,
                 request,
+                registry=authored_registry,
                 model_scope=self._model_scope(
                     request.response_envelope.target,
                     explicit=request.scheduled_model,

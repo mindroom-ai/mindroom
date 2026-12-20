@@ -273,8 +273,7 @@ async def keep_prices_private(ctx):
 | `turn:started` | Observer | `TurnLifecycleContext` | When an agent or team turn starts running, after its enrichment hooks | None | 2000 |
 | `turn:paused` | Observer | `TurnLifecycleContext` | When the turn's reply pauses for a tool approval | None | 3000 |
 | `turn:resumed` | Observer | `TurnLifecycleContext` | When the decided approval resumes the paused turn | None | 2000 |
-| `turn:resolve_plan` | Proposal | `AuthoredTurnContext` | `turn`, the verified human source and its callback-scoped completion capability |
-| `TurnPlanContext` | Before one agent turn runs | First valid `TurnPlan` | 250 |
+| `turn:resolve_plan` | Proposal | `TurnPlanContext` | Before one agent turn runs | First valid `TurnPlan` | 250 |
 | `turn:authored` | Proposal | `AuthoredTurnContext` | After one fresh human text turn is admitted and before the ordinary response | First valid `AuthoredReply` | 30000 |
 | `turn:ended` | Observer | `TurnLifecycleContext` | Once per turn, after its reply's other hooks, with how it ended | None | 3000 |
 | `approval:requested` | Observer | `ApprovalRequestedContext` | Once per tool-approval card, when it first shows in Matrix; dispatched in the background | None | 3000 |
@@ -675,6 +674,7 @@ All contexts include these fields:
 | `BeforeResponseContext`, `FinalResponseTransformContext` | `draft`, `memory_exposures` |
 | `AfterResponseContext` | `result`, `authored_turn`, `run`, `memory_exposures` |
 | `CancelledResponseContext` | `info` with `envelope`, `visible_response_event_id`, `response_kind`, `failure_reason`; `run` |
+| `AuthoredTurnContext` | `turn`, the verified human source and its callback-scoped completion capability |
 | `TurnPlanContext` | `envelope`, `agent_name`, `session_id`, `prompt`, `has_media`, `default_model_name`, `model_source`, `model_locked`, `default_agent_mode`, `mode_locked`, `available_models`, `available_tools`, `available_workflows`, `minimal_mode_available`, `prompt_cache_idle_estimate` (estimated from idle time, not an observed hit), `is_regeneration`, `is_rerun`, `rerun_of_event_id` |
 | `TurnLifecycleContext` | `envelope`, `outcome` (a `TurnOutcome` on `turn:ended`, otherwise `None`), `run`, `routing_metadata` (the winning plan's metadata keyed by plugin name, on `turn:ended` when available) |
 | `AgentLifecycleContext` | `entity_name`, `entity_type` (`"agent"`, `"team"`, or `"router"`), `rooms` (configured), `matrix_user_id`, `joined_room_ids`, `stop_reason` (`"restart"`, `"entity_removed"`, or `"shutdown"` on `agent:stopped`) |

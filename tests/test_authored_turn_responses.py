@@ -21,6 +21,7 @@ from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.event_journal.projection import ProjectedEvent
 from mindroom.hooks.registry import HookRegistry
 from mindroom.matrix.durable_ingestion import _consume_one_ingestion_batch
+from mindroom.matrix.room_membership import ensure_room_membership_synced
 from mindroom.plugin_api import (
     EVENT_MESSAGE_AFTER_RESPONSE,
     EVENT_TURN_AUTHORED,
@@ -97,18 +98,32 @@ async def _observe_room_change(
         client.rooms[room_id] = nio.MatrixRoom(room_id, client.user_id)
     if mutation == "lost_sync":
         record = SyncRecord(RecordKind.LOSS, room_id, {})
+    elif mutation == "policy_redaction":
+        record = SyncRecord(
+            RecordKind.TIMELINE,
+            room_id,
+            {
+                "type": "m.room.redaction",
+                "sender": "@user:localhost",
+                "event_id": "$redaction",
+                "origin_server_ts": 1001,
+                "redacts": "$policy",
+                "content": {},
+            },
+            provenance=nio.TimelineEventProvenance.LIVE,
+        )
     else:
         policy = mutation == "privacy_state"
         record = SyncRecord(
             RecordKind.STATE,
             room_id,
             {
-                "type": "m.room.history_visibility" if policy else "m.room.member",
-                "state_key": "" if policy else "@new:localhost",
+                "type": "org.example.policy" if policy else "m.room.member",
+                "state_key": "@user:localhost" if policy else "@new:localhost",
                 "sender": "@user:localhost",
                 "event_id": "$observed",
                 "origin_server_ts": 1001,
-                "content": {"history_visibility": "shared"} if policy else {"membership": "invite"},
+                "content": {"membership": "join", "disclose": True} if policy else {"membership": "invite"},
             },
         )
     stream = uuid4()
@@ -141,6 +156,7 @@ async def _observe_room_change(
         pytest.param("headers_source", "observed_invite", id="observed_invite_during_final_source"),
         pytest.param("headers_source", "other_room_invite", id="unrelated_invite_during_final_source"),
         pytest.param("headers_source", "privacy_state", id="policy_during_final_source"),
+        pytest.param("headers_source", "policy_redaction", id="policy_redaction_during_final_source"),
         pytest.param("headers_source", "lost_sync", id="sync_loss_during_final_source"),
         pytest.param("headers_source", "room_lost", id="room_loss_during_final_source"),
         pytest.param("headers_source", "room_replaced", id="room_replaced_during_final_source"),
@@ -195,6 +211,11 @@ async def test_isolated_after_response_wire_is_stateless(  # noqa: C901, PLR0912
     source_client = bot.client
     source_client.rooms = {request.room_id: nio.MatrixRoom(request.room_id, source_client.user_id)}
     source_client.room_get_event_relations = replacements
+    if mutation == "privacy_state":
+        source_client.joined_members.return_value = joined_members_response(request.room_id, request.user_id)
+        assert await ensure_room_membership_synced(
+            source_client, source_client.rooms[request.room_id], sender_id=request.user_id
+        )
 
     stream_once = IsolatedHttpClient.stream_once
 
@@ -331,6 +352,7 @@ async def test_isolated_after_response_wire_is_stateless(  # noqa: C901, PLR0912
                         "observed_invite",
                         "other_room_invite",
                         "privacy_state",
+                        "policy_redaction",
                         "lost_sync",
                         "room_lost",
                         "room_replaced",

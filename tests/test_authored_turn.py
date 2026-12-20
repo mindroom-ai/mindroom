@@ -37,6 +37,7 @@ from mindroom.plugin_api import (
 )
 from mindroom.providers.isolated import IsolatedHttpClient
 from mindroom.reply_scope import current_span
+from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.turn_origin import TurnIntent
 from mindroom.turn_record import SourceDisposition
 from mindroom.usage.stats import collect_admin_usage
@@ -139,6 +140,45 @@ def _routed_request(request: ResponseRequest) -> ResponseRequest:
             authored_route_sender="@user:localhost",
         ),
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reload", [False, True])
+async def test_ordinary_live_placeholder_keeps_its_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reload: bool
+) -> None:
+    """No authored offer may start once the first Matrix write names the ordinary model."""
+    bot = _bot(tmp_path)
+    assert bot.client is not None
+    client = bot.client
+    unique_room_send_responses(client)
+    runner = unwrap_extracted_collaborator(bot._response_runner)
+    request, _ = _human_request(bot)
+    model = ScriptedModel([answer("Ordinary answer")])
+    install_model_providers(monkeypatch, {"default": model})
+    offers: list[str] = []
+
+    @hook(EVENT_TURN_AUTHORED)
+    async def authored(ctx: AuthoredTurnContext) -> AuthoredReply:
+        offers.append(ctx.turn.text)
+        return AuthoredReply("Unexpected fixed reply")
+
+    send = client.room_send.side_effect
+
+    def publish_after_placeholder(*args: object, **kwargs: object) -> nio.RoomSendResponse:
+        response = cast("nio.RoomSendResponse", send(*args, **kwargs))
+        if reload and client.room_send.await_count == 1:
+            bot.orchestrator.hook_registry_state.registry = HookRegistry.from_plugins([_hook_plugin("aid", [authored])])
+        return response
+
+    client.room_send.side_effect = publish_after_placeholder
+    with _live_request(request), patch_response_runner_module(typing_indicator=_noop_typing):
+        await runner.generate_response(request)
+
+    assert offers == []
+    assert len(model.requests) == 1
+    first = client.room_send.call_args_list[0].kwargs["content"]
+    assert first[AI_RUN_METADATA_KEY]["model"]["config"] == "default"
 
 
 @pytest.mark.asyncio

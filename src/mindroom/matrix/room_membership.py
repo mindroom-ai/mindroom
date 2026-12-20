@@ -72,13 +72,16 @@ class _RoomMembershipSnapshot:
         """
         user_id = record.source.get("state_key")
         content = record.source.get("content")
+        display_name = content.get("displayname") if isinstance(content, dict) else None
         # Malformed payloads reach here unvalidated and must settle, so anything unreadable is not a repeat.
         return (
-            isinstance(user_id, str)
+            record.source.get("type") == "m.room.member"
+            and isinstance(user_id, str)
             and isinstance(content, dict)
             and user_id in self.joined_user_ids
             and content.get("membership") == "join"
-            and (content.get("displayname") or None) == dict(self.display_names).get(user_id)
+            and (display_name is None or isinstance(display_name, str))
+            and (display_name or None) == dict(self.display_names).get(user_id)
         )
 
 
@@ -163,13 +166,15 @@ def invalidate_membership_lookups(records: Iterable[SyncRecord], *, account_id: 
     """Invalidate lookups and room evidence before admitting state changes or unknown history gaps."""
     records_by_room: dict[str | None, list[SyncRecord]] = {}
     for record in records:
+        source = record.clear if record.clear is not None else record.source
         if (
             record.membership is not None
             or record.kind is RecordKind.LOSS
             or record.kind is RecordKind.STATE
-            or record.source.get("type") == "m.room.member"
+            # A timeline redaction may remove privacy state even without a state key.
+            or source.get("type") in ("m.room.member", "m.room.redaction")
             # Timeline state can also carry privacy rules, including plugin-defined policies.
-            or "state_key" in record.source
+            or "state_key" in source
         ):
             records_by_room.setdefault(record.room_id, []).append(record)
     if not records_by_room:
@@ -179,12 +184,14 @@ def invalidate_membership_lookups(records: Iterable[SyncRecord], *, account_id: 
         if room.own_user_id != account_id or room_records is None:
             continue
         snapshot = lookup.snapshot
-        # Without a snapshot nothing can be compared, so any member record rejects an in-flight result. A stale
-        # snapshot keeps records that repeat it; a real change still bumps the revision or drops the installed
-        # result when it is consumed, and the install check compares the projection.
-        if snapshot is not None and all(
-            record.membership is None and record.kind is not RecordKind.LOSS and snapshot.repeats(record)
-            for record in room_records
+        # Without an agreeing snapshot even a member row that looks unchanged can invalidate an in-flight proof.
+        if (
+            snapshot is not None
+            and snapshot.agrees_with(room)
+            and all(
+                record.membership is None and record.kind is not RecordKind.LOSS and snapshot.repeats(record)
+                for record in room_records
+            )
         ):
             continue
         lookup.snapshot = None
