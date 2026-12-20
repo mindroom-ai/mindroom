@@ -69,6 +69,7 @@ class PreparedIngress:
     # Set by the gate when the event queued behind its conversation's running response.
     active_follow_up: bool = False
     turn_dispatch_recovery: bool = False
+    live_turn_source: tuple[str, str] | None = None
     raw_event: MediaDispatchEvent | None = None
     # Whom it mentions: ``None`` nobody, ``False`` this agent, ``True`` only other agents or people.
     # A message for another participant never shares a turn with messages for this agent.

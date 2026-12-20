@@ -42,6 +42,8 @@ def _record_admission(
     record: SyncRecord,
     account_id: str,
     sender_is_managed: Callable[[str], bool],
+    *,
+    runtime_generation: str | None,
 ) -> models.IngestionRecordAdmission:
     admission = _record_disposition(record, account_id, sender_is_managed)
     membership = record.membership
@@ -49,6 +51,8 @@ def _record_admission(
         if record.kind is RecordKind.ROOM_LIFECYCLE:
             message = "Missing own-membership transition"
             raise models.IngestionBatchValidationError(message)
+        if record.provenance is nio.TimelineEventProvenance.LIVE:
+            return replace(admission, live_turn_generation=runtime_generation)
         return admission
     return replace(
         admission,
@@ -110,13 +114,17 @@ def _validate_ingestion_batch(
     batch: SyncBatch,
     *,
     account_id: str,
+    runtime_generation: str | None = None,
     sender_is_managed: Callable[[str], bool] = lambda _sender: False,
 ) -> models.IngestionBatchAdmission:
     """Convert the owned stream's typed observations into ordered application effects."""
     admission = models.IngestionBatchAdmission(
         batch.stream_id,
         batch.sequence,
-        tuple(_record_admission(record, account_id, sender_is_managed) for record in batch.records),
+        tuple(
+            _record_admission(record, account_id, sender_is_managed, runtime_generation=runtime_generation)
+            for record in batch.records
+        ),
     )
     journal.validate_ingestion_batch_admission(admission)
     return admission
@@ -127,6 +135,7 @@ async def _consume_one_ingestion_batch(
     admission: IngestionBatchAdmissionView,
     *,
     account_id: str,
+    runtime_generation: str | None = None,
     before_admission: _BeforeAdmission | None = None,
     after_admission: _AfterAdmission | None = None,
     after_sync: Callable[[bool], Awaitable[None]] | None = None,
@@ -142,6 +151,7 @@ async def _consume_one_ingestion_batch(
     converted = _validate_ingestion_batch(
         batch,
         account_id=account_id,
+        runtime_generation=runtime_generation,
         sender_is_managed=sender_is_managed,
     )
     invalidate_membership_lookups(batch.records, account_id=account_id)
@@ -208,6 +218,7 @@ async def run_ingestion_pump(
     account_id: str,
     wait_for_work: Callable[[], Awaitable[None]],
     wake_semantic_dispatch: Callable[[], None],
+    runtime_generation: str | None = None,
     wait_for_delivery_projection: Callable[[str | None], Awaitable[bool | None]] | None = None,
     before_admission: _BeforeAdmission | None = None,
     after_admission: _AfterAdmission | None = None,
@@ -237,6 +248,7 @@ async def run_ingestion_pump(
                 session,
                 admission,
                 account_id=account_id,
+                runtime_generation=runtime_generation,
                 before_admission=before_admission,
                 after_admission=after_admission,
                 after_sync=after_sync,

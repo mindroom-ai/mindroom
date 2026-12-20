@@ -133,6 +133,10 @@ class DispatchView(ReplayView):
 
     __slots__ = ()
 
+    async def take_live_turn_admission(self, receipt_order: int, generation: str) -> bool:
+        """Consume live provenance for the callback which owns this admitted receipt."""
+        return await self._write(journal.take_live_turn_admission, receipt_order, generation)
+
     async def is_room_member_join_suppressed(self, room_id: str, event_id: str, user_id: str) -> bool:
         """Check one admitted join against earlier baselines and completed hook delivery."""
         return await self._read(membership_hooks.is_suppressed, room_id, event_id, user_id)

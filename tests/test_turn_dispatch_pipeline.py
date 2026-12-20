@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import contextmanager
 from dataclasses import replace
+from functools import partial
 from typing import TYPE_CHECKING, Any, Literal, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -77,7 +78,7 @@ from mindroom.turn_policy import DispatchPlan, PreparedDispatch, ResponseAction,
 from mindroom.turn_record import TurnRecord
 from mindroom.turn_restrictions import UNRESTRICTED
 from mindroom.turn_store import ClaimContended, TurnClaim
-from mindroom.turns.dispatch import TurnDispatcher
+from mindroom.turns.dispatch import TurnDispatcher, _PreparedTextDispatch
 from tests.access_schema_support import with_current_room_member_access
 from tests.bot_helpers import (
     AgentBotTestBase,
@@ -993,10 +994,12 @@ class TestAgentBot(AgentBotTestBase):
         ):
             await dispatch_test_turn(bot._turn_dispatcher, room, event, event.sender)
 
-        relay.assert_awaited_once()
-        respond.assert_awaited_once()
-        assert respond.await_args.args[3] == ResponseAction(kind="individual")
-        summary.assert_called_once()
+            relay.assert_awaited_once()
+            respond.assert_awaited_once()
+            assert respond.await_args.args[3] == ResponseAction(kind="individual")
+            summary.assert_not_called()
+            respond.await_args.kwargs["queue_prompt_title"]()
+            summary.assert_called_once()
 
     @pytest.mark.asyncio
     async def test_trusted_internal_router_relays_use_gate_bypass(
@@ -2894,14 +2897,14 @@ class TestAgentBot(AgentBotTestBase):
     @pytest.mark.asyncio
     @pytest.mark.parametrize("prompt_kind", ["text", "voice_transcript", "raw_audio_fallback"])
     @pytest.mark.parametrize("action", ["ignore", "route", "individual", "team", "skip", "reject"])
-    async def test_prompt_title_is_queued_before_execution_without_waiting(
+    async def test_prompt_title_waits_for_the_locked_response_owner(
         self,
         mock_agent_user: AgentMatrixUser,
         tmp_path: Path,
         prompt_kind: Literal["text", "voice_transcript", "raw_audio_fallback"],
         action: Literal["ignore", "route", "individual", "team", "skip", "reject"],
     ) -> None:
-        """Turns this bot answers queue their prompt without waiting; others, and untranscribed audio, never do.
+        """Dispatch planning never queues the prompt before the response owner selects ordinary execution.
 
         A routed turn gets its title from its responder, never from the steward that routes it.
         """
@@ -2938,53 +2941,33 @@ class TestAgentBot(AgentBotTestBase):
             correlation_id="$prompt",
             envelope=_hook_envelope(body="ENRICHED CONTEXT", source_event_id="$prompt", target=target),
         )
-        started = asyncio.Event()
-        release = asyncio.Event()
         plan = (
             DispatchPlan(kind=action)
             if action in {"ignore", "route"}
             else DispatchPlan(kind="respond", response_action=ResponseAction(kind=action))
         )
-        queued = action in {"individual", "team"} and prompt_kind != "raw_audio_fallback"
         replace_turn_deps(bot, turn_policy=MagicMock(spec=TurnPolicy, plan_turn=AsyncMock(return_value=plan)))
-
-        async def summarize(*_args: object, **kwargs: object) -> None:
-            assert kwargs["prompt"] == "Plan a trip"
-            assert kwargs["prompt_event_ids"] == ("$prompt",)
-            started.set()
-            await release.wait()
-
-        async def execute(*_args: object, **_kwargs: object) -> None:
-            if queued:
-                await asyncio.wait_for(started.wait(), timeout=1)
-                assert not release.is_set()
 
         with (
             patch.object(bot._turn_dispatcher, "_prepare_dispatch", new=AsyncMock(return_value=dispatch)),
-            patch.object(bot._turn_dispatcher, "_apply_turn_plan", new=AsyncMock(side_effect=execute)),
+            patch.object(bot._turn_dispatcher, "_apply_turn_plan", new=AsyncMock()),
             patch(
                 "mindroom.turns.dispatch.maybe_generate_prompt_summary",
-                new=AsyncMock(side_effect=summarize),
+                new=AsyncMock(),
             ) as summary,
         ):
-            try:
-                await dispatch_test_turn(
-                    bot._turn_dispatcher,
-                    room,
-                    event,
-                    event.sender,
-                    payload_metadata=DispatchPayloadMetadata(
-                        voice_transcript=prompt_kind == "voice_transcript",
-                        raw_audio_fallback=prompt_kind == "raw_audio_fallback",
-                    ),
-                    coalescing_key=requester_coalescing_key(room.room_id, "$prompt", event.sender),
-                )
-                if queued:
-                    summary.assert_awaited_once()
-                else:
-                    summary.assert_not_called()
-            finally:
-                release.set()
+            await dispatch_test_turn(
+                bot._turn_dispatcher,
+                room,
+                event,
+                event.sender,
+                payload_metadata=DispatchPayloadMetadata(
+                    voice_transcript=prompt_kind == "voice_transcript",
+                    raw_audio_fallback=prompt_kind == "raw_audio_fallback",
+                ),
+                coalescing_key=requester_coalescing_key(room.room_id, "$prompt", event.sender),
+            )
+            summary.assert_not_called()
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("case", ["first_threshold_after_first_reply", "thread_reply", "coalesced"])
@@ -3028,7 +3011,11 @@ class TestAgentBot(AgentBotTestBase):
 
         with (
             patch.object(bot._turn_dispatcher, "_prepare_dispatch", new=AsyncMock(return_value=dispatch)),
-            patch.object(bot._turn_dispatcher, "_apply_turn_plan", new=AsyncMock()) as apply_plan,
+            patch.object(
+                bot._turn_dispatcher,
+                "_apply_turn_plan",
+                new=AsyncMock(side_effect=partial(_release_provisional_title, bot._turn_dispatcher)),
+            ) as apply_plan,
             patch("mindroom.turns.dispatch.maybe_generate_prompt_summary", new=AsyncMock()) as summary,
         ):
             await dispatch_test_turn(
@@ -3158,7 +3145,11 @@ class TestAgentBot(AgentBotTestBase):
         replace_turn_deps(bot, turn_policy=MagicMock(spec=TurnPolicy, plan_turn=AsyncMock(return_value=plan)))
         with (
             patch.object(bot._turn_dispatcher, "_prepare_dispatch", new=AsyncMock(return_value=dispatch)),
-            patch.object(bot._turn_dispatcher, "_apply_turn_plan", new=AsyncMock()) as apply_plan,
+            patch.object(
+                bot._turn_dispatcher,
+                "_apply_turn_plan",
+                new=AsyncMock(side_effect=partial(_release_provisional_title, bot._turn_dispatcher)),
+            ) as apply_plan,
             patch("mindroom.turns.dispatch.maybe_generate_prompt_summary", new=AsyncMock()) as summary,
         ):
             await dispatch_test_turn(
@@ -3258,7 +3249,11 @@ class TestAgentBot(AgentBotTestBase):
 
         with (
             patch.object(bot._turn_dispatcher, "_prepare_dispatch", new=AsyncMock(return_value=dispatch)),
-            patch.object(bot._turn_dispatcher, "_apply_turn_plan", new=AsyncMock()),
+            patch.object(
+                bot._turn_dispatcher,
+                "_apply_turn_plan",
+                new=AsyncMock(side_effect=partial(_release_provisional_title, bot._turn_dispatcher)),
+            ),
             patch("mindroom.turns.dispatch.maybe_generate_prompt_summary", new=AsyncMock()) as summary,
         ):
             await bot._turn_dispatcher.handle_prepared_turn(replace(turn, claims=(claim,)))
@@ -3313,7 +3308,11 @@ class TestAgentBot(AgentBotTestBase):
 
         with (
             patch.object(bot._turn_dispatcher, "_prepare_dispatch", new=AsyncMock(return_value=dispatch)),
-            patch.object(bot._turn_dispatcher, "_apply_turn_plan", new=AsyncMock()),
+            patch.object(
+                bot._turn_dispatcher,
+                "_apply_turn_plan",
+                new=AsyncMock(side_effect=partial(_release_provisional_title, bot._turn_dispatcher)),
+            ),
             patch("mindroom.turns.dispatch.maybe_generate_prompt_summary", new=AsyncMock()) as summary,
         ):
             await dispatch_test_turn(
@@ -3380,7 +3379,11 @@ class TestAgentBot(AgentBotTestBase):
 
         with (
             patch.object(bot._turn_dispatcher, "_prepare_dispatch", new=AsyncMock(return_value=dispatch)),
-            patch.object(bot._turn_dispatcher, "_apply_turn_plan", new=AsyncMock()),
+            patch.object(
+                bot._turn_dispatcher,
+                "_apply_turn_plan",
+                new=AsyncMock(side_effect=partial(_release_provisional_title, bot._turn_dispatcher)),
+            ),
             patch("mindroom.turns.dispatch.maybe_generate_prompt_summary", new=AsyncMock()) as summary,
         ):
             await dispatch_test_turn(
@@ -3889,3 +3892,14 @@ async def test_cross_room_parent_agent_does_not_claim_auto_destination_opener(tm
         same_room_dispatch,
         has_active_response_for_target=lambda _t: False,
     ) == DispatchPlan(kind="respond", response_action=ResponseAction(kind="individual"))
+
+
+async def _release_provisional_title(
+    dispatcher: TurnDispatcher,
+    prepared: _PreparedTextDispatch,
+    plan: DispatchPlan,
+    **_kwargs: object,
+) -> None:
+    """Simulate an ordinary locked response selecting the supplied prompt context."""
+    assert plan.response_action is not None
+    dispatcher._queue_prompt_summary(prepared, plan.response_action)

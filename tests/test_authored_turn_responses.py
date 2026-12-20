@@ -32,7 +32,7 @@ from tests.response_runner_helpers import _bot, _noop_typing
 from tests.runtime_fixture_helpers import make_matrix_client_mock
 from tests.support.turn_deps import unwrap_extracted_collaborator
 from tests.support.turn_mocks import patch_response_runner_module
-from tests.test_authored_turn import _chat_stream, _human_request, _source_edit
+from tests.test_authored_turn import _chat_stream, _human_request, _live_request, _source_edit
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Mapping
@@ -91,6 +91,8 @@ async def _admit_source_redaction(store: PrincipalStore, *, room_id: str, sender
         "headers_edit",
         "headers_requester",
         "headers_source",
+        "headers_audience",
+        "headers_original_veto",
         "redacted_while_waiting_for_relations",
     ],
 )
@@ -126,11 +128,14 @@ async def test_isolated_after_response_wire_is_stateless(  # noqa: C901, PLR0915
         "observer_cancel": "observer",
         "headers_edit": "headers",
         "headers_requester": "headers",
+        "headers_audience": "headers",
+        "headers_original_veto": "headers_source",
         "redacted_while_waiting_for_relations": "headers_source",
     }.get(revocation, revocation)
     expect_headers = barrier in {"headers", "headers_source"}
     headers_written = False
     authorizations, consent, edited = 0, True, False
+    invited = False
 
     async def pause(stage: str) -> None:
         if stage == barrier:
@@ -213,10 +218,14 @@ async def test_isolated_after_response_wire_is_stateless(  # noqa: C901, PLR0915
     def still_consents() -> bool:
         return consent
 
-    async def authorize() -> Callable[[], bool]:
+    async def authorize() -> Callable[[], bool] | None:
         nonlocal authorizations
         await pause("authorize")
         authorizations += 1
+        if invited:
+            return None
+        if revocation == "headers_original_veto" and authorizations == 2:
+            return lambda: True
         return still_consents
 
     @hook(EVENT_MESSAGE_AFTER_RESPONSE)
@@ -250,7 +259,7 @@ async def test_isolated_after_response_wire_is_stateless(  # noqa: C901, PLR0915
             api_key="fixture",
             extra_kwargs={"base_url": str(server.make_url("/v1")), "store": True},
         )
-        with patch_response_runner_module(typing_indicator=_noop_typing):
+        with _live_request(request), patch_response_runner_module(typing_indicator=_noop_typing):
             async with asyncio.timeout(10), asyncio.TaskGroup() as tasks:
                 turn = tasks.create_task(runner.generate_response(request))
                 if revocation is not None:
@@ -269,6 +278,10 @@ async def test_isolated_after_response_wire_is_stateless(  # noqa: C901, PLR0915
                         assert not await runner.locked.request_remains_authorized(request)
                     elif revocation == "observer_cancel":
                         turn.cancel()
+                    elif revocation == "headers_audience":
+                        invited = True
+                        assert still_consents()
+                        assert await runner.locked.request_remains_authorized(request)
                     elif revocation == "redacted_while_waiting_for_relations":
                         await _admit_source_redaction(
                             runner.deps.replies.store,
@@ -283,14 +296,15 @@ async def test_isolated_after_response_wire_is_stateless(  # noqa: C901, PLR0915
                     if expect_headers:
                         await wire_finished.wait()
 
-    assert authorizations == 1
     assert cancelled is (revocation == "observer_cancel")
     if revocation is not None:
         assert received == b""
         assert wire_started.is_set() is expect_headers
         assert completions == []
         assert len(refused) == (revocation != "observer_cancel")
+        assert authorizations == (2 if expect_headers else 1)
         return
+    assert authorizations == 2
     assert not refused
     body = json.loads(received)
     assert body.get("store") is (False if api == "responses" else None)

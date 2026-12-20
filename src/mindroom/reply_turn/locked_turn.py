@@ -234,34 +234,28 @@ class LockedTurns:
             queue_memory_persistence=queue_memory_persistence,
             queue_skill_review=queue_skill_review,
             # A reply that continues runs a restart cut short reports their usage too: undated, so budgets recount.
-            notify_response_finished=self.response_finished_notifier(
-                request.sources.logical_source_event_ids,
+            record_response_cost=self.response_cost_recorder(
                 request.user_id,
                 None if CONTINUED_RUNS_METADATA_KEY in (request.matrix_run_metadata or {}) else request.requested_at,
             ),
+            notify_response_finished=self.response_finished_notifier(request.sources.logical_source_event_ids),
             persist_response_event_id=persist_response_event_id,
         )
 
-    def response_finished_notifier(
+    def response_cost_recorder(
         self,
-        source_event_ids: Sequence[str],
         requester_id: str | None,
         started_at: datetime | None,
-    ) -> Callable[[float | None, bool], None]:
-        """Return the callback that lets automations verify their runs and budgets add the reply's cost.
+    ) -> Callable[[float | None], None]:
+        """Account for one finished run, requesting a recount when its cost cannot be dated."""
+        return lambda cost: self.deps.runtime.orchestrator.budgets.response_finished(requester_id, cost, started_at)
 
-        ``requester_id`` is the requester the turn ran for, which its stored run names and whose spend the cost adds to.
-        ``started_at`` is when the turn was requested, None when its cost cannot be dated.
-        """
-        orchestrator = self.deps.runtime.orchestrator
-
-        def notify(cost_usd: float | None, succeeded: bool) -> None:
-            try:
-                orchestrator.automations.response_finished(source_event_ids, succeeded=succeeded)
-            finally:
-                orchestrator.budgets.response_finished(requester_id, cost_usd, started_at)
-
-        return notify
+    def response_finished_notifier(self, source_event_ids: Sequence[str]) -> Callable[[bool], None]:
+        """Let automations verify their runs once the response has finished."""
+        return lambda succeeded: self.deps.runtime.orchestrator.automations.response_finished(
+            source_event_ids,
+            succeeded=succeeded,
+        )
 
     def _log_delivery_failure(self, *, response_kind: str, error: Exception) -> None:
         """Log one response delivery failure with its raw error text; the attempt runner logged its traceback."""

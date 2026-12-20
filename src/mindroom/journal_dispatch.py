@@ -60,7 +60,6 @@ _RUNNING_EVENT: ContextVar[JournalEvent | None] = ContextVar("running_journal_ev
 
 # Their callbacks stop or clean up work and use nothing `before_room_event` reads, so they never wait for it.
 _KINDS_THAT_ONLY_STOP_WORK = frozenset({EventKind.JOB_CANCEL, EventKind.REDACTION})
-_MAX_LIVE_TURN_ADMISSIONS = 4096
 
 
 def _needs_turn_replay(event: JournalEvent) -> bool:
@@ -124,8 +123,6 @@ class JournalDispatcher:
     # those events stay pending; everything else drains immediately.
     _turn_replay_released: bool = field(default=False, init=False, repr=False)
     _worker: PendingEventWorker = field(init=False, repr=False)
-    # Freshness is a one-use hint from live ingestion; absent hints are recovery, even within this process.
-    _live_turn_admissions: dict[str, bool] = field(default_factory=dict, init=False, repr=False)
     # Reactions normally complete inline. Only one whose callback explicitly
     # deferred has a managed response owner worth probing on later scans.
     _deferred_reaction_ids: set[str] = field(default_factory=set, init=False, repr=False)
@@ -148,14 +145,6 @@ class JournalDispatcher:
         """Allow turn-backed events left by a previous process to replay."""
         self._turn_replay_released = True
         self._worker.wake()
-
-    def note_live_admission(self, event_id: str, kind: EventKind) -> None:
-        """Mark a new message or steward route committed from the live timeline, not a recovered receipt."""
-        if kind not in {EventKind.MESSAGE, EventKind.ROUTE}:
-            return
-        self._live_turn_admissions[event_id] = True
-        if len(self._live_turn_admissions) > _MAX_LIVE_TURN_ADMISSIONS:
-            self._live_turn_admissions.pop(next(iter(self._live_turn_admissions)))
 
     def wake(self) -> None:
         """Signal that newly admitted work is waiting."""
@@ -264,7 +253,10 @@ class JournalDispatcher:
             # Returning here leaves the source deferred, which is what it
             # already was.
             return False
-        recovering = needs_turn_replay and not self._live_turn_admissions.pop(event.event_id, False)
+        live = event.kind in (EventKind.MESSAGE, EventKind.ROUTE) and await self.store.take_live_turn_admission(
+            event.receipt_order,
+            self.runtime_generation,
+        )
         approval_settled = await self.callbacks.on_approval_continuation(event.event_id)
         if approval_settled is not None:
             # A paused run already owns every prepared execution fact. Sending
@@ -278,9 +270,9 @@ class JournalDispatcher:
             # A runtime source, not a Matrix event: nothing for ingress to parse.
             await self.callbacks.on_runtime_source(event)
             return False
-        return await self._parse_and_invoke(event, recovering=recovering)
+        return await self._parse_and_invoke(event, recovering=needs_turn_replay, live=live)
 
-    async def _parse_and_invoke(self, event: JournalEvent, *, recovering: bool) -> bool:
+    async def _parse_and_invoke(self, event: JournalEvent, *, recovering: bool, live: bool) -> bool:
         """Rebuild the admitted Matrix event and run its callback; an unreplayable one settles."""
         try:
             matrix_event = parse_journal_event(event)
@@ -293,7 +285,10 @@ class JournalDispatcher:
             )
             return True
         room = self.room_for_id(event.room_id)
-        with turn_dispatch_recovery_scope(active=recovering):
+        with turn_dispatch_recovery_scope(
+            active=recovering,
+            live_source=(event.room_id, event.event_id) if live else None,
+        ):
             return await self._invoke(event, room, matrix_event)
 
     async def _invoke(

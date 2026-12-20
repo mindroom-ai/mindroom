@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
 from mindroom.agent_loop.helper import complete_prompt_with_failed_usage
 from mindroom.ai_policy import entity_ai_policy_scope, is_model_allowed
 from mindroom.constants import MID_TURN_MODE_KEY
-from mindroom.dispatch_recovery_context import turn_dispatch_recovery_active
+from mindroom.dispatch_recovery_context import live_turn_source
 from mindroom.dispatch_source import MESSAGE_SOURCE_KIND
 from mindroom.helper_usage import record_budgeted_system_usage
 from mindroom.hooks.authored_types import AuthoredReply, AuthoredTurn, IsolatedCompletionError
@@ -35,6 +35,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
 
     from mindroom.bot_runtime_view import BotRuntimeView
+    from mindroom.config.main import Config
     from mindroom.hooks.context import HookContextSupport
     from mindroom.llm.usage import HelperUsage
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
@@ -48,7 +49,7 @@ _TEXT_FIELDS = frozenset(
     {"body", "msgtype", "format", "formatted_body", "m.mentions", "m.relates_to", MID_TURN_MODE_KEY},
 )
 
-__all__ = ["AuthoredAdmission", "offer_authored_turn"]
+__all__ = ["AuthoredAdmission", "may_offer_authored_turn", "offer_authored_turn"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,6 +58,7 @@ class AuthoredAdmission:
 
     turn: AuthoredTurn
     reply: AuthoredReply | None
+    config: Config
 
 
 def _origin(request: ResponseRequest) -> tuple[str, str] | None:
@@ -114,6 +116,11 @@ def _authored_text(source: ResolvedVisibleMessage, author: str) -> str | None:
     # Do not allow a quoted fallback to supply new authority, even when the client omitted its relation.
     text = strip_matrix_rich_reply_fallback(text)
     return text if text.strip() and not text.startswith("> ") else None
+
+
+def may_offer_authored_turn(request: ResponseRequest) -> bool:
+    """Flag a live source that can still receive an authored reply before ordinary modeling."""
+    return live_turn_source() == (request.room_id, request.response_envelope.source_event_id)
 
 
 @dataclass(frozen=True, slots=True)
@@ -182,11 +189,7 @@ class _Access:
         try:
             if self.route() == route and await self.source_current():
                 with isolated_model_logging():
-                    async with IsolatedHttpClient(
-                        route,
-                        prepare_dispatch,
-                        source_current=self.source_current,
-                    ) as client:
+                    async with IsolatedHttpClient(route, prepare_dispatch) as client:
                         provider = await asyncio.to_thread(build_isolated_model_provider, config, paths, route, client)
                         result = await complete_prompt_with_failed_usage(
                             provider,
@@ -247,7 +250,7 @@ async def offer_authored_turn(
         not registry.has_hooks(EVENT_TURN_AUTHORED)
         or span is None
         or span.span.kind is not SpanKind.TURN
-        or turn_dispatch_recovery_active()
+        or not may_offer_authored_turn(source_request)
         or request.contact is not None
         or request.disposition is not None
         or request.edit_regeneration
@@ -261,11 +264,13 @@ async def offer_authored_turn(
         return None
     event_id, author = proof
     runtime = locked.deps.runtime
+    config = runtime.config
     target = request.response_envelope.target
 
     async def read_source() -> ResolvedVisibleMessage | None:
         if (
             hooks.registry is not registry
+            or runtime.config is not config
             or not runtime.accepting_work
             or not await locked.request_remains_authorized(request)
             or canonical_human_requester_id(author, runtime.config, hooks.runtime_paths) != request.user_id
@@ -299,6 +304,7 @@ async def offer_authored_turn(
                 and live.timestamp == source.timestamp
                 and _authored_text(live, author) == text
                 and hooks.registry is registry
+                and runtime.config is config
                 and runtime.accepting_work
                 and await locked.request_remains_authorized(request)
             )
@@ -330,4 +336,4 @@ async def offer_authored_turn(
         turn_id=turn.turn_id,
     )
     offered, reply = await emit_authored_turn(registry, context)
-    return AuthoredAdmission(turn, reply) if offered else None
+    return AuthoredAdmission(turn, reply, config) if offered else None

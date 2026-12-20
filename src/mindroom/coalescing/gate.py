@@ -1317,12 +1317,12 @@ class CoalescingGate:
         segment_owner: ClaimedSegmentOwner,
     ) -> bool:
         try:
+            pending = segment_owner.pending_events
             with turn_dispatch_recovery_scope(
-                active=any(
-                    pending_event.event.turn_dispatch_recovery for pending_event in segment_owner.pending_events
-                ),
+                active=any(item.event.turn_dispatch_recovery for item in pending),
+                live_source=pending[0].event.live_turn_source if len(pending) == 1 else None,
             ):
-                await self._dispatch_events(key, gate, segment_owner.pending_events)
+                await self._dispatch_events(key, gate, pending)
         except asyncio.CancelledError:
             segment_owner.close_once()
             # Bounded abandonment clears drain_task after accounting for cancellation.

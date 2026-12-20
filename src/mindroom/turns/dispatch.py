@@ -616,15 +616,6 @@ class TurnDispatcher:
                 )
                 if dispatch_timing is not None:
                     dispatch_timing.mark("dispatch_plan_ready")
-                action = plan.response_action
-                disposition = prepared.handled_turn.disposition_for()
-                if (
-                    not turn.facts.routed_event_ids
-                    and action is not None
-                    and action.kind in {"individual", "team"}
-                    and (disposition is None or disposition.fixed_reply is None)
-                ):
-                    self._queue_prompt_summary(prepared, action)
                 await self._apply_turn_plan(prepared, plan, take_claim=take_claim, detach_notices=detach_notices)
         finally:
             if held is not None:
@@ -640,7 +631,7 @@ class TurnDispatcher:
         ),
     )
     def _queue_prompt_summary(self, prepared: _PreparedTextDispatch, _action: ResponseAction) -> None:
-        """Start a new thread's title once selected to respond, before execution can block."""
+        """Start a new thread's title once the locked turn has selected ordinary execution."""
         turn = prepared.turn
         thread_id = prepared.dispatch.target.resolved_thread_id
         if (
@@ -967,9 +958,6 @@ class TurnDispatcher:
         response_action = self.deps.turn_policy.effective_response_action(response_action)
         disposition = prepared.handled_turn.disposition_for()
         fixed = response_action.kind == "reject" or (disposition is not None and disposition.fixed_reply is not None)
-        if plan.kind == "route" and not fixed:
-            self._queue_prompt_summary(prepared, response_action)
-
         payload_inputs = DispatchPayloadInputs(
             message_attachment_ids=tuple(message_attachment_ids),
             trusted_attachment_ids=tuple(trusted_attachment_ids),
@@ -1025,11 +1013,6 @@ class TurnDispatcher:
         if not routed and ungated_voice is not None:
             await ungated_voice()
 
-        async def on_model_response_selected() -> None:
-            self._queue_prompt_summary(prepared, response_action)
-            if ungated_voice is not None:
-                await ungated_voice()
-
         # Room-scope roots share a batching lane, not necessarily a conversation.
         # Once queued on their thread lock, let other roots proceed. A lane for one
         # conversation still waits for lock acquisition before planning its next turn.
@@ -1064,9 +1047,8 @@ class TurnDispatcher:
                 human_route=turn.facts.human_route,
                 authored_route_sender=turn.facts.original_sender if turn.facts.human_route else None,
                 mention_names=turn.facts.mention_names,
-                on_model_response_selected=on_model_response_selected
-                if routed and response_action.kind in {"individual", "team"}
-                else None,
+                on_model_response_selected=ungated_voice if routed else None,
+                queue_prompt_title=partial(self._queue_prompt_summary, prepared, response_action),
                 notices=own_notices,
             ),
             name=f"inbox_response:{turn.event.event_id}",
@@ -1492,6 +1474,7 @@ class TurnDispatcher:
         authored_route_sender: str | None = None,
         mention_names: tuple[str, ...] = (),
         on_model_response_selected: Callable[[], Awaitable[None]] | None = None,
+        queue_prompt_title: Callable[[], None] | None = None,
         notices: tuple[QueuedHumanNoticeReservation, ...] = (),
     ) -> None:
         """Execute one final response path for the resolved dispatch action."""
@@ -1548,6 +1531,7 @@ class TurnDispatcher:
                     authored_route_sender=authored_route_sender,
                     commit_routed_edit=commit_routed_edit,
                     on_model_response_selected=on_model_response_selected,
+                    queue_prompt_title=queue_prompt_title,
                     select_team_mode=team is not None and team.intent is not TeamIntent.CONFIGURED_TEAM,
                 )
             )

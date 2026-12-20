@@ -4,7 +4,9 @@ Offer an agent-scoped `turn:authored` hook after the conversation lock, authoriz
 Require a single original Matrix text event whose exact sender, server timestamp, and unedited revision are independently readable, including a human source named by an authenticated steward handoff.
 Do not interpret the assembled prompt or a steward's announcement as authorship, and do not let a replay, continuation, or unresolved participation check promote a turn.
 The first plugin to return a public-safe fixed reply uses the existing reply settlement, while returning `None` leaves normal generation in charge.
+Only the ordinary response path releases a provisional prompt title, and a fixed reply does not claim an ordinary model run.
 Bind the same turn to `message:after_response` only when live settlement proves that the final answer reached Matrix, whether it was fixed or generated.
+The finished reply's cost is accounted for before this hook runs, so a newly exhausted budget can refuse the isolated capability without switching to an unapproved route.
 
 An isolated completion sends only explicit text to the budgeted agent route that the plugin approved, and it checks the current source, requester, policy, exact destination, and plugin authorization again before the transport sends.
 Reuse the provider adapter, one-shot helper, and usage ledger without enabling the normal retry, fallback, history, tool, or request-body logging stages.
@@ -20,11 +22,11 @@ The revision of an original event is `(0, source_event_id)` and the IDs on the t
 `turn.model_route() -> IsolatedModelRoute | None` describes the live audited operation for the selected model, not an estimate from the agent's default model or a guarantee that a subsequent call is still authorized.
 `IsolatedModelRoute` exposes `model_name: str`, `provider: str`, `model_id: str`, `api: Literal["chat_completions", "responses"]`, and `endpoint: str`, with `endpoint` giving the complete credential-free HTTP operation URL.
 After checking the route, call `await turn.complete(prompt: str, *, route: IsolatedModelRoute, authorize: Callable[[], Awaitable[Callable[[], bool] | None]], instructions: Sequence[str] = ()) -> str`.
-The required `authorize` callback runs after request preparation and returns `None` if the plugin cannot verify current consent and the live room audience.
+The required idempotent `authorize` callback runs before headers and again after headers, and returns `None` if the plugin cannot verify current consent and the live room audience.
 Otherwise it returns a synchronous predicate that reads the plugin's local revocation state without I/O or side effects and returns literal `True` only while that proof is still valid.
 Core verifies the current source revision, replacement relations, and requester after awaiting the plugin's proof, so an edit during the plugin lookup still refuses dispatch.
 Core rechecks the predicate and live host policy after recording the attempt.
-After the HTTP transport has opened the connection and written headers, Core repeats the live source and requester checks, then rechecks live host policy and the predicate before releasing the private body.
+After headers, Core repeats the plugin audience and host source and requester checks, then requires both synchronous predicates to return literal `True` with no intervening await before releasing the private body.
 A missing, invalid, or failing proof refuses the body without logging its error details.
 This is not an atomic snapshot of Matrix and plugin state: a change that has not been observed locally or occurs after the transport has taken the body cannot recall it.
 `IsolatedCompletionError` is the payload-free refusal or failure, and cancellation still propagates as `asyncio.CancelledError`.

@@ -249,6 +249,7 @@ class IngestionRecordAdmission:  # noqa: D101
     membership_epoch: int | None = None
     event: InboundEvent | None = None
     projected: ProjectedEvent | None = None
+    live_turn_generation: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

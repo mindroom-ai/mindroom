@@ -31,6 +31,7 @@ from mindroom.plugin_api import (
     isolated_route,
 )
 from mindroom.providers.isolated import IsolatedHttpClient
+from mindroom.reply_scope import current_span
 from mindroom.reply_turn.locked_turn import LockedTurns
 from mindroom.turn_origin import TurnIntent
 from mindroom.turn_record import SourceDisposition
@@ -44,6 +45,7 @@ from tests.test_response_payload_preparation import _preparation
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
+    from contextlib import AbstractContextManager
     from pathlib import Path
 
     import httpx2
@@ -95,6 +97,44 @@ def _human_request(
     return request, source.server_timestamp
 
 
+def _live_request(request: ResponseRequest) -> AbstractContextManager[None]:
+    return turn_dispatch_recovery_scope(
+        active=True,
+        live_source=(request.room_id, request.response_envelope.source_event_id),
+    )
+
+
+def _routed_request(request: ResponseRequest) -> ResponseRequest:
+    steward_text = "The steward's distinct prompt"
+    origin = replace(
+        request.response_envelope.origin,
+        intent=TurnIntent.ROUTER_HANDOFF,
+        _human_authored=False,
+        source_kind=TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
+        transport_sender_id="@steward:localhost",
+    )
+    envelope = replace(request.response_envelope, origin=origin, body=steward_text, source_event_id="$route")
+    preparation = _preparation(_target(), prompt=steward_text)
+    return replace(
+        request,
+        response_envelope=envelope,
+        sources=replace(
+            request.sources,
+            pending_event_ids=("$route",),
+            logical_source_event_ids=("$route",),
+            discovery_event_ids=("$event",),
+        ),
+        prompt=steward_text,
+        prompt_source_event_ids=("$event",),
+        payload_preparation=replace(
+            preparation,
+            dispatch=replace(preparation.dispatch, envelope=envelope),
+            human_route=True,
+            authored_route_sender="@user:localhost",
+        ),
+    )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("handled", "routed", "mode", "thread_id"),
@@ -131,60 +171,45 @@ async def test_authored_turn_binds_to_the_acknowledged_final_reply(
         }
     request, timestamp = _human_request(bot, thread_id=thread_id, **content)
     if routed:
-        steward_text = "The steward's distinct prompt"
-        origin = replace(
-            request.response_envelope.origin,
-            intent=TurnIntent.ROUTER_HANDOFF,
-            _human_authored=False,
-            source_kind=TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
-            transport_sender_id="@steward:localhost",
-        )
-        envelope = replace(request.response_envelope, origin=origin, body=steward_text, source_event_id="$route")
-        preparation = _preparation(_target(), prompt=steward_text)
-        request = replace(
-            request,
-            response_envelope=envelope,
-            sources=replace(
-                request.sources,
-                pending_event_ids=("$route",),
-                logical_source_event_ids=("$route",),
-                discovery_event_ids=("$event",),
-            ),
-            prompt=steward_text,
-            prompt_source_event_ids=("$event",),
-            payload_preparation=replace(
-                preparation,
-                dispatch=replace(preparation.dispatch, envelope=envelope),
-                human_route=True,
-                authored_route_sender="@user:localhost",
-            ),
-        )
+        request = _routed_request(request)
+    queued_titles: list[bool] = []
+    preparation = request.payload_preparation or _preparation(_target(thread_id=thread_id), prompt=request.prompt)
+    request = replace(
+        request,
+        payload_preparation=replace(preparation, queue_prompt_title=lambda: queued_titles.append(True)),
+    )
     model = ScriptedModel([answer("Normal answer")])
     install_model_providers(monkeypatch, {"default": model})
-    admitted: list[AuthoredTurnContext] = []
-    delivered: list[AfterResponseContext] = []
+    admitted: list[tuple[AuthoredTurnContext, bool, str | None]] = []
+    delivered: list[tuple[AfterResponseContext, bool]] = []
 
     @hook(EVENT_TURN_AUTHORED, agents=["general"], rooms=[request.room_id])
     async def authored(ctx: AuthoredTurnContext) -> AuthoredReply | None:
-        admitted.append(ctx)
-        assert await ctx.turn.source_is_current()
+        span = current_span()
+        assert span is not None
+        admitted.append((ctx, await ctx.turn.source_is_current(), span.reply_model))
         return AuthoredReply("Public acknowledgement") if handled else None
 
     @hook(EVENT_MESSAGE_AFTER_RESPONSE)
     async def after(ctx: AfterResponseContext) -> None:
-        delivered.append(ctx)
-        assert ctx.authored_turn is not None
-        assert await ctx.authored_turn.source_is_current()
+        delivered.append((ctx, ctx.authored_turn is not None and await ctx.authored_turn.source_is_current()))
 
     bot.orchestrator.hook_registry_state.registry = HookRegistry.from_plugins([_hook_plugin("aid", [authored, after])])
-    with patch_response_runner_module(
-        typing_indicator=_noop_typing,
-        should_use_streaming=AsyncMock(return_value=False),
+    with (
+        _live_request(request),
+        patch_response_runner_module(
+            typing_indicator=_noop_typing,
+            should_use_streaming=AsyncMock(return_value=False),
+        ),
     ):
         await runner.generate_response(request)
+    assert queued_titles == ([] if handled else [True])
 
-    [seen] = admitted
-    [final] = delivered
+    [(seen, admitted_current, placeholder_model)] = admitted
+    [(final, delivered_current)] = delivered
+    assert admitted_current
+    assert delivered_current
+    assert placeholder_model is None
     assert final.authored_turn is seen.turn
     assert final.turn_id == seen.turn.turn_id == request.turn_id
     assert seen.turn.source_event_id == "$event"
@@ -275,7 +300,7 @@ async def test_unproven_turns_cannot_offer_a_fixed_reply(
     install_model_providers(monkeypatch, {"default": ScriptedModel([answer("Normal answer")])})
     with (
         patch_response_runner_module(typing_indicator=_noop_typing, should_use_streaming=AsyncMock(return_value=False)),
-        turn_dispatch_recovery_scope(active=case == "recovery"),
+        turn_dispatch_recovery_scope(active=True) if case == "recovery" else _live_request(request),
     ):
         if case == "team":
             await runner.generate_team_response_helper(request, member_names=("general",), team_mode="collaborate")
@@ -468,7 +493,7 @@ async def test_isolated_completion_wire(  # noqa: C901, PLR0915 - one wire flow,
         if case == "policy":
             config.ai_policy = AIPolicyConfig(default=["blocked"])
         route = isolated_route(config, runner.deps.runtime_paths, "default")
-        with patch_response_runner_module(typing_indicator=_noop_typing):
+        with _live_request(request), patch_response_runner_module(typing_indicator=_noop_typing):
             await runner.generate_response(request)
 
     assert successes == (["Isolated answer"] if case in {"success", "budget"} else [])
@@ -494,3 +519,37 @@ async def test_isolated_completion_wire(  # noqa: C901, PLR0915 - one wire flow,
         assert usage.session_count == 0
     assert sentinel not in caplog.text
     assert all(sentinel.encode() not in path.read_bytes() for path in tmp_path.rglob("*") if path.is_file())
+
+
+@pytest.mark.asyncio
+async def test_ordinary_answer_resolves_the_live_model_after_authored_declines(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A long-running callback cannot lock in a stale ordinary model or export its old proof."""
+    bot = _bot(tmp_path)
+    runner = unwrap_extracted_collaborator(bot._response_runner)
+    unique_room_send_responses(bot.client)
+    request, _ = _human_request(bot, thread_id="$event")
+    config = runner.deps.runtime.config
+    config.models["new"] = ModelConfig(provider="openai", id="new-model")
+    original, alternative = ScriptedModel([answer("Stale answer")]), ScriptedModel([answer("Live answer")])
+    install_model_providers(monkeypatch, {"default": original, "new": alternative})
+    observed: list[tuple[str, bool]] = []
+
+    @hook(EVENT_TURN_AUTHORED)
+    async def authored(ctx: AuthoredTurnContext) -> None:
+        assert ctx.turn.model_name == "default"
+        config.agents["general"].model = "new"
+
+    @hook(EVENT_MESSAGE_AFTER_RESPONSE)
+    async def after(ctx: AfterResponseContext) -> None:
+        observed.append((ctx.result.response_text, ctx.authored_turn is None))
+
+    bot.orchestrator.hook_registry_state.registry = HookRegistry.from_plugins([_hook_plugin("aid", [authored, after])])
+    with _live_request(request), patch_response_runner_module(typing_indicator=_noop_typing):
+        await runner.generate_response(request)
+
+    assert not original.requests
+    assert len(alternative.requests) == 1
+    assert observed == [("Live answer", True)]

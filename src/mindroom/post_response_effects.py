@@ -60,11 +60,16 @@ class PostResponseEffectsDeps:
     add_interactive_buttons: Callable[[str, interactive.InteractiveMetadata], Awaitable[None]] | None = None
     queue_memory_persistence: Callable[[], None] | None = None
     queue_skill_review: Callable[[str], Awaitable[None]] | None = None
-    # Receives the reply's cost (zero for no priced model, None if unknown) and whether it succeeded.
-    notify_response_finished: Callable[[float | None, bool], None] | None = None
+    record_response_cost: Callable[[float | None], None] | None = None
+    notify_response_finished: Callable[[bool], None] | None = None
     persist_response_event_id: Callable[[str, str], Awaitable[None]] | None = None
     should_queue_thread_summary: Callable[[str, str, int | None], bool] | None = None
     queue_thread_summary: Callable[[str, str, str | None, DeliveredResponse], None] | None = None
+
+    def apply_response_cost(self, final: FinalDeliveryOutcome) -> None:
+        """Make the finished run's cost visible before any hook can spend against its budget."""
+        if self.record_response_cost is not None:
+            self.record_response_cost(final.response_cost_usd)
 
 
 @dataclass(frozen=True)
@@ -170,7 +175,8 @@ class PostResponseEffectsSupport:
         membership_turn_id: str,
         queue_memory_persistence: Callable[[], None] | None = None,
         queue_skill_review: Callable[[str], Awaitable[None]] | None = None,
-        notify_response_finished: Callable[[float | None, bool], None] | None = None,
+        record_response_cost: Callable[[float | None], None] | None = None,
+        notify_response_finished: Callable[[bool], None] | None = None,
         persist_response_event_id: Callable[[str, str], Awaitable[None]] | None = None,
     ) -> PostResponseEffectsDeps:
         """Build the per-response post-effect dependency surface."""
@@ -201,6 +207,7 @@ class PostResponseEffectsSupport:
             add_interactive_buttons=add_interactive_buttons,
             queue_memory_persistence=queue_memory_persistence,
             queue_skill_review=queue_skill_review,
+            record_response_cost=record_response_cost,
             notify_response_finished=notify_response_finished,
             persist_response_event_id=persist_response_event_id,
             should_queue_thread_summary=self._should_queue_thread_summary,
@@ -213,10 +220,7 @@ def _notify_response_finished(
     outcome: ResponseOutcome,
     deps: PostResponseEffectsDeps,
 ) -> None:
-    """Tell automations a response is final, successful or not, so one waiting on it can verify its files.
-
-    Budgets learn what the reply cost from the same notice.
-    """
+    """Tell automations a response is final, successful or not, so one waiting on it can verify its files."""
     if deps.notify_response_finished is None:
         return
     try:
@@ -224,7 +228,7 @@ def _notify_response_finished(
         succeeded = outcome.run_succeeded and (
             final_delivery_outcome.completed or isinstance(final_delivery_outcome.ending, Owed)
         )
-        deps.notify_response_finished(final_delivery_outcome.response_cost_usd, succeeded)
+        deps.notify_response_finished(succeeded)
     except Exception:
         deps.logger.exception("Failed to notify automations of a finished response", session_id=outcome.session_id)
 

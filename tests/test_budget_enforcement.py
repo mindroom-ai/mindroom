@@ -10,7 +10,6 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
-import nio
 import pytest
 from fastapi.testclient import TestClient
 
@@ -28,11 +27,13 @@ from mindroom.delegation.lifecycle import note_child_run_id, prepare_child_turn
 from mindroom.final_delivery import Cancelled, Completed, Failed, FailureCause, FinalDeliveryOutcome, Owed, TurnEnding
 from mindroom.history.request_messages import TurnMessages
 from mindroom.history.types import PreparedHistoryState
+from mindroom.hooks.registry import HookRegistry
 from mindroom.llm.errors import QUOTA_EXHAUSTED, CodexIncludedUsageExhausted, ProviderError
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest, complete
 from mindroom.memory.functions import MemoryPromptParts
-from mindroom.post_response_effects import PostResponseEffectsDeps, ResponseOutcome, apply_post_response_effects
+from mindroom.plugin_api import EVENT_MESSAGE_AFTER_RESPONSE, EVENT_TURN_AUTHORED, hook
+from mindroom.post_response_effects import PostResponseEffectsDeps
 from mindroom.providers import registry as provider_registry
 from mindroom.providers.identity import model_identity
 from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
@@ -42,6 +43,7 @@ from mindroom.tool_system.worker_routing import ToolExecutionIdentity, agent_wor
 from mindroom.turn_model import TeamTurnModelSelection
 from tests.api.conftest import publish_api_config
 from tests.approval_continuation_helpers import approval_continuation
+from tests.bot_helpers import _hook_plugin, unique_room_send_responses
 from tests.budget_helpers import budget_monitor_with_spend, set_month_spend
 from tests.delegation_helpers import default_delegation_executor
 from tests.fakes.scripted_model import ScriptedModel, answer, usage
@@ -53,6 +55,7 @@ from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.support.turn_deps import unwrap_extracted_collaborator
 from tests.support.turn_mocks import completed_ai_response_mock, install_model_providers, patch_response_runner_module
 from tests.teams.squad import built_team, team_spec
+from tests.test_authored_turn import _human_request, _live_request
 from tests.test_delegate_tools import _delegate_runtime_context, _make_config, _runtime_paths
 
 if TYPE_CHECKING:
@@ -60,6 +63,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.constants import RuntimePaths
+    from mindroom.plugin_api import AfterResponseContext, AuthoredTurnContext
     from mindroom.response_runner import ResponseRunner
     from mindroom.teams.members import BuiltTeam
 
@@ -122,23 +126,45 @@ async def test_a_completed_reply_adds_its_cost_for_its_requester(
     bot = _bot(tmp_path)
     coordinator = unwrap_extracted_collaborator(bot._response_runner)
     config = coordinator.deps.runtime.config
-    _budget(config, monthly_limit_usd=None)
-    assert bot.client is not None
-    bot.client.room_send.return_value = nio.RoomSendResponse(event_id="$response", room_id="!room:localhost")
-    response_finished = MagicMock()
+    _budget(config, monthly_limit_usd=0.01)
+    config.models["default"].api_key = "fixture"
+    monitor = bot.orchestrator.budgets
+    set_month_spend(monitor, {"@user:localhost": 0.005})
+    request, _ = _human_request(bot)
+    unique_room_send_responses(bot.client)
+    response_finished = MagicMock(wraps=monitor.response_finished)
     monkeypatch.setattr(bot.orchestrator.budgets, "response_finished", response_finished)
     model = ScriptedModel([answer("Done.", usage(1_000, 100))], identity=model_identity(config.models["default"]))
+    admitted: list[str] = []
+    spend_calls_at_hook: list[tuple[int, bool]] = []
+
+    @hook(EVENT_TURN_AUTHORED)
+    async def authored(ctx: AuthoredTurnContext) -> None:
+        route = ctx.turn.model_route()
+        assert route is not None
+        admitted.append(route.model_name)
+
+    @hook(EVENT_MESSAGE_AFTER_RESPONSE)
+    async def after(ctx: AfterResponseContext) -> None:
+        assert ctx.authored_turn is not None
+        spend_calls_at_hook.append((response_finished.call_count, ctx.authored_turn.model_route() is None))
+
+    bot.orchestrator.hook_registry_state.registry = HookRegistry.from_plugins([_hook_plugin("test", [authored, after])])
 
     install_model_providers(monkeypatch, {"default": model})
-    with patch_response_runner_module(
-        typing_indicator=_noop_typing,
-        should_use_streaming=AsyncMock(return_value=streaming),
+    with (
+        _live_request(request),
+        patch_response_runner_module(
+            typing_indicator=_noop_typing,
+            should_use_streaming=AsyncMock(return_value=streaming),
+        ),
     ):
-        request = _plain_request(_target())
         await coordinator.generate_response(request)
         assert await wait_for_background_tasks(SETTLE_TIMEOUT_SECONDS, owner=coordinator.deps.runtime)
 
     # 1,000 input tokens at $5 and 100 output tokens at $30 per million, dated by when the turn was requested.
+    assert admitted == ["default"]
+    assert spend_calls_at_hook == [(1, True)]
     response_finished.assert_called_once_with("@user:localhost", pytest.approx(0.008), request.requested_at)
 
 
@@ -156,7 +182,6 @@ def _budgets_with_spend(
     return monitor
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("ending", "extra_content", "spend_usd", "scan_requested"),
     [
@@ -168,7 +193,7 @@ def _budgets_with_spend(
     ],
     ids=["priced", "unpriced", "stopped", "failed", "owed"],
 )
-async def test_a_finished_reply_adds_its_known_cost_or_requests_a_scan(
+def test_a_finished_reply_adds_its_known_cost_or_requests_a_scan(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     ending: TurnEnding,
@@ -180,18 +205,11 @@ async def test_a_finished_reply_adds_its_known_cost_or_requests_a_scan(
     coordinator = unwrap_extracted_collaborator(_bot(tmp_path)._response_runner)
     monitor = _budgets_with_spend(coordinator, monkeypatch, 23.0)
 
-    await apply_post_response_effects(
-        FinalDeliveryOutcome(ending=ending, extra_content=extra_content),
-        ResponseOutcome(),
-        PostResponseEffectsDeps(
-            logger=MagicMock(),
-            notify_response_finished=coordinator.locked.response_finished_notifier(
-                ("$event",),
-                _ALICE,
-                datetime.now(UTC),
-            ),
-        ),
+    deps = PostResponseEffectsDeps(
+        logger=MagicMock(),
+        record_response_cost=coordinator.locked.response_cost_recorder(_ALICE, datetime.now(UTC)),
     )
+    deps.apply_response_cost(FinalDeliveryOutcome(ending=ending, extra_content=extra_content))
 
     assert monitor._spend_usd(_ALICE) == spend_usd
     assert monitor._wake.is_set() is scan_requested
@@ -206,8 +224,8 @@ def test_a_finished_approval_continuation_recounts_instead_of_adding_its_cost(
     monitor = _budgets_with_spend(coordinator, monkeypatch, 23.0)
 
     deps = coordinator.approvals._approval_post_response_deps(approval_continuation(requester_id=_ALICE), [])
-    assert deps.notify_response_finished is not None
-    deps.notify_response_finished(4.0, True)
+    assert deps.record_response_cost is not None
+    deps.record_response_cost(4.0)
 
     assert monitor._spend_usd(_ALICE) == 23.0
     assert monitor._wake.is_set()
@@ -223,8 +241,9 @@ def test_budgets_hear_of_a_finished_reply_when_automations_fail(
     automations.response_finished.side_effect = RuntimeError("automation store unavailable")
     monkeypatch.setattr(coordinator.deps.runtime.orchestrator, "_automations", automations)
 
+    coordinator.locked.response_cost_recorder(_ALICE, datetime.now(UTC))(0.5)
     with pytest.raises(RuntimeError, match="automation store unavailable"):
-        coordinator.locked.response_finished_notifier(("$event",), _ALICE, datetime.now(UTC))(0.5, True)
+        coordinator.locked.response_finished_notifier(("$event",))(True)
 
     assert monitor._spend_usd(_ALICE) == 23.5
 

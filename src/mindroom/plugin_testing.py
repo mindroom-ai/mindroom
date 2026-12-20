@@ -554,16 +554,20 @@ class LoadedPlugin:
             instructions: Sequence[str],
             authorize: Callable[[], Awaitable[Callable[[], bool] | None]],
         ) -> str:
-            confirm = await authorize()
-            task = asyncio.current_task()
-            if task is not None and task.cancelling():
-                raise asyncio.CancelledError
-            allowed = confirm is not None and confirm() is True
-            if task is not None and task.cancelling():
-                raise asyncio.CancelledError
-            if not allowed:
-                msg = "Isolated completion refused or unavailable."
-                raise IsolatedCompletionError(msg)
+            def require(*predicates: Callable[[], bool] | None) -> None:
+                task = asyncio.current_task()
+                if task is not None and task.cancelling():
+                    raise asyncio.CancelledError
+                allowed = all(predicate is not None and predicate() is True for predicate in predicates)
+                if task is not None and task.cancelling():
+                    raise asyncio.CancelledError
+                if not allowed:
+                    msg = "Isolated completion refused or unavailable."
+                    raise IsolatedCompletionError(msg)
+
+            initial = await authorize()
+            require(initial)
+            require(initial, await authorize())
             return await completion(route, prompt, instructions)
 
         turn = AuthoredTurn(

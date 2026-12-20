@@ -9620,7 +9620,7 @@ def test_a_finished_approval_continuation_tells_automations_its_source_events(
 
     deps = coordinator.approvals._approval_post_response_deps(continuation, [])
     assert deps.notify_response_finished is not None
-    deps.notify_response_finished(None, True)
+    deps.notify_response_finished(True)
 
     assert automations.finished == [(("$prompt",), True)]
 
@@ -9681,7 +9681,7 @@ async def test_automations_hear_of_every_final_response(succeeded: bool) -> None
         ResponseOutcome(response_run_id="run-1", run_succeeded=succeeded),
         PostResponseEffectsDeps(logger=MagicMock(), notify_response_finished=finished),
     )
-    finished.assert_called_once_with(0.0 if succeeded else None, succeeded)
+    finished.assert_called_once_with(succeeded)
 
 
 @pytest.mark.asyncio

@@ -1366,7 +1366,10 @@ class ResponseLifecycle:
             return final_delivery_outcome
         self._raise_if_process_shutdown()
         response_event_id = final_delivery_outcome.final_visible_event_id
+        effects = None
         with self._tolerated_after_visible_delivery(response_event_id):
+            effects = post_response_deps()
+            effects.apply_response_cost(final_delivery_outcome)
             if final_delivery_outcome.completed:
                 if (
                     response_event_id is not None
@@ -1389,11 +1392,11 @@ class ResponseLifecycle:
                     run=run,
                 )
             self._raise_if_process_shutdown()
-        await self._apply_effects_safely(
-            final_delivery_outcome=final_delivery_outcome,
-            post_response_outcome=post_response_outcome,
-            post_response_deps=post_response_deps,
-        )
+        if effects is not None:
+            self._raise_if_process_shutdown()
+            with self._tolerated_after_visible_delivery(response_event_id):
+                await apply_post_response_effects(final_delivery_outcome, post_response_outcome, effects)
+                self._raise_if_process_shutdown()
         if self.pipeline_timing is not None:
             self.pipeline_timing.emit_summary(self.deps.logger, outcome=outcome_label(final_delivery_outcome))
         return final_delivery_outcome
@@ -1411,9 +1414,15 @@ class ResponseLifecycle:
         effects apply unless the process is stopping; effects and hooks that need a delivered completed answer skip.
         The outbox owns the answer by then, so an effect that fails or is cancelled must not settle it again.
         """
-        if post_response_outcome.run_succeeded and not self.deps.process_shutdown_requested():
+        if (
+            isinstance(final_delivery_outcome.ending, Owed)
+            and post_response_outcome.run_succeeded
+            and not self.deps.process_shutdown_requested()
+        ):
             try:
-                await apply_post_response_effects(final_delivery_outcome, post_response_outcome, post_response_deps())
+                effects = post_response_deps()
+                effects.apply_response_cost(final_delivery_outcome)
+                await apply_post_response_effects(final_delivery_outcome, post_response_outcome, effects)
             except asyncio.CancelledError:
                 if self.deps.process_shutdown_requested():
                     raise
@@ -1422,19 +1431,6 @@ class ResponseLifecycle:
                 self.deps.logger.exception("Post-response effects failed for an answer the outbox owes")
         if self.pipeline_timing is not None:
             self.pipeline_timing.emit_summary(self.deps.logger, outcome=outcome_label(final_delivery_outcome))
-
-    async def _apply_effects_safely(
-        self,
-        *,
-        final_delivery_outcome: FinalDeliveryOutcome,
-        post_response_outcome: ResponseOutcome,
-        post_response_deps: Callable[[], PostResponseEffectsDeps],
-    ) -> None:
-        """Apply post-response effects without masking failures before visible delivery."""
-        self._raise_if_process_shutdown()
-        with self._tolerated_after_visible_delivery(final_delivery_outcome.final_visible_event_id):
-            await apply_post_response_effects(final_delivery_outcome, post_response_outcome, post_response_deps())
-            self._raise_if_process_shutdown()
 
     @contextmanager
     def _tolerated_after_visible_delivery(self, response_event_id: str | None) -> Iterator[None]:

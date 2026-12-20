@@ -250,12 +250,13 @@ async def test_automation_records_agent_outcome_and_follow_up_post_failure(
     )
     async with recording(paths.storage_root) as recorder:
         assert await runner._post(config, bot, chain, "$thread", ask, timedelta(0))
+        locked.response_cost_recorder(ALICE, None)(FinalDeliveryOutcome(ending).response_cost_usd)
         await apply_post_response_effects(
             FinalDeliveryOutcome(ending),
             ResponseOutcome(run_succeeded=run_ok),
             PostResponseEffectsDeps(
                 logger=Mock(),
-                notify_response_finished=locked.response_finished_notifier(("$prompt",), ALICE, None),
+                notify_response_finished=locked.response_finished_notifier(("$prompt",)),
             ),
         )
         assert await wait_for_background_tasks(SETTLE_TIMEOUT_SECONDS)

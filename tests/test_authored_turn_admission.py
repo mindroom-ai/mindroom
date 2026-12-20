@@ -13,6 +13,7 @@ import pytest
 from mindroom import plugin_api
 from mindroom.config.cold_cache import ColdCacheConfig
 from mindroom.config.models import ModelConfig
+from mindroom.dispatch_recovery_context import turn_dispatch_recovery_active
 from mindroom.event_journal.models import (
     EventClass,
     EventKind,
@@ -30,7 +31,7 @@ from tests.response_runner_helpers import _bot, _noop_typing, _target
 from tests.support.turn_deps import unwrap_extracted_collaborator
 from tests.support.turn_inputs import drain_coalescing
 from tests.support.turn_mocks import install_model_providers, patch_response_runner_module
-from tests.test_authored_turn import _human_event, _human_request
+from tests.test_authored_turn import _human_event, _human_request, _live_request
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -49,14 +50,17 @@ async def test_journal_offers_only_the_first_live_admission(tmp_path: Path, monk
     mentions = {"m.mentions": {"user_ids": [room.own_user_id]}}
     fresh = _human_event("$fresh", mentions)
     pending = _human_event("$pending", mentions)
+    restarted = _human_event("$restarted", mentions)
     bot.client._send = AsyncMock(return_value=RawRoomEventResponse(fresh))
-    model = ScriptedModel([answer("Ordinary answer to the replay")])
+    model = ScriptedModel([answer("Ordinary answer to the replay"), answer("Ordinary answer after restart")])
     install_model_providers(monkeypatch, {"default": model})
     offered: list[str] = []
+    recovering: list[bool] = []
 
     @hook(EVENT_TURN_AUTHORED)
     async def authored(ctx: AuthoredTurnContext) -> AuthoredReply:
         offered.append(ctx.turn.source_event_id)
+        recovering.append(turn_dispatch_recovery_active())
         return AuthoredReply("Public reply")
 
     bot.orchestrator.hook_registry_state.registry = HookRegistry.from_plugins([_hook_plugin("aid", [authored])])
@@ -66,17 +70,18 @@ async def test_journal_offers_only_the_first_live_admission(tmp_path: Path, monk
     await principal.load_or_create_ingestion_consumer(new_generation=generation)
     await principal.bind_ingestion_stream(generation=generation, stream_id=stream_id)
 
-    async def ingest(event: nio.RoomMessageText, sequence: int, provenance: nio.TimelineEventProvenance) -> None:
+    async def ingest(event: nio.RoomMessageText, sequence: int, live_generation: str | None) -> None:
         admission = IngestionRecordAdmission(
             IngestionRecordDisposition.SEMANTIC_EVENT,
             event=_inbound_event(room.room_id, event, EventKind.MESSAGE, EventClass.ACTIONABLE),
+            live_turn_generation=live_generation,
             projected=_projected_event(room.room_id, event, EventKind.MESSAGE, self_sender=room.own_user_id),
         )
-        facts = await principal.admit_ingestion_batch(IngestionBatchAdmission(stream_id, sequence, (admission,)))
-        await bot._after_ingestion_admission(admission, facts.record_facts[0], provenance)
+        await principal.admit_ingestion_batch(IngestionBatchAdmission(stream_id, sequence, (admission,)))
+        # Draining can start immediately when the receipt commits, before any after-admission callback.
         journal.wake()
 
-    await ingest(fresh, 1, nio.TimelineEventProvenance.LIVE)
+    await ingest(fresh, 1, journal.runtime_generation)
     with patch_response_runner_module(
         typing_indicator=_noop_typing,
         should_use_streaming=AsyncMock(return_value=False),
@@ -84,14 +89,19 @@ async def test_journal_offers_only_the_first_live_admission(tmp_path: Path, monk
         assert await journal.drain_once() == 1
         await drain_coalescing(bot)
         assert offered == [fresh.event_id]
-        await ingest(fresh, 1, nio.TimelineEventProvenance.LIVE)
+        await ingest(fresh, 2, journal.runtime_generation)
         assert await journal.drain_once() == 0
         bot.client._send = AsyncMock(return_value=RawRoomEventResponse(pending))
-        await ingest(pending, 2, nio.TimelineEventProvenance.RECOVERED)
+        await ingest(pending, 3, None)
+        assert await journal.drain_once() == 1
+        await drain_coalescing(bot)
+        bot.client._send = AsyncMock(return_value=RawRoomEventResponse(restarted))
+        await ingest(restarted, 4, "earlier-runtime-generation")
         assert await journal.drain_once() == 1
         await drain_coalescing(bot)
     assert offered == [fresh.event_id]
-    assert len(model.requests) == 1
+    assert len(model.requests) == 2
+    assert recovering == [True]
 
 
 @pytest.mark.asyncio
@@ -128,7 +138,10 @@ async def test_authored_turn_never_runs_after_cold_cache_judging(
         return AuthoredReply("Fixed answer")
 
     bot.orchestrator.hook_registry_state.registry = HookRegistry.from_plugins([_hook_plugin("aid", [authored])])
-    with patch_response_runner_module(typing_indicator=_noop_typing, select_cold_cache_model=judge):
+    with (
+        _live_request(request),
+        patch_response_runner_module(typing_indicator=_noop_typing, select_cold_cache_model=judge),
+    ):
         await runner.generate_response(request)
 
     assert offered == (["default"] if explicit_model else [])

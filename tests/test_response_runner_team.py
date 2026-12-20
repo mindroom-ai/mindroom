@@ -103,10 +103,12 @@ class _RecordedPostResponseEffects(PostResponseEffectsSupport):
         membership_turn_id: str,
         queue_memory_persistence: Callable[[], None] | None = None,
         queue_skill_review: Callable[[str], Awaitable[None]] | None = None,
-        notify_response_finished: Callable[[float | None, bool], None] | None = None,
+        record_response_cost: Callable[[float | None], None] | None = None,
+        notify_response_finished: Callable[[bool], None] | None = None,
         persist_response_event_id: Callable[[str, str], Awaitable[None]] | None = None,
     ) -> PostResponseEffectsDeps:
-        del room_id, membership_turn_id, queue_memory_persistence, queue_skill_review, notify_response_finished
+        del room_id, membership_turn_id, queue_memory_persistence, queue_skill_review, record_response_cost
+        del notify_response_finished
         del persist_response_event_id
 
         def should_queue_thread_summary(room_id: str, thread_id: str, message_count_hint: int | None) -> bool:

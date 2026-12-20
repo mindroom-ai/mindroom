@@ -416,6 +416,12 @@ def admit_ingestion_batch(
     for record in admission.records:
         semantic_new = _apply_ingestion_disposition(transaction, principal_id, record)
         if semantic_new and record.event is not None:
+            if record.live_turn_generation is not None and record.event.kind in (EventKind.MESSAGE, EventKind.ROUTE):
+                transaction.execute(
+                    "INSERT INTO journal_live_turn_admissions (receipt_order, runtime_generation) "
+                    "SELECT receipt_order, ? FROM journal_events WHERE principal_id = ? AND event_id = ?",
+                    (record.live_turn_generation, principal_id, record.event.event_id),
+                )
             _snapshot_interactive_source(
                 transaction,
                 principal_id,
@@ -428,6 +434,24 @@ def admit_ingestion_batch(
             )
         facts.append(AdmissionFacts(True, semantic_new))
     return AdmissionFacts(True, any(f.semantic_event_new for f in facts), tuple(facts))
+
+
+def take_live_turn_admission(
+    transaction: Transaction,
+    principal_id: str,
+    receipt_order: int,
+    generation: str,
+) -> bool:
+    """Consume the receipt's positive live proof once, only in the admitting runtime."""
+    return (
+        transaction.fetchone(
+            "DELETE FROM journal_live_turn_admissions WHERE receipt_order = ? AND runtime_generation = ? "
+            "AND EXISTS (SELECT 1 FROM journal_events WHERE principal_id = ? AND receipt_order = ? AND state = 'pending') "
+            "RETURNING receipt_order",
+            (receipt_order, generation, principal_id, receipt_order),
+        )
+        is not None
+    )
 
 
 def store_generation(transaction: Transaction, *, new_generation: str) -> str:

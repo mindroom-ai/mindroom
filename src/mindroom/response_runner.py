@@ -57,7 +57,7 @@ from mindroom.history.runtime import compact_scope_now
 from mindroom.history.session_context import load_scope_session, load_scrubbed_scope_session
 from mindroom.history.storage import has_queued_force_compaction, read_scope_state
 from mindroom.history.turn_recorder import TurnRecorder
-from mindroom.hooks.authored import offer_authored_turn
+from mindroom.hooks.authored import may_offer_authored_turn, offer_authored_turn
 from mindroom.hooks.execution import bot_judgment_observation
 from mindroom.judgment.cold_cache import idle_seconds_before_turn, select_cold_cache_model
 from mindroom.llm.message_meta import EMPTY_META, MessageMeta
@@ -267,6 +267,11 @@ def _thread_resolved_in_turn(tool_context: ToolRuntimeContext) -> bool:
 def _shows_placeholder(request: ResponseRequest) -> bool:
     """Return whether the event this response writes over is a placeholder rather than an answer."""
     return existing_event(request)[1]
+
+
+def _queue_ordinary_prompt_title(request: ResponseRequest) -> None:
+    if (preparation := request.payload_preparation) is not None and preparation.queue_prompt_title is not None:
+        preparation.queue_prompt_title()
 
 
 def _turn_run_metadata(request: ResponseRequest) -> dict[str, Any]:
@@ -1999,6 +2004,7 @@ class ResponseRunner:
                 participation.decline("preparation_failed")
                 return await self._end_unprepared_turn(request, error, participation)
             if isinstance(prepared, _AuthoredFixed):
+                self._set_span_reply_model(None)
                 await self._settle_fixed_reply(
                     prepared.request,
                     prepared.reply,
@@ -2156,7 +2162,8 @@ class ResponseRunner:
         has_planner = has_turn_planners(self.deps.tool_runtime)
         self._set_span_reply_model(
             placeholder_model_name
-            if team is not None or request.requires_model_loop or not (has_planner or replay)
+            if team is not None
+            or (not may_offer_authored_turn(request) and (request.requires_model_loop or not (has_planner or replay)))
             else None,
         )
         activate_run(participation)
@@ -2254,6 +2261,8 @@ class ResponseRunner:
         preparation = request.payload_preparation
         if preparation is not None and preparation.on_model_response_selected is not None:
             await preparation.on_model_response_selected()
+        if team is not None:
+            _queue_ordinary_prompt_title(request)
         if team is not None and preparation is not None and preparation.select_team_mode and request.prompt:
             fallback_mode = TeamMode.COLLABORATE if preparation.dispatch.routed_team else TeamMode(team.team_mode)
             with live_config_context(lambda: self.deps.runtime.config):
@@ -3166,9 +3175,11 @@ class ResponseRunner:
             )
             if admission is not None and admission.reply is not None:
                 return _AuthoredFixed(request, FixedReply(admission.reply.text), admission.turn)
+        _queue_ordinary_prompt_title(source_request)
+        # An authored callback can outlast the ordinary locked model snapshot.
         active_model_name = (
             None
-            if selection or planned_model
+            if selection or planned_model or admission is not None
             else await self._cold_cache_model(request, runtime_model=runtime_model, thread_id=request.thread_id)
         )
         if request.pipeline_timing is not None:
@@ -3277,7 +3288,9 @@ class ResponseRunner:
             collect_only=selection is not None,
             authored_turn=(
                 admission.turn
-                if admission is not None and admission.turn.model_name == runtime.active_model_name
+                if admission is not None
+                and admission.config is runtime.tool_context.config
+                and admission.turn.model_name == runtime.active_model_name
                 else None
             ),
             post_response_deps=lambda: self.locked.post_response_deps(

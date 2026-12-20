@@ -368,6 +368,12 @@ _TABLES = (
     )
     """,
     """
+    CREATE TABLE IF NOT EXISTS journal_live_turn_admissions (
+        receipt_order BIGINT PRIMARY KEY REFERENCES journal_events(receipt_order) ON DELETE CASCADE,
+        runtime_generation TEXT NOT NULL
+    )
+    """,
+    """
     CREATE TABLE IF NOT EXISTS room_member_joins (
         principal_id TEXT NOT NULL,
         room_id TEXT NOT NULL,

@@ -1782,8 +1782,6 @@ class AgentBot:
         event = admission.event
         if event is None:
             return
-        if facts.semantic_event_new and timeline_provenance is nio.TimelineEventProvenance.LIVE:
-            self._journal_dispatcher.note_live_admission(event.event_id, event.kind)
         if (
             event.kind is EventKind.ROOM_LIFECYCLE
             and timeline_provenance is None
@@ -2542,6 +2540,7 @@ class AgentBot:
                 account_id=self.matrix_id.full_id,
                 wait_for_work=session.wait_for_work,
                 wake_semantic_dispatch=self._journal_dispatcher.wake,
+                runtime_generation=self._approval_runtime_generation,
                 wait_for_delivery_projection=self._wait_for_delivery_projection,
                 before_admission=self._before_ingestion_admission,
                 after_admission=self._after_ingestion_admission,

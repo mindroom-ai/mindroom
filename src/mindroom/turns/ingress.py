@@ -28,7 +28,7 @@ from mindroom.dispatch_handoff import (
     prepare_media_ingress,
     room_level_context_event,
 )
-from mindroom.dispatch_recovery_context import turn_dispatch_recovery_active
+from mindroom.dispatch_recovery_context import live_turn_source, turn_dispatch_recovery_active
 from mindroom.dispatch_source import (
     EDIT_SOURCE_KIND,
     IMAGE_SOURCE_KIND,
@@ -714,6 +714,7 @@ class TurnIngress:
             event=replace(
                 event,
                 turn_dispatch_recovery=turn_dispatch_recovery_active(),
+                live_turn_source=live_turn_source(),
                 for_another_participant=self._mentions_another_participant(room, event.source, facts),
             ),
             room=room,
