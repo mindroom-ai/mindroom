@@ -187,7 +187,8 @@ Even `git diff` through a general shell tool can count as a possible write and p
 The skip-specific cut opens only after the group has settled and the original would fail from the skip alone.
 An uncaught failure without an accepted replacement still fails the run, with the other results retained at their original positions.
 Ordinary resume of the same call reuses a clean skip; use explicit `rerun` to retry it deliberately.
-Keep a skip-capable backend throughout recovery: do not downgrade while a skipped workflow is unfinished, because an older server does not preserve the skip or offer its amendment cut.
+Keep a skip-capable backend when recovering or resuming workflows with recorded skips, including runs that have already ended.
+An older backend can dispatch the same reviewer again on ordinary resume or lose a queued amendment during recovery after interruption.
 
 ## What The Script Can Call
 

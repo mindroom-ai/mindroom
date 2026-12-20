@@ -160,6 +160,7 @@ Live controls return inline; omit `background_after`.
   Require the expected failed index and `AgentError(kind="skipped")` in `e.errors`, re-raise other errors, and use `e.results` with its original indexes.
   THEN call `workflow_write(action="skip", run_id=run_id, node_id="n10", reason="Nine reviews suffice")`; pass the observed `attempt` after the first attempt.
   Skip requests stop only that reviewer, not sessions, proxy calls or schema correction turns; they neither undo tools nor replace a real answer.
+  Give reviewers material upfront or use known read-only tools: even `git diff` via a general shell can make a stop indeterminate.
   Check `workflow_read(action="node")` for the actual outcome and `get` for the amendment decision and final report; `requested` isn't a skip result.
   A clean skip can offer the amendment when the group has joined, not during it; without a handler, an uncaught skip still fails the run.
 
