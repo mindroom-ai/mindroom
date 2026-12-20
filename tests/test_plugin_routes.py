@@ -7,11 +7,13 @@ import json
 import os
 import sys
 import threading
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock
 from urllib.parse import quote
 
 import aiohttp
+import nio
 import pytest
 from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError
@@ -28,7 +30,9 @@ from mindroom.config.main import Config
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import RuntimePaths, resolve_runtime_paths
 from mindroom.http_validation import validation_error_response
+from mindroom.matrix.client_visible_messages import RawRoomEventResponse
 from mindroom.matrix.http_receiver import MatrixHttpTarget
+from mindroom.matrix_content_keys import STREAM_STATUS_KEY
 from mindroom.plugin_check import check_plugin
 from mindroom.plugin_testing import load_plugin
 from mindroom.tool_system import plugins as plugins_module
@@ -50,6 +54,7 @@ from tests.support.plugins import publish_test_plugins
 from tests.test_plugins import _bump_mtime
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
     from pathlib import Path
 
     from mindroom.tool_system.plugins import ConfigPlugins
@@ -946,6 +951,183 @@ def test_plugin_route_reads_the_main_apps_sessions_and_membership(tmp_path: Path
     assert me("!other:example.org", bearer) == (403, {"detail": "Not a member of this room."})
     topic = client.get(f"/api/plugins/demo/rooms/{quote(ROOM, safe='')}/topic", headers=bearer)
     assert (topic.status_code, topic.json()) == (200, {"user_id": ALICE, "room_id": ROOM})
+
+
+_VERIFICATION_ROUTE = """
+from fastapi import APIRouter, Request
+
+from mindroom.plugin_http import verified_message_room_state
+
+router = APIRouter()
+
+@router.get("/rooms/{room_id}/verify")
+async def verify(request: Request, room_id: str, revision: str, thread: str | None = None):
+    return await verified_message_room_state(
+        request, room_id, event_id="$message", revision_event_id=revision,
+        sender_id="@agent:example.org", thread_id=thread, event_types=("org.example.policy",),
+    )
+"""
+_READER_ID = "@agent:example.org"
+_POLICY_TYPE = "org.example.policy"
+
+
+def _message_row(event_id: str = "$message", *, timestamp: int = 200, **content: object) -> dict:
+    return {
+        "type": "m.room.message",
+        "event_id": event_id,
+        "sender": _READER_ID,
+        "room_id": ROOM,
+        "origin_server_ts": timestamp,
+        "content": {"msgtype": "m.text", "body": "Same text", **content},
+    }
+
+
+def _replacement_row(event_id: str, timestamp: int, status: str = "completed") -> dict:
+    return _message_row(
+        event_id,
+        timestamp=timestamp,
+        **{
+            "m.relates_to": {"rel_type": "m.replace", "event_id": "$message"},
+            "m.new_content": {"msgtype": "m.text", "body": "Same text", STREAM_STATUS_KEY: status},
+        },
+    )
+
+
+def _state_row(kind: str, key: str = "", *, timestamp: int = 100, **content: object) -> dict:
+    return {
+        "type": kind,
+        "state_key": key,
+        "sender": _READER_ID,
+        "event_id": f"${kind}:{key}",
+        "origin_server_ts": timestamp,
+        "content": content,
+    }
+
+
+def _verification_message(case: str) -> tuple[dict, list[dict], str, str | None]:
+    """Give the route the original wire row, direct edits, expected revision and expected placement."""
+    if case in {"stream-final", "direct-only", "unbundled-newer", "stale", "streaming", "wrong-edit-row"}:
+        original = _message_row(**{"m.relates_to": {"rel_type": "m.thread", "event_id": "$root"}})
+        final = _replacement_row("$final", 250, "streaming" if case == "streaming" else "completed")
+        edits = [final]
+        if case != "direct-only":
+            original["unsigned"] = {"m.relations": {"m.replace": final}}
+        if case == "unbundled-newer":
+            edits.append(_replacement_row("$later", 300))
+        if case == "wrong-edit-row":
+            edits.append({**_replacement_row("$later", 300), "room_id": "!other:example.org"})
+        return original, edits, "$message" if case == "stale" else "$final", "$root"
+    original = _message_row()
+    original.update(
+        {
+            "wrong-author": {"sender": "@other:example.org"},
+            "wrong-event": {"event_id": "$other"},
+            "wrong-room": {"room_id": "!other:example.org"},
+            "redacted": {"unsigned": {"redacted_because": {}}},
+            "non-message": {"type": "org.example.other"},
+        }.get(case, {}),
+    )
+    if case in {"wrong-thread", "unknown-thread"}:
+        original["content"]["m.relates_to"] = {
+            "rel_type": "m.thread",
+            "event_id": "$root" if case == "wrong-thread" else None,
+        }
+    edits = [{**_replacement_row("$foreign", 300), "sender": "@other:example.org"}] if case == "foreign-edit" else []
+    return original, edits, "$message", None
+
+
+def _verification_state(case: str) -> nio.RoomGetStateResponse:
+    """Return one room-state snapshot, corrupting only the evidence named by the case."""
+    state = [
+        _state_row("m.room.member", ALICE, timestamp=220, membership="join"),
+        _state_row("m.room.member", _READER_ID, membership="leave" if case == "reader-left" else "join"),
+        _state_row(_POLICY_TYPE, "rule", enabled=True),
+    ]
+    if case != "no-create":
+        state.append(_state_row("m.room.create"))
+    if case == "history-floor":
+        state.append(_state_row("m.room.history_visibility", history_visibility="joined"))
+    elif case == "historical-policy-floor":
+        state.append(_state_row("m.room.history_visibility", timestamp=210, history_visibility="shared"))
+    elif case == "encrypted-room":
+        state.append(_state_row("m.room.encryption", algorithm="m.megolm.v1.aes-sha2"))
+    elif case == "malformed-state":
+        state[2]["content"] = False
+    elif case == "incomplete-state":
+        del state[2]["event_id"]
+    elif case == "duplicate-state":
+        state.append(state[2])
+    return nio.RoomGetStateResponse(state, "!other:example.org" if case == "wrong-state-room" else ROOM)
+
+
+@pytest.mark.parametrize(
+    ("case", "status"),
+    [
+        ("original", 200),
+        ("stream-final", 200),
+        ("direct-only", 200),
+        ("foreign-edit", 200),
+        ("no-session", 401),
+        ("unbundled-newer", None),
+        ("stale", None),
+        ("streaming", None),
+        ("wrong-author", None),
+        ("wrong-event", None),
+        ("wrong-room", None),
+        ("wrong-thread", None),
+        ("unknown-thread", None),
+        ("redacted", None),
+        ("non-message", None),
+        ("no-reader", None),
+        ("not-joined", None),
+        ("reader-left", None),
+        ("no-create", None),
+        ("malformed-state", None),
+        ("duplicate-state", None),
+        ("incomplete-state", None),
+        ("wrong-state-room", None),
+        ("history-floor", None),
+        ("historical-policy-floor", None),
+        ("encrypted-room", None),
+        ("relations-unavailable", None),
+        ("wrong-edit-row", None),
+    ],
+)
+def test_plugin_verifies_exact_message_revision_and_room_state(tmp_path: Path, case: str, status: int | None) -> None:
+    """Use a direct client session and one Matrix reader for the exact message and room-state proof."""
+    app, client = _published_client(tmp_path, _VERIFICATION_ROUTE)
+    matrix = AsyncMock(spec=nio.AsyncClient, user_id=_READER_ID, access_token="")
+    matrix.rooms = {ROOM: nio.MatrixRoom(ROOM, _READER_ID)}
+    if case != "no-reader":
+        ensure_app_state(app).room_bots = {"agent": SimpleNamespace(running=True, client=matrix)}
+    original, edits, revision, thread = _verification_message(case)
+    matrix._send.return_value = RawRoomEventResponse.from_dict(original, ROOM)
+
+    async def replacements(**kwargs: object) -> AsyncIterator[nio.Event | nio.BadEvent]:
+        assert kwargs == {"room_id": ROOM, "event_id": "$message", "rel_type": nio.api.RelationshipType.replacement}
+        if case == "relations-unavailable":
+            msg = "No relations response"
+            raise nio.RemoteProtocolError(msg)
+        for edit in edits:
+            yield nio.Event.parse_event(edit)
+
+    matrix.room_get_event_relations = replacements
+    matrix.room_get_state.return_value = _verification_state(case)
+    headers = {} if case == "no-session" else _signed_in(app, "@other:example.org" if case == "not-joined" else ALICE)
+    params = {"revision": revision, "user_id": ALICE}
+    if thread is not None:
+        params["thread"] = thread
+    response = client.get(f"/api/plugins/demo/rooms/{quote(ROOM, safe='')}/verify", headers=headers, params=params)
+    assert response.status_code == (status or 200), response.text
+    if status is None:
+        assert response.json() is None
+    elif status == 200:
+        assert isinstance(snapshot := response.json(), dict), matrix.mock_calls
+        assert set(snapshot) == {"m.room.member", _POLICY_TYPE}
+        assert snapshot[_POLICY_TYPE]["rule"]["content"] == {"enabled": True}
+        matrix.room_get_state.assert_awaited_once_with(ROOM)
+    else:
+        matrix._send.assert_not_awaited()
 
 
 def test_room_member_dependency_cannot_be_told_whose_membership_to_check(tmp_path: Path) -> None:

@@ -7,6 +7,7 @@
 A change that only adds to the API bumps the minor version, so a plugin written for an earlier minor of the same major keeps working.
 Plugin API 1.72 adds `turn:authored`, an isolated completion capability, `AfterResponseContext.authored_turn` for a verified live turn whose reply reached Matrix, and `ResponseResult.response_event_revision_id` to identify the specific answer revision.
 See the [authored-turn contract](https://docs.mindroom.chat/dev/2026-12-19-authored-turn/) for signatures, the required revocable authorizer, and supported routes.
+It also adds [`verified_message_room_state`](#verifying-a-message-and-reading-room-state) for authenticated plugin routes.
 Plugin API 1.71 adds optional `ProviderCall.codex_usage_scope`, an opaque key for retained personal Codex usage attribution.
 It does not contain requester IDs, connection names, or credentials.
 Plugins that create provider attempts can leave it unset.

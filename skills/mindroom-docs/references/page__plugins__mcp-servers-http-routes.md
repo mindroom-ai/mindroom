@@ -208,6 +208,17 @@ It checks room membership and workspace admission just as a client request does,
 Open a fresh reader for each background check because it keeps its opening roster and config snapshot, and expect 503 during startup, shutdown, or config reload.
 Plugins using this helper declare `"mindroom_plugin_api": "1.70"`.
 
+### Verifying a message and reading room state
+
+In a direct client route, use `await verified_message_room_state(request, room_id, event_id=event_id, revision_event_id=revision_event_id, sender_id=sender_id, thread_id=thread_id, event_types=("org.example.policy",))` from `mindroom.plugin_http` to verify an exact message revision and get state for your own access checks.
+Pass the original event ID and the acknowledged revision ID, which are the same for an unedited message; a streamed reply uses its final replacement ID.
+`thread_id` is the thread on the original message, or `None` for a room-level send.
+The function authenticates the request itself (401 without a live session) and requires the caller to still be joined and allowed to see the message under the room's history policy.
+It returns one snapshot with `RoomStateEvent` entries keyed by type and state key, including `m.room.member` and an empty mapping for each requested type with no entries.
+It returns `None` if it cannot prove the message and state, including for encrypted rooms, unfinished replies, and replies since replaced or redacted.
+This does not return message content, authorize the plugin's action, or make a later write conditional on the message and state staying unchanged.
+Plugins using this helper declare `"mindroom_plugin_api": "1.72"`.
+
 ### Posting to a room
 
 A route that posts to a room depends on `require_room_messenger`.
