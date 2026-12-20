@@ -249,6 +249,54 @@ async def test_continuation_checks_branch_history_not_parent(stack: WorkflowStac
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("affected", ["parent-pruned", "branch-pruned"])
+async def test_rerun_first_branch_ask_uses_only_its_retained_inheritance(stack: WorkflowStack, affected: str) -> None:
+    """Rerunning the first ask uses the branch's copy without reviving a pruned tool result or the old answer."""
+    sentinel = "invented-iris-4281"
+    stack.counting_tool.answers.append(sentinel)
+    call = tool_call("answer", "original-call")
+    model = stack.child_script(
+        calls(call),
+        answer("Done investigating"),
+        answer("Discard this answer"),
+        answer("New answer"),
+    )
+    prefix = (
+        ("@0", "session", {"name": "root"}),
+        ("@1", "turn", ask("@0", 1, "Investigate")),
+        ("@2", "session", fork("@0", 1, "branch")),
+    )
+    for key, kind, args in prefix:
+        await stack.result(key, kind, args)
+    turn = ask("@2", 1, "Branch question")
+    await stack.result("@3", "turn", turn)
+    child = delegation_child(stack.node_job("@1" if affected == "parent-pruned" else "@3"))
+    storage = open_child_storage(stack.context.config, stack.context.runtime_paths, child_execution_identity(child))
+    session = storage.load_session(child.session_id)
+    assert session is not None
+    tool = next(message for message in session.runs[0].messages if message.role == "tool")
+    assert update_pruned_tool_outputs(storage, session=session, add_ids=[tool.id])
+
+    await stack.finish_attempt("first attempt")
+    await stack.resume(stack.run_id, rerun=["n4"])
+    for key, kind, args in prefix:
+        assert (await stack.submit(key, kind, args)).cached
+    if affected == "branch-pruned":
+        with pytest.raises(NodeFailed, match="exact session history is unavailable"):
+            await stack.result("@3", "turn", turn)
+        assert len(model.requests) == 3
+    else:
+        assert await stack.result("@3", "turn", turn) == "New answer"
+        assert_tool_history(model.requests[-1], call, sentinel, "Branch question")
+        assert [m.content for m in model.requests[-1].messages if m.role == "assistant" and m.content] == [
+            "Done investigating",
+        ]
+        assert FORK_SEED in _node(stack, "@2").links
+        detail = json.loads(await stack.call("workflow_read", action="node", run_id=stack.run_id, node_id="n3"))
+        assert FORK_SEED not in detail["links"]
+
+
+@pytest.mark.asyncio
 async def test_fork_keeps_tool_evidence_from_a_model_switch_predecessor(stack: WorkflowStack) -> None:
     """A settled SDK turn can contain several completed replay runs in order."""
     switch = configure_model_switch(stack)
@@ -480,7 +528,9 @@ async def test_cut_survives_restart_and_changed_branch_turn_with_corrections(sta
     branch_turn = ask("@2", 1, "branch question")
     for key, kind, args in prefix:
         assert (await stack.submit(key, kind, args)).cached
+    source = delegation_child(stack.node_job("@1"))
     await stack.result("@3", "turn", branch_turn)
+    first = delegation_child(stack.node_job("@3"))
     await stack.result("@4", "turn", ask("@2", 2, "discarded question"))
     old = delegation_child(stack.node_job("@4"))
     await stack.finish_attempt("first attempt")
@@ -505,6 +555,27 @@ async def test_cut_survives_restart_and_changed_branch_turn_with_corrections(sta
             "true",
             "first response",
         ]
+    for outdated in (source, first):
+        storage = open_child_storage(
+            stack.context.config,
+            stack.context.runtime_paths,
+            child_execution_identity(outdated),
+        )
+        inherited = storage.list_runs(outdated.session_id)[0].run_id
+        with storage.transaction(write=True, session_id=outdated.session_id) as conn:
+            assert delete_runs_in_transaction(
+                conn,
+                storage.names,
+                [inherited],
+                session_id=outdated.session_id,
+            )
+    await stack.finish_attempt("rebuilt attempt")
+    await stack.resume(stack.run_id, rerun=["n4"])
+    model = stack.child_script(answer("new first response"))
+    for key, kind, args in prefix:
+        assert (await stack.submit(key, kind, args)).cached
+    assert await stack.result("@3", "turn", branch_turn) == "new first response"
+    assert [m.content for m in model.requests[-1].messages if m.role == "assistant"] == ["invalid answer", "true"]
 
 
 @pytest.mark.asyncio
@@ -518,8 +589,9 @@ async def test_fork_lineage_changes_for_new_parent_generation_but_not_later_turn
         await stack.result("@3", "turn", ask("@0", 2, later))
         return registered.cached
 
-    stack.child_script(answer("first finding"), answer("later"))
+    stack.child_script(answer("first finding"), answer("later"), answer("first branch answer"))
     assert not await register_and_ask_parent("old later question")
+    await stack.result("@4", "turn", ask("@2", 1, "branch question"))
     await stack.finish_attempt("round one")
     await stack.resume(stack.run_id, source="def main(args): return 2")
     with pytest.raises(WorkflowRunStoreError, match="unknown or stale session"):

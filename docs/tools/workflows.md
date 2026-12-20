@@ -448,7 +448,9 @@ The branch registers under its own peer name, but regular named `spawn()` and `a
 The branch retains the source's agent options except `output_path` and does not see later turns in the source or other branches.
 Normal history limits still apply.
 Wait for a busy session to finish before forking: a fork needs a settled history that can still be replayed, and refuses rather than substituting a transcript if history was lost or compacted.
-The branch's first `ask()` still needs the source history, but after it succeeds the branch uses its own stored rows.
+The source rows must still be available until the branch's first successful `ask()`.
+Once a branch `ask()` succeeds, even rerunning its first `ask()` uses the branch's own inherited rows instead of rereading the source.
+A rerun cannot restore inherited history that was pruned or compacted in the branch.
 Continue a branch with its workflow's `ask()`, not `continue_subagent`.
 A branch needs a compatible agent, model, persona, tool, and worker policy to do new work.
 The model check covers settings authored in config, such as a saved Ollama `host`, not the primary operator's routing, credentials, network, or environment settings such as `OPENAI_BASE_URL`.

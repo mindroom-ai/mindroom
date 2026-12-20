@@ -856,6 +856,22 @@ class WorkflowRunStore:
 
         return self.write(stamp, run_id=run_id, changed=run_id)
 
+    def update_session_links(
+        self,
+        run_id: str,
+        key: str,
+        generation: int,
+        epoch: int,
+        links: Mapping[str, str],
+    ) -> bool:
+        """Refresh a registration's child links without overwriting its settled replay evidence."""
+
+        def stamp(connection: WorkflowConnection) -> bool:
+            _fenced(connection, run_id, epoch)
+            return _merge_registration_links(connection, run_id, key, generation, links)
+
+        return self.write(stamp, run_id=run_id, changed=run_id)
+
     def get_node(self, run_id: str, key: str) -> WorkflowNode | None:
         """Return the node at *key*, if the run has one."""
         nodes = self._select_nodes("run_id = ? AND key = ?", (run_id, key))
@@ -938,7 +954,7 @@ class WorkflowRunStore:
             ).fetchall()
         return frozenset(WorkflowNodeState(row["state"]) for row in rows)
 
-    def settle_node(
+    def settle_node(  # noqa: C901 - settlement and its registration update share the same fence
         self,
         run_id: str,
         key: str,
@@ -949,6 +965,7 @@ class WorkflowRunStore:
         result: object | None = None,
         error: dict[str, object] | None = None,
         links: Mapping[str, str] | None = None,
+        session_links: tuple[int, Mapping[str, str]] | None = None,
         dirty_after: bool = False,
         waiting_result: Callable[[WorkflowConnection], object | None] | None = None,
         abandoned: bool = False,
@@ -958,6 +975,7 @@ class WorkflowRunStore:
 
         An unsettled node takes any end, and an `indeterminate` one takes the proven outcome of a late receipt.
         Nonempty *links* augment the saved links, taking precedence on shared keys.
+        A successful turn can atomically augment the links of its session's matching registration generation.
         A waiting result may consume local mail and must return None if there is nothing to settle yet.
         A safe abandoned generation is historical position only, unless its claim or job already affected the mailbox.
         """
@@ -972,7 +990,8 @@ class WorkflowRunStore:
                 "kind, protected, CASE WHEN kind = 'turn' THEN request_json END AS request_json, " if abandoned else ""
             )
             saved = connection.execute(
-                f"SELECT {claim}seq, state, result_file, attempt, links_json, {_NOT_FAN_OUT} AS counts_settlement "  # noqa: S608
+                f"SELECT {claim}seq, state, result_file, attempt, links_json, session_key, "  # noqa: S608
+                f"{_NOT_FAN_OUT} AS counts_settlement "
                 "FROM workflow_nodes WHERE run_id = ? AND key = ? AND generation = ?",
                 (run_id, key, generation),
             ).fetchone()
@@ -1018,6 +1037,8 @@ class WorkflowRunStore:
                     key,
                 ),
             )
+            if session_links is not None and state is WorkflowNodeState.COMPLETED:
+                _merge_registration_links(connection, run_id, saved["session_key"], *session_links)
             if skip is not None and not proven:
                 op_id, attempt = skip
                 kind = (error or {}).get("kind")
@@ -1856,6 +1877,27 @@ def _insert(
 def is_sandboxed_workflow_request(request: Mapping[str, object]) -> bool:
     """Whether an agent or session runs in a sandbox and cannot receive peer messages."""
     return request.get("sandbox") is True or request.get("mount_dir") is not None
+
+
+def _merge_registration_links(
+    connection: WorkflowConnection,
+    run_id: str,
+    key: str,
+    generation: int,
+    links: Mapping[str, str],
+) -> bool:
+    # These patches only carry child display metadata or private replay evidence, not event IDs.
+    row = connection.execute(
+        "SELECT links_json FROM workflow_nodes WHERE run_id = ? AND key = ? AND generation = ? AND kind = 'session'",
+        (run_id, key, generation),
+    ).fetchone()
+    if row is None:
+        return False
+    connection.execute(
+        "UPDATE workflow_nodes SET links_json = ? WHERE run_id = ? AND key = ? AND generation = ?",
+        (_dumps(json.loads(row["links_json"]) | links), run_id, key, generation),
+    )
+    return True
 
 
 def _has_event_link(links: object) -> bool:

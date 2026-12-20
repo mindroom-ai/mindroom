@@ -13,8 +13,9 @@ Preparing the seed in memory until the workflow node owns dispatch avoids orphan
 Forks need a consecutive prefix of successful turns with verifiable completed replay rows.
 A removed row, a compacted source session, a pruned tool result in the cut, unpaired tool messages, or media that depends on an external file or URL prevents faithful seeding.
 Ordinary sessions whose earlier exchanges were rebuilt as a transcript also cannot be forked across that boundary, since the original typed exchange is no longer in their active conversation.
-Until the first ask copies the cut, the source rows must still be available, and source compaction or pruning can make that first ask fail.
-After seeding, ordinary asks verify the branch's own rows and respect its local pruning or compaction without rereading the parent.
+The source rows must still be available until the first successful branch ask.
+A successful reseed promotes only the inherited slice to the matching registration generation in the same transaction as turn settlement, so replacing the first ask does not forget the copy or replay the old answer.
+Ordinary asks on the same child verify the branch's own rows and respect its local pruning or compaction without rereading the parent.
 Nesting or rebuilding uses the branch's own replay rows once it has them; neither operation recreates history from an ancestor that the branch no longer replays in full.
 A verified empty restart checkpoint can count toward usage without contributing messages to a cut, but missing evidence or incomplete replay history still prevents a cut.
 A file-backed tool result can replay its stored receipt, not the referenced bytes, which may be inaccessible from the new sandbox.

@@ -100,8 +100,10 @@ from mindroom.workflow_runs.replay import (
 from mindroom.workflow_runs.session_forks import (
     FORK_HISTORY,
     FORK_SEED,
+    FORK_SEED_OWNER,
     extend_fork_history,
     fork_cut,
+    fork_seed_owner_links,
     pin_turn_history,
     prepare_session_turn,
     save_fork_seed,
@@ -837,7 +839,7 @@ async def launch_child(  # noqa: C901, PLR0915 - one ordered dispatch and author
             **({"turn": turn, "made": made} if turn > 1 else {}),
             **{
                 key: node.links[key]
-                for key in (*_SKIP_LINKS, FORK_HISTORY, FORK_SEED)
+                for key in (*_SKIP_LINKS, FORK_HISTORY, FORK_SEED, FORK_SEED_OWNER)
                 if correction is not None and key in node.links
             },
         }
@@ -869,12 +871,12 @@ async def launch_child(  # noqa: C901, PLR0915 - one ordered dispatch and author
     if session is not None:
         session_links = {"subagent_id": child.subagent_id, "agent": child.child_agent_name, "model": child.model_name}
         await asyncio.to_thread(
-            store.update_node,
+            store.update_session_links,
             run.run_id,
             session.key,
             session.generation,
             epoch,
-            links=session_links,
+            session_links,
         )
     return node
 
@@ -1828,6 +1830,7 @@ async def _settle_turn(
                     result=result,
                     error=error,
                     links=links,
+                    session_links=fork_seed_owner_links(node) if state is WorkflowNodeState.COMPLETED else None,
                     abandoned=abandoned,
                 )
             if claim is not None:

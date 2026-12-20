@@ -43,10 +43,12 @@ if TYPE_CHECKING:
 __all__ = [
     "FORK_HISTORY",
     "FORK_SEED",
+    "FORK_SEED_OWNER",
     "ForkCut",
     "HistorySlice",
     "extend_fork_history",
     "fork_cut",
+    "fork_seed_owner_links",
     "pin_turn_history",
     "prepare_session_turn",
     "save_fork_seed",
@@ -55,6 +57,7 @@ __all__ = [
 
 FORK_HISTORY = "_fork_history"
 FORK_SEED = "_fork_seed"
+FORK_SEED_OWNER = "_fork_seed_owner"
 _HISTORY_UNAVAILABLE = "Cannot fork or continue this branch: its exact session history is unavailable or compacted."
 
 
@@ -186,7 +189,8 @@ def extend_fork_history(session: WorkflowNode, turns: Sequence[WorkflowNode], po
     history: list[HistorySlice] = []
     if cut is not None:
         require_fork_policy(cut["policy"], policy)
-        history = list(cut["history"])
+        owned = session.links.get(FORK_SEED)
+        history = [json.loads(owned)] if owned is not None else list(cut["history"])
     for turn in turns:
         pinned: HistorySlice | None = json.loads(turn.links.get(FORK_HISTORY, "null"))
         if pinned is None:
@@ -290,7 +294,8 @@ async def prepare_session_turn(
     """Pin the turn's policy and verify or prepare the exact replay prefix for a fork."""
     policy = fork_policy(child, config)
     links = {FORK_POLICY: policy}
-    if fork_cut(session) is None:
+    registered = fork_cut(session)
+    if registered is None:
         # Repair ordinary answers without attesting to old runs under a different policy.
         return ({} if correction and node.links.get(FORK_POLICY) != policy else links), []
 
@@ -318,8 +323,31 @@ async def prepare_session_turn(
     if child.previous_delegation_id is not None:
         await verify_fork_history(child, config, paths, cut, local=True)
     elif inherited := await verify_fork_history(child, config, paths, cut):
+        count = sum(len(part["runs"]) for part in registered["history"])
+        if owned := session.links.get(FORK_SEED):
+            retained: HistorySlice = json.loads(owned)
+            # Earlier turns can replay from an older child after a later ask rebuilt the branch.
+            if retained["session_id"] != cut["history"][0]["session_id"]:
+                inherited[:count] = await verify_fork_history(
+                    child,
+                    config,
+                    paths,
+                    {"policy": policy, "history": [retained]},
+                )
         links[FORK_SEED], seed = await asyncio.to_thread(_prepare_seed, child, inherited)
+        if count:
+            links[FORK_SEED_OWNER] = f"{session.generation}:{count}"
     return links, seed
+
+
+def fork_seed_owner_links(node: WorkflowNode) -> tuple[int, dict[str, str]] | None:
+    """Promote only the inherited rows of a settled reseed, not any of the branch's own answers."""
+    if (owner := node.links.get(FORK_SEED_OWNER)) is None:
+        return None
+    generation, count = map(int, owner.split(":"))
+    pins: HistorySlice = json.loads(node.links[FORK_SEED])
+    pins["runs"] = pins["runs"][:count]
+    return generation, {FORK_SEED: json.dumps(pins, separators=(",", ":"))}
 
 
 def _prepare_seed(child: DelegationChild, inherited: Sequence[RunRecord]) -> tuple[str, list[RunRecord]]:
