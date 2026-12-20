@@ -18,6 +18,7 @@ from PIL import Image
 
 from mindroom.matrix_rtc import screen_track
 from mindroom.matrix_rtc.live_voice_agent import LiveVoiceBridge, _NativeScreen
+from mindroom.matrix_rtc.live_webrtc import LiveWebRTCModel, LiveWebRTCSession
 from mindroom.matrix_rtc.screen_track import ScreenTrack
 from mindroom.matrix_rtc.voice_agent import _AuthorizedParticipantAudioInput
 
@@ -697,7 +698,34 @@ async def test_native_child_cannot_release_retired_sample_after_stop(  # noqa: P
         await live._screen.aclose()
 
 
-@pytest.mark.parametrize("drift", ["extra_track", "third_peer", "parent", "publisher", "stall", "disconnect"])
+async def _assert_fresh_spoken_request(live: LiveVoiceBridge, mic_sid: str) -> None:
+    model = LiveWebRTCModel(
+        api_key="synthetic",
+        voice="marin",
+        instructions="Synthetic instructions",
+        on_session=lambda _: None,
+        caller_speech_source=live._caller_speech_source,
+    )
+    # Run the real speech gate without starting a provider connection.
+    async with aclosing(LiveWebRTCSession(model)) as session:
+        session._expected_id = "live_synthetic"
+        session._handle_event({"type": "session.started", "session": {"id": "live_synthetic"}})
+        request = "Find train times."
+        delegated = MagicMock()
+        session.on("caller_delegation", delegated)
+        session._handle_event(
+            {"type": "session.input_transcript.delta", "delta": request, "start_ms": 100, "end_ms": 800},
+        )
+        session._handle_event(
+            {"type": "session.delegation.created", "delegation": {"target": "client", "id": "fresh"}, "offset_ms": 700},
+        )
+        session._finish_speech()
+        delegated.assert_called_once()
+        identifier, turn = delegated.call_args.args
+        assert (identifier, turn.text, turn.source) == ("fresh", request, (_CALLER, mic_sid))
+
+
+@pytest.mark.parametrize("drift", ["extra_track", "third_peer", "parent", "publisher", "stall", "disconnect", "stop"])
 async def test_ios_video_sender_is_not_a_speaker_and_loses_its_exact_grant_on_drift(  # noqa: PLR0915 - one synthetic media lifecycle
     room: _Room,
     monkeypatch: pytest.MonkeyPatch,
@@ -721,7 +749,9 @@ async def test_ios_video_sender_is_not_a_speaker_and_loses_its_exact_grant_on_dr
     mic = SimpleNamespace(sid="TR_mic")
     room.cryptors.append(rtc.FrameCryptor(0, _CALLER, mic.sid, 5, enabled=True))
     live._audio_input = MagicMock(spec_set=_AuthorizedParticipantAudioInput)
-    live._audio_input.sole_microphone.side_effect = lambda identity: mic if identity == _CALLER else None
+    live._audio_input.sole_microphone.side_effect = lambda identity: (
+        mic if identity == _CALLER and identity in room.remote_participants else None
+    )
     monkeypatch.setattr("mindroom.matrix_rtc.live_voice_agent._fresh_native_stamp", lambda stamp: stamp == room.now)
     ready = MagicMock()
     samples = MagicMock()
@@ -775,12 +805,26 @@ async def test_ios_video_sender_is_not_a_speaker_and_loses_its_exact_grant_on_dr
                 room.now += 3001
             case "disconnect":
                 room.emit("reconnecting")
+            case "stop":
+                live.clear_screen()
         assert not valid()
         assert not live._screen.active()
         samples.assert_called_with(_SHARE, 0)
         room.publication.set_subscribed.assert_called_with(False)
         session.clear_video.assert_called_once_with()
         session.stop.assert_not_called()
+        if drift in {"stop", "stall"}:
+            # The publisher can remain connected after video is revoked, even after unpublishing.
+            await _assert_fresh_spoken_request(live, mic.sid)
+            del publisher.track_publications[_SID]
+            room.emit("track_unpublished", room.publication, publisher)
+            assert live._caller_speech_source() == (_CALLER, mic.sid)
+            del room.remote_participants[publisher_id]
+            room.emit("participant_disconnected", publisher)
+            replacement = SimpleNamespace(**vars(publisher))
+            room.remote_participants[publisher_id] = replacement
+            room.emit("participant_connected", replacement)
+        assert live._caller_speech_source() is None  # No exception for a replacement or unverified peer.
         room.remote_participants.pop(publisher_id, None)
         room.remote_participants.pop("other", None)
         assert live._caller_speech_source() == (None if drift == "parent" else (_CALLER, mic.sid))

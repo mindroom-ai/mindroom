@@ -148,9 +148,14 @@ class CallSessionDeps:
     begin_bridge_close: Callable[[], None] | None = None
 
 
+def _caller_membership(member: CallMember) -> tuple[str, str, int]:
+    # Renewals change expiry, not the membership that owns the key.
+    return member.user_id, member.device_id, member.created_ts
+
+
 @dataclass(slots=True)
 class _CallerFrameKey:
-    member: CallMember
+    membership: tuple[str, str, int]
     sender: nio.AuthenticatedDevice
     index: int
     key: bytes = field(repr=False)
@@ -213,7 +218,11 @@ class CallSession:
     ) -> tuple[object, bytes] | None:
         """Return only the latest admitted key for this exact private caller and signed device."""
         current = self._caller_frame_key
-        if current is not None and (current.member, current.sender, current.index) == (member, sender, index):
+        if (
+            current is not None
+            and current.membership == _caller_membership(member)
+            and (current.sender, current.index) == (sender, index)
+        ):
             return current.token, current.key
         return None
 
@@ -324,7 +333,9 @@ class CallSession:
         """React to remote membership changes (key rotation/sharing)."""
         if self._stopped:
             return
-        if self._caller_frame_key is not None and members != [self._caller_frame_key.member]:
+        if self._caller_frame_key is not None and (
+            len(members) != 1 or _caller_membership(members[0]) != self._caller_frame_key.membership
+        ):
             self._caller_frame_key = None
         self._members = members
         self._sync_bridge_participants()
@@ -368,7 +379,13 @@ class CallSession:
         if self.native_video and self.e2ee_enabled and self._members == [member] and sender is not None:
             current = self._caller_frame_key
             if current is None or received.received_at_ms >= current.received_at_ms:
-                admitted = _CallerFrameKey(member, sender, inbound.key_index, inbound.key, received.received_at_ms)
+                admitted = _CallerFrameKey(
+                    _caller_membership(member),
+                    sender,
+                    inbound.key_index,
+                    inbound.key,
+                    received.received_at_ms,
+                )
                 if current is not None and current == admitted:
                     current.received_at_ms = admitted.received_at_ms
                 else:

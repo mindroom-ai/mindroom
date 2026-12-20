@@ -434,14 +434,19 @@ async def test_ios_grant_uses_the_admitted_parent_key_and_never_changes_the_rost
     async with audio.proxy_bridge(encrypted=encrypted) as (bridge, children, _):
         manager = calls._manager(client, cast("calls.FakeBridge", bridge), tmp_path, config)
         try:
-            await calls._reconcile_roster(
-                manager,
-                client,
-                calls._room(encrypted=encrypted),
-                calls._remote_member_event(),
+            room = calls._room(encrypted=encrypted)
+            parent = calls._remote_member_event()
+            private_pair = (
                 calls._remote_member_event(calls.BOT_USER, calls.BOT_DEVICE),
                 calls._agent_call_state_event(),
                 calls._join_rule_event(),
+            )
+            await calls._reconcile_roster(
+                manager,
+                client,
+                room,
+                parent,
+                *private_pair,
             )
             child = children[0]
             assert child.options is not None
@@ -454,6 +459,12 @@ async def test_ios_grant_uses_the_admitted_parent_key_and_never_changes_the_rost
                 await manager.on_to_device_event(calls._sdk_45_frame_key_event(_CALL.device_id, b"B" * 16, 1))
                 await manager.on_to_device_event(consent())  # A valid but different caller slot is insufficient.
                 await manager.on_to_device_event(calls._frame_key_event())
+                # A renewal extends the same membership; the client need not resend its installed key.
+                renewal = calls._remote_member_event(
+                    created_ts=parent["origin_server_ts"],
+                    expires_ms=parent["content"]["expires"] * 2,
+                )
+                await calls._reconcile_roster(manager, client, room, renewal, *private_pair)
             await manager.on_to_device_event(consent(share_id=stopped))
             await bridge.connect(calls.GRANT)  # Drain ordered parent -> child IPC before checking refusals.
             assert child.native_ready is None

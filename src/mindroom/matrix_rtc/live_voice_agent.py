@@ -1012,7 +1012,7 @@ class LiveVoiceBridge(LiveVoiceSession, RealtimeVoiceBridge):
             if (
                 (
                     len(self._room.remote_participants) == 1
-                    or (self._screen is not None and self._screen.allows_ios_publisher(identity))
+                    or (self._screen is not None and self._screen.has_video_only_ios_peer(identity))
                 )
                 and self._room.isconnected()
                 and media_mode_matches(self._room, media_e2ee=self._e2ee_enabled)
