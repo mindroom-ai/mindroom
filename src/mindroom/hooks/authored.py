@@ -223,7 +223,11 @@ async def _read_unedited_source(locked: LockedTurns, room_id: str, event_id: str
         if source is None or source.latest_event_id != event_id:
             return None
         hydrator = locked.deps.resolver.deps.conversation_reader.hydrator
-        return source if await hydrator.source_is_unedited(room_id, source) else None
+        if not await hydrator.source_is_unedited(room_id, source):
+            return None
+        # A redaction can commit locally while the replacement relations request is in flight.
+        deleted = await locked.deps.replies.store.deleted_event_ids(room_id, (event_id,))
+        return None if deleted else source
 
 
 async def offer_authored_turn(
@@ -265,7 +269,6 @@ async def offer_authored_turn(
             or not runtime.accepting_work
             or not await locked.request_remains_authorized(request)
             or canonical_human_requester_id(author, runtime.config, hooks.runtime_paths) != request.user_id
-            or await locked.deps.replies.store.deleted_event_ids(request.room_id, (event_id,))
         ):
             return None
         return await _read_unedited_source(locked, request.room_id, event_id)

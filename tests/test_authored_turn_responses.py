@@ -14,6 +14,8 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 
 from mindroom.config.models import ModelConfig
+from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
+from mindroom.event_journal.projection import ProjectedEvent
 from mindroom.hooks.registry import HookRegistry
 from mindroom.plugin_api import (
     EVENT_MESSAGE_AFTER_RESPONSE,
@@ -39,8 +41,38 @@ if TYPE_CHECKING:
 
     import httpx2
 
+    from mindroom.event_journal.store import PrincipalStore
     from mindroom.llm.provider import ModelProvider, ModelRequest, StreamEvent
     from mindroom.plugin_api import AfterResponseContext, AuthoredTurnContext
+
+
+async def _admit_source_redaction(store: PrincipalStore, *, room_id: str, sender: str, target: str) -> None:
+    """Commit the sync projection while the homeserver still serves the original and no replacements."""
+    redaction = InboundEvent(
+        event_id="$redaction",
+        room_id=room_id,
+        thread_id=None,
+        kind=EventKind.REDACTION,
+        event_class=EventClass.ACTIONABLE,
+        sender=sender,
+        origin_server_ts=1_000,
+        source={"redacts": target},
+    )
+    await store.admit(
+        redaction,
+        ProjectedEvent(
+            event_id=redaction.event_id,
+            room_id=room_id,
+            thread_id=None,
+            sender=sender,
+            origin_server_ts=redaction.origin_server_ts,
+            content={},
+            replaces_event_id=None,
+            redacts_event_id=target,
+            event_type="m.room.redaction",
+        ),
+    )
+    assert await store.deleted_event_ids(room_id, (target,)) == {target}
 
 
 @pytest.mark.asyncio
@@ -59,6 +91,7 @@ if TYPE_CHECKING:
         "headers_edit",
         "headers_requester",
         "headers_source",
+        "redacted_while_waiting_for_relations",
     ],
 )
 async def test_isolated_after_response_wire_is_stateless(  # noqa: C901, PLR0915 - one wire flow across dispatch stages
@@ -93,6 +126,7 @@ async def test_isolated_after_response_wire_is_stateless(  # noqa: C901, PLR0915
         "observer_cancel": "observer",
         "headers_edit": "headers",
         "headers_requester": "headers",
+        "redacted_while_waiting_for_relations": "headers_source",
     }.get(revocation, revocation)
     expect_headers = barrier in {"headers", "headers_source"}
     headers_written = False
@@ -235,6 +269,14 @@ async def test_isolated_after_response_wire_is_stateless(  # noqa: C901, PLR0915
                         assert not await runner.locked.request_remains_authorized(request)
                     elif revocation == "observer_cancel":
                         turn.cancel()
+                    elif revocation == "redacted_while_waiting_for_relations":
+                        await _admit_source_redaction(
+                            runner.deps.replies.store,
+                            room_id=request.room_id,
+                            sender=request.user_id,
+                            target=request.response_envelope.source_event_id,
+                        )
+                        assert still_consents()
                     else:
                         consent = False
                     resume.set()
