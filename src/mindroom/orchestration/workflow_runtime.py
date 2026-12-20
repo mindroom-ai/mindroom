@@ -11,11 +11,17 @@ from threading import Lock
 from time import monotonic
 from typing import TYPE_CHECKING
 
+from mindroom.authorization import ReplyMembershipPendingError
 from mindroom.constants import runtime_matrix_homeserver
+from mindroom.event_journal.models import AdmissionResult
 from mindroom.logging_config import get_logger
 from mindroom.script_runs.models import utc_timestamp
+from mindroom.tool_jobs.conversation_key import ConversationKey
+from mindroom.tool_jobs.follow_ups import workflow_control_follow_up_id
 from mindroom.tool_jobs.instances import get_background_runtime
 from mindroom.tool_jobs.runtime import undelivered_workflow_jobs, workflow_job_admission, workflow_job_standing
+from mindroom.tool_system.agent_tools import room_turn_offers
+from mindroom.tool_system.worker_routing import parse_tool_execution_identity_payload
 from mindroom.workflow_runs.agent_nodes import AgentRuntime
 from mindroom.workflow_runs.engine import WorkflowEngine
 from mindroom.workflow_runs.recovery import recover_runs
@@ -31,11 +37,34 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.orchestration.script_runtime import ScriptRuntimeLifecycle
     from mindroom.workflow_runs.engine import ResumeAccess
-    from mindroom.workflow_runs.models import WorkflowRun
+    from mindroom.workflow_runs.models import ControlDecision, WorkflowRun
 
 __all__ = ["WorkflowRuntimeLifecycle", "build_workflow_runtime"]
 
 logger = get_logger(__name__)
+
+_AMENDMENT_OUTCOMES = {
+    "applied": "applied to future steps; this does not mean those steps have run",
+    "rejected": "rejected; the original script was not replaced by this proposal",
+    "overtaken": "overtaken by the run ending before the proposal could apply",
+}
+_SKIP_OUTCOMES = {
+    "skipped": "skipped with a proved clean stop",
+    "completed": "not skipped: an answer won the race and was kept",
+    "indeterminate": "indeterminate: the reviewer may have had effects; do not assume a clean skip or undo",
+    "failed": "failed rather than cleanly skipped",
+    "cancelled": "cancelled without a confirmed clean skip",
+}
+
+
+def _control_text(decision: ControlDecision) -> str:
+    """Render only internal correlation and fixed text, not the details a workflow stored."""
+    if decision.node_seq is None:
+        return f"Workflow {decision.run_id}, amendment {decision.op_id}: {_AMENDMENT_OUTCOMES[decision.outcome]}."
+    return (
+        f"Workflow {decision.run_id}, skip {decision.op_id} (reviewer n{decision.node_seq}, attempt {decision.attempt}): "
+        f"{_SKIP_OUTCOMES[decision.outcome]}."
+    )
 
 
 @dataclass(slots=True)
@@ -125,6 +154,15 @@ class WorkflowRuntimeLifecycle:
         self.engine.agents = self._agents
         self.engine.served_by = self._served_by
         self.script_runtime.after_reconcile = self._maintain
+        self.script_runtime.reconcile_workflow_controls = self._handoff_control_decisions
+        loop = asyncio.get_running_loop()
+
+        def wake_controls() -> None:
+            loop.call_soon_threadsafe(self.script_runtime.workflow_control_changed.set)
+
+        self.engine.store.on_control_decision = wake_controls
+        # The script maintenance owner may already have finished its startup pass before we attached.
+        self.script_runtime.workflow_control_changed.set()
         if self.views is not None:
             await self.views.start()
 
@@ -143,6 +181,8 @@ class WorkflowRuntimeLifecycle:
                 paths = self.script_runtime.runtime_paths
                 standing, admission = partial(workflow_job_standing, paths), partial(workflow_job_admission, paths)
                 await recover_runs(self.engine, standing, admission, reply_open=self.reply_open, offload=trace.offload)
+                trace.phase = "control_feedback"
+                await self._handoff_control_decisions()
                 trace.phase = "prune"
                 cutoff = datetime.now(UTC) - timedelta(seconds=self.script_runtime.retention_seconds)
                 # A report that a job has not saved as its own end is kept, also while nobody can say which those are.
@@ -157,6 +197,57 @@ class WorkflowRuntimeLifecycle:
                 phase=trace.phase,
                 elapsed_ms=(monotonic() - trace.started_at) * 1000,
             )
+
+    async def _handoff_control_decisions(self) -> None:
+        """Move committed decisions to the reply journal; keep unavailable or fenced admissions for retry."""
+        store = self.engine.store
+        for decision in await asyncio.to_thread(store.pending_control_decisions):
+            run = await asyncio.to_thread(store.get_run, decision.run_id)
+            if await self._handoff_control_decision(run, decision):
+                await asyncio.to_thread(store.retire_control_decision, decision)
+
+    async def _handoff_control_decision(self, run: WorkflowRun, decision: ControlDecision) -> bool:
+        """Return whether the original controller's decision is admitted or definitively ineligible."""
+        config = self.script_runtime.config_provider()
+        if config is None:
+            return False
+        try:
+            identity = parse_tool_execution_identity_payload(run.execution_identity)
+        except TypeError:
+            return True  # No saved Matrix controller to address.
+        if (
+            identity.channel != "matrix"
+            or identity.recipient != run.agent_name
+            or (identity.requester_id, identity.room_id, identity.resolved_thread_id)
+            != (run.owner_user_id, run.room_id, run.thread_root_event_id)
+            or run.agent_name not in config.agents
+            or not room_turn_offers(config, run.agent_name, "workflow", include_code_mode_only=False)
+        ):
+            return True
+        resolver = self.script_runtime.resolver
+        try:
+            authorized = resolver.is_authorized(run, config=config, require_resolved_membership=True)
+        except ReplyMembershipPendingError:
+            authorized = None
+        if authorized is not True:
+            return authorized is False
+        bot = resolver.serving_bot(run, config)
+        if bot is None or bot.agent_name != identity.recipient:
+            return False
+        key = ConversationKey(
+            recipient=identity.recipient,
+            room_id=run.room_id,
+            thread_id=run.thread_root_event_id,
+            requester_id=run.owner_user_id,
+            silent=decision.silent,
+        )
+        result = await bot.admit_job_follow_up(
+            key,
+            workflow_control_follow_up_id(run.run_id, decision.op_id),
+            workflow_control=_control_text(decision),
+            turn_restrictions=run.turn_restrictions,
+        )
+        return result in (AdmissionResult.ADMITTED, AdmissionResult.DUPLICATE)
 
     def _agents(self) -> AgentRuntime | None:
         """Return the job runtime agent turns run on with the live configuration, or None while either is missing."""
@@ -207,6 +298,8 @@ class WorkflowRuntimeLifecycle:
     async def shutdown(self) -> None:
         """Stop following the script runtime and stop the engine's tasks; saved handles keep what was in flight."""
         self.script_runtime.after_reconcile = None
+        self.script_runtime.reconcile_workflow_controls = None
+        self.engine.store.on_control_decision = None
         if self.views is not None:
             await self.views.close()
         await self.engine.close()

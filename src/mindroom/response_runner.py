@@ -998,14 +998,17 @@ class ResponseRunner:
         # The journal offered the preparing Matrix replay first. Let it take its FIFO place without holding
         # replacement admission. The normal locked due check still decides who reports the jobs.
         await self.lifecycle_coordinator.wait_for_replay_preparation(key.room_id, key.thread_id, self.deps.runtime)
+        workflow_control = event.source.get("workflow_control")
+        if not isinstance(workflow_control, str):
+            workflow_control = None
         runtime = get_background_runtime(self.deps.runtime_paths)
         blocker = event.source.get("subagent_update") is True
-        if runtime is not None:
+        if workflow_control is None and runtime is not None:
             active = follow_up_jobs(await runtime.active_blocker_jobs(key))
             ended = follow_up_jobs(await runtime.ended_jobs(key))
             # The child can finish before the queued turn runs; then the normal collect prompt applies.
             blocker = bool(active) and (blocker or not ended)
-        request = self._job_follow_up_request(key, event.event_id, blocker=blocker)
+        request = self._job_follow_up_request(key, event.event_id, blocker=blocker, workflow_control=workflow_control)
         fate = await self._generate_job_follow_up(request)
         if isinstance(fate, Unclaimed):
             await self.deps.settle_ignored_sources((event.event_id,))
@@ -1112,12 +1115,24 @@ class ResponseRunner:
         """
         key = request.follow_up_key
         assert key is not None
+        replies = self.deps.replies.store.replies
+        if request.workflow_control_follow_up:
+            # A user reply can collect ended jobs, but cannot report this independently journaled decision.
+            config = self.deps.runtime.config
+            if key.recipient not in config.agents or not room_turn_offers(
+                config,
+                key.recipient,
+                "workflow",
+                include_code_mode_only=False,
+            ):
+                return False
+            reply = await replies.for_sources((request.response_envelope.source_event_id,))
+            return reply is None or not reply.terminal
         waiting = not key.silent and self.lifecycle_coordinator.has_waiting_messages_from(
             request.response_envelope.target,
             key.requester_id,
         )
         runtime = get_background_runtime(self.deps.runtime_paths)
-        replies = self.deps.replies.store.replies
         if not waiting and runtime is not None:
             jobs = follow_up_jobs(await runtime.ended_jobs(key))
             if await unheld_jobs(jobs, replies):
@@ -1154,12 +1169,20 @@ class ResponseRunner:
         follow_up_id: str,
         *,
         blocker: bool = False,
+        workflow_control: str | None = None,
     ) -> ResponseRequest:
         """Build the turn that reports a conversation's ended jobs in a new reply; its start note lists the jobs."""
         prompt_name = "BACKGROUND_JOBS_SILENT_FOLLOW_UP_PROMPT" if key.silent else "BACKGROUND_JOBS_FOLLOW_UP_PROMPT"
         if blocker:
             prompt_name = "SUBAGENT_UPDATE_FOLLOW_UP_PROMPT"
-        prompt = self.deps.runtime.config.get_prompt(prompt_name)
+        prompt = (
+            self.deps.runtime.config.get_prompt(prompt_name)
+            if workflow_control is None
+            else "[RUNTIME UPDATE, NOT A USER MESSAGE] " + workflow_control + " "
+            "Briefly report this decision in the conversation without treating it as a final workflow report. "
+            "Do not repeat the control or wait for the workflow. If other background jobs have ended, you may "
+            "collect their results as usual."
+        )
         requester_entity_name = entity_identity_registry(
             self.deps.runtime.config,
             self.deps.runtime_paths,
@@ -1177,6 +1200,7 @@ class ResponseRunner:
             response_envelope=envelope,
             sources=ResponseSources((follow_up_id,), (follow_up_id,)),
             follow_up_key=key,
+            workflow_control_follow_up=workflow_control is not None,
             user_id=key.requester_id,
             # The follow-up's runs name it as their source, so the replay of one a restart cut short continues them.
             matrix_run_metadata={MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: [follow_up_id]},

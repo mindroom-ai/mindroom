@@ -1634,6 +1634,7 @@ def _script_runtime(
         pass_timeout_seconds=30.0,
         retention_seconds=3600.0,
         after_reconcile=None,
+        workflow_control_changed=asyncio.Event(),
     )
 
 

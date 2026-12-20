@@ -28,9 +28,15 @@ if TYPE_CHECKING:
 
     from mindroom.config.database import ResolvedStoreDatabase
 
-__all__ = ["AMENDMENT_SCHEMA", "PostgresBackend", "PostgresConnection", "PostgresSchemaError"]
+__all__ = [
+    "AMENDMENT_SCHEMA",
+    "CONTROL_FEEDBACK_SCHEMA",
+    "PostgresBackend",
+    "PostgresConnection",
+    "PostgresSchemaError",
+]
 
-_PG_SCHEMA_VERSION = 5
+_PG_SCHEMA_VERSION = 6
 
 # SQLite's on-disk names are kept unchanged. Only SQL written by this package
 # goes through the renderer; all user values are bound as parameters.
@@ -44,6 +50,7 @@ _TABLE_NAMES = (
     "workflow_sources",
     "workflow_nodes",
     "workflow_amendments",
+    "workflow_control_feedback",
     "workflow_log",
     "workflow_peer_names",
     "workflow_messages",
@@ -223,16 +230,14 @@ def _initialize(pool: ConnectionPool, schema: str | None, expected: UUID | None)
 
 
 def _upgrade(schema: str, version: int) -> Iterable[str] | None:
-    if version == 4:
-        return (_render(schema, _ADD_ABANDONED),)
-    if version not in (1, 2, 3):
+    if version not in (1, 2, 3, 4, 5):
         return None
     # Early v1 builds also lacked attribution. Keep the existing generation and ledger intact.
     v2 = (_ADD_BUDGET_STOP, *_USAGE_OWNER_SCHEMA) if version == 1 else ()
     v3 = _SETTLEMENT_REVISION_UPGRADE if version < 3 else ()
-    return (
-        _render(schema, statement) for statement in (*v2, *v3, *_AMENDMENT_COLUMNS, *AMENDMENT_SCHEMA, _ADD_ABANDONED)
-    )
+    v4 = (*_AMENDMENT_COLUMNS, *AMENDMENT_SCHEMA) if version < 4 else ()
+    v5 = (_ADD_ABANDONED,) if version < 5 else ()
+    return (_render(schema, statement) for statement in (*v2, *v3, *v4, *v5, *_CONTROL_FEEDBACK_UPGRADE))
 
 
 AMENDMENT_SCHEMA = (
@@ -245,6 +250,17 @@ AMENDMENT_SCHEMA = (
     )
     """,
     "CREATE UNIQUE INDEX IF NOT EXISTS workflow_amendment_pending ON workflow_amendments(run_id) WHERE source IS NOT NULL",
+)
+CONTROL_FEEDBACK_SCHEMA = """
+    CREATE TABLE IF NOT EXISTS workflow_control_feedback (
+        run_id TEXT NOT NULL REFERENCES workflow_runs(run_id) ON DELETE CASCADE,
+        op_id TEXT NOT NULL, outcome TEXT, node_seq BIGINT, attempt BIGINT, silent INTEGER,
+        PRIMARY KEY (run_id, op_id)
+    )
+"""
+_CONTROL_FEEDBACK_UPGRADE = (
+    "ALTER TABLE workflow_amendments ADD COLUMN IF NOT EXISTS silent INTEGER NOT NULL DEFAULT 0",
+    CONTROL_FEEDBACK_SCHEMA,
 )
 _AMENDMENT_COLUMNS = (
     "ALTER TABLE workflow_runs ADD COLUMN IF NOT EXISTS revision TEXT",
@@ -311,6 +327,7 @@ _SCHEMA = (
     )
     """,
     *AMENDMENT_SCHEMA,
+    *_CONTROL_FEEDBACK_UPGRADE,
     "CREATE INDEX IF NOT EXISTS workflow_runs_script_run_idx ON workflow_runs(script_run_id)",
     "CREATE INDEX IF NOT EXISTS workflow_runs_parent_run_idx ON workflow_runs(parent_run_id)",
     "CREATE INDEX IF NOT EXISTS workflow_runs_owner_state_idx ON workflow_runs(agent_name, owner_user_id, parent_run_id, state)",

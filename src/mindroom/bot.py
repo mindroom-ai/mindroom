@@ -1169,21 +1169,24 @@ class AgentBot:
         follow_up_id: str,
         *,
         subagent_update: bool = False,
+        workflow_control: str | None = None,
         turn_restrictions: TurnRestrictions | None = None,
-    ) -> None:
-        """Admit a follow-up for ended jobs or subagent blockers, and wake the journal worker."""
+    ) -> AdmissionResult:
+        """Admit a follow-up, returning its durable admission result to the caller."""
         now_ms = int(time.time() * 1000)
-        await self.journal_principal().admit(
+        result = await self.journal_principal().admit(
             follow_up_event(
                 key,
                 follow_up_id,
                 sender_id=self.matrix_id.full_id,
                 now_ms=now_ms,
                 subagent_update=subagent_update,
+                workflow_control=workflow_control,
                 turn_restrictions=turn_restrictions,
             ),
         )
         self._journal_dispatcher.wake()
+        return result
 
     async def after_goal_stop(self, stopped: AppliedTransition) -> None:
         """Wake the local span or approval after the goal command committed its Stop."""

@@ -669,6 +669,7 @@ depends_on = [
     "mindroom.turn_restrictions",
 ]
 visibility = [
+    "mindroom.orchestration.workflow_runtime",
     "mindroom.approval.placement",
     "mindroom.approval.resume",
     "mindroom.commands.goal_commands",
@@ -4324,6 +4325,7 @@ expose = [
     "new_workflow_run_id",
     "validated_workflow_run_id",
     "Amendment",
+    "ControlDecision",
 ]
 
 [[modules]]
@@ -4333,7 +4335,7 @@ visibility = ["mindroom.workflow_runs.store", "mindroom.workflow_runs.peers"]
 
 [[interfaces]]
 from = ["mindroom.workflow_runs.postgres_backend"]
-expose = ["AMENDMENT_SCHEMA", "PostgresBackend", "PostgresConnection", "PostgresSchemaError"]
+expose = ["AMENDMENT_SCHEMA", "CONTROL_FEEDBACK_SCHEMA", "PostgresBackend", "PostgresConnection", "PostgresSchemaError"]
 
 [[modules]]
 path = "mindroom.workflow_runs.store"
@@ -4892,6 +4894,12 @@ expose = ["RunViews"]
 [[modules]]
 path = "mindroom.orchestration.workflow_runtime"
 depends_on = [
+    "mindroom.authorization",
+    "mindroom.event_journal",
+    "mindroom.tool_jobs.conversation_key",
+    "mindroom.tool_jobs.follow_ups",
+    "mindroom.tool_system.agent_tools",
+    "mindroom.tool_system.worker_routing",
     "mindroom.constants",
     "mindroom.tool_jobs.runtime",
     "mindroom.workflow_runs.agent_nodes",
@@ -16987,6 +16995,7 @@ depends_on = [
     "mindroom.turn_restrictions",
 ]
 visibility = [
+    "mindroom.orchestration.workflow_runtime",
     "mindroom.bot",
     "mindroom.orchestration.tool_job_runtime",
     "mindroom.response_runner",
@@ -16995,7 +17004,12 @@ visibility = [
 [[modules]]
 path = "mindroom.tool_jobs.conversation_key"
 depends_on = []
-visibility = ["mindroom.tool_jobs.conversation", "mindroom.tool_jobs.follow_ups", "mindroom.tool_jobs.runtime"]
+visibility = [
+    "mindroom.orchestration.workflow_runtime",
+    "mindroom.tool_jobs.conversation",
+    "mindroom.tool_jobs.follow_ups",
+    "mindroom.tool_jobs.runtime",
+]
 
 [[modules]]
 path = "mindroom.tool_jobs.legacy_source_turn"

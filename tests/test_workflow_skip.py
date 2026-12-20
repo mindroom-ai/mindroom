@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from functools import partial
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
@@ -14,19 +14,22 @@ from mindroom.shell.supervisor import background_script_supervision_supported
 from mindroom.workflow_runs import peers
 from mindroom.workflow_runs.models import WorkflowNodeState, WorkflowRunState
 from mindroom.workflow_runs.saved import save_source
+from mindroom.workflow_runs.structured import SCHEMA_TURNS
 from tests.fakes.scripted_model import Await, answer, calls, tool_call
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.test_workflow_local_integration import _amend, _start_job
 from tests.test_workflow_local_integration import local_stack as local_stack  # noqa: PLC0414 - pytest fixture
 from tests.test_workflow_local_integration import parity_stack as parity_stack  # noqa: PLC0414 - pytest fixture
-from tests.tool_job_helpers import wait_for_status
+from tests.tool_job_helpers import intercept_job_saves, wait_for_status
 from tests.workflow_helpers import CallFailed, HeldWrite
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
     from pathlib import Path
 
     from starlette.types import Message, Receive, Scope, Send
 
+    from mindroom.tool_jobs.runtime import BackgroundOutcome
     from mindroom.workflow_runs.models import WorkflowNode
     from tests.fakes.scripted_model import ScriptedModel
     from tests.test_workflow_local_integration import LocalWorkflowStack
@@ -216,6 +219,14 @@ async def test_live_skip_keeps_nine_reviews_and_continues(
     assert json.loads(await stack.call("workflow_write", call_id="skip-review", **arguments)) == receipt
     settled = json.loads(await stack.call("workflow_read", action="node", run_id=run_id, node_id=straggler))
     assert (settled["error"]["kind"], settled["branch"]) == ("skipped", branch)
+    [skip] = [item for item in stack.store.pending_control_decisions() if item.node_seq is not None]
+    assert (skip.run_id, skip.op_id, f"n{skip.node_seq}", skip.attempt, skip.outcome) == (
+        run_id,
+        receipt["id"],
+        straggler,
+        1,
+        "skipped",
+    )
     assert stopped.is_set()
     if candidate is not None:
         [decision] = stack.store.amendments(run_id)
@@ -761,6 +772,102 @@ def main(args):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["plain-answer", "corrected-after-restart", "correction-fails"])
+async def test_skip_reports_the_answer_that_won_the_job_race(
+    local_stack: LocalWorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    outcome: str,
+) -> None:
+    """A result ready while cancellation is being saved stays the review, even across schema correction."""
+    stack = local_stack
+    stack.engine.agents = stack._agents
+    entered, release, answered, correcting = (asyncio.Event() for _ in range(4))
+
+    async def first_turn() -> None:
+        entered.set()
+        await release.wait()
+
+    async def correction_turn() -> None:
+        correcting.set()
+        await asyncio.Future()
+
+    corrections = (
+        [answer("invalid again")] * (SCHEMA_TURNS - 1)
+        if outcome == "correction-fails"
+        else [[Await(correction_turn), *answer("unreachable")], answer('"corrected review"')]
+    )
+    stack.child_script([Await(first_turn), *answer("the review")], *corrections)
+    stack.script_agents(monkeypatch)
+    schema = ', schema={"type": "string"}' if outcome != "plain-answer" else ""
+    source = f"""\
+from mindroom.workflow import agent, parallel
+
+def main(args):
+    return parallel(lambda: agent("Review"{schema}), lambda: "peer answer")
+"""
+    start = stack.jobs.start
+
+    async def track_answer(
+        job_id: str,
+        *,
+        operation: Callable[[], Awaitable[BackgroundOutcome]],
+        **options: Any,  # noqa: ANN401
+    ) -> object:
+        async def watch() -> BackgroundOutcome:
+            outcome = await operation()
+            if options.get("kind") == "delegation" and not answered.is_set():
+                assert outcome.status == "completed"
+                answered.set()
+            return outcome
+
+        return await start(job_id, operation=watch, **options)
+
+    async def save_request(job: dict[str, object], _payload: object) -> None:
+        if job["status"] == "cancel_requested":
+            release.set()
+            await asyncio.wait_for(answered.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
+
+    monkeypatch.setattr(stack.jobs, "start", track_answer)
+    await _start_job(stack, source)
+    async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+        await entered.wait()
+        reviewer = await _working_review(stack)
+        with monkeypatch.context() as write:
+            intercept_job_saves(write, before=save_request)
+            receipt = json.loads(
+                await stack.call(
+                    "workflow_write",
+                    action="skip",
+                    run_id=stack.run_id,
+                    node_id=f"n{reviewer.seq}",
+                    attempt=reviewer.attempt,
+                    reason="Enough reviews",
+                ),
+            )
+        assert receipt["status"] == "requested"
+        if outcome == "corrected-after-restart":
+            await correcting.wait()
+            assert not stack.store.pending_control_decisions()
+            await stack.restart(kill=True)
+            stack.engine.agents = stack._agents
+            await stack.next_primary()
+        done = await stack.engine.wait(stack.run_id)
+    if outcome == "correction-fails":
+        assert done.state is WorkflowRunState.FAILED
+        assert "AgentError(schema)" in (done.error or "")
+    else:
+        expected = "the review" if outcome == "plain-answer" else "corrected review"
+        assert done.result == [expected, "peer answer"]
+    [skip] = stack.store.pending_control_decisions()
+    assert (skip.op_id, skip.node_seq, skip.attempt, skip.outcome) == (
+        receipt["id"],
+        reviewer.seq,
+        reviewer.attempt,
+        "failed" if outcome == "correction-fails" else "completed",
+    )
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("workflow_database", ["sqlite", "postgres"], indirect=True)
 @pytest.mark.parametrize("parity_stack", [("filesystem",)], ids=["filesystem"], indirect=True)
 @pytest.mark.parametrize("history", ["read", "continued-read", "continued-write"])
@@ -835,6 +942,12 @@ def main(args):
     )
     done = await stack.engine.wait(run_id)
     [decision] = stack.store.amendments(run_id)
+    [skip] = [item for item in stack.store.pending_control_decisions() if item.node_seq is not None]
+    assert (skip.node_seq, skip.attempt, skip.outcome) == (
+        reviewer.seq,
+        reviewer.attempt,
+        "indeterminate" if history == "continued-write" else "skipped",
+    )
     if history == "continued-write":
         assert (decision.status, done.state) == ("overtaken", WorkflowRunState.FAILED)
         assert "AgentError(indeterminate)" in (done.error or "")
@@ -883,6 +996,8 @@ def main(args):
         reason="Enough reviews",
     )
     await wait_for_status(stack.jobs, handle["job_id"], "failed")
+    [skip] = stack.store.pending_control_decisions()
+    stack.store.retire_control_decision(skip)
     replayed = source.replace("timeout=60", "timeout=90").replace(
         'lambda: "peer answer"',
         "lambda: inbox(wait_seconds=120)",
@@ -896,6 +1011,7 @@ def main(args):
         )
 
     await stack.until(joined_review)
+    assert stack.store.pending_control_decisions() == []
     saved = stack.store.get_node(run_id, reviewer.key)
     assert saved is not None
     assert saved.generation == reviewer.generation

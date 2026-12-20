@@ -34,6 +34,7 @@ from mindroom.workflow_runs.models import (
     SERVED_RUN_STATES,
     TERMINAL_RUN_STATES,
     Amendment,
+    ControlDecision,
     DispatchHandle,
     NodeProtection,
     WorkflowNode,
@@ -45,6 +46,7 @@ from mindroom.workflow_runs.models import (
 )
 from mindroom.workflow_runs.postgres_backend import (
     AMENDMENT_SCHEMA,
+    CONTROL_FEEDBACK_SCHEMA,
     PostgresBackend,
     PostgresConnection,
     PostgresSchemaError,
@@ -257,6 +259,7 @@ class WorkflowRunStore:
         self._is_postgres = postgres is not None
         # Told the run of each write that changed what the run shows, after the write is saved, on the writer's thread.
         self.on_change: Callable[[str], None] | None = None
+        self.on_control_decision: Callable[[], None] | None = None
         self._settlement_lock = Lock()
         self._settlement_listeners: dict[str, _SettlementListener] = {}
         # On the writer's thread, just before committing a new reservation or change of owner.
@@ -488,7 +491,14 @@ class WorkflowRunStore:
             updated = _write_run(connection, run, edits | ({"epoch": epoch + 1} if moves else {}))
             return self._committing_admission(updated, changed_owner=taker is not None)
 
-        return self.write(update, changed=run_id)
+        return self.write(
+            update,
+            changed=run_id,
+            control_may_settle=(
+                changes.get("finished_at") is not None
+                or changes.get("state") in TERMINAL_RUN_STATES | {WorkflowRunState.STARTING}
+            ),
+        )
 
     def amendments(self, run_id: str, limit: int = 10) -> list[Amendment]:
         """Read the most recent proposal receipts without loading source."""
@@ -530,6 +540,7 @@ class WorkflowRunStore:
                 "INSERT INTO workflow_amendments",
                 asdict(proposal)
                 | {
+                    "silent": int(proposal.silent),
                     "run_id": run_id,
                     "source": source,
                     "created_at": utc_timestamp(),
@@ -592,7 +603,30 @@ class WorkflowRunStore:
             _close_amendments(connection, run.run_id, decision, refusal)
             return decision
 
-        return self.write(decide, run_id=run.run_id, changed=run.run_id)
+        return self.write(decide, run_id=run.run_id, changed=run.run_id, control_may_settle=True)
+
+    def pending_control_decisions(self) -> list[ControlDecision]:
+        """Read the outbox, not the workflow history or any freeform data from its decisions."""
+        with self.read_connection() as connection:
+            rows = connection.execute(
+                "SELECT f.run_id, f.op_id, f.node_seq, f.attempt, "
+                "coalesce(f.outcome, a.status) AS outcome, coalesce(f.silent, a.silent) AS silent "
+                "FROM workflow_control_feedback f LEFT JOIN workflow_amendments a ON a.run_id = f.run_id AND a.id = f.op_id "
+                "ORDER BY f.run_id, f.op_id",
+            ).fetchall()
+        return [
+            ControlDecision(r["run_id"], r["op_id"], r["outcome"], bool(r["silent"]), r["node_seq"], r["attempt"])
+            for r in rows
+        ]
+
+    def retire_control_decision(self, decision: ControlDecision) -> None:
+        """Remove the pending reference after durable handoff or confirmed loss of access."""
+        self.write(
+            lambda db: db.execute(
+                "DELETE FROM workflow_control_feedback WHERE run_id = ? AND op_id = ?",
+                (decision.run_id, decision.op_id),
+            ),
+        )
 
     def protected_nodes(self, run_id: str) -> list[WorkflowNode]:
         """Read the durable recovery prefix without loading request and result payloads."""
@@ -710,9 +744,11 @@ class WorkflowRunStore:
         self,
         run_id: str,
         write: Callable[[WorkflowConnection], tuple[T, _SettlementListener | None]],
+        *,
+        control_may_settle: bool = False,
     ) -> T:
         """Fire the listener captured by the fenced write only after commit."""
-        result, settled = self.write(write, run_id=run_id)
+        result, settled = self.write(write, run_id=run_id, control_may_settle=control_may_settle)
         if result and self.on_change is not None:
             self.on_change(run_id)
         if settled is not None:
@@ -925,6 +961,7 @@ class WorkflowRunStore:
         dirty_after: bool = False,
         waiting_result: Callable[[WorkflowConnection], object | None] | None = None,
         abandoned: bool = False,
+        skip: tuple[str, int, bool] | None = None,
     ) -> bool:
         """Record how *generation* of a node ended, for the holder of *epoch*; false when it moved on or has an outcome.
 
@@ -990,6 +1027,22 @@ class WorkflowRunStore:
                     key,
                 ),
             )
+            if skip is not None and not proven:
+                op_id, attempt, silent = skip
+                kind = (error or {}).get("kind")
+                _insert(
+                    connection,
+                    "INSERT INTO workflow_control_feedback",
+                    {
+                        "run_id": run_id,
+                        "op_id": op_id,
+                        "node_seq": saved["seq"],
+                        "attempt": attempt,
+                        "silent": int(silent),
+                        "outcome": "skipped" if kind == "skipped" else state,
+                    },
+                    suffix="ON CONFLICT DO NOTHING",
+                )
             _write_spill(connection, run_id, saved["seq"], generation, spill)
             _count_progress(connection, run_id, state, settled=bool(saved["counts_settlement"]))
             if dirty_after:
@@ -997,7 +1050,7 @@ class WorkflowRunStore:
             # Capture the listener while fenced, not later when a new job could already own this run.
             return True, self._settlement_listener(run_id) if saved["counts_settlement"] else None
 
-        return self._write_notifying(run_id, settle)
+        return self._write_notifying(run_id, settle, control_may_settle=skip is not None)
 
     def result_size(self, node: WorkflowNode) -> int:
         """Return the encoded size for ordinary bounded reads, not as amendment evidence."""
@@ -1597,6 +1650,7 @@ class WorkflowRunStore:
         *,
         run_id: str | None = None,
         changed: str | None = None,
+        control_may_settle: bool = False,
     ) -> T:
         """Run a retry-safe DB operation, publishing a local change only after the successful commit."""
 
@@ -1607,6 +1661,8 @@ class WorkflowRunStore:
         result = run_with_retry(transact) if self.is_postgres else transact()
         if changed is not None and self.on_change is not None:
             self.on_change(changed)
+        if control_may_settle and (wake := self.on_control_decision) is not None:
+            wake()
         return result
 
 
@@ -1640,7 +1696,9 @@ def _prune_candidates(
     locking = " ORDER BY run_id FOR NO KEY UPDATE" if pg and lock else ""
     rows = connection.execute(
         f"SELECT run_id, job_id, finished_at, parent_run_id FROM workflow_runs "  # noqa: S608
-        f"WHERE state IN ({_TERMINAL_STATE_PLACEHOLDERS}) AND finished_at IS NOT NULL{scope}{locking}",
+        f"WHERE state IN ({_TERMINAL_STATE_PLACEHOLDERS}) AND finished_at IS NOT NULL{scope} "
+        "AND NOT EXISTS (SELECT 1 FROM workflow_control_feedback f WHERE f.run_id = workflow_runs.run_id)"
+        f"{locking}",
         params,
     )
     return {
@@ -1982,7 +2040,9 @@ def _pending_amendment(connection: WorkflowConnection, run_id: str, columns: str
 
 
 def _amendment(row: WorkflowRow) -> Amendment:
-    return Amendment(**{key: row[key] for key in _AMENDMENT_COLUMNS})
+    values = {key: row[key] for key in _AMENDMENT_COLUMNS}
+    values["silent"] = bool(row["silent"])
+    return Amendment(**values)
 
 
 def _select_amendment(connection: WorkflowConnection, run_id: str, proposal_id: str) -> Amendment | None:
@@ -2121,11 +2181,16 @@ def _set_protection(
 
 
 def _close_amendments(connection: WorkflowConnection, run_id: str, status: str, detail: str | None) -> None:
-    changed = connection.execute(
-        "UPDATE workflow_amendments SET status = ?, detail = ?, source = NULL WHERE run_id = ? AND source IS NOT NULL",
+    saved = connection.execute(
+        "UPDATE workflow_amendments SET status = ?, detail = ?, source = NULL WHERE run_id = ? AND source IS NOT NULL "
+        "RETURNING id",
         (status, detail, run_id),
-    )
-    if changed.rowcount:
+    ).fetchone()
+    if saved is not None:
+        connection.execute(
+            "INSERT INTO workflow_control_feedback (run_id, op_id) VALUES (?, ?)",
+            (run_id, saved["id"]),
+        )
         _append_log(connection, run_id, f"Workflow amendment {status}.")
 
 
@@ -2684,6 +2749,12 @@ def _add_abandoned_generation(connection: sqlite3.Connection) -> None:
         connection.execute("ALTER TABLE workflow_nodes ADD COLUMN abandoned INTEGER NOT NULL DEFAULT 0")
 
 
+def _add_control_feedback(connection: sqlite3.Connection) -> None:
+    if not any(row["name"] == "silent" for row in connection.execute("PRAGMA table_info(workflow_amendments)")):
+        connection.execute("ALTER TABLE workflow_amendments ADD COLUMN silent INTEGER NOT NULL DEFAULT 0")
+    connection.execute(CONTROL_FEEDBACK_SCHEMA)
+
+
 # Each entry upgrades the database by one schema version; the stored version is how many have run.
 _MIGRATIONS: tuple[Callable[[sqlite3.Connection], None] | None, ...] = (
     _create_schema,
@@ -2696,5 +2767,6 @@ _MIGRATIONS: tuple[Callable[[sqlite3.Connection], None] | None, ...] = (
     _add_run_settlement_revision,
     _add_amendments,
     _add_abandoned_generation,
+    _add_control_feedback,
 )
 SCHEMA_VERSION = len(_MIGRATIONS)

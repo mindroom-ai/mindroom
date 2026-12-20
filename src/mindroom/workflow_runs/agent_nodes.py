@@ -187,6 +187,7 @@ _EARLIER_TURN = "cut:"
 _TIMED_OUT = "The agent did not finish in time and was stopped."
 _WORKFLOW_TIMED_OUT_KEY = "workflow_timed_out"
 _WORKFLOW_SKIP_KEY = "workflow_skip"
+_SKIP_LINKS = ("workflow_skip_id", "workflow_skip_attempt", "workflow_skip_silent")
 _SKIP_TARGET = "Skip needs a running standalone agent call inside parallel() or foreach()."
 _SKIPPED = "The owner skipped this review."
 _UNCERTAIN_SKIP = "The owner requested a skip, but the review may have run tools or its effects could not be verified."
@@ -749,6 +750,7 @@ async def launch_child(
             "agent": target.agent_name,
             "model": child.model_name,
             **({"turn": turn, "made": made} if turn > 1 else {}),
+            **{key: node.links[key] for key in _SKIP_LINKS if correction is not None and key in node.links},
         }
         node = replace(node, state=WorkflowNodeState.RUNNING, handle=handle, links=links)
         if (saved := await asyncio.to_thread(store.save_dispatched, node, epoch)) is None or (
@@ -794,6 +796,7 @@ async def skip_agent(
     op_id: str,
     reason: str,
     epoch: int,
+    silent: bool,
 ) -> None:
     """Target one exact job under the run condition, letting the job owner arbitrate competing outcomes."""
     node = await run_blocking_until_complete(engine.store.node_by_id, run.run_id, node_id)
@@ -842,7 +845,9 @@ async def skip_agent(
         owner=owner,
         depth=run.depth,
         before_cancel=admit,
-        adapter_patch={_WORKFLOW_SKIP_KEY: {"id": op_id, "reason": reason}},
+        adapter_patch={
+            _WORKFLOW_SKIP_KEY: {"id": op_id, "reason": reason, "attempt": run.attempt, "silent": silent},
+        },
     )
 
 
@@ -1600,6 +1605,28 @@ async def _post_settled_usage(
             checkpoint.restore(binding.budget, binding.parent_child_id, binding.scope_key)
 
 
+def _accepted_skip(node: WorkflowNode, jobs: ToolJobRuntime) -> tuple[str, int, bool] | None:
+    """Bind feedback to the admitted first turn, even after the node changes jobs for a correction."""
+    op_key, attempt_key, silent_key = _SKIP_LINKS
+    if (op_id := node.links.get(op_key)) is not None:
+        return op_id, int(node.links[attempt_key]), node.links[silent_key] == "1"
+    if node.handle is None or int(node.links.get("turn", 1)) != 1:
+        return None
+    job = jobs.retained_job(node.handle.ref)
+    saved = job.adapter.get(_WORKFLOW_SKIP_KEY) if job is not None else None
+    if isinstance(saved, dict) and isinstance(op_id := saved.get("id"), str):
+        return op_id, int(saved.get("attempt", node.attempt)), saved.get("silent") is True
+    return None
+
+
+def _carry_skip(node: WorkflowNode, skip: tuple[str, int, bool] | None) -> WorkflowNode:
+    if skip is None:
+        return node
+    op_id, attempt, silent = skip
+    marker = dict(zip(_SKIP_LINKS, (op_id, str(attempt), "1" if silent else "0"), strict=True))
+    return replace(node, links=node.links | marker)
+
+
 async def _settle_turn(
     engine: WorkflowEngine,
     run: WorkflowRun,
@@ -1629,8 +1656,7 @@ async def _settle_turn(
     made = bool(node.links.get("made")) or any(
         used.get("mutating_tool_calls") or used.get("mutation_unknown") for _, _, used in usage.entries
     )
-    further = None
-    settled = False
+    further, settled, skip = None, False, _accepted_skip(node, runtime.jobs)
     try:
         with suppress(SupersededAttemptError):
             await _post_settled_usage(engine.store, runtime.jobs, run, node, usage, epoch=epoch)
@@ -1649,7 +1675,7 @@ async def _settle_turn(
                 corrected = await _correct(
                     engine,
                     run,
-                    node,
+                    _carry_skip(node, skip),
                     epoch,
                     outcome,
                     turn=turn + 1,
@@ -1687,6 +1713,7 @@ async def _settle_turn(
                     error=error,
                     links=links,
                     abandoned=abandoned,
+                    skip=skip,
                 )
             if claim is not None:
                 await runtime.jobs.acknowledge_wait(node.handle.ref, claim)

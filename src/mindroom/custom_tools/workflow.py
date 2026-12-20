@@ -960,7 +960,15 @@ async def _live_control(action: str, run_id: str, arguments: dict[str, Any]) -> 
             receipt["message"] = "Delivered to the workflow inbox; not proof the script read or acted on it."
         else:
             digest = hashlib.sha256(source.encode()).hexdigest()
-            proposed = Amendment(op_id, current.epoch, context.requester_id, reason, current.source_digest, digest)
+            proposed = Amendment(
+                op_id,
+                current.epoch,
+                context.requester_id,
+                reason,
+                current.source_digest,
+                digest,
+                silent=context.silent,
+            )
             receipt = _amendment_ack(
                 await run_blocking_until_complete(
                     partial(
@@ -993,7 +1001,7 @@ async def _live_skip(
         if attempt != current.attempt:
             msg = "The skip targets a different attempt. Read the current run before requesting a skip."
             raise WorkflowRunStoreError(msg)
-        await skip_agent(engine, current, node_id, op_id=op_id, reason=reason, epoch=run.epoch)
+        await skip_agent(engine, current, node_id, op_id=op_id, reason=reason, epoch=run.epoch, silent=context.silent)
     receipt = {
         "run_id": run.run_id,
         "id": op_id,
