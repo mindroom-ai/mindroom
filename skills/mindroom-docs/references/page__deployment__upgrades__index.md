@@ -6,10 +6,10 @@ Always back up configuration and persistent storage before replacing the running
 
 ## Scheduled named-shell commands
 
-A scheduled `run_shell_command` call that used `worker` no longer runs after upgrading to [explicit named-worker commands](https://docs.mindroom.chat/tools/execution-and-coding/#named-workers).
-Cancel the old task and reschedule it with `run_worker_command`, then have the requester approve the new task.
-The old approval cannot transfer to the new task, even if it allowed any arguments.
-Scheduled ordinary shell calls without a worker selector are unchanged.
+After upgrading to [explicit named-worker commands](https://docs.mindroom.chat/tools/execution-and-coding/#named-workers), `run_shell_command` no longer accepts `worker`, `resource_profile`, `sandbox`, `mount_dir`, or `mount_read_only`, even with values such as `{"worker": null}` or `{"sandbox": false}`.
+For an ordinary shell task that included any of those arguments, cancel it and reschedule with `run_shell_command` without the removed arguments, obtaining fresh approval if required.
+For a task that selected a named worker, cancel it and reschedule with `run_worker_command`, then have the requester approve the new task.
+The old approval cannot transfer to either replacement task, even if it allowed any arguments.
 
 ## External call transcription
 
