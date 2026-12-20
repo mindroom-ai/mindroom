@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import re
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import httpx
 import pytest
 from structlog.testing import capture_logs
 
+from mindroom.call_transcripts import diarization
+from mindroom.call_transcripts.diarization import RemoteClip, attribute_remote
 from mindroom.call_transcripts.segments import SpeechResult
+from mindroom.call_transcripts.store import StoredLine
 from mindroom.call_transcripts.transcriber import SpeechTranscriber
 from mindroom.config.main import Config
 from mindroom.config.voice import VoiceConfig, VoiceSTTConfig
@@ -17,12 +21,12 @@ from mindroom.credentials import sync as credential_keys
 from mindroom.llm.usage import TokenCounts
 from mindroom.model_defaults import LOCAL_OPENAI_API_KEY_DEFAULT, OPENAI_BASE_URL_DEFAULT
 from mindroom.voice import handler as voice_handler
+from mindroom.voice.word_times import SpeechWord
 from tests.call_transcripts.test_ogg_opus import SPEECH_OGG
 from tests.runtime_fixture_helpers import test_runtime_paths
 
 if TYPE_CHECKING:
     from collections.abc import Callable
-    from pathlib import Path
 
 _FORM_FIELD = re.compile(rb'Content-Disposition: form-data; name="([^"]+)"\r\n\r\n([^\r]*)\r\n')
 
@@ -391,3 +395,113 @@ async def test_words_align_without_changing_the_stt_request(monkeypatch: pytest.
     [request] = requests
     assert _form_fields(request) == {"model": "whisper-1", "prompt": "custom", "response_format": "verbose_json"}
     assert b'name="file"; filename="audio.ogg"\r\nContent-Type: audio/ogg\r\n\r\naudio' in request.read()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("native", [True, False], ids=["native-segments", "top-level"])
+async def test_zero_duration_word_stays_anonymous_between_reliable_words(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    *,
+    native: bool,
+) -> None:
+    """A zero-length repeat anchors alignment but never gets a speaker, even over exclusive frames."""
+    first = [{"word": " Go,", "start": 0.08, "end": 0.48}, {"word": " go?", "start": 0.64, "end": 0.64}]
+    last = [{"word": " Home!", "start": 1, "end": 1.2}]
+    reply: dict[str, object] = {"text": " Go, go? Home! "}
+    if native:
+        reply["segments"] = [
+            {"text": " Go, go?", "start": 0, "end": 0.8, "words": first},
+            {"text": " Home!", "start": 0.8, "end": 1.6, "words": last},
+        ]
+    else:
+        reply["words"] = first + last
+    requests = _patch_stt(monkeypatch, lambda _: httpx.Response(200, json=reply))
+
+    async def frames(_model: Path, _chunks: list[diarization._AudioChunk]) -> bytes:
+        return bytes([7] * 50)
+
+    monkeypatch.setattr(diarization, "_run_worker", frames)
+    result = await SpeechTranscriber(test_runtime_paths(tmp_path)).transcribe(
+        b"audio",
+        config=_config(model="whisper-1"),
+        call_id="c",
+        user_id="u",
+        seconds=4,
+        word_times=True,
+    )
+    assert result is not None
+    assert result == SpeechResult("Go, go? Home!", words=(SpeechWord(0, 3, 0.08, 0.48), SpeechWord(8, 13, 1, 1.2)))
+    line = StoredLine("clip", "c", "u", 0, 4, "speech", result.text, None, "remote")
+    projected = await attribute_remote(Path("/model"), [RemoteClip(line, b"audio", result.words)])
+    assert [(s.text, s.remote_speaker) for s in projected["clip"]] == [("Go,", 1), ("go?", None), ("Home!", 1)]
+    [request] = requests
+    assert _form_fields(request) == {"model": "whisper-1"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("words", "expected"),
+    [
+        ([{"word": "here", "start": 1, "end": 1.5}], (SpeechWord(6, 11, 1, 1.5),)),
+        ([], ()),
+        (None, ()),
+        ([{"word": "still", "start": 1, "end": 0.5}], ()),
+    ],
+    ids=["valid", "empty", "null", "invalid"],
+)
+async def test_top_level_words_take_precedence_over_nested_words(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    words: object,
+    expected: tuple[SpeechWord, ...],
+) -> None:
+    """Presence of top-level words prevents fallback, even when they provide no usable timing."""
+    reply = {
+        "text": "still here!",
+        "words": words,
+        "segments": [{"words": [{"word": "still", "start": 0, "end": 0.5}]}],
+    }
+    _patch_stt(monkeypatch, lambda _: httpx.Response(200, json=reply))
+    result = await SpeechTranscriber(test_runtime_paths(tmp_path)).transcribe(
+        b"audio",
+        config=_config(),
+        call_id="c",
+        user_id="u",
+        seconds=2,
+        word_times=True,
+    )
+    assert result == SpeechResult("still here!", words=expected)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "segment",
+    [
+        None,
+        {"words": "here"},
+        {"words": [{"word": "here", "start": 1.5, "end": 1}]},
+        {"words": [{"word": "here", "start": 0.4, "end": 0.8}]},
+        {"words": [{"word": "here", "start": 0.4, "end": 0.4}]},
+        {"words": [{"word": "here", "start": 1, "end": 2.1}]},
+        {"words": [{"word": "here", "start": 1, "end": 1}] * 1024},
+    ],
+    ids=["bad-segment", "bad-words", "reversed", "overlap", "misordered-zero", "out-of-bounds", "word-cap"],
+)
+async def test_bad_nested_word_metadata_keeps_plain_call_text(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    segment: object,
+) -> None:
+    """Malformed or unordered nested metadata cannot leave a partially accepted timing sequence."""
+    reply = {"text": "still here!", "segments": [{"words": [{"word": "still", "start": 0, "end": 0.5}]}, segment]}
+    _patch_stt(monkeypatch, lambda _: httpx.Response(200, json=reply))
+    result = await SpeechTranscriber(test_runtime_paths(tmp_path)).transcribe(
+        b"audio",
+        config=_config(),
+        call_id="c",
+        user_id="u",
+        seconds=2,
+        word_times=True,
+    )
+    assert result == SpeechResult("still here!")

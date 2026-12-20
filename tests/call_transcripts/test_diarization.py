@@ -22,7 +22,7 @@ from tests.call_transcripts.test_ogg_opus import _many_packets
 def _clip(key: str, at: float, text: str, *times: tuple[str, float, float], audio: bytes | None = None) -> RemoteClip:
     line = StoredLine(key, "call", "owner", at, 4, "speech", text, None, "remote")
     words = [{"word": word, "start": start, "end": end} for word, start, end in times]
-    return RemoteClip(line, key.encode() if audio is None else audio, transcription_words(text, words, 4))
+    return RemoteClip(line, key.encode() if audio is None else audio, transcription_words(text, {"words": words}, 4))
 
 
 @pytest.mark.asyncio

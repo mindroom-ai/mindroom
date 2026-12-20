@@ -784,7 +784,7 @@ async def transcribe_speech(
                 created_at=request_started_at,
             )
         text = result.get("text", "").strip()
-        words = transcription_words(text, result.get("words"), word_timing_seconds) if word_timing_seconds else ()
+        words = transcription_words(text, result, word_timing_seconds) if word_timing_seconds else ()
         return _SpeechTranscript(text=text, usage=usage, words=words)
 
     except AIPolicyError:

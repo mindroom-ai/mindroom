@@ -62,7 +62,7 @@ class _TimedSTT(FakeTranscriber):
             {"word": word, "start": index * 4 + 0.16, "end": index * 4 + 0.9}
             for index, word in enumerate(plain.text.split())
         ]
-        return SpeechResult(plain.text, words=transcription_words(plain.text, words, seconds))
+        return SpeechResult(plain.text, words=transcription_words(plain.text, {"words": words}, seconds))
 
 
 @dataclass

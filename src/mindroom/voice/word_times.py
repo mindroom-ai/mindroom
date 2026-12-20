@@ -8,11 +8,12 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator
+    from collections.abc import Iterable, Iterator, Mapping
 
 __all__ = ["SpeechWord", "speech_tokens", "transcription_words"]
 
 _TOKEN = re.compile(r"\S+")
+_MAX_WORDS = 1024
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,9 +52,25 @@ def _matches(keys: Iterable[tuple[int, str]], targets: Iterable[str]) -> list[in
     return matches
 
 
-def transcription_words(text: str, words: object, seconds: float) -> tuple[SpeechWord, ...]:
+def _nested_words(segments: object) -> list[object]:
+    """Read native faster-whisper word lists in response order, ignoring segment-level estimates."""
+    if not isinstance(segments, list) or len(segments) > _MAX_WORDS:
+        return []
+    words: list[object] = []
+    for segment in segments:
+        if not isinstance(segment, dict):
+            return []
+        entries = segment.get("words")
+        if not isinstance(entries, list) or len(words) + len(entries) > _MAX_WORDS:
+            return []
+        words.extend(entries)
+    return words
+
+
+def transcription_words(text: str, response: Mapping[str, object], seconds: float) -> tuple[SpeechWord, ...]:
     """Keep bounded, monotonic estimates only where every valid alignment picks the same token."""
-    if not isinstance(words, list) or not 0 < len(words) <= 1024 or len(text) > 32_768:
+    words = response["words"] if "words" in response else _nested_words(response.get("segments"))
+    if not isinstance(words, list) or not 0 < len(words) <= _MAX_WORDS or len(text) > 32_768:
         return ()
     targets: list[str] = []
     times: list[tuple[float, float]] = []
@@ -69,7 +86,7 @@ def transcription_words(text: str, words: object, seconds: float) -> tuple[Speec
             and isinstance(end, int | float)
             and not isinstance(start, bool)
             and not isinstance(end, bool)
-            and previous <= start < end <= seconds
+            and previous <= start <= end <= seconds
         ):
             return ()
         tokens = word.split()
@@ -84,8 +101,9 @@ def transcription_words(text: str, words: object, seconds: float) -> tuple[Speec
     if not first:
         return ()
     last = reversed(_matches(reversed(keys), reversed(targets)))
+    # Zero-length entries can disambiguate repeated tokens but cannot provide speaker evidence.
     return tuple(
         SpeechWord(*tokens[i].span(), start, end)
         for i, j, (start, end) in zip(first, last, times, strict=True)
-        if i == j
+        if i == j and start < end
     )
