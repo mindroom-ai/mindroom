@@ -209,6 +209,9 @@ async def test_live_skip_keeps_nine_reviews_and_continues(
                 await stack.call("workflow_write", **(arguments | {"node_id": target}))
     receipt = json.loads(await stack.call("workflow_write", call_id="skip-review", **arguments))
     assert receipt["status"] == "requested"
+    assert (receipt["run_id"], receipt["node_id"], receipt["attempt"]) == (run_id, straggler, 1)
+    assert "not yet confirmed skipped" in receipt["message"]
+    assert "automatically" in receipt["message"]
     done = await stack.engine.wait(run_id)
     assert json.loads(await stack.call("workflow_write", call_id="skip-review", **arguments)) == receipt
     settled = json.loads(await stack.call("workflow_read", action="node", run_id=run_id, node_id=straggler))

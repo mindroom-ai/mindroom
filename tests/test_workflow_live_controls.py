@@ -101,6 +101,11 @@ def main(args):
             reason="Benchmark before review",
         )
         assert receipt["status"] == "queued"
+        assert receipt["run_id"] == run.run_id
+        assert set(receipt) == {"run_id", "id", "status", "message"}
+        assert "not applied" in receipt["message"]
+        assert "request it now" in receipt["message"]
+        assert "automatically" in receipt["message"]
     finally:
         release.set()
     done = await local_stack.engine.wait(run.run_id)
@@ -264,7 +269,10 @@ def main(args):
         if restart != "unamended":
             [receipt] = stack.store.amendments(run_id)
             assert receipt.status == "queued"
-    await stack.call("workflow_write", action="steer", run_id=run_id, message="steered")
+    steered = json.loads(await stack.call("workflow_write", action="steer", run_id=run_id, message="steered"))
+    assert steered["delivered"] == 1
+    assert "inbox" in steered["message"]
+    assert "not proof" in steered["message"]
     done = await stack.engine.wait(run_id)
     await wait_for_status(stack.jobs, handle["job_id"], "completed")
     if restart == "unamended":
