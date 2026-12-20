@@ -14,7 +14,7 @@ import sys
 import threading
 import time
 from contextlib import asynccontextmanager, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
@@ -45,7 +45,7 @@ from mindroom.tool_system import sandbox_proxy, worker_proxy_client
 from mindroom.tool_system.runtime_context import CallOutputStream
 from mindroom.tool_system.tool_access import ToolKey
 from mindroom.tool_system.toolkits import toolkit_function
-from mindroom.workers.runtime import reset_primary_worker_manager
+from mindroom.workers.runtime import idle_worker_cleanup_owner, reset_primary_worker_manager
 from tests.minimal_agent_fixtures import capture_bash_batch
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.terminal.conftest import agent_toolkit, primary_paths, serve_runner
@@ -260,6 +260,59 @@ def _capture_attach_timer(monkeypatch: pytest.MonkeyPatch) -> list[Callable[[], 
 def _running_calls(owner: LiveTurnTools) -> int:
     """Return how many CLI calls of the reply still run, each of which holds one of its 64 slots."""
     return sum(not task.done() for task in owner._active)
+
+
+@pytest.mark.parametrize(
+    ("worker_tools", "expected_code", "diagnostic"),
+    [([], 125, b"require a worker-routed shell"), (["shell"], 255, b"has no function 'run_worker_command'")],
+    ids=["unrouted", "filtered"],
+)
+async def test_cli_worker_catalog_miss_distinguishes_route_from_filter(
+    tmp_path: Path,
+    worker_tools: list[str],
+    expected_code: int,
+    diagnostic: bytes,
+) -> None:
+    """Normal Kubernetes fleet eligibility alone does not allow an explicitly local agent to dispatch."""
+
+    async def run_shell_command(args: str) -> str:
+        pytest.fail(f"The missing worker call cannot run as ordinary shell: {args}")
+
+    owner, token = await _make_owner(tmp_path, run_shell_command)
+    context = owner.catalog.runtime_context
+    assert context is not None
+    agent = AgentConfig(
+        display_name="Helper",
+        worker_scope="user_agent",
+        worker_tools=worker_tools,
+        named_workers=1,
+        tools=[{"shell": {"exclude_tools": ["run_worker_command"]}}] if worker_tools else ["shell"],
+    )
+    config = Config(agents={"helper": agent})
+    paths = replace(
+        context.runtime_paths,
+        process_env={
+            "MINDROOM_WORKER_BACKEND": "kubernetes",
+            "MINDROOM_WORKER_CLEANUP_INTERVAL_SECONDS": "30",
+        },
+    )
+    owner.catalog.authority = replace(context, config=config, runtime_paths=paths)
+    registry = TurnToolRegistry()
+    registry.register(owner)
+    app = FastAPI()
+    app.include_router(router)
+    bind_agent_cli_registry(app, registry)
+    primary, serving, url = await _serve(app)
+    try:
+        with idle_worker_cleanup_owner():
+            async with response_cli_lifetime(), owner._window(_WINDOW) as window:
+                code, stdout, stderr = await _Stack(url, token, owner, window, registry).run("--", "true")
+        assert (code, stdout) == (expected_code, b"")
+        assert diagnostic in stderr
+    finally:
+        await owner.close()
+        primary.should_exit = True
+        await serving
 
 
 @_RUNNER_MODES

@@ -55,7 +55,6 @@ from mindroom.approval.placement import freeze_worker_approval_options
 from mindroom.background_tasks import wait_for_future_until_complete
 from mindroom.cancellation import current_task_is_process_shutdown, request_task_cancel, task_is_process_shutdown
 from mindroom.config.tool_aliases import canonical_tool_name
-from mindroom.config.worker_backend import auxiliary_scratch_selected
 from mindroom.llm.events import ReportedCall, ToolCallOrigin, ToolCompleted, ToolStarted
 from mindroom.llm.runs import ThreadWorkerPlacementChangedError
 from mindroom.response_turn import PausedAttempt
@@ -74,6 +73,7 @@ from mindroom.tool_system.agent_tool_calls import (
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.events import CollectedStreamPresentation
 from mindroom.tool_system.invocation import client_tool_result
+from mindroom.tool_system.placement import tool_placement
 from mindroom.tool_system.progress import (
     display_progress,
     structured_result_requested,
@@ -88,7 +88,7 @@ from mindroom.tool_system.runtime_context import (
 from mindroom.tool_system.tool_access import ToolKey, UnknownToolError, search_tool_metadata, tool_definition
 from mindroom.tool_system.tool_function import ToolOutcome, ToolValue, tool_outcome
 from mindroom.tool_system.worker_proxy_client import to_json_compatible
-from mindroom.workers.named import named_workers_refusal
+from mindroom.workers.named import named_shell_refusal
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping
@@ -1325,12 +1325,13 @@ class LiveTurnTools(TurnToolBridge):
             if key == ToolKey("shell", WORKER_SHELL_FUNCTION) and isinstance(exc, UnknownToolError):
                 context = self.catalog.runtime_context
                 if context is not None:
-                    reason = named_workers_refusal(
-                        context.agent_name,
-                        context.current_config,
-                        context.runtime_paths,
-                        auxiliary_scratch=auxiliary_scratch_selected(context.runtime_paths),
+                    config, agent, paths = context.current_config, context.agent_name, context.runtime_paths
+                    routed = agent in config.agents and tool_placement(paths, context.plugins.tools).runs_in_worker(
+                        "shell",
+                        config.resolve_agent(agent).tools.worker_tools,
                     )
+                    with self.catalog.tool_scope():
+                        reason = named_shell_refusal(agent, config, paths, routed=routed)
                     if reason is not None:
                         result, refused = reason, True
         except (ValueError, PermissionError):

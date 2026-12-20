@@ -1935,6 +1935,9 @@ async def test_missing_worker_command_reports_only_a_real_auxiliary_scratch_refu
         context,
         config=config,
         runtime_paths=replace(context.runtime_paths, process_env=worker_env),
+        turn_id="turn",
+        _matrix_reply_available=True,
+        _interactive_reply_author=(context.requester_id, context.requester_id),
     )
 
     async def authorize(key, arguments):
