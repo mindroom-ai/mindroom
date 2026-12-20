@@ -145,11 +145,13 @@ class _Access:
         started_at = datetime.now(UTC)
 
         async def validate() -> bool:
-            if not await self.source_current() or await authorize() is not True:
-                return False
+            allowed = await authorize()
             task = asyncio.current_task()
             if task is not None and task.cancelling():
                 raise asyncio.CancelledError
+            # A plugin's live room lookup can outlast the source and requester proof from preflight.
+            if allowed is not True or not await self.source_current():
+                return False
             live = runtime.config
             with entity_ai_policy_scope(live, self.hooks.agent_name):
                 return (
