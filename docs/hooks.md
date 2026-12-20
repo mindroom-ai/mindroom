@@ -401,6 +401,8 @@ Otherwise it returns a synchronous predicate that reads the plugin's local revoc
 Core verifies the current source revision, replacement relations, and requester after awaiting the plugin's proof, so an edit during the plugin lookup still refuses dispatch.
 Core rechecks the predicate and live host policy after recording the attempt.
 After headers, Core repeats the plugin audience and host source and requester checks, then requires both synchronous predicates to return literal `True` with no intervening await before releasing the private body.
+Before each authorization pass, Core captures the responder's room and a local observation of its state.
+A room replacement or loss, an observed sync gap, or a state update that is not a known membership repeat also vetoes dispatch before the body is released.
 A missing, invalid, or failing proof refuses the body without logging its error details.
 This is not an atomic snapshot of Matrix and plugin state: a change that has not been observed locally or occurs after the transport has taken the body cannot recall it.
 `IsolatedCompletionError` is the payload-free refusal or failure, and cancellation still propagates as `asyncio.CancelledError`.

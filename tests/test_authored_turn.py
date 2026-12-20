@@ -8,16 +8,17 @@ import logging
 import time
 from dataclasses import replace
 from typing import TYPE_CHECKING, cast
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import nio
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
+from mindroom.ai import stream_agent_response
 from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.budgets import BudgetsConfig
-from mindroom.config.models import ModelConfig, ModelPricing
+from mindroom.config.models import ModelConfig, ModelPricing, ReasoningConfig
 from mindroom.dispatch_recovery_context import turn_dispatch_recovery_scope
 from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND
 from mindroom.hooks import authored as authored_hooks
@@ -26,8 +27,11 @@ from mindroom.matrix.client_visible_messages import RawRoomEventResponse
 from mindroom.plugin_api import (
     EVENT_MESSAGE_AFTER_RESPONSE,
     EVENT_TURN_AUTHORED,
+    EVENT_TURN_ENDED,
+    EVENT_TURN_RESOLVE_PLAN,
     AuthoredReply,
     IsolatedCompletionError,
+    TurnPlan,
     hook,
     isolated_route,
 )
@@ -52,7 +56,7 @@ if TYPE_CHECKING:
 
     from mindroom.bot import AgentBot
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
-    from mindroom.plugin_api import AfterResponseContext, AuthoredTurnContext
+    from mindroom.plugin_api import AfterResponseContext, AuthoredTurnContext, TurnLifecycleContext, TurnPlanContext
     from mindroom.reply_turn.locked_turn import LockedTurns
     from mindroom.reply_turn.request import ResponseRequest
 
@@ -555,11 +559,13 @@ async def test_ordinary_answer_resolves_the_live_model_after_authored_declines(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("remove_old_model", [False, True])
-async def test_authored_proof_withheld_after_reload_does_not_pin_the_old_model(
+@pytest.mark.parametrize("planned", [False, True])
+async def test_authored_proof_withheld_after_reload_does_not_pin_the_old_model(  # noqa: PLR0915 - one real runner barrier
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     *,
     remove_old_model: bool,
+    planned: bool,
 ) -> None:
     """A config replacement during the Matrix proof withholds the hook and selects the live ordinary model."""
     bot = _bot(tmp_path)
@@ -567,14 +573,31 @@ async def test_authored_proof_withheld_after_reload_does_not_pin_the_old_model(
     unique_room_send_responses(bot.client)
     request, _ = _human_request(bot, thread_id="$event")
     config = runner.deps.runtime.config
-    config.models["previous"] = ModelConfig(provider="openai", id="previous-model")
-    config.agents["general"].model = "previous"
+    config.models["previous"] = ModelConfig(
+        provider="openai",
+        id="previous-model",
+        reasoning=ReasoningConfig(levels=["low", "high"], default="low"),
+    )
+    if not planned:
+        config.agents["general"].model = "previous"
     live = config.model_copy(deep=True)
     live.agents["general"].model = "default"
     if remove_old_model:
         live.models.pop("previous")
     old, current = ScriptedModel([answer("Old answer")]), ScriptedModel([answer("Live answer")])
-    install_model_providers(monkeypatch, {"previous": old, "default": current})
+    install_model_providers(monkeypatch, {"previous": old, "previous@high": old, "default": current})
+    # Observe the locked mode without needing the minimal-mode backend to run the scripted model.
+    stream = Mock(
+        side_effect=lambda ctx, paths, config, **kwargs: stream_agent_response(
+            replace(ctx, agent_mode="standard"),
+            paths,
+            config,
+            **kwargs,
+        ),
+    )
+    judge = AsyncMock()
+    monkeypatch.setattr(runner, "_cold_cache_model", judge)
+    monkeypatch.setattr("mindroom.turn_plan.minimal_mode_problems", lambda *_args: [])
 
     reading, release = asyncio.Event(), asyncio.Event()
     read_original = authored_hooks._read_unedited_source
@@ -587,6 +610,17 @@ async def test_authored_proof_withheld_after_reload_does_not_pin_the_old_model(
     monkeypatch.setattr(authored_hooks, "_read_unedited_source", paused_read)
     offers: list[str] = []
     replies: list[tuple[str, bool]] = []
+    plans: list[TurnPlanContext] = []
+    ended: list[TurnLifecycleContext] = []
+
+    @hook(EVENT_TURN_RESOLVE_PLAN)
+    async def plan(ctx: TurnPlanContext) -> TurnPlan:
+        plans.append(ctx)
+        return TurnPlan(model_name="previous@high", agent_mode="minimal", routing_metadata={"branch": "planned"})
+
+    @hook(EVENT_TURN_ENDED)
+    async def observe(ctx: TurnLifecycleContext) -> None:
+        ended.append(ctx)
 
     @hook(EVENT_TURN_AUTHORED)
     async def authored(ctx: AuthoredTurnContext) -> None:
@@ -596,8 +630,12 @@ async def test_authored_proof_withheld_after_reload_does_not_pin_the_old_model(
     async def after(ctx: AfterResponseContext) -> None:
         replies.append((ctx.result.response_text, ctx.authored_turn is None))
 
-    bot.orchestrator.hook_registry_state.registry = HookRegistry.from_plugins([_hook_plugin("aid", [authored, after])])
-    with _live_request(request), patch_response_runner_module(typing_indicator=_noop_typing):
+    hooks = [authored, after, observe, plan] if planned else [authored, after, observe]
+    bot.orchestrator.hook_registry_state.registry = HookRegistry.from_plugins([_hook_plugin("aid", hooks)])
+    with (
+        _live_request(request),
+        patch_response_runner_module(typing_indicator=_noop_typing, stream_agent_response=stream),
+    ):
         async with asyncio.timeout(10), asyncio.TaskGroup() as tasks:
             tasks.create_task(runner.generate_response(request))
             await reading.wait()
@@ -605,6 +643,16 @@ async def test_authored_proof_withheld_after_reload_does_not_pin_the_old_model(
             release.set()
 
     assert offers == []
-    assert not old.requests
-    assert len(current.requests) == 1
-    assert replies == [("Live answer", True)]
+    keeps_plan = planned and not remove_old_model
+    assert len(old.requests) == int(keeps_plan)
+    assert len(current.requests) == int(not keeps_plan)
+    assert replies == [("Old answer" if keeps_plan else "Live answer", True)]
+    [end] = ended
+    assert end.run is not None
+    assert end.run.model_name == ("previous@high" if keeps_plan else "default")
+    stream.assert_called_once()
+    judge.assert_not_awaited()
+    if planned:
+        assert stream.call_args.args[0].agent_mode == "minimal"
+        assert end.routing_metadata == {"aid": {"branch": "planned"}}
+        assert len(plans) == 1

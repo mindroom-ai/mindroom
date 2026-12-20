@@ -27,6 +27,7 @@ if TYPE_CHECKING:
 __all__ = [
     "cached_joined_member_ids",
     "cached_member_ids",
+    "capture_room_dispatch_evidence",
     "ensure_room_membership_synced",
     "invalidate_membership_lookups",
     "joined_mention_entity_names",
@@ -144,14 +145,31 @@ def cached_member_ids(room: nio.MatrixRoom) -> frozenset[str]:
     return cached_joined_member_ids(room).union(room.invited_users)
 
 
+def capture_room_dispatch_evidence(client: nio.AsyncClient, room_id: str) -> Callable[[], bool] | None:
+    """Veto dispatch if this client's room lifetime or locally observed state moved on."""
+    room = client.rooms.get(room_id)
+    if not isinstance(room, nio.MatrixRoom) or room.own_user_id != client.user_id:
+        return None
+    lookup = _lookups.setdefault(room, _MembershipLookup())
+    revision = lookup.revision
+
+    def current() -> bool:
+        return client.rooms.get(room_id) is room and client.user_id == room.own_user_id and lookup.revision == revision
+
+    return current
+
+
 def invalidate_membership_lookups(records: Iterable[SyncRecord], *, account_id: str) -> None:
-    """Drop lookup results before admitting membership changes or unknown history gaps."""
+    """Invalidate lookups and room evidence before admitting state changes or unknown history gaps."""
     records_by_room: dict[str | None, list[SyncRecord]] = {}
     for record in records:
         if (
             record.membership is not None
             or record.kind is RecordKind.LOSS
+            or record.kind is RecordKind.STATE
             or record.source.get("type") == "m.room.member"
+            # Timeline state can also carry privacy rules, including plugin-defined policies.
+            or "state_key" in record.source
         ):
             records_by_room.setdefault(record.room_id, []).append(record)
     if not records_by_room:

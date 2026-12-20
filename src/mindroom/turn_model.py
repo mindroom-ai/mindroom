@@ -116,7 +116,7 @@ def _requested_choice(
         ).active
         if room_override is not None:
             return room_override, "room"
-    if scope.planned is not None:
+    if scope.planned is not None and scope.planned in config.models:
         return scope.planned, "planned"
     room_model = resolve_room_scoped_value(config.room_models, scope.room_id, runtime_paths) if scope.room_id else None
     return (room_model, "room_config") if room_model else (authored, "agent")
