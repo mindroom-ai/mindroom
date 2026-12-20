@@ -21,6 +21,7 @@ from mindroom.budgets.run_budget import lookup_workflow_budget_binding
 from mindroom.config.approval import ApprovalRuleConfig
 from mindroom.delegation import continuation, execution, recovery
 from mindroom.delegation.background import delegation_child
+from mindroom.delegation.fork_policy import FORK_POLICY
 from mindroom.delegation.lifecycle import child_own_usage, note_child_run_id
 from mindroom.delegation.recovery import read_child_run
 from mindroom.delegation.state import child_card_id
@@ -33,7 +34,8 @@ from mindroom.script_runs.broker import ScriptRuntimeUnavailableError
 from mindroom.tool_jobs.instances import get_background_runtime
 from mindroom.workflow_runs import engine as engine_module
 from mindroom.workflow_runs.models import WorkflowNodeState, WorkflowRunState
-from tests.fakes.scripted_model import answer, calls, tool_call, usage
+from mindroom.workflow_runs.store import WorkflowRunStoreError
+from tests.fakes.scripted_model import Await, answer, calls, tool_call, usage
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.tool_job_helpers import (
     _JOB_CARD_PRINCIPAL,
@@ -388,6 +390,69 @@ async def test_fork_approval_cannot_resume_on_replaced_endpoint(gated: WorkflowS
         await gated.result("@3", "turn", turn)
     assert not model.requests
     assert not gated.counting_tool.lines
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("changed", "restart"),
+    [(False, False), (True, False), (True, True)],
+    ids=["same-policy", "reload", "restart"],
+)
+async def test_ordinary_approval_resume_cannot_attest_to_mixed_fork_history(
+    gated: WorkflowStack,
+    changed: bool,
+    restart: bool,
+) -> None:
+    """An ordinary approval still runs, but restoring the old config cannot make mixed history forkable."""
+    cards: _Cards = gated.cards  # type: ignore[attr-defined]
+    cards.node_key = "@1"
+    config = live = gated.context.config
+    gated.context = replace(gated.context, config_provider=lambda: live)
+    gated.child_script(calls(tool_call("append", "held", line="approved")))
+    source = {"name": "parent", "model": "default"}
+    turn = ask("@0", 1, "Investigate")
+    await gated.result("@0", "session", source)
+    await gated.submit("@1", "turn", turn)
+    await gated.until(lambda: cards.asked == ["held"] and _node(gated, "@1").waiting_on == "approval")
+    if restart:
+        await gated.restart(kill=True)
+        gated.context = replace(gated.context, config_provider=lambda: live)
+    durable_checked = False
+    if changed:
+        live = config.model_copy(deep=True)
+        live.models["default"].host = "https://replacement.example.test"
+
+        async def check_durable_evidence() -> None:
+            nonlocal durable_checked
+            child = delegation_child(gated.node_job("@1"))
+            stored = await read_child_run(child, live, gated.context.runtime_paths)
+            assert stored is not None
+            assert stored.metadata is not None
+            assert stored.metadata[FORK_POLICY] is None
+            durable_checked = True
+
+        gated.counting_tool.after_effect = check_durable_evidence
+
+    async def restore_original() -> None:
+        nonlocal live
+        assert (live is not config) == changed
+        live = config
+
+    gated.child_script([Await(restore_original), *answer("source finding")])
+    if restart:
+        await gated.continue_agents()
+        assert await gated.recover() == [gated.run_id]
+        assert (await gated.submit("@0", "session", source)).cached
+    await cards.decide("held")
+    assert await gated.result("@1", "turn", turn) == "source finding"
+    assert gated.counting_tool.lines == ["approved"]
+    assert durable_checked == changed
+    branch = fork("@0", 1, "branch")
+    if changed:
+        with pytest.raises(WorkflowRunStoreError, match="exact session history is unavailable"):
+            await gated.result("@2", "session", branch)
+    else:
+        await gated.result("@2", "session", branch)
 
 
 @pytest.mark.asyncio

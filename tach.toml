@@ -986,6 +986,7 @@ depends_on = [
     "mindroom.ai_run_metadata",
     "mindroom.ai_runtime",
     "mindroom.approval.resume",
+    "mindroom.config.models",
     "mindroom.delegation.execution",
     "mindroom.delegation.fork_policy",
     "mindroom.delegation.lifecycle",

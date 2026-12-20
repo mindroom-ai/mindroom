@@ -87,8 +87,13 @@ class ThreadModelTools(Toolkit):
         snapshot = context.config.agents.get(caller_name)
         caller = context.current_config.agents.get(caller_name) or snapshot
         allowed = caller.allowed_subagent_models if caller is not None else None
-        # Live reload can revoke access, not authorize a new destination for this reply.
-        if immediate and snapshot is not None and (original := snapshot.allowed_subagent_models) is not None:
+        # Only a pinned fork must exclude newly granted destinations for the current reply.
+        if (
+            immediate
+            and observation.child.workflow_fork_policy is not None
+            and snapshot is not None
+            and (original := snapshot.allowed_subagent_models) is not None
+        ):
             return frozenset(original) if allowed is None else frozenset(original).intersection(allowed)
         return None if allowed is None else frozenset(allowed)
 

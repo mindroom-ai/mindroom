@@ -92,6 +92,34 @@ async def test_fork_only_switches_to_a_pinned_model(stack: WorkflowStack, change
 
 
 @pytest.mark.asyncio
+async def test_ordinary_immediate_switch_can_use_a_newly_allowed_configured_model(stack: WorkflowStack) -> None:
+    """A live grant permits ordinary work, not replay certification under the old allowlist."""
+    switch = configure_model_switch(stack)
+    config = live = stack.context.config
+    caller = stack.context.agent_name
+    config.agents[caller].allowed_subagent_models = ["default"]
+    stack.context = replace(stack.context, config_provider=lambda: live)
+
+    async def widen() -> None:
+        nonlocal live
+        live = config.model_copy(deep=True)
+        live.agents[caller].allowed_subagent_models = ["default", "alternate"]
+
+    async def restore() -> None:
+        nonlocal live
+        live = config
+
+    alternate = ScriptedModel([[Await(restore), *answer("switched answer")]])
+    stack.models["alternate"] = alternate
+    stack.child_script([Await(widen), *calls(switch)], answer("did not switch"))
+    await stack.result("@0", "session", {"name": "parent", "model": "default"})
+    assert await stack.result("@1", "turn", ask("@0", 1, "Investigate")) == "switched answer"
+    assert alternate.requests
+    with pytest.raises(WorkflowRunStoreError, match="exact session history is unavailable"):
+        await stack.result("@2", "session", fork("@0", 1, "branch"))
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("widened", [True, False], ids=["widened", "narrowed"])
 async def test_branch_switch_respects_initial_and_live_allowlist(stack: WorkflowStack, widened: bool) -> None:
     """Only the current model receives inherited history after a mid-turn allowlist reload."""

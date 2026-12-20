@@ -28,10 +28,11 @@ from mindroom.ai_run_metadata import (
 )
 from mindroom.ai_runtime import EMPTY_RESPONSE_NOTICE, reply_ended_for_follow_up
 from mindroom.approval.resume import resume_from_session
+from mindroom.config.models import split_model_reference
 from mindroom.constants import CLAUDE_CODE_PARKED_TTL_SECONDS
 from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost
 from mindroom.delegation.execution import delegation_call_job, drive_delegation_stream
-from mindroom.delegation.fork_policy import validate_fork_policy
+from mindroom.delegation.fork_policy import FORK_POLICY, fork_policy, validate_fork_policy
 from mindroom.delegation.lifecycle import (
     child_terminal_answer,
     child_tool_runtime_context,
@@ -1321,6 +1322,14 @@ async def _prepare_agent_run_context(
     )
     if build.surface.mode == "minimal":
         metadata = dict(metadata or {}) | {"agent_mode": "minimal"}
+    if ctx.workflow_run_id is not None and (observation := running_child_run()) is not None:
+        child = observation.child
+        if child.workflow_fork_policy is None:
+            allowed = config.get_agent(child.caller_agent_name).allowed_subagent_models
+            requested = continuation.requested_model_name
+            # An ordinary immediate switch may use a live grant this attempt's snapshot did not authorize.
+            if allowed is None or requested is None or split_model_reference(requested)[0] in allowed:
+                metadata[FORK_POLICY] = fork_policy(child, config)
     metadata.pop(GOAL_START_INVOCATION_METADATA_KEY, None)
     if proposal and is_goal_start(build.spec.model_functions.get("start_goal")):
         metadata[GOAL_START_INVOCATION_METADATA_KEY] = ctx.goal_start_invocation

@@ -22,7 +22,7 @@ from mindroom.approval.tool_owners import required_approval_tool_names, validate
 from mindroom.delegation.audit import record_undelivered_child_steering
 from mindroom.delegation.background import DELEGATION_VETOED_KEY, child_snapshot, delegation_job, delegation_outcome
 from mindroom.delegation.cost import SubagentCost, receive_subagent_cost, subagent_cost_metadata
-from mindroom.delegation.fork_policy import validate_fork_policy
+from mindroom.delegation.fork_policy import FORK_POLICY, fork_policy, validate_fork_policy
 from mindroom.delegation.hooks import after_delegation, before_delegation
 from mindroom.delegation.job_approvals import request_child_approvals
 from mindroom.delegation.lifecycle import (
@@ -695,6 +695,26 @@ async def _continue_child(
     approval_calls: Sequence[ApprovalCall],
 ) -> RunRecord:
     """Apply child decisions and drive any further nested delegations under the config ``runner`` resumes with."""
+    if child.workflow_run_id is not None and child.workflow_fork_policy is None:
+        metadata = persisted.metadata or {}
+        if (saved := metadata.get(FORK_POLICY)) is not None and saved != fork_policy(child, runner.config):
+            # Invalidate the paused row before a tool receipt can outlive a crash during this resume.
+            changes = {FORK_POLICY: None}
+            store, session = runner.storage.store, runner.storage.session
+            assert store is not None
+            if not await run_session_storage_operation(
+                lambda: store,
+                lambda opened: opened.patch_run_metadata(
+                    session.session_id,
+                    persisted.run_id,
+                    changes,
+                    session=session,
+                ),
+                session_id=session.session_id,
+            ):
+                msg = "Cannot verify the paused workflow child before approval resume."
+                raise RuntimeError(msg)
+            persisted.metadata = metadata | changes
     resume = _ObservedChildResume(runner)
     events, driver_calls = resume_from_approval(persisted, approval_calls, resume, runner.runtime_paths)
     return await _drive_delegations(

@@ -157,10 +157,16 @@ def pin_turn_history(
             ordered = _with_predecessors(child, config, paths, completed, predecessors)
         except checkpoint_read_errors():
             return "null"
-        if ordered is None:
-            return "null"
     else:
         ordered = list(completed.values())
+    if ordered is None or (
+        child.workflow_fork_policy is None
+        and (
+            (policy := node.links.get(FORK_POLICY)) is None
+            or any((run.metadata or {}).get(FORK_POLICY) != policy for run in ordered)
+        )
+    ):
+        return "null"
     pins["runs"].extend((run.run_id, _message_digest(run)) for run in ordered)
     return json.dumps(pins, separators=(",", ":"))
 
