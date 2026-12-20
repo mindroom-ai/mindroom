@@ -7,16 +7,20 @@ import json
 from contextlib import suppress
 from dataclasses import replace
 from typing import TYPE_CHECKING
+from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import nio
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
+from nio.durable import RecordKind, SyncBatch, SyncRecord
 
 from mindroom.config.models import ModelConfig
 from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.event_journal.projection import ProjectedEvent
 from mindroom.hooks.registry import HookRegistry
+from mindroom.matrix.durable_ingestion import _consume_one_ingestion_batch
 from mindroom.plugin_api import (
     EVENT_MESSAGE_AFTER_RESPONSE,
     EVENT_TURN_AUTHORED,
@@ -75,6 +79,48 @@ async def _admit_source_redaction(store: PrincipalStore, *, room_id: str, sender
     assert await store.deleted_event_ids(room_id, (target,)) == {target}
 
 
+async def _observe_room_change(
+    client: nio.AsyncClient,
+    store: PrincipalStore,
+    room_id: str,
+    mutation: str,
+) -> None:
+    """Apply real durable sync records before letting the waiting provider body continue."""
+    if mutation == "room_lost":
+        del client.rooms[room_id]
+        return
+    if mutation == "room_replaced":
+        client.rooms[room_id] = nio.MatrixRoom(room_id, client.user_id)
+        return
+    if mutation == "other_room_invite":
+        room_id = "!unrelated:localhost"
+        client.rooms[room_id] = nio.MatrixRoom(room_id, client.user_id)
+    if mutation == "lost_sync":
+        record = SyncRecord(RecordKind.LOSS, room_id, {})
+    else:
+        policy = mutation == "privacy_state"
+        record = SyncRecord(
+            RecordKind.STATE,
+            room_id,
+            {
+                "type": "m.room.history_visibility" if policy else "m.room.member",
+                "state_key": "" if policy else "@new:localhost",
+                "sender": "@user:localhost",
+                "event_id": "$observed",
+                "origin_server_ts": 1001,
+                "content": {"history_visibility": "shared"} if policy else {"membership": "invite"},
+            },
+        )
+    stream = uuid4()
+    consumer = await store.load_or_create_ingestion_consumer(new_generation=uuid4())
+    await store.bind_ingestion_stream(generation=consumer.generation, stream_id=stream)
+    session = AsyncMock()
+    batch = SyncBatch(stream, 1, (record,))
+    session.next_batch.return_value = batch
+    await _consume_one_ingestion_batch(session, store, account_id=client.user_id)
+    session.ack.assert_awaited_once_with(batch)
+
+
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("enforce_turn_authorization")
 @pytest.mark.parametrize("api", ["chat_completions", "responses"])
@@ -92,11 +138,17 @@ async def _admit_source_redaction(store: PrincipalStore, *, room_id: str, sender
         pytest.param("headers", "requester", id="headers_requester"),
         pytest.param("headers_source", "consent", id="headers_source"),
         pytest.param("headers", "invite", id="headers_audience"),
+        pytest.param("headers_source", "observed_invite", id="observed_invite_during_final_source"),
+        pytest.param("headers_source", "other_room_invite", id="unrelated_invite_during_final_source"),
+        pytest.param("headers_source", "privacy_state", id="policy_during_final_source"),
+        pytest.param("headers_source", "lost_sync", id="sync_loss_during_final_source"),
+        pytest.param("headers_source", "room_lost", id="room_loss_during_final_source"),
+        pytest.param("headers_source", "room_replaced", id="room_replaced_during_final_source"),
         pytest.param("headers_source", "original_veto", id="headers_original_veto"),
         pytest.param("headers_source", "redact", id="redacted_while_waiting_for_relations"),
     ],
 )
-async def test_isolated_after_response_wire_is_stateless(  # noqa: C901, PLR0915 - one wire flow across dispatch stages
+async def test_isolated_after_response_wire_is_stateless(  # noqa: C901, PLR0912, PLR0915 - one wire flow across dispatch stages
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     api: Literal["chat_completions", "responses"],
@@ -140,7 +192,9 @@ async def test_isolated_after_response_wire_is_stateless(  # noqa: C901, PLR0915
             yield _source_edit()
 
     assert bot.client is not None
-    bot.client.room_get_event_relations = replacements
+    source_client = bot.client
+    source_client.rooms = {request.room_id: nio.MatrixRoom(request.room_id, source_client.user_id)}
+    source_client.room_get_event_relations = replacements
 
     stream_once = IsolatedHttpClient.stream_once
 
@@ -273,6 +327,18 @@ async def test_isolated_after_response_wire_is_stateless(  # noqa: C901, PLR0915
                         invited = True
                         assert still_consents()
                         assert await runner.locked.request_remains_authorized(request)
+                    elif mutation in {
+                        "observed_invite",
+                        "other_room_invite",
+                        "privacy_state",
+                        "lost_sync",
+                        "room_lost",
+                        "room_replaced",
+                    }:
+                        assert authorizations == 2
+                        await _observe_room_change(source_client, runner.deps.replies.store, request.room_id, mutation)
+                        assert still_consents()
+                        assert await runner.locked.request_remains_authorized(request)
                     elif mutation == "redact":
                         await _admit_source_redaction(
                             runner.deps.replies.store,
@@ -288,7 +354,7 @@ async def test_isolated_after_response_wire_is_stateless(  # noqa: C901, PLR0915
                         await wire_finished.wait()
 
     assert cancelled is (mutation == "cancel")
-    if mutation is not None:
+    if mutation not in (None, "other_room_invite"):
         assert received == b""
         assert wire_started.is_set() is expect_headers
         assert completions == []

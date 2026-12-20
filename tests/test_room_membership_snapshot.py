@@ -16,6 +16,7 @@ from mindroom.matrix.durable_ingestion import _consume_one_ingestion_batch
 from mindroom.matrix.member_display_names import room_member_display_names
 from mindroom.matrix.room_membership import (
     cached_joined_member_ids,
+    capture_room_dispatch_evidence,
     ensure_room_membership_synced,
     invalidate_membership_lookups,
     room_membership_is_complete,
@@ -152,9 +153,14 @@ async def _looked_up_room() -> tuple[nio.MatrixRoom, AsyncMock]:
 async def test_a_repeated_member_event_keeps_the_lookup() -> None:
     """Sliding sync resends a sender's unchanged member event with each message, which changes nothing."""
     room, client = await _looked_up_room()
+    client.user_id = ACCOUNT
+    client.rooms = {ROOM: room}
+    evidence = capture_room_dispatch_evidence(client, ROOM)
 
     invalidate_membership_lookups([_member_record(PEER, "join", "Peer")], account_id=ACCOUNT)
 
+    assert evidence is not None
+    assert evidence()
     assert room_membership_is_complete(room)
     assert await ensure_room_membership_synced(client, room, sender_id=PEER)
     assert client.joined_members.await_count == 1
@@ -197,6 +203,11 @@ async def test_a_member_event_with_a_new_display_name_drops_the_lookup() -> None
             id="leave-then-repeat",
         ),
         pytest.param([_member_record("@stranger:example.org", "join", "Stranger")], id="unknown-member"),
+        pytest.param([_member_record("@stranger:example.org", "knock", None)], id="knock"),
+        pytest.param(
+            [SyncRecord(RecordKind.TIMELINE, ROOM, {"type": "org.example.policy", "state_key": "", "content": {}})],
+            id="plugin-policy-state-in-timeline",
+        ),
         pytest.param(
             [_member_record(PEER, "join", "Peer"), SyncRecord(RecordKind.LOSS, ROOM, {})],
             id="repeat-and-gap",
@@ -213,10 +224,15 @@ async def test_a_member_event_with_a_new_display_name_drops_the_lookup() -> None
 )
 async def test_a_batch_that_is_not_only_repeats_drops_the_lookup(records: list[SyncRecord]) -> None:
     """One real change, or a record that cannot be read, anywhere in a batch drops the whole room's lookup."""
-    room, _client = await _looked_up_room()
+    room, client = await _looked_up_room()
+    client.user_id = ACCOUNT
+    client.rooms = {ROOM: room}
+    evidence = capture_room_dispatch_evidence(client, ROOM)
 
     invalidate_membership_lookups(records, account_id=ACCOUNT)
 
+    assert evidence is not None
+    assert not evidence()
     assert not room_membership_is_complete(room)
 
 

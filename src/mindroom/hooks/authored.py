@@ -20,6 +20,7 @@ from mindroom.hooks.execution import emit_authored_turn
 from mindroom.hooks.types import EVENT_TURN_AUTHORED
 from mindroom.matrix.agent_authored import carries_agent_authored_marker
 from mindroom.matrix.client_visible_messages import latest_visible_sources
+from mindroom.matrix.room_membership import capture_room_dispatch_evidence
 from mindroom.matrix.visible_body import strip_matrix_rich_reply_fallback
 from mindroom.matrix_identifiers import validate_matrix_user_id
 from mindroom.mid_turn import MidTurnMode
@@ -184,6 +185,13 @@ class _Access:
         started_at = datetime.now(UTC)
 
         async def prepare_dispatch() -> Callable[[], bool] | None:
+            # Capture before the plugin proof so ingestion during either awaited proof can veto the body.
+            client = runtime.client
+            if (
+                client is None
+                or (room_evidence := capture_room_dispatch_evidence(client, self.request.room_id)) is None
+            ):
+                return None
             still_authorized = await authorize()
             task = asyncio.current_task()
             if task is not None and task.cancelling():
@@ -206,7 +214,9 @@ class _Access:
                             route.model_name,
                             purpose="chat",
                         )
-                        and still_authorized()
+                        and still_authorized() is True
+                        and runtime.client is client
+                        and room_evidence()
                     )
 
             return validate
