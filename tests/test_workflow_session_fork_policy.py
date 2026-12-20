@@ -175,7 +175,7 @@ async def test_mixed_policy_source_correction_cannot_be_forked(stack: WorkflowSt
             await stack.result("@2", "session", fork("@0", 1, "branch"))
         live = config
         with pytest.raises(NodeFailed, match="Cannot fork"):
-            await stack.result("@2", "session", fork("@0", 1, "branch"))
+            await stack.result("@3", "session", fork("@0", 1, "branch"))
         assert len(model.requests) == 2
     else:
         await stack.result("@2", "session", fork("@0", 1, "branch"))
