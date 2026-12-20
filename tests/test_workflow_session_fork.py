@@ -571,11 +571,89 @@ async def test_cut_survives_restart_and_changed_branch_turn_with_corrections(sta
             )
     await stack.finish_attempt("rebuilt attempt")
     await stack.resume(stack.run_id, rerun=["n4"])
-    model = stack.child_script(answer("new first response"))
+    model = stack.child_script(answer("new first response"), answer("continued response"))
     for key, kind, args in prefix:
         assert (await stack.submit(key, kind, args)).cached
-    assert await stack.result("@3", "turn", branch_turn) == "new first response"
+    assert await stack.result("@3", "turn", ask("@2", 1, "Rewritten first question")) == "new first response"
     assert [m.content for m in model.requests[-1].messages if m.role == "assistant"] == ["invalid answer", "true"]
+    assert await stack.result("@4", "turn", ask("@2", 2, "Continue new first answer")) == "continued response"
+    assert [m.content for m in model.requests[-1].messages if m.role == "assistant"] == [
+        "invalid answer",
+        "true",
+        "new first response",
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("disruption", ["deleted-earlier-child", "pruned-owned-seed", "initially-empty"])
+async def test_rebuilt_fork_uses_the_owned_prefix_after_replaying_an_earlier_ask(
+    stack: WorkflowStack,
+    disruption: str,
+) -> None:
+    """A replayed ask proves the copied turn in the current seed, not the superseded child's rows."""
+    empty = disruption == "initially-empty"
+    prior = [] if empty else [("@1", "turn", ask("@0", 1, "Investigate"))]
+    inherited = [] if empty else [calls(tool_call("answer", "original-call")), answer("Done investigating")]
+    stack.child_script(*inherited, answer("invalid"), answer("true"), answer("old second answer"))
+    first_ask = ask("@2", 1, "First branch question") | {"schema": {"type": "boolean"}}
+    prefix = [
+        ("@0", "session", {"name": "root"}),
+        *prior,
+        ("@2", "session", fork("@0", int(not empty), "branch")),
+        ("@3", "turn", first_ask),
+    ]
+    for key, kind, args in prefix:
+        await stack.result(key, kind, args)
+    earlier = delegation_child(stack.node_job("@3"))
+    await stack.result("@4", "turn", ask("@2", 2, "Old second question"))
+
+    await stack.finish_attempt("first attempt")
+    await stack.resume(stack.run_id, source="def main(args): return 2")
+    stack.child_script(answer("rebuilt second answer"))
+    for key, kind, args in prefix:
+        assert (await stack.submit(key, kind, args)).cached
+    await stack.result("@4", "turn", ask("@2", 2, "Rebuilt second question"))
+    owned = delegation_child(stack.node_job("@4"))
+    assert owned.session_id != earlier.session_id
+
+    affected = owned if disruption == "pruned-owned-seed" else earlier
+    storage = open_child_storage(stack.context.config, stack.context.runtime_paths, child_execution_identity(affected))
+    session = storage.load_session(affected.session_id)
+    assert session is not None
+    if affected == owned:
+        tool = next(message for message in session.runs[0].messages if message.role == "tool")
+        assert update_pruned_tool_outputs(storage, session=session, add_ids=[tool.id])
+    else:
+        with storage.transaction(write=True, session_id=affected.session_id) as conn:
+            assert delete_runs_in_transaction(
+                conn,
+                storage.names,
+                [run.run_id for run in session.runs],
+                session_id=affected.session_id,
+            )
+
+    await stack.finish_attempt("rebuilt attempt")
+    await stack.resume(stack.run_id, source="def main(args): return 3")
+    model = stack.child_script(answer("new answer"))
+    for key, kind, args in prefix:
+        assert (await stack.submit(key, kind, args)).cached
+    nest = fork("@2", 1, "nested")
+    second_ask = ask("@2", 2, "New second question")
+    if disruption == "pruned-owned-seed":
+        with pytest.raises(WorkflowRunStoreError, match="exact session history is unavailable"):
+            await stack.result("@5", "session", nest)
+        with pytest.raises(NodeFailed, match="exact session history is unavailable"):
+            await stack.result("@4", "turn", second_ask)
+        assert not model.requests
+        return
+    if empty:
+        await stack.result("@5", "session", nest)
+        assert await stack.result("@6", "turn", ask("@5", 1, "Check first answer")) == "new answer"
+    else:
+        assert await stack.result("@4", "turn", second_ask) == "new answer"
+    assert [m.content for m in model.requests[-1].messages if m.role == "assistant" and m.content] == (
+        (["Done investigating"] if not empty else []) + ["invalid", "true"]
+    )
 
 
 @pytest.mark.asyncio

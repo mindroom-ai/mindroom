@@ -100,7 +100,6 @@ from mindroom.workflow_runs.replay import (
 from mindroom.workflow_runs.session_forks import (
     FORK_HISTORY,
     FORK_SEED,
-    FORK_SEED_OWNER,
     extend_fork_history,
     fork_cut,
     fork_seed_owner_links,
@@ -839,7 +838,7 @@ async def launch_child(  # noqa: C901, PLR0915 - one ordered dispatch and author
             **({"turn": turn, "made": made} if turn > 1 else {}),
             **{
                 key: node.links[key]
-                for key in (*_SKIP_LINKS, FORK_HISTORY, FORK_SEED, FORK_SEED_OWNER)
+                for key in (*_SKIP_LINKS, FORK_HISTORY, FORK_SEED)
                 if correction is not None and key in node.links
             },
         }

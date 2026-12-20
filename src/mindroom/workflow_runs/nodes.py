@@ -104,7 +104,7 @@ from mindroom.workflow_runs.replay import (
     wire_digest,
 )
 from mindroom.workflow_runs.saved import WORKFLOWS_DIR, validate_workflow_name
-from mindroom.workflow_runs.session_forks import fork_cut
+from mindroom.workflow_runs.session_forks import fork_cut, fork_seed
 from mindroom.workflow_runs.store import (
     SupersededAttemptError,
     WorkflowRunNotFoundError,
@@ -1391,7 +1391,13 @@ async def _prepare_turn(
                 and child.child_agent_name == run.agent_name
                 and not fits_ceiling(child.persona, SubagentPersona.from_dict(run.persona))
             )
-            if child is not None and (child.workflow_node_key, child.workflow_generation) in allowed and fits:
+            seed = fork_seed(turn_ctx.session)
+            if (
+                child is not None
+                and (child.workflow_node_key, child.workflow_generation) in allowed
+                and fits
+                and (seed is None or child.session_id == seed["session_id"])
+            ):
                 return child, ""
     if not completed or fork_cut(turn_ctx.session) is not None:
         return None, ""
