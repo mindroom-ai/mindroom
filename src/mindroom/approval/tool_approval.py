@@ -12,7 +12,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Any, Literal, cast
 from uuid import uuid4
 
-from mindroom.agent_cli.shell_contract import SHELL_FUNCTION
+from mindroom.agent_cli.shell_contract import SHELL_FUNCTION, WORKER_SHELL_FUNCTION
 from mindroom.approval import manager as approval_manager
 from mindroom.approval.auto_approve_windows import auto_approve_expires_at
 from mindroom.approval.manager import (
@@ -26,7 +26,7 @@ from mindroom.logging_config import get_logger
 from mindroom.mcp.config import normalize_mcp_tool_name_filter, resolved_mcp_tool_prefix
 from mindroom.mcp.toolkit import require_mcp_server_manager
 from mindroom.requester_identity import is_human_requester_id, resolve_human_requester_alias
-from mindroom.tool_approval_grants import grant_operation
+from mindroom.tool_approval_grants import grant_operation, requires_exact_worker_approval
 from mindroom.tool_system.approval_exemptions import tool_call_is_approval_exempt
 from mindroom.tool_system.context_scope import current_tool_call, get_tool_runtime_context
 from mindroom.tool_system.filters import tool_name_allowed
@@ -154,11 +154,10 @@ def _load_script_module(
 _APPROVED_EGRESS_RULE = ApprovalRuleConfig(match="request_network_access", action="require_approval")
 
 
-def _requires_default_workdir(tool_name: str, rule: ApprovalRuleConfig) -> bool:
+def _requires_default_workdir(rule: ApprovalRuleConfig) -> bool:
     """Treat command allowlists as scoped to the default cwd unless they name a workdir matcher."""
     return (
-        tool_name == SHELL_FUNCTION
-        and rule.action == "auto_approve"
+        rule.action == "auto_approve"
         and rule.arguments is not None
         and "args" in rule.arguments
         and "workdir" not in rule.arguments
@@ -184,7 +183,8 @@ def _candidate_rules(
             if arg_match == "no":
                 continue
             arguments_unconditional = arg_match == "full"
-            if _requires_default_workdir(tool_name, rule):
+            # Without a toolkit owner, keep the fallback reachable for either shell command name.
+            if tool_name in {SHELL_FUNCTION, WORKER_SHELL_FUNCTION} and _requires_default_workdir(rule):
                 if fixed_arguments.get("workdir") is not None:
                     continue
                 arguments_unconditional &= "workdir" in fixed_arguments
@@ -285,16 +285,19 @@ async def _matching_tool_approval_rule(
     *,
     agent_name: str,
     arguments: Mapping[str, Any],
+    toolkit_name: str | None,
     resolve_mcp_read_only: Callable[[], Awaitable[bool]] | None,
 ) -> ApprovalRuleConfig | None:
-    overrides_workdir = arguments.get("workdir") is not None
+    overrides_shell_workdir = arguments.get("workdir") is not None and (
+        tool_name == SHELL_FUNCTION or requires_exact_worker_approval(tool_name, toolkit_name)
+    )
     is_mcp_read_only = None
     rule = None
     for candidate in config.tool_approval.rules:
         if (
             not candidate.matches_tool(tool_name)
             or not candidate.matches_agent(agent_name)
-            or (overrides_workdir and _requires_default_workdir(tool_name, candidate))
+            or (overrides_shell_workdir and _requires_default_workdir(candidate))
             or not candidate.matches_arguments(arguments)
         ):
             continue
@@ -496,6 +499,7 @@ async def evaluate_tool_approval(
         arguments,
         agent_name,
         default_timeout=default_timeout,
+        toolkit_name=toolkit_name,
         resolve_mcp_read_only=partial(
             _is_mcp_read_only,
             config,
@@ -571,6 +575,7 @@ async def _evaluate_rules(
     agent_name: str,
     *,
     default_timeout: float,
+    toolkit_name: str | None = None,
     resolve_mcp_read_only: Callable[[], Awaitable[bool]] | None = None,
 ) -> tuple[bool, float]:
     """Return the decision of the rules that match ``tool_name`` itself for one call of it."""
@@ -582,6 +587,7 @@ async def _evaluate_rules(
         tool_name,
         agent_name=agent_name,
         arguments=arguments,
+        toolkit_name=toolkit_name,
         resolve_mcp_read_only=resolve_mcp_read_only,
     )
     if rule is None:
