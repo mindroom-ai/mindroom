@@ -61,9 +61,8 @@ from tests.tool_job_helpers import (
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
-    from concurrent.futures import Executor
     from pathlib import Path
-    from typing import Any
+    from typing import Any, Literal
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
@@ -412,11 +411,12 @@ async def test_managed_auxiliary_shell_quiescence(  # noqa: C901, PLR0915 - one 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("executor", "streamed"),
+    ("owner", "streamed"),
     [
-        pytest.param(None, False, id="inline"),
-        pytest.param(None, True, id="streamed"),
-        pytest.param(JOB_CALL_EXECUTOR, False, id="job"),
+        pytest.param("native", False, id="native"),
+        pytest.param("cli", False, id="inline"),
+        pytest.param("cli", True, id="streamed"),
+        pytest.param("job", False, id="job"),
     ],
 )
 @pytest.mark.parametrize("during_provisioning", [False, True], ids=["publishing", "provisioning"])
@@ -426,23 +426,31 @@ async def test_stop_retains_an_auxiliary_command_that_requested_output(  # noqa:
     reply: ToolRuntimeContext,
     monkeypatch: pytest.MonkeyPatch,
     during_provisioning: bool,
-    executor: Executor | None,
+    owner: Literal["native", "cli", "job"],
     streamed: bool,
 ) -> None:
     """The completion owner keeps the primary writer; an earlier Stop still fences runner dispatch."""
     backend = _FakeBackend()
     route_scratch(monkeypatch, backend)
-    started, release, published = (threading.Event() for _ in range(3))
+    started, release, published, stopping = (threading.Event() for _ in range(4))
     never_ran = Mock()
     posts: list[tuple[str, dict[str, object]]] = []
     result = {"ok": True, "result": "ran", "files": {"files": [{"path": "result", "data": "b3V0"}]}}
-    monkeypatch.setattr(httpx, "Client", _recording_client_class(captured_calls=posts, responder=lambda *_: result))
+
+    def respond(url: str, _payload: dict[str, object]) -> dict[str, object]:
+        if url.endswith("/cancel"):
+            stopping.set()
+        return result
+
+    monkeypatch.setattr(httpx, "Client", _recording_client_class(captured_calls=posts, responder=respond))
     if during_provisioning:
         backend.hold_starts = release
 
     def hold_publication(workspace: int, files: dict[str, bytes]) -> None:
         started.set()
         try:
+            expected_executor = "mindroom-job-call" if owner == "job" else "mindroom-worker-proxy"
+            assert threading.current_thread().name == expected_executor
             assert release.wait(JOB_TEST_TIMEOUT)
             publish_workspace_files(workspace, files)
         finally:
@@ -463,7 +471,14 @@ async def test_stop_retains_an_auxiliary_command_that_requested_output(  # noqa:
         context = ToolCallContext(run_id="run", session_id="session", user_id=reply.requester_id, reauthorize=Mock())
 
         async def owned_call() -> None:
-            async with owned_sync_tool_completion(executor):
+            completion = (
+                nullcontext()
+                if owner == "native"
+                else owned_sync_tool_completion(
+                    JOB_CALL_EXECUTOR if owner == "job" else None,
+                )
+            )
+            async with completion:
                 call_result = await run_tool_call(
                     function,
                     {"args": "printf out > result", "worker": "build", "outputs": ["result"]},
@@ -478,6 +493,10 @@ async def test_stop_retains_an_auxiliary_command_that_requested_output(  # noqa:
                 entered = backend.entered.acquire if during_provisioning else started.wait
                 assert await asyncio.to_thread(entered, timeout=5)
                 call.cancel()
+                if not during_provisioning:
+                    assert await asyncio.to_thread(stopping.wait, timeout=5), (
+                        "Stop must reach the runner before joining"
+                    )
                 assert not (await asyncio.wait({call}, timeout=0.25))[0], "owner released the blocking call"
                 assert stream is None or during_provisioning or stream.closed
             finally:

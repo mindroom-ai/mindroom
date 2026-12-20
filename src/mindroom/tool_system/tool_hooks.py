@@ -180,7 +180,6 @@ class SyncToolCompletionTracker:
     ``executor`` runs the entrypoint; ``None`` uses the event loop's default executor.
     An owner that supplies an executor also runs and retains the blocking call an async
     entrypoint offloads, such as a worker proxy request, so its capacity covers that thread.
-    An async offload can also opt into retention on its own executor when it publishes output.
     The owner makes it on its own event loop, the only one its leaves may start from.
     """
 
@@ -232,13 +231,21 @@ def track_sync_tool_completion(tracker: SyncToolCompletionTracker | None) -> Ite
 
 
 @asynccontextmanager
-async def owned_sync_tool_completion(executor: Executor | None = None) -> AsyncIterator[None]:
+async def owned_sync_tool_completion(
+    executor: Executor | None = None,
+    *,
+    reuse_existing: bool = False,
+) -> AsyncIterator[None]:
     """Keep every synchronous body one call starts in this block until it finishes, even when the call is cancelled.
 
     The owner's resources then never go away under a body still running. A body's own failure already reached the
     call as its result, so waiting for it never raises again. Owners that hand their resources to a retained cleanup
     when cancelled, such as the MCP gateway and the script broker, track the bodies themselves instead.
+    Reusing a surrounding owner preserves its executor and leaves settlement at its existing boundary.
     """
+    if reuse_existing and _SYNC_TOOL_COMPLETION_TRACKER.get() is not None:
+        yield
+        return
     tracker = SyncToolCompletionTracker(executor=executor)
     try:
         with track_sync_tool_completion(tracker):
@@ -521,17 +528,16 @@ async def run_async_entrypoint_blocking_call(
     *,
     executor: Executor,
     cancellation_boundary: Callable[[], asyncio.Future[None] | None] | None = None,
-    retain_completion: bool = False,
 ) -> _ToolHookResult:
     """Run one blocking call that an async entrypoint offloads to ``executor``.
 
-    A dedicated completion owner or an explicit request to retain the offload uses the synchronous handoff.
+    A completion owner with a dedicated executor uses the synchronous handoff.
     Other calls keep prompt cancellation and leave the thread to finish alone.
     """
     tracker = _SYNC_TOOL_COMPLETION_TRACKER.get()
-    if tracker is None or (tracker.executor is None and not retain_completion):
+    if tracker is None or tracker.executor is None:
         return await asyncio.get_running_loop().run_in_executor(executor, copy_context().run, call)
-    return await run_sync_tool_entrypoint(call, cancellation_boundary=cancellation_boundary, executor=executor)
+    return await run_sync_tool_entrypoint(call, cancellation_boundary=cancellation_boundary)
 
 
 def _answered_failure(result: _ToolHookResult) -> bool:

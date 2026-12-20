@@ -137,6 +137,8 @@ from mindroom.workers.runtime import idle_worker_cleanup_runs, lease_primary_wor
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterator
+    from concurrent.futures import Executor
+    from contextlib import AbstractAsyncContextManager
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
@@ -1480,19 +1482,25 @@ def _resolve_named_shell_dispatch(
     return stand_ins, named
 
 
-async def _run_sync_tool_call(call: Callable[[], object]) -> object:
+def _worker_output_completion() -> AbstractAsyncContextManager[None]:
+    """Ensure a completion owner even when a native call bypasses tool-job admission."""
+    from mindroom.tool_system.tool_hooks import owned_sync_tool_completion  # noqa: PLC0415 - keep the registry slim
+
+    return owned_sync_tool_completion(reuse_existing=True)
+
+
+async def _run_sync_tool_call(call: Callable[[], object], *, executor: Executor | None = None) -> object:
     """Run one call of a synchronous tool function exactly as its sync entrypoint would run, completion owners included."""
     # Deferred: the tool hook bridge loads OAuth and the job runtime, which the slim tool registry must not import.
     from mindroom.tool_system.tool_hooks import run_sync_tool_entrypoint  # noqa: PLC0415
 
-    return await run_sync_tool_entrypoint(call)
+    return await run_sync_tool_entrypoint(call, executor=executor)
 
 
 async def _run_in_worker_proxy_executor(
     call: Callable[[], object],
     *,
     cancellation_boundary: Callable[[], asyncio.Future[None] | None] | None = None,
-    retain_completion: bool = False,
 ) -> object:
     """Run one blocking worker proxy call outside asyncio's default executor."""
     # Deferred: the tool hook bridge loads OAuth and the job runtime, which the slim tool registry must not import.
@@ -1502,7 +1510,6 @@ async def _run_in_worker_proxy_executor(
         call,
         executor=WORKER_PROXY_CALL_EXECUTOR,
         cancellation_boundary=cancellation_boundary,
-        retain_completion=retain_completion,
     )
 
 
@@ -1622,41 +1629,41 @@ class WorkerStandIns:
                 and auxiliary_scratch_selected(self.runtime_paths)
             )
             cancellation = WorkerCallCancellation(separate_runner_completion=separate_runner_completion)
-            try:
-                call = functools.partial(
-                    _dispatch_proxy_sync,
-                    self,
-                    function_name,
-                    local,
-                    args,
-                    dict(kwargs),
-                    cancellation,
-                    required_placement,
-                )
-                if not local_is_async:
-                    return await _run_sync_tool_call(call)
-                return await _run_in_worker_proxy_executor(
-                    call,
-                    cancellation_boundary=cancellation.runner_completion_after_cancel
-                    if separate_runner_completion
-                    else None,
-                    retain_completion=publishes_outputs,
-                )
-            except NamedWorkerError:
-                report_tool_metadata(not_started=True)
-                note_call_refusal()
-                raise
-            except asyncio.CancelledError:
-                # The blocking request keeps running after this await is cancelled; stop it at the worker too.
-                if cancellation.cancel():
-                    note_call_cancelled_never_ran()
-                elif self.tool_name == "shell" and (stream := get_call_output_stream()) is not None:
-                    # Stop can come from the response instead of the reader; unblock the writer either way.
-                    stream.close()
-                    # The exit of a streamed command says its stop took effect, which its caller's cancel reports.
-                    with suppress(TimeoutError):
-                        await asyncio.wait_for(stream.ended.wait(), STOP_CONFIRMATION_SECONDS)
-                raise
+            async with _worker_output_completion() if publishes_outputs else nullcontext():
+                try:
+                    call = functools.partial(
+                        _dispatch_proxy_sync,
+                        self,
+                        function_name,
+                        local,
+                        args,
+                        dict(kwargs),
+                        cancellation,
+                        required_placement,
+                    )
+                    if publishes_outputs or not local_is_async:
+                        executor = WORKER_PROXY_CALL_EXECUTOR if publishes_outputs else None
+                        return await _run_sync_tool_call(call, executor=executor)
+                    return await _run_in_worker_proxy_executor(
+                        call,
+                        cancellation_boundary=cancellation.runner_completion_after_cancel
+                        if separate_runner_completion
+                        else None,
+                    )
+                except NamedWorkerError:
+                    report_tool_metadata(not_started=True)
+                    note_call_refusal()
+                    raise
+                except asyncio.CancelledError:
+                    # Fence dispatch and unblock a stream before joining the publisher on scope exit.
+                    if cancellation.cancel():
+                        note_call_cancelled_never_ran()
+                    elif self.tool_name == "shell" and (stream := get_call_output_stream()) is not None:
+                        stream.close()
+                        # The exit of a streamed command says its stop took effect, which its caller's cancel reports.
+                        with suppress(TimeoutError):
+                            await asyncio.wait_for(stream.ended.wait(), STOP_CONFIRMATION_SECONDS)
+                    raise
 
         return proxy_entrypoint
 
