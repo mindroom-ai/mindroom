@@ -22,6 +22,7 @@ from mindroom.llm.message_meta import UNSET
 from mindroom.llm.messages import media_items
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.llm.usage import MessageMetrics
+from mindroom.native_compaction import native_history_is_copyable
 from mindroom.session_storage.checkpoint import checkpoint_read_errors
 from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.session_storage.types import ConversationSession
@@ -234,7 +235,7 @@ def _can_copy(run: RunRecord, pruned: Mapping[str, int]) -> bool:
     return _paired_calls(run) and not any(
         msg.id in pruned
         or msg.meta.compaction_summary is not None
-        or msg.meta.native_compaction is not UNSET
+        or not native_history_is_copyable(msg)
         or any(media.content is None for _, media in media_items(msg))
         for msg in run.messages
     )
@@ -324,7 +325,14 @@ async def _seed_history(
                     message,
                     from_history=False,
                     metrics=MessageMetrics(),
-                    meta=replace(message.meta, aggregate_usage=False, request_identity=None, cache_routing=None),
+                    meta=replace(
+                        message.meta,
+                        aggregate_usage=False,
+                        request_identity=None,
+                        cache_routing=None,
+                        # The new runs do not inherit the source's native replay basis.
+                        native_compaction=UNSET,
+                    ),
                 )
                 for message in record.messages
             ]

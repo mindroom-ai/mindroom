@@ -4548,6 +4548,7 @@ depends_on = [
     "mindroom.delegation.storage",
     "mindroom.history.types",
     "mindroom.llm",
+    "mindroom.native_compaction",
     "mindroom.session_storage.checkpoint",
     "mindroom.session_storage.lanes",
     "mindroom.session_storage.types",
@@ -5951,6 +5952,7 @@ visibility = [
     "mindroom.history.summarizer",
     "mindroom.providers.openai",
     "mindroom.token_counting.requests",
+    "mindroom.workflow_runs.session_forks",
 ]
 
 [[modules]]

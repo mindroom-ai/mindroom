@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import pytest
@@ -12,6 +13,15 @@ from mindroom.delegation.background import delegation_child
 from mindroom.delegation.state import child_execution_identity
 from mindroom.delegation.storage import open_child_storage
 from mindroom.history.storage import update_pruned_tool_outputs
+from mindroom.llm.message_meta import UNSET, InvalidStamp
+from mindroom.llm.provider import NativeCompactionReplay, TurnCompleted
+from mindroom.native_compaction import (
+    AFTER_CHECKPOINT_KEY,
+    after_checkpoint_state,
+    native_checkpoint_state,
+    native_compaction_route,
+    replay_basis,
+)
 from mindroom.session_storage.store import delete_runs_in_transaction
 from mindroom.workflow_runs.store import WorkflowRunStoreError
 from tests.fakes.scripted_model import Await, answer, calls, tool_call, usage
@@ -25,6 +35,7 @@ if TYPE_CHECKING:
     from pathlib import Path
     from typing import Any
 
+    from mindroom.llm.message_meta import Unset
     from mindroom.llm.provider import ModelRequest
     from mindroom.workflow_runs.models import WorkflowNode
     from tests.workflow_helpers import WorkflowStack
@@ -147,6 +158,93 @@ def _users(request: ModelRequest) -> list[str]:
     return [
         str(message.content) for message in request.messages if message.role == "user" and not message.is_turn_context
     ]
+
+
+def _native_stamp(
+    provenance: str,
+    native: NativeCompactionReplay,
+    checkpoint: dict[str, Any],
+) -> dict[str, Any] | InvalidStamp | Unset | None:
+    if provenance == "after":
+        return UNSET
+    if provenance == "disabled":
+        return native_checkpoint_state([], None)
+    if provenance == "invalid-stamp":
+        return InvalidStamp("unexpected")
+    state = native_checkpoint_state(
+        [checkpoint] if provenance == "checkpoint" else [],
+        native,
+        checkpoint_prefix=provenance == "dependent",
+    )
+    assert state is not None
+    match provenance:
+        case "missing-prefix":
+            del state["checkpoint_prefix"]
+        case "empty-items":
+            state["items"] = []
+        case "ambiguous-basis":
+            state["basis"] = ""
+        case "invalid-threshold":
+            state["threshold"] = True
+    return state
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "provenance",
+    [
+        "route-only",
+        "disabled",
+        "checkpoint",
+        "dependent",
+        "after",
+        "missing-prefix",
+        "invalid-stamp",
+        "empty-items",
+        "ambiguous-basis",
+        "invalid-threshold",
+    ],
+)
+async def test_fork_validates_native_compaction_provenance(stack: WorkflowStack, provenance: str) -> None:
+    """A Responses tool turn without a checkpoint can be replayed, but native continuation state cannot."""
+    sentinel = "invented-indigo-0462"
+    stack.counting_tool.answers.append(sentinel)
+    call = tool_call("answer", "original-call")
+    route = native_compaction_route(
+        provider="OpenAI Responses",
+        model_id="gpt-6-luna",
+        endpoint="https://api.openai.com/v1",
+        history_generation="",
+    )
+    basis = replay_basis(None, [])
+    native = NativeCompactionReplay(route=route, threshold=50_000, basis=basis)
+    checkpoint = {"type": "compaction", "id": "cmp_test", "encrypted_content": "synthetic"}
+    state = _native_stamp(provenance, native, checkpoint)
+    steps = [calls(call), answer("Done investigating")]
+    for step in steps:
+        completed_step = step[-1]
+        assert isinstance(completed_step, TurnCompleted)
+        message = completed_step.message
+        message.meta = replace(message.meta, native_compaction=state)
+        if provenance == "after" and step is steps[-1]:
+            message.provider_data = {AFTER_CHECKPOINT_KEY: after_checkpoint_state(route, basis, [checkpoint])}
+    model = stack.child_script(*steps, answer("Branch finding"))
+    await stack.result("@0", "session", {"name": "root"})
+    assert await stack.result("@1", "turn", ask("@0", 1, "Investigate")) == "Done investigating"
+    if provenance not in {"route-only", "disabled"}:
+        with pytest.raises(WorkflowRunStoreError, match="exact session history is unavailable"):
+            await stack.result("@2", "session", fork("@0", 1, "branch"))
+        assert len(model.requests) == 2
+    else:
+        await stack.result("@2", "session", fork("@0", 1, "branch"))
+        await stack.result("@3", "turn", ask("@2", 1, "Branch question"))
+        _assert_history(model.requests[-1], call, sentinel, "Branch question")
+        assert all(
+            m.meta.native_compaction is UNSET and AFTER_CHECKPOINT_KEY not in (m.provider_data or {})
+            for m in model.requests[-1].messages
+            if m.role == "assistant"
+        )
+    assert stack.counting_tool.calls == 1
 
 
 @pytest.mark.asyncio
