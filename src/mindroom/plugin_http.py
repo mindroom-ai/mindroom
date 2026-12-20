@@ -84,6 +84,7 @@ from mindroom.matrix_content_keys import (
     is_member_notification,
 )
 from mindroom.matrix_filtered_state import AUTHORIZATION_STATE_TYPES, read_filtered_room_state, room_state_complete
+from mindroom.matrix_identifiers import storable_matrix_id
 from mindroom.oauth.credential_lifecycle import resolve_oauth_credential_context
 from mindroom.oauth.providers import OAuthProviderError
 from mindroom.oauth.service import current_oauth_access_token, oauth_provider_service_account_configured
@@ -148,6 +149,7 @@ __all__ = [
     "TerminalError",
     "WorkerRelay",
     "WorkerTerminals",
+    "acknowledged_authored_reply",
     "client_origins",
     "client_rooms",
     "client_stream",
@@ -459,6 +461,69 @@ async def verified_message_room_state(
         and bot.config is config
         and bot.runtime_paths is paths
         and room_evidence()
+        else None
+    )
+
+
+async def acknowledged_authored_reply(
+    request: Request,
+    room_id: str,
+    *,
+    sender_id: str,
+    source_event_id: str,
+    source_timestamp_ms: int,
+    span_id: str,
+    thread_id: str | None,
+    expected_body: str | None = None,
+) -> tuple[str, str] | None:
+    """Find the original and final event IDs of one acknowledged authored span, without replaying hooks.
+
+    This is a durable coordinate lookup, not live verification of the message, body or audience.
+    """
+    user = await require_client_user(request)
+    if (
+        not is_valid_history_timestamp(source_timestamp_ms)
+        or storable_matrix_id(source_event_id) is None
+        or storable_matrix_id(span_id) is None
+    ):
+        return None
+    state = ensure_app_state(request.app)
+    runtime, bots = state.embedded, state.room_bots
+    bot = joined_bot(bots, room_id, sender_id) if bots is not None else None
+    if runtime is None or bot is None or (client := bot.client) is None:
+        return None
+    config, paths = bot.config, bot.runtime_paths
+    observed = capture_room_dispatch_evidence(client, room_id, source_event_id=source_event_id)
+    if observed is None or not is_human_room_trigger_actor(user.user_id, config, paths, room_id=room_id):
+        return None
+    principal = bot.journal_principal()
+    read = partial(
+        principal.acknowledged_authored_reply,
+        room_id=room_id,
+        author_id=user.user_id,
+        source_event_id=source_event_id,
+        source_timestamp_ms=source_timestamp_ms,
+        span_id=span_id,
+        thread_id=thread_id,
+        expected_body=expected_body,
+    )
+    result = None
+    with suppress(HTTPException):
+        result = await bounded_room_read(room_id, read, "Authored reply delivery could not be verified.")
+    if authenticated_client_user_id(request) != user.user_id:
+        return None
+    current = ensure_app_state(request.app)
+    return (
+        result
+        if result is not None
+        and current.embedded is runtime
+        and (current_bots := current.room_bots) is not None
+        and joined_bot(current_bots, room_id, sender_id) is bot
+        and bot.client is client
+        and bot.config is config
+        and bot.runtime_paths is paths
+        and bot.journal_principal() is principal
+        and observed()
         else None
     )
 

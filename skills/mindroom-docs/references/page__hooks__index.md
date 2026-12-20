@@ -385,6 +385,8 @@ Custom events default to 1000 ms.
 `mindroom.plugin_api.AuthoredTurnContext` is a hook context with `turn: AuthoredTurn`.
 An authored hook has signature `async def handle(ctx: AuthoredTurnContext) -> AuthoredReply | None`, with `AuthoredReply(text: str)` selecting the public answer.
 `AuthoredTurn` exposes `turn_id: str`, `author_id: str`, `source_event_id: str`, `server_timestamp_ms: int`, `revision: tuple[int, str]`, `text: str`, `agent_name: str`, `agent_user_id: str`, `model_name: str`, `room_id: str`, and `thread_id: str | None`.
+`AuthoredTurn.span_id: str | None` identifies the actual reply span and is populated on a live offer.
+It is not the turn ID or an outbox delivery ID.
 The revision of an original event is `(0, source_event_id)` and the IDs on the turn describe the exact author and responder, not the steward.
 `AuthoredTurn.mention_user_ids: tuple[str, ...] | None` exposes the exact, unique user IDs in the original event's structured Matrix `m.mentions.user_ids`, in source order.
 It is `None` for absent, empty, malformed, or room-wide mentions, and Core never infers these IDs from display names, text, or requester aliases.
@@ -415,11 +417,12 @@ This is not an atomic snapshot of Matrix and plugin state: a change that has not
 Reported usage for refused completions still counts toward the requester's budget.
 `AfterResponseContext.authored_turn: AuthoredTurn | None` identifies the same turn after verified delivery.
 Use the [reply revision ID](#message-objects) to bind a result to the completed answer without treating a later edit of the same Matrix reply as that answer.
-For an answer split across Matrix events, the revision identifies and proves only its primary event, not any continuation.
+An answer split across multiple Matrix events has no single revision ID for its full text.
 The same capability can be used in the after-response callback without changing the delivered answer or creating a conversation session.
 An ordinary response does not carry the authored turn if its selected model or configuration snapshot changed before generation.
 Each call makes at most one provider request and uses the normal chat policy and budgeted model selection, retaining only usage metadata attributed to the requester.
 Callbacks use the normal hook timeout and can be cancelled by the host, so plugins must not rely on a completion callback after a failure, Stop, reload, approval pause, or recovery.
+If an owed final delivery is acknowledged later, an [authenticated coordinate lookup](https://docs.mindroom.chat/plugins/#finding-an-acknowledged-authored-reply) can resolve the saved span without replaying hooks.
 The offer does not cover batched sources, nonstandard text content, activity predating the responder's runtime, or input more than fifteen minutes old.
 A forward represented only as pasted text is indistinguishable from other text authored by the sending account.
 Adaptive turns that still need to decide whether to participate proceed normally without an authored offer, as do teams, contacts, workflows, and turns eligible for model-assisted cold-cache routing.

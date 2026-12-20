@@ -3169,6 +3169,7 @@ class ResponseRunner:
                 ),
                 budget=replace(self._turn_budget(request), log_fallback=False),
                 participation=participation,
+                span_id=handle.span_id,
             )
             if admission is not None and admission.reply is not None:
                 return _AuthoredFixed(request, FixedReply(admission.reply.text), admission.turn)

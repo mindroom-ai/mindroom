@@ -15737,6 +15737,7 @@ depends_on = [
     "mindroom.matrix_content_keys",
     "mindroom.reactive_triggers.matching",
     "mindroom.matrix_filtered_state",
+    "mindroom.matrix_identifiers",
 ]
 
 [[interfaces]]
@@ -15752,6 +15753,7 @@ expose = [
     "TerminalError",
     "WorkerRelay",
     "WorkerTerminals",
+    "acknowledged_authored_reply",
     "client_origins",
     "client_rooms",
     "client_stream",

@@ -21956,7 +21956,7 @@ It does not parse `SKILL.md` contents or evaluate skill eligibility, and it does
 A change that only adds to the API bumps the minor version, so a plugin written for an earlier minor of the same major keeps working.
 Plugin API 1.72 adds `turn:authored`, an isolated completion capability, `AfterResponseContext.authored_turn` for a verified live turn whose reply reached Matrix, and `ResponseResult.response_event_revision_id` to identify the answer revision when one Matrix event proves the write.
 See the [authored-turn contract](https://docs.mindroom.chat/hooks/#authored-turns) for signatures, the required revocable authorizer, and supported routes.
-It also adds [`verified_message_room_state`](#verifying-a-message-and-reading-room-state) for authenticated plugin routes.
+It also adds [`verified_message_room_state`](#verifying-a-message-and-reading-room-state) and [`acknowledged_authored_reply`](#finding-an-acknowledged-authored-reply) for authenticated plugin routes.
 Plugin API 1.71 adds optional `ProviderCall.codex_usage_scope`, an opaque key for retained personal Codex usage attribution.
 It does not contain requester IDs, connection names, or credentials.
 Plugins that create provider attempts can leave it unset.
@@ -23133,6 +23133,19 @@ const revisionProof = createHash("sha256").update(fields.join("\0"), "utf8").dig
 ```
 
 This does not return message content, authorize the plugin's action, or make a later write conditional on the message and state staying unchanged.
+Plugins using this helper declare `"mindroom_plugin_api": "1.72"`.
+
+### Finding an acknowledged authored reply
+
+An owed final reply can reach Matrix after the live `message:after_response` callback has been skipped.
+Save `AuthoredTurn.span_id` from the live authored offer and pass it to `await acknowledged_authored_reply(request, room_id, sender_id=sender_id, source_event_id=source_event_id, source_timestamp_ms=source_timestamp_ms, span_id=span_id, thread_id=thread_id, expected_body=expected_body)` from `mindroom.plugin_http` in an authenticated plugin route.
+Use the original turn's responder, source event, server timestamp, and thread, not a turn ID in place of the span ID.
+The caller must authenticate as the source author, and the exact responder must still be joined in the same room membership.
+The lookup returns `(event_id, revision_event_id)` for the latest completed reply to that exact source when its non-placeholder final write is acknowledged as one Matrix event.
+`expected_body` is optional and, if given, must exactly match the wording in that frozen final write.
+It returns `None` when the proof is unavailable, including a pending or split delivery or when the human event is only a steward discovery source.
+Recovery does not replay any live hook, and this lookup neither sends a message nor returns any content or journal records.
+Use [`verified_message_room_state`](#verifying-a-message-and-reading-room-state) independently to verify the live revision, source, history access, and room state before releasing any content.
 Plugins using this helper declare `"mindroom_plugin_api": "1.72"`.
 
 ### Posting to a room
@@ -25046,6 +25059,8 @@ Custom events default to 1000 ms.
 `mindroom.plugin_api.AuthoredTurnContext` is a hook context with `turn: AuthoredTurn`.
 An authored hook has signature `async def handle(ctx: AuthoredTurnContext) -> AuthoredReply | None`, with `AuthoredReply(text: str)` selecting the public answer.
 `AuthoredTurn` exposes `turn_id: str`, `author_id: str`, `source_event_id: str`, `server_timestamp_ms: int`, `revision: tuple[int, str]`, `text: str`, `agent_name: str`, `agent_user_id: str`, `model_name: str`, `room_id: str`, and `thread_id: str | None`.
+`AuthoredTurn.span_id: str | None` identifies the actual reply span and is populated on a live offer.
+It is not the turn ID or an outbox delivery ID.
 The revision of an original event is `(0, source_event_id)` and the IDs on the turn describe the exact author and responder, not the steward.
 `AuthoredTurn.mention_user_ids: tuple[str, ...] | None` exposes the exact, unique user IDs in the original event's structured Matrix `m.mentions.user_ids`, in source order.
 It is `None` for absent, empty, malformed, or room-wide mentions, and Core never infers these IDs from display names, text, or requester aliases.
@@ -25076,11 +25091,12 @@ This is not an atomic snapshot of Matrix and plugin state: a change that has not
 Reported usage for refused completions still counts toward the requester's budget.
 `AfterResponseContext.authored_turn: AuthoredTurn | None` identifies the same turn after verified delivery.
 Use the [reply revision ID](#message-objects) to bind a result to the completed answer without treating a later edit of the same Matrix reply as that answer.
-For an answer split across Matrix events, the revision identifies and proves only its primary event, not any continuation.
+An answer split across multiple Matrix events has no single revision ID for its full text.
 The same capability can be used in the after-response callback without changing the delivered answer or creating a conversation session.
 An ordinary response does not carry the authored turn if its selected model or configuration snapshot changed before generation.
 Each call makes at most one provider request and uses the normal chat policy and budgeted model selection, retaining only usage metadata attributed to the requester.
 Callbacks use the normal hook timeout and can be cancelled by the host, so plugins must not rely on a completion callback after a failure, Stop, reload, approval pause, or recovery.
+If an owed final delivery is acknowledged later, an [authenticated coordinate lookup](https://docs.mindroom.chat/plugins/#finding-an-acknowledged-authored-reply) can resolve the saved span without replaying hooks.
 The offer does not cover batched sources, nonstandard text content, activity predating the responder's runtime, or input more than fifteen minutes old.
 A forward represented only as pasted text is indistinguishable from other text authored by the sending account.
 Adaptive turns that still need to decide whether to participate proceed normally without an authored offer, as do teams, contacts, workflows, and turns eligible for model-assisted cold-cache routing.

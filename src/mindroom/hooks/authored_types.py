@@ -44,6 +44,7 @@ class AuthoredTurn:
     room_id: str
     thread_id: str | None
     mention_user_ids: tuple[str, ...] | None = None
+    span_id: str | None = None
     _check: Callable[[], Awaitable[bool]] = field(repr=False, compare=False)
     _authority: Callable[[], bool] = field(repr=False, compare=False)
     _route: Callable[[], IsolatedModelRoute | None] = field(repr=False, compare=False)

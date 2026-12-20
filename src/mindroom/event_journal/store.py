@@ -9,19 +9,25 @@ from __future__ import annotations
 
 import json
 import time
+from collections.abc import Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING
 from uuid import UUID
 
+from mindroom import reply_lifecycle as rl
+
 from . import (
     approval_continuations,
     approval_signals,
     interactive_questions,
     journal,
+    outbox,
     reads,
     replies,
+    reply_messages,
+    reply_spans,
     room_claims,
     tool_jobs,
     turn_rows,
@@ -29,7 +35,9 @@ from . import (
 from .approval_signals import ApprovalSignals
 from .goals import GoalStore
 from .identity import agent_of_principal
+from .membership_state import current_active_membership_epoch
 from .models import (
+    EventKind,
     IngestionConsumer,
     IngestionConsumerBindingError,
 )
@@ -95,6 +103,76 @@ def _deleted_events(
     return turn_rows.deleted_events(transaction, agent_of_principal(principal_id), room_id, event_ids)
 
 
+def _acknowledged_authored_reply(
+    transaction: Transaction,
+    principal_id: str,
+    *,
+    room_id: str,
+    author_id: str,
+    source_event_id: str,
+    source_timestamp_ms: int,
+    span_id: str,
+    thread_id: str | None,
+    expected_body: str | None,
+) -> tuple[str, str] | None:
+    span = reply_spans.load(transaction, principal_id, span_id)
+    if (
+        span is None
+        or span.kind is not rl.SpanKind.TURN
+        or span.outcome is not rl.SpanOutcome.COMPLETED
+        # Discovery alone cannot prove that the steward selected this exact human source.
+        or span.sources.logical_source_event_ids != (source_event_id,)
+        or span.sources.pending_event_ids != (source_event_id,)
+    ):
+        return None
+    source = journal.load(transaction, principal_id, source_event_id)
+    if (
+        source is None
+        or source.kind is not EventKind.MESSAGE
+        or source.sender != author_id
+        or source.room_id != room_id
+        or source.origin_server_ts != source_timestamp_ms
+    ):
+        return None
+    reply = reply_messages.for_sources(transaction, principal_id, (source_event_id,))
+    if (
+        reply is None
+        or reply.reply_id != span.reply_id
+        or reply.last_span_id != span.span_id
+        or reply.state is not rl.ReplyState.COMPLETED
+        or reply.placeholder_only
+        or reply.room_id != room_id
+        or reply.thread_id != thread_id
+        or reply.event_id is None
+        or reply.membership_epoch != current_active_membership_epoch(transaction, principal_id, room_id)
+    ):
+        return None
+    delivery = outbox.load(transaction, principal_id, delivery_id=span.delivery_id, stage=rl.WriteStage.FINAL)
+    if (
+        delivery is None
+        or delivery.reply_id != reply.reply_id
+        or delivery.span_id != span.span_id
+        or delivery.membership_epoch != reply.membership_epoch
+        or delivery.room_id != room_id
+        or delivery.thread_id != thread_id
+        or delivery.event_type != "m.room.message"
+        or delivery.reply_row is None
+        or delivery.reply_row.placeholder_only
+        or reply.confirmed_seq != reply.reply_sequence
+        or delivery.reply_sequence != reply.reply_sequence
+        or not span.base_sequence < reply.reply_sequence
+        or (revision := delivery.single_event_revision_id) is None
+        or (delivery.edits_event_id or revision) != reply.event_id
+    ):
+        return None
+    if expected_body is not None:
+        assert delivery.payload is not None
+        content = delivery.payload.get("m.new_content") if delivery.edits_event_id is not None else delivery.payload
+        if not isinstance(content, Mapping) or content.get("body") != expected_body:
+            return None
+    return reply.event_id, revision
+
+
 @dataclass(frozen=True, slots=True)
 class PrincipalStore(
     DispatchView,
@@ -116,6 +194,29 @@ class PrincipalStore(
     def goals(self) -> GoalStore:
         """The conversation slot is shared across all responders."""
         return GoalStore(self._backend)
+
+    async def acknowledged_authored_reply(
+        self,
+        *,
+        room_id: str,
+        author_id: str,
+        source_event_id: str,
+        source_timestamp_ms: int,
+        span_id: str,
+        thread_id: str | None,
+        expected_body: str | None,
+    ) -> tuple[str, str] | None:
+        """Read only the acknowledged coordinates of one exact human source's latest reply in one snapshot."""
+        return await self._read(
+            _acknowledged_authored_reply,
+            room_id=room_id,
+            author_id=author_id,
+            source_event_id=source_event_id,
+            source_timestamp_ms=source_timestamp_ms,
+            span_id=span_id,
+            thread_id=thread_id,
+            expected_body=expected_body,
+        )
 
     async def load_or_create_ingestion_consumer(self, *, new_generation: UUID) -> IngestionConsumer:  # noqa: D102
         return await self._write(_consumer, new_generation, None)

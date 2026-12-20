@@ -226,7 +226,7 @@ It does not parse `SKILL.md` contents or evaluate skill eligibility, and it does
 A change that only adds to the API bumps the minor version, so a plugin written for an earlier minor of the same major keeps working.
 Plugin API 1.72 adds `turn:authored`, an isolated completion capability, `AfterResponseContext.authored_turn` for a verified live turn whose reply reached Matrix, and `ResponseResult.response_event_revision_id` to identify the answer revision when one Matrix event proves the write.
 See the [authored-turn contract](hooks.md#authored-turns) for signatures, the required revocable authorizer, and supported routes.
-It also adds [`verified_message_room_state`](#verifying-a-message-and-reading-room-state) for authenticated plugin routes.
+It also adds [`verified_message_room_state`](#verifying-a-message-and-reading-room-state) and [`acknowledged_authored_reply`](#finding-an-acknowledged-authored-reply) for authenticated plugin routes.
 Plugin API 1.71 adds optional `ProviderCall.codex_usage_scope`, an opaque key for retained personal Codex usage attribution.
 It does not contain requester IDs, connection names, or credentials.
 Plugins that create provider attempts can leave it unset.
@@ -1403,6 +1403,19 @@ const revisionProof = createHash("sha256").update(fields.join("\0"), "utf8").dig
 ```
 
 This does not return message content, authorize the plugin's action, or make a later write conditional on the message and state staying unchanged.
+Plugins using this helper declare `"mindroom_plugin_api": "1.72"`.
+
+### Finding an acknowledged authored reply
+
+An owed final reply can reach Matrix after the live `message:after_response` callback has been skipped.
+Save `AuthoredTurn.span_id` from the live authored offer and pass it to `await acknowledged_authored_reply(request, room_id, sender_id=sender_id, source_event_id=source_event_id, source_timestamp_ms=source_timestamp_ms, span_id=span_id, thread_id=thread_id, expected_body=expected_body)` from `mindroom.plugin_http` in an authenticated plugin route.
+Use the original turn's responder, source event, server timestamp, and thread, not a turn ID in place of the span ID.
+The caller must authenticate as the source author, and the exact responder must still be joined in the same room membership.
+The lookup returns `(event_id, revision_event_id)` for the latest completed reply to that exact source when its non-placeholder final write is acknowledged as one Matrix event.
+`expected_body` is optional and, if given, must exactly match the wording in that frozen final write.
+It returns `None` when the proof is unavailable, including a pending or split delivery or when the human event is only a steward discovery source.
+Recovery does not replay any live hook, and this lookup neither sends a message nor returns any content or journal records.
+Use [`verified_message_room_state`](#verifying-a-message-and-reading-room-state) independently to verify the live revision, source, history access, and room state before releasing any content.
 Plugins using this helper declare `"mindroom_plugin_api": "1.72"`.
 
 ### Posting to a room

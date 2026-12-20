@@ -367,6 +367,7 @@ async def offer_authored_turn(
     model_scope: ModelScope,
     budget: TurnBudget,
     participation: ParticipationGate | None,
+    span_id: str,
 ) -> AuthoredAdmission | None:
     """Prove one fresh source and invoke only the hooks that can run for this admitted agent."""
     hooks = locked.deps.tool_runtime.hook_context
@@ -440,6 +441,7 @@ async def offer_authored_turn(
     access = _Access(request, hooks, runtime, model_scope, budget, model_name, current, authority)
     turn = AuthoredTurn(
         turn_id=request.turn_id,
+        span_id=span_id,
         author_id=author,
         source_event_id=event_id,
         server_timestamp_ms=source.timestamp,

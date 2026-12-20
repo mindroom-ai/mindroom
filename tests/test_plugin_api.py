@@ -292,7 +292,7 @@ _SIGNATURES = {
     "AuthoredReply": "(text)",
     "AuthoredTurn": (
         "(*, turn_id, author_id, source_event_id, server_timestamp_ms, revision, text, agent_name, agent_user_id, "
-        "model_name, room_id, thread_id, mention_user_ids)"
+        "model_name, room_id, thread_id, mention_user_ids, span_id)"
     ),
     "AuthoredTurnContext": f"({_HOOK}, turn, *, {_HOOK_HELPERS})",
     "IsolatedModelRoute": "(*, model_name, provider, model_id, api, endpoint)",
@@ -899,6 +899,7 @@ _HTTP_EXPORTS = [
     "TerminalError",
     "WorkerRelay",
     "WorkerTerminals",
+    "acknowledged_authored_reply",
     "client_origins",
     "client_rooms",
     "client_stream",
@@ -934,6 +935,9 @@ _ELSEWHERE_SIGNATURES = {
     "mindroom.plugin_http.RoomModes": "(thread, reply, reply_in_effect)",
     "mindroom.plugin_http.RoomPower": "(power_levels, creators, encrypted)",
     "mindroom.plugin_http.RoomReader": "(user, members)",
+    "mindroom.plugin_http.acknowledged_authored_reply": (
+        "(request, room_id, *, sender_id, source_event_id, source_timestamp_ms, span_id, thread_id, expected_body)"
+    ),
     "mindroom.plugin_http.client_origins": "(connection)",
     "mindroom.plugin_http.client_rooms": "(request, candidates)",
     "mindroom.plugin_http.client_stream": "(websocket, room_id, *, admit, allow_native_bearer, on_invalidation)",
@@ -965,7 +969,7 @@ _ELSEWHERE_SIGNATURES = {
 }
 
 # The plugin API version these pins describe, and their digest.
-_PINNED_VERSION = ((1, 72), "2ec9e67272fb1bbb99ca574c82607ce9faba56c53e0d5e40d23ec25b944b6761")
+_PINNED_VERSION = ((1, 72), "92b55aa6c87f60454b0ea5cb04f19d564bcb7f75ee5f6b83efefe3521c8bb8ec")
 
 
 def _is_enum(obj: object) -> bool:

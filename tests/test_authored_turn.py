@@ -7,6 +7,7 @@ import json
 import logging
 import time
 from dataclasses import replace
+from functools import partial
 from typing import TYPE_CHECKING, cast
 from unittest.mock import AsyncMock, Mock
 
@@ -14,14 +15,19 @@ import nio
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
+from fastapi import FastAPI, HTTPException, Request
 from nio.durable import RecordKind, SyncRecord
 
+from mindroom import plugin_http
 from mindroom.ai import stream_agent_response
+from mindroom.api.app_state import EmbeddedRuntime, ensure_app_state
+from mindroom.api.client_sessions import client_session_store
 from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.budgets import BudgetsConfig
 from mindroom.config.models import ModelConfig, ModelPricing, ReasoningConfig
 from mindroom.dispatch_recovery_context import turn_dispatch_recovery_scope
 from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND
+from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.hooks import authored as authored_hooks
 from mindroom.hooks.registry import HookRegistry
 from mindroom.matrix.client_visible_messages import RawRoomEventResponse
@@ -46,6 +52,7 @@ from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.turn_origin import TurnIntent
 from mindroom.turn_record import SourceDisposition
 from mindroom.usage.stats import collect_admin_usage
+from tests.access_schema_support import joined_members_response, refresh_memberships
 from tests.bot_helpers import _hook_plugin, unique_room_send_responses
 from tests.fakes.scripted_model import ScriptedModel, answer
 from tests.response_runner_helpers import _bot, _noop_typing, _plain_request, _target
@@ -55,7 +62,7 @@ from tests.support.turn_mocks import install_model_providers, patch_response_run
 from tests.test_response_payload_preparation import _preparation
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable
+    from collections.abc import AsyncIterator, Awaitable, Callable
     from contextlib import AbstractContextManager
     from pathlib import Path
 
@@ -65,7 +72,13 @@ if TYPE_CHECKING:
     from mindroom.event_journal.store import EventJournalStore
     from mindroom.hooks.context import BeforeResponseContext
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
-    from mindroom.plugin_api import AfterResponseContext, AuthoredTurnContext, TurnLifecycleContext, TurnPlanContext
+    from mindroom.plugin_api import (
+        AfterResponseContext,
+        AuthoredTurn,
+        AuthoredTurnContext,
+        TurnLifecycleContext,
+        TurnPlanContext,
+    )
     from mindroom.reply_turn.locked_turn import LockedTurns
     from mindroom.reply_turn.request import ResponseRequest
 
@@ -362,6 +375,169 @@ async def test_authored_authority_only_vetoes_the_first_terminal_enqueue(
         assert len(attempts) == 2
         assert attempts[0] == attempts[1] is not None
     assert not model.requests
+
+
+def _reply_lookup_app(bot: AgentBot) -> FastAPI:
+    app = FastAPI()
+    state = ensure_app_state(app)
+    state.embedded = Mock(spec=EmbeddedRuntime)
+    state.room_bots = {bot.agent_name: bot}
+    return app
+
+
+def _as_reply_reader(app: FastAPI, user_id: str) -> Request:
+    token = client_session_store(app).create(user_id).token.encode()
+    return Request({"type": "http", "app": app, "headers": [(b"authorization", b"Bearer " + token)]})
+
+
+async def _assert_reply_lookup_vetoes(
+    app: FastAPI,
+    turn: AuthoredTurn,
+    span_id: str,
+    *,
+    expected: tuple[str, str] | None,
+    body: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lookup = partial(
+        plugin_http.acknowledged_authored_reply,
+        room_id=turn.room_id,
+        sender_id=turn.agent_user_id,
+        source_event_id=turn.source_event_id,
+        source_timestamp_ms=turn.server_timestamp_ms,
+        span_id=span_id,
+        thread_id=turn.thread_id,
+    )
+    read = partial(lookup, _as_reply_reader(app, turn.author_id))
+    assert await read(expected_body=body) == expected
+    assert await read(expected_body="Wrong answer.") is None
+    assert await read(source_timestamp_ms=turn.server_timestamp_ms + 1) is None
+    assert await read(span_id=turn.turn_id) is None
+    assert await read(thread_id="$other") is None
+    assert await read(sender_id="@other:localhost") is None
+    assert await read(source_event_id="$different") is None
+    assert await lookup(_as_reply_reader(app, "@other:localhost")) is None
+    with pytest.raises(HTTPException, match="expired client session"):
+        await lookup(Request({"type": "http", "app": app, "headers": []}))
+    if expected is None:
+        return
+
+    async def observe_after_read(
+        room_id: str,
+        reader: Callable[[], Awaitable[tuple[str, str] | None]],
+        _failure: str,
+    ) -> tuple[str, str] | None:
+        result = await reader()
+        assert result == expected
+        invite = {"type": "m.room.member", "state_key": "@guest:localhost", "content": {"membership": "invite"}}
+        invalidate_membership_lookups([SyncRecord(RecordKind.TIMELINE, room_id, invite)], account_id=turn.agent_user_id)
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(plugin_http, "bounded_room_read", observe_after_read)
+        assert await read() is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
+@pytest.mark.parametrize("split", [False, True], ids=["one-event", "split"])
+async def test_acknowledged_authored_reply_after_owed_delivery(
+    tmp_path: Path,
+    journal_store: EventJournalStore,
+    monkeypatch: pytest.MonkeyPatch,
+    split: bool,
+) -> None:
+    """The read uses the actual authored span and recovered FINAL without replaying the live hooks."""
+    bot = _bot(tmp_path, journal_store=journal_store)
+    bot.running = True
+    bot.config.defaults.large_message_strategy = "split"
+    request, timestamp = _human_request(bot)
+    runner = unwrap_extracted_collaborator(bot._response_runner)
+    assert bot.client is not None
+    bot.client.joined_rooms.return_value = nio.JoinedRoomsResponse(rooms=[request.room_id])
+    bot.client.joined_members.return_value = joined_members_response(request.room_id, request.user_id)
+    await refresh_memberships(runner.deps.runtime.agent_reply_memberships, bot.config, bot.runtime_paths, bot.client)
+    principal = bot.journal_principal()
+    await principal.admit(
+        InboundEvent(
+            "$event",
+            request.room_id,
+            None,
+            EventKind.MESSAGE,
+            EventClass.ACTIONABLE,
+            request.user_id,
+            timestamp,
+            {},
+        ),
+    )
+    body = "A finding.\n\n" * 8_000 + "Last finding." if split else "A public finding."
+    offered: list[tuple[AuthoredTurn, str]] = []
+    after_calls: list[AfterResponseContext] = []
+
+    @hook(EVENT_TURN_AUTHORED)
+    async def authored(ctx: AuthoredTurnContext) -> AuthoredReply:
+        span = current_span()
+        assert span is not None
+        offered.append((ctx.turn, span.span_id))
+        return AuthoredReply(body)
+
+    @hook(EVENT_MESSAGE_AFTER_RESPONSE)
+    async def after(ctx: AfterResponseContext) -> None:
+        after_calls.append(ctx)
+
+    failed = False
+
+    async def send(
+        *,
+        room_id: str,
+        content: dict[str, object],
+        **_kwargs: object,
+    ) -> nio.RoomSendResponse | nio.RoomSendError:
+        nonlocal failed
+        if content.get(STREAM_STATUS_KEY) == "completed":
+            if not failed:
+                failed = True
+                return nio.RoomSendError(message="No response", status_code="M_UNKNOWN")
+            event_id = "$answer"
+        else:
+            event_id = "$part" if failed else "$placeholder"
+        return nio.RoomSendResponse(event_id=event_id, room_id=room_id)
+
+    bot.client.room_send.side_effect = send
+    plugin = _hook_plugin("fixture", [authored, after])
+    bot.orchestrator.hook_registry_state.registry = HookRegistry.from_plugins([plugin])
+    with _live_request(request), patch_response_runner_module(typing_indicator=_noop_typing):
+        await runner.generate_response(request)
+    [(turn, span_id)] = offered
+    assert turn.span_id == span_id
+    assert turn.turn_id != span_id
+    row = await principal.load_matrix_delivery(delivery_id=turn.source_event_id, stage=WriteStage.FINAL)
+    assert row is not None
+    assert row.acknowledged_event_id is None
+
+    app = _reply_lookup_app(bot)
+    assert (
+        await plugin_http.acknowledged_authored_reply(
+            _as_reply_reader(app, turn.author_id),
+            turn.room_id,
+            sender_id=turn.agent_user_id,
+            source_event_id=turn.source_event_id,
+            source_timestamp_ms=turn.server_timestamp_ms,
+            span_id=span_id,
+            thread_id=turn.thread_id,
+        )
+        is None
+    )
+    assert (await bot._delivery_gateway.recover_deliveries()).recovered == 1
+    await _assert_reply_lookup_vetoes(
+        app,
+        turn,
+        span_id,
+        expected=None if split else ("$placeholder", "$answer"),
+        body=body,
+        monkeypatch=monkeypatch,
+    )
+    assert not after_calls
 
 
 def _unproven_request(request: ResponseRequest, case: str) -> ResponseRequest:
