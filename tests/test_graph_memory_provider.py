@@ -22,7 +22,7 @@ from mindroom.knowledge_graph import store as graph_store_module
 from mindroom.knowledge_graph.clients import MindRoomLLMClient
 from mindroom.knowledge_graph.extraction import ENTITY_TYPES
 from mindroom.knowledge_graph.ingestion import KnowledgeGraphIngestionWorker
-from mindroom.knowledge_graph.scope import graph_scope
+from mindroom.knowledge_graph.scope import graph_scope, memory_claim_scope
 from mindroom.knowledge_graph.store import GraphitiStore, set_knowledge_graph_store
 from mindroom.llm.runs import ToolExecution
 from mindroom.memory.contracts import MemoryPolicyError
@@ -114,10 +114,7 @@ async def test_graph_ingestion_crud_and_restart(tmp_path: Path) -> None:  # noqa
         run.metadata[MATRIX_SOURCE_EVENT_IDS_METADATA_KEY] = ["$human"]
         run.metadata[MATRIX_SEEN_EVENT_IDS_METADATA_KEY] = ["$seen"]
         run.metadata[GRAPH_MEMORY_INPUT_KEY] = {
-            "claim_bound": True,
-            "graph": scope.graph_name,
-            "sender": "@alice:x",
-            "source_count": 1,
+            "scope": memory_claim_scope(scope.graph_name, run.session_id, "@alice:x"),
             "sources": [["$human", "; ".join(graph_facts)], ["$seen", "Observed context, not answered input"]],
         }
 
@@ -133,7 +130,12 @@ async def test_graph_ingestion_crud_and_restart(tmp_path: Path) -> None:  # noqa
     session = "!room:x:$thread"
     # Neither legacy runs nor unmarked new runs can become extraction input.
     _seed(config, paths, session, ["historical", "unmarked", "original"], at=T0, spacing=2, edit=stamp)
-    options = {"runtime_paths": paths, "config_provider": lambda: config, "redacted_event_ids": _no_redactions}
+    options = {
+        "runtime_paths": paths,
+        "config_provider": lambda: config,
+        "redacted_event_ids": _no_redactions,
+        "memory_answers": _original_answers,
+    }
     caller = ("mind", config, paths)
     with (
         patch.object(graph_store_module, "create_configured_embedder", return_value=_HashEmbedder()),
@@ -193,6 +195,14 @@ async def test_graph_ingestion_crud_and_restart(tmp_path: Path) -> None:  # noqa
             }
 
 
+async def _original_answers(
+    _agent: str,
+    _room: str,
+    candidates: frozenset[tuple[str, str, str]],
+) -> tuple[set[tuple[str, str]], set[str]]:
+    return {(event, run) for event, _, run in candidates if run == "original"}, set()
+
+
 def _ids(rows: list[dict]) -> set[str]:
     return {row["id"] for row in rows}
 
@@ -215,10 +225,7 @@ async def test_idle_ingestion_ignores_an_approval_pending_save_and_its_denial(tm
             assert run.metadata is not None
             run.metadata[MATRIX_SOURCE_EVENT_IDS_METADATA_KEY] = [event_id]
             run.metadata[GRAPH_MEMORY_INPUT_KEY] = {
-                "claim_bound": True,
-                "graph": scope.graph_name,
-                "sender": "@alice:x",
-                "source_count": 1,
+                "scope": memory_claim_scope(scope.graph_name, run.session_id, "@alice:x"),
                 "sources": [[event_id, text]],
             }
         runs[1].tools = [
@@ -232,6 +239,7 @@ async def test_idle_ingestion_ignores_an_approval_pending_save_and_its_denial(tm
 
     store = _FakeStore()
     worker = _worker(config, paths, store)
+    worker.memory_answers = _original_answers
     _seed(config, paths, session, ["original", "save"], paused=frozenset({"save"}), edit=stamp)
     assert await _pass(worker, config, now=T0 + 20)
     assert [episode.name for _, episode, _ in store.episodes] == ["memory_human $original"]

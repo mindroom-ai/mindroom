@@ -78,7 +78,11 @@ from mindroom.response_turn import (
     paused_attempt_from_response,
     pending_approval_requirements,
 )
-from mindroom.run_metadata_keys import CONTINUED_RUNS_METADATA_KEY, GOAL_START_INVOCATION_METADATA_KEY
+from mindroom.run_metadata_keys import (
+    CONTINUED_RUNS_METADATA_KEY,
+    GOAL_START_INVOCATION_METADATA_KEY,
+    GRAPH_MEMORY_INPUT_KEY,
+)
 from mindroom.run_storage import TerminalRecord, scope_run_storage
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.lanes import run_session_storage_operation
@@ -673,6 +677,8 @@ async def _stream_continuation_turn(
         response_text=response_text,
         metadata_content=run_metadata,
         login_fallback=completed[-1].login_fallback or (resume.attempt.login_fallback if resume.attempt else None),
+        completed_run_id=completed[-1].run_id if completed[-1].status is RunStatus.completed else None,
+        memory_input=(record.metadata or {}).get(GRAPH_MEMORY_INPUT_KEY) if (record := completed[-1].record) else None,
     )
 
 

@@ -59,7 +59,7 @@ from mindroom.history.storage import has_queued_force_compaction, read_scope_sta
 from mindroom.history.turn_recorder import TurnRecorder
 from mindroom.hooks.execution import bot_judgment_observation
 from mindroom.judgment.cold_cache import idle_seconds_before_turn, select_cold_cache_model
-from mindroom.knowledge_graph.scope import authorized_graph_memory_scope
+from mindroom.knowledge_graph.scope import authorized_graph_memory_scope, memory_claim_scope
 from mindroom.llm.message_meta import EMPTY_META, MessageMeta
 from mindroom.matrix.conversation_hydration import ConversationReadError
 from mindroom.matrix.guarded_rooms import allowed_send, guarded_room
@@ -73,7 +73,7 @@ from mindroom.matrix_content_keys import (
     STREAM_STATUS_PENDING,
     collapsed_reply_content,
 )
-from mindroom.memory.graph_admission import human_input_record, memory_claim_scope
+from mindroom.memory.graph_admission import human_input_record
 from mindroom.message_target import MessageTarget
 from mindroom.mid_turn_judgment import create_mid_turn_gate
 from mindroom.orchestration.runtime import log_cancelled_response
@@ -2789,6 +2789,8 @@ class ResponseRunner:
                         extra_content=final_extra_content(),
                         empty_reply_text=model_call_limit_notice(recorder, quiet=request.allows_no_report),
                         run_succeeded=recorder.outcome == "completed",
+                        completed_run_id=recorder.run_id,
+                        memory_input=(recorder.run_metadata or {}).get(GRAPH_MEMORY_INPUT_KEY),
                         existing_event_id=shown_event_id,
                         allow_new_terminal_message=None if participation is None else lambda: participation.approved,
                     ),
@@ -2885,6 +2887,8 @@ class ResponseRunner:
                 extra_content=final_extra_content(),
                 empty_reply_text=model_call_limit_notice(recorder, quiet=request.allows_no_report),
                 run_succeeded=recorder.outcome == "completed",
+                completed_run_id=recorder.run_id,
+                memory_input=(recorder.run_metadata or {}).get(GRAPH_MEMORY_INPUT_KEY),
             ),
             progress,
             runtime.tool_context if request.contact is None else None,
@@ -3085,19 +3089,13 @@ class ResponseRunner:
             and request.original_human_prompts
             and (graph := self._graph_input_name(request, execution_identity)) is not None
         ):
-            admitted = await handle.runtime.store.replies.memory_sources(
-                self._memory_claim_scope(request, graph),
-                tuple(event_id for event_id, _ in request.original_human_prompts),
-            )
             request = replace(
                 request,
                 matrix_run_metadata={
                     **(request.matrix_run_metadata or {}),
                     GRAPH_MEMORY_INPUT_KEY: human_input_record(
-                        tuple(source for source in request.original_human_prompts if source[0] in admitted),
-                        source_count=len(request.prompt_source_event_ids or request.sources.logical_source_event_ids),
-                        graph=graph,
-                        requester=request.response_envelope.origin.requester_id,
+                        request.original_human_prompts,
+                        scope=self._memory_claim_scope(request, graph),
                         cap=config.knowledge_graph.ingest.max_episode_chars,
                     ),
                 },

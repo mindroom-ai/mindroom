@@ -537,6 +537,7 @@ class _MultiAgentOrchestrator:
             runtime_paths=self.runtime_paths,
             config_provider=lambda: self.config,
             redacted_event_ids=self.redacted_event_ids,
+            memory_answers=self._graph_memory_answers,
         )
         self._todo_poke_runtime = TodoPokeRuntimeCoordinator(
             runtime_paths=self.runtime_paths,
@@ -1370,6 +1371,17 @@ class _MultiAgentOrchestrator:
         if bot is None or not bot.running or not bot.first_sync_complete:
             return None
         return await bot.redacted_event_ids(room_id, event_ids)
+
+    async def _graph_memory_answers(
+        self,
+        entity_name: str,
+        room_id: str,
+        candidates: frozenset[tuple[str, str, str]],
+    ) -> tuple[set[tuple[str, str]], set[str]] | None:
+        bot = self.agent_bots.get(entity_name)
+        if bot is None or not bot.running or not bot.first_sync_complete:
+            return None
+        return await bot.journal_principal().replies.memory_answers(room_id, candidates)
 
     def _log_degraded_startup(self, failed_agents: list[str]) -> None:
         """Log degraded startup status for the bots that did not start."""

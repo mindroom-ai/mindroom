@@ -47,7 +47,7 @@ from mindroom.logging_config import get_logger
 from mindroom.session_storage.agent_storage import create_session_storage
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Awaitable, Callable
     from pathlib import Path
 
     from mindroom.config.main import Config
@@ -61,6 +61,7 @@ if TYPE_CHECKING:
 __all__ = [
     "IngestionSessionState",
     "KnowledgeGraphIngestionWorker",
+    "MemoryAnswers",
     "migrate_legacy_knowledge_graph_ingestion_state",
     "wake_knowledge_graph_ingestion",
 ]
@@ -84,6 +85,12 @@ _EPISODE_KINDS = ("conversation", "tool_results")
 _WAKE_EVENTS: set[asyncio.Event] = set()
 # Stands for listing the maintained graphs in the worker's health outcomes; no graph is named like it.
 _LISTING = ""
+_DELIVERY_RETRY_SECONDS = 5
+
+type MemoryAnswers = Callable[
+    [str, str, frozenset[tuple[str, str, str]]],
+    Awaitable[tuple[set[tuple[str, str]], set[str]] | None],
+]
 
 
 class IngestionSessionState(Cursor):
@@ -165,6 +172,15 @@ def _finish(entry: IngestionSessionState, updated_at: int) -> None:
     entry.update(bad_outputs=0, failing_piece=[])
 
 
+def _finish_or_wait(entry: IngestionSessionState, updated_at: int, now: float, *, waiting: bool) -> None:
+    if not waiting:
+        _finish(entry, updated_at)
+    elif entry["retry_at"] <= now:
+        # An ACK changes the journal, not the session timestamp, so leave the cursor due for another pass.
+        entry["retry_at"] = now + _DELIVERY_RETRY_SECONDS
+        wake_knowledge_graph_ingestion(after_seconds=_DELIVERY_RETRY_SECONDS)
+
+
 def _back_off(entry: IngestionSessionState, now: float) -> None:
     """Count one more consecutive failure and wait longer before trying the conversation again."""
     back_off(entry, now, first_seconds=_FIRST_RETRY_SECONDS, max_seconds=_MAX_RETRY_SECONDS)
@@ -184,6 +200,7 @@ class KnowledgeGraphIngestionWorker:
     config_provider: Callable[[], Config | None]
     store: GraphStore
     redacted_event_ids: RedactedEventIds
+    memory_answers: MemoryAnswers | None = None
     _wake_event: asyncio.Event = field(default_factory=asyncio.Event, init=False)
     _slots: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(_CONCURRENT_GRAPHS), init=False)
     # Whether each maintained graph's last pass was clean, kept only after a pass that tried something, so one graph's
@@ -428,6 +445,7 @@ class KnowledgeGraphIngestionWorker:
         display_names = await asyncio.to_thread(newest_display_names, kept)
         clean = True
         added = 0
+        waiting = False
         for kind in kinds:
             seq, lines = entry["markers"][kind]
             marker = (seq, lines)
@@ -437,7 +455,6 @@ class KnowledgeGraphIngestionWorker:
                 episodes = await asyncio.to_thread(
                     render_human_episodes,
                     kept,
-                    session.logged,
                     after=marker,
                     graph_name=scope.graph_name,
                     agent_name=scope.agent_name,
@@ -446,6 +463,7 @@ class KnowledgeGraphIngestionWorker:
                     display_names=display_names,
                     bot_ids=bot_ids,
                 )
+                episodes, waiting = await self._acknowledged_episodes(scope, session, episodes, entry, now)
             else:
                 episodes = await asyncio.to_thread(
                     render_episodes,
@@ -478,11 +496,42 @@ class KnowledgeGraphIngestionWorker:
                 # A long backlog spreads over passes; the conversation stays due because its update time is unchanged.
                 if added >= _MAX_EPISODES_PER_PASS:
                     return clean
-            if kept and (kept[-1].seq, RUN_DONE) > marker:
+            if kept and not waiting and (kept[-1].seq, RUN_DONE) > marker:
                 entry["markers"][kind] = [kept[-1].seq, RUN_DONE]
-        _finish(entry, session.updated_at)
+        _finish_or_wait(entry, session.updated_at, now, waiting=waiting)
         await self._persist(scope.graph_name, state)
-        return clean
+        return clean if added or not waiting else None
+
+    async def _acknowledged_episodes(
+        self,
+        scope: GraphScope,
+        session: DueConversation,
+        episodes: list[RenderedEpisode],
+        entry: IngestionSessionState,
+        now: float,
+    ) -> tuple[list[RenderedEpisode], bool]:
+        if self.memory_answers is None or not episodes:
+            return [], False
+        candidates = frozenset(episode.memory_source for episode in episodes if episode.memory_source is not None)
+        room_id = str((session.turns[0].run.metadata or {}).get("room_id"))
+        try:
+            result = await self.memory_answers(scope.agent_name, room_id, candidates)
+        except Exception as exc:
+            self._hold_failure(scope, "Knowledge graph ingestion could not check reply acknowledgements", exc)
+            _back_off(entry, now)
+            return [], True
+        if result is None:
+            return [], True
+        answered, waiting = result
+        ready = []
+        for episode in episodes:
+            assert episode.memory_source is not None
+            event_id, _, run_id = episode.memory_source
+            if event_id in waiting:
+                return ready, True  # Preserve the earliest unresolved candidate's place in the cursor.
+            if (event_id, run_id) in answered:
+                ready.append(episode)
+        return ready, False
 
     async def _add(
         self,

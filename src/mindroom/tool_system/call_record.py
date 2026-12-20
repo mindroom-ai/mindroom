@@ -13,6 +13,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterator, Mapping
 
 __all__ = [
+    "is_memory_mutation",
     "record_call",
     "recording_tool_call_summaries",
     "recording_tool_calls",
@@ -41,6 +42,14 @@ class _ToolCallRecorder(Protocol):
 
 
 _recorder: ContextVar[_ToolCallRecorder | None] = ContextVar("mindroom_tool_call_recorder", default=None)
+_summary_memory_mutation: ContextVar[bool] = ContextVar("summary_memory_mutation", default=False)
+
+
+def is_memory_mutation(tool_name: str, args: Mapping[str, object]) -> bool:
+    """Identify a typed write, including one whose summary has dropped the actual arguments."""
+    return tool_name == "memory" and (
+        _summary_memory_mutation.get() or args.get("action") in ("add", "update", "delete")
+    )
 
 
 @contextmanager
@@ -66,9 +75,15 @@ class _SummaryRecorder:
     recorder: _ToolCallRecorder | None
     label: str = "Nested"
 
-    async def started(self, tool_name: str, _args: Mapping[str, object]) -> str | None:
+    async def started(self, tool_name: str, args: Mapping[str, object]) -> str | None:
         # Keep the real recorder's Stop check before the call enters its body.
-        return None if self.recorder is None else await self.recorder.started(tool_name, {})
+        if self.recorder is None:
+            return None
+        token = _summary_memory_mutation.set(is_memory_mutation(tool_name, args))
+        try:
+            return await self.recorder.started(tool_name, {})
+        finally:
+            _summary_memory_mutation.reset(token)
 
     async def finished(self, call_id: str, tool_name: str, _args: Mapping[str, object], result: object) -> None:
         assert self.recorder is not None  # Only a recorder that returned a call ID is finished.

@@ -27,7 +27,7 @@ from mindroom.reply_lifecycle import (
 
 from . import approval_continuations, goals, journal, outbox, reply_messages, reply_spans, turn_rows
 from .identity import agent_of_principal
-from .membership_state import claim_membership_epoch
+from .membership_state import claim_membership_epoch, current_active_membership_epoch
 from .models import EventKind
 from .principal_rows import PrincipalRows
 
@@ -406,25 +406,54 @@ def approval_released(
 # Claims
 
 
-def _memory_sources(
+def _memory_answers(
     transaction: Transaction,
     principal_id: str,
-    scope: str,
-    event_ids: tuple[str, ...],
-) -> set[str]:
-    """Return positively claimed originals without a durable memory mutation veto."""
-    if not event_ids:
-        return set()
-    placeholders = ", ".join("?" for _ in event_ids)
-    rows = transaction.fetchall(
-        f"""
-        SELECT event_id FROM journal_events
-        WHERE principal_id = ? AND event_id IN ({placeholders})
-          AND first_memory_scope = ? AND NOT memory_mutation
-        """,  # noqa: S608 - placeholders only
-        (principal_id, *event_ids, scope),
-    )
-    return {str(row["event_id"]) for row in rows}
+    room_id: str,
+    candidates: frozenset[tuple[str, str, str]],
+) -> tuple[set[tuple[str, str]], set[str]]:
+    """Read the ACK and unresolved delivery facts for candidate (event, scope, run) triples in one snapshot."""
+    answers: set[tuple[str, str]] = set()
+    waiting: set[str] = set()
+    scopes = {(event_id, scope) for event_id, scope, _ in candidates}
+    epoch = current_active_membership_epoch(transaction, principal_id, room_id)
+    event_ids = sorted({event_id for event_id, _, _ in candidates})
+    for offset in range(0, len(event_ids), 500):
+        batch = event_ids[offset : offset + 500]
+        placeholders = ", ".join("?" for _ in batch)
+        rows = transaction.fetchall(
+            f"""
+            SELECT event.event_id, event.first_memory_scope, event.memory_answer_run_id,
+              EXISTS (
+                SELECT 1 FROM reply_span_sources AS source
+                JOIN reply_spans AS span ON span.principal_id = source.principal_id AND span.span_id = source.span_id
+                JOIN reply_messages AS reply ON reply.principal_id = span.principal_id AND reply.reply_id = span.reply_id
+                WHERE source.principal_id = event.principal_id AND source.event_id = event.event_id
+                  AND source.role IN ('logical', 'discovery') AND reply.last_span_id = span.span_id
+                  AND event.memory_answer_run_id IS NULL AND reply.membership_epoch = ?
+                  AND span.kind <> 'regeneration'
+                  AND ((reply.state = 'active' AND reply.current_span_id = span.span_id AND span.outcome IS NULL)
+                    OR (reply.state = 'completed' AND EXISTS (
+                        SELECT 1 FROM matrix_delivery_outbox AS delivery
+                        WHERE delivery.principal_id = span.principal_id AND delivery.span_id = span.span_id
+                          AND delivery.reply_sequence = reply.reply_sequence AND delivery.stage = 'final'
+                          AND delivery.acknowledged_event_id IS NULL AND delivery.retired = 0
+                          AND delivery.permanent_failure_reason IS NULL
+                    )))
+              ) AS waiting
+            FROM journal_events AS event
+            WHERE event.principal_id = ? AND event.room_id = ? AND NOT event.memory_mutation
+              AND event.event_id IN ({placeholders})
+            """,  # noqa: S608 - only the count of placeholders is interpolated
+            (epoch, principal_id, room_id, *batch),
+        )
+        for row in rows:
+            event_id, scope, run_id = row["event_id"], row["first_memory_scope"], row["memory_answer_run_id"]
+            if isinstance(run_id, str) and (event_id, scope, run_id) in candidates:
+                answers.add((event_id, run_id))
+            elif run_id is None and row["waiting"] and (event_id, scope) in scopes:
+                waiting.add(event_id)
+    return answers, waiting
 
 
 def claim(
@@ -876,6 +905,8 @@ def acknowledge_row(
         ),
     )
     bound = applied.transition.reply or reply
+    if membership_current:
+        _acknowledge_memory_answer(transaction, principal_id, delivery, bound, event_id)
     if delivery.edits_event_id is not None:
         return applied
     # A Stop reaction in another room never reaches this reply, whatever event it names.
@@ -893,6 +924,47 @@ def acknowledge_row(
         current = None
     stopped = _apply_stop(transaction, principal_id, bound, current, receipt_order=receipt_order, now_ns=now_ns)
     return AppliedTransition(transition=stopped.transition, post_commit=(*applied.post_commit, *stopped.post_commit))
+
+
+def _acknowledge_memory_answer(
+    transaction: Transaction,
+    principal_id: str,
+    delivery: MatrixDelivery,
+    reply: Reply,
+    event_id: str,
+) -> None:
+    result = delivery.result or {}
+    run_id = result.get(outbox.ANSWERED_RUN_RESULT_KEY)
+    scope, sources = result.get("memory_scope"), result.get("memory_sources")
+    if (
+        delivery.stage is not rl.WriteStage.FINAL
+        or result.get(outbox.RUN_SUCCEEDED_RESULT_KEY) is not True
+        or not isinstance(run_id, str)
+        or not run_id
+        or not isinstance(scope, str)
+        or len(scope) != 64
+        or not isinstance(sources, list)
+        or reply.state is not rl.ReplyState.COMPLETED
+        or reply.placeholder_only
+        or reply.last_span_id != delivery.span_id
+        or reply.confirmed_seq != reply.reply_sequence
+        or reply.reply_sequence != delivery.reply_sequence
+        or reply.event_id != (delivery.edits_event_id or event_id)
+    ):
+        return
+    span = reply_spans.load(transaction, principal_id, delivery.span_id)
+    if span is None or span.outcome is not rl.SpanOutcome.COMPLETED or span.kind is rl.SpanKind.REGENERATION:
+        return
+    originals = set(span.sources.logical_source_event_ids) | set(span.sources.discovery_event_ids)
+    for source in sorted(originals.intersection(source for source in sources if isinstance(source, str))):
+        transaction.execute(
+            """
+            UPDATE journal_events SET memory_answer_run_id = ?
+            WHERE principal_id = ? AND room_id = ? AND event_id = ? AND first_memory_scope = ?
+              AND memory_answer_run_id IS NULL AND NOT memory_mutation
+            """,
+            (run_id, principal_id, reply.room_id, source, scope),
+        )
 
 
 def fail_row(
@@ -915,6 +987,26 @@ def fail_row(
     if delivery.edits_event_id is None:
         reply_messages.drop_unbindable_stops(transaction, principal_id, reply.room_id)
     return applied
+
+
+def _veto_memory_learning(transaction: Transaction, principal_id: str, span: Span) -> None:
+    sources = span.sources.discovery_event_ids or span.sources.logical_source_event_ids
+    if len(sources) == 1:
+        transaction.execute(
+            """
+            UPDATE journal_events SET memory_mutation = TRUE
+            WHERE principal_id = ? AND event_id = ? AND first_memory_scope NOT IN ('', '-') AND NOT memory_mutation
+            """,
+            (principal_id, sources[0]),
+        )
+
+
+def _veto_memory_proposal(transaction: Transaction, principal_id: str, reply_id: str, span_id: str) -> bool:
+    reply, span = lock_reply_and_span(transaction, principal_id, reply_id, span_id)
+    if not rl.admits_tool_start(reply, span):
+        return False
+    _veto_memory_learning(transaction, principal_id, span)
+    return True
 
 
 def _start_tool_call(
@@ -941,15 +1033,7 @@ def _start_tool_call(
         now_ns=now_ns,
     )
     if memory_mutation:
-        sources = span.sources.discovery_event_ids or span.sources.logical_source_event_ids
-        if len(sources) == 1:
-            transaction.execute(
-                """
-                UPDATE journal_events SET memory_mutation = TRUE
-                WHERE principal_id = ? AND event_id = ? AND first_memory_scope NOT IN ('', '-') AND NOT memory_mutation
-                """,
-                (principal_id, sources[0]),
-            )
+        _veto_memory_learning(transaction, principal_id, span)
     return True
 
 
@@ -1058,9 +1142,17 @@ class ReplyStore(PrincipalRows):
         """Return every span of one reply, oldest first."""
         return await self._read(reply_spans.for_reply, reply_id)
 
-    async def memory_sources(self, scope: str, event_ids: tuple[str, ...]) -> set[str]:
-        """Return originals durably allowed to teach this memory scope."""
-        return await self._read(_memory_sources, scope, event_ids)
+    async def memory_answers(
+        self,
+        room_id: str,
+        candidates: frozenset[tuple[str, str, str]],
+    ) -> tuple[set[tuple[str, str]], set[str]]:
+        """Return the matching acknowledged answers and whether any relevant answer is still unresolved."""
+        return await self._read(_memory_answers, room_id, candidates)
+
+    async def veto_memory_proposal(self, reply_id: str, span_id: str) -> bool:
+        """Veto singleton evidence before checkpointing a native write that requires approval."""
+        return await self._write(_veto_memory_proposal, reply_id, span_id)
 
     async def start_tool_call(
         self,

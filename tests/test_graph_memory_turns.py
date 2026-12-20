@@ -46,7 +46,7 @@ from tests.response_runner_helpers import _plain_request, _target
 from tests.support.delivery import parsed_route
 from tests.support.turn_inputs import drain_coalescing
 from tests.test_graph_memory_provider import _extraction_result
-from tests.test_knowledge_graph_ingestion import _FakeStore, _no_redactions, _pass, _worker
+from tests.test_knowledge_graph_ingestion import _FakeStore, _pass
 from tests.test_knowledge_graph_store import _HashEmbedder
 from tests.test_reply_endings_characterization import (
     _REQUESTER,
@@ -64,10 +64,27 @@ from tests.test_response_payload_preparation import _held, _preparation, _reques
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from mindroom.knowledge_graph.store import GraphStore
     from mindroom.reply_turn.request import ResponseRequest
     from tests.test_reply_endings_characterization import _Turn
 
 _BRIDGE = "@bridge_user:localhost"
+
+
+def _turn_worker(turn: _Turn, store: GraphStore) -> KnowledgeGraphIngestionWorker:
+    bot = turn.bot
+
+    async def redactions(_agent: str, room: str, events: tuple[str, ...]) -> frozenset[str]:
+        return await bot.redacted_event_ids(room, events)
+
+    async def answers(
+        _agent: str,
+        room: str,
+        candidates: frozenset[tuple[str, str, str]],
+    ) -> tuple[set[tuple[str, str]], set[str]]:
+        return await bot.journal_principal().replies.memory_answers(room, candidates)
+
+    return KnowledgeGraphIngestionWorker(bot.runtime_paths, lambda: bot.config, store, redactions, answers)
 
 
 def _enable_matrix_graph(turn: _Turn, *, private: bool = False) -> None:
@@ -112,14 +129,14 @@ async def test_new_private_instance_learns_turn_completed_before_first_poll(
     assert not (paths.storage_root / "knowledge_graph" / "ingestion").exists()
     store = _FakeStore()
     now = time.time() + 5
-    assert await _pass(_worker(config, paths, store), config, now=now)
+    assert await _pass(_turn_worker(turn, store), config, now=now)
     [(graph, episode, usage)] = store.episodes
     identity = build_requester_execution_identity(agent_name="general", runtime_paths=paths, requester_id=_REQUESTER)
     assert graph == graph_scope("general", config, paths, identity).graph_name
     assert usage.requester_id == _REQUESTER
     assert episode.name == f"memory_human {_SOURCE}"
     assert "I mentor at Orchard" in episode.body
-    assert not await _pass(_worker(config, paths, store), config, now=now + 5)
+    assert not await _pass(_turn_worker(turn, store), config, now=now + 5)
 
 
 async def _interrupt_split_attempt(turn: _Turn, request: ResponseRequest, running: asyncio.Event, why: str) -> None:
@@ -209,7 +226,7 @@ async def test_split_graph_retries_keep_each_sources_original_admission(
             ),
         )
     store = _FakeStore()
-    worker = _worker(config, turn.bot.runtime_paths, store)
+    worker = _turn_worker(turn, store)
     now = time.time()
     monkeypatch.setattr("mindroom.session_storage.store.time", lambda: now)
     expected = []
@@ -248,9 +265,9 @@ async def test_graph_learns_human_reply_to_automation(tmp_path: Path, monkeypatc
     await _dispatch_room_message(turn, "$human", 2, _text(turn, "I manage the inventory", thread=_SOURCE))
     await drain_coalescing(turn.bot)
     assert turn.homeserver.bodies[-1] == "OK"
-    config, paths = turn.bot.config, turn.bot.runtime_paths
+    config = turn.bot.config
     store = _FakeStore()
-    assert await _pass(_worker(config, paths, store), config, now=time.time() + 5)
+    assert await _pass(_turn_worker(turn, store), config, now=time.time() + 5)
     [(_, episode, _)] = store.episodes
     assert episode.name == "memory_human $human"
     assert episode.body.endswith("I manage the inventory")
@@ -305,7 +322,7 @@ async def test_graph_mutation_excludes_the_source_across_replay(
     assert await turn.runner.generate_response(request) == Owned()
     *earlier, replay = turn.agent_runs()
     assert replay.status is RunStatus.completed
-    assert (replay.metadata or {})[GRAPH_MEMORY_INPUT_KEY]["sources"] == ([] if mutation_first else [[_SOURCE, text]])
+    assert (replay.metadata or {})[GRAPH_MEMORY_INPUT_KEY]["sources"] == [[_SOURCE, text]]
     if earlier:
         [original] = earlier
         assert original.status is RunStatus.completed
@@ -319,7 +336,7 @@ async def test_graph_mutation_excludes_the_source_across_replay(
         "I work at Orchard",
     ]
     store = _FakeStore()
-    assert await _pass(_worker(config, paths, store), config, now=time.time() + 5)
+    assert await _pass(_turn_worker(turn, store), config, now=time.time() + 5)
     assert not store.episodes
 
 
@@ -418,7 +435,7 @@ async def test_graph_learns_authored_sources_of_a_routed_batch(
     [request] = turn.models["default"].requests
     assert body in request.messages[-1].get_content_string()
     store = _FakeStore()
-    assert await _pass(_worker(bot.config, bot.runtime_paths, store), bot.config, now=time.time() + 5)
+    assert await _pass(_turn_worker(turn, store), bot.config, now=time.time() + 5)
     evidence = {episode.name: episode.body for _, episode, _ in store.episodes}
     expected = {
         f"memory_human {event_id}": text
@@ -468,7 +485,7 @@ async def test_graph_ignores_a_queued_edit_but_learns_its_untouched_sibling(
     [note] = (await search_agent_memories("I work abroad", "general", config, turn.bot.runtime_paths)).results
     assert note["memory"] == "I work abroad"
     store = _FakeStore()
-    assert await _pass(_worker(config, turn.bot.runtime_paths, store), config, now=time.time() + 5)
+    assert await _pass(_turn_worker(turn, store), config, now=time.time() + 5)
     assert [episode.name for _, episode, _ in store.episodes] == ["memory_human $sibling"]
 
 
@@ -498,7 +515,7 @@ async def test_graph_ignores_the_candidate_superseded_by_locked_route_refresh(
     assert source.body in sent.messages[-1].get_content_string()
     config = turn.bot.config
     store = _FakeStore()
-    assert await _pass(_worker(config, turn.bot.runtime_paths, store), config, now=time.time() + 5)
+    assert await _pass(_turn_worker(turn, store), config, now=time.time() + 5)
     assert not store.episodes
 
 
@@ -564,7 +581,7 @@ async def test_deferred_statement_is_learned_after_explicit_save_and_delete(
         await drain_coalescing(turn.bot)
         assert turn.homeserver.bodies[-1] == "Forgotten"
         assert not await list_all_agent_memories(*caller)
-        worker = KnowledgeGraphIngestionWorker(paths, lambda: config, store, _no_redactions)
+        worker = _turn_worker(turn, store)
         assert await _pass(worker, config, now=time.time() + 5)
         rows = {row["memory"]: row for row in await list_all_agent_memories(*caller)}
         assert set(rows) == {saved, sibling}
@@ -614,7 +631,7 @@ async def test_only_assertions_become_evidence_alongside_memory_commands(
     assert all(any(text in message for message in originals) for _, text in events)
     store = _FakeStore()
     config = turn.bot.config
-    assert await _pass(_worker(config, turn.bot.runtime_paths, store), config, now=time.time() + 5)
+    assert await _pass(_turn_worker(turn, store), config, now=time.time() + 5)
     assert [episode.name for _, episode, _ in store.episodes] == ["memory_human $assertion", "memory_human $status"]
     assert "Alice works at Orchard" in store.episodes[0][1].body
     assert "The Atlas worker now has 32 GB of memory" in store.episodes[1][1].body

@@ -55,9 +55,11 @@ from mindroom.llm.tool_search import resolve_call_tool_calls
 from mindroom.memory.entrypoint_snapshots import stamp_entrypoint_snapshot
 from mindroom.participation_hook import participation_hook
 from mindroom.providers import registry as provider_registry
+from mindroom.reply_scope import current_span
 from mindroom.tool_jobs.consumption import acknowledge_saved_run
 from mindroom.tool_jobs.execution import agent_tool_middleware, job_definitions_hook
 from mindroom.tool_jobs.notices import clear_turn_start_job_notes, job_notice_hook
+from mindroom.tool_system.call_record import is_memory_mutation
 from mindroom.tool_system.runtime_context import live_runtime_config
 from mindroom.tool_system.tool_hooks import resolve_tool_batch_hooks
 from mindroom.usage.storage import carry_request_usage
@@ -381,6 +383,22 @@ def _loop_hooks(  # noqa: C901 - composes independent optional hooks
         ),
     )
     checkpoint = checkpoint_hooks(turn.storage, on_saved=acknowledge_saved_run) if turn.checkpoints else None
+
+    async def before_dispatch(state: LoopState, planned: Sequence[PlannedCall]) -> None:
+        handle = current_span()
+        if (
+            handle is not None
+            and any(
+                call.execution.is_paused
+                and is_memory_mutation(call.execution.tool_name, call.execution.tool_args or {})
+                for call in planned
+            )
+            and not await handle.runtime.store.replies.veto_memory_proposal(handle.reply_id, handle.span_id)
+        ):
+            raise asyncio.CancelledError
+        if checkpoint is not None:
+            await checkpoint.before_dispatch(state, planned)
+
     if checkpoint is not None:
         before_request.append(checkpoint.before_request)
     storage = turn.storage
@@ -420,7 +438,7 @@ def _loop_hooks(  # noqa: C901 - composes independent optional hooks
         retry_empty_output=retry_empty_output,
         rewrite_tool_calls=resolve_call_tool_calls if deferred_tools.portable else None,
         plan_tool_batch=_tool_batch_planner(turn, scope.scope_id, tool_hook_registry, agent_name=batch_hook_agent_name),
-        before_dispatch=checkpoint.before_dispatch if checkpoint is not None else None,
+        before_dispatch=before_dispatch,
         tool_middleware=tool_middleware,
         after_tool_batch=(
             *((ai_runtime.queued_notice_after_tool_batch(notice_text, steering=steering),) if queued_notices else ()),

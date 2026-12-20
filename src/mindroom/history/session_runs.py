@@ -72,7 +72,6 @@ class DueConversation:
     updated_at: int
     turns: list[LoggedRun]
     redaction: RedactionBasis
-    logged: list[LoggedRun]
 
 
 @dataclass(frozen=True)
@@ -126,7 +125,7 @@ def _read_conversation(
         session_id,
         HistoryScope(kind="agent", scope_id=agent_name).key,
     )
-    return DueConversation(session_id, updated_at, _matrix_turns(logged), redaction, logged)
+    return DueConversation(session_id, updated_at, _matrix_turns(logged), redaction)
 
 
 def _matrix_turns(logged: Sequence[LoggedRun]) -> list[LoggedRun]:

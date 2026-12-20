@@ -112,6 +112,8 @@ def _upgrade_first_memory_scope(transaction: Transaction, inspector: SchemaInspe
     if columns and "first_memory_scope" not in columns:
         transaction.execute("ALTER TABLE journal_events ADD COLUMN first_memory_scope TEXT")
         transaction.execute("ALTER TABLE journal_events ADD COLUMN memory_mutation BOOLEAN NOT NULL DEFAULT FALSE")
+    if columns and "memory_answer_run_id" not in columns:
+        transaction.execute("ALTER TABLE journal_events ADD COLUMN memory_answer_run_id TEXT")
 
 
 type _JournalUpgrade = Callable[[Transaction, SchemaInspector], None]

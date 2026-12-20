@@ -7,6 +7,7 @@ store name from the caller's resolved identity and never lets a model name one.
 from __future__ import annotations
 
 import hashlib
+import json
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -33,12 +34,18 @@ __all__ = [
     "graph_name_for_state_root",
     "graph_scope",
     "graph_scopes",
+    "memory_claim_scope",
 ]
 
 
 _GRAPH_BACKEND = "relate"
 # Namespacing the filenames lets startup skip a previous backend's cursors even for unconfigured scopes.
 GRAPH_NAME_PREFIX = f"kg_{_GRAPH_BACKEND}_"
+
+
+def memory_claim_scope(graph: str, session_id: str, requester: str) -> str:
+    """Name a learning scope without storing the graph, session, or requester in the journal stamp."""
+    return hashlib.sha256(json.dumps([graph, session_id, requester]).encode()).hexdigest()
 
 
 @dataclass(frozen=True)

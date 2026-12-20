@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.history.session_runs import RedactedEventIds
+    from mindroom.knowledge_graph.ingestion import MemoryAnswers
 
 __all__ = ["KnowledgeGraphRuntime"]
 
@@ -28,6 +29,7 @@ class KnowledgeGraphRuntime:
     runtime_paths: RuntimePaths
     config_provider: Callable[[], Config | None]
     redacted_event_ids: RedactedEventIds
+    memory_answers: MemoryAnswers | None = None
     _store: GraphitiStore | None = field(default=None, init=False)
     _loop: SupervisedLoop | None = field(default=None, init=False)
 
@@ -57,6 +59,7 @@ class KnowledgeGraphRuntime:
             config_provider=self.config_provider,
             store=store,
             redacted_event_ids=self.redacted_event_ids,
+            memory_answers=self.memory_answers,
         )
         self._loop = SupervisedLoop("knowledge_graph_ingestion", worker.run)
         self._loop.start()

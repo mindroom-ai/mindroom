@@ -22,6 +22,7 @@ from mindroom.history.interrupted_replay import is_interrupted_replay_run
 from mindroom.history.run_checkpoint import is_recovered_run
 from mindroom.history.session_runs import DELEGATION_SESSION_PREFIX
 from mindroom.knowledge.search import KNOWLEDGE_SEARCH_TOOL_NAME
+from mindroom.knowledge_graph.scope import memory_claim_scope
 from mindroom.knowledge_graph.store import EpisodeInput, EpisodeKind
 from mindroom.llm.runs import RunRecord
 from mindroom.redaction import redact_sensitive_data, redact_sensitive_text
@@ -106,6 +107,7 @@ class RenderedEpisode:
     # `(seq, lines)`: its newest run's place in the log and how many of its lines it covers, or RUN_DONE once all.
     progress: _Progress
     requester_id: str | None
+    memory_source: tuple[str, str, str] | None = None
 
 
 def _iter_arg_strings(value: object) -> Iterator[str]:
@@ -260,50 +262,8 @@ def render_episodes(
     return rendered
 
 
-def _graph_admission(run: RunRecord, graph_name: str, requester: str | None) -> dict[str, object] | None:
-    proof = (run.metadata or {}).get(GRAPH_MEMORY_INPUT_KEY)
-    if (
-        isinstance(proof, dict)
-        and proof.get("claim_bound") is True
-        and proof.get("graph") == graph_name
-        and proof.get("sender") == requester
-    ):
-        return proof
-    return None
-
-
-def _graph_mutation_vetoes(
-    attempts: Sequence[LoggedRun],
-    graph_name: str,
-) -> set[str]:
-    """Keep singleton mutation vetoes from this session, including unfinished runs."""
-    excluded: set[str] = set()
-    for _, run in attempts:
-        if not isinstance(run, RunRecord):
-            continue
-        requester = run_requester(run)
-        proof = _graph_admission(run, graph_name, requester)
-        if proof is None or requester is None:
-            continue
-        actual = source_event_ids(run.metadata)
-        if proof.get("source_count") != 1:
-            continue  # A batch cannot attribute a mutation to any one sibling.
-        if not any(
-            call.tool_name == "memory" and (call.tool_args or {}).get("action") in ("add", "update", "delete")
-            for call in run.tools or ()
-        ):
-            continue
-        sources = proof.get("sources")
-        if isinstance(sources, list) and len(sources) == 1:
-            source = sources[0]
-            if isinstance(source, list) and len(source) == 2 and isinstance(source[0], str) and source[0] in actual:
-                excluded.add(source[0])
-    return excluded
-
-
 def render_human_episodes(
     completed: Sequence[LoggedRun],
-    attempts: Sequence[LoggedRun],
     *,
     after: _Progress,
     graph_name: str,
@@ -313,22 +273,18 @@ def render_human_episodes(
     display_names: Mapping[str, str],
     bot_ids: AbstractSet[str],
 ) -> list[RenderedEpisode]:
-    """Project eligible input from the redaction-checked turns, with vetoes from the same snapshot's whole log.
-
-    The first eligible occurrence owns the event's position, even if the cursor is already past it.
-    Unfinished attempts can supply a veto, never episode text.
-    """
+    """Render authenticated originals as candidates; journal acknowledgement decides which can be learned."""
     episodes: list[RenderedEpisode] = []
-    seen = _graph_mutation_vetoes(attempts, graph_name)
     for seq, run in completed:
         if not isinstance(run, RunRecord) or is_recovered_run(run) or is_interrupted_replay_run(run):
             continue
         requester = run_requester(run)
-        if requester is None or requester in bot_ids or is_draft_run(run):
+        if requester is None or requester in bot_ids or run.session_id is None or is_draft_run(run):
             continue
-        proof = _graph_admission(run, graph_name, requester)
+        scope = memory_claim_scope(graph_name, run.session_id, requester)
+        proof = (run.metadata or {}).get(GRAPH_MEMORY_INPUT_KEY)
         # A Steer can leave a completed run for tool replay without a terminal model answer.
-        if proof is None or run.terminal_answer() is None:
+        if not isinstance(proof, dict) or proof.get("scope") != scope or run.terminal_answer() is None:
             continue
         sources = proof.get("sources")
         if not isinstance(sources, list):
@@ -341,9 +297,8 @@ def render_human_episodes(
             if not isinstance(source, list) or len(source) != 2 or not all(isinstance(item, str) for item in source):
                 continue
             event_id, text = source
-            if event_id in seen or event_id not in answered or not event_id.startswith("$"):
+            if event_id not in answered or not event_id.startswith("$"):
                 continue
-            seen.add(event_id)
             progress = (seq, index)
             if progress <= after or not text.strip() or _MEMORY_COMMAND.match(text.lstrip()):
                 continue
@@ -362,6 +317,7 @@ def render_human_episodes(
                     episode,
                     progress,
                     requester,
+                    (event_id, scope, run.run_id),
                 ),
             )
     return episodes

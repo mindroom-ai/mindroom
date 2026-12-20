@@ -55,7 +55,7 @@ from mindroom.reply_presentation import (
 )
 from mindroom.response_sources import ResponseSources
 from mindroom.stop import SpanRegistry
-from mindroom.tool_system.call_record import recording_tool_calls, tool_call_summary_only
+from mindroom.tool_system.call_record import is_memory_mutation, recording_tool_calls, tool_call_summary_only
 from mindroom.tool_system.context_scope import current_tool_call
 from mindroom.tool_system.events import (
     ToolTraceEntry,
@@ -337,8 +337,7 @@ class _SpanToolCalls:
             call_id=call_id,
             entry_json=_entry_json(replace(entry, type="tool_call_started")),
             now_ns=time.time_ns(),
-            # Summary-only tool calls omit arguments, so an unknown memory action can't prove it was a read.
-            memory_mutation=tool_name == "memory" and (not args or args.get("action") in ("add", "update", "delete")),
+            memory_mutation=is_memory_mutation(tool_name, args),
         ):
             # A Stop committed before this start, or the span ended: the tool must not run. A synchronous tool's
             # hooks run on a thread the Stop's cancellation never reaches, so this refusal is what stops it.
