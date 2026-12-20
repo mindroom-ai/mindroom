@@ -1048,7 +1048,7 @@ def test_cli_output_save_failure_exits_255_with_call_id(
     submitted: list[str] = []
     result = format_shell_completion("finished", None, return_code=0)
     policy = ToolOutputFilePolicy(tmp_path, max_bytes=1, auto_save_threshold_bytes=1)
-    outcome = project_cli_result(f"[worker: w]\n{result}", policy, "run_shell_command")
+    outcome = project_cli_result(f"[worker: w]\n{result}", policy, ToolKey("shell", "run_worker_command"))
 
     class Client:
         def operation(self, payload):

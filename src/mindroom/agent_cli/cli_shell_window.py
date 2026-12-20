@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any
 from mindroom.agent_cli.context import PYTHON_CLI_NOTE
 from mindroom.agent_cli.lifetime import current_cli_lifetime
 from mindroom.agent_cli.shell_access import minimal_shell_problems
-from mindroom.agent_cli.shell_contract import SHELL_FUNCTION
+from mindroom.agent_cli.shell_contract import SHELL_FUNCTION, is_shell_command
 from mindroom.nested_callability import inline_nested_callable
 from mindroom.tool_system.agent_tool_calls import cli_dispatch_active
 from mindroom.tool_system.tool_function import CONFIRMATION_GATES
@@ -54,9 +54,9 @@ def standard_cli_eligible(
 
 
 def wrap_native_shell_window(toolkits: Sequence[AdaptedToolkit]) -> tuple[AdaptedToolkit, ...] | None:
-    """Return ``toolkits`` with the native `run_shell_command` running inside its own CLI window; None without one.
+    """Give each native shell command a CLI window, or return None if ordinary shell is unavailable.
 
-    ``toolkits`` are a run's, which offer each function name once; only the shell tool's own command is windowed,
+    The run offers each function name only once. Only commands from the shell toolkit get windows,
     whether the agent lists `shell` or a preset brings it in.
     """
     ordinary = next(
@@ -77,8 +77,7 @@ def wrap_native_shell_window(toolkits: Sequence[AdaptedToolkit]) -> tuple[Adapte
             functions=tuple(
                 replace(function, entrypoint=_windowed(function.entrypoint))
                 if function.gate not in CONFIRMATION_GATES
-                and (function.registered_toolkit, function.name)
-                in {("shell", SHELL_FUNCTION), ("shell", "run_worker_command")}
+                and is_shell_command(function.registered_toolkit, function.name)
                 else function
                 for function in toolkit.functions
             ),

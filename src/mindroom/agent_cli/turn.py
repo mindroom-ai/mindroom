@@ -50,10 +50,11 @@ from mindroom.agent_cli.session import (
     CliShuttingDownError,
     TurnToolBridge,
 )
-from mindroom.agent_cli.shell_contract import SHELL_FUNCTION, bound_agent_cli_shell_env
+from mindroom.agent_cli.shell_contract import WORKER_SHELL_FUNCTION, bound_agent_cli_shell_env, is_shell_command
 from mindroom.background_tasks import wait_for_future_until_complete
 from mindroom.cancellation import current_task_is_process_shutdown, request_task_cancel, task_is_process_shutdown
 from mindroom.config.tool_aliases import canonical_tool_name
+from mindroom.config.worker_backend import auxiliary_scratch_selected
 from mindroom.llm.events import ReportedCall, ToolCallOrigin, ToolCompleted, ToolStarted
 from mindroom.llm.runs import ThreadWorkerPlacementChangedError
 from mindroom.response_turn import PausedAttempt
@@ -213,7 +214,7 @@ def _structured_outcome(event: AgentToolCallStep, metadata: dict[str, object]) -
     assert result is not None
     code = metadata.get("exit_code")
     shell_exit = (
-        event.key in {ToolKey("shell", SHELL_FUNCTION), ToolKey("shell", "run_worker_command")}
+        is_shell_command(event.key.toolkit, event.key.function)
         and type(code) is int
         and (result.succeeded or not event.counts_as_tool_failure)
     )
@@ -1292,7 +1293,7 @@ class LiveTurnTools(TurnToolBridge):
                         arguments,
                         parent=call.receipt.parent_bash_call_id,
                         shell_leaf=partial(self._invoke_shell, binding, window=window)
-                        if key in {ToolKey("shell", SHELL_FUNCTION), ToolKey("shell", "run_worker_command")}
+                        if is_shell_command(key.toolkit, key.function)
                         else None,
                         authorize=authorize,
                     )
@@ -1318,14 +1319,17 @@ class LiveTurnTools(TurnToolBridge):
             result = str(exc)
         except (UnknownToolError, CliCatalogReloadedError) as exc:
             result = str(exc)
-            if key == ToolKey("shell", "run_worker_command") and isinstance(exc, UnknownToolError):
+            if key == ToolKey("shell", WORKER_SHELL_FUNCTION) and isinstance(exc, UnknownToolError):
                 context = self.catalog.runtime_context
                 if context is not None:
-                    result = (
-                        named_workers_refusal(context.agent_name, context.current_config, context.runtime_paths)
-                        or result
+                    reason = named_workers_refusal(
+                        context.agent_name,
+                        context.current_config,
+                        context.runtime_paths,
+                        auxiliary_scratch=auxiliary_scratch_selected(context.runtime_paths),
                     )
-                refused = True
+                    if reason is not None:
+                        result, refused = reason, True
         except (ValueError, PermissionError):
             result = "Tool is unavailable or arguments are invalid"
         except asyncio.CancelledError:
@@ -1362,7 +1366,7 @@ class LiveTurnTools(TurnToolBridge):
                     data["outcome"] = (
                         str(result)[:2048]
                         if operation.raw_result
-                        else project_cli_result(result, self._output_file_policy, key.function, allow_output_files)
+                        else project_cli_result(result, self._output_file_policy, key, allow_output_files)
                     )
                     call.receipt = ToolCallReceipt.model_validate(data)
             except Exception:  # Projection failure cannot undo an observed completed execution.

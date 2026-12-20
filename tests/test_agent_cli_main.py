@@ -19,6 +19,7 @@ from mindroom.agent_cli.main import _parse_arguments, _read_call_arguments, main
 from mindroom.script_runs.launch_contract import RUN_ID_ENV, digest_arguments
 from mindroom.script_runs.transport import ScriptGatewayTransport
 from mindroom.shell.output import format_shell_completion
+from mindroom.tool_system.tool_access import ToolKey
 from tests.workers_run_frames import FakeHTTPResponse, command_frames
 
 
@@ -960,7 +961,7 @@ def test_workers_run_prints_the_error_when_output_auto_save_fails(capsys, monkey
 
     result = format_shell_completion("finished", None, return_code=0)
     policy = ToolOutputFilePolicy(tmp_path, max_bytes=1, auto_save_threshold_bytes=1)
-    outcome = project_cli_result(f"[worker: w]\n{result}", policy, "run_worker_command")
+    outcome = project_cli_result(f"[worker: w]\n{result}", policy, ToolKey("shell", "run_worker_command"))
     _worker_client(monkeypatch, _completed(outcome))
 
     assert main(["workers", "run", "w", "--", "true"]) == 255

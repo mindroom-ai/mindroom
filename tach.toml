@@ -499,6 +499,7 @@ path = "mindroom.agent_cli.turn"
 depends_on = [
     "mindroom.workers.named",
     "mindroom.config.tool_aliases",
+    "mindroom.config.worker_backend",
     "mindroom.tool_system.runtime_context",
     "mindroom.agent_cli.approval",
     "mindroom.agent_cli.delegation",
@@ -634,8 +635,10 @@ expose = [
     "AGENT_CLI_WINDOW_HEADER",
     "AgentCliShellEnv",
     "SHELL_FUNCTION",
+    "WORKER_SHELL_FUNCTION",
     "bound_agent_cli_shell_env",
     "current_agent_cli_shell_env",
+    "is_shell_command",
     "unbound_agent_cli_shell_env",
 ]
 
@@ -1254,7 +1257,6 @@ depends_on = [
     "mindroom.shared_directories.paths",
     "mindroom.system_prompt",
     "mindroom.timing",
-    "mindroom.workers.named",
     "mindroom.workspaces",
     "mindroom.tool_system.context_scope",
     "mindroom.hooks.context",
