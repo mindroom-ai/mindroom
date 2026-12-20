@@ -15,6 +15,7 @@ from mindroom.config.worker_backend import (
     scratch_workers_enabled,
     worker_backend_kind,
 )
+from mindroom.delegation.fork_policy import SessionForkError
 from mindroom.delegation.state import child_execution_identity
 from mindroom.logging_config import get_logger
 from mindroom.runtime_resolution import resolve_agent_execution
@@ -336,25 +337,22 @@ def child_placement(
     config: Config,
     runtime_paths: RuntimePaths,
 ) -> DedicatedWorkerPlacement | None:
-    """Return the worker placement for one attempt of ``child``, failing closed for sandboxed children.
-
-    Non-sandboxed dedicated children recheck caller permission and backend and fall back to their normal worker when
-    no longer eligible. Sandboxed children NEVER fall back: any missing requirement raises
-    ``_SandboxedSubagentUnavailableError``.
-    """
+    """Recheck placement for this attempt; only ordinary non-sandboxed children may fall back."""
     if (refusal := validate_sandbox_child(child, config, runtime_paths)) is not None:
         raise _SandboxedSubagentUnavailableError(refusal)
-    if child.worker_sandbox is None and (
-        not child.dedicated_worker
-        or dedicated_worker_refusal(
+    if child.worker_sandbox is None:
+        if not child.dedicated_worker:
+            return None
+        refusal = dedicated_worker_refusal(
             child.caller_agent_name,
             config,
             runtime_paths,
             resource_profile=child.worker_resource_profile,
         )
-        is not None
-    ):
-        return None
+        if refusal is not None:
+            if child.workflow_fork_policy is not None:
+                raise SessionForkError(refusal)
+            return None
     return DedicatedWorkerPlacement(child.subagent_id, child.worker_resource_profile, child.worker_sandbox)
 
 

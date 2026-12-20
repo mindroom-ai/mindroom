@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -22,6 +22,7 @@ from mindroom.approval.tool_owners import required_approval_tool_names, validate
 from mindroom.delegation.audit import record_undelivered_child_steering
 from mindroom.delegation.background import DELEGATION_VETOED_KEY, child_snapshot, delegation_job, delegation_outcome
 from mindroom.delegation.cost import SubagentCost, receive_subagent_cost, subagent_cost_metadata
+from mindroom.delegation.fork_policy import FORK_POLICY, executed_fork_policy, validate_fork_policy
 from mindroom.delegation.hooks import after_delegation, before_delegation
 from mindroom.delegation.job_approvals import request_child_approvals
 from mindroom.delegation.lifecycle import (
@@ -65,6 +66,7 @@ from mindroom.delegation.storage import freeze_delegation_storage
 from mindroom.delegation.targets import DelegationTarget, resolve_delegation_target
 from mindroom.delegation.workers import validate_sandbox_target
 from mindroom.failure_text import failure_text
+from mindroom.history.summarizer import summary_config_guard
 from mindroom.knowledge.utils import resolve_agent_knowledge_access_async
 from mindroom.llm.events import RunFinished, ToolCompleted, ToolStarted
 from mindroom.llm.runs import (
@@ -118,6 +120,7 @@ from mindroom.workers.placements import placement_for_session
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+    from contextlib import AbstractContextManager
 
     from mindroom.approval.resume import ContinueRun, ResumeEvents
     from mindroom.config.main import Config
@@ -331,7 +334,17 @@ async def _run_child(
         resume=not fresh,
         steering=steering,
     ) as observation:
-        with approval_receipt_call_ids(partial(child_call_id, child.delegation_id)):
+        guard: AbstractContextManager[None] = nullcontext()
+        # Both new work and approved resumes cross this boundary; receipt-only recovery does not.
+        if child.workflow_fork_policy is not None:
+            check_config = partial(validate_fork_policy, child)
+            check_config(config)
+            live = live_delegation_config(config)
+            if live is not config:
+                check_config(live)
+            # Compaction can select a new config snapshot between provider requests in the same turn.
+            guard = summary_config_guard(child.session_id, check_config)
+        with guard, approval_receipt_call_ids(partial(child_call_id, child.delegation_id)):
             response = await _execute_child(
                 child,
                 observation=observation,
@@ -682,6 +695,26 @@ async def _continue_child(
     approval_calls: Sequence[ApprovalCall],
 ) -> RunRecord:
     """Apply child decisions and drive any further nested delegations under the config ``runner`` resumes with."""
+    if child.workflow_run_id is not None and child.workflow_fork_policy is None:
+        metadata = persisted.metadata or {}
+        if (saved := metadata.get(FORK_POLICY)) is not None and saved != executed_fork_policy(child, runner.config):
+            # Invalidate the paused row before a tool receipt can outlive a crash during this resume.
+            changes = {FORK_POLICY: None}
+            store, session = runner.storage.store, runner.storage.session
+            assert store is not None
+            if not await run_session_storage_operation(
+                lambda: store,
+                lambda opened: opened.patch_run_metadata(
+                    session.session_id,
+                    persisted.run_id,
+                    changes,
+                    session=session,
+                ),
+                session_id=session.session_id,
+            ):
+                msg = "Cannot verify the paused workflow child before approval resume."
+                raise RuntimeError(msg)
+            persisted.metadata = metadata | changes
     resume = _ObservedChildResume(runner)
     events, driver_calls = resume_from_approval(persisted, approval_calls, resume, runner.runtime_paths)
     return await _drive_delegations(
