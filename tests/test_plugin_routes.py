@@ -9,7 +9,7 @@ import sys
 import threading
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 import aiohttp
@@ -19,10 +19,11 @@ from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError
 from fastapi.testclient import TestClient
 from nio import store as nio_store
+from nio.durable import RecordKind, SyncRecord
 from starlette.testclient import WebSocketDenialResponse
 
 from mindroom.api import config_lifecycle, main
-from mindroom.api.app_state import ensure_app_state
+from mindroom.api.app_state import EmbeddedRuntime, ensure_app_state
 from mindroom.api.client_api import create_client_api_app
 from mindroom.api.client_sessions import ClientSessionStore, client_session_store
 from mindroom.api.listener import serve_listener
@@ -34,6 +35,7 @@ from mindroom.http_validation import validation_error_response
 from mindroom.matrix.client_session import MindRoomAsyncClient
 from mindroom.matrix.client_visible_messages import RawRoomEventResponse
 from mindroom.matrix.http_receiver import MatrixHttpTarget
+from mindroom.matrix.room_membership import invalidate_membership_lookups
 from mindroom.matrix_content_keys import EVENT_NONCE_KEY, STREAM_STATUS_KEY
 from mindroom.plugin_check import check_plugin
 from mindroom.plugin_testing import load_plugin
@@ -1061,6 +1063,11 @@ def _verification_state(case: str) -> nio.RoomGetStateResponse:
     return nio.RoomGetStateResponse(state, "!other:example.org" if case == "wrong-state-room" else ROOM)
 
 
+def _verification_bot(tmp_path: Path, matrix: nio.AsyncClient) -> SimpleNamespace:
+    config, paths = _config(tmp_path)
+    return SimpleNamespace(running=True, client=matrix, config=config, runtime_paths=paths)
+
+
 @pytest.mark.parametrize(
     ("case", "status"),
     [
@@ -1101,7 +1108,7 @@ def test_plugin_verifies_exact_message_revision_and_room_state(tmp_path: Path, c
     matrix = AsyncMock(spec=nio.AsyncClient, user_id=_READER_ID, access_token="")
     matrix.rooms = {ROOM: nio.MatrixRoom(ROOM, _READER_ID)}
     if case != "no-reader":
-        ensure_app_state(app).room_bots = {"agent": SimpleNamespace(running=True, client=matrix)}
+        ensure_app_state(app).room_bots = {"agent": _verification_bot(tmp_path, matrix)}
     original, edits, revision, thread = _verification_message(case)
 
     async def send(response_type: type, _method: str, path: str, **_kwargs: object) -> object:
@@ -1142,6 +1149,89 @@ def test_plugin_verifies_exact_message_revision_and_room_state(tmp_path: Path, c
         matrix.room_get_state.assert_awaited_once_with(ROOM)
     else:
         matrix._send.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "change",
+    ["none", "invite", "policy", "redaction", "bot", "client", "config", "runtime", "revoked", "revoked-with-error"],
+)
+def test_plugin_rechecks_room_and_caller_after_history_io(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+) -> None:
+    """A predecessor read may finish after a coherent snapshot has already lost authority."""
+    app, client = _published_client(tmp_path, _VERIFICATION_ROUTE)
+    state = ensure_app_state(app)
+    state.embedded = Mock(spec=EmbeddedRuntime)
+    matrix = AsyncMock(spec=nio.AsyncClient, user_id=_READER_ID, access_token="")
+    room = nio.MatrixRoom(ROOM, _READER_ID)
+    room.add_member(ALICE, None, None)
+    room.add_member(_READER_ID, None, None)
+    matrix.rooms = {ROOM: room}
+    bot = _verification_bot(tmp_path, matrix)
+    bots = {"agent": bot}
+    state.room_bots = bots
+    sessions = client_session_store(app)
+    session = sessions.create(ALICE)
+
+    snapshot = _verification_state("original")
+    snapshot.events[0]["unsigned"] = {"replaces_state": "$previous"}
+    matrix.room_get_state.return_value = snapshot
+
+    async def send(response_type: type, _method: str, _path: str, **_kwargs: object) -> object:
+        if response_type is RawRoomEventResponse:
+            return RawRoomEventResponse.from_dict(_message_row(), ROOM)
+        return response_type.from_dict({"chunk": []})
+
+    async def read_predecessor(value: str, event: str) -> nio.RoomGetEventResponse:
+        assert (value, event) == (ROOM, "$previous")
+        assert matrix.room_get_state.await_count == 1
+        events = {
+            "invite": _state_row("m.room.member", "@guest:example.org", membership="invite"),
+            "policy": _state_row(_POLICY_TYPE, "rule", enabled=False),
+            "redaction": {"type": "m.room.redaction", "redacts": "$policy"},
+        }
+        if change in events:
+            invalidate_membership_lookups(
+                [SyncRecord(RecordKind.TIMELINE, ROOM, events[change])],
+                account_id=_READER_ID,
+            )
+        elif change == "bot":
+            bots["agent"] = SimpleNamespace(**vars(bot))
+        elif change.startswith("revoked"):
+            sessions.revoke(session.token)
+        else:
+            replacement = {
+                "client": (bot, "client", AsyncMock(spec=nio.AsyncClient, user_id=_READER_ID, rooms={ROOM: room})),
+                "config": (bot, "config", bot.config.model_copy()),
+                "runtime": (state, "embedded", Mock(spec=EmbeddedRuntime)),
+            }.get(change)
+            if replacement is not None:
+                monkeypatch.setattr(*replacement)
+        if change == "revoked-with-error":
+            msg = "No predecessor response"
+            raise nio.RemoteProtocolError(msg)
+        previous = _state_row("m.room.member", ALICE, timestamp=160, membership="join")
+        previous.update(event_id="$previous", sender=ALICE)
+        result = nio.RoomGetEventResponse.from_dict(previous)
+        assert isinstance(result, nio.RoomGetEventResponse)
+        return result
+
+    matrix._send.side_effect = send
+    matrix.room_get_event.side_effect = read_predecessor
+    response = client.get(
+        f"/api/plugins/demo/rooms/{quote(ROOM, safe='')}/verify",
+        headers={"Authorization": f"Bearer {session.token}"},
+        params={"revision": "$message"},
+    )
+
+    matrix.room_get_event.assert_awaited_once_with(ROOM, "$previous")
+    if change.startswith("revoked"):
+        assert response.status_code == 401, response.text
+    else:
+        assert response.status_code == 200, response.text
+        assert (response.json() is not None) == (change == "none")
 
 
 _PROOF_ROUTE = """
@@ -1191,7 +1281,7 @@ def test_plugin_verifies_encrypted_revision_using_responder_self_read(tmp_path: 
     assert matrix.olm is not None
     matrix.olm.create_outbound_group_session(ROOM)
     matrix.olm.outbound_group_sessions[ROOM].shared = True
-    ensure_app_state(app).room_bots = {"agent": SimpleNamespace(running=True, client=matrix)}
+    ensure_app_state(app).room_bots = {"agent": _verification_bot(tmp_path, matrix)}
     original = _message_row(**{EVENT_NONCE_KEY: _ORIGINAL_NONCE})
     replacement = _replacement_row("$final", 250)
     if case != "no-nonce":
@@ -1263,12 +1353,9 @@ def _encrypt_verification_row(matrix: MindRoomAsyncClient, row: dict) -> dict:
 def test_plugin_verifies_the_authenticated_callers_unedited_source(tmp_path: Path, case: str) -> None:
     """A reply may be threaded on its source, but the original source and its author must still match."""
     app, client = _published_client(tmp_path, _PROOF_ROUTE)
-    config, paths = _config(tmp_path)
     matrix = AsyncMock(spec=nio.AsyncClient, user_id=_READER_ID, access_token="")
     matrix.rooms = {ROOM: nio.MatrixRoom(ROOM, _READER_ID)}
-    ensure_app_state(app).room_bots = {
-        "agent": SimpleNamespace(running=True, client=matrix, config=config, runtime_paths=paths),
-    }
+    ensure_app_state(app).room_bots = {"agent": _verification_bot(tmp_path, matrix)}
     reply = _message_row(timestamp=250, **{"m.relates_to": {"rel_type": "m.thread", "event_id": "$source"}})
     source = _message_row("$source", timestamp=200)
     source["sender"] = "@other:example.org" if case == "wrong-author" else ALICE

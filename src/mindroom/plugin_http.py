@@ -65,6 +65,7 @@ from mindroom.matrix.agent_authored import carries_agent_authored_marker
 from mindroom.matrix.client_visible_messages import read_verified_message
 from mindroom.matrix.history_visibility import RoomHistory, RoomHistoryState, is_valid_history_timestamp
 from mindroom.matrix.reserved_content import validate_plugin_content_keys
+from mindroom.matrix.room_membership import capture_room_dispatch_evidence
 from mindroom.matrix.room_power import (
     ROOM_ADMIN_POWER_LEVEL,
     send_power_level,
@@ -401,9 +402,14 @@ async def verified_message_room_state(
         or (source_event_id is not None and not is_valid_history_timestamp(source_timestamp_ms))
     ):
         return None
-    bots = ensure_app_state(request.app).room_bots
+    app_state = ensure_app_state(request.app)
+    runtime, bots = app_state.embedded, app_state.room_bots
     bot = joined_bot(bots, room_id, sender_id) if bots is not None else None
     if bot is None or (client := bot.client) is None:
+        return None
+    config, paths = bot.config, bot.runtime_paths
+    room_evidence = capture_room_dispatch_evidence(client, room_id)
+    if room_evidence is None:
         return None
     source = (
         (source_event_id, source_timestamp_ms)
@@ -412,8 +418,8 @@ async def verified_message_room_state(
     )
     if source is not None and not is_human_room_trigger_actor(
         user.user_id,
-        bot.config,
-        bot.runtime_paths,
+        config,
+        paths,
         room_id=room_id,
     ):
         return None
@@ -431,11 +437,26 @@ async def verified_message_room_state(
         source,
     )
 
+    snapshot = None
     with suppress(HTTPException):  # Unavailable Matrix evidence must never grant access.
         snapshot = await bounded_room_read(room_id, read, "Message or room state could not be verified.")
-        if bot.running and bot.client is client and room_id in client.rooms:
-            return snapshot
-    return None
+
+    # History reads can outlast the snapshot; recheck at return without yielding again.
+    if authenticated_client_user_id(request) != user.user_id:
+        return None
+    current = ensure_app_state(request.app)
+    return (
+        snapshot
+        if snapshot is not None
+        and current.embedded is runtime
+        and (current_bots := current.room_bots) is not None
+        and joined_bot(current_bots, room_id, sender_id) is bot
+        and bot.client is client
+        and bot.config is config
+        and bot.runtime_paths is paths
+        and room_evidence()
+        else None
+    )
 
 
 @asynccontextmanager
