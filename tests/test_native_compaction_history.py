@@ -127,7 +127,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.config.main import Config
-    from mindroom.history.request_size import RequestFrame
+    from mindroom.history.request_size import RequestFrame, RequestSize
     from mindroom.history.runtime import PreparedScopeHistory
     from mindroom.history.types import (
         CompactionLifecycle,
@@ -2045,6 +2045,49 @@ async def test_foreground_native_provider_failure_reports_the_error_and_falls_ba
 
 
 @pytest.mark.asyncio
+async def test_required_portable_compaction_counts_canonical_sizing_toward_deadline(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An over-limit server-managed route can spend the summary budget switching to canonical history."""
+    model = responses_adapter(tmp_path, store=False)
+    native = model.native_compaction_settings(threshold=10_000, history_generation="", allow_authored=False)
+    assert native is not None
+    assert not model.capabilities.native_compaction_client_triggered
+    config, context, _warm = _native_scope_fixture(tmp_path, model, native)
+    config.models["default"] = ModelConfig(provider="openai", id=model.identity.id, context_window=120_000)
+    config.defaults.compaction = CompactionConfig(
+        threshold_tokens=10_000,
+        replay_window_tokens=12_000,
+        reserve_tokens=1_000,
+        timeout_seconds=10,
+    )
+    elapsed = 0.0
+    real_size = RequestSizer.size
+
+    def charge_canonical_size(self: RequestSizer, request: ModelRequest, *, now: float | None = None) -> RequestSize:
+        nonlocal elapsed
+        if self.model is model and request.native_compaction is None:
+            elapsed = 10.0
+        return real_size(self, request, now=now)
+
+    monkeypatch.setattr("mindroom.history.summary_call.monotonic", lambda: elapsed)
+    monkeypatch.setattr(RequestSizer, "size", charge_canonical_size)
+    portable = summary_model("Unexpected portable summary.")
+    install_model_providers(monkeypatch, {"default": portable})
+
+    prepared = await _prepare(model, config, context)
+
+    assert elapsed == 10.0
+    assert prepared.compaction_decision.reason == "request_exceeds_limit"
+    assert not portable.requests
+    assert prepared.compaction_reply_outcome == "timeout"
+    assert prepared.native_history is not None
+    assert prepared.native_history.native_compaction is None
+    assert _finalize(prepared).replays_persisted_history
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("native_stalls", [True, False], ids=["native-expiry", "portable-handoff"])
 async def test_foreground_native_and_portable_share_the_deadline(
     tmp_path: Path,
@@ -2063,8 +2106,18 @@ async def test_foreground_native_and_portable_share_the_deadline(
     portable = summary_model([Await(lambda: asyncio.sleep(0.75)), *summary_steps("Too late.")])
     install_model_providers(monkeypatch, {"default": portable})
     lifecycle = RecordingCompactionLifecycle()
+    real_size = RequestSizer.size
+    canonical_resizes = 0
+
+    def count_canonical_size(self: RequestSizer, request: ModelRequest, *, now: float | None = None) -> RequestSize:
+        nonlocal canonical_resizes
+        canonical_resizes += int(self.model is model and request.native_compaction is None)
+        return real_size(self, request, now=now)
+
+    monkeypatch.setattr(RequestSizer, "size", count_canonical_size)
 
     prepared = await _prepare(model, config, context, lifecycle=lifecycle)
+    assert canonical_resizes == int(not native_stalls)
     final = _finalize(prepared)
 
     assert len(wire.requests) == 1

@@ -705,13 +705,17 @@ async def prepare_scope_history(
 
     required = compaction_decision.mode == "required"
     if required:
-        # Portable compaction and fitted replay after its failure use canonical history and counts.
-        if native_history is not None and native_history.native_compaction is not None:
-            native_history = native_history.without_native_compaction()
-            request_size = await asyncio.to_thread(sizer.size, with_native_history(sized.request, native_history))
         deadline = deadline or CompactionDeadline(execution_plan.compaction_timeout_seconds)
         if pipeline_timing is not None:
             pipeline_timing.mark("required_compaction_start")
+        # Fitted replay still needs canonical history when too little time remains to size a portable fold.
+        if native_history is not None and native_history.native_compaction is not None:
+            native_history = native_history.without_native_compaction()
+            request_size = (
+                request_size
+                if deadline.expired
+                else await asyncio.to_thread(sizer.size, with_native_history(sized.request, native_history))
+            )
         fork = (
             None
             if deadline.expired

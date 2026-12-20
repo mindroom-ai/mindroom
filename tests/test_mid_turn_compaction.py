@@ -2992,6 +2992,41 @@ async def test_indirect_compaction_failure_reaches_the_continuing_model(
 
 
 @pytest.mark.asyncio
+async def test_manual_mid_turn_deadline_includes_request_sizing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config, paths = _config(tmp_path, enabled=False)
+    assert config.defaults.compaction is not None
+    config.defaults.compaction.timeout_seconds = 10
+    model = ScriptedModel([calls(tool_call("compact_context", "fold")), answer("Done")])
+    summary = summary_model("Unexpected summary.")
+    install_model_providers(monkeypatch, {"summary": summary})
+    elapsed = 0.0
+    real_size = RequestSizer.size
+
+    def expire_during_size(self: RequestSizer, request: ModelRequest, *, now: float | None = None) -> RequestSize:
+        nonlocal elapsed
+        if self.model is model:
+            elapsed = 10.0
+        return real_size(self, request, now=now)
+
+    monkeypatch.setattr("mindroom.history.summary_call.monotonic", lambda: elapsed)
+    monkeypatch.setattr(RequestSizer, "size", expire_during_size)
+    hook_context, observed = _observed_compaction_hooks(config, paths)
+    agent = _Agent(model, config, paths, extra_toolkits=(_compact_context_toolkit(config, paths),))
+
+    with tool_runtime_context(hook_context):
+        record = await _run(agent, "Do the task")
+
+    assert elapsed == 10.0
+    assert not summary.requests
+    assert not observed
+    assert record.status is RunStatus.completed
+    assert "compaction summary timed out" in model.requests[1].messages[-1].get_content_string()
+
+
+@pytest.mark.asyncio
 async def test_manual_compaction_noop_reports_a_skip_not_an_error(tmp_path: Path, summary_calls: SummaryCalls) -> None:
     config, paths = _config(tmp_path, enabled=False)
     model = ScriptedModel([answer("Done")])

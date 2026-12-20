@@ -518,7 +518,6 @@ async def _prepare_request(compaction: _MidTurnCompaction, state: LoopState) -> 
 
     inputs, policy = compaction.resolve_live()
     plan = inputs.execution_plan
-    messages = state.messages
     live_request = state.request()
     scope_fold = compaction.scope_fold
     if scope_fold is not None:
@@ -555,6 +554,8 @@ async def _prepare_request(compaction: _MidTurnCompaction, state: LoopState) -> 
         await _maybe_emit_meter_without_full_size(compaction, state, limit=plan.limit_tokens)
         return
     try:
+        # An explicit fold is already due; automatic sizing still decides whether to compact at all.
+        deadline = CompactionDeadline(plan.compaction_timeout_seconds) if requested else None
         request_size = await _size_request_if_compaction_due(
             compaction,
             policy,
@@ -564,18 +565,18 @@ async def _prepare_request(compaction: _MidTurnCompaction, state: LoopState) -> 
         )
         if request_size is None:
             return
-        deadline = CompactionDeadline(plan.compaction_timeout_seconds)
-        layout = _layout(messages, compaction.prompt_id, scoped=scope_fold is not None)
+        deadline = deadline or CompactionDeadline(plan.compaction_timeout_seconds)
+        deadline.remaining()
+        layout = _layout(state.messages, compaction.prompt_id, scoped=scope_fold is not None)
         if not layout.folded and all(is_compaction_summary(message) for message in layout.history):
             # Nothing but an earlier summary would fold, so compacting again cannot shrink the request.
             fold: _Fold | str | None = None
         else:
-            hook_mode: CompactionMode = "manual" if requested else "auto"
             fold = await _summarize(
                 compaction,
                 policy,
                 layout,
-                messages,
+                state.messages,
                 state.record,
                 scope_fold,
                 request_size.tokens,
@@ -592,7 +593,7 @@ async def _prepare_request(compaction: _MidTurnCompaction, state: LoopState) -> 
                 ),
                 on_committed=take_request,
                 deadline=deadline,
-                hook_mode=hook_mode,
+                hook_mode="manual" if requested else "auto",
                 focus=request.focus if request is not None else None,
             )
     except ConversationChangedError:
