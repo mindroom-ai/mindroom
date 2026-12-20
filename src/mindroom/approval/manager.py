@@ -16,7 +16,7 @@ from weakref import WeakValueDictionary
 from yaml import YAMLError
 
 from mindroom.approval.events import card_approvable
-from mindroom.approval.placement import approval_card_arguments, scratch_approval_digest
+from mindroom.approval.placement import approval_card_arguments
 from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.contacts.parties import party_name, resolve_target
@@ -522,7 +522,7 @@ class ApprovalManager:
         delivery_id = f"scheduled-approval:{binding.task_id}"
         arguments = json.loads(binding.arguments_json)
         any_arguments_offered = any_arguments_offered and (
-            scratch_approval_digest(binding.tool_name, arguments, self.runtime_paths) is None
+            approval_card_arguments(binding.tool_name, arguments, self.runtime_paths, fresh_worker=True)[1] is None
         )
         reservation = await self._prepare_approval_card(
             approval_id=delivery_id,

@@ -10448,6 +10448,7 @@ depends_on = [
     "mindroom.matrix_content_keys",
     "mindroom.entity_resolution",
     "mindroom.approval.manager",
+    "mindroom.approval.placement",
     "mindroom.approval.tool_approval",
     "mindroom.config.resolution",
     "mindroom.scheduling.recurring_schedule",

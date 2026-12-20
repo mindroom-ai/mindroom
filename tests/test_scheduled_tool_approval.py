@@ -2339,7 +2339,7 @@ async def test_worker_command_discovery_does_not_make_auxiliary_scratch_schedula
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("jobs_enabled", [False, True], ids=["inline", "jobs"])
-@pytest.mark.parametrize("mode", ["files", "workspace", "revoked"])
+@pytest.mark.parametrize("mode", ["files", "workspace", "revoked", "fresh"])
 async def test_assembled_scheduled_worker_uses_its_own_live_grant(  # noqa: C901, PLR0915 - schedule, approve, arm, and run the same call
     tmp_path: Path,
     journal_database: Callable[[], EventJournalStore],
@@ -2366,10 +2366,16 @@ async def test_assembled_scheduled_worker_uses_its_own_live_grant(  # noqa: C901
     source = _code_config()
     source.background_tool_jobs.enabled = jobs_enabled
     source.tool_approval.rules = [ApprovalRuleConfig(match="run_worker_command", action="require_approval")]
+    if mode == "fresh":
+        source.tool_approval.scheduled_any_arguments = True
+        source.tool_approval.rules.insert(
+            0,
+            ApprovalRuleConfig(match="run_worker_command", arguments={"sandbox": True}, action="auto_approve"),
+        )
     source.agents[_AGENT].tools = ["shell", "scheduler"]
     source.agents[_AGENT].worker_scope = "user_agent"
     source.agents[_AGENT].worker_tools = ["shell"]
-    source.agents[_AGENT].named_workers = 1
+    source.agents[_AGENT].named_workers = 2 if mode == "fresh" else 1
     config = bind_runtime_paths(source, paths)
     live = config
     context = replace(_turn_context(config), turn_id="turn", config_provider=lambda: live)
@@ -2382,7 +2388,9 @@ async def test_assembled_scheduled_worker_uses_its_own_live_grant(  # noqa: C901
     if mode == "files":
         arguments |= {"inputs": ["source"], "outputs": ["result"]}
     journal = journal_database()
-    manager = _manager(journal, tmp_path, [])
+    sent: list[MatrixDelivery] = []
+    manager = _manager(journal, tmp_path, sent)
+    manager.runtime_paths = paths
     task_runtime = scheduled_task_runtime(paths, scheduling_bot(context.client), config=config)
     runtime = await tool_job_runtime(paths.storage_root) if jobs_enabled else None
     coordinator = ToolJobRuntimeCoordinator(
@@ -2450,6 +2458,16 @@ async def test_assembled_scheduled_worker_uses_its_own_live_grant(  # noqa: C901
             middleware = agent_tool_middleware(build)
             call = ToolCallContext(run_id="run", session_id="session", call_id="schedule", user_id=_REQUESTER)
             async with execution_resources(response=True, jobs_enabled=jobs_enabled):
+                if mode == "fresh":
+                    for label, immediate in [("isolate", arguments | {"sandbox": True}), ("inherit", arguments)]:
+                        result = await run_tool_call(
+                            build.spec.functions["run_worker_command"],
+                            immediate,
+                            replace(call, call_id=label),
+                            middleware=middleware,
+                        )
+                        assert result.succeeded, result.failure_text
+                    assert [request["sandbox"] for _, request in posts] == [True, True]
                 scheduled = await run_tool_call(
                     build.spec.functions["schedule_tool_call"],
                     {
@@ -2463,6 +2481,11 @@ async def test_assembled_scheduled_worker_uses_its_own_live_grant(  # noqa: C901
                 )
                 assert scheduled.succeeded, scheduled.failure_text
                 [task] = _persisted_workflows(context)
+                if mode == "fresh":
+                    [card] = sent
+                    assert card.payload["arguments"] == arguments
+                    assert "scheduled_scope_options" not in card.payload
+                    assert "arguments_json" not in task.workflow.message
                 decision = await handle_card_response_for_test(
                     manager,
                     room_id=_ROOM,
@@ -2477,7 +2500,8 @@ async def test_assembled_scheduled_worker_uses_its_own_live_grant(  # noqa: C901
                     await manager.arm_scheduled_call_approval(task.task_id, digest, any_arguments_allowed=False)
                     == "armed"
                 )
-                with tool_runtime_context(replace(context, turn_id="fire", _matrix_reply_available=False)):
+            with tool_runtime_context(replace(context, turn_id="fire", _matrix_reply_available=False)):
+                async with execution_resources(response=True, jobs_enabled=jobs_enabled):
                     finished = await run_tool_call(
                         build.spec.functions["run_scheduled_call"],
                         {"task_id": task.task_id},
@@ -2489,7 +2513,10 @@ async def test_assembled_scheduled_worker_uses_its_own_live_grant(  # noqa: C901
             assert not posts
         else:
             assert finished.succeeded, finished.failure_text
-            assert len(posts) == 1
+            assert len(posts) == (3 if mode == "fresh" else 1)
+        if mode == "fresh":
+            assert posts[2][1].get("sandbox") is not True
+            assert posts[2][1]["worker_key"] != posts[0][1]["worker_key"]
         assert "run_worker_command" in checked
         if mode == "files":
             assert (workspace / "result").read_bytes() == b"two"

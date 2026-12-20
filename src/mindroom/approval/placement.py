@@ -74,7 +74,10 @@ def approval_card_arguments(
     fresh_worker: bool = False,
     worker_options: Mapping[str, object] | None = None,
 ) -> tuple[dict[str, Any], str | None]:
-    """Project the card preview and its binding from one snapshot before any awaits."""
+    """Project the card preview and its binding from one snapshot before any awaits.
+
+    Set ``fresh_worker`` for a call running in a later reply, which cannot inherit this reply's worker lock.
+    """
     placement = _scratch_placement(name, arguments, runtime_paths)
     args = dict(arguments or {})
     if name != "run_worker_command":

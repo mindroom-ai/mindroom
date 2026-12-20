@@ -18,7 +18,7 @@ from mindroom.approval.auto_approve_windows import auto_approve_expires_at
 from mindroom.approval.manager import (
     ApprovalActionResult,
 )
-from mindroom.approval.placement import approval_arguments, scratch_approval_digest
+from mindroom.approval.placement import approval_arguments, approval_card_arguments
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.config.approval import ApprovalRuleConfig
 from mindroom.constants import RuntimePaths, resolve_config_relative_path
@@ -688,7 +688,9 @@ def scheduled_call_offers_any_arguments(
     """
     if not config.tool_approval.scheduled_any_arguments or approver_id != requester_id or authored_confirmation:
         return False
-    if runtime_paths is not None and scratch_approval_digest(tool_name, arguments, runtime_paths) is not None:
+    if runtime_paths is not None and (
+        approval_card_arguments(tool_name, arguments, runtime_paths, fresh_worker=True)[1] is not None
+    ):
         return False
     operation = grant_operation(
         config,
