@@ -120,11 +120,15 @@ class ResponsePayloadPreparation:
     context_ready_monotonic: float
     # A route's ``ROUTE_REVISION_KEY`` as it arrived: which edit of its lone message its prompt is.
     routed_revision: Any = None
-    human_route: bool = False
     authored_route_sender: str | None = None
     commit_routed_edit: _CommitRoutedEdit | None = None
     on_model_response_selected: Callable[[], Awaitable[None]] | None = None
     select_team_mode: bool = False
+
+    @property
+    def human_route(self) -> bool:
+        """Whether the route carries the original human sender."""
+        return self.authored_route_sender is not None
 
 
 @dataclass

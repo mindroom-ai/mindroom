@@ -15802,6 +15802,7 @@ expose = [
     "acknowledged_authored_reply",
     "client_origins",
     "client_rooms",
+    "client_session_guard",
     "client_stream",
     "client_user_oauth_access_token",
     "event_source_delivery_receipts",

@@ -519,7 +519,7 @@ class LoadedPlugin:
         async def run() -> object:
             event_id = f"$message{next(self._event_ids)}"
             context = await self._turn_context(agent, sender, room, event_id)
-            if event not in _TURN_EVENTS and event != EVENT_TURN_AUTHORED:
+            if event not in BUILTIN_EVENT_NAMES:
                 # A custom event runs in the conversation of the tool call that emits it.
                 with tool_runtime_context(context), custom_event_scope():
                     return await emit_custom_event(fields["source_plugin"], event, fields["payload"])
@@ -539,7 +539,13 @@ class LoadedPlugin:
         if canonical_human_requester_id(sender, self.config, self.runtime_paths) is None:
             msg = "An authored turn needs a human sender."
             raise TurnRefused(msg)
-        if not sender_has_explicit_reply_access(sender, context.agent_name, self.config, self.runtime_paths):
+        agent = self.config.agents.get(context.agent_name)
+        if agent is None or not sender_has_explicit_reply_access(
+            sender,
+            context.agent_name,
+            self.config,
+            self.runtime_paths,
+        ):
             return None
 
         async def current() -> bool:
@@ -582,7 +588,7 @@ class LoadedPlugin:
             server_timestamp_ms=fields.get("server_timestamp_ms", 1),
             agent_name=context.agent_name,
             agent_user_id=context.client.user_id,
-            model_name=self.config.agents[context.agent_name].model,
+            model_name=agent.model,
             room_id=context.target.room_id,
             thread_id=context.target.resolved_thread_id,
             mention_user_ids=fields.get("mention_user_ids"),

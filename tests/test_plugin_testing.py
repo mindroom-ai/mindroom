@@ -25,7 +25,7 @@ from mindroom.plugin_api import (
 from mindroom.plugin_testing import LoadedPlugin, TurnRefused, load_plugin
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Iterator, Sequence
+    from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
 
 # Turn authorization stays as a deployment has it, without MindRoom's own test bypass.
 pytestmark = pytest.mark.usefixtures("enforce_turn_authorization")
@@ -40,6 +40,32 @@ CONFIG = {"agents": {"helper": {"display_name": "Helper", "tools": ["greeter"], 
 HOST_CONFIG = {"agents": {"host": {"display_name": "Host", "tools": ["greeter"], "rooms": ["lobby"]}}}
 SETTINGS = {"greeting": "Howdy"}
 ROUTES = f"/api/plugins/greeter/rooms/{ROOM}"
+
+
+_AUTHORED_ROUTE = IsolatedModelRoute(
+    model_name="default",
+    provider="openai",
+    model_id="fixture",
+    api="chat_completions",
+    endpoint="http://127.0.0.1:1/v1/chat/completions",
+)
+
+
+def _recording_completion() -> tuple[list[str], Callable[[IsolatedModelRoute, str, Sequence[str]], Awaitable[str]]]:
+    prompts: list[str] = []
+
+    async def complete(_route: IsolatedModelRoute, prompt: str, _instructions: Sequence[str]) -> str:
+        prompts.append(prompt)
+        return "fake answer"
+
+    return prompts, complete
+
+
+def _entity_user_id(plugin: LoadedPlugin, name: str) -> str:
+    (user_id,) = (
+        user for user, entity in entity_directory(plugin.config, plugin.runtime_paths).items() if entity.name == name
+    )
+    return user_id
 
 
 @pytest.fixture
@@ -67,8 +93,7 @@ def test_a_route_posts_as_the_rooms_poster_and_streams_to_a_member(plugin: Loade
 
     A client keeps working after a `with` block of its own, and its streams still end when its user signs out.
     """
-    directory = entity_directory(plugin.config, plugin.runtime_paths)
-    (helper,) = (user for user, entity in directory.items() if entity.name == "helper")
+    helper = _entity_user_id(plugin, "helper")
     room = plugin.add_room(ROOM, members={ALICE: "Alice", helper: "Helper"})
 
     with plugin.client(ALICE) as alice:
@@ -93,8 +118,7 @@ def test_a_route_posts_as_the_rooms_poster_and_streams_to_a_member(plugin: Loade
 
 def test_a_route_reads_the_room_as_set_up(plugin: LoadedPlugin) -> None:
     """A route reads the room as set up; the kit's rooms take no state writes, so a thread mode its admin sets is 503."""
-    directory = entity_directory(plugin.config, plugin.runtime_paths)
-    (helper,) = (user for user, entity in directory.items() if entity.name == "helper")
+    helper = _entity_user_id(plugin, "helper")
     plugin.add_room(
         ROOM,
         members={ALICE: "Alice", BOB: "Bob", helper: "Helper"},
@@ -138,8 +162,7 @@ def test_a_room_is_direct_as_running_agents_tell_and_no_load_sees_another_ones_a
     ]
     for index, (people, direct, expected) in enumerate(cases):
         with load_plugin(EXAMPLE, tmp_path / str(index), config=CONFIG, settings=SETTINGS) as plugin:
-            directory = entity_directory(plugin.config, plugin.runtime_paths)
-            (helper,) = (user for user, entity in directory.items() if entity.name == "helper")
+            helper = _entity_user_id(plugin, "helper")
             plugin.add_room(ROOM, members={**people, helper: "Helper"}, direct=direct)
 
             assert plugin.client(ALICE).get(f"{ROUTES}/about").json()["direct"] is expected
@@ -224,8 +247,7 @@ async def test_a_member_of_a_room_the_agent_serves_is_admitted_by_its_room_key(t
 def test_a_route_lists_the_agents_a_room_grant_admits_before_any_turn(tmp_path: Path) -> None:
     """A route's agent list reads the room grants as running agents do for it, with no turn having read them first."""
     with load_plugin(EXAMPLE, tmp_path, config=HOST_CONFIG, settings=SETTINGS) as plugin:
-        directory = entity_directory(plugin.config, plugin.runtime_paths)
-        (host,) = (user for user, entity in directory.items() if entity.name == "host")
+        host = _entity_user_id(plugin, "host")
         plugin.add_room(ROOM, members={BOB: "Bob", host: "Host"}, key="lobby")
 
         about = plugin.client(BOB).get(f"{ROUTES}/about")
@@ -350,21 +372,9 @@ async def test_each_event_returns_what_its_hooks_give_mindroom(plugin: LoadedPlu
 async def test_authored_harness_refreshes_and_preserves_both_vetoes(plugin: LoadedPlugin) -> None:
     """The fake completion is called once only when both authorizer results still allow it."""
     plugin.add_room(ROOM, members={ALICE: "Alice"})
-    route = IsolatedModelRoute(
-        model_name="default",
-        provider="openai",
-        model_id="fixture",
-        api="chat_completions",
-        endpoint="http://127.0.0.1:1/v1/chat/completions",
-    )
-    prompts: list[str] = []
+    prompts, complete = _recording_completion()
 
-    async def complete(_route: IsolatedModelRoute, prompt: str, _instructions: Sequence[str]) -> str:
-        prompts.append(prompt)
-        return "fake answer"
-
-    directory = entity_directory(plugin.config, plugin.runtime_paths)
-    (helper,) = (user for user, entity in directory.items() if entity.name == "helper")
+    helper = _entity_user_id(plugin, "helper")
 
     async def fire(body: str, mentioned: str) -> object:
         return await plugin.fire(
@@ -374,7 +384,7 @@ async def test_authored_harness_refreshes_and_preserves_both_vetoes(plugin: Load
             room=ROOM,
             body=body,
             mention_user_ids=(mentioned,),
-            model_route=route,
+            model_route=_AUTHORED_ROUTE,
             complete=complete,
         )
 
@@ -382,6 +392,23 @@ async def test_authored_harness_refreshes_and_preserves_both_vetoes(plugin: Load
     assert await fire("allow", helper) == AuthoredReply("2: fake answer")
     assert await fire("revoke", helper) == AuthoredReply("2: refused")
     assert prompts == ["allow"]
+
+
+@pytest.mark.asyncio
+async def test_authored_harness_never_offers_a_team(tmp_path: Path) -> None:
+    """An explicitly granted team can answer normally but cannot receive an authored offer."""
+    config = {
+        **CONFIG,
+        "teams": {
+            "helpers": {"display_name": "Helpers", "role": "Help", "agents": ["helper"], "access": {"users": [ALICE]}},
+        },
+    }
+    with load_plugin(EXAMPLE, tmp_path, config=config, settings=SETTINGS) as plugin:
+        plugin.add_room(ROOM, members={ALICE: "Alice", BOB: "Bob"})
+        assert await plugin.fire("turn:authored", agent="helpers", sender=ALICE, room=ROOM, body="hello") is None
+        await plugin.fire("message:received", agent="helpers", sender=ALICE, room=ROOM, body="hello")
+        with pytest.raises(TurnRefused):
+            await plugin.fire("turn:authored", agent="helpers", sender=BOB, room=ROOM, body="hello")
 
 
 @pytest.mark.asyncio
@@ -400,22 +427,10 @@ async def test_authored_harness_requires_explicit_reply_access(tmp_path: Path, g
         "administrators": [ALICE] if grant == "admin" else [],
         "authorization": {"aliases": {ALICE: [sender]} if grant == "alias" else {}},
     }
-    route = IsolatedModelRoute(
-        model_name="default",
-        provider="openai",
-        model_id="fixture",
-        api="chat_completions",
-        endpoint="http://127.0.0.1:1/v1/chat/completions",
-    )
-    prompts: list[str] = []
-
-    async def complete(_route: IsolatedModelRoute, prompt: str, _instructions: Sequence[str]) -> str:
-        prompts.append(prompt)
-        return "fake answer"
+    prompts, complete = _recording_completion()
 
     with load_plugin(EXAMPLE, tmp_path, config=config, settings=SETTINGS) as plugin:
-        directory = entity_directory(plugin.config, plugin.runtime_paths)
-        (helper,) = (user for user, entity in directory.items() if entity.name == "helper")
+        helper = _entity_user_id(plugin, "helper")
         plugin.add_room(ROOM, members={sender: "Alice", helper: "Helper"})
         if grant == "cross":
             plugin.add_room("!grant:example.org", key="grant", members={ALICE: "Alice", helper: "Helper"})
@@ -426,7 +441,7 @@ async def test_authored_harness_requires_explicit_reply_access(tmp_path: Path, g
                 "turn:authored",
                 **fire,
                 mention_user_ids=(helper,),
-                model_route=route,
+                model_route=_AUTHORED_ROUTE,
                 complete=complete,
             )
 
@@ -467,8 +482,7 @@ async def test_a_bridge_alias_is_its_person_and_an_agent_sends_nothing(tmp_path:
     telegram = "@telegram_42:example.org"
     config = {**CONFIG, "authorization": {"aliases": {ALICE: [telegram]}}}
     with load_plugin(EXAMPLE, tmp_path, config=config, settings=SETTINGS) as plugin:
-        directory = entity_directory(plugin.config, plugin.runtime_paths)
-        (helper,) = (user for user, entity in directory.items() if entity.name == "helper")
+        helper = _entity_user_id(plugin, "helper")
         plugin.add_room(ROOM, members={telegram: "Alice on Telegram", helper: "Helper"})
         fire = {"agent": "helper", "room": ROOM, "body": "hi"}
 
@@ -575,8 +589,7 @@ def rooms_probe_tools() -> type[RoomsProbeTools]:
         },
     }
     with load_plugin(plugin_dir, tmp_path / "runtime", config=config) as plugin:
-        directory = entity_directory(plugin.config, plugin.runtime_paths)
-        (helper,) = (user for user, entity in directory.items() if entity.name == "helper")
+        helper = _entity_user_id(plugin, "helper")
         plugin.add_room(room_a, members={ALICE: "Alice", helper: "Helper"})
         plugin.add_room(room_b, members={ALICE: "Alice"})
 

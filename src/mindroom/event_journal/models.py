@@ -21,6 +21,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "FOLLOW_UP_ID_PREFIX",
+    "LIVE_TURN_KINDS",
     "MATRIX_SEGMENT_PAYLOADS_RESULT_KEY",
     "RUNTIME_SOURCE_KINDS",
     "TURN_BACKED_KINDS",
@@ -130,6 +131,7 @@ class EventKind(StrEnum):
 # for every readable kind alike, so a pending reaction or approval can sit
 # in a thread and be mistaken for an unanswered turn.
 TURN_BACKED_KINDS = frozenset({EventKind.MESSAGE, EventKind.MEDIA, EventKind.SCHEDULE_TRIGGER, EventKind.ROUTE})
+LIVE_TURN_KINDS = frozenset({EventKind.MESSAGE, EventKind.ROUTE})
 # Runtime sources admitted by MindRoom itself rather than Matrix sync; nothing for Matrix ingress to parse.
 RUNTIME_SOURCE_KINDS = frozenset({EventKind.JOB_FOLLOW_UP, EventKind.COMPACTION, EventKind.TURN_RERUN})
 

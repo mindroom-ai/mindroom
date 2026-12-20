@@ -147,8 +147,8 @@ _EVENT_NAME_PATTERN = re.compile(r"^[a-z0-9_.-]+(:[a-z0-9_.-]+)+$")
 _DEFAULT_CUSTOM_EVENT_TIMEOUT_MS = 1000
 
 type HookScope = Literal["agent", "room", "service"] | None
-# The events one process emits once for itself, where a hook may take the service scope.
 AGENT_SCOPE_EVENTS = frozenset({EVENT_TURN_AUTHORED, EVENT_TURN_RESOLVE_PLAN})
+# The events one process emits once for itself, where a hook may take the service scope.
 SERVICE_SCOPE_EVENTS = frozenset({EVENT_BOT_READY, EVENT_CONFIG_RELOADED})
 
 EnrichmentCachePolicy = Literal["stable", "volatile"]

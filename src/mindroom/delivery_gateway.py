@@ -587,6 +587,10 @@ class _DeliveredReplyEvent(DeliveredMatrixEvent):
     event_revision_id: str | None
 
 
+def _delivered_revision_id(outcome: DeliveredMatrixEvent) -> str | None:
+    return outcome.event_revision_id if isinstance(outcome, _DeliveredReplyEvent) else outcome.event_id
+
+
 @dataclass(frozen=True, slots=True)
 class _DeliveredText:
     """The reply event and its formatted body, before Matrix edit wrapping or long-text extraction."""
@@ -1972,8 +1976,7 @@ class DeliveryGateway:
         outcome = await self._send_content(request, resolved_target.room_id, content)
         if isinstance(outcome, DeliveredMatrixEvent):
             self.deps.logger.info("Sent response", event_id=outcome.event_id, **resolved_target.log_context)
-            revision_id = outcome.event_revision_id if isinstance(outcome, _DeliveredReplyEvent) else outcome.event_id
-            return _DeliveredText(outcome.event_id, content["body"], revision_id)
+            return _DeliveredText(outcome.event_id, content["body"], _delivered_revision_id(outcome))
         self._log_delivery_failure(
             outcome,
             durable=request.delivery_turn_id is not None or request.reply_write is not None,
@@ -2057,8 +2060,7 @@ class DeliveryGateway:
         outcome = await self._edit_content(request, target.room_id, content)
         if isinstance(outcome, DeliveredMatrixEvent):
             self.deps.logger.info("Edited message", event_id=request.event_id, **target.log_context)
-            revision_id = outcome.event_revision_id if isinstance(outcome, _DeliveredReplyEvent) else outcome.event_id
-            return _DeliveredText(request.event_id, content["body"], revision_id)
+            return _DeliveredText(request.event_id, content["body"], _delivered_revision_id(outcome))
         self._log_delivery_failure(
             outcome,
             durable=request.reply_write is not None,

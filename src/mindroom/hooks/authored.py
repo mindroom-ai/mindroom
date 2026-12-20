@@ -147,7 +147,11 @@ def _rich_matches_plain(html: str, text: str, responder_id: str | None) -> bool:
     )
 
 
-def _authored_text(source: ResolvedVisibleMessage, author: str, responder_id: str) -> str | None:
+def _authored_source(
+    source: ResolvedVisibleMessage,
+    author: str,
+    responder_id: str,
+) -> tuple[str, tuple[str, ...] | None] | None:
     content = source.content
     mode = content.get(MID_TURN_MODE_KEY, MidTurnMode.AUTO)
     if (
@@ -170,14 +174,15 @@ def _authored_text(source: ResolvedVisibleMessage, author: str, responder_id: st
     text = content.get("body")
     if not isinstance(text, str) or not text.strip() or text.lstrip().startswith(">"):
         return None
+    mentions = _structured_mentions(source)
     if "format" in content or "formatted_body" in content:
         html = content.get("formatted_body")
-        mentioned = responder_id if _structured_mentions(source) == (responder_id,) else None
+        mentioned = responder_id if mentions == (responder_id,) else None
         if content.get("format") != "org.matrix.custom.html" or not isinstance(html, str):
             return None
         if not _rich_matches_plain(html, text, mentioned):
             return None
-    return text
+    return text, mentions
 
 
 def _structured_mentions(source: ResolvedVisibleMessage) -> tuple[str, ...] | None:
@@ -239,7 +244,7 @@ def authored_offer_registry(
 
 @dataclass(frozen=True, slots=True)
 class _Access:
-    request: ResponseRequest
+    requester_id: str | None
     hooks: HookContextSupport
     runtime: BotRuntimeView
     model_scope: ModelScope
@@ -305,7 +310,7 @@ class _Access:
             if self.route() == route and await self.source_current():
                 with isolated_model_logging():
                     async with IsolatedHttpClient(route, prepare_dispatch) as client:
-                        provider = await asyncio.to_thread(build_isolated_model_provider, config, paths, route, client)
+                        provider = await asyncio.to_thread(build_isolated_model_provider, config, paths, client)
                         result = await complete_prompt_with_failed_usage(
                             provider,
                             prompt,
@@ -325,7 +330,7 @@ class _Access:
                     config=config,
                     runtime_paths=paths,
                     kind="authored_completion",
-                    requester_id=self.request.user_id,
+                    requester_id=self.requester_id,
                     monitor=self.budget.monitor,
                     started_at=started_at,
                 )
@@ -421,10 +426,10 @@ async def offer_authored_turn(
         source is None
         or not authority()
         or not _fresh_original(source, request, runtime)
-        or not (text := _authored_text(source, author, responder_id))
+        or (authored := _authored_source(source, author, responder_id)) is None
     ):
         return None
-    mention_user_ids = _structured_mentions(source)
+    text, mention_user_ids = authored
 
     async def current() -> bool:
         task = asyncio.current_task()
@@ -435,8 +440,7 @@ async def offer_authored_turn(
             return (
                 live is not None
                 and live.timestamp == source.timestamp
-                and _authored_text(live, author, responder_id) == text
-                and _structured_mentions(live) == mention_user_ids
+                and _authored_source(live, author, responder_id) == authored
                 and await locked.request_remains_authorized(request)
                 and authority()
                 and (task is None or not task.cancelling())
@@ -446,7 +450,7 @@ async def offer_authored_turn(
             return False
 
     model_name = resolve_turn_model(runtime.config, hooks.runtime_paths, model_scope, budget).model_name
-    access = _Access(request, hooks, runtime, model_scope, budget, model_name, current, authority)
+    access = _Access(request.user_id, hooks, runtime, model_scope, budget, model_name, current, authority)
     turn = AuthoredTurn(
         turn_id=request.turn_id,
         span_id=span_id,

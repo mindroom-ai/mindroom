@@ -20,6 +20,8 @@ from mindroom.matrix.room_membership import (
     capture_room_dispatch_evidence,
     ensure_room_membership_synced,
     invalidate_membership_lookups,
+    invalidate_room_dispatch_evidence,
+    observe_sync_room_changes,
     room_membership_is_complete,
 )
 from mindroom.stop import send_stop_button
@@ -272,21 +274,128 @@ async def _looked_up_room() -> tuple[nio.MatrixRoom, AsyncMock]:
     return room, client
 
 
+def _member_state(event_id: str, *, avatar: str | None = None) -> dict[str, object]:
+    content = {"membership": "join", "displayname": "Peer"}
+    if avatar is not None:
+        content["avatar_url"] = avatar
+    return {
+        "type": "m.room.member",
+        "event_id": event_id,
+        "sender": PEER,
+        "state_key": PEER,
+        "origin_server_ts": 1,
+        "content": content,
+    }
+
+
 @pytest.mark.asyncio
 async def test_a_repeated_member_event_keeps_the_lookup() -> None:
-    """Sliding sync resends a sender's unchanged member event with each message, which changes nothing."""
+    """A known required_state event stays harmless alongside the sender's ordinary timeline traffic."""
     room, client = await _looked_up_room()
     client.user_id = ACCOUNT
     client.rooms = {ROOM: room}
+    state = nio.Event.parse_event(_member_state("$member"))
+    assert isinstance(state, nio.RoomMemberEvent)
+    observe_sync_room_changes(client, ROOM, state=[state], timeline=[])
     evidence = capture_room_dispatch_evidence(client, ROOM)
+    lookups = client.joined_members.await_count
+    message = nio.Event.parse_event(
+        {
+            "type": "m.room.message",
+            "event_id": "$message",
+            "sender": PEER,
+            "origin_server_ts": 2,
+            "content": {"msgtype": "m.text", "body": "Hello"},
+        },
+    )
 
-    invalidate_membership_lookups([_member_record(PEER, "join", "Peer")], account_id=ACCOUNT)
+    observe_sync_room_changes(client, ROOM, state=[state], timeline=[message])
+    invalidate_membership_lookups([SyncRecord(RecordKind.STATE, ROOM, state.source)], account_id=ACCOUNT)
 
     assert evidence is not None
     assert evidence()
     assert room_membership_is_complete(room)
     assert await ensure_room_membership_synced(client, room, sender_id=PEER)
-    assert client.joined_members.await_count == 1
+    assert client.joined_members.await_count == lookups
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", [RecordKind.STATE, RecordKind.TIMELINE])
+async def test_a_same_name_member_revision_keeps_only_the_roster(kind: RecordKind) -> None:
+    """A cheap roster reuse is not proof that the exact membership state still holds."""
+    room, client = await _looked_up_room()
+    client.user_id = ACCOUNT
+    client.rooms = {ROOM: room}
+    known = nio.Event.parse_event(_member_state("$before"))
+    observe_sync_room_changes(client, ROOM, state=[known], timeline=[])
+    evidence = capture_room_dispatch_evidence(client, ROOM)
+    lookups = client.joined_members.await_count
+
+    revision = nio.Event.parse_event(_member_state("$after", avatar="mxc://example.org/new"))
+    if kind is RecordKind.STATE:
+        observe_sync_room_changes(client, ROOM, state=[revision], timeline=[])
+    else:
+        observe_sync_room_changes(client, ROOM, state=[], timeline=[revision])
+
+    assert evidence is not None
+    assert not evidence()
+    assert await ensure_room_membership_synced(client, room, sender_id=PEER)
+    assert client.joined_members.await_count == lookups
+
+
+@pytest.mark.parametrize("mutation", ["timeline", "changed-content", "redacted", "invalid-key", "durable-only"])
+def test_only_a_known_parsed_join_can_repeat(mutation: str) -> None:
+    """Event IDs, state keys and content must match parsed required state, not a durable replay or timeline."""
+    room = nio.MatrixRoom(ROOM, ACCOUNT)
+    client = AsyncMock(spec=nio.AsyncClient, user_id=ACCOUNT, rooms={ROOM: room})
+    raw = _member_state("$before", avatar="mxc://example.org/avatar")
+    member = nio.Event.parse_event(raw)
+    if mutation == "durable-only":
+        capture_room_dispatch_evidence(client, ROOM)
+        invalidate_membership_lookups([SyncRecord(RecordKind.STATE, ROOM, raw)], account_id=ACCOUNT)
+    elif mutation == "invalid-key":
+        member = nio.Event.parse_event({**raw, "state_key": "@peer:not a server"})
+        observe_sync_room_changes(client, ROOM, state=[member], timeline=[])
+    else:
+        observe_sync_room_changes(client, ROOM, state=[member], timeline=[])
+    evidence = capture_room_dispatch_evidence(client, ROOM)
+
+    if mutation == "changed-content":
+        member = nio.Event.parse_event(_member_state("$before"))
+    if mutation == "redacted":
+        member = nio.Event.parse_event({**raw, "unsigned": {"redacted_because": _stop_redaction("$before")}})
+    if mutation == "timeline":
+        observe_sync_room_changes(client, ROOM, state=[], timeline=[member])
+    else:
+        observe_sync_room_changes(client, ROOM, state=[member], timeline=[])
+    assert evidence is not None
+    assert not evidence()
+
+
+@pytest.mark.parametrize("boundary", ["parsed-gap", "durable-gap", "redaction", "replacement"])
+def test_a_room_boundary_forgets_exact_member_state(boundary: str) -> None:
+    """A previously seen state ID isn't evidence across a redaction, gap, or replacement room."""
+    room = nio.MatrixRoom(ROOM, ACCOUNT)
+    client = AsyncMock(spec=nio.AsyncClient, user_id=ACCOUNT, rooms={ROOM: room})
+    state = nio.Event.parse_event(_member_state("$before"))
+    observe_sync_room_changes(client, ROOM, state=[state], timeline=[])
+    evidence = capture_room_dispatch_evidence(client, ROOM)
+
+    if boundary == "parsed-gap":
+        invalidate_room_dispatch_evidence(client, ROOM)
+    elif boundary == "durable-gap":
+        invalidate_membership_lookups([SyncRecord(RecordKind.LOSS, ROOM, {})], account_id=ACCOUNT)
+    elif boundary == "redaction":
+        observe_sync_room_changes(client, ROOM, state=[], timeline=[nio.Event.parse_event(_stop_redaction("$before"))])
+    else:
+        client.rooms[ROOM] = nio.MatrixRoom(ROOM, ACCOUNT)
+    assert evidence is not None
+    assert not evidence()
+
+    evidence = capture_room_dispatch_evidence(client, ROOM)
+    observe_sync_room_changes(client, ROOM, state=[state], timeline=[])
+    assert evidence is not None
+    assert not evidence()
 
 
 @pytest.mark.asyncio

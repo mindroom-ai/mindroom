@@ -148,6 +148,14 @@ def test_literal_interfaces_name_definitions_or_exports() -> None:
     assert not stale, f"Bare Tach interface entries must name definitions or exports: {sorted(stale)}"
 
 
+def test_plugin_http_tach_interface_matches_its_public_exports() -> None:
+    """Plugins can import every intentionally exported HTTP helper through Tach."""
+    config = tomllib.loads(TACH_CONFIG.read_text(encoding="utf-8"))
+    (interface,) = (item for item in config["interfaces"] if item["from"] == ["mindroom.plugin_http"])
+    implementation = ast.parse((MINDROOM_SOURCE / "plugin_http.py").read_bytes())
+    assert set(interface["expose"]) == literal_exports(implementation, required=True)
+
+
 def _strongly_connected_components(graph: dict[str, list[str]]) -> list[list[str]]:
     """Find the strongly connected components using Tarjan's algorithm."""
     indices: dict[str, int] = {}

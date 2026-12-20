@@ -275,10 +275,10 @@ def isolated_route(config: Config, runtime_paths: RuntimePaths, model_name: str)
 def build_isolated_model_provider(
     config: Config,
     paths: RuntimePaths,
-    route: IsolatedModelRoute,
     client: IsolatedHttpClient,
 ) -> ModelProvider:
     """Build an isolated adapter with the normal chat policy and usage stage, without retries or body logging."""
+    route = client.route
     model = configured_model(config, paths, route.model_name)
     if resolve_isolated_model_route(route.model_name, model, paths) != route or api_key_env_reference(model):
         msg = "Isolated model route unavailable."

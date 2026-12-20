@@ -12,6 +12,7 @@ import nio
 import pytest
 
 from mindroom import plugin_api
+from mindroom.authorization import ReplyMembershipPendingError
 from mindroom.cancellation import classify_cancel_source
 from mindroom.config.cold_cache import ColdCacheConfig
 from mindroom.config.models import ModelConfig
@@ -24,7 +25,6 @@ from mindroom.event_journal.models import (
     IngestionRecordDisposition,
 )
 from mindroom.hooks import authored as authored_hooks
-from mindroom.hooks.registry import HookRegistry
 from mindroom.matrix.client_visible_messages import RawRoomEventResponse
 from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
 from mindroom.matrix.room_membership import capture_room_dispatch_evidence, observe_sync_room_changes
@@ -48,17 +48,24 @@ from tests.access_schema_support import (
     refresh_memberships,
     with_responder_access,
 )
-from tests.bot_helpers import _hook_plugin, unique_room_send_responses
+from tests.authored_turn_helpers import (
+    _authored_bot,
+    _human_event,
+    _human_request,
+    _live_request,
+    install_authored_hooks,
+)
+from tests.bot_helpers import unique_room_send_responses
 from tests.fakes.scripted_model import ScriptedModel, answer
 from tests.response_runner_helpers import _bot, _config, _noop_typing
 from tests.runtime_fixture_helpers import make_matrix_client_mock, runtime_paths_for
 from tests.support.turn_deps import unwrap_extracted_collaborator
 from tests.support.turn_inputs import drain_coalescing
 from tests.support.turn_mocks import install_model_providers, patch_response_runner_module
-from tests.test_authored_turn import _authored_bot, _human_event, _human_request, _live_request
 from tests.test_reply_records_turns import _reply, _span_outcomes, _stop, _streaming_bot
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
     from pathlib import Path
 
     from mindroom.bot import AgentBot
@@ -160,7 +167,7 @@ async def test_only_explicit_reply_access_offers_an_authored_turn(
         bot.orchestrator.config = live
 
     hooks = [authored, after, revoke] if grant == "revoked_during_planning" else [authored, after]
-    bot.orchestrator.hook_registry_state.registry = HookRegistry.from_plugins([_hook_plugin("aid", hooks)])
+    install_authored_hooks(bot, hooks)
     with (
         _live_request(request),
         patch_response_runner_module(typing_indicator=_noop_typing, should_use_streaming=AsyncMock(return_value=False)),
@@ -218,7 +225,7 @@ async def test_revoked_reply_access_after_authored_attempt_never_reaches_title_o
 
     if stage == "unavailable":
         monkeypatch.setattr(authored_hooks, "_read_unedited_source", unavailable)
-    bot.orchestrator.hook_registry_state.registry = HookRegistry.from_plugins([_hook_plugin("aid", [authored])])
+    install_authored_hooks(bot, [authored])
     with (
         _live_request(request),
         patch_response_runner_module(typing_indicator=_noop_typing, should_use_streaming=AsyncMock(return_value=False)),
@@ -245,13 +252,80 @@ async def test_revoked_reply_access_after_authored_attempt_never_reaches_title_o
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("enforce_turn_authorization")
-@pytest.mark.parametrize("fixed", [False, True], ids=["declined", "fixed"])
-async def test_stop_latched_during_authored_callback_prevents_either_kind_of_answer(
+@pytest.mark.parametrize("claimed", [False, True], ids=["declined", "claimed"])
+@pytest.mark.parametrize("pending", [False, True], ids=["joined", "pending-membership"])
+async def test_room_only_reload_cannot_retry_or_generate_after_a_claim(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    fixed: bool,
+    *,
+    claimed: bool,
+    pending: bool,
 ) -> None:
-    """A real reply Stop survives the optional hook swallowing its task cancellation."""
+    """Only a decline can continue as an ordinary answer after losing the explicit grant."""
+    bot = _bot(tmp_path)
+    assert bot.client is not None
+    unique_room_send_responses(bot.client)
+    with_responder_access(bot.config, bot.agent_name, users=["@user:localhost"])
+    request, _ = _human_request(bot)
+    title = Mock()
+    request = replace(request, queue_prompt_title=title)
+    runner = unwrap_extracted_collaborator(bot._response_runner)
+    model = ScriptedModel([answer("Ordinary answer")])
+    install_model_providers(monkeypatch, {"default": model})
+    prepared = AsyncMock(wraps=runner.prepare_response_runtime)
+    monkeypatch.setattr(runner, "prepare_response_runtime", prepared)
+    offers: list[str] = []
+    answers: list[str] = []
+
+    @hook(EVENT_TURN_AUTHORED)
+    async def authored(ctx: AuthoredTurnContext) -> AuthoredReply | None:
+        offers.append(ctx.turn.turn_id)
+        live = bot.config.model_copy(deep=True)
+        with_responder_access(live, bot.agent_name, current_room_members=True)
+        bot.orchestrator.config = live
+        if not pending:
+            await _publish_reply_room_grant(bot, request.room_id, "current")
+        return AuthoredReply("Claimed answer") if claimed else None
+
+    @hook(EVENT_MESSAGE_AFTER_RESPONSE)
+    async def after(ctx: AfterResponseContext) -> None:
+        answers.append(ctx.result.response_text)
+
+    install_authored_hooks(bot, [authored, after])
+    with (
+        _live_request(request),
+        patch_response_runner_module(typing_indicator=_noop_typing, should_use_streaming=AsyncMock(return_value=False)),
+    ):
+        if pending and not claimed:
+            with pytest.raises(ReplyMembershipPendingError):
+                await runner.generate_response(request)
+            prepared.assert_not_awaited()
+            title.assert_not_called()
+            await _publish_reply_room_grant(bot, request.room_id, "current")
+        assert isinstance(await runner.generate_response(request), Owned)
+
+    assert offers == [request.turn_id]
+    if claimed:
+        assert not answers
+        prepared.assert_not_awaited()
+        title.assert_not_called()
+        assert not model.requests
+    else:
+        assert answers == ["Ordinary answer"]
+        prepared.assert_awaited_once()
+        title.assert_called_once()
+        assert len(model.requests) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
+@pytest.mark.parametrize("stage", ["declined", "claimed", "final-check"])
+async def test_stop_latched_during_authored_turn_prevents_either_kind_of_answer(  # noqa: PLR0915 - one real Stop flow
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stage: str,
+) -> None:
+    """A real Stop survives swallowed cancellation in either the callback or the fixed reply's final read."""
     bot = await _streaming_bot(tmp_path)
     bot.config.defaults.show_stop_button = True
     with_responder_access(bot.config, bot.agent_name, users=["@user:localhost"])
@@ -262,27 +336,45 @@ async def test_stop_latched_during_authored_callback_prevents_either_kind_of_ans
     runner = unwrap_extracted_collaborator(bot._response_runner)
     settle_fixed = AsyncMock(wraps=runner._settle_fixed_reply)
     monkeypatch.setattr(runner, "_settle_fixed_reply", settle_fixed)
+    gateway = runner.deps.delivery_gateway
+    deliver = AsyncMock(wraps=gateway.deliver_final)
+    monkeypatch.setattr(type(gateway), "deliver_final", deliver)
     model = ScriptedModel([answer("Ordinary answer")])
     install_model_providers(monkeypatch, {"default": model})
     entered = asyncio.Event()
     swallowed = []
     cancelled: list[str | None] = []
 
-    @hook(EVENT_TURN_AUTHORED)
-    async def authored(_ctx: AuthoredTurnContext) -> AuthoredReply | None:
+    async def wait_for_stop() -> None:
         entered.set()
         try:
             await asyncio.Future()
         except asyncio.CancelledError as exc:
             swallowed.append(classify_cancel_source(exc))
-        return AuthoredReply("Public reply") if fixed else None
+            task = asyncio.current_task()
+            assert task is not None
+            task.uncancel()
+
+    @hook(EVENT_TURN_AUTHORED)
+    async def authored(_ctx: AuthoredTurnContext) -> AuthoredReply | None:
+        if stage != "final-check":
+            await wait_for_stop()
+            return AuthoredReply("Public reply") if stage == "claimed" else None
+        relations = bot.client.room_get_event_relations
+
+        async def final_read(*args: object, **kwargs: object) -> AsyncIterator[nio.RoomMessageText]:
+            await wait_for_stop()
+            async for relation in relations(*args, **kwargs):
+                yield relation
+
+        bot.client.room_get_event_relations = final_read
+        return AuthoredReply("Public reply")
 
     @hook(EVENT_MESSAGE_CANCELLED)
     async def on_cancelled(ctx: CancelledResponseContext) -> None:
         cancelled.append(ctx.info.failure_reason)
 
-    plugin = _hook_plugin("aid", [authored, on_cancelled])
-    bot.orchestrator.hook_registry_state.registry = HookRegistry.from_plugins([plugin])
+    install_authored_hooks(bot, [authored, on_cancelled])
     with (
         _live_request(request),
         patch_response_runner_module(typing_indicator=_noop_typing, should_use_streaming=AsyncMock(return_value=False)),
@@ -298,7 +390,11 @@ async def test_stop_latched_during_authored_callback_prevents_either_kind_of_ans
     assert isinstance(turn.result(), Owned)
     assert swallowed == ["user_stop"]
     title.assert_not_called()
-    settle_fixed.assert_not_awaited()
+    if stage == "final-check":
+        settle_fixed.assert_awaited_once()
+    else:
+        settle_fixed.assert_not_awaited()
+    deliver.assert_not_awaited()
     assert not model.requests
     assert cancelled == ["cancelled_by_user"]
     assert await _span_outcomes(bot, reply) == [SpanOutcome.CANCELLED]
@@ -327,7 +423,7 @@ async def test_authored_hook_timeout_still_runs_the_ordinary_turn(
             timed_out.set()
         return AuthoredReply("Too late")
 
-    bot.orchestrator.hook_registry_state.registry = HookRegistry.from_plugins([_hook_plugin("aid", [authored])])
+    install_authored_hooks(bot, [authored])
     with (
         _live_request(request),
         patch_response_runner_module(typing_indicator=_noop_typing, should_use_streaming=AsyncMock(return_value=False)),
@@ -363,8 +459,7 @@ async def test_after_response_projects_authored_authority_again_for_each_observe
     async def observe(ctx: AfterResponseContext) -> None:
         seen.append((ctx.result.response_text, ctx.authored_turn))
 
-    plugin = _hook_plugin("aid", [authored, revoke, observe])
-    bot.orchestrator.hook_registry_state.registry = HookRegistry.from_plugins([plugin])
+    install_authored_hooks(bot, [authored, revoke, observe])
     with _live_request(request), patch_response_runner_module(typing_indicator=_noop_typing):
         assert isinstance(await runner.generate_response(request), Owned)
 
@@ -398,7 +493,7 @@ async def test_journal_offers_only_the_first_live_admission(tmp_path: Path, monk
         recovering.append(turn_dispatch_recovery_active())
         return AuthoredReply("Public reply")
 
-    bot.orchestrator.hook_registry_state.registry = HookRegistry.from_plugins([_hook_plugin("aid", [authored])])
+    install_authored_hooks(bot, [authored])
     journal = bot._journal_dispatcher
     principal = bot.journal_principal()
     generation, stream_id = uuid4(), uuid4()
@@ -517,7 +612,7 @@ async def test_rich_authority_matches_the_original_plain_command(
             seen.append(ctx.turn.text)
         return AuthoredReply("Approved")
 
-    bot.orchestrator.hook_registry_state.registry = HookRegistry.from_plugins([_hook_plugin("aid", [authored])])
+    install_authored_hooks(bot, [authored])
     with _live_request(request), patch_response_runner_module(typing_indicator=_noop_typing):
         await runner.generate_response(request)
 
@@ -564,7 +659,7 @@ async def test_authored_turn_uses_only_verified_structured_mentions(
         observed.append((ctx.turn.text, ctx.turn.mention_user_ids))
         return AuthoredReply("Fixed answer")
 
-    bot.orchestrator.hook_registry_state.registry = HookRegistry.from_plugins([_hook_plugin("aid", [authored])])
+    install_authored_hooks(bot, [authored])
     with _live_request(request), patch_response_runner_module(typing_indicator=_noop_typing):
         await runner.generate_response(request)
 
@@ -598,7 +693,7 @@ async def test_authored_turn_rechecks_structured_mentions_and_rich_authority(tmp
         checks.append(await ctx.turn.source_is_current())
         return AuthoredReply("Must not be published")
 
-    bot.orchestrator.hook_registry_state.registry = HookRegistry.from_plugins([_hook_plugin("aid", [authored])])
+    install_authored_hooks(bot, [authored])
     with _live_request(request), patch_response_runner_module(typing_indicator=_noop_typing):
         await runner.generate_response(request)
 
@@ -633,7 +728,7 @@ async def test_authored_turn_never_runs_after_cold_cache_judging(
         offered.append(ctx.turn.model_name)
         return AuthoredReply("Fixed answer")
 
-    bot.orchestrator.hook_registry_state.registry = HookRegistry.from_plugins([_hook_plugin("aid", [authored])])
+    install_authored_hooks(bot, [authored])
     with (
         _live_request(request),
         patch_response_runner_module(typing_indicator=_noop_typing, select_cold_cache_model=judge),

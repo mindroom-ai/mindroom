@@ -27,6 +27,7 @@ from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
 from mindroom.dispatch_recovery_context import turn_dispatch_recovery_scope
 from mindroom.dispatch_source import is_silent_wake_content
 from mindroom.event_journal.models import (
+    LIVE_TURN_KINDS,
     RUNTIME_SOURCE_KINDS,
     TURN_BACKED_KINDS,
     EventKind,
@@ -253,7 +254,7 @@ class JournalDispatcher:
             # Returning here leaves the source deferred, which is what it
             # already was.
             return False
-        live = event.kind in (EventKind.MESSAGE, EventKind.ROUTE) and await self.store.take_live_turn_admission(
+        live = event.kind in LIVE_TURN_KINDS and await self.store.take_live_turn_admission(
             event.receipt_order,
             self.runtime_generation,
         )

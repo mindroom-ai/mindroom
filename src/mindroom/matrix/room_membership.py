@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import logging
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from itertools import chain
@@ -17,7 +19,7 @@ from nio.durable import RecordKind, SyncRecord
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.logging_config import get_logger
 from mindroom.matrix.joined_members import read_joined_members
-from mindroom.matrix_identifiers import storable_matrix_id
+from mindroom.matrix_identifiers import is_concrete_matrix_user_id, storable_matrix_id, valid_matrix_server_name
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
@@ -43,6 +45,7 @@ __all__ = [
 logger = get_logger(__name__)
 
 _STOP_REACTION_LIMIT = 64
+_MEMBER_STATE_LIMIT = 128
 
 type _ProjectedMembers = tuple[tuple[str, str | None, str | None, bool], ...]
 
@@ -71,11 +74,8 @@ class _RoomMembershipSnapshot:
             for user_id, display_name, _avatar_url, invited in after - before
         )
 
-    def repeats(self, record: SyncRecord) -> bool:
-        """Whether a member event only restates a join this lookup already holds.
-
-        Tuwunel resends a sender's member event with every sliding sync response that carries their messages.
-        """
+    def can_reuse_for(self, record: SyncRecord) -> bool:
+        """Whether this event changes neither the joined IDs nor the names in the lookup."""
         user_id = record.source.get("state_key")
         content = record.source.get("content")
         display_name = content.get("displayname") if isinstance(content, dict) else None
@@ -100,9 +100,11 @@ class _SourceObservation:
 @dataclass(slots=True)
 class _MembershipLookup:
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-    revision: int = 0
+    roster_revision: int = 0
+    dispatch_revision: int = 0
     sources: WeakSet[_SourceObservation] = field(default_factory=WeakSet)
     snapshot: _RoomMembershipSnapshot | None = None
+    member_states: OrderedDict[str, tuple[str, bytes]] = field(default_factory=OrderedDict)
     stop_reactions: deque[str] = field(default_factory=lambda: deque(maxlen=_STOP_REACTION_LIMIT))
 
 
@@ -174,7 +176,7 @@ def capture_room_dispatch_evidence(
     if not isinstance(room, nio.MatrixRoom) or room.own_user_id != client.user_id:
         return None
     lookup = _lookups.setdefault(room, _MembershipLookup())
-    revision = lookup.revision
+    revision = lookup.dispatch_revision
     watched = frozenset(event_id for event_id in (source_event_id, reply_event_id) if event_id is not None)
     source = _SourceObservation(watched) if watched else None
     if source is not None:
@@ -184,7 +186,7 @@ def capture_room_dispatch_evidence(
         return (
             client.rooms.get(room_id) is room
             and client.user_id == room.own_user_id
-            and lookup.revision == revision
+            and lookup.dispatch_revision == revision
             and (source is None or not source.replaced)
         )
 
@@ -195,7 +197,9 @@ def invalidate_room_dispatch_evidence(client: nio.AsyncClient, room_id: str) -> 
     """Invalidate this room object's evidence as soon as its sync boundary is parsed."""
     if (room := client.rooms.get(room_id)) is not None and (lookup := _lookups.get(room)) is not None:
         lookup.snapshot = None
-        lookup.revision += 1
+        lookup.roster_revision += 1
+        lookup.dispatch_revision += 1
+        lookup.member_states.clear()
 
 
 def _event_id(value: object) -> str | None:
@@ -293,11 +297,74 @@ def invalidate_membership_lookups(records: Iterable[SyncRecord], *, account_id: 
         _apply_room_changes(room, lookup, records_by_room.get(room.room_id, ()), replacements.get(room.room_id))
 
 
+def _joined_state_identity(source: Mapping[str, object]) -> tuple[str, bytes] | None:
+    """Identify a complete join without relying on roster fields or volatile unsigned metadata."""
+    event_id = _event_id(source.get("event_id"))
+    sender = storable_matrix_id(source.get("sender"))
+    timestamp = source.get("origin_server_ts")
+    content = source.get("content")
+    unsigned = source.get("unsigned", {})
+    if (
+        event_id is None
+        or sender is None
+        or not is_concrete_matrix_user_id(sender)
+        or type(timestamp) is not int
+        or not isinstance(content, dict)
+        or content.get("membership") != "join"
+        or not isinstance(unsigned, dict)
+        or "redacted_because" in unsigned
+    ):
+        return None
+    # Changed content, including a stripped redacted body with the same ID, is not a repeat.
+    try:
+        payload = json.dumps((sender, timestamp, content), sort_keys=True, separators=(",", ":"), allow_nan=False)
+    except (TypeError, ValueError, RecursionError):
+        return None
+    return event_id, hashlib.sha256(payload.encode()).digest()
+
+
+def _repeats_member_state(lookup: _MembershipLookup, record: SyncRecord, *, parsed: bool) -> bool:
+    source = record.clear if record.clear is not None else record.source
+    event_type = source.get("type")
+    if record.membership is not None or record.kind is RecordKind.LOSS or event_type == "m.room.redaction":
+        lookup.member_states.clear()
+    if event_type != "m.room.member":
+        return False
+    user_id = storable_matrix_id(source.get("state_key"))
+    if (
+        user_id is None
+        or not is_concrete_matrix_user_id(user_id)
+        or not valid_matrix_server_name(user_id.split(":", 1)[1])
+    ):
+        lookup.member_states.clear()
+        return False
+    identity = (
+        _joined_state_identity(source)
+        if record.kind is RecordKind.STATE
+        and record.membership is None
+        and record.clear is None
+        and source.get("room_id", record.room_id) == record.room_id
+        else None
+    )
+    if identity is not None and lookup.member_states.get(user_id) == identity:
+        lookup.member_states.move_to_end(user_id)
+        return True
+    lookup.member_states.pop(user_id, None)
+    # A delayed durable replay can invalidate evidence, but cannot establish which state the live client saw last.
+    if parsed and identity is not None:
+        lookup.member_states[user_id] = identity
+        if len(lookup.member_states) > _MEMBER_STATE_LIMIT:
+            lookup.member_states.popitem(last=False)
+    return False
+
+
 def _apply_room_changes(
     room: nio.MatrixRoom,
     lookup: _MembershipLookup,
     records: Iterable[SyncRecord],
     targets: set[str] | None,
+    *,
+    parsed: bool = False,
 ) -> None:
     if targets:
         for source in tuple(lookup.sources):
@@ -309,18 +376,19 @@ def _apply_room_changes(
     if not room_records:
         return
     snapshot = lookup.snapshot
-    # Without an agreeing snapshot even a member row that looks unchanged can invalidate an in-flight proof.
     if (
-        snapshot is not None
-        and snapshot.agrees_with(room)
-        and all(
-            record.membership is None and record.kind is not RecordKind.LOSS and snapshot.repeats(record)
+        snapshot is None
+        or not snapshot.agrees_with(room)
+        or not all(
+            record.membership is None and record.kind is not RecordKind.LOSS and snapshot.can_reuse_for(record)
             for record in room_records
         )
     ):
-        return
-    lookup.snapshot = None
-    lookup.revision += 1
+        lookup.snapshot = None
+        lookup.roster_revision += 1
+    for record in room_records:
+        if not _repeats_member_state(lookup, record, parsed=parsed):
+            lookup.dispatch_revision += 1
 
 
 def _parsed_records(kind: RecordKind, room_id: str, events: Iterable[object]) -> Iterable[SyncRecord]:
@@ -341,7 +409,7 @@ def observe_sync_room_changes(
 ) -> None:
     """Apply parsed incremental vetoes before the durable ingestion pump can stall."""
     room = client.rooms.get(room_id)
-    if room is None or room.own_user_id != client.user_id or (lookup := _lookups.get(room)) is None:
+    if room is None or room.own_user_id != client.user_id:
         return
     records, replacements = _observed_room_changes(
         chain(
@@ -349,7 +417,9 @@ def observe_sync_room_changes(
             _parsed_records(RecordKind.TIMELINE, room_id, timeline),
         ),
     )
-    _apply_room_changes(room, lookup, records.get(room_id, ()), replacements.get(room_id))
+    if room_id in records or room_id in replacements:
+        lookup = _lookups.setdefault(room, _MembershipLookup())
+        _apply_room_changes(room, lookup, records.get(room_id, ()), replacements.get(room_id), parsed=True)
 
 
 async def ensure_room_membership_synced(
@@ -369,7 +439,7 @@ async def ensure_room_membership_synced(
             if room_membership_is_complete(room):
                 return True
             projected_members = _projected_members(room)
-            revision = lookup.revision
+            revision = lookup.roster_revision
             try:
                 response = await read_joined_members(client, room.room_id)
             except Exception as exc:
@@ -387,7 +457,7 @@ async def ensure_room_membership_synced(
                 return False
             # An ordinary nio client can complete its own projection during lookup.
             if not room.members_synced:
-                if revision != lookup.revision or projected_members != _projected_members(room):
+                if revision != lookup.roster_revision or projected_members != _projected_members(room):
                     continue
                 lookup.snapshot = _RoomMembershipSnapshot(
                     projected_members=projected_members,

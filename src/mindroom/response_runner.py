@@ -451,6 +451,11 @@ def _reraise_preparation_error(
     raise _PostLockRequestPreparationError from error
 
 
+def _raise_if_stopped(handle: SpanHandle | None) -> None:
+    if handle is not None and handle.stopped():
+        raise asyncio.CancelledError(USER_STOP_CANCEL_MSG)
+
+
 @dataclass(frozen=True)
 class _TeamResponseRequest:
     """The team-specific inputs of one team response request."""
@@ -2287,8 +2292,13 @@ class ResponseRunner:
         progress = TurnProgress()
 
         async def deliver_fixed(message_id: str | None) -> FinalDeliveryOutcome:
-            if authored_turn is not None and not await authored_turn._check():
-                return FinalDeliveryOutcome(ending=Suppressed(Suppression.HOOK))
+            if authored_turn is not None:
+                handle = current_span()
+                _raise_if_stopped(handle)
+                authorized = await authored_turn._check()
+                _raise_if_stopped(handle)
+                if not authorized:
+                    return FinalDeliveryOutcome(ending=Suppressed(Suppression.HOOK))
             delivery = await self.deps.delivery_gateway.deliver_final(
                 FinalDeliveryRequest(
                     target=target,
@@ -3111,13 +3121,12 @@ class ResponseRunner:
         return selected
 
     async def _authorized_after_authored_offer(self, request: ResponseRequest, handle: SpanHandle) -> bool:
-        """Recheck ordinary access, letting a latched Stop win even if the callback swallowed cancellation."""
+        """Recheck ordinary access only for an unclaimed turn."""
         still_authorized = await self.locked.request_remains_authorized(request)
-        if handle.stopped():
-            raise asyncio.CancelledError(USER_STOP_CANCEL_MSG)
+        _raise_if_stopped(handle)
         return still_authorized
 
-    async def _prepare_agent_turn(  # noqa: C901 - ordered planning, authored admission, and stream preparation
+    async def _prepare_agent_turn(  # noqa: C901, PLR0915 - ordered planning, authored admission, and stream preparation
         self,
         request: ResponseRequest,
         *,
@@ -3197,11 +3206,13 @@ class ResponseRunner:
                 participation=participation,
                 span_id=handle.span_id,
             )
+            _raise_if_stopped(handle)
+            # A claim is terminal even if the fixed reply's final authority check withholds delivery.
+            if admission is not None and admission.reply is not None:
+                return _AuthoredFixed(request, FixedReply(admission.reply.text), admission.turn)
             # A declined callback or unavailable proof may have outlasted the requester's ordinary grant.
             if not await self._authorized_after_authored_offer(request, handle):
                 return Suppressed(Suppression.AUTHORIZATION_REVOKED)
-            if admission is not None and admission.reply is not None:
-                return _AuthoredFixed(request, FixedReply(admission.reply.text), admission.turn)
         _queue_ordinary_prompt_title(source_request)
         # Even an authored proof that withholds the callback can outlast the locked model snapshot.
         active_model_name = (

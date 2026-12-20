@@ -118,7 +118,7 @@ async def test_route_picks_prompt_and_disposition_from_the_same_authorized_revis
     bot = _bot(tmp_path)
     target = _target(thread_id="$thread")
     commit = AsyncMock(return_value={"test": "new revision"})
-    preparation = replace(_preparation(target), human_route=True, commit_routed_edit=commit)
+    preparation = replace(_preparation(target), authored_route_sender="@user:localhost", commit_routed_edit=commit)
     source = replace(_held("$first", edited, revision="$edit"), sender=sender)
     source.content.update(marker)
     request = replace(
@@ -165,7 +165,7 @@ async def test_recovery_does_not_apply_a_goal_receipt_to_a_newer_routed_revision
     dispatcher = unwrap_extracted_collaborator(turn.bot._turn_dispatcher)
     preparation = replace(
         _preparation(target, prompt="/goal inspect the draft"),
-        human_route=True,
+        authored_route_sender="@user:localhost",
         commit_routed_edit=partial(dispatcher._commit_routed_edit, pending.record, "$first"),
     )
     request = replace(
@@ -207,7 +207,11 @@ async def test_a_route_edited_to_fixed_branches_under_lock_before_any_model_setu
     target = _target(thread_id="$thread")
     source = _held("$first", "/goal", revision="$edit")
     title = AsyncMock()
-    preparation = replace(_preparation(target), human_route=True, on_model_response_selected=title)
+    preparation = replace(
+        _preparation(target),
+        authored_route_sender="@user:localhost",
+        on_model_response_selected=title,
+    )
     request = _request(target, preparation, thread_history=[source], prompt_source_event_ids=("$first",))
 
     async def settle(fixed_request: ResponseRequest, reply: FixedReply, *, response_kind: str) -> None:
@@ -237,7 +241,11 @@ async def test_a_route_edited_from_bare_goal_installs_its_mid_turn_judge(
     """A bare routed goal gains the configured Auto judge when a locked refresh turns it into a task."""
     target = _target(thread_id="$thread")
     echo = AsyncMock()
-    preparation = replace(_preparation(target, prompt="/goal"), human_route=True, on_model_response_selected=echo)
+    preparation = replace(
+        _preparation(target, prompt="/goal"),
+        authored_route_sender="@user:localhost",
+        on_model_response_selected=echo,
+    )
     request = _request(target, preparation, thread_history=[], prompt_source_event_ids=("$first",))
     request = replace(
         request,

@@ -179,11 +179,17 @@ def _copy_preview_metadata(source_content: dict[str, Any], target_content: dict[
     target_content.update({key: value for key, value in source_content.items() if _is_passthrough_preview_key(key)})
 
 
-def _copy_edit_wrapper_metadata(source_content: dict[str, Any], target_content: dict[str, Any]) -> None:
-    """Mirror edit metadata onto the outer replacement event for client access."""
+def _copy_edit_wrapper_metadata(
+    outer_content: dict[str, Any],
+    source_content: dict[str, Any],
+    target_content: dict[str, Any],
+) -> None:
+    """Mirror client metadata and retain the nonce only on the outer replacement event."""
     target_content.update(
         {key: value for key, value in source_content.items() if _is_passthrough_edit_wrapper_key(key)},
     )
+    if EVENT_NONCE_KEY in outer_content:
+        target_content[EVENT_NONCE_KEY] = outer_content[EVENT_NONCE_KEY]
 
 
 def _copy_file_edit_fallback_fields(source_content: dict[str, Any], target_content: dict[str, Any]) -> None:
@@ -209,9 +215,7 @@ def _wrap_large_edit(
     }
     if source_msgtype == "m.file":
         _copy_file_edit_fallback_fields(replacement_content, wrapper)
-    _copy_edit_wrapper_metadata(source_content, wrapper)
-    if EVENT_NONCE_KEY in content:
-        wrapper[EVENT_NONCE_KEY] = content[EVENT_NONCE_KEY]
+    _copy_edit_wrapper_metadata(content, source_content, wrapper)
     return wrapper
 
 
@@ -551,9 +555,7 @@ def _build_nonterminal_streaming_edit_preview(
             "m.new_content": preview_content,
             "m.relates_to": content.get("m.relates_to", {}),
         }
-        _copy_edit_wrapper_metadata(source_content, modified_content)
-        if EVENT_NONCE_KEY in content:
-            modified_content[EVENT_NONCE_KEY] = content[EVENT_NONCE_KEY]
+        _copy_edit_wrapper_metadata(content, source_content, modified_content)
         if calculate_event_size(modified_content) <= _MATRIX_EVENT_HARD_LIMIT:
             return modified_content
         if preview_limit == 0:

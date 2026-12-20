@@ -44,6 +44,7 @@ from mindroom.tool_system.worker_routing import ToolExecutionIdentity, agent_wor
 from mindroom.turn_model import TeamTurnModelSelection
 from tests.api.conftest import publish_api_config
 from tests.approval_continuation_helpers import approval_continuation
+from tests.authored_turn_helpers import _authored_bot, _human_request, _live_request, install_authored_hooks
 from tests.bot_helpers import _hook_plugin, unique_room_send_responses
 from tests.budget_helpers import budget_monitor_with_spend, set_month_spend
 from tests.delegation_helpers import default_delegation_executor
@@ -56,7 +57,6 @@ from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.support.turn_deps import unwrap_extracted_collaborator
 from tests.support.turn_mocks import completed_ai_response_mock, install_model_providers, patch_response_runner_module
 from tests.teams.squad import built_team, team_spec
-from tests.test_authored_turn import _authored_bot, _human_request, _live_request
 from tests.test_delegate_tools import _delegate_runtime_context, _make_config, _runtime_paths
 
 if TYPE_CHECKING:
@@ -150,7 +150,7 @@ async def test_a_completed_reply_adds_its_cost_for_its_requester(
         assert ctx.authored_turn is not None
         spend_calls_at_hook.append((response_finished.call_count, ctx.authored_turn.model_route() is None))
 
-    bot.orchestrator.hook_registry_state.registry = HookRegistry.from_plugins([_hook_plugin("test", [authored, after])])
+    install_authored_hooks(bot, [authored, after], plugin_name="test")
 
     install_model_providers(monkeypatch, {"default": model})
     with (

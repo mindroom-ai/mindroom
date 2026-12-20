@@ -47,6 +47,7 @@ from .identity import agent_of_principal, decode_thread_id, encode_thread_id
 from .membership_state import claim_active_membership_epoch as claim_active
 from .membership_state import claim_membership_epoch, current_membership_epoch, projection_generation
 from .models import (
+    LIVE_TURN_KINDS,
     RUNTIME_SOURCE_KINDS,
     TURN_BACKED_KINDS,
     WORKFLOW_CONTROL_FOLLOW_UP_ID_PREFIX,
@@ -418,7 +419,7 @@ def admit_ingestion_batch(
     for record in admission.records:
         semantic_new = _apply_ingestion_disposition(transaction, principal_id, record)
         if semantic_new and record.event is not None:
-            if record.live_turn_generation is not None and record.event.kind in (EventKind.MESSAGE, EventKind.ROUTE):
+            if record.live_turn_generation is not None and record.event.kind in LIVE_TURN_KINDS:
                 transaction.execute(
                     "INSERT INTO journal_live_turn_admissions (receipt_order, runtime_generation) "
                     "SELECT receipt_order, ? FROM journal_events WHERE principal_id = ? AND event_id = ? AND state = 'pending'",

@@ -36,12 +36,19 @@ from mindroom.plugin_api import (
 from mindroom.providers.isolated import IsolatedHttpClient
 from mindroom.usage.stats import collect_admin_usage
 from tests.access_schema_support import joined_members_response, refresh_memberships, with_responder_access
-from tests.bot_helpers import _hook_plugin, unique_room_send_responses
+from tests.authored_turn_helpers import (
+    _authored_bot,
+    _chat_stream,
+    _human_request,
+    _live_request,
+    _source_edit,
+    install_authored_hooks,
+)
+from tests.bot_helpers import unique_room_send_responses
 from tests.response_runner_helpers import _noop_typing
 from tests.runtime_fixture_helpers import make_matrix_client_mock
 from tests.support.turn_deps import unwrap_extracted_collaborator
 from tests.support.turn_mocks import patch_response_runner_module
-from tests.test_authored_turn import _authored_bot, _chat_stream, _human_request, _live_request, _source_edit
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Mapping
@@ -173,10 +180,26 @@ def _room_change_record(room_id: str, mutation: str) -> SyncRecord:
     return record
 
 
-def _parse_room_change(client: MindRoomAsyncClient, adapter: str, record: SyncRecord) -> None:
+def _parse_room_change(
+    client: MindRoomAsyncClient,
+    adapter: str,
+    record: SyncRecord,
+    *,
+    with_message: bool = False,
+) -> None:
     """Run the real parser and synchronous observation hook without admitting a batch."""
     state = [record.source] if record.kind is RecordKind.STATE else []
     timeline = [record.source] if record.kind is RecordKind.TIMELINE else []
+    if with_message:
+        timeline.append(
+            {
+                "type": "m.room.message",
+                "sender": record.source["sender"],
+                "event_id": "$concurrent",
+                "origin_server_ts": 1002,
+                "content": {"msgtype": "m.text", "body": "Another message from this sender"},
+            },
+        )
     if adapter == "classic":
         response = nio.SyncResponse.from_dict(
             {
@@ -259,7 +282,7 @@ async def test_callback_observed_authority_is_safe_in_a_worker(
         predicate = turn.capture_authority() if turn is not None else None
         after_observed.append(not captured[0]() and predicate is not None and await asyncio.to_thread(predicate))
 
-    bot.orchestrator.hook_registry_state.registry = HookRegistry.from_plugins([_hook_plugin("aid", [authored, after])])
+    install_authored_hooks(bot, [authored, after])
     with _live_request(request), patch_response_runner_module(typing_indicator=_noop_typing):
         await runner.generate_response(request)
 
@@ -293,7 +316,7 @@ async def test_fixed_reply_drops_observed_invite_during_final_check(tmp_path: Pa
         client.room_get_event_relations = before_final_check
         return AuthoredReply("Generated answer that must not be published")
 
-    bot.orchestrator.hook_registry_state.registry = HookRegistry.from_plugins([_hook_plugin("aid", [authored])])
+    install_authored_hooks(bot, [authored])
     with _live_request(request), patch_response_runner_module(typing_indicator=_noop_typing):
         await runner.generate_response(request)
 
@@ -411,6 +434,8 @@ async def test_isolated_after_response_wire_is_stateless(  # noqa: C901, PLR0912
             source_client.rooms[request.room_id],
             sender_id=request.user_id,
         )
+    if mutation == "repeated_join":
+        _parse_room_change(source_client, "sliding", _room_change_record(request.room_id, mutation))
 
     stream_once = IsolatedHttpClient.stream_once
 
@@ -565,8 +590,7 @@ async def test_isolated_after_response_wire_is_stateless(  # noqa: C901, PLR0912
         else:
             completions.append(translated)
 
-    plugin = _hook_plugin("fixture", [authored, after])
-    bot.orchestrator.hook_registry_state.registry = HookRegistry.from_plugins([plugin])
+    install_authored_hooks(bot, [authored, after], plugin_name="fixture")
     app = web.Application()
     app.router.add_post(f"/v1/{operation}", wire)
     async with TestServer(app) as server:
@@ -611,7 +635,12 @@ async def test_isolated_after_response_wire_is_stateless(  # noqa: C901, PLR0912
                         assert await runner.locked.request_remains_authorized(request)
                     elif parsed_client is not None:
                         assert authorizations == 2
-                        _parse_room_change(parsed_client, adapter, _room_change_record(request.room_id, mutation))
+                        _parse_room_change(
+                            parsed_client,
+                            adapter,
+                            _room_change_record(request.room_id, mutation),
+                            with_message=mutation == "repeated_join",
+                        )
                         assert still_consents()
                         assert not pump.done()
                     elif mutation in {

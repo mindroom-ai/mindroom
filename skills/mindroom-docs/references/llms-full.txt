@@ -25015,7 +25015,7 @@ Custom events default to 1000 ms.
   A before-response hook registered when the silent resume starts keeps the resumed draft from streaming, and registering one after it starts streaming does not give it the draft.
   For other approval resumes, `message:before_response` handles the final text even if progress was shown.
 - **`message:cancelled`**: `ctx.info.failure_reason` is `cancelled_by_user`, `sync_restart_cancelled`, or `interrupted` for a cancellation; `suppressed_by_hook`, `silent_no_report`, `empty_prompt`, or `contact_turn` for an answer withheld on purpose; and `error`, `hook_failed`, `delivery_failed`, `nothing_to_show`, `reply_write_refused`, or `approval_not_started` for a failure.
-- **Authored turns**: Return an `AuthoredReply` from an agent-scoped `turn:authored` hook to settle a public reply or return `None` to let normal generation proceed.
+- **Authored turns**: Return an `AuthoredReply` from an agent-scoped `turn:authored` hook to claim the turn or return `None` to leave ordinary generation available.
   `turn:authored` receives `ctx.turn`, while `message:after_response` can carry the same turn as `ctx.authored_turn` bound to the delivered Matrix reply.
   An isolated completion requires an idempotent async authorizer that verifies consent and audience before and after request headers, returning a local revocation check each time.
   The [authored-turn contract](#authored-turns) lists the public types, supported isolated completion routes, and fail-closed cases.
@@ -25106,6 +25106,10 @@ Custom events default to 1000 ms.
 An authored hook has signature `async def handle(ctx: AuthoredTurnContext) -> AuthoredReply | None`, with `AuthoredReply(text: str)` selecting the public answer.
 Authored offers require the requester to match the responder's `access.users` or qualify for its administrator access.
 `access.current_room_members` and `access.members_of_rooms` can admit a normal reply, but membership alone never offers `turn:authored` or supplies `AfterResponseContext.authored_turn`.
+The first valid `AuthoredReply` claims the turn without generating a prompt title, running the ordinary model, or preparing its tool runtime.
+Core still checks the fixed reply's authority immediately before delivery and checks its local veto again at first enqueue, where Stop takes precedence.
+If authority is lost after the claim, including when a reload leaves only room-based access or unresolved membership, Core withholds the fixed reply without retrying the turn or falling back to ordinary generation.
+Only an unclaimed turn can proceed through ordinary authorization, which can wait for authoritative room membership.
 `AuthoredTurn` exposes `turn_id: str`, `author_id: str`, `source_event_id: str`, `server_timestamp_ms: int`, `revision: tuple[int, str]`, `text: str`, `agent_name: str`, `agent_user_id: str`, `model_name: str`, `room_id: str`, and `thread_id: str | None`.
 `AuthoredTurn.span_id: str | None` identifies the actual reply span and is populated on a live offer.
 It is not the turn ID or an outbox delivery ID.
@@ -25131,7 +25135,10 @@ Core verifies the current source revision, replacement relations, and requester 
 Core rechecks the predicate and live host policy after recording the attempt.
 After headers, Core repeats the plugin audience and host source and requester checks, then requires both synchronous predicates to return literal `True` with no intervening await before releasing the private body.
 Core retains the local room and source observation from before the callback through both authorization passes, the final fixed-reply check, and the first enqueue of its answer.
-A room replacement or loss, an observed sync gap, or a state update that is not a known membership repeat also vetoes dispatch before the body is released.
+A room replacement or loss, an observed sync gap, or a state update vetoes dispatch before the body is released.
+Redactions also veto dispatch, apart from acknowledged Stop-button cleanup.
+Repeated required-state join events are harmless only when Core already observed the same Matrix event for that member with unchanged content.
+A timeline membership event or a new member-state event ID vetoes dispatch even when the roster and display name are unchanged.
 A missing, invalid, or failing proof refuses the body without logging its error details.
 This is not an atomic snapshot of Matrix and plugin state: a change that has not been observed locally or occurs after the transport has taken the body cannot recall it.
 `IsolatedCompletionError` is the payload-free refusal or failure, and cancellation still propagates as `asyncio.CancelledError`.
