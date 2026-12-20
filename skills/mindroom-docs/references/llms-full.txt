@@ -13274,12 +13274,14 @@ run_worker_command("e2e-1", "bash e2e/shard.sh 1 2", resource_profile="large", b
   Commands in Kubernetes workers (not Docker workers) get the `sandbox-runner` container's CPU limit in `MINDROOM_WORKER_CPUS` and derived `OMP_NUM_THREADS`, `PYTHON_CPU_COUNT`, and `PYTEST_XDIST_AUTO_NUM_WORKERS` so GNU `nproc` (BusyBox `nproc` ignores `OMP_NUM_THREADS`) and parallel tools match the worker container; `free` still reports the host node, so read `MINDROOM_WORKER_MEMORY_BYTES` or cgroup v2 `/sys/fs/cgroup/memory.max` for the container memory limit.
 - Select an operator-provided software `environment` on the first use of a name, or omit it to inherit the worker's choice (the normal image for a new worker).
 - `inputs` stages files before execution without overwriting worker files, and `outputs` brings them back on success without overwriting agent workspace files.
-  Use fresh paths for updated files, or a new worker to stage inputs at the same paths.
+  Use fresh paths for updated inputs and outputs, or use a new worker to stage inputs at the same paths.
+  An approved scheduled call can transfer files when the live tool still offers them and can authorize that exact call.
 - Use literal non-hidden paths relative to the workspace, not `workdir`, without symlinks in the path or linked files.
   Each direction allows up to eight files, 10 MiB per file and 20 MiB total.
 - Selecting an environment or transferring explicit files requires an isolated scratch worker without mounts; use a new name if an existing worker shares the workspace.
 - If the configured image changes the worker placement while approval is pending, retry the call for a new approval.
-- If output transfer fails, check the reported files and the command's effects before trying again.
+- If output transfer fails or the call is cancelled, check the reported files and the command's effects before trying again.
+  Cancellation can prevent output publication, but does not undo work already performed or remove files already published.
 - The result starts with `[worker: <name>]`, or `[worker: <name>, started]` on the first call to a Deployment or a start MindRoom recorded.
   Kubernetes may replace a pod or restart its container without changing the Deployment.
   The marker does not report those restarts.

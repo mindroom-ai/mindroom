@@ -372,7 +372,7 @@ def _default_wait(function: ToolFunction, *, job_kind: str | None = None, servic
 
 
 def bind_inline_call_authority(tools: Mapping[str, JobTool]) -> ToolMiddleware:
-    """Bind a sandboxed call for the pre-body grant check without applying job admission or arguments."""
+    """Bind the call's exact grant without applying job admission or rewriting arguments."""
 
     async def bind(call: ToolCall, call_next: ToolNext) -> object:
         if (tool := tools.get(call.function.name)) is None:

@@ -110,13 +110,14 @@ def bind_live_tools(
     middleware: Sequence[ToolMiddleware],
     *,
     has_reader: bool = False,
+    target_authority: ToolMiddleware | None = None,
 ) -> tuple[ToolMiddleware, ...]:
     """Return ``middleware`` behind a first step that shows each call the run's functions, for scheduled calls.
 
     ``functions`` are the permitted scheduling targets, by name; generated functions with no toolkit are not
     schedulable. Set ``has_reader`` when a scheduler reader is reachable outside ``functions``, including through a
-    lazy CLI toolkit. A run with no scheduler reader gets ``middleware`` as it is. Stored calls run under that
-    middleware alone because the enclosing ``run_scheduled_call`` already bound the functions.
+    lazy CLI toolkit. A run with no scheduler reader gets ``middleware`` as it is. If supplied, ``target_authority``
+    binds the stored call's own live grant without running job admission again.
     """
     rest = tuple(middleware)
     if not has_reader and SCHEDULED_CALL_READERS.isdisjoint(functions):
@@ -124,8 +125,10 @@ def bind_live_tools(
     # The step binds the policy without itself: holding the policy that holds it would be a reference cycle, which
     # keeps all of the run's functions until the cyclic garbage collector runs.
 
+    target_middleware = rest if target_authority is None else (target_authority, *rest)
+
     async def bind_live_functions(call: ToolCall, call_next: ToolNext) -> object:
-        token = _LIVE_TOOLS.set(_LiveTools(functions=functions, middleware=rest, context=call.context))
+        token = _LIVE_TOOLS.set(_LiveTools(functions=functions, middleware=target_middleware, context=call.context))
         try:
             return await call_next(call.arguments)
         finally:

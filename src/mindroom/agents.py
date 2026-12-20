@@ -2857,6 +2857,13 @@ def create_agent(
             spec.model_functions,
             tool_assembly.tool_middleware,
             has_reader=cli_scheduler,
+            target_authority=bind_inline_call_authority({"run_worker_command": worker_tool})
+            if (
+                tool_jobs is not None
+                and (worker_tool := tool_jobs.tools.get("run_worker_command")) is not None
+                and worker_tool.function.registered_toolkit == "shell"
+            )
+            else None,
         ),
         tool_jobs=tool_jobs,
         surface=surface,

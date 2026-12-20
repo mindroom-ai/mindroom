@@ -118,7 +118,7 @@ from tests.tool_approval_helpers import (
 from tests.turn_model_helpers import turn_model
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Mapping
     from contextlib import AbstractContextManager
 
     from mindroom.agent_loop.build import AgentBuild
@@ -127,8 +127,11 @@ if TYPE_CHECKING:
     from mindroom.event_journal.scheduled_approvals import ScheduledCallRefusal
     from mindroom.event_journal.store import EventJournalStore
     from mindroom.scheduling.runtime import ScheduledTaskRuntime
+    from mindroom.tool_jobs.execution_authority import JobTool
     from mindroom.tool_system.invocation import ToolMiddleware, ToolNext
     from mindroom.tool_system.tool_function import ToolFunction
+    from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+    from mindroom.workers.models import WorkerHandle, WorkerSpec
 
 _ROOM = "!room:test"
 _THREAD = "$thread"
@@ -2332,6 +2335,169 @@ async def test_worker_command_discovery_does_not_make_auxiliary_scratch_schedula
         [task] = _persisted_workflows(context)
         assert task.workflow.pre_approved_call
         card.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("jobs_enabled", [False, True], ids=["inline", "jobs"])
+@pytest.mark.parametrize("mode", ["files", "workspace", "revoked"])
+async def test_assembled_scheduled_worker_uses_its_own_live_grant(  # noqa: C901, PLR0915 - schedule, approve, arm, and run the same call
+    tmp_path: Path,
+    journal_database: Callable[[], EventJournalStore],
+    monkeypatch: pytest.MonkeyPatch,
+    jobs_enabled: bool,
+    mode: str,
+) -> None:
+    """A scheduled command retains the underlying shell grant across dispatch and file publication."""
+    from mindroom.agent_reply_membership import AgentReplyMembershipIndex  # noqa: PLC0415
+    from mindroom.orchestration.tool_job_runtime import ToolJobRuntimeCoordinator  # noqa: PLC0415
+    from mindroom.tool_jobs.instances import background_runtime_scope  # noqa: PLC0415
+    from mindroom.tool_jobs.resources import execution_resources  # noqa: PLC0415
+    from tests.test_named_workers import _FakeBackend, _route_through  # noqa: PLC0415
+    from tests.tool_job_helpers import tool_job_runtime  # noqa: PLC0415
+
+    paths = replace(
+        scratch_runtime_paths(tmp_path),
+        process_env={
+            "MINDROOM_WORKER_BACKEND": "kubernetes",
+            "MINDROOM_WORKER_CLEANUP_INTERVAL_SECONDS": "30",
+            "MINDROOM_SANDBOX_PROXY_TOKEN": "test-worker",
+        },
+    )
+    source = _code_config()
+    source.background_tool_jobs.enabled = jobs_enabled
+    source.tool_approval.rules = [ApprovalRuleConfig(match="run_worker_command", action="require_approval")]
+    source.agents[_AGENT].tools = ["shell", "scheduler"]
+    source.agents[_AGENT].worker_scope = "user_agent"
+    source.agents[_AGENT].worker_tools = ["shell"]
+    source.agents[_AGENT].named_workers = 1
+    config = bind_runtime_paths(source, paths)
+    live = config
+    context = replace(_turn_context(config), turn_id="turn", config_provider=lambda: live)
+    context.client.room_put_state = AsyncMock(
+        return_value=nio.RoomPutStateResponse.from_dict({"event_id": "$state"}, room_id=_ROOM),
+    )
+    workspace = context.agent_workspace_root(create=True)
+    (workspace / "source").write_bytes(b"one")
+    arguments = {"worker": "box", "args": "true"}
+    if mode == "files":
+        arguments |= {"inputs": ["source"], "outputs": ["result"]}
+    journal = journal_database()
+    manager = _manager(journal, tmp_path, [])
+    task_runtime = scheduled_task_runtime(paths, scheduling_bot(context.client), config=config)
+    runtime = await tool_job_runtime(paths.storage_root) if jobs_enabled else None
+    coordinator = ToolJobRuntimeCoordinator(
+        runtime_paths=paths,
+        config_provider=lambda: live,
+        bot_provider=lambda _name: None,
+        agent_reply_memberships=AgentReplyMembershipIndex(),
+        journal_provider=lambda: journal,
+    )
+    instance = coordinator.publish_authorizer()
+    authorize = instance.authorize_execution
+    assert authorize is not None
+    checked: list[str] = []
+
+    def observe(owner: ToolExecutionIdentity, tool: JobTool, args: Mapping[str, object]) -> None:
+        checked.append(tool.function.name)
+        authorize(owner, tool, args)
+
+    instance.authorize_execution = observe
+    if runtime is not None:
+        runtime.authorize_execution = observe
+    backend = _FakeBackend()
+    ensure = backend.ensure_worker
+
+    def provision(spec: WorkerSpec, *, now: float | None = None, progress_sink: object = None) -> WorkerHandle:
+        nonlocal live
+        handle = ensure(spec, now=now, progress_sink=progress_sink)
+        if mode == "revoked":
+            live = config.model_copy(deep=True)
+            live.agents[_AGENT].tools = [{"shell": {"exclude_tools": ["run_worker_command"]}}, "scheduler"]
+        return handle
+
+    def respond(_url: str, request: dict[str, object]) -> dict[str, object]:
+        if mode == "files":
+            assert request["files"] == {
+                "inputs": {"files": [{"path": "source", "data": "b25l"}]},
+                "outputs": ["result"],
+            }
+            return {"ok": True, "result": "worker", "files": {"files": [{"path": "result", "data": "dHdv"}]}}
+        return {"ok": True, "result": "worker"}
+
+    monkeypatch.setattr(backend, "ensure_worker", provision)
+    posts = _route_through(monkeypatch, backend, respond)
+    try:
+        with (
+            idle_worker_cleanup_owner(),
+            tool_runtime_context(context),
+            background_runtime_scope(paths, runtime) if runtime is not None else nullcontext(),
+            patch("mindroom.approval.manager.get_approval_store", return_value=manager),
+            patch.object(task_runtime, "start_new_task"),
+            _responders(config, _AGENT, task_runtime=task_runtime),
+        ):
+            build = create_agent(
+                _AGENT,
+                config,
+                paths,
+                context.execution_identity,
+                supports_native_tool_approval=True,
+                knowledge=None,
+                model=turn_model(config, paths, _AGENT),
+                provider=ScriptedModel([], capabilities=Capabilities(native_tool_search=True)),
+                plugins=config_plugins(config, paths),
+            )
+            assert "run_worker_command" in build.request_template.deferred_tools.names
+            middleware = agent_tool_middleware(build)
+            call = ToolCallContext(run_id="run", session_id="session", call_id="schedule", user_id=_REQUESTER)
+            async with execution_resources(response=True, jobs_enabled=jobs_enabled):
+                scheduled = await run_tool_call(
+                    build.spec.functions["schedule_tool_call"],
+                    {
+                        "tool_name": "run_worker_command",
+                        "arguments_json": canonical_arguments(arguments),
+                        "execute_at": (datetime.now(UTC) + timedelta(minutes=5)).isoformat(),
+                        "description": "Run a command",
+                    },
+                    call,
+                    middleware=middleware,
+                )
+                assert scheduled.succeeded, scheduled.failure_text
+                [task] = _persisted_workflows(context)
+                decision = await handle_card_response_for_test(
+                    manager,
+                    room_id=_ROOM,
+                    sender_id=_REQUESTER,
+                    card_event_id=f"$scheduled-approval:{task.task_id}",
+                    status="approved",
+                    authorize_responder=lambda _agent: True,
+                )
+                assert decision.consumed
+                digest = scheduled_call_workflow_digest(task.task_id, task.workflow)
+                assert (
+                    await manager.arm_scheduled_call_approval(task.task_id, digest, any_arguments_allowed=False)
+                    == "armed"
+                )
+                with tool_runtime_context(replace(context, turn_id="fire", _matrix_reply_available=False)):
+                    finished = await run_tool_call(
+                        build.spec.functions["run_scheduled_call"],
+                        {"task_id": task.task_id},
+                        replace(call, call_id="fire"),
+                        middleware=middleware,
+                    )
+        if mode == "revoked":
+            assert not finished.succeeded, finished.value
+            assert not posts
+        else:
+            assert finished.succeeded, finished.failure_text
+            assert len(posts) == 1
+        assert "run_worker_command" in checked
+        if mode == "files":
+            assert (workspace / "result").read_bytes() == b"two"
+    finally:
+        await manager.shutdown()
+        coordinator.release_instance()
+        if runtime is not None:
+            await runtime.shutdown()
 
 
 @pytest.mark.asyncio
