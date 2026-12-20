@@ -10402,6 +10402,7 @@ path = "mindroom.scheduling.scheduled_tool_calls"
 depends_on = [
     "mindroom.approval.manager",
     "mindroom.approval.tool_approval",
+    "mindroom.config.worker_backend",
     "mindroom.delegation.state",
     "mindroom.json_utils",
     "mindroom.scheduling.errors",

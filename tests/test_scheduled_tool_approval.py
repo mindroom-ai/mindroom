@@ -44,6 +44,7 @@ from mindroom.hooks.decorators import hook
 from mindroom.hooks.registry import HookRegistry
 from mindroom.hooks.types import EVENT_TOOL_AFTER_CALL, EVENT_TOOL_BEFORE_CALL
 from mindroom.llm.media import Image  # noqa: TC001 - tool schema reads annotations at runtime
+from mindroom.llm.provider import Capabilities
 from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
 from mindroom.mcp.config import MCPServerConfig
 from mindroom.message_target import MessageTarget
@@ -72,14 +73,21 @@ from mindroom.tool_system.runtime_context import (
 )
 from mindroom.tool_system.tool_function import ToolGate, ToolOutcome
 from mindroom.tool_system.toolkits import adapt_callable, adapt_toolkit, configure_toolkit_functions
+from mindroom.workers.runtime import idle_worker_cleanup_owner
 from tests.agent_loop import helpers as loop
 from tests.agent_tool_helpers import detached_policy
 from tests.approval_card_helpers import card_is_terminal, pending_card
 from tests.approval_continuation_helpers import approval_continuation
+from tests.auxiliary_shell_helpers import scratch_runtime_paths
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.journal_membership_helpers import admit_room_membership
 from tests.reply_span_helpers import paused_for_approval
-from tests.runtime_fixture_helpers import make_matrix_client_mock, runtime_paths_for, test_runtime_paths
+from tests.runtime_fixture_helpers import (
+    bind_runtime_paths,
+    make_matrix_client_mock,
+    runtime_paths_for,
+    test_runtime_paths,
+)
 from tests.scheduling_helpers import (
     joined_member_state,
     persist_schedule_writer,
@@ -2251,9 +2259,87 @@ async def test_a_stored_call_runs_nothing_before_the_approval_runtime_is_ready()
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("auxiliary", [False, True], ids=["workspace", "auxiliary"])
+async def test_worker_command_discovery_does_not_make_auxiliary_scratch_schedulable(
+    tmp_path: Path,
+    auxiliary: bool,
+) -> None:
+    """The direct-reply capability can expose the target without allowing the scheduler to save it."""
+    paths = scratch_runtime_paths(tmp_path)
+    if not auxiliary:
+        paths = replace(
+            paths,
+            process_env={
+                "MINDROOM_WORKER_BACKEND": "kubernetes",
+                "MINDROOM_WORKER_CLEANUP_INTERVAL_SECONDS": "30",
+                "MINDROOM_SANDBOX_PROXY_TOKEN": "test-worker",
+            },
+        )
+    config = bind_runtime_paths(_gated_config("run_worker_command"), paths)
+    config.defaults.allow_shell_without_worker = True
+    agent = config.agents["general"]
+    agent.tools = ["shell", {"scheduler": {"include_tools": ["schedule_tool_call"]}}]
+    agent.worker_scope = "user_agent"
+    agent.worker_tools = [] if auxiliary else ["shell"]
+    agent.named_workers = 1
+    context = _tool_context(config)
+    context = replace(
+        context,
+        runtime_paths=paths,
+        turn_id="turn",
+        _matrix_reply_available=True,
+        _interactive_reply_author=(context.requester_id, context.requester_id),
+    )
+    card = AsyncMock(return_value=True)
+    task_runtime = scheduled_task_runtime(paths, scheduling_bot(context.client), config=config)
+    with (
+        idle_worker_cleanup_owner(auxiliary_scratch=auxiliary),
+        tool_runtime_context(context),
+        scheduled_call_approvals(request_scheduled_call_approval=card),
+        patch.object(task_runtime, "start_new_task"),
+        _responders(config, "general", task_runtime=task_runtime),
+    ):
+        build = create_agent(
+            "general",
+            config,
+            paths,
+            context.execution_identity,
+            supports_native_tool_approval=True,
+            knowledge=None,
+            model=turn_model(config, paths, "general"),
+            provider=ScriptedModel([], capabilities=Capabilities(native_tool_search=True)),
+            plugins=config_plugins(config, paths),
+        )
+        assert "run_worker_command" in build.spec.functions, list(build.spec.functions)
+        assert "run_worker_command" in build.request_template.deferred_tools.names
+        scheduled = await run_tool_call(
+            build.spec.functions["schedule_tool_call"],
+            {
+                "tool_name": "run_worker_command",
+                "arguments_json": '{"worker":"box","args":"true"}',
+                "execute_at": "2030-01-02T09:00:00-05:00",
+                "description": "Run a command",
+            },
+            ToolCallContext(run_id="run", session_id="session", call_id="call-1", user_id=None),
+            middleware=agent_tool_middleware(build),
+        )
+    if auxiliary:
+        assert "cannot run as a scheduled call" in scheduled.failure_text
+        assert not _persisted_workflows(context)
+        card.assert_not_awaited()
+    else:
+        assert scheduled.succeeded, scheduled.failure_text
+        [task] = _persisted_workflows(context)
+        assert task.workflow.pre_approved_call
+        card.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("auxiliary", [False, True], ids=["workspace", "auxiliary"])
 async def test_scheduled_worker_admission_gets_the_spent_placement_binding(
     journal_database: Callable[[], EventJournalStore],
     tmp_path: Path,
+    auxiliary: bool,
 ) -> None:
     """Spend an actual scheduled worker card and carry its exact placement into the live call."""
     from mindroom.approval.placement import approval_tool_digest  # noqa: PLC0415
@@ -2272,7 +2358,8 @@ async def test_scheduled_worker_admission_gets_the_spent_placement_binding(
         toolkit_name="shell",
         arguments_json=canonical_arguments({"worker": "box", "args": "true"}),
     )
-    manager = _manager(journal_database(), tmp_path, [])
+    journal = journal_database()
+    manager = _manager(journal, tmp_path, [])
     checked = []
 
     async def observe_admission(call: ToolCall, call_next: ToolNext) -> object:
@@ -2290,6 +2377,20 @@ async def test_scheduled_worker_admission_gets_the_spent_placement_binding(
         )
         assert (await _decide(manager, "approved")).consumed
         assert await _arm(manager) == "armed"
+        if auxiliary:
+            context = _turn_context(_code_config())
+            context = replace(
+                context,
+                runtime_paths=scratch_runtime_paths(tmp_path),
+                turn_id="turn",
+                _matrix_reply_available=True,
+                _interactive_reply_author=(context.requester_id, context.requester_id),
+            )
+            result = await _run(manager, agent, context=context)
+            assert "cannot run as a scheduled call" in _failed_answer(result)
+            assert await _binding_column(journal, "consumed_at_ns") is None
+            assert not checked
+            return
         assert await _run(manager, agent) == "box: true"
         assert checked == [
             (
@@ -3276,16 +3377,16 @@ async def test_a_function_generated_for_the_agent_is_never_a_scheduled_call() ->
         )
 
 
-def test_outside_an_agent_run_no_call_can_be_stored() -> None:
+def test_outside_an_agent_run_no_call_can_be_stored(tmp_path: Path) -> None:
     """Without an agent run's functions bound, scheduling finds no tool to store."""
     with pytest.raises(SchedulingError) as exc_info:
-        prepare_scheduled_call("post_slack_message", '{"channel": "U1"}')
+        prepare_scheduled_call("post_slack_message", '{"channel": "U1"}', runtime_paths=test_runtime_paths(tmp_path))
 
     assert str(exc_info.value) == "`post_slack_message` is not one of this agent's tools in this conversation."
 
 
 @pytest.mark.asyncio
-async def test_prepare_scheduled_call_allows_explicit_null_only_for_derived_nullable_optionals() -> None:
+async def test_prepare_scheduled_call_allows_explicit_null_only_for_derived_nullable_optionals(tmp_path: Path) -> None:
     """Scheduled calls admit explicit null for derived ``X | None = None`` and reject it for non-nullable/authored."""
 
     def derived_lookup(query: str, tag: str | None = None, count: int = 5) -> str:
@@ -3311,14 +3412,16 @@ async def test_prepare_scheduled_call_allows_explicit_null_only_for_derived_null
     }
     (binder,) = bind_live_tools(functions, ())
 
+    paths = test_runtime_paths(tmp_path)
+
     async def check(_arguments: dict[str, object]) -> object:
-        resolved, parsed = prepare_scheduled_call("derived_lookup", '{"query": "hi", "tag": null}')
+        resolved, parsed = prepare_scheduled_call("derived_lookup", '{"query": "hi", "tag": null}', runtime_paths=paths)
         assert resolved.function.parameters["properties"]["tag"] == {"type": "string"}
         assert parsed == {"query": "hi", "tag": None}
         with pytest.raises(SchedulingError, match="do not match the tool's current parameters"):
-            prepare_scheduled_call("derived_lookup", '{"query": "hi", "count": null}')
+            prepare_scheduled_call("derived_lookup", '{"query": "hi", "count": null}', runtime_paths=paths)
         with pytest.raises(SchedulingError, match="do not match the tool's current parameters"):
-            prepare_scheduled_call("authored_lookup", '{"query": "hi", "tag": null}')
+            prepare_scheduled_call("authored_lookup", '{"query": "hi", "tag": null}', runtime_paths=paths)
         return "ok"
 
     call = ToolCall(
@@ -3368,13 +3471,23 @@ async def test_compat_parameters_allow_hidden_kwargs_without_reopening_disabled_
     }
     (binder,) = bind_live_tools(functions, ())
 
+    paths = test_runtime_paths(tmp_path)
+
     async def verify_prepare(_arguments: dict[str, object]) -> object:
-        resolved, parsed = prepare_scheduled_call("post_slack_message", canonical_arguments(compat_args))
+        resolved, parsed = prepare_scheduled_call(
+            "post_slack_message",
+            canonical_arguments(compat_args),
+            runtime_paths=paths,
+        )
         assert "legacy_tag" not in resolved.function.parameters["properties"]
         assert parsed == compat_args
         assert "url" not in functions["serper"].parameters["properties"]
         with pytest.raises(SchedulingError, match="do not match the tool's current parameters"):
-            prepare_scheduled_call("serper", '{"action": "web", "query": "hi", "url": "https://example.org"}')
+            prepare_scheduled_call(
+                "serper",
+                '{"action": "web", "query": "hi", "url": "https://example.org"}',
+                runtime_paths=paths,
+            )
         return "ok"
 
     call = ToolCall(

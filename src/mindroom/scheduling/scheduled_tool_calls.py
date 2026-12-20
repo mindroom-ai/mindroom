@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, NoReturn
 
 from mindroom.approval import manager as approval_manager
 from mindroom.approval.tool_approval import resolve_tool_approval_approver
+from mindroom.config.worker_backend import auxiliary_scratch_selected
 from mindroom.delegation.state import is_delegate_toolkit_function
 from mindroom.json_utils import has_only_finite_numbers, object_with_unique_keys
 from mindroom.scheduling.errors import SchedulingError
@@ -32,6 +33,7 @@ from mindroom.tool_system.tool_schema import tool_parameters
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
+    from mindroom.constants import RuntimePaths
     from mindroom.event_journal.scheduled_approvals import ScheduledCall, ScheduledCallRefusal
     from mindroom.tool_system.invocation import ToolCall, ToolCallContext, ToolMiddleware, ToolNext
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
@@ -173,6 +175,7 @@ def unschedulable_reason(
 def _resolve_live_function(
     live: _LiveTools | None,
     tool_name: str,
+    runtime_paths: RuntimePaths,
     toolkit_name: str | None = None,
 ) -> LiveFunction | str:
     """Find the function a scheduled call can run, the one the run offers by that name, or return why it cannot."""
@@ -180,15 +183,24 @@ def _resolve_live_function(
     if (reason := unschedulable_reason(tool_name, function, stored_toolkit=toolkit_name)) is not None:
         return reason
     assert function is not None
+    if (function.registered_toolkit, function.name) == ("shell", "run_worker_command") and auxiliary_scratch_selected(
+        runtime_paths,
+    ):
+        return "Auxiliary scratch worker commands require a direct human reply and cannot run as a scheduled call."
     return LiveFunction(
         function=function,
         authored_confirmation=function.gate is ToolGate.CONFIRM,
     )
 
 
-def prepare_scheduled_call(tool_name: str, arguments_json: str) -> tuple[LiveFunction, dict[str, object]]:
+def prepare_scheduled_call(
+    tool_name: str,
+    arguments_json: str,
+    *,
+    runtime_paths: RuntimePaths,
+) -> tuple[LiveFunction, dict[str, object]]:
     """Resolve the function and arguments a new scheduled call stores, or raise why it cannot."""
-    resolved = _resolve_live_function(_LIVE_TOOLS.get(), tool_name)
+    resolved = _resolve_live_function(_LIVE_TOOLS.get(), tool_name, runtime_paths)
     if isinstance(resolved, str):
         _raise_unschedulable(resolved)
     arguments = _parse_arguments(arguments_json)
@@ -278,7 +290,7 @@ def _prepare_run(  # noqa: PLR0911 - one refusal per broken condition
         context.agent_name,
     ):
         return _REFUSALS["elsewhere"]
-    resolved = _resolve_live_function(live, call.tool_name, call.toolkit_name)
+    resolved = _resolve_live_function(live, call.tool_name, context.runtime_paths, call.toolkit_name)
     if isinstance(resolved, str):
         return resolved
     arguments_text = call.arguments_json
