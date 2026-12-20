@@ -1,11 +1,16 @@
 """The example plugin's hooks, one for each kind of event the plugin testing kit fires."""
 
+from collections.abc import Callable
+
 from mindroom.plugin_api import (
     AfterResponseContext,
+    AuthoredReply,
+    AuthoredTurnContext,
     BeforeResponseContext,
     CancelledResponseContext,
     CustomEventContext,
     FinalResponseTransformContext,
+    IsolatedCompletionError,
     MessageEnrichContext,
     MessageReceivedContext,
     SystemEnrichContext,
@@ -78,3 +83,30 @@ async def say_waved_back(ctx: CustomEventContext) -> None:
     """Say in the room that the plugin waved back."""
     if ctx.room_id is not None:
         await ctx.send_message(ctx.room_id, f"Waving back at {ctx.sender_id} for {ctx.payload['times']} waves")
+
+
+@hook("turn:authored")
+async def complete_authored(ctx: AuthoredTurnContext) -> AuthoredReply | None:
+    """Exercise isolated authorization without a real model."""
+    route = ctx.turn.model_route()
+    if route is None or ctx.turn.mention_user_ids != (ctx.turn.agent_user_id,):
+        return None
+    consent = True
+    calls = 0
+
+    def still_consents() -> bool:
+        return consent
+
+    async def authorize() -> Callable[[], bool]:
+        nonlocal consent, calls
+        calls += 1
+        if calls == 2 and ctx.turn.text == "revoke":
+            consent = False
+            return lambda: True
+        return still_consents
+
+    try:
+        completion = await ctx.turn.complete(ctx.turn.text, route=route, authorize=authorize)
+    except IsolatedCompletionError:
+        completion = "refused"
+    return AuthoredReply(f"{calls}: {completion}")

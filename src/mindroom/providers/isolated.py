@@ -46,6 +46,7 @@ class IsolatedModelRoute:
 
 _VENDOR_HOST = "api.openai.com"
 _LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_OPERATION_PATHS = {"chat_completions": "/chat/completions", "responses": "/responses"}
 # Reject rather than silently discarding unreviewed request or client options that could reroute or retain input.
 _ALLOWED_SETTINGS = frozenset(
     {
@@ -110,13 +111,13 @@ def resolve_isolated_model_route(model_name: str, model: ModelConfig, paths: Run
     local = base.host in _LOCAL_HOSTS and base.scheme in {"http", "https"}
     if not (official or local):
         return None
-    operation = "responses" if responses else "chat/completions"
+    api: Literal["chat_completions", "responses"] = "responses" if responses else "chat_completions"
     return IsolatedModelRoute(
         model_name=model_name,
         provider=provider,
         model_id=model_identity(model).id,
-        api="responses" if responses else "chat_completions",
-        endpoint=f"{str(base).rstrip('/')}/{operation}",
+        api=api,
+        endpoint=f"{str(base).rstrip('/')}{_OPERATION_PATHS[api]}",
     )
 
 
@@ -125,8 +126,7 @@ def stateless_config(model: ModelConfig, route: IsolatedModelRoute) -> ModelConf
     settings = dict(model.extra_kwargs or {})
     settings.pop("client_params", None)
     settings.pop("store", None)
-    operation = "/responses" if route.api == "responses" else "/chat/completions"
-    settings["base_url"] = route.endpoint.removesuffix(operation)
+    settings["base_url"] = route.endpoint.removesuffix(_OPERATION_PATHS[route.api])
     if route.api == "responses":
         settings["store"] = False
     elif httpx2.URL(route.endpoint).host == _VENDOR_HOST:
@@ -137,13 +137,8 @@ def stateless_config(model: ModelConfig, route: IsolatedModelRoute) -> ModelConf
 _PRIVATE_REQUEST: ContextVar[bool] = ContextVar("isolated_model_request", default=False)
 
 
-class _PrivateRequestFilter(logging.Filter):
-    @override
-    def filter(self, record: logging.LogRecord) -> bool:
-        return not _PRIVATE_REQUEST.get()
-
-
-_PRIVATE_FILTER = _PrivateRequestFilter()
+def _allow_log_record(_record: logging.LogRecord) -> bool:
+    return not _PRIVATE_REQUEST.get()
 
 
 @contextmanager
@@ -162,7 +157,7 @@ def isolated_model_logging() -> Iterator[None]:
         "mindroom.providers.openai.chat",
         "mindroom.providers.openai.responses",
     ):
-        logging.getLogger(name).addFilter(_PRIVATE_FILTER)
+        logging.getLogger(name).addFilter(_allow_log_record)
     token = _PRIVATE_REQUEST.set(True)
     try:
         yield

@@ -79,28 +79,29 @@ async def _admit_source_redaction(store: PrincipalStore, *, room_id: str, sender
 @pytest.mark.usefixtures("enforce_turn_authorization")
 @pytest.mark.parametrize("api", ["chat_completions", "responses"])
 @pytest.mark.parametrize(
-    "revocation",
+    ("barrier", "mutation"),
     [
-        None,
-        "edit",
-        "requester",
-        "source",
-        "observer",
-        "observer_cancel",
-        "headers",
-        "headers_edit",
-        "headers_requester",
-        "headers_source",
-        "headers_audience",
-        "headers_original_veto",
-        "redacted_while_waiting_for_relations",
+        pytest.param(None, None, id="None"),
+        pytest.param("authorize", "edit", id="edit"),
+        pytest.param("authorize", "requester", id="requester"),
+        pytest.param("source", "consent", id="source"),
+        pytest.param("observer", "consent", id="observer"),
+        pytest.param("observer", "cancel", id="observer_cancel"),
+        pytest.param("headers", "consent", id="headers"),
+        pytest.param("headers", "edit", id="headers_edit"),
+        pytest.param("headers", "requester", id="headers_requester"),
+        pytest.param("headers_source", "consent", id="headers_source"),
+        pytest.param("headers", "invite", id="headers_audience"),
+        pytest.param("headers_source", "original_veto", id="headers_original_veto"),
+        pytest.param("headers_source", "redact", id="redacted_while_waiting_for_relations"),
     ],
 )
 async def test_isolated_after_response_wire_is_stateless(  # noqa: C901, PLR0915 - one wire flow across dispatch stages
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     api: Literal["chat_completions", "responses"],
-    revocation: str | None,
+    barrier: str | None,
+    mutation: str | None,
 ) -> None:
     """A live callback sends no private body if either owner loses proof before the body handoff."""
     bot = _bot(tmp_path)
@@ -122,16 +123,6 @@ async def test_isolated_after_response_wire_is_stateless(  # noqa: C901, PLR0915
     refused: list[IsolatedCompletionError] = []
     cancelled = False
     paused, resume = asyncio.Event(), asyncio.Event()
-    barrier = {
-        "edit": "authorize",
-        "requester": "authorize",
-        "observer_cancel": "observer",
-        "headers_edit": "headers",
-        "headers_requester": "headers",
-        "headers_audience": "headers",
-        "headers_original_veto": "headers_source",
-        "redacted_while_waiting_for_relations": "headers_source",
-    }.get(revocation, revocation)
     expect_headers = barrier in {"headers", "headers_source"}
     headers_written = False
     authorizations, consent, edited = 0, True, False
@@ -224,7 +215,7 @@ async def test_isolated_after_response_wire_is_stateless(  # noqa: C901, PLR0915
         authorizations += 1
         if invited:
             return None
-        if revocation == "headers_original_veto" and authorizations == 2:
+        if mutation == "original_veto" and authorizations == 2:
             return lambda: True
         return still_consents
 
@@ -262,13 +253,13 @@ async def test_isolated_after_response_wire_is_stateless(  # noqa: C901, PLR0915
         with _live_request(request), patch_response_runner_module(typing_indicator=_noop_typing):
             async with asyncio.timeout(10), asyncio.TaskGroup() as tasks:
                 turn = tasks.create_task(runner.generate_response(request))
-                if revocation is not None:
+                if mutation is not None:
                     await paused.wait()
                     if expect_headers:
                         await wire_started.wait()
-                    if revocation in {"edit", "headers_edit"}:
+                    if mutation == "edit":
                         edited = True
-                    elif revocation in {"requester", "headers_requester"}:
+                    elif mutation == "requester":
                         assert memberships.apply_member_event(
                             config,
                             request.room_id,
@@ -276,13 +267,13 @@ async def test_isolated_after_response_wire_is_stateless(  # noqa: C901, PLR0915
                             control_user_id=observer.user_id,
                         )
                         assert not await runner.locked.request_remains_authorized(request)
-                    elif revocation == "observer_cancel":
+                    elif mutation == "cancel":
                         turn.cancel()
-                    elif revocation == "headers_audience":
+                    elif mutation == "invite":
                         invited = True
                         assert still_consents()
                         assert await runner.locked.request_remains_authorized(request)
-                    elif revocation == "redacted_while_waiting_for_relations":
+                    elif mutation == "redact":
                         await _admit_source_redaction(
                             runner.deps.replies.store,
                             room_id=request.room_id,
@@ -296,12 +287,12 @@ async def test_isolated_after_response_wire_is_stateless(  # noqa: C901, PLR0915
                     if expect_headers:
                         await wire_finished.wait()
 
-    assert cancelled is (revocation == "observer_cancel")
-    if revocation is not None:
+    assert cancelled is (mutation == "cancel")
+    if mutation is not None:
         assert received == b""
         assert wire_started.is_set() is expect_headers
         assert completions == []
-        assert len(refused) == (revocation != "observer_cancel")
+        assert len(refused) == (mutation != "cancel")
         assert authorizations == (2 if expect_headers else 1)
         return
     assert authorizations == 2

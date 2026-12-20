@@ -27,7 +27,8 @@ from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
 from mindroom.plugin_api import EVENT_TURN_AUTHORED, AuthoredReply, hook
 from tests.bot_helpers import _hook_plugin, unique_room_send_responses
 from tests.fakes.scripted_model import ScriptedModel, answer
-from tests.response_runner_helpers import _bot, _noop_typing, _target
+from tests.response_runner_helpers import _bot, _config, _noop_typing
+from tests.runtime_fixture_helpers import runtime_paths_for
 from tests.support.turn_deps import unwrap_extracted_collaborator
 from tests.support.turn_inputs import drain_coalescing
 from tests.support.turn_mocks import install_model_providers, patch_response_runner_module
@@ -105,6 +106,80 @@ async def test_journal_offers_only_the_first_live_admission(tmp_path: Path, monk
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mentions", "expected"),
+    [
+        pytest.param({"user_ids": ["@mindroom_general:localhost"]}, ("@mindroom_general:localhost",), id="responder"),
+        pytest.param({"user_ids": ["@other:localhost"]}, ("@other:localhost",), id="other-user"),
+        pytest.param(
+            {"user_ids": ["@other:localhost", "@mindroom_general:localhost"]},
+            ("@other:localhost", "@mindroom_general:localhost"),
+            id="multiple",
+        ),
+        pytest.param({"user_ids": ["@other:localhost", "@other:localhost"]}, None, id="duplicate"),
+        pytest.param({"user_ids": ["@other:localhost"], "room": True}, None, id="room-wide"),
+        pytest.param({"user_ids": ["@other:localhost"], "room": 0}, None, id="malformed-room"),
+        pytest.param({"user_ids": ["@other:localhost"], "room": False}, ("@other:localhost",), id="not-room-wide"),
+        pytest.param({"user_ids": ["@other:localhost", "@display name:localhost"]}, None, id="malformed-id"),
+        pytest.param({"user_ids": ["@other:localhost", "@missing-domain"]}, None, id="missing-domain"),
+        pytest.param({"user_ids": "@other:localhost"}, None, id="not-an-array"),
+        pytest.param(None, None, id="no-structured-mentions"),
+    ],
+)
+async def test_authored_turn_uses_only_verified_structured_mentions(
+    tmp_path: Path,
+    mentions: object,
+    expected: tuple[str, ...] | None,
+) -> None:
+    """The exact structured IDs are distinct from the turn's display prefix and responder."""
+    bot = _bot(tmp_path)
+    unique_room_send_responses(bot.client)
+    runner = unwrap_extracted_collaborator(bot._response_runner)
+    content = {} if mentions is None else {"m.mentions": mentions}
+    request, _ = _human_request(bot, body="@General Question", **content)
+    observed: list[tuple[str, tuple[str, ...] | None]] = []
+
+    @hook(EVENT_TURN_AUTHORED)
+    async def authored(ctx: AuthoredTurnContext) -> AuthoredReply:
+        observed.append((ctx.turn.text, ctx.turn.mention_user_ids))
+        return AuthoredReply("Fixed answer")
+
+    bot.orchestrator.hook_registry_state.registry = HookRegistry.from_plugins([_hook_plugin("aid", [authored])])
+    with _live_request(request), patch_response_runner_module(typing_indicator=_noop_typing):
+        await runner.generate_response(request)
+
+    assert observed == [("@General Question", expected)]
+
+
+@pytest.mark.asyncio
+async def test_authored_turn_rechecks_structured_mentions(tmp_path: Path) -> None:
+    """A source read that changes only structured mentions invalidates the active proof."""
+    bot = _bot(tmp_path)
+    assert bot.client is not None
+    client = bot.client
+    unique_room_send_responses(client)
+    runner = unwrap_extracted_collaborator(bot._response_runner)
+    request, timestamp = _human_request(bot, **{"m.mentions": {"user_ids": ["@other:localhost"]}})
+    changed = _human_event("$event", {"m.mentions": {"user_ids": [bot.matrix_id.full_id]}})
+    changed.source["origin_server_ts"] = timestamp
+    changed.server_timestamp = timestamp
+    checks: list[bool] = []
+
+    @hook(EVENT_TURN_AUTHORED)
+    async def authored(ctx: AuthoredTurnContext) -> AuthoredReply:
+        checks.append(await ctx.turn.source_is_current())
+        client._send = AsyncMock(return_value=RawRoomEventResponse(changed))
+        checks.append(await ctx.turn.source_is_current())
+        return AuthoredReply("Must not be published")
+
+    bot.orchestrator.hook_registry_state.registry = HookRegistry.from_plugins([_hook_plugin("aid", [authored])])
+    with _live_request(request), patch_response_runner_module(typing_indicator=_noop_typing):
+        await runner.generate_response(request)
+
+    assert checks == [True, False]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("explicit_model", [True, False])
 async def test_authored_turn_never_runs_after_cold_cache_judging(
     tmp_path: Path,
@@ -116,13 +191,8 @@ async def test_authored_turn_never_runs_after_cold_cache_judging(
     bot = _bot(tmp_path)
     runner = unwrap_extracted_collaborator(bot._response_runner)
     unique_room_send_responses(bot.client)
-    request, _ = _human_request(bot)
-    target = _target(thread_id="$event")
-    request = replace(
-        request,
-        response_envelope=replace(request.response_envelope, target=target),
-        scheduled_model="default" if explicit_model else None,
-    )
+    request, _ = _human_request(bot, thread_id="$event")
+    request = replace(request, scheduled_model="default" if explicit_model else None)
     config = runner.deps.runtime.config
     config.models["cheap"] = ModelConfig(provider="openai", id="cheap-model")
     config.agents["general"].cheap_model = "cheap"
@@ -150,18 +220,18 @@ async def test_authored_turn_never_runs_after_cold_cache_judging(
 
 def test_isolated_route_uses_effective_configured_endpoint(tmp_path: Path) -> None:
     """Resolve an operator choice before constructing a turn or authenticating to a provider."""
-    runner = unwrap_extracted_collaborator(_bot(tmp_path)._response_runner)
-    config = runner.deps.runtime.config
+    config = _config(tmp_path)
+    runtime_paths = runtime_paths_for(config)
     config.models["default"] = ModelConfig(
         provider="llama_cpp",
         id="fixture",
         extra_kwargs={"base_url": "http://127.0.0.1:1/v1", "client_params": {"base_url": "http://localhost:2/v1/"}},
     )
-    assert plugin_api.isolated_route(config, runner.deps.runtime_paths, "default") == plugin_api.IsolatedModelRoute(
+    assert plugin_api.isolated_route(config, runtime_paths, "default") == plugin_api.IsolatedModelRoute(
         model_name="default",
         provider="llama_cpp",
         model_id="fixture",
         api="chat_completions",
         endpoint="http://localhost:2/v1/chat/completions",
     )
-    assert plugin_api.isolated_route(config, runner.deps.runtime_paths, "missing") is None
+    assert plugin_api.isolated_route(config, runtime_paths, "missing") is None

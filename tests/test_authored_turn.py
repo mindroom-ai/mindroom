@@ -32,7 +32,6 @@ from mindroom.plugin_api import (
 )
 from mindroom.providers.isolated import IsolatedHttpClient
 from mindroom.reply_scope import current_span
-from mindroom.reply_turn.locked_turn import LockedTurns
 from mindroom.turn_origin import TurnIntent
 from mindroom.turn_record import SourceDisposition
 from mindroom.usage.stats import collect_admin_usage
@@ -173,11 +172,7 @@ async def test_authored_turn_binds_to_the_acknowledged_final_reply(
     if routed:
         request = _routed_request(request)
     queued_titles: list[bool] = []
-    preparation = request.payload_preparation or _preparation(_target(thread_id=thread_id), prompt=request.prompt)
-    request = replace(
-        request,
-        payload_preparation=replace(preparation, queue_prompt_title=lambda: queued_titles.append(True)),
-    )
+    request = replace(request, queue_prompt_title=lambda: queued_titles.append(True))
     model = ScriptedModel([answer("Normal answer")])
     install_model_providers(monkeypatch, {"default": model})
     admitted: list[tuple[AuthoredTurnContext, bool, str | None]] = []
@@ -385,8 +380,6 @@ async def test_isolated_completion_wire(  # noqa: C901, PLR0915 - one wire flow,
     refused: list[IsolatedCompletionError] = []
 
     send = IsolatedHttpClient.send
-    authorized = runner.locked.request_remains_authorized
-    revoked = False
     plugin_consent = True
     edit_seen = False
 
@@ -399,22 +392,12 @@ async def test_isolated_completion_wire(  # noqa: C901, PLR0915 - one wire flow,
     assert bot.client is not None
     bot.client.room_get_event_relations = replacements
 
-    async def live_authorized(
-        _owner: LockedTurns,
-        checked: ResponseRequest,
-        *,
-        reply_entity_names: tuple[str, ...] = (),
-    ) -> bool:
-        return not revoked and await authorized(checked, reply_entity_names=reply_entity_names)
-
-    monkeypatch.setattr(LockedTurns, "request_remains_authorized", live_authorized)
-
     async def change_at_dispatch(client: IsolatedHttpClient, req: httpx2.Request, *, stream: bool) -> httpx2.Response:
-        nonlocal revoked, plugin_consent, edit_seen
+        nonlocal plugin_consent, edit_seen
         if case == "changed_endpoint":
             config.models["default"].extra_kwargs = {"base_url": "http://127.0.0.1:1/v1"}
         if case == "revoked":
-            revoked = True
+            monkeypatch.setattr(runner.locked, "request_remains_authorized", AsyncMock(return_value=False))
         if case in {"changed_source", "relations_unavailable"}:
             edit_seen = True
         if case in {"plugin_revoked", "plugin_error"}:
@@ -522,9 +505,11 @@ async def test_isolated_completion_wire(  # noqa: C901, PLR0915 - one wire flow,
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["model_choice", "replace_config", "same_alias"])
 async def test_ordinary_answer_resolves_the_live_model_after_authored_declines(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    change: str,
 ) -> None:
     """A long-running callback cannot lock in a stale ordinary model or export its old proof."""
     bot = _bot(tmp_path)
@@ -532,15 +517,24 @@ async def test_ordinary_answer_resolves_the_live_model_after_authored_declines(
     unique_room_send_responses(bot.client)
     request, _ = _human_request(bot, thread_id="$event")
     config = runner.deps.runtime.config
+    config.models["previous"] = ModelConfig(provider="openai", id="previous-model")
     config.models["new"] = ModelConfig(provider="openai", id="new-model")
-    original, alternative = ScriptedModel([answer("Stale answer")]), ScriptedModel([answer("Live answer")])
-    install_model_providers(monkeypatch, {"default": original, "new": alternative})
+    config.agents["general"].model = "previous"
+    original, alternative = ScriptedModel([answer("Original answer")]), ScriptedModel([answer("Live answer")])
+    install_model_providers(monkeypatch, {"previous": original, "new": alternative})
     observed: list[tuple[str, bool]] = []
 
     @hook(EVENT_TURN_AUTHORED)
     async def authored(ctx: AuthoredTurnContext) -> None:
-        assert ctx.turn.model_name == "default"
-        config.agents["general"].model = "new"
+        assert ctx.turn.model_name == "previous"
+        if change == "model_choice":
+            config.agents["general"].model = "new"
+            return
+        live = config.model_copy(deep=True)
+        if change == "replace_config":
+            live.agents["general"].model = "new"
+            live.models.pop("previous")
+        bot.orchestrator.config = live
 
     @hook(EVENT_MESSAGE_AFTER_RESPONSE)
     async def after(ctx: AfterResponseContext) -> None:
@@ -550,6 +544,7 @@ async def test_ordinary_answer_resolves_the_live_model_after_authored_declines(
     with _live_request(request), patch_response_runner_module(typing_indicator=_noop_typing):
         await runner.generate_response(request)
 
-    assert not original.requests
-    assert len(alternative.requests) == 1
-    assert observed == [("Live answer", True)]
+    same_alias = change == "same_alias"
+    assert len(original.requests) == same_alias
+    assert len(alternative.requests) == (not same_alias)
+    assert observed == [("Original answer" if same_alias else "Live answer", True)]

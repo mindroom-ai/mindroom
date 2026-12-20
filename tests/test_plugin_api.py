@@ -290,7 +290,10 @@ _TOOL_HOOK = f"config, runtime_paths, correlation_id, *, event_name, {_HOOK_HELP
 _SIGNATURES = {
     "AfterResponseContext": f"({_HOOK}, result, *, {_HOOK_HELPERS}, authored_turn, run, memory_exposures)",
     "AuthoredReply": "(text)",
-    "AuthoredTurn": "(*, turn_id, author_id, source_event_id, server_timestamp_ms, revision, text, agent_name, agent_user_id, model_name, room_id, thread_id)",
+    "AuthoredTurn": (
+        "(*, turn_id, author_id, source_event_id, server_timestamp_ms, revision, text, agent_name, agent_user_id, "
+        "model_name, room_id, thread_id, mention_user_ids)"
+    ),
     "AuthoredTurnContext": f"({_HOOK}, turn, *, {_HOOK_HELPERS})",
     "IsolatedModelRoute": "(*, model_name, provider, model_id, api, endpoint)",
     "AgentLifecycleContext": (
@@ -959,7 +962,7 @@ _ELSEWHERE_SIGNATURES = {
 }
 
 # The plugin API version these pins describe, and their digest.
-_PINNED_VERSION = ((1, 72), "fbebb25ceb11e8174fd53a6fc3f7bc00e328799ab69c66b43095e461a820bc49")
+_PINNED_VERSION = ((1, 72), "00c3f8bd2698bc30420e46f75c095b15ad92057c7bd06b408de875ecaa0cab47")
 
 
 def _is_enum(obj: object) -> bool:

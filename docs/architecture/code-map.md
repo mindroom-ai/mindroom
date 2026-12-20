@@ -141,6 +141,7 @@ Matrix sync callback
 | `command_turn_executor.py` | Command execution and durable command/config mutation journals |
 | `reaction_dispatch.py` | Durable semantic routing for Matrix reactions, and the `reaction:received` hooks for reactions no built-in consumer took |
 | `turn_plan.py` | Builds the planner context and applies the winning per-turn proposal without changing conversation settings |
+| `hooks/authored.py` | Optional admission of one original human source to plugin-authored replies, with an isolated completion capability |
 | `turn_rerun.py` | Validates a reaction against the reply and its source turn, then admits a new reply without editing the original |
 | `user_stop_reconciliation.py` | Records a Stop reaction on the reply it stops |
 | `visible_response_reconciliation.py` | Visible Matrix response recovery, adoption, and replay reconciliation, and the settlement of the sources a turn's response left unclaimed |
@@ -476,7 +477,8 @@ Matrix sync callback
 | `providers/openai/live_image.py` | One-shot in-memory image insertion at the eligible Responses HTTP transport, after request diagnostics, with a final consent check on first read |
 | `providers/openai/legacy_response_replay.py` | The hosted tool-search items that Responses replies stored without an ordered output kept apart, read for replay |
 | `providers/pipeline/` | Stages composed around a provider's `stream()`: the system prompt a conversation holds while its prompt cache is warm, with later changes sent as system prompt updates, one file per conversation under `prompt_holds/` in the agent's state root (`prompt_hold.py`), portable deferred tool search (`llm/tool_search.py`), media fallback, downloads of the media URLs a route does not send (`remote_media.py`), the malformed tool-call guidance retry, stream retry, the typed safeguard refusal, the idle and exact-tail repetition guard (`stream_guard.py`), and request logging; around the whole pipeline, the model fallback chain (`fallback.py`), which reruns a request on the next configured model while a provider cannot serve it and nothing was streamed yet |
-| `providers/registry.py` | `build_model_provider`, the only way a configured model is built: the dashboard key, the family adapter, and the request pipeline around it with the model's stream idle limit, then its fallback chain, whose models it builds on first use; `check_extra_kwargs` rejects, at config load and without loading a provider SDK, `extra_kwargs` keys the model's route does not accept |
+| `providers/registry.py` | `build_model_provider` composes ordinary adapters with their limits and fallback chains; `build_isolated_model_provider` builds a single guarded completion; `check_extra_kwargs` validates model options without loading a provider SDK |
+| `providers/isolated.py` | Credential-free route proof and single guarded transport for isolated text completions |
 | `providers/gemini/` | Gemini adapter for the Gemini API and Vertex AI: contents, Files API uploads, Google Search grounding, decision-request config, reply parsing, and the `extra_kwargs` a Gemini model accepts (`settings.py`, which loads no Google SDK) |
 | `providers/ollama/` | Ollama adapter over the native chat API, the `extra_kwargs` an Ollama model accepts (`settings.py`, which loads no ollama SDK), and the Ollama SDK's failures as normalized provider errors, which the adapter and the Ollama embedder share (`errors.py`) |
 | `providers/synthetic_adapter.py` | Synthetic provider streaming seeded Lorem Ipsum and shell calls |
@@ -793,8 +795,6 @@ Matrix sync callback
 | `agent_loop/build.py` | `AgentBuild`, what `create_agent` produces for the loop, and `prompt_for_turn`, its stable and turn system messages with one turn's context appended to the turn one |
 | `agent_loop/prompt.py` | `PromptSpec` and `render_system_messages`: an agent's system prompt from named sections, as a stable system message and a turn system message |
 | `agent_loop/structured.py` | The schema-derived JSON prompt a JSON-mode route needs for an output schema, the answer text of a forced-tool route's forced call, and parsing answers into the schema: strict where the route enforces the schema, with repairs only on JSON-mode routes |
-| `hooks/authored.py` | Optional admission of one original human source to plugin-authored replies, with an isolated completion capability |
-| `providers/isolated.py` | Credential-free route proof and single guarded transport for isolated text completions |
 | `agent_loop/helper.py` | `complete_prompt`: one helper request, without the caller's tools, whose system message is its instructions as written, optionally read into a schema, with the call's content-free usage (`HelperUsage`), which the caller records through `helper_usage.py` |
 | `agent_loop/output_limit.py` | `OutputLimitPolicy`: answers cut-off tool calls without running them and retries empty cut-off responses, with a shared per-run retry budget |
 | `constants.py` | Shared constants, paths, and environment variable defaults |

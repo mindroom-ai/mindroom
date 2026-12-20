@@ -380,11 +380,10 @@ class _RecordingResponseRunner:
         if (fate := await _suppressed_before_reply(request)) is not None:
             return fate
         preparation = request.payload_preparation
-        if preparation is not None:
-            if preparation.on_model_response_selected is not None:
-                await preparation.on_model_response_selected()
-            if preparation.queue_prompt_title is not None:
-                preparation.queue_prompt_title()
+        if preparation is not None and preparation.on_model_response_selected is not None:
+            await preparation.on_model_response_selected()
+        if request.queue_prompt_title is not None:
+            request.queue_prompt_title()
         if self.complete_without_response:
             return Unclaimed(UnclaimedReason.DECLINED)
         self.model_responses_started += 1
@@ -413,11 +412,10 @@ class _RecordingResponseRunner:
         if (fate := await _suppressed_before_reply(request)) is not None:
             return fate
         preparation = request.payload_preparation
-        if preparation is not None:
-            if preparation.on_model_response_selected is not None:
-                await preparation.on_model_response_selected()
-            if preparation.queue_prompt_title is not None:
-                preparation.queue_prompt_title()
+        if preparation is not None and preparation.on_model_response_selected is not None:
+            await preparation.on_model_response_selected()
+        if request.queue_prompt_title is not None:
+            request.queue_prompt_title()
         self.model_responses_started += 1
         if self.answers and self.answered is not None:
             await self.answered(request.sources.logical_source_event_ids)

@@ -1531,7 +1531,6 @@ class TurnDispatcher:
                     authored_route_sender=authored_route_sender,
                     commit_routed_edit=commit_routed_edit,
                     on_model_response_selected=on_model_response_selected,
-                    queue_prompt_title=queue_prompt_title,
                     select_team_mode=team is not None and team.intent is not TeamIntent.CONFIGURED_TEAM,
                 )
             )
@@ -1562,6 +1561,7 @@ class TurnDispatcher:
                 silent_schedule=_silent_run_source(event, dispatch, handled_turn.source_event_ids, route_ids),
                 participation=action.participation,
                 on_participation_approved=on_participation_approved,
+                queue_prompt_title=queue_prompt_title,
                 payload_preparation=payload_preparation,
                 current_timestamp_ms=current_timestamp_ms,
                 current_prompt_is_structured=dispatch.current_prompt_is_structured,

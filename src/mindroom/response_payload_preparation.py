@@ -124,7 +124,6 @@ class ResponsePayloadPreparation:
     authored_route_sender: str | None = None
     commit_routed_edit: _CommitRoutedEdit | None = None
     on_model_response_selected: Callable[[], Awaitable[None]] | None = None
-    queue_prompt_title: Callable[[], None] | None = None
     select_team_mode: bool = False
 
 

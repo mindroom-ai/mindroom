@@ -21,6 +21,7 @@ from mindroom.hooks.types import EVENT_TURN_AUTHORED
 from mindroom.matrix.agent_authored import carries_agent_authored_marker
 from mindroom.matrix.client_visible_messages import latest_visible_sources
 from mindroom.matrix.visible_body import strip_matrix_rich_reply_fallback
+from mindroom.matrix_identifiers import validate_matrix_user_id
 from mindroom.mid_turn import MidTurnMode
 from mindroom.providers.isolated import IsolatedHttpClient, isolated_model_logging
 from mindroom.providers.registry import build_isolated_model_provider, isolated_route
@@ -65,14 +66,19 @@ def _origin(request: ResponseRequest) -> tuple[str, str] | None:
     """Select the physical human source, never a relay's content, command, or delegated requester."""
     source = request.response_envelope
     origin = source.origin
-    if origin.acts_for_requester or origin.effective_automation_origin is not None or origin.restrictions.is_restricted:
+    if (
+        origin.acts_for_requester
+        or origin.effective_automation_origin is not None
+        or origin.restrictions.is_restricted
+        or not (
+            request.sources.pending_event_ids == request.sources.logical_source_event_ids == (source.source_event_id,)
+        )
+    ):
         return None
-    pending, logical = request.sources.pending_event_ids, request.sources.logical_source_event_ids
     if (
         origin._human_authored
         and origin.source_kind == MESSAGE_SOURCE_KIND
         and origin.intent is TurnIntent.USER_MESSAGE
-        and pending == logical == (source.source_event_id,)
     ):
         return source.source_event_id, origin.transport_sender_id
     preparation = request.payload_preparation
@@ -82,7 +88,6 @@ def _origin(request: ResponseRequest) -> tuple[str, str] | None:
         and preparation is not None
         and preparation.authored_route_sender is not None
         and len(route) == 1
-        and logical == pending == (source.source_event_id,)
         and preparation.routed_revision in (None, [0, route[0]])
         and route[0] in request.sources.discovery_event_ids
     ):
@@ -116,6 +121,26 @@ def _authored_text(source: ResolvedVisibleMessage, author: str) -> str | None:
     # Do not allow a quoted fallback to supply new authority, even when the client omitted its relation.
     text = strip_matrix_rich_reply_fallback(text)
     return text if text.strip() and not text.startswith("> ") else None
+
+
+def _structured_mentions(source: ResolvedVisibleMessage) -> tuple[str, ...] | None:
+    """Read exact individual addressees, with no inference from the text or display names."""
+    mentions = source.content.get("m.mentions")
+    if not isinstance(mentions, dict) or mentions.get("room", False) is not False:
+        return None
+    user_ids = mentions.get("user_ids")
+    if not isinstance(user_ids, list) or not user_ids:
+        return None
+    exact: dict[str, None] = {}
+    try:
+        for user_id in user_ids:
+            if not isinstance(user_id, str) or user_id in exact:
+                return None
+            validate_matrix_user_id(user_id)
+            exact[user_id] = None
+    except ValueError:
+        return None
+    return tuple(exact)
 
 
 def may_offer_authored_turn(request: ResponseRequest) -> bool:
@@ -293,6 +318,8 @@ async def offer_authored_turn(
     ):
         return None
 
+    mention_user_ids = _structured_mentions(source)
+
     async def current() -> bool:
         task = asyncio.current_task()
         if task is not None and task.cancelling():
@@ -303,6 +330,7 @@ async def offer_authored_turn(
                 live is not None
                 and live.timestamp == source.timestamp
                 and _authored_text(live, author) == text
+                and _structured_mentions(live) == mention_user_ids
                 and hooks.registry is registry
                 and runtime.config is config
                 and runtime.accepting_work
@@ -326,6 +354,7 @@ async def offer_authored_turn(
         model_name=model_name,
         room_id=target.room_id,
         thread_id=target.resolved_thread_id,
+        mention_user_ids=mention_user_ids,
         _check=current,
         _route=access.route,
         _complete=access.complete,

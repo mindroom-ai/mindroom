@@ -143,14 +143,23 @@ async def record_budgeted_system_usage(
     started_at: datetime,
 ) -> None:
     """Persist independent usage and charge the live budget without attributing it to a reply."""
-    await record_system_usage(usage, runtime_paths=runtime_paths, kind=kind, requester_id=requester_id)
-    if monitor is not None and config.budgets is not None:
-        cost, unknown, calls = price_run_usage(
-            usage.metrics,
-            usage.provider_calls,
-            model_provider=usage.provider,
-            model_id=usage.model,
-            prices=model_prices(config),
-            requests=usage.requests,
+    try:
+        await record_system_usage(
+            usage,
+            runtime_paths=runtime_paths,
+            kind=kind,
+            requester_id=requester_id,
+            config=config,
         )
-        monitor.response_finished(requester_id, 0.0 if cost is None and calls and not unknown else cost, started_at)
+    finally:
+        # Storage drains an accepted write before propagating cancellation; its live charge must still follow it.
+        if monitor is not None and config.budgets is not None:
+            cost, unknown, calls = price_run_usage(
+                usage.metrics,
+                usage.provider_calls,
+                model_provider=usage.provider,
+                model_id=usage.model,
+                prices=model_prices(config),
+                requests=usage.requests,
+            )
+            monitor.response_finished(requester_id, 0.0 if cost is None and calls and not unknown else cost, started_at)

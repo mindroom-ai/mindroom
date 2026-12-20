@@ -14,11 +14,18 @@ from unittest.mock import patch
 
 import pytest
 
-from mindroom.plugin_api import ROUTER_AGENT_NAME, MessageReceivedContext, config_plugins, entity_directory
+from mindroom.plugin_api import (
+    ROUTER_AGENT_NAME,
+    AuthoredReply,
+    IsolatedModelRoute,
+    MessageReceivedContext,
+    config_plugins,
+    entity_directory,
+)
 from mindroom.plugin_testing import LoadedPlugin, TurnRefused, load_plugin
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Iterator
+    from collections.abc import AsyncIterator, Iterator, Sequence
 
 # Turn authorization stays as a deployment has it, without MindRoom's own test bypass.
 pytestmark = pytest.mark.usefixtures("enforce_turn_authorization")
@@ -337,6 +344,44 @@ async def test_each_event_returns_what_its_hooks_give_mindroom(plugin: LoadedPlu
     ]
     with pytest.raises(ValueError, match=r"not reaction:received"):
         await plugin.fire("reaction:received", **{**fire, "sender": BOB})
+
+
+@pytest.mark.asyncio
+async def test_authored_harness_refreshes_and_preserves_both_vetoes(plugin: LoadedPlugin) -> None:
+    """The fake completion is called once only when both authorizer results still allow it."""
+    plugin.add_room(ROOM, members={ALICE: "Alice"})
+    route = IsolatedModelRoute(
+        model_name="default",
+        provider="openai",
+        model_id="fixture",
+        api="chat_completions",
+        endpoint="http://127.0.0.1:1/v1/chat/completions",
+    )
+    prompts: list[str] = []
+
+    async def complete(_route: IsolatedModelRoute, prompt: str, _instructions: Sequence[str]) -> str:
+        prompts.append(prompt)
+        return "fake answer"
+
+    directory = entity_directory(plugin.config, plugin.runtime_paths)
+    (helper,) = (user for user, entity in directory.items() if entity.name == "helper")
+
+    async def fire(body: str, mentioned: str) -> object:
+        return await plugin.fire(
+            "turn:authored",
+            agent="helper",
+            sender=ALICE,
+            room=ROOM,
+            body=body,
+            mention_user_ids=(mentioned,),
+            model_route=route,
+            complete=complete,
+        )
+
+    assert await fire("allow", BOB) is None
+    assert await fire("allow", helper) == AuthoredReply("2: fake answer")
+    assert await fire("revoke", helper) == AuthoredReply("2: refused")
+    assert prompts == ["allow"]
 
 
 @pytest.mark.asyncio

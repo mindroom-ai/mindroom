@@ -14,10 +14,9 @@ from mindroom.tool_system.plugin_identity import LOCAL_HOOK_PLUGIN_NAME
 
 from .decorators import get_hook_metadata
 from .types import (
+    AGENT_SCOPE_EVENTS,
     EVENT_BOT_READY,
     EVENT_CONFIG_RELOADED,
-    EVENT_TURN_AUTHORED,
-    EVENT_TURN_RESOLVE_PLAN,
     HookCallback,
     RegisteredHook,
 )
@@ -137,9 +136,10 @@ class HookRegistry:
                         hook_name=metadata.hook_name,
                         scope=scope,
                     )
-                if metadata.event_name in {EVENT_TURN_AUTHORED, EVENT_TURN_RESOLVE_PLAN} and scope != "agent":
+                if metadata.event_name in AGENT_SCOPE_EVENTS and scope != "agent":
                     logger.warning(
-                        "Skipping non-agent turn plan hook",
+                        "Skipping agent-only hook registered outside agent scope",
+                        event_name=metadata.event_name,
                         plugin_name=plugin.name,
                         hook_name=metadata.hook_name,
                     )

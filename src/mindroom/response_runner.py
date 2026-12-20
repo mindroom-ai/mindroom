@@ -270,8 +270,8 @@ def _shows_placeholder(request: ResponseRequest) -> bool:
 
 
 def _queue_ordinary_prompt_title(request: ResponseRequest) -> None:
-    if (preparation := request.payload_preparation) is not None and preparation.queue_prompt_title is not None:
-        preparation.queue_prompt_title()
+    if request.queue_prompt_title is not None:
+        request.queue_prompt_title()
 
 
 def _turn_run_metadata(request: ResponseRequest) -> dict[str, Any]:
@@ -563,12 +563,7 @@ class ResponseRunner:
         return resolve_turn_model(
             self.deps.runtime.config,
             self.deps.runtime_paths,
-            ModelScope(
-                entity=self.deps.agent_name,
-                room_id=target.room_id,
-                thread_id=target.resolved_thread_id,
-                explicit=explicit,
-            ),
+            self._model_scope(target, explicit=explicit),
             TurnBudget(
                 monitor=self.deps.runtime.orchestrator.budgets,
                 requester_id=requester_id,
@@ -2122,6 +2117,7 @@ class ResponseRunner:
             self.lifecycle_coordinator.install_mid_turn_gate(target, self._mid_turn_gate(request))
         team = await self._select_model_path(request, team)
         request, participation = await _normalize_late_stopped_reply(request, participation)
+        model_scope = self._model_scope(target, explicit=request.scheduled_model)
         runtime_model: TurnModel | None = None
         team_models: TeamTurnModelSelection | None = None
         if team is None:
@@ -2130,12 +2126,7 @@ class ResponseRunner:
             runtime_model = resolve_turn_model(
                 self.deps.runtime.config,
                 self.deps.runtime_paths,
-                ModelScope(
-                    entity=self.deps.agent_name,
-                    room_id=target.room_id,
-                    thread_id=target.resolved_thread_id,
-                    explicit=request.scheduled_model,
-                ),
+                model_scope,
                 None,
             )
             placeholder_model_name: str | None = self._agent_placeholder_model_name(
@@ -2147,12 +2138,7 @@ class ResponseRunner:
             team_models = resolve_team_turn_models(
                 self.deps.runtime.config,
                 self.deps.runtime_paths,
-                ModelScope(
-                    entity=self.deps.agent_name,
-                    room_id=request.room_id,
-                    thread_id=target.resolved_thread_id,
-                    explicit=request.scheduled_model,
-                ),
+                model_scope,
                 list(team.member_names),
                 self._turn_budget(request),
             )
@@ -2937,20 +2923,19 @@ class ResponseRunner:
         self._note_final_delivery_timing(request, delivery)
         return delivery
 
-    def _agent_model_scope(
+    def _model_scope(
         self,
-        request: ResponseRequest,
+        target: MessageTarget,
         *,
-        active_model_name: str | None = None,
-        planned_model_name: str | None = None,
+        explicit: str | None = None,
+        planned: str | None = None,
     ) -> ModelScope:
-        target = request.response_envelope.target
         return ModelScope(
             entity=self.deps.agent_name,
             room_id=target.room_id,
             thread_id=target.resolved_thread_id,
-            explicit=active_model_name if active_model_name is not None else request.scheduled_model,
-            planned=planned_model_name,
+            explicit=explicit,
+            planned=planned,
         )
 
     @timed("prepare_response_runtime")
@@ -2970,10 +2955,10 @@ class ResponseRunner:
         turn_model = resolve_turn_model(
             self.deps.runtime.config,
             self.deps.runtime_paths,
-            self._agent_model_scope(
-                request,
-                active_model_name=active_model_name,
-                planned_model_name=planned_model_name,
+            self._model_scope(
+                resolved_target,
+                explicit=active_model_name if active_model_name is not None else request.scheduled_model,
+                planned=planned_model_name,
             ),
             self._turn_budget(request),
         )
@@ -3169,7 +3154,11 @@ class ResponseRunner:
                 self.locked,
                 source_request,
                 request,
-                model_scope=self._agent_model_scope(request, planned_model_name=planned_model),
+                model_scope=self._model_scope(
+                    request.response_envelope.target,
+                    explicit=request.scheduled_model,
+                    planned=planned_model,
+                ),
                 budget=replace(self._turn_budget(request), log_fallback=False),
                 participation=participation,
             )

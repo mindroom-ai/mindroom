@@ -10385,6 +10385,7 @@ depends_on = [
     "mindroom.matrix.agent_authored",
     "mindroom.matrix.client_visible_messages",
     "mindroom.matrix.visible_body",
+    "mindroom.matrix_identifiers",
     "mindroom.mid_turn",
     "mindroom.providers.isolated",
     "mindroom.providers.registry",

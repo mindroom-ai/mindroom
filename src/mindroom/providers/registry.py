@@ -300,10 +300,9 @@ def build_isolated_model_provider(
         storage_root=paths.storage_root,
         usage_only=True,
     )
-    return WrappedProvider(
-        WrappedProvider(WrappedProvider(adapter, client.stream_once), partial(logged_stream, log=log)),
-        guard,
-    )
+    provider = WrappedProvider(adapter, client.stream_once)
+    provider = WrappedProvider(provider, partial(logged_stream, log=log))
+    return WrappedProvider(provider, guard)
 
 
 def build_model_provider(

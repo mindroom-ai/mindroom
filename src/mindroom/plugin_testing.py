@@ -507,12 +507,13 @@ class LoadedPlugin:
         the sender there, and returns what the event's hooks returned to MindRoom: the enrichment items, the
         transformed draft, the context the hooks changed, or None for a custom event.
         ``turn:authored`` returns the first public reply or None; ``fields`` may supply a synthetic server timestamp,
-        ``model_route``, and an async ``complete(route, prompt, instructions)`` fake, never a real provider.
+        ``mention_user_ids``, ``model_route``, and an async ``complete(route, prompt, instructions)`` fake,
+        never a real provider.
         An after-response fixture can pass the captured ``authored_turn`` from its authored hook.
         """
         event = validate_event_name(event)
         if event in BUILTIN_EVENT_NAMES and event not in _TURN_EVENTS and event != EVENT_TURN_AUTHORED:
-            msg = f"mindroom.plugin_testing fires message, system:enrich and custom events, not {event}"
+            msg = f"mindroom.plugin_testing fires message, turn:authored, system:enrich and custom events, not {event}"
             raise ValueError(msg)
 
         async def run() -> object:
@@ -578,10 +579,11 @@ class LoadedPlugin:
             text=body,
             server_timestamp_ms=fields.get("server_timestamp_ms", 1),
             agent_name=context.agent_name,
-            agent_user_id=self._turn_client(context.agent_name).user_id,
-            model_name=context.active_model_name or self.config.agents[context.agent_name].model,
+            agent_user_id=context.client.user_id,
+            model_name=self.config.agents[context.agent_name].model,
             room_id=context.target.room_id,
             thread_id=context.target.resolved_thread_id,
+            mention_user_ids=fields.get("mention_user_ids"),
             _check=current,
             _route=lambda: fields.get("model_route"),
             _complete=complete,

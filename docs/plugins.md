@@ -225,7 +225,7 @@ It does not parse `SKILL.md` contents or evaluate skill eligibility, and it does
 `PLUGIN_API_VERSION` in `mindroom.plugin_api` is the version, as `(major, minor)`, of what this page and [Hooks](hooks.md) let plugins use: the manifest format, and the names they say to import from `mindroom.plugin_api` and the other modules they name.
 A change that only adds to the API bumps the minor version, so a plugin written for an earlier minor of the same major keeps working.
 Plugin API 1.72 adds `turn:authored`, an isolated completion capability, `AfterResponseContext.authored_turn` for a verified live turn whose reply reached Matrix, and `ResponseResult.response_event_revision_id` to identify the specific answer revision.
-See the [authored-turn contract](dev/2026-12-19-authored-turn.md) for signatures, the required revocable authorizer, and supported routes.
+See the [authored-turn contract](hooks.md#authored-turns) for signatures, the required revocable authorizer, and supported routes.
 It also adds [`verified_message_room_state`](#verifying-a-message-and-reading-room-state) for authenticated plugin routes.
 Plugin API 1.71 adds optional `ProviderCall.codex_usage_scope`, an opaque key for retained personal Codex usage attribution.
 It does not contain requester IDs, connection names, or credentials.
@@ -1940,8 +1940,9 @@ For an entrypoint, record a reference to the entire reusable source on each turn
 `ctx.exposures` returns an immutable tuple of contributions so far, `()` for an empty reply ledger, or `None` when there is no reply ledger.
 A deferred `store_conversation` receives the completed reply's frozen tuple, including contributions after approval, and `ctx.expose()` has no effect there or on detached calls.
 Exposure records are provenance, not permission to publish.
-Plugin API 1.71 does not provide a send-time authorization hook that rechecks reply memory against the live audience.
-Use non-secret strings and see [Reply memory exposures](hooks.md#reply-memory-exposures) for the snapshots, approval retention, and delivered event ID.
+The plugin API does not provide a send-time authorization hook that rechecks reply memory against the live audience.
+Use non-secret strings and see [Reply memory exposures](hooks.md#reply-memory-exposures) for the snapshots and approval retention.
+See [Message objects](hooks.md#message-objects) for the delivered event and revision IDs.
 
 ## Event sources
 
@@ -2872,8 +2873,11 @@ async def test_hook(plugin):
 | `client(user_id=None)` | Returns a FastAPI `TestClient` of the plugin's routes, signed in as `user_id` when given, which works until the block ends. Its `websocket_connect` offers that session as `client_stream` expects, from an allowed origin. |
 | `sign_out(user_id)` | Ends the user's client sessions, so their clients answer 401. |
 | `await call_tool(tool, function, arguments, *, agent, sender, room)` | Runs one call as `agent` runs it for `sender` in `room`, through the `tool:*` hooks and with `current_plugin_context`, and returns its `status` (`ok`, `failed`, `declined`, ...), `value`, and `failure_text`. It raises `LookupError` for a tool or function the agent lacks and `PermissionError` for a function that may need approval. |
-| `await fire(event, *, agent, sender, room, body="", **fields)` | Runs the hooks of a `message:*`, `system:enrich`, or custom event for `sender`'s message `body` in `room`, and returns what they returned to MindRoom: the enrichment items, the transformed draft, the context, or `None` for a custom event. `fields` are the event context's own required fields, such as `target_entity_name` and `target_member_names` for enrichment, or for `message:before_response`, `message:final_response_transform`, `message:after_response`, and `message:cancelled` those of its draft, result, or info. A custom event takes `payload` and `source_plugin` and runs as a tool call's `emit_custom_event` emits it, so its hooks can emit further events. |
+| `await fire(event, *, agent, sender, room, body="", **fields)` | Runs `message:*`, `system:enrich`, `turn:authored`, or custom hooks for the sender's message and returns the enrichment items, transformed draft, context, public authored reply, or `None` as appropriate. |
 
+`fields` are the event context's own inputs, such as the target entity and members for enrichment or the draft, result, or cancellation information for a response hook.
+A custom event takes `payload` and `source_plugin` and can emit further custom events as a tool call can.
+For `turn:authored`, pass `model_route` and an async completion fake as described in the [authored-turn contract](hooks.md#authored-turns).
 `call_tool` and `fire` raise `TurnRefused` and run nothing unless `sender` is joined to `room` and `agent` would answer them there.
 Each `call_tool` and `fire` starts from a new message of `sender`'s, which roots a thread as it would live: in thread mode `resolved_thread_id` is that message's ID, and in room mode it is None.
 A sender is a person: for a bridge alias, hooks see the person it stands for as `envelope.requester_id` and the alias as `envelope.sender_id`, and tools run for the person; an agent's or bot account's ID raises `ValueError`.
@@ -2885,5 +2889,6 @@ Once read, whether a room is a direct message is kept for a few minutes, as runn
 MindRoom's environment lookups for the plugin, such as `runtime_paths.env_value`, read only a `.env` file in `tmp_dir`; plugin code that reads `os.environ` still sees the test's own environment.
 
 The kit does not run agent turns, models, conversation history, workers, tool approval, OAuth flows, MCP server tools, automations, the plugin's `lifespan`, the main app's middleware, such as its response security headers and request size limit, or more than one plugin at once.
-It fires no other built-in event, and hooks get no `matrix_admin` and cannot `put_room_state`; `RoomReader.set_modes` answers 503 and changes nothing, as the kit's rooms take no state writes.
+It does not fire other built-in events aside from those listed for `fire`.
+Hooks get no `matrix_admin` and cannot `put_room_state`; `RoomReader.set_modes` answers 503 and changes nothing because the kit's rooms take no state writes.
 A call to the Matrix client other than its member and state reads raises `AttributeError` naming the call.
