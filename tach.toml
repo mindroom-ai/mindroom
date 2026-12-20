@@ -69,7 +69,9 @@ depends_on = [
     "mindroom.embeddings.ollama_embedder",
     "mindroom.embeddings.openai_embedder",
     "mindroom.embeddings.sentence_transformers_embedder",
+    "mindroom.embeddings.signatures",
     "mindroom.embeddings.vertex_ai_embedder",
+    "mindroom.model_defaults",
     "mindroom.constants",
     "mindroom.providers.google_adc",
     "mindroom.credentials.environment",
@@ -133,6 +135,7 @@ path = "mindroom.embeddings.openai_embedder"
 depends_on = [
     "mindroom.embeddings.errors",
     "mindroom.model_defaults",
+    "mindroom.providers.errors",
     "mindroom.providers.model_http_client",
 ]
 
@@ -7297,6 +7300,7 @@ depends_on = [
     "mindroom.config.personal_agents",
     "mindroom.config.personal_rooms",
     "mindroom.config.plugin",
+    "mindroom.config.recall",
     "mindroom.config.triggers",
     "mindroom.config.validation",
     "mindroom.config.voice",
@@ -21717,6 +21721,11 @@ depends_on = ["mindroom.config.legacy_fields", "mindroom.config.schema_hints"]
 [[modules]]
 path = "mindroom.config.validation"
 depends_on = ["mindroom.credentials.service_names"]
+
+[[modules]]
+path = "mindroom.config.recall"
+depends_on = []
+visibility = ["mindroom.config.main"]
 
 [[modules]]
 path = "mindroom.config.voice"

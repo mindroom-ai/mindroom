@@ -80,6 +80,7 @@ from mindroom.config.personal_agents import (
 )
 from mindroom.config.personal_rooms import PersonalRoomsConfig  # noqa: TC001
 from mindroom.config.plugin import PluginEntryConfig  # noqa: TC001
+from mindroom.config.recall import RecallConfig
 from mindroom.config.resolution import (
     ResolvedAgent,
     ResolvedScope,
@@ -419,6 +420,7 @@ class Config(BaseModel):
     )
     defaults: DefaultsConfig = Field(default_factory=DefaultsConfig, description="Default values")
     memory: MemoryConfig = Field(default_factory=MemoryConfig, description="Memory configuration")
+    recall: RecallConfig = Field(default_factory=RecallConfig, description="Find anything embedding service")
     knowledge_graph: KnowledgeGraphConfig = Field(
         default_factory=KnowledgeGraphConfig,
         description="Knowledge graph built from graph-enabled agents' conversations",

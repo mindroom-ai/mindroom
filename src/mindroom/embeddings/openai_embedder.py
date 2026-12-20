@@ -18,10 +18,13 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+import httpx2
 from openai import AsyncOpenAI, OpenAI
+from pydantic import BaseModel, ConfigDict, ValidationError
 
 from mindroom.embeddings.errors import EMBEDDER_EMPTY_VECTOR_DETAIL, EmbedderRequestError, openai_embedder_error
 from mindroom.model_defaults import OPENAI_EMBEDDING_DIMENSIONS
+from mindroom.providers.errors import retry_after_seconds
 from mindroom.providers.model_http_client import MODEL_HTTP_CLIENT
 
 if TYPE_CHECKING:
@@ -36,6 +39,49 @@ __all__ = ["OpenAIEmbedder"]
 
 #: The most texts one request carries; longer lists go in further requests.
 _MAX_TEXTS_PER_REQUEST = 100
+# Allow float JSON overhead without letting an upstream response allocate unbounded memory.
+_MAX_PINNED_RESPONSE_BYTES = 2 * 1024 * 1024
+
+
+class _IndexedVector(BaseModel):
+    model_config = ConfigDict(strict=True, allow_inf_nan=False)
+
+    index: int
+    embedding: list[float]
+
+
+class _PinnedResponse(BaseModel):
+    model_config = ConfigDict(strict=True)
+
+    data: list[_IndexedVector]
+
+
+async def _read_pinned_response(response: httpx2.Response, count: int) -> list[list[float]]:
+    if not response.is_success:
+        detail = f"embedder request failed (HTTP {response.status_code})"
+        raise EmbedderRequestError(
+            detail,
+            kind="rate_limit" if response.status_code == 429 else "other",
+            retry_after_seconds=retry_after_seconds(response.headers),
+        )
+    if response.headers.get("content-encoding", "identity").lower() != "identity":
+        detail = "embedder did not return an uncompressed response"
+        raise EmbedderRequestError(detail)
+    body = bytearray()
+    async for chunk in response.aiter_bytes():
+        if len(body) + len(chunk) > _MAX_PINNED_RESPONSE_BYTES:
+            detail = "embedder response is too large"
+            raise EmbedderRequestError(detail)
+        body.extend(chunk)
+    try:
+        rows = sorted(_PinnedResponse.model_validate_json(body).data, key=lambda row: row.index)
+    except ValidationError:
+        detail = "embedder returned an invalid response"
+        raise EmbedderRequestError(detail) from None
+    if len(rows) != count or any(row.index != i for i, row in enumerate(rows)):
+        detail = "embedder returned invalid input indices"
+        raise EmbedderRequestError(detail, kind="cardinality")
+    return [row.embedding for row in rows]
 
 
 def _classified_request_error(exc: Exception, health_recorder: EmbedderHealthRecorder) -> EmbedderRequestError:
@@ -91,6 +137,7 @@ class OpenAIEmbedder:
     max_retries: int | None = None
     client: OpenAI | None = field(default=None, repr=False)
     async_client: AsyncOpenAI | None = field(default=None, repr=False)
+    pinned_destination: bool = False
 
     @property
     def sends_batches(self) -> bool:
@@ -144,6 +191,9 @@ class OpenAIEmbedder:
 
     def embed(self, texts: Sequence[str], *, purpose: EmbeddingPurpose) -> list[list[float]]:
         """Return one vector per text; raise a classified error on failure."""
+        if self.pinned_destination:
+            detail = "pinned embeddings require asynchronous requests"
+            raise EmbedderRequestError(detail)
         vectors: list[list[float]] = []
         for batch in self._batches(texts):
             try:
@@ -160,6 +210,8 @@ class OpenAIEmbedder:
         after a batch-wide auth failure every retry repeats the same rejected
         credential and obscures the root cause.
         """
+        if self.pinned_destination:
+            return await self._aembed_pinned(texts, purpose=purpose)
         vectors: list[list[float]] = []
         for batch in self._batches(texts):
             try:
@@ -170,3 +222,28 @@ class OpenAIEmbedder:
                 raise _classified_request_error(exc, self.health_recorder) from None
             vectors.extend(_validated_embeddings(response, len(batch), self.health_recorder))
         return vectors
+
+    async def _aembed_pinned(self, texts: Sequence[str], *, purpose: EmbeddingPurpose) -> list[list[float]]:
+        # Reuse the adapter's wire parameters, but not SDK-selected credentials, headers, routing or retries.
+        # A fresh client also prevents provider cookies from being reused across requests or config changes.
+        if not self.base_url:
+            detail = "embedder has no pinned endpoint"
+            raise EmbedderRequestError(detail)
+        headers = {"Accept-Encoding": "identity"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        base = self.base_url if self.base_url.endswith("/") else f"{self.base_url}/"
+        try:
+            async with (
+                httpx2.AsyncClient(trust_env=False, follow_redirects=False, timeout=25.0) as client,
+                client.stream(
+                    "POST",
+                    f"{base}embeddings",
+                    headers=headers,
+                    json=self._request_parameters(texts, purpose=purpose),
+                ) as response,
+            ):
+                return await _read_pinned_response(response, len(texts))
+        except (httpx2.HTTPError, ValueError):
+            detail = "embedder endpoint unavailable"
+            raise EmbedderRequestError(detail) from None
