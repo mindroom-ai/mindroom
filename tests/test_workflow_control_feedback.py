@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import replace
 from typing import TYPE_CHECKING
 from unittest.mock import Mock
 
@@ -13,12 +12,11 @@ import pytest
 from mindroom import reply_lifecycle as rl
 from mindroom.event_journal.models import EventKind
 from mindroom.message_target import MessageTarget
+from mindroom.reply_presentation import decode_presentation, render_body
 from mindroom.tool_jobs.follow_ups import next_follow_up_id, workflow_control_follow_up_id
 from mindroom.tool_jobs.runtime import BackgroundOutcome
-from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.worker_routing import serialize_tool_execution_identity
-from mindroom.turn_origin import TurnIntent
-from mindroom.turn_restrictions import UNATTENDED_TURN_RESTRICTIONS
+from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, UNATTENDED_TURN_RESTRICTIONS, TurnRestrictions
 from mindroom.workflow_runs.models import Amendment, WorkflowRunState
 from tests.access_schema_support import joined_members_response, with_responder_access
 from tests.bot_helpers import unique_room_send_responses
@@ -30,6 +28,7 @@ from tests.support.turn_deps import unwrap_extracted_collaborator
 from tests.support.turn_mocks import install_model_providers, patch_response_runner_module
 from tests.test_tool_job_follow_ups import (
     _claim_reply,
+    _end_span_for_replay,
     _ended,
     _runner_key,
     _runner_owner,
@@ -39,14 +38,13 @@ from tests.test_tool_job_follow_ups import (
 from tests.test_workflow_run_store import _run
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable
+    from collections.abc import Callable
     from pathlib import Path
 
     from mindroom.bot import AgentBot
     from mindroom.event_journal.replies import AppliedTransition, ReplyStore
     from mindroom.event_journal.store import EventJournalStore
     from mindroom.orchestration.workflow_runtime import WorkflowRuntimeLifecycle
-    from mindroom.response_turn import ResponseTurnContext
     from mindroom.tool_jobs.conversation_key import ConversationKey
     from mindroom.workflow_runs.models import ControlDecision, WorkflowRun
     from mindroom.workflow_runs.store import WorkflowRunStore
@@ -63,17 +61,10 @@ def _seed_decision(store: WorkflowRunStore, key: ConversationKey) -> tuple[Workf
             owner="different-conversation-resume-job",
             state=WorkflowRunState.RUNNING,
             attempt=2,
+            turn_restrictions=TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY})),
         ),
     )
-    proposal = Amendment(
-        "owner:proposal",
-        run.epoch,
-        key.requester_id,
-        "private reason",
-        "old",
-        "new",
-        silent=key.silent,
-    )
+    proposal = Amendment("owner:proposal", run.epoch, key.requester_id, "private reason", "old", "new")
     store.propose_amendment(run.run_id, proposal, "private source", available=True)
     store.decide_amendment(run, proposal.id, "validating", lambda: "private diagnostic")
     return run, proposal
@@ -97,21 +88,17 @@ async def _park_goal(bot: AgentBot, key: ConversationKey, *, max_wakes: int) -> 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("silent", [False, True])
 async def test_control_follow_up_handoff_survives_interruption_and_runs_without_jobs(  # noqa: PLR0915 - Follow the same decision through admission, replay and delivery.
     tmp_path: Path,
     journal_database: Callable[[], EventJournalStore],
     monkeypatch: pytest.MonkeyPatch,
-    *,
-    silent: bool,
 ) -> None:
     """The pending journal event, not a job or a particular process, owes this independent turn."""
     bot = _bot(tmp_path, journal_store=journal_database())
     bot.config.agents["general"].tools = ["workflow"]
-    await bot._take_over_replies()
     unique_room_send_responses(bot.client)
     runner = unwrap_extracted_collaborator(bot._response_runner)
-    key = replace(_runner_key(bot), silent=silent)
+    key = _runner_key(bot)
     runtime = bot.orchestrator._workflow_runtime
     resolver = runtime.script_runtime.resolver
     monkeypatch.setattr(type(resolver), "serving_bot", lambda *_: bot)
@@ -140,7 +127,7 @@ async def test_control_follow_up_handoff_survives_interruption_and_runs_without_
             key.thread_id,
             key.requester_id,
         )
-        assert (event.source.get("silent") is True) is silent
+        assert "silent" not in event.source
         assert "private" not in repr(event.source)
         await runtime._handoff_control_decisions()
         assert (await principal.pending()) == (event,)
@@ -150,30 +137,28 @@ async def test_control_follow_up_handoff_survives_interruption_and_runs_without_
         store.close()
 
     await _park_goal(bot, key, max_wakes=0)
-    prompts: list[str] = []
-
-    async def stream(ctx: ResponseTurnContext, *_args: object, **_kwargs: object) -> AsyncIterator[str]:
-        context = get_tool_runtime_context()
-        assert context is not None
-        assert ctx.owner_run is None
-        assert context.automation_origin == TurnIntent.JOB_FOLLOW_UP
-        assert context.silent is silent
-        assert UNATTENDED_TURN_RESTRICTIONS.is_subsumed_by(context.turn_restrictions)
-        prompts.append(ctx.prompt)
-        yield "The amendment was rejected."
-
+    interrupted, span = await _claim_reply(principal, key, event.event_id)
+    await _end_span_for_replay(principal, span)
+    await bot._take_over_replies()
+    model = ScriptedModel([answer("The amendment was rejected.")])
+    install_model_providers(monkeypatch, {"default": model})
     _wait_for_next_turn(runner, key, requester_id=key.requester_id)
-    with patch_response_runner_module(stream_agent_response=stream, typing_indicator=_noop_typing):
+    with patch_response_runner_module(typing_indicator=_noop_typing):
         await runner._run_job_follow_up(event)
         await runner._run_job_follow_up(event)
-    [prompt] = prompts
-    assert "rejected" in prompt
-    assert run.run_id in prompt
-    assert proposal.id in prompt
-    assert 'Call job(action="collect") once' not in prompt
+    [request] = model.requests
+    assert not request.tools
+    assert any(
+        all(text in msg.get_content_string() for text in ("rejected", run.run_id, proposal.id))
+        for msg in request.messages
+    )
     reply = await principal.replies.for_sources((event.event_id,))
     assert reply is not None
-    assert reply.state is rl.ReplyState.COMPLETED
+    assert (reply.reply_id, reply.state) == (interrupted.reply_id, rl.ReplyState.COMPLETED)
+    assert decode_presentation(reply.presentation).turn_restrictions == TurnRestrictions(
+        UNATTENDED_TURN_RESTRICTIONS.denied | run.turn_restrictions.denied,
+        no_tools=True,
+    )
     assert not await principal.is_pending(event.event_id)
     goal = await bot.orchestrator.event_journal_store().goals.get(key.room_id, key.thread_id)
     assert goal is not None
@@ -304,7 +289,7 @@ async def test_control_report_leaves_the_ordinary_job_wake_for_a_waiting_goal(  
             target=MessageTarget.resolve(key.room_id, key.thread_id, None),
             user_id=key.requester_id,
         )
-        await _ended(jobs, "work", BackgroundOutcome("completed", "ordinary job report"), owner=owner)
+        await _ended(jobs, "ordinary-job-id", BackgroundOutcome("completed", "ordinary job report"), owner=owner)
         ended = await jobs.ended_jobs(key)
         ordinary_id = next_follow_up_id(key, ended)
         await bot.admit_job_follow_up(key, ordinary_id)
@@ -313,23 +298,25 @@ async def test_control_report_leaves_the_ordinary_job_wake_for_a_waiting_goal(  
         await _park_goal(bot, key, max_wakes=max_wakes)
         model = ScriptedModel(
             [
-                calls(
-                    tool_call("job", "report-collect", action="collect"),
-                    tool_call("job", "report-wait", action="wait", job_id=ended[0].job_id, wait_timeout=0),
-                ),
                 answer("The proposal was rejected."),
                 calls(tool_call("job", "collect-ended", action="collect")),
-                calls(tool_call("complete_goal", "finish", status="achieved")),
-                answer("The other job finished, completing the goal."),
+                *([calls(tool_call("complete_goal", "finish", status="achieved"))] if max_wakes else []),
+                answer("The other job finished."),
             ],
         )
         install_model_providers(monkeypatch, {"default": model})
         goals = bot.orchestrator.event_journal_store().goals
         with patch_response_runner_module(typing_indicator=_noop_typing):
             await runner._run_job_follow_up(decision)
-            first, report_end = model.requests
-            assert any("amendment" in msg.get_content_string() for msg in first.messages)
-            assert all("ordinary job report" not in msg.get_content_string() for msg in report_end.messages)
+            [report] = model.requests
+            assert not report.tools
+            assert any("amendment" in msg.get_content_string() for msg in report.messages)
+            assert all(ended[0].job_id not in msg.get_content_string() for msg in report.messages)
+            assert await principal.approvals.approval_continuation_for_source(decision.event_id) is None
+            delivered = await principal.replies.for_sources((decision.event_id,))
+            assert delivered is not None
+            assert delivered.confirmed
+            assert render_body(decode_presentation(delivered.presentation))[0] == "The proposal was rejected."
             assert [job.job_id for job in await jobs.ended_jobs(key)] == [ended[0].job_id]
             waiting = await goals.get(key.room_id, key.thread_id)
             assert waiting is not None
@@ -339,19 +326,25 @@ async def test_control_report_leaves_the_ordinary_job_wake_for_a_waiting_goal(  
         reply = await principal.replies.for_sources((ordinary_id,))
         assert goal is not None
         assert reply is not None
+        assert decode_presentation(reply.presentation).turn_restrictions == UNATTENDED_TURN_RESTRICTIONS
         if max_wakes:
-            _, _, wake, collected, _ = model.requests
-            assert "complete_goal" in {tool.name for tool in wake.tools}
-            assert any(
-                msg.tool_call_id == "collect-ended" and "ordinary job report" in msg.get_content_string()
-                for msg in collected.messages
-            )
+            assert "complete_goal" in {tool.name for tool in model.requests[1].tools}
             assert (goal.status, goal.auto_wake_count, goal.bound_reply_id) == ("completed", 1, reply.reply_id)
-            assert await jobs.ended_jobs(key) == ()
         else:
-            assert len(model.requests) == 2
+            assert len(model.requests) == 1
             assert (goal.status, goal.reason, goal.auto_wake_count) == ("paused", "wake_limit", 0)
             assert [job.job_id for job in await jobs.ended_jobs(key)] == [ended[0].job_id]
+            # Once paused, a later ordinary wake can report both jobs without continuing the goal.
+            await _ended(jobs, "later-job", BackgroundOutcome("completed", "another result"), owner=owner)
+            await bot.admit_job_follow_up(key, next_follow_up_id(key, await jobs.ended_jobs(key)))
+            [later] = await principal.pending()
+            with patch_response_runner_module(typing_indicator=_noop_typing):
+                await runner._run_job_follow_up(later)
+        assert any(
+            msg.tool_call_id == "collect-ended" and "ordinary job report" in msg.get_content_string()
+            for msg in model.requests[-1].messages
+        )
+        assert await jobs.ended_jobs(key) == ()
         assert not await principal.pending()
     finally:
         runtime.engine.store.close()

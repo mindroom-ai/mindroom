@@ -11249,6 +11249,7 @@ Headless sessions, unattended or indirect calls, delegated children, and restric
   There can be one pending proposal per run, and `queued` is not acceptance.
   An automatic follow-up tells the original owning agent in the original thread when the proposal settles, provided the agent and requester still have access there.
   To verify an outcome if no feedback arrives, use `workflow_read(action="get", run_id=...)` and match the proposal ID in `amendments` for `applied`, `rejected`, or `overtaken`.
+  This list shows only the ten most recent proposals.
 
 For example, queue a replacement that inserts a benchmark before review while the existing tests run.
 Keep the code that leads to the test and all other completed calls the same.
@@ -11295,7 +11296,8 @@ This targets one currently running reviewer, not sessions, proxy calls, or a str
 Older workflow workers refuse the skip without stopping the reviewer.
 A `requested` receipt is not proof of a skip.
 The original owning agent gets an automatic follow-up on the reviewer's outcome, subject to the same access checks as amendment feedback.
-If no feedback arrives, inspect `workflow_read(action="node", run_id=..., node_id=...)` and confirm the node is from the requested attempt; use `action="get"` for the amendment decision and final report.
+If no feedback arrives, inspect `workflow_read(action="node", run_id=..., node_id=...)` and confirm the current retained node is from the requested attempt.
+These reads are not a complete audit log.
 An answer that won the race is kept, and the pending amendment can still apply at an ordinary cut.
 A stop with unknown effects is not a clean skip or an undo.
 If a reviewer may need to be skipped, give it the review material upfront or use known read-only tools.

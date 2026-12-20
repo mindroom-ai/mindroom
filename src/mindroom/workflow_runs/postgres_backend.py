@@ -237,7 +237,7 @@ def _upgrade(schema: str, version: int) -> Iterable[str] | None:
     v3 = _SETTLEMENT_REVISION_UPGRADE if version < 3 else ()
     v4 = (*_AMENDMENT_COLUMNS, *AMENDMENT_SCHEMA) if version < 4 else ()
     v5 = (_ADD_ABANDONED,) if version < 5 else ()
-    return (_render(schema, statement) for statement in (*v2, *v3, *v4, *v5, *_CONTROL_FEEDBACK_UPGRADE))
+    return (_render(schema, statement) for statement in (*v2, *v3, *v4, *v5, CONTROL_FEEDBACK_SCHEMA))
 
 
 AMENDMENT_SCHEMA = (
@@ -254,14 +254,10 @@ AMENDMENT_SCHEMA = (
 CONTROL_FEEDBACK_SCHEMA = """
     CREATE TABLE IF NOT EXISTS workflow_control_feedback (
         run_id TEXT NOT NULL REFERENCES workflow_runs(run_id) ON DELETE CASCADE,
-        op_id TEXT NOT NULL, outcome TEXT, node_seq BIGINT, attempt BIGINT, silent INTEGER,
+        op_id TEXT NOT NULL, outcome TEXT, node_seq BIGINT, attempt BIGINT,
         PRIMARY KEY (run_id, op_id)
     )
 """
-_CONTROL_FEEDBACK_UPGRADE = (
-    "ALTER TABLE workflow_amendments ADD COLUMN IF NOT EXISTS silent INTEGER NOT NULL DEFAULT 0",
-    CONTROL_FEEDBACK_SCHEMA,
-)
 _AMENDMENT_COLUMNS = (
     "ALTER TABLE workflow_runs ADD COLUMN IF NOT EXISTS revision TEXT",
     "ALTER TABLE workflow_nodes ADD COLUMN IF NOT EXISTS wire_digest TEXT",
@@ -327,7 +323,7 @@ _SCHEMA = (
     )
     """,
     *AMENDMENT_SCHEMA,
-    *_CONTROL_FEEDBACK_UPGRADE,
+    CONTROL_FEEDBACK_SCHEMA,
     "CREATE INDEX IF NOT EXISTS workflow_runs_script_run_idx ON workflow_runs(script_run_id)",
     "CREATE INDEX IF NOT EXISTS workflow_runs_parent_run_idx ON workflow_runs(parent_run_id)",
     "CREATE INDEX IF NOT EXISTS workflow_runs_owner_state_idx ON workflow_runs(agent_name, owner_user_id, parent_run_id, state)",

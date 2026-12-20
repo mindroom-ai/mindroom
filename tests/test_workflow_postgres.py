@@ -109,7 +109,7 @@ def test_generation_guard_is_readonly_and_rejects_future_schema(tmp_path: Path, 
 
 @pytest.mark.parametrize("pinned_open", [True, False], ids=["pinned", "unpinned"])
 @pytest.mark.parametrize("version", [1, 2, 3, 4, 5])
-def test_workflow_store_upgrades_and_backfills_settlement_revision(  # noqa: PLR0915 - Downgrade, reopen and prove retention.
+def test_workflow_store_upgrades_and_backfills_settlement_revision(
     tmp_path: Path,
     postgres_journal_url: str,
     monkeypatch: pytest.MonkeyPatch,
@@ -131,8 +131,6 @@ def test_workflow_store_upgrades_and_backfills_settlement_revision(  # noqa: PLR
     with connect(target.database_url) as raw:
         nodes = sql.Identifier(target.schema, "workflow_nodes")
         raw.execute(sql.SQL("DROP TABLE {}").format(sql.Identifier(target.schema, "workflow_control_feedback")))
-        amendments = sql.Identifier(target.schema, "workflow_amendments")
-        raw.execute(sql.SQL("ALTER TABLE {} DROP COLUMN silent").format(amendments))
         if version < 5:
             raw.execute(sql.SQL("ALTER TABLE {} DROP COLUMN abandoned").format(nodes))
         if version < 4:

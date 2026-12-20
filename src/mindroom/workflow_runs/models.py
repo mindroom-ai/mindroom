@@ -275,7 +275,6 @@ class Amendment:
     to_digest: str
     status: str = "queued"
     detail: str | None = None
-    silent: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -285,7 +284,6 @@ class ControlDecision:
     run_id: str
     op_id: str
     outcome: str
-    silent: bool
     node_seq: int | None = None
     attempt: int | None = None
 

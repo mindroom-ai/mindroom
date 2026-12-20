@@ -538,13 +538,7 @@ class WorkflowRunStore:
             _insert(
                 connection,
                 "INSERT INTO workflow_amendments",
-                asdict(proposal)
-                | {
-                    "silent": int(proposal.silent),
-                    "run_id": run_id,
-                    "source": source,
-                    "created_at": utc_timestamp(),
-                },
+                asdict(proposal) | {"run_id": run_id, "source": source, "created_at": utc_timestamp()},
             )
             _append_log(connection, run_id, "Workflow amendment queued.")
             return proposal
@@ -610,14 +604,11 @@ class WorkflowRunStore:
         with self.read_connection() as connection:
             rows = connection.execute(
                 "SELECT f.run_id, f.op_id, f.node_seq, f.attempt, "
-                "coalesce(f.outcome, a.status) AS outcome, coalesce(f.silent, a.silent) AS silent "
+                "coalesce(f.outcome, a.status) AS outcome "
                 "FROM workflow_control_feedback f LEFT JOIN workflow_amendments a ON a.run_id = f.run_id AND a.id = f.op_id "
                 "ORDER BY f.run_id, f.op_id",
             ).fetchall()
-        return [
-            ControlDecision(r["run_id"], r["op_id"], r["outcome"], bool(r["silent"]), r["node_seq"], r["attempt"])
-            for r in rows
-        ]
+        return [ControlDecision(r["run_id"], r["op_id"], r["outcome"], r["node_seq"], r["attempt"]) for r in rows]
 
     def retire_control_decision(self, decision: ControlDecision) -> None:
         """Remove the pending reference after durable handoff or confirmed loss of access."""
@@ -961,7 +952,7 @@ class WorkflowRunStore:
         dirty_after: bool = False,
         waiting_result: Callable[[WorkflowConnection], object | None] | None = None,
         abandoned: bool = False,
-        skip: tuple[str, int, bool] | None = None,
+        skip: tuple[str, int] | None = None,
     ) -> bool:
         """Record how *generation* of a node ended, for the holder of *epoch*; false when it moved on or has an outcome.
 
@@ -1028,7 +1019,7 @@ class WorkflowRunStore:
                 ),
             )
             if skip is not None and not proven:
-                op_id, attempt, silent = skip
+                op_id, attempt = skip
                 kind = (error or {}).get("kind")
                 _insert(
                     connection,
@@ -1038,7 +1029,6 @@ class WorkflowRunStore:
                         "op_id": op_id,
                         "node_seq": saved["seq"],
                         "attempt": attempt,
-                        "silent": int(silent),
                         "outcome": "skipped" if kind == "skipped" else state,
                     },
                     suffix="ON CONFLICT DO NOTHING",
@@ -2040,9 +2030,7 @@ def _pending_amendment(connection: WorkflowConnection, run_id: str, columns: str
 
 
 def _amendment(row: WorkflowRow) -> Amendment:
-    values = {key: row[key] for key in _AMENDMENT_COLUMNS}
-    values["silent"] = bool(row["silent"])
-    return Amendment(**values)
+    return Amendment(**{key: row[key] for key in _AMENDMENT_COLUMNS})
 
 
 def _select_amendment(connection: WorkflowConnection, run_id: str, proposal_id: str) -> Amendment | None:
@@ -2750,8 +2738,6 @@ def _add_abandoned_generation(connection: sqlite3.Connection) -> None:
 
 
 def _add_control_feedback(connection: sqlite3.Connection) -> None:
-    if not any(row["name"] == "silent" for row in connection.execute("PRAGMA table_info(workflow_amendments)")):
-        connection.execute("ALTER TABLE workflow_amendments ADD COLUMN silent INTEGER NOT NULL DEFAULT 0")
     connection.execute(CONTROL_FEEDBACK_SCHEMA)
 
 

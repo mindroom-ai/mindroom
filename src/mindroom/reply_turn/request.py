@@ -195,7 +195,6 @@ class ResponseRequest:
         """Whether this reply must use the model loop rather than a saved workflow."""
         return (
             self.owner_run is not None
-            or self.workflow_control_follow_up
             or self.disposition in {SourceDisposition.GOAL, SourceDisposition.GOAL_RESUME}
             or self.response_envelope.origin.restrictions.no_tools
         )

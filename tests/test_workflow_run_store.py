@@ -2562,7 +2562,7 @@ def test_workflow_control_decision_is_pending_until_handoff(
     store = open_backend_store(path)
     store.reserve_run(_run())
     run = set_run(store, _RUN_A, state=WorkflowRunState.RUNNING, attempt=1)
-    proposal = Amendment("owner:proposal", run.epoch, run.owner_user_id, "private reason", "old", "new", silent=True)
+    proposal = Amendment("owner:proposal", run.epoch, run.owner_user_id, "private reason", "old", "new")
     store.propose_amendment(run.run_id, proposal, "replacement source", available=True)
     assert store.pending_control_decisions() == []
     if outcome != "overtaken":
@@ -2580,12 +2580,7 @@ def test_workflow_control_decision_is_pending_until_handoff(
     store = open_backend_store(path)
     [decision] = store.pending_control_decisions()
     expected = "rejected" if outcome == "interrupted" else outcome
-    assert (decision.run_id, decision.op_id, decision.outcome, decision.silent) == (
-        run.run_id,
-        proposal.id,
-        expected,
-        True,
-    )
+    assert (decision.run_id, decision.op_id, decision.outcome) == (run.run_id, proposal.id, expected)
     assert decision.node_seq is None
     assert "private reason" not in repr(decision)
     assert store.prune("2026-12-20T00:00:00Z") == 0

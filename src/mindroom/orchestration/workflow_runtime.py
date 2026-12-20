@@ -243,7 +243,7 @@ class WorkflowRuntimeLifecycle:
             room_id=run.room_id,
             thread_id=run.thread_root_event_id,
             requester_id=run.owner_user_id,
-            silent=decision.silent,
+            silent=False,
         )
         result = await bot.admit_job_follow_up(
             key,

@@ -1147,13 +1147,15 @@ class ResponseRunner:
         return reply is not None and not reply.terminal
 
     async def _tighten_follow_up_request(self, request: ResponseRequest) -> ResponseRequest:
-        """Persist the jobs' current denials before the locked turn can read or acknowledge them."""
+        """Persist the follow-up's restrictions before the locked turn can claim its reply."""
         key = request.follow_up_key
         assert key is not None
         envelope = request.response_envelope
         restrictions = envelope.origin.restrictions
-        runtime = None if request.workflow_control_follow_up else get_background_runtime(self.deps.runtime_paths)
-        if runtime is not None:
+        if request.workflow_control_follow_up:
+            # A fixed decision needs no tools and must not pause for approval.
+            restrictions = TurnRestrictions.combine((restrictions, TurnRestrictions(no_tools=True)))
+        elif (runtime := get_background_runtime(self.deps.runtime_paths)) is not None:
             # Even jobs that cannot wake a follow-up may still be collected or send an update to it.
             updates = await runtime.active_parent_update_jobs(key)
             ended = await runtime.ended_jobs(key)

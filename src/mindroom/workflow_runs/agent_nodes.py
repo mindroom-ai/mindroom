@@ -188,7 +188,7 @@ _EARLIER_TURN = "cut:"
 _TIMED_OUT = "The agent did not finish in time and was stopped."
 _WORKFLOW_TIMED_OUT_KEY = "workflow_timed_out"
 _WORKFLOW_SKIP_KEY = "workflow_skip"
-_SKIP_LINKS = ("workflow_skip_id", "workflow_skip_attempt", "workflow_skip_silent")
+_SKIP_LINKS = ("workflow_skip_id", "workflow_skip_attempt")
 _SKIP_TARGET = "Skip needs a running standalone agent call inside parallel() or foreach()."
 _SKIPPED = "The owner skipped this review."
 _UNCERTAIN_SKIP = "The owner requested a skip, but the review may have run tools or its effects could not be verified."
@@ -797,7 +797,6 @@ async def skip_agent(
     op_id: str,
     reason: str,
     epoch: int,
-    silent: bool,
 ) -> None:
     """Target one exact job under the run condition, letting the job owner arbitrate competing outcomes."""
     node = await run_blocking_until_complete(engine.store.node_by_id, run.run_id, node_id)
@@ -846,9 +845,7 @@ async def skip_agent(
         owner=owner,
         depth=run.depth,
         before_cancel=admit,
-        adapter_patch={
-            _WORKFLOW_SKIP_KEY: {"id": op_id, "reason": reason, "attempt": run.attempt, "silent": silent},
-        },
+        adapter_patch={_WORKFLOW_SKIP_KEY: {"id": op_id, "reason": reason, "attempt": run.attempt}},
     )
 
 
@@ -1606,27 +1603,27 @@ async def _post_settled_usage(
             checkpoint.restore(binding.budget, binding.parent_child_id, binding.scope_key)
 
 
-def accepted_skip(engine: WorkflowEngine, node: WorkflowNode) -> tuple[str, int, bool] | None:
+def accepted_skip(engine: WorkflowEngine, node: WorkflowNode) -> tuple[str, int] | None:
     """Find accepted skip metadata without reading or claiming the job's outcome."""
     if node.kind != "agent" or node.handle is None or node.handle.kind != "job":
         return None
-    op_key, attempt_key, silent_key = _SKIP_LINKS
+    op_key, attempt_key = _SKIP_LINKS
     if (op_id := node.links.get(op_key)) is not None:
-        return op_id, int(node.links[attempt_key]), node.links[silent_key] == "1"
+        return op_id, int(node.links[attempt_key])
     if int(node.links.get("turn", 1)) != 1 or (runtime := engine.agents()) is None:
         return None
     job = runtime.jobs.retained_job(node.handle.ref)
     saved = job.adapter.get(_WORKFLOW_SKIP_KEY) if job is not None else None
     if isinstance(saved, dict) and isinstance(op_id := saved.get("id"), str):
-        return op_id, int(saved.get("attempt", node.attempt)), saved.get("silent") is True
+        return op_id, int(saved.get("attempt", node.attempt))
     return None
 
 
-def _carry_skip(node: WorkflowNode, skip: tuple[str, int, bool] | None) -> WorkflowNode:
+def _carry_skip(node: WorkflowNode, skip: tuple[str, int] | None) -> WorkflowNode:
     if skip is None:
         return node
-    op_id, attempt, silent = skip
-    marker = dict(zip(_SKIP_LINKS, (op_id, str(attempt), "1" if silent else "0"), strict=True))
+    op_id, attempt = skip
+    marker = dict(zip(_SKIP_LINKS, (op_id, str(attempt)), strict=True))
     return replace(node, links=node.links | marker)
 
 

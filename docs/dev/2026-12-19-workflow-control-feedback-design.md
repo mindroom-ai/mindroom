@@ -11,5 +11,6 @@ Address the original direct controller in the original conversation and recheck 
 A resume job can belong to a different conversation, a direct reply may have no job, and child blocker updates have separate eligibility and acknowledgement rules.
 Use the normal journaled follow-up and its serialization and Stop behavior rather than creating a job or a second delivery lifecycle.
 The wake contains only correlation identifiers and fixed outcome text, never submitted reasons, script source, or reviewer output.
-It cannot issue live controls or imply that the workflow succeeded or new steps ran.
+The report is tool-free so it cannot open an unrelated approval that outlives access to the workflow.
+It must not imply that the workflow succeeded or new steps ran.
 Inspection remains the fallback when automated delivery is unavailable; the stored decision is not proof of delivery.
