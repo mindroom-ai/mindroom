@@ -651,6 +651,7 @@ _SEND_MESSAGE = (
 _MEMBERS = {
     "mindroom.plugin_api.AuthoredTurn": {
         "source_is_current": "(self)",
+        "capture_authority": "(self)",
         "model_route": "(self)",
         "complete": "(self, prompt, *, route, authorize, instructions)",
     },
@@ -963,7 +964,7 @@ _ELSEWHERE_SIGNATURES = {
 }
 
 # The plugin API version these pins describe, and their digest.
-_PINNED_VERSION = ((1, 72), "011793ea3af3e4ff3b1a3b55b40229cda8644054bf224018f0f5b79d4af9b67d")
+_PINNED_VERSION = ((1, 72), "17b410b34f94119aea0121edf5787288f94d3917d496533f509e85cd8b3ff24f")
 
 
 def _is_enum(obj: object) -> bool:

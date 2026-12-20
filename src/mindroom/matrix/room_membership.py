@@ -7,7 +7,7 @@ import logging
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
-from weakref import WeakKeyDictionary
+from weakref import WeakKeyDictionary, WeakSet
 
 import nio
 from nio.durable import RecordKind
@@ -85,10 +85,17 @@ class _RoomMembershipSnapshot:
         )
 
 
+@dataclass(eq=False, slots=True, weakref_slot=True)
+class _SourceObservation:
+    event_id: str
+    replaced: bool = False
+
+
 @dataclass(slots=True)
 class _MembershipLookup:
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     revision: int = 0
+    sources: WeakSet[_SourceObservation] = field(default_factory=WeakSet)
     snapshot: _RoomMembershipSnapshot | None = None
 
 
@@ -148,25 +155,53 @@ def cached_member_ids(room: nio.MatrixRoom) -> frozenset[str]:
     return cached_joined_member_ids(room).union(room.invited_users)
 
 
-def capture_room_dispatch_evidence(client: nio.AsyncClient, room_id: str) -> Callable[[], bool] | None:
+def capture_room_dispatch_evidence(
+    client: nio.AsyncClient,
+    room_id: str,
+    *,
+    source_event_id: str | None = None,
+) -> Callable[[], bool] | None:
     """Veto dispatch if this client's room lifetime or locally observed state moved on."""
     room = client.rooms.get(room_id)
     if not isinstance(room, nio.MatrixRoom) or room.own_user_id != client.user_id:
         return None
     lookup = _lookups.setdefault(room, _MembershipLookup())
     revision = lookup.revision
+    source = _SourceObservation(source_event_id) if source_event_id is not None else None
+    if source is not None:
+        lookup.sources.add(source)
 
     def current() -> bool:
-        return client.rooms.get(room_id) is room and client.user_id == room.own_user_id and lookup.revision == revision
+        return (
+            client.rooms.get(room_id) is room
+            and client.user_id == room.own_user_id
+            and lookup.revision == revision
+            and (source is None or not source.replaced)
+        )
 
     return current
 
 
-def invalidate_membership_lookups(records: Iterable[SyncRecord], *, account_id: str) -> None:
-    """Invalidate lookups and room evidence before admitting state changes or unknown history gaps."""
+def _replacement_target(source: Mapping[str, object]) -> str | None:
+    content = source.get("content")
+    relation = content.get("m.relates_to") if isinstance(content, dict) else None
+    if isinstance(relation, dict) and relation.get("rel_type") == "m.replace":
+        target = relation.get("event_id")
+        return target if isinstance(target, str) else None
+    return None
+
+
+def _observed_room_changes(
+    records: Iterable[SyncRecord],
+) -> tuple[dict[str | None, list[SyncRecord]], dict[str | None, set[str]]]:
     records_by_room: dict[str | None, list[SyncRecord]] = {}
+    replacements: dict[str | None, set[str]] = {}
     for record in records:
         source = record.clear if record.clear is not None else record.source
+        if record.kind is RecordKind.TIMELINE:
+            target = _replacement_target(source) or _replacement_target(record.source)
+            if target is not None:
+                replacements.setdefault(record.room_id, set()).add(target)
         if (
             record.membership is not None
             or record.kind is RecordKind.LOSS
@@ -177,11 +212,23 @@ def invalidate_membership_lookups(records: Iterable[SyncRecord], *, account_id: 
             or "state_key" in source
         ):
             records_by_room.setdefault(record.room_id, []).append(record)
-    if not records_by_room:
+    return records_by_room, replacements
+
+
+def invalidate_membership_lookups(records: Iterable[SyncRecord], *, account_id: str) -> None:
+    """Invalidate active room and source observations before durable admission."""
+    records_by_room, replacements = _observed_room_changes(records)
+    if not records_by_room and not replacements:
         return
     for room, lookup in tuple(_lookups.items()):
+        if room.own_user_id != account_id:
+            continue
+        if targets := replacements.get(room.room_id):
+            for source in tuple(lookup.sources):
+                if source.event_id in targets:
+                    source.replaced = True
         room_records = records_by_room.get(room.room_id)
-        if room.own_user_id != account_id or room_records is None:
+        if room_records is None:
             continue
         snapshot = lookup.snapshot
         # Without an agreeing snapshot even a member row that looks unchanged can invalidate an in-flight proof.

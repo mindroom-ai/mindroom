@@ -9005,7 +9005,6 @@ depends_on = [
     "mindroom.matrix_content_keys",
 ]
 visibility = [
-    "mindroom.hooks.authored",
     "mindroom.dispatch_handoff",
     "mindroom.approval.inbound",
     "mindroom.custom_tools.matrix_user_reads",
@@ -10387,7 +10386,6 @@ depends_on = [
     "mindroom.matrix.agent_authored",
     "mindroom.matrix.client_visible_messages",
     "mindroom.matrix.room_membership",
-    "mindroom.matrix.visible_body",
     "mindroom.matrix_identifiers",
     "mindroom.mid_turn",
     "mindroom.providers.isolated",

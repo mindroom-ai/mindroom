@@ -107,6 +107,78 @@ async def test_journal_offers_only_the_first_live_admission(tmp_path: Path, monk
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("html", "body", "mentioned", "offers"),
+    [
+        pytest.param(
+            '<p><a href="https://matrix.to/#/@mindroom_general:localhost">@General</a>\u00a0!approve</p>',
+            "@General\u00a0!approve",
+            "@mindroom_general:localhost",
+            True,
+            id="stock-mention",
+        ),
+        pytest.param("<p><strong>!approve</strong></p>", "!approve", None, True, id="lossless-emphasis"),
+        pytest.param("<code>!approve</code>", "!approve", None, False, id="code"),
+        pytest.param('<a href="https://example.org">!approve</a>', "!approve", None, False, id="unrelated-link"),
+        pytest.param(
+            '<a href="https://matrix.to/#/@other:localhost">@General</a>\u00a0!approve',
+            "@General\u00a0!approve",
+            "@mindroom_general:localhost",
+            False,
+            id="wrong-pill",
+        ),
+        pytest.param(
+            '<a href="https://matrix.to/#/@mindroom_general:localhost">@General</a>\u00a0!approve',
+            "@General\u00a0!approve",
+            "@other:localhost",
+            False,
+            id="wrong-structured-id",
+        ),
+        pytest.param("<blockquote>!approve</blockquote>", "!approve", None, False, id="quoted"),
+        pytest.param("<s>!approve</s>", "!approve", None, False, id="strike"),
+        pytest.param("<span data-mx-spoiler>!approve</span>", "!approve", None, False, id="spoiler"),
+        pytest.param("<p>!approve\nnow</p>", "!approve\nnow", None, False, id="collapsed-whitespace"),
+        pytest.param("<p>!approve<br>\nnow</p>", "!approve\nnow", None, True, id="explicit-line-break"),
+        pytest.param("<p>!cancel</p>", "!approve", None, False, id="divergent"),
+        pytest.param("<strong>!approve", "!approve", None, False, id="unbalanced"),
+        pytest.param('<strong style="display:none">!approve</strong>', "!approve", None, False, id="unsafe"),
+    ],
+)
+async def test_rich_authority_matches_the_original_plain_command(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    html: str,
+    body: str,
+    mentioned: str | None,
+    *,
+    offers: bool,
+) -> None:
+    """The stock leading pill has a structured responder ID; other links and hidden text are not authority."""
+    bot = _bot(tmp_path)
+    assert bot.client is not None
+    unique_room_send_responses(bot.client)
+    runner = unwrap_extracted_collaborator(bot._response_runner)
+    model = ScriptedModel([answer("Ordinary")])
+    install_model_providers(monkeypatch, {"default": model})
+    content = {"m.mentions": {"user_ids": [mentioned]}} if mentioned else {}
+    request, _ = _human_request(bot, body=body, format="org.matrix.custom.html", formatted_body=html, **content)
+    seen: list[str] = []
+
+    @hook(EVENT_TURN_AUTHORED)
+    async def authored(ctx: AuthoredTurnContext) -> AuthoredReply:
+        if await ctx.turn.source_is_current():
+            seen.append(ctx.turn.text)
+        return AuthoredReply("Approved")
+
+    bot.orchestrator.hook_registry_state.registry = HookRegistry.from_plugins([_hook_plugin("aid", [authored])])
+    with _live_request(request), patch_response_runner_module(typing_indicator=_noop_typing):
+        await runner.generate_response(request)
+
+    assert seen == ([body] if offers else [])
+    assert len(model.requests) == int(not offers)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     ("mentions", "expected"),
     [
         pytest.param({"user_ids": ["@mindroom_general:localhost"]}, ("@mindroom_general:localhost",), id="responder"),
@@ -152,15 +224,21 @@ async def test_authored_turn_uses_only_verified_structured_mentions(
 
 
 @pytest.mark.asyncio
-async def test_authored_turn_rechecks_structured_mentions(tmp_path: Path) -> None:
-    """A source read that changes only structured mentions invalidates the active proof."""
+@pytest.mark.parametrize("rich", [False, True])
+async def test_authored_turn_rechecks_structured_mentions_and_rich_authority(tmp_path: Path, *, rich: bool) -> None:
+    """Changing only the structured mentions or rich body invalidates the source on recheck."""
     bot = _bot(tmp_path)
     assert bot.client is not None
     client = bot.client
     unique_room_send_responses(client)
     runner = unwrap_extracted_collaborator(bot._response_runner)
-    request, timestamp = _human_request(bot, **{"m.mentions": {"user_ids": ["@other:localhost"]}})
-    changed = _human_event("$event", {"m.mentions": {"user_ids": [bot.matrix_id.full_id]}})
+    if rich:
+        content = {"format": "org.matrix.custom.html", "body": "!approve", "formatted_body": "<b>!approve</b>"}
+        request, timestamp = _human_request(bot, **content)
+        changed = _human_event("$event", {**content, "formatted_body": "<code>!approve</code>"})
+    else:
+        request, timestamp = _human_request(bot, **{"m.mentions": {"user_ids": ["@other:localhost"]}})
+        changed = _human_event("$event", {"m.mentions": {"user_ids": [bot.matrix_id.full_id]}})
     changed.source["origin_server_ts"] = timestamp
     changed.server_timestamp = timestamp
     checks: list[bool] = []

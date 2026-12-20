@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from contextlib import suppress
+from contextvars import copy_context
 from dataclasses import replace
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock
@@ -98,6 +99,27 @@ async def _observe_room_change(
         client.rooms[room_id] = nio.MatrixRoom(room_id, client.user_id)
     if mutation == "lost_sync":
         record = SyncRecord(RecordKind.LOSS, room_id, {})
+    elif mutation in {"source_replacement", "unrelated_replacement"}:
+        record = SyncRecord(
+            RecordKind.TIMELINE,
+            room_id,
+            {
+                "type": "m.room.message",
+                "sender": "@user:localhost",
+                "event_id": "$edit",
+                "origin_server_ts": 1001,
+                "content": {
+                    "msgtype": "m.text",
+                    "body": "* edited",
+                    "m.new_content": {"msgtype": "m.text", "body": "edited"},
+                    "m.relates_to": {
+                        "rel_type": "m.replace",
+                        "event_id": "$event" if mutation == "source_replacement" else "$other",
+                    },
+                },
+            },
+            provenance=nio.TimelineEventProvenance.LIVE,
+        )
     elif mutation == "policy_redaction":
         record = SyncRecord(
             RecordKind.TIMELINE,
@@ -134,6 +156,92 @@ async def _observe_room_change(
     session.next_batch.return_value = batch
     await _consume_one_ingestion_batch(session, store, account_id=client.user_id)
     session.ack.assert_awaited_once_with(batch)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mutation",
+    ["observed_invite", "source_replacement", "unrelated_replacement", "registry_reload"],
+)
+async def test_callback_observed_authority_is_safe_in_a_worker(
+    tmp_path: Path,
+    mutation: str,
+) -> None:
+    """A callback-local capture can gate a worker effect without consulting the asyncio task there."""
+    bot = _bot(tmp_path)
+    assert bot.client is not None
+    client = bot.client
+    unique_room_send_responses(client)
+    runner = unwrap_extracted_collaborator(bot._response_runner)
+    request, _ = _human_request(bot)
+    observed: list[bool] = []
+    captured: list[Callable[[], bool]] = []
+    escaped: list[Callable[[], bool]] = []
+    after_observed: list[bool] = []
+
+    @hook(EVENT_TURN_AUTHORED)
+    async def authored(ctx: AuthoredTurnContext) -> AuthoredReply:
+        predicate = ctx.turn.capture_authority()
+        assert predicate is not None
+        captured.append(predicate)
+        inherited = copy_context()
+        escaped.append(lambda: inherited.run(predicate))
+        observed.append(await asyncio.to_thread(predicate))
+        if mutation == "registry_reload":
+            bot.orchestrator.hook_registry_state.registry = HookRegistry.from_plugins([])
+        else:
+            await _observe_room_change(client, runner.deps.replies.store, request.room_id, mutation)
+        observed.append(await asyncio.to_thread(predicate))
+        return AuthoredReply("Fixed response")
+
+    @hook(EVENT_MESSAGE_AFTER_RESPONSE)
+    async def after(ctx: AfterResponseContext) -> None:
+        turn = ctx.authored_turn
+        predicate = turn.capture_authority() if turn is not None else None
+        after_observed.append(not captured[0]() and predicate is not None and await asyncio.to_thread(predicate))
+
+    bot.orchestrator.hook_registry_state.registry = HookRegistry.from_plugins([_hook_plugin("aid", [authored, after])])
+    with _live_request(request), patch_response_runner_module(typing_indicator=_noop_typing):
+        await runner.generate_response(request)
+
+    allowed = mutation == "unrelated_replacement"
+    assert observed == [True, allowed]
+    assert after_observed == ([True] if allowed else [])
+    [escaped_predicate] = escaped
+    assert not await asyncio.to_thread(escaped_predicate)
+
+
+@pytest.mark.asyncio
+async def test_fixed_reply_drops_observed_invite_during_final_check(tmp_path: Path) -> None:
+    """An invite observed during settlement vetoes the generated fixed answer even when remote reads look unchanged."""
+    bot = _bot(tmp_path)
+    assert bot.client is not None
+    client = bot.client
+    unique_room_send_responses(client)
+    runner = unwrap_extracted_collaborator(bot._response_runner)
+    request, _ = _human_request(bot)
+    observed: list[bool] = []
+    relations = client.room_get_event_relations
+
+    @hook(EVENT_TURN_AUTHORED)
+    async def authored(_ctx: AuthoredTurnContext) -> AuthoredReply:
+        async def before_final_check(*args: object, **kwargs: object) -> AsyncIterator[nio.RoomMessageText]:
+            await _observe_room_change(client, runner.deps.replies.store, request.room_id, "observed_invite")
+            observed.append(True)
+            async for related in relations(*args, **kwargs):
+                yield related
+
+        client.room_get_event_relations = before_final_check
+        return AuthoredReply("Generated answer that must not be published")
+
+    bot.orchestrator.hook_registry_state.registry = HookRegistry.from_plugins([_hook_plugin("aid", [authored])])
+    with _live_request(request), patch_response_runner_module(typing_indicator=_noop_typing):
+        await runner.generate_response(request)
+
+    assert observed == [True]
+    assert all(
+        "Generated answer" not in send.kwargs["content"].get("body", "") for send in client.room_send.call_args_list
+    )
 
 
 @pytest.mark.asyncio
@@ -214,7 +322,9 @@ async def test_isolated_after_response_wire_is_stateless(  # noqa: C901, PLR0912
     if mutation == "privacy_state":
         source_client.joined_members.return_value = joined_members_response(request.room_id, request.user_id)
         assert await ensure_room_membership_synced(
-            source_client, source_client.rooms[request.room_id], sender_id=request.user_id
+            source_client,
+            source_client.rooms[request.room_id],
+            sender_id=request.user_id,
         )
 
     stream_once = IsolatedHttpClient.stream_once

@@ -45,6 +45,7 @@ class AuthoredTurn:
     thread_id: str | None
     mention_user_ids: tuple[str, ...] | None = None
     _check: Callable[[], Awaitable[bool]] = field(repr=False, compare=False)
+    _authority: Callable[[], bool] = field(repr=False, compare=False)
     _route: Callable[[], IsolatedModelRoute | None] = field(repr=False, compare=False)
     _complete: Callable[
         [IsolatedModelRoute, str, Sequence[str], Callable[[], Awaitable[Callable[[], bool] | None]]],
@@ -54,6 +55,24 @@ class AuthoredTurn:
     async def source_is_current(self) -> bool:
         """Check the exact source and requester again while this callback is active."""
         return self._active() and await self._check()
+
+    def capture_authority(self) -> Callable[[], bool] | None:
+        """Capture a callback-local veto for observed changes, safe to check in an inherited worker context."""
+        scope = self._scope()
+        if scope is None or not self._authority():
+            return None
+
+        def current() -> bool:
+            turn, task = scope.turn, scope.task
+            return (
+                _CURRENT_AUTHORED.get() is scope
+                and turn is not None
+                and not (task is not None and task.cancelling())
+                and turn._authority()
+                and scope.turn is turn
+            )
+
+        return current
 
     def model_route(self) -> IsolatedModelRoute | None:
         """Return the live supported route for this turn's budgeted model, if still available."""
@@ -99,21 +118,36 @@ class AuthoredTurn:
         return await self._complete(route, prompt, instructions, prove)
 
     def _active(self) -> bool:
-        current = _CURRENT_AUTHORED.get()
-        return current is not None and current[0] is self and current[1] is asyncio.current_task()
+        return self._scope() is not None
+
+    def _scope(self) -> _AuthoredCallback | None:
+        scope = _CURRENT_AUTHORED.get()
+        if scope is None or scope.turn is not self:
+            return None
+        try:
+            return scope if scope.task is asyncio.current_task() else None
+        except RuntimeError:  # A worker can check an issued veto but cannot capture a fresh one.
+            return None
 
 
-_CURRENT_AUTHORED: ContextVar[tuple[AuthoredTurn, asyncio.Task[object] | None] | None] = ContextVar(
-    "current_authored_turn",
-    default=None,
-)
+@dataclass(slots=True)
+class _AuthoredCallback:
+    turn: AuthoredTurn | None
+    task: asyncio.Task[object] | None
+
+
+_CURRENT_AUTHORED: ContextVar[_AuthoredCallback | None] = ContextVar("current_authored_turn", default=None)
 
 
 @contextmanager
 def authored_callback(turn: AuthoredTurn | None) -> Iterator[None]:
     """Bind the capability to the callback task, not child tasks or later work."""
-    token = _CURRENT_AUTHORED.set(None if turn is None else (turn, asyncio.current_task()))
+    scope = None if turn is None else _AuthoredCallback(turn, asyncio.current_task())
+    token = _CURRENT_AUTHORED.set(scope)
     try:
         yield
     finally:
+        if scope is not None:
+            scope.turn = None
+            scope.task = None
         _CURRENT_AUTHORED.reset(token)

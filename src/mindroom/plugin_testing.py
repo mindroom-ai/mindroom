@@ -585,6 +585,7 @@ class LoadedPlugin:
             thread_id=context.target.resolved_thread_id,
             mention_user_ids=fields.get("mention_user_ids"),
             _check=current,
+            _authority=lambda: True,
             _route=lambda: fields.get("model_route"),
             _complete=complete,
         )

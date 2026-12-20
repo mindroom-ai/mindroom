@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from html import unescape
 from typing import TYPE_CHECKING
+from urllib.parse import quote
 
 from mindroom.agent_loop.helper import complete_prompt_with_failed_usage
 from mindroom.ai_policy import entity_ai_policy_scope, is_model_allowed
@@ -21,7 +24,6 @@ from mindroom.hooks.types import EVENT_TURN_AUTHORED
 from mindroom.matrix.agent_authored import carries_agent_authored_marker
 from mindroom.matrix.client_visible_messages import latest_visible_sources
 from mindroom.matrix.room_membership import capture_room_dispatch_evidence
-from mindroom.matrix.visible_body import strip_matrix_rich_reply_fallback
 from mindroom.matrix_identifiers import validate_matrix_user_id
 from mindroom.mid_turn import MidTurnMode
 from mindroom.providers.isolated import IsolatedHttpClient, isolated_model_logging
@@ -97,7 +99,54 @@ def _origin(request: ResponseRequest) -> tuple[str, str] | None:
     return None
 
 
-def _authored_text(source: ResolvedVisibleMessage, author: str) -> str | None:
+def _plain_rich_line(html: str, responder_id: str | None) -> str | None:
+    """Project only lossless inline tags and the stock leading, exact user pill."""
+    if responder_id is not None:
+        href = "https://matrix.to/#/" + quote(responder_id, safe="@:$&+,;=-_.!~*'()")
+        if (pill := re.match(r'<a href="([^"<>]+)">(@[^<>]+)</a>', html)) and unescape(pill[1]) == href:
+            label = unescape(pill[2])
+            tail = html[pill.end() :]
+            if re.match(r"(?:\u00a0|&nbsp;|&#160;|&#x[aA]0;)", tail) and not any(
+                char in label for char in "\r\n\u00a0"
+            ):
+                return label + projected if (projected := _plain_rich_line(tail, None)) is not None else None
+    tags = {"strong", "b", "em", "i", "u"}
+    stack: list[str] = []
+    parts: list[str] = []
+    for token in re.split(r"(<[^<>]*>)", re.sub(r"(<br ?/?>)\n", r"\1", html)):
+        if token in {"<br>", "<br/>", "<br />"}:
+            parts.append("\n")
+        elif stack and token == f"</{stack[-1]}>":
+            stack.pop()
+        elif token.startswith("<") and token.endswith(">") and token[1:-1] in tags:
+            stack.append(token[1:-1])
+        elif "<" in token:
+            return None
+        else:
+            literal = unescape(token)
+            if re.search(r"[\r\n\t\f]", literal):
+                return None
+            parts.append(literal)
+    return None if stack else "".join(parts)
+
+
+def _rich_matches_plain(html: str, text: str, responder_id: str | None) -> bool:
+    paragraphs = html.removesuffix("\n")
+    blocks = (
+        re.split(r"</p>\n?<p>", paragraphs[3:-4])
+        if paragraphs.startswith("<p>") and paragraphs.endswith("</p>")
+        else [html]
+    )
+    lines = [_plain_rich_line(block, responder_id if index == 0 else None) for index, block in enumerate(blocks)]
+    # Raw runs of spaces and line-edge spaces are collapsed by HTML, unlike a non-breaking space.
+    return (
+        all(line is not None for line in lines)
+        and "\n\n".join(line or "" for line in lines) == text
+        and re.search(r"(^|\n) | {2,}| (\n|$)", text) is None
+    )
+
+
+def _authored_text(source: ResolvedVisibleMessage, author: str, responder_id: str) -> str | None:
     content = source.content
     mode = content.get(MID_TURN_MODE_KEY, MidTurnMode.AUTO)
     if (
@@ -118,11 +167,16 @@ def _authored_text(source: ResolvedVisibleMessage, author: str) -> str | None:
     if relation is not None and (not isinstance(relation, dict) or relation.get("rel_type") not in (None, "m.thread")):
         return None
     text = content.get("body")
-    if not isinstance(text, str):
+    if not isinstance(text, str) or not text.strip() or text.lstrip().startswith(">"):
         return None
-    # Do not allow a quoted fallback to supply new authority, even when the client omitted its relation.
-    text = strip_matrix_rich_reply_fallback(text)
-    return text if text.strip() and not text.startswith("> ") else None
+    if "format" in content or "formatted_body" in content:
+        html = content.get("formatted_body")
+        mentioned = responder_id if _structured_mentions(source) == (responder_id,) else None
+        if content.get("format") != "org.matrix.custom.html" or not isinstance(html, str):
+            return None
+        if not _rich_matches_plain(html, text, mentioned):
+            return None
+    return text
 
 
 def _structured_mentions(source: ResolvedVisibleMessage) -> tuple[str, ...] | None:
@@ -181,6 +235,7 @@ class _Access:
     budget: TurnBudget
     model_name: str
     source_current: Callable[[], Awaitable[bool]]
+    authority: Callable[[], bool]
 
     def route(self) -> IsolatedModelRoute | None:
         live = self.runtime.config
@@ -204,16 +259,11 @@ class _Access:
         usage: list[HelperUsage] = []
         paths = self.hooks.runtime_paths
         runtime = self.runtime
-        config, registry = runtime.config, self.hooks.registry
+        config = runtime.config
         started_at = datetime.now(UTC)
 
         async def prepare_dispatch() -> Callable[[], bool] | None:
-            # Capture before the plugin proof so ingestion during either awaited proof can veto the body.
-            client = runtime.client
-            if (
-                client is None
-                or (room_evidence := capture_room_dispatch_evidence(client, self.request.room_id)) is None
-            ):
+            if not self.authority():
                 return None
             still_authorized = await authorize()
             task = asyncio.current_task()
@@ -227,10 +277,7 @@ class _Access:
                 live = runtime.config
                 with entity_ai_policy_scope(live, self.hooks.agent_name):
                     return (
-                        live is config
-                        and self.hooks.registry is registry
-                        and runtime.accepting_work
-                        and self.route() == route
+                        self.route() == route
                         and is_model_allowed(
                             live.ai_policy,
                             live.models,
@@ -238,8 +285,7 @@ class _Access:
                             purpose="chat",
                         )
                         and still_authorized() is True
-                        and runtime.client is client
-                        and room_evidence()
+                        and self.authority()
                     )
 
             return validate
@@ -291,6 +337,18 @@ async def _read_unedited_source(locked: LockedTurns, room_id: str, event_id: str
         return None if deleted else source
 
 
+def _fresh_original(source: ResolvedVisibleMessage, request: ResponseRequest, runtime: BotRuntimeView) -> bool:
+    return (
+        type(source.timestamp) is int
+        and source.timestamp >= runtime.runtime_started_at * 1000
+        and abs(time.time() - source.timestamp / 1000) <= _MAX_SOURCE_AGE_SECONDS
+        and not any(
+            entry.event_id == source.event_id and entry.latest_event_id != source.event_id
+            for entry in request.thread_history
+        )
+    )
+
+
 async def offer_authored_turn(
     locked: LockedTurns,
     source_request: ResponseRequest,
@@ -311,14 +369,25 @@ async def offer_authored_turn(
         return None
     event_id, author = proof
     runtime = locked.deps.runtime
-    config = runtime.config
+    config, client = runtime.config, runtime.client
     target = request.response_envelope.target
+    responder_id = locked.deps.matrix_full_id
+    # Retain the original evidence through both dispatch vetoes and fixed reply settlement.
+    observed = capture_room_dispatch_evidence(client, request.room_id, source_event_id=event_id) if client else None
+
+    def authority() -> bool:
+        return (
+            observed is not None
+            and runtime.client is client
+            and runtime.config is config
+            and hooks.registry is registry
+            and runtime.accepting_work
+            and observed()
+        )
 
     async def read_source() -> ResolvedVisibleMessage | None:
         if (
-            hooks.registry is not registry
-            or runtime.config is not config
-            or not runtime.accepting_work
+            not authority()
             or not await locked.request_remains_authorized(request)
             or canonical_human_requester_id(author, runtime.config, hooks.runtime_paths) != request.user_id
         ):
@@ -330,16 +399,13 @@ async def offer_authored_turn(
     except Exception:
         # An unavailable optional proof must not postpone an otherwise admissible ordinary response.
         return None
-    if source is None or not (text := _authored_text(source, author)):
-        return None
     if (
-        type(source.timestamp) is not int
-        or source.timestamp < runtime.runtime_started_at * 1000
-        or abs(time.time() - source.timestamp / 1000) > _MAX_SOURCE_AGE_SECONDS
-        or any(entry.event_id == event_id and entry.latest_event_id != event_id for entry in request.thread_history)
+        source is None
+        or not authority()
+        or not _fresh_original(source, request, runtime)
+        or not (text := _authored_text(source, author, responder_id))
     ):
         return None
-
     mention_user_ids = _structured_mentions(source)
 
     async def current() -> bool:
@@ -351,19 +417,18 @@ async def offer_authored_turn(
             return (
                 live is not None
                 and live.timestamp == source.timestamp
-                and _authored_text(live, author) == text
+                and _authored_text(live, author, responder_id) == text
                 and _structured_mentions(live) == mention_user_ids
-                and hooks.registry is registry
-                and runtime.config is config
-                and runtime.accepting_work
                 and await locked.request_remains_authorized(request)
+                and authority()
+                and (task is None or not task.cancelling())
             )
         except Exception:
             # Optional proof must not turn a transient membership or event-read failure into an answer.
             return False
 
     model_name = resolve_turn_model(runtime.config, hooks.runtime_paths, model_scope, budget).model_name
-    access = _Access(request, hooks, runtime, model_scope, budget, model_name, current)
+    access = _Access(request, hooks, runtime, model_scope, budget, model_name, current, authority)
     turn = AuthoredTurn(
         turn_id=request.turn_id,
         author_id=author,
@@ -372,12 +437,13 @@ async def offer_authored_turn(
         revision=(0, event_id),
         text=text,
         agent_name=hooks.agent_name,
-        agent_user_id=locked.deps.matrix_full_id,
+        agent_user_id=responder_id,
         model_name=model_name,
         room_id=target.room_id,
         thread_id=target.resolved_thread_id,
         mention_user_ids=mention_user_ids,
         _check=current,
+        _authority=authority,
         _route=access.route,
         _complete=access.complete,
     )

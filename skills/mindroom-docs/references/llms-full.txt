@@ -25006,7 +25006,13 @@ The revision of an original event is `(0, source_event_id)` and the IDs on the t
 `AuthoredTurn.mention_user_ids: tuple[str, ...] | None` exposes the exact, unique user IDs in the original event's structured Matrix `m.mentions.user_ids`, in source order.
 It is `None` for absent, empty, malformed, or room-wide mentions, and Core never infers these IDs from display names, text, or requester aliases.
 For example, compare `turn.mention_user_ids` to `(turn.agent_user_id,)` to corroborate a single mention of the responding agent rather than trusting an `@display` prefix.
-Live source checks require the structured individual mentions to remain equivalent.
+The original plain and formatted bodies must agree, so code, quoting, hidden or struck text, and arbitrary link labels cannot supply authored authority.
+Core accepts lossless emphasis and a leading Matrix user pill only when its exact responder ID matches the structured mentions and the pill and non-breaking space match the plain body.
+Live source checks apply the same rich-text validation and require the structured individual mentions to remain equivalent.
+`turn.capture_authority() -> Callable[[], bool] | None` captures a synchronous veto inside the active callback before starting other work.
+Call it before awaiting the plugin's own proof, and require its returned predicate to be literal `True` immediately before a local effect, including inside `asyncio.to_thread`.
+The predicate expires when that callback exits and refuses a changed runtime, config, client, or registry, as well as locally observed room changes or replacement of the source.
+It is not a substitute for the live source, requester, or plugin audience proof, and it does not make a later local write atomic with Matrix state.
 `await turn.source_is_current() -> bool` rechecks the source, including its direct replacement relations, and returns false outside the callback or when currentness cannot be verified.
 `mindroom.plugin_api.isolated_route(config: Config, runtime_paths: RuntimePaths, model_name: str) -> IsolatedModelRoute | None` lets an operator resolve the same effective endpoint and operation before any turn, without opening a connection or loading credentials.
 `turn.model_route() -> IsolatedModelRoute | None` describes the live audited operation for the selected model, not an estimate from the agent's default model or a guarantee that a subsequent call is still authorized.
@@ -25017,7 +25023,7 @@ Otherwise it returns a synchronous predicate that reads the plugin's local revoc
 Core verifies the current source revision, replacement relations, and requester after awaiting the plugin's proof, so an edit during the plugin lookup still refuses dispatch.
 Core rechecks the predicate and live host policy after recording the attempt.
 After headers, Core repeats the plugin audience and host source and requester checks, then requires both synchronous predicates to return literal `True` with no intervening await before releasing the private body.
-Before each authorization pass, Core captures the responder's room and a local observation of its state.
+Core retains the local room and source observation from before the callback through both authorization passes and the final fixed-reply check.
 A room replacement or loss, an observed sync gap, or a state update that is not a known membership repeat also vetoes dispatch before the body is released.
 A missing, invalid, or failing proof refuses the body without logging its error details.
 This is not an atomic snapshot of Matrix and plugin state: a change that has not been observed locally or occurs after the transport has taken the body cannot recall it.
