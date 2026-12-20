@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, TypedDict, cast
 from uuid import uuid4
 
 from mindroom.delegation.fork_policy import FORK_POLICY, SessionForkError, fork_policy, require_fork_policy
-from mindroom.delegation.state import child_execution_identity
+from mindroom.delegation.state import RESTART_INTERRUPTION_REASON, child_execution_identity
 from mindroom.delegation.storage import (
     delegation_storage_config,
     open_child_storage,
@@ -96,6 +96,22 @@ def _paired_calls(run: RunRecord) -> bool:
     return not pending
 
 
+def _billing_only_restart(run: RunRecord, child: DelegationChild) -> bool:
+    return (
+        run.status is RunStatus.error
+        and run.error == RESTART_INTERRUPTION_REASON
+        and run.parent_run_id is None
+        and run.agent_id == child.child_agent_name
+        and not (run.content or run.tools or run.nested_tool_calls)
+        and not any(
+            msg.tool_calls
+            or msg.role == "tool"
+            or (msg.role == "assistant" and (msg.content is not None or msg.meta.cut_off_text is not None))
+            for msg in run.messages
+        )
+    )
+
+
 def pin_turn_history(
     node: WorkflowNode,
     child: DelegationChild,
@@ -110,11 +126,15 @@ def pin_turn_history(
         return "null"
     completed: dict[str, RunRecord] = {}
     predecessors: set[str] = set()
-    for record in records:
+    for index, record in enumerate(records):
         run = record.value
-        if not record.complete or run is None or run.status is not RunStatus.completed:
+        if not record.complete or run is None:
             return "null"
-        completed[run.run_id] = run
+        if run.status is RunStatus.completed:
+            completed[run.run_id] = run
+        elif index == len(records) - 1 or not _billing_only_restart(run, child):
+            # Only older restart attempts can be billing-only; the current job must supply its replay row.
+            return "null"
         predecessors.update(predecessor_run_ids(run.metadata))
     if predecessors - completed.keys():
         try:

@@ -9,9 +9,10 @@ import pytest
 
 import mindroom.workflow as sdk
 from mindroom.delegation.background import delegation_child
-from mindroom.delegation.state import child_execution_identity
+from mindroom.delegation.state import SPENT_RUNS_KEY, child_execution_identity
 from mindroom.delegation.storage import open_child_storage
 from mindroom.history.storage import update_pruned_tool_outputs
+from mindroom.llm.runs import RunStatus
 from mindroom.session_storage.store import delete_runs_in_transaction
 from mindroom.workflow_runs.store import WorkflowRunStoreError
 from tests.fakes.scripted_model import Await, answer, calls, tool_call, usage
@@ -300,6 +301,73 @@ async def test_nested_fork_rejects_pruning_in_the_branch_copy(stack: WorkflowSta
     # This was a branch-local prune: the original can still be forked.
     await stack.result("@7", "session", fork("@0", 1, "other"))
     assert len(model.requests) == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("spent", ["empty", "recovered-tool", "missing"])
+async def test_fork_after_restart_keeps_only_verified_replay_history(stack: WorkflowStack, spent: str) -> None:
+    """Restart accounting can include an empty checkpoint; a recovered tool exchange still belongs to the cut."""
+    stack.continues = lambda job: job.kind == "delegation"
+    blocked = asyncio.Event()
+    after_tool = spent == "recovered-tool"
+    tool_steps = [calls(tool_call("answer", "branch-evidence"))] if after_tool else []
+    stack.counting_tool.answers.append("invented-mint-5162")
+    model = stack.child_script(
+        answer("source finding"),
+        *tool_steps,
+        [Await(blocked.wait), *answer("not reached")],
+    )
+    prefix = (
+        ("@0", "session", {"name": "source"}),
+        ("@1", "turn", ask("@0", 1, "Investigate")),
+        ("@2", "session", fork("@0", 1, "branch")),
+    )
+    for key, kind, args in prefix:
+        await stack.result(key, kind, args)
+    branch_ask = ask("@2", 1, "Extend the finding")
+    await stack.submit("@3", "turn", branch_ask)
+    await stack.until(lambda: len(model.requests) == (3 if after_tool else 2))
+    old_child = delegation_child(stack.node_job("@3"))
+    spent_run_id = old_child.run_id
+
+    await stack.restart()
+    continued = stack.child_script(answer("branch finding"), answer("follow-up"), answer("nested"))
+    await stack.continue_agents()
+    await stack.until(lambda: stack.node_job("@3").status == "completed")
+    assert stack.node_job("@3").adapter[SPENT_RUNS_KEY] == [spent_run_id]
+    storage = open_child_storage(stack.context.config, stack.context.runtime_paths, child_execution_identity(old_child))
+    checkpoint = storage.get_run(spent_run_id)
+    assert checkpoint is not None
+    assert checkpoint.status is (RunStatus.completed if after_tool else RunStatus.error)
+    if spent == "missing":
+        with storage.transaction(write=True, session_id=old_child.session_id) as conn:
+            deleted = delete_runs_in_transaction(conn, storage.names, [spent_run_id], session_id=old_child.session_id)
+            assert deleted == {spent_run_id}
+
+    assert await stack.recover() == [stack.run_id]
+    for key, kind, args in prefix:
+        assert (await stack.submit(key, kind, args)).cached
+    assert await stack.result("@3", "turn", branch_ask) == "branch finding"
+    followup = ask("@2", 2, "Follow up")
+    if spent == "missing":
+        with pytest.raises(NodeFailed, match="exact session history is unavailable"):
+            await stack.result("@4", "turn", followup)
+        assert len(continued.requests) == 1
+        return
+
+    assert await stack.result("@4", "turn", followup) == "follow-up"
+    await stack.result("@5", "session", fork("@2", 2, "nested"))
+    assert await stack.result("@6", "turn", ask("@5", 1, "Check both findings")) == "nested"
+    history = continued.requests[-1].messages
+    assert [m.content for m in history if m.role == "assistant" and not m.tool_calls] == [
+        "source finding",
+        "branch finding",
+        "follow-up",
+    ]
+    assert [(m.tool_call_id, m.content) for m in history if m.role == "tool"] == (
+        [("branch-evidence", "invented-mint-5162")] if after_tool else []
+    )
+    assert stack.counting_tool.calls == int(after_tool)
 
 
 @pytest.mark.asyncio

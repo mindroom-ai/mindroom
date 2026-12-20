@@ -15,7 +15,7 @@ Ordinary sessions whose earlier exchanges were rebuilt as a transcript also cann
 Until the first ask copies the cut, the source rows must still be available, and source compaction or pruning can make that first ask fail.
 After seeding, ordinary asks verify the branch's own rows and respect its local pruning or compaction without rereading the parent.
 Nesting or rebuilding uses the branch's own replay rows once it has them; neither operation recreates history from an ancestor that the branch no longer replays in full.
-Turns whose restart evidence includes an interrupted run without a verifiable completed replay prefix cannot supply an exact cut.
+A verified empty restart checkpoint can count toward usage without contributing messages to a cut, but missing evidence or incomplete replay history still prevents a cut.
 A file-backed tool result can replay its stored receipt, not the referenced bytes, which may be inaccessible from the new sandbox.
 Pin the models the delegating agent permits, the budget fallback, and the effective compaction model with their fallback chains because an unchanged alias does not imply an unchanged destination.
 The execution policy also binds inherited tool availability and MCP server function filters.
