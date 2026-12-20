@@ -756,6 +756,9 @@ async def run_reads_first(ctx: ToolBeforeBatchContext) -> None:
 
 ### Redacting credentials
 
+The built-in `shell.run_worker_command` appears as `run_shell_command` to [tool hooks](hooks.md#gate), so existing shell policies continue to apply.
+Check `ctx.arguments.get("worker")` when your policy needs to distinguish a named-worker call.
+
 To keep or show text from a tool call, such as a shell command or a search query, without the credentials it may carry, pass it through `redact_sensitive_text` from `mindroom.plugin_api`, which needs plugin API 1.17:
 
 ```python

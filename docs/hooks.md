@@ -197,6 +197,10 @@ Hooks run one after another, and the first hook that calls `ctx.decline(reason)`
 The tool does not run, and the model receives the reason in the tool result.
 A gate hook that fails or times out does not block the tool call.
 
+The built-in `shell.run_worker_command` keeps the historical hook name `run_shell_command` in `tool:before_batch`, `tool:before_call`, `tool:after_call`, and `tool:result_transform` as `tool_name`, and in `tool:environment` as `function_name`.
+Use the `worker` key in `arguments` to distinguish named-worker calls from ordinary ones.
+The alias does not fire a hook twice, and execution records keep the actual function name.
+
 ```python
 from mindroom.plugin_api import hook
 
@@ -488,6 +492,7 @@ async def route_github_through_proxy(ctx: ToolEnvironmentContext) -> None:
 - `ctx.decline(reason)` refuses the call, for example when a credential the command needs cannot be fetched: the tool does not run, locally or in a worker, and as with a `tool:before_call` decline the model receives the reason in the tool result and `tool:after_call` hooks see `blocked`.
   When several hooks decline, the first in hook order gives the reason.
 - The hooks run once per tool call, and their changes reach only the commands that call runs, so calls in other replies never see them.
+  An environment hook can still decline an isolated or scratch command, but those workers never receive its environment changes.
   A terminal that a [`terminal_write(action="open")`](tools/execution-and-coding.md#terminal) call starts keeps that call's changes in its shell for as long as it runs, so later replies and people type with them, while a terminal a person opens from a chat client gets none.
 - Only the `shell` tool's commands and the terminals `terminal_write(action="open")` starts receive the changes, but the hooks run before every tool call, so check `ctx.function_name` or `ctx.registered_toolkit` first.
 - The [agent CLI](tools/agent-cli.md)'s variables, the egress proxy variables from the [egress broker](deployment/egress-broker.md) or a worker's own egress settings, `MINDROOM_AGENT_WORKSPACE`, and in a worker the [workspace home contract](deployment/sandbox-proxy.md#workspace-home-contract) variables such as `HOME` still apply over a hook's changes, and the `PATH` entries MindRoom adds go ahead of a `PATH` a hook sets.

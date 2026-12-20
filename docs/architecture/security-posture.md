@@ -78,6 +78,17 @@ Runner diagnostics do not persist command content in Kubernetes annotations or c
 The Kubernetes machine identity provisions workers but never authenticates runner requests; each runner has its own token and is reached over private certificate-verified HTTPS without redirects.
 The cluster operator owns admission, namespace and network isolation, and independent expiry, including resources left by a failed launch.
 
+`run_worker_command` is separately authorized from everyday `run_shell_command`; stale placement arguments never change an ordinary shell's route.
+When policy requires worker-command approval, only an exact card can authorize the call; timed grants and thread auto-approve windows cannot substitute for it.
+The fleet checks the approved image reference and isolation before admitting each approved worker command, including commands resumed from a single approval batch.
+Approval policy and previews see the effective environment alias, including on follow-up calls, not the image reference.
+Exact approvals bind the effective alias and image, so changing to another alias or rotating the configured image for the pending call requires a new approval.
+The optional operator-defined runner image is digest-pinned and runs in empty isolated scratch without workspace mounts, shared files, credentials or CLI grants.
+For explicit transfers, the primary reads only named regular files in the requester's authorized agent workspace, including its private instance, and never follows links.
+The primary rechecks live tool authority and named-worker eligibility after provisioning and before publishing output, including the live shell route and the direct-human requirement for auxiliary scratch.
+It validates the entire returned file set before creating each output atomically without replacing an existing entry.
+Transfers carry at most eight files, at most 10 MiB each and 20 MiB total per direction, on the authenticated worker connection, not through tool history or command streams.
+
 ### Config and state kept out of workers
 
 Runners and dedicated workers never receive the primary's config file, its directory, its `.env`, a ConfigMap holding it, or the credential encryption key.

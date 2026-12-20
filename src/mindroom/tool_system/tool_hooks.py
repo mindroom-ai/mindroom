@@ -29,6 +29,7 @@ from mindroom.agent_activity.recorder import (
     record_activity,
     tool_activity_scope,
 )
+from mindroom.agent_cli.shell_contract import SHELL_FUNCTION, is_shell_command
 from mindroom.ai_policy import (
     agent_ai_policy_scope,
     refresh_active_ai_policy_scope,
@@ -122,6 +123,7 @@ __all__ = [
     "resolve_tool_batch_hooks",
     "run_async_entrypoint_blocking_call",
     "run_sync_tool_entrypoint",
+    "tool_hook_name",
     "track_sync_tool_completion",
 ]
 
@@ -140,9 +142,9 @@ type _ToolApprovalGate = Callable[[BackgroundScriptToolOrigin, str, dict[str, An
 
 
 logger = get_logger(__name__)
-# The shell command call, by toolkit and function: the one call a temporary secret is a variable of, and the call whose
-# command gets the egress broker's env when it runs in the primary.
-_SHELL_COMMANDS = {("shell", "run_shell_command"), ("shell", "run_unsandboxed_shell_command")}
+# A worker-only call can use conversation variables, but its broker environment comes from the worker proxy.
+_PRIMARY_SHELL_COMMANDS = {("shell", "run_shell_command"), ("shell", "run_unsandboxed_shell_command")}
+_SHELL_COMMANDS = _PRIMARY_SHELL_COMMANDS | {("shell", "run_worker_command")}
 
 
 @dataclass(slots=True)
@@ -231,13 +233,21 @@ def track_sync_tool_completion(tracker: SyncToolCompletionTracker | None) -> Ite
 
 
 @asynccontextmanager
-async def owned_sync_tool_completion(executor: Executor | None = None) -> AsyncIterator[None]:
+async def owned_sync_tool_completion(
+    executor: Executor | None = None,
+    *,
+    reuse_existing: bool = False,
+) -> AsyncIterator[None]:
     """Keep every synchronous body one call starts in this block until it finishes, even when the call is cancelled.
 
     The owner's resources then never go away under a body still running. A body's own failure already reached the
     call as its result, so waiting for it never raises again. Owners that hand their resources to a retained cleanup
     when cancelled, such as the MCP gateway and the script broker, track the bodies themselves instead.
+    Reusing a surrounding owner preserves its executor and leaves settlement at its existing boundary.
     """
+    if reuse_existing and _SYNC_TOOL_COMPLETION_TRACKER.get() is not None:
+        yield
+        return
     tracker = SyncToolCompletionTracker(executor=executor)
     try:
         with track_sync_tool_completion(tracker):
@@ -245,6 +255,11 @@ async def owned_sync_tool_completion(executor: Executor | None = None) -> AsyncI
     finally:
         if started := tracker.settle():
             await wait_for_future_until_complete(asyncio.gather(*started, return_exceptions=True))
+
+
+def tool_hook_name(function: ToolFunction) -> str:
+    """Keep the historical shell policy name in plugin hooks, not in execution or audit records."""
+    return SHELL_FUNCTION if is_shell_command(function.registered_toolkit, function.name) else function.name
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -264,6 +279,7 @@ class _ResolvedToolContext:
     shown: bool = False
     turn_id: str | None = None
     parent_turn_id: str | None = None
+    plugin_tool_name: str | None = None
 
     @property
     def current_config(self) -> Config:
@@ -470,9 +486,11 @@ async def run_sync_tool_entrypoint(
     call: Callable[[], _ToolHookResult],
     *,
     cancellation_boundary: Callable[[], asyncio.Future[None] | None] | None = None,
+    executor: Executor | None = None,
 ) -> _ToolHookResult:
     """Run one synchronous tool call off the event loop, retained by any completion owner.
 
+    An owner's dedicated executor takes precedence over the supplied executor.
     An explicit ``cancellation_boundary`` must prevent new owned work and return any owned work still settling.
     Only after that future (if any) completes may the owner stop tracking the call on cancellation.
     """
@@ -492,8 +510,8 @@ async def run_sync_tool_entrypoint(
         return call()
 
     async def offload() -> _ToolHookResult:
-        executor = tracker.executor if tracker is not None else None
-        return await asyncio.get_running_loop().run_in_executor(executor, copy_context().run, invoke)
+        pool = tracker.executor if tracker is not None and tracker.executor is not None else executor
+        return await asyncio.get_running_loop().run_in_executor(pool, copy_context().run, invoke)
 
     task = asyncio.create_task(offload(), name="sync-tool-entrypoint")
     if tracker is None:
@@ -521,8 +539,8 @@ async def run_async_entrypoint_blocking_call(
 ) -> _ToolHookResult:
     """Run one blocking call that an async entrypoint offloads to ``executor``.
 
-    A completion owner with its own executor runs and retains the call there like a synchronous
-    entrypoint; other callers keep prompt cancellation and leave the thread to finish alone.
+    A completion owner with a dedicated executor uses the synchronous handoff.
+    Other calls keep prompt cancellation and leave the thread to finish alone.
     """
     tracker = _SYNC_TOOL_COMPLETION_TRACKER.get()
     if tracker is None or tracker.executor is None:
@@ -577,7 +595,7 @@ async def _emit_after_call(
 ) -> None:
     after_context = ToolAfterCallContext(
         **resolved_context.call_hook_context_kwargs(EVENT_TOOL_AFTER_CALL, arguments),
-        tool_name=tool_name,
+        tool_name=resolved_context.plugin_tool_name or tool_name,
         result=result,
         error=error,
         blocked=blocked,
@@ -631,7 +649,7 @@ async def _transform_result_with_status(
     control = stops or is_oauth_connection_required_result(text if isinstance(result, ToolValue) else result)
     context = ToolResultTransformContext(
         **resolved.call_hook_context_kwargs(EVENT_TOOL_RESULT_TRANSFORM, arguments),
-        tool_name=tool_name,
+        tool_name=resolved.plugin_tool_name or tool_name,
         result=text,
     )
     transformed, hooks_ran = await emit_tool_result_transform(resolved.hooks.registry, context, rewritable=not control)
@@ -657,7 +675,7 @@ async def _run_before_hooks(
     """Run the before-call hooks; return the declined result when one of them declines the call."""
     before_context = ToolBeforeCallContext(
         **resolved_context.call_hook_context_kwargs(EVENT_TOOL_BEFORE_CALL, arguments),
-        tool_name=tool_name,
+        tool_name=resolved_context.plugin_tool_name or tool_name,
     )
     before_hooks_started_at = time.perf_counter()
     emit_timing_event(
@@ -696,7 +714,7 @@ async def _collect_environment(
     context = ToolEnvironmentContext(
         **resolved_context.hook_context_kwargs(EVENT_TOOL_ENVIRONMENT),
         arguments=arguments,
-        function_name=tool_name,
+        function_name=resolved_context.plugin_tool_name or tool_name,
         registered_toolkit=registered_toolkit,
     )
     environment = await emit_collect_environment(resolved_context.hooks.registry, context)
@@ -1068,7 +1086,9 @@ async def _execute_bridge(  # noqa: C901, PLR0915
     if given and (registered_toolkit, tool_name) in _SHELL_COMMANDS:
         environment = environment.then(ToolEnvironment(values=given))
     # The egress broker's env goes over everything else, as the sandbox proxy puts it over a worker call's own.
-    if (registered_toolkit, tool_name) in _SHELL_COMMANDS and egress_broker_enabled(resolved_context.runtime_paths):
+    if (registered_toolkit, tool_name) in _PRIMARY_SHELL_COMMANDS and egress_broker_enabled(
+        resolved_context.runtime_paths,
+    ):
         broker_env = await _primary_shell_broker_environment(resolved_context)
         environment = environment.then(broker_env)
     else:
@@ -1466,6 +1486,8 @@ def build_tool_hook_middleware(
                 runtime_paths=runtime_paths,
                 origin=origin,
             )
+            if (hook_name := tool_hook_name(function)) != function.name:
+                resolved = replace(resolved, plugin_tool_name=hook_name)
             key = None
             if record_activity and resolved.room_id and activity_enabled(resolved.runtime_paths):
                 key = (

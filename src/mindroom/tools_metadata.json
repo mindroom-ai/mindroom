@@ -6557,7 +6557,8 @@
       "file_access": "unconfined",
       "function_names": [
         "run_shell_command",
-        "run_unsandboxed_shell_command"
+        "run_unsandboxed_shell_command",
+        "run_worker_command"
       ],
       "helper_text": null,
       "icon": "Terminal",

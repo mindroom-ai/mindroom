@@ -16,7 +16,7 @@ from weakref import WeakValueDictionary
 from yaml import YAMLError
 
 from mindroom.approval.events import card_approvable
-from mindroom.approval.placement import approval_arguments, scratch_approval_digest
+from mindroom.approval.placement import approval_card_arguments
 from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.contacts.parties import party_name, resolve_target
@@ -49,12 +49,13 @@ from mindroom.tool_approval_grants import (
     ApprovalOperation,
     ScheduledCallBinding,
     approval_timestamp,
+    requires_exact_worker_approval,
     valid_auto_approve_seconds,
 )
 from mindroom.tool_system.tool_calls import sanitize_failure_text, sanitize_failure_value
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterator
+    from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterator, Mapping
 
     from mindroom.approval.recovery import ApprovalRecovery
     from mindroom.approval.tool_approval import BackgroundScriptToolOrigin
@@ -313,14 +314,17 @@ class ApprovalManager:
         grant_operation: ApprovalOperation | None,
         explicit_confirmation: bool = False,
         toolkit_name: str | None = None,
+        worker_options: Mapping[str, object] | None = None,
     ) -> ApprovalCardReservation | None:
         """Prepare the frozen card payload of one paused-reply call without creating delivery debt."""
+        explicit_confirmation = explicit_confirmation or requires_exact_worker_approval(tool_name, toolkit_name)
         return await self._prepare_approval_card(
             approval_id=approval_id,
             tool_call_id=tool_call_id,
             tool_name=tool_name,
             toolkit_name=toolkit_name,
             raw_arguments=arguments,
+            worker_options=worker_options,
             agent_name=agent_name,
             sender_entity=entity_name,
             room_id=room_id,
@@ -347,13 +351,11 @@ class ApprovalManager:
         self,
         run_id: str,
         call_id: str,
-        tool_name: str,
-        arguments: dict[str, object],
+        digest: str | None,
     ) -> bool:
         """Do not silently change the placement of a previously gated job when policy no longer asks."""
         if self.cards is None:
             return False
-        digest = scratch_approval_digest(tool_name, arguments, self.runtime_paths)
         return await self.cards.approvals.detached_arguments_match(CallKey.detached(run_id, call_id), digest)
 
     async def request_background_approval(
@@ -373,6 +375,8 @@ class ApprovalManager:
         grant_operation: ApprovalOperation | None = None,
         response_event_id: str | None = None,
         explicit_confirmation: bool = False,
+        expected_worker_digest: str | None = None,
+        worker_options: Mapping[str, object] | None = None,
     ) -> BackgroundApprovalDecision:
         """Publish and await one durable exact-call background approval.
 
@@ -381,6 +385,7 @@ class ApprovalManager:
         ``explicit_confirmation`` excludes the card from both timed grants and auto-approve window sweeps.
         ``response_event_id`` names the reply event whose tool call the card gates, as a paused reply's card does.
         """
+        explicit_confirmation = explicit_confirmation or requires_exact_worker_approval(tool_name, origin.toolkit_name)
         cards = self.cards
         if cards is None:
             return BackgroundApprovalDecision(status="denied", reason=RUNTIME_NOT_READY_REASON)
@@ -405,6 +410,7 @@ class ApprovalManager:
             tool_name=tool_name,
             toolkit_name=origin.toolkit_name,
             raw_arguments=arguments,
+            worker_options=worker_options,
             agent_name=agent_name,
             sender_entity=entity_name or agent_name,
             room_id=room_id,
@@ -426,8 +432,15 @@ class ApprovalManager:
                 ),
             },
         )
-        if reservation is None:
-            return BackgroundApprovalDecision(status="denied", reason="Tool approval card could not be prepared.")
+        if reservation is None or (
+            expected_worker_digest is not None and reservation.arguments_digest != expected_worker_digest
+        ):
+            reason = (
+                "Tool approval card could not be prepared."
+                if reservation is None
+                else "The named worker placement changed before its approval card was ready; retry the request."
+            )
+            return BackgroundApprovalDecision(status="denied", reason=reason)
         call = CallKey.detached(origin.run_id, origin.call_id)
         # Registered before the card is reserved, so a decision that commits at any point after it, an active grant's
         # included, ends the wait.
@@ -509,7 +522,14 @@ class ApprovalManager:
         delivery_id = f"scheduled-approval:{binding.task_id}"
         arguments = json.loads(binding.arguments_json)
         any_arguments_offered = any_arguments_offered and (
-            scratch_approval_digest(binding.tool_name, arguments, self.runtime_paths) is None
+            approval_card_arguments(
+                binding.tool_name,
+                arguments,
+                self.runtime_paths,
+                toolkit_name=binding.toolkit_name,
+                fresh_worker=True,
+            )[1]
+            is None
         )
         reservation = await self._prepare_approval_card(
             approval_id=delivery_id,
@@ -524,6 +544,7 @@ class ApprovalManager:
             requester_id=binding.requester_id,
             approver_user_id=approver_user_id,
             expires_at_ns=binding.execute_at_ns,
+            fresh_worker=True,
             target_fields={
                 **_scheduled_call_target(binding.task_id, binding.execute_at_ns),
                 "scheduled_window_seconds": SCHEDULED_APPROVAL_WINDOW_NS // 1_000_000_000,
@@ -574,6 +595,7 @@ class ApprovalManager:
             requester_id=call.requester_id,
             approver_user_id=approver_user_id,
             expires_at_ns=call.execute_at_ns + SCHEDULED_APPROVAL_WINDOW_NS,
+            fresh_worker=True,
             target_fields=_scheduled_call_target(call.task_id, call.execute_at_ns),
         )
         if receipt is None:
@@ -629,9 +651,19 @@ class ApprovalManager:
         expires_at_ns: int,
         target_fields: dict[str, object],
         grant_operation: ApprovalOperation | None = None,
+        fresh_worker: bool = False,
+        worker_options: Mapping[str, object] | None = None,
     ) -> ApprovalCardReservation | None:
         """Prepare one shared pending-card payload for a typed exact-call target."""
-        arguments = approval_arguments(tool_name, raw_arguments, self.runtime_paths)
+        arguments, arguments_digest = approval_card_arguments(
+            tool_name,
+            raw_arguments,
+            self.runtime_paths,
+            toolkit_name=toolkit_name,
+            agent_name=agent_name,
+            fresh_worker=fresh_worker,
+            worker_options=worker_options,
+        )
         event_arguments = await asyncio.to_thread(_build_event_arguments, arguments)
         content = self._pending_event_content(
             approval_id=approval_id,
@@ -682,7 +714,7 @@ class ApprovalManager:
             approvable=card_approvable(prepared),
             grant_operation=grant_operation,
             sender_principal_id=sender_principal_id,
-            arguments_digest=scratch_approval_digest(tool_name, raw_arguments, self.runtime_paths),
+            arguments_digest=arguments_digest,
         )
 
     async def settle_background_approval(

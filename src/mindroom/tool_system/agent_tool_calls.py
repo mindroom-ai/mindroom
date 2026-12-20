@@ -16,10 +16,9 @@ from dataclasses import dataclass, field, replace
 from functools import wraps
 from typing import TYPE_CHECKING, Literal
 
-from mindroom.agent_cli.shell_contract import SHELL_FUNCTION
+from mindroom.agent_cli.shell_contract import SHELL_FUNCTION, WORKER_SHELL_FUNCTION
 from mindroom.agent_loop.spec import UnstoredSession
 from mindroom.ai_policy import current_ai_policy_scope, rebind_ai_policy_scope
-from mindroom.config.worker_backend import auxiliary_scratch_selected
 from mindroom.llm.events import ReportedCall
 from mindroom.llm.runs import RunRequirement
 from mindroom.tool_jobs.control import job_owns_execution
@@ -49,7 +48,6 @@ from mindroom.tool_system.tool_function import (
     turn_restrictions_refusal,
 )
 from mindroom.tool_system.tool_hooks import owned_sync_tool_completion
-from mindroom.workers.named import named_workers_refusal
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
@@ -516,35 +514,6 @@ def _failure(
     return AgentToolCallStep("completed", binding.key, call)
 
 
-def _invalid_arguments_reason(
-    binding: PreparedAgentToolBinding,
-    arguments: dict[str, object],
-) -> str | None:
-    """Explain an explicitly requested but unavailable named worker without opening the shell's schema."""
-    if (
-        binding.key == ToolKey("shell", SHELL_FUNCTION)
-        and not {"worker", "resource_profile", "sandbox", "mount_dir", "mount_read_only"}.isdisjoint(arguments)
-        and "worker" not in binding.function.parameters.get("properties", {})
-    ):
-        catalog = binding.catalog
-        auxiliary = auxiliary_scratch_selected(catalog.runtime_paths)
-        reason = named_workers_refusal(
-            catalog.agent_name,
-            catalog.config,
-            catalog.runtime_paths,
-            auxiliary_scratch=auxiliary,
-        )
-        fallback = (
-            "Auxiliary scratch needs a trusted local shell in a live top-level interactive Matrix reply."
-            if auxiliary
-            else "Named workers need a shell that runs in a worker."
-        )
-        # A CLI call reports this as a named-worker refusal, as it does one its shell raises.
-        note_call_refusal()
-        return reason or fallback
-    return None
-
-
 def _check_resolves(
     requirement: RunRequirement,
     binding: PreparedAgentToolBinding,
@@ -615,7 +584,7 @@ def execute_agent_shell_call(
     Only the response owner supplies this leaf, which runs the binding's own shell
     function, so CLI calls from inside the command can use the catalog meanwhile.
     """
-    if binding.key.function != SHELL_FUNCTION:
+    if binding.key not in {ToolKey("shell", SHELL_FUNCTION), ToolKey("shell", "run_worker_command")}:
         msg = "Shell leaf replacement requires the canonical shell function"
         raise ValueError(msg)
     return _execute_agent_tool_call(
@@ -648,7 +617,10 @@ def _admit_call(
             nullable = binding.function.nullable_optional_parameters
             validate_tool_arguments(validation_parameters, arguments, nullable_optional_parameters=nullable)
     except InvalidToolArgumentsError as exc:
-        return _failure(binding, call_id, arguments, _invalid_arguments_reason(binding, arguments) or str(exc))
+        # This canonical worker command cannot have dispatched when its arguments fail admission.
+        if binding.key == ToolKey("shell", WORKER_SHELL_FUNCTION):
+            note_call_refusal()
+        return _failure(binding, call_id, arguments, str(exc))
     limit = catalog.max_tool_calls_per_turn
     if limit is not None and catalog._call_count >= limit:
         return _failure(binding, call_id, arguments, "Tool call limit reached")
@@ -745,9 +717,12 @@ async def _execute_agent_tool_call(
                 with cli_dispatch_scope():
                     context = catalog.run.call_context(
                         call_id,
-                        human_approved=requirement is not None and requirement.tool_execution.human_approved,
+                        execution=requirement.tool_execution if requirement is not None else None,
                     )
-                    if authorize is not None and binding.key == ToolKey("shell", SHELL_FUNCTION):
+                    if authorize is not None and binding.key in {
+                        ToolKey("shell", SHELL_FUNCTION),
+                        ToolKey("shell", "run_worker_command"),
+                    }:
                         context = replace(context, reauthorize=_prepared_authority_checkpoint(binding, authorize))
                     result = await run_tool_call(function, arguments, context, middleware=catalog.middleware)
                     if (error := result.error) is not None:

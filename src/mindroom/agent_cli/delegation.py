@@ -41,13 +41,15 @@ def approval_calls_for_cli_pause(
     calls: list[ApprovalCall] = []
     for requirement in resolved:
         tool = requirement.tool_execution
+        toolkit = paused.toolkit_owners.get((invoking_agent, tool.tool_name))
         calls.append(
             ApprovalCall(
                 tool_call_id=tool.tool_call_id,
                 tool_name=tool.tool_name,
                 invoking_agent=invoking_agent,
-                toolkit_name=paused.toolkit_owners.get((invoking_agent, tool.tool_name)),
-                arguments_digest=approval_tool_digest(tool.tool_name, tool.tool_args, runtime_paths),
+                toolkit_name=toolkit,
+                arguments_digest=tool.approved_worker_digest
+                or approval_tool_digest(tool.tool_name, tool.tool_args, runtime_paths, toolkit_name=toolkit),
                 expires_at_ns=0,
                 decision=ApprovalDecision.APPROVED if requirement.confirmation else ApprovalDecision.DENIED,
                 reason=tool.confirmation_note,

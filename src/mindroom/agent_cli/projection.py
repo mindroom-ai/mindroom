@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from mindroom.agent_cli.json_io import canonical_json
-from mindroom.agent_cli.shell_contract import SHELL_FUNCTION
+from mindroom.agent_cli.shell_contract import is_shell_command
 from mindroom.attachments.storage import register_local_attachment
 from mindroom.llm.media import File
 from mindroom.tool_system.output_files import (
@@ -24,6 +24,7 @@ from mindroom.tool_system.tool_function import media_reference
 if TYPE_CHECKING:
     from mindroom.tool_system.output_files import ToolOutputFilePolicy
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
+    from mindroom.tool_system.tool_access import ToolKey
     from mindroom.tool_system.tool_function import ToolValue
 
 __all__ = ["project_cli_result", "project_tool_search", "register_cli_media", "schema_context_document"]
@@ -54,7 +55,7 @@ def _inline_only_result(result: object) -> object:
 def project_cli_result(
     result: object,
     policy: ToolOutputFilePolicy | None,
-    tool_name: str,
+    key: ToolKey,
     allow_output_files: bool = True,
 ) -> object:
     """Keep CLI results within the receipt budget without writing files for opted-out tools."""
@@ -68,12 +69,12 @@ def project_cli_result(
     if isinstance(result, str):
         if _encoded_size(result) > _INLINE_BUDGET:
             threshold = 0
-        if tool_name == SHELL_FUNCTION:
+        if is_shell_command(key.toolkit, key.function):
             header = _tail_header(result)
             body = result[len(header) :].encode()
             tail_preview = header + body[-8192 + len(header.encode()) :].decode(errors="ignore")
     projected = saved_output_envelope(result) or finalize_tool_output_file(
-        ToolOutputFileRequest(replace(policy, auto_save_threshold_bytes=threshold), tool_name, None),
+        ToolOutputFileRequest(replace(policy, auto_save_threshold_bytes=threshold), key.function, None),
         result,
         tail_preview=tail_preview,
     )

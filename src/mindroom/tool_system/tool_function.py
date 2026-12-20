@@ -117,11 +117,12 @@ def read_service(function: ToolFunction, arguments: Mapping[str, Any] | None, *,
     if function.offer_service:
         return read_shell_service(arguments, allow=allow)
     if (
-        (function.registered_toolkit, function.name) == ("shell", "run_unsandboxed_shell_command")
+        function.registered_toolkit == "shell"
+        and function.name in {"run_unsandboxed_shell_command", "run_worker_command"}
         and arguments is not None
         and SERVICE_ARGUMENT in arguments
     ):
-        msg = "service is not supported for run_unsandboxed_shell_command"
+        msg = f"service is not supported for {function.name}"
         raise ValueError(msg)
     return False
 

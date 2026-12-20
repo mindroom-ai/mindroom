@@ -144,9 +144,14 @@ def test_stored_select_and_effective_combination(tmp_path: Path) -> None:
     )
     assert settings.values["local_sandbox_network"] == "full"
     metadata = tools.entries["shell"]
-    assert offered_functions(metadata, settings.values)[0] == {"run_shell_command", "run_unsandboxed_shell_command"}
+    # Settings predict the configured functions before runtime worker availability is applied.
+    assert offered_functions(metadata, settings.values)[0] == {
+        "run_shell_command",
+        "run_unsandboxed_shell_command",
+        "run_worker_command",
+    }
     assert offered_functions(metadata, {**settings.values, "enable_run_shell_command": False})[0] == set()
-    assert offered_functions(metadata, {})[0] == {"run_shell_command"}
+    assert offered_functions(metadata, {})[0] == {"run_shell_command", "run_worker_command"}
 
 
 @pytest.mark.asyncio

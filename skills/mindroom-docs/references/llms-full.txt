@@ -10739,7 +10739,7 @@ Images, audio, and files are handled like ordinary response attachments.
 
 Scripts using `set -e` must handle exit code `3` explicitly.
 After exit code `4`, check the original call ID before retrying, because submitting with a fresh ID may repeat a side effect.
-`python` and `workers run` report the program’s exit status; see [inline Python](#run-inline-python) and [named workers](#run-commands-in-named-workers).
+For program exit status and CLI failures, see [inline Python](#run-inline-python) and [named workers](#run-commands-in-named-workers).
 
 ## Run inline Python
 
@@ -10749,10 +10749,17 @@ See [Code Mode](https://docs.mindroom.chat/tools/code-mode/) for invocation form
 ## Run commands in named workers
 
 `workers run` runs one command in a [named worker](https://docs.mindroom.chat/tools/execution-and-coding/#named-workers) of the current reply, so one shell script can spread work over several workers.
-It is the agent's own `run_shell_command` call with `worker` set, under the same approval rules and limits as every other CLI call, and it is available only where the agent is offered `worker`.
+It calls the agent's `run_worker_command` with the same eligibility and approval rules.
+Use `workers list-environments` to see the available software aliases and `workers run NAME --environment ALIAS -- COMMAND` to choose one.
+Repeat `--input PATH` or `--output PATH` for [explicit workspace files](https://docs.mindroom.chat/tools/execution-and-coding/#named-workers); those files travel separately from stdin, stdout, and stderr.
+
+With `--output`, the CLI reports a zero command exit only after all requested files reach the workspace; a nonzero command exit does not publish them.
+If collecting or publishing a file fails after a successful command exit, `workers run` exits with `255` and reports `Command ended, but file transfer failed:` with the reason and call ID on stderr.
+If publication fails partway through, the diagnostic lists the paths already published, and those files remain in the workspace.
+The CLI does not automatically rerun the command or retry delivery; check the workspace and reconcile any command side effects before retrying.
 
 ```bash
-mindroom-agent workers run NAME [--resource-profile small|standard|large] [--sandbox] [--mount-dir DIR] [--mount-read-only] [--timeout SECONDS] [--tail LINES] -- COMMAND [ARG...]
+mindroom-agent workers run NAME [--resource-profile small|standard|large] [--sandbox] [--mount-dir DIR] [--mount-read-only] [--environment ALIAS] [--input PATH]... [--output PATH]... [--timeout SECONDS] [--tail LINES] -- COMMAND [ARG...]
 ```
 
 The command is everything after `--`. Multiple arguments run as the exact argument list. A single argument runs as an executable unless it contains whitespace or shell syntax, in which case Bash interprets it as a command line.
@@ -10778,11 +10785,14 @@ Cancelling a command that is waiting for approval does not withdraw its approval
 | `125` | Refused before any command ran: the CLI could not send the command (it runs in a background script, or has no MindRoom authority in its environment), the submission was answered with any `4xx` (also a `408` or `429` from a proxy in front of MindRoom), or the call was a named-worker refusal (a limit, scope, or size conflict, a call outside a reply, or an agent that named workers are not offered to); the reason is on stderr |
 | `126` | The command's program is in the named worker but may not be executed (no execute bit, or a directory), or its path goes through a file; stderr says `PROGRAM: Permission denied` or `PROGRAM: Not a directory` |
 | `127` | The command's program was not found in the named worker, or a file it needs to start, such as a script's interpreter, is missing; stderr says `NAME: command not found`, `PATH: No such file or directory`, or `PROGRAM: cannot execute: required file not found` |
-| `255` | Outcome unknown after submission — do not blindly retry: failed or cancelled receipts, projection failures, worker transport failures, an output stream that broke after output had arrived, or one that stayed unreachable for a minute; the reason and call ID are on stderr |
+| `255` | Output delivery failed after the command ended, or the command's outcome may be unknown after submission (for example, a failed or cancelled receipt, projection failure, or lost output stream); the reason and call ID are on stderr |
 | `141` | The CLI's stdout was closed or its reader left; the command was cancelled |
 | `1` | The CLI's stdout failed a write for another reason, such as a full disk; the reason and call ID are on stderr, and the command was cancelled |
 | `128 + signal` | `workers run` itself was stopped by `SIGINT` (`130`), `SIGTERM` (`143`), or `SIGHUP` (`129`) after asking MindRoom to cancel the command; the notice is on stderr, with the call ID unless the command never ran or was confirmed stopped |
 | `2` | Invalid CLI arguments (reported on stderr only) |
+
+The exit code alone does not distinguish delivery or transport failures from a program that itself exits with `255`; check the stderr diagnostic and any call ID.
+A transport failure can leave it unknown whether the command ran or any files reached the workspace.
 
 Run this script from the shared workspace. It runs eight shards at once and fails if any shard fails.
 Each shard's stdout and stderr stream back in full, so the script writes one complete log per shard; CLI diagnostics are `mindroom-agent:` lines on the same stderr.
@@ -12051,7 +12061,7 @@ Changing `MINDROOM_WORKER_COMPUTER_ENABLED` replaces existing workers; worker fi
 
 ### Preview a local web app
 
-Start the server with managed `run_shell_command` and `service=True` in the default worker (omit `worker`), so it shares the Computer browser's network.
+Start the server with managed `run_shell_command` and `service=True` in the default worker, so it shares the Computer browser's network.
 Run the server in the foreground of the managed call, without `nohup` or `&`.
 Bind it to `127.0.0.1` and open its URL, for example `http://localhost:5173`, with the browser tool.
 The job handle means MindRoom accepted the job, not that the server is ready.
@@ -13237,8 +13247,8 @@ Minimal systemd setup for a MindRoom system service running as `<user>` (uid `<u
 
 ### Named workers
 
-In [off-cluster scratch mode](https://docs.mindroom.chat/deployment/kubernetes/#off-cluster-scratch-workers) or with [scratch shells beside Docker](https://docs.mindroom.chat/deployment/kubernetes/#explicit-scratch-shells-beside-a-docker-primary), an already trusted local shell keeps `run_shell_command(args="pwd")` on the primary, while `run_shell_command(worker="build", resource_profile="large", args="echo abc > mark")` starts an empty remote workspace that `run_shell_command(worker="build", args="cat mark")` can reuse in the same reply.
-The remote call cannot mount a workspace, opt out of sandboxing, or save output to a local path.
+In [off-cluster scratch mode](https://docs.mindroom.chat/deployment/kubernetes/#off-cluster-scratch-workers) or with [scratch shells beside Docker](https://docs.mindroom.chat/deployment/kubernetes/#explicit-scratch-shells-beside-a-docker-primary), an already trusted local shell keeps `run_shell_command(args="pwd")` on the primary, while `run_worker_command(worker="build", resource_profile="large", args="echo abc > mark")` starts an empty remote workspace that `run_worker_command(worker="build", args="cat mark")` can reuse in the same reply.
+The remote call cannot mount a workspace, opt out of sandboxing, or use `mindroom_output_path`; capture stdout or request explicit output files instead.
 A remote failure does not run the command locally.
 In this mode, use `service=True` only for local commands; a named scratch call can still use `background_after` to run as a work job.
 Beside Docker, named scratch requires a direct human Matrix message or a batch from the same human account, with any alias still bound to the original requester.
@@ -13246,7 +13256,7 @@ Routed handoffs and batches from multiple alias accounts may still get ordinary 
 If an edit regenerates a reply using more than one still-visible message, that reply cannot use auxiliary scratch because the edit establishes authorship for only one message.
 
 On the Kubernetes worker backend, an agent's shell commands can run in extra workers that the agent names, so one reply runs several isolated environments side by side, such as end-to-end test stacks that listen on the same ports, or the shards of a test suite or a build.
-Set [`named_workers`](https://docs.mindroom.chat/configuration/agents/#configuration-options) on the agent to the most named workers it may have at once for one requester; use `worker` and optionally `resource_profile` in `run_shell_command` to select one.
+Set [`named_workers`](https://docs.mindroom.chat/configuration/agents/#configuration-options) on the agent to the most named workers it may have at once for one requester; use `run_worker_command` with a name and optionally a `resource_profile` to select one.
 Workspace-backed primary Kubernetes also offers `sandbox`, `mount_dir`, and `mount_read_only` to control isolation and mounting; scratch calls are always sandboxed and do not accept mount options.
 When Kubernetes is the primary backend, the agent's workers must be per requester and agent: set `worker_scope: user_agent`, or make it a [private agent](https://docs.mindroom.chat/configuration/agents/#private-instances) with `private.per: user_agent`.
 When Kubernetes is the primary backend, the runtime must also enable idle-worker cleanup, as for [dedicated subagent workers](https://docs.mindroom.chat/tools/agent-orchestration/#dedicated-workers).
@@ -13264,8 +13274,8 @@ agents:
 ```
 
 ```python
-run_shell_command("bash e2e/shard.sh 0 2", worker="e2e-0", resource_profile="large", background_after=0)
-run_shell_command("bash e2e/shard.sh 1 2", worker="e2e-1", resource_profile="large", background_after=0)
+run_worker_command("e2e-0", "bash e2e/shard.sh 0 2", resource_profile="large", background_after=0)
+run_worker_command("e2e-1", "bash e2e/shard.sh 1 2", resource_profile="large", background_after=0)
 ```
 
 - `worker` is a name of 1 to 32 lowercase letters, digits, or hyphens that starts with a letter or digit.
@@ -13274,6 +13284,16 @@ run_shell_command("bash e2e/shard.sh 1 2", worker="e2e-1", resource_profile="lar
 - `resource_profile` is `small`, `standard`, or `large`, the [background script profiles](https://docs.mindroom.chat/deployment/kubernetes/#worker-settings), and sizes the worker when its name is first used; omitting it gives the worker the normal worker resources.
   A later call that asks for another size fails.
   Commands in Kubernetes workers (not Docker workers) get the `sandbox-runner` container's CPU limit in `MINDROOM_WORKER_CPUS` and derived `OMP_NUM_THREADS`, `PYTHON_CPU_COUNT`, and `PYTEST_XDIST_AUTO_NUM_WORKERS` so GNU `nproc` (BusyBox `nproc` ignores `OMP_NUM_THREADS`) and parallel tools match the worker container; `free` still reports the host node, so read `MINDROOM_WORKER_MEMORY_BYTES` or cgroup v2 `/sys/fs/cgroup/memory.max` for the container memory limit.
+- Select an operator-provided software `environment` on the first use of a name, or omit it to inherit the worker's choice (the normal image for a new worker).
+- `inputs` stages files before execution without overwriting worker files, and `outputs` brings them back on success without overwriting agent workspace files.
+  Use fresh paths for updated inputs and outputs, or use a new worker to stage inputs at the same paths.
+  An approved scheduled call can transfer files when the live tool still offers them and can authorize that exact call.
+- Use literal non-hidden paths relative to the workspace, not `workdir`, without symlinks in the path or linked files.
+  Each direction allows up to eight files, 10 MiB per file and 20 MiB total.
+- Selecting an environment or transferring explicit files requires an isolated scratch worker without mounts; use a new name if an existing worker shares the workspace.
+- If the configured image changes the worker placement while approval is pending, retry the call for a new approval.
+- If output transfer fails or the call is cancelled, check the reported files and the command's effects before trying again.
+  Cancellation can prevent output publication, but does not undo work already performed or remove files already published.
 - The result starts with `[worker: <name>]`, or `[worker: <name>, started]` on the first call to a Deployment or a start MindRoom recorded.
   Kubernetes may replace a pod or restart its container without changing the Deployment.
   The marker does not report those restarts.
@@ -19994,7 +20014,7 @@ tool_approval:
 `rules[].arguments` checks the same supplied top-level arguments that `script` rules receive (after call decoding, before tool defaults are filled in, so omitted arguments with defaults do not match).
 String matchers use case-sensitive globs, booleans, numbers, and `null` use strict equality (`true` never matches `1`, and `false` never matches `0`), a list matches if any element matches, and multiple keys combine with AND.
 Prefer fail-closed allowlisting (`auto_approve` specific safe argument values, followed by a fallback `require_approval` rule) over denylisting dangerous values under `default: auto_approve`, because omitted defaults and path or formatting variations (where `*` matches `/`) can bypass a denylist rule.
-An `auto_approve` rule that matches `run_shell_command` by `args` only covers the default working directory unless the rule also matches `workdir`.
+An `auto_approve` rule that matches `args` for the built-in `run_shell_command` or `run_worker_command` only covers the default working directory unless the rule also matches `workdir`.
 Avoid glob allowlists on shell commands or free-text arguments (for example, `command: "git status*"` also matches `git status; rm -rf ~`); use a `script` rule when you need to parse, normalize, or denylist argument values.
 
 [`config_manager`](https://docs.mindroom.chat/tools/agent-orchestration/#config_manager) calls that only read configuration, `manage_config(operation="inspect")` and `manage_agent(operation="validate")`, never ask for approval, even when a rule matches them or `default` is `require_approval`.
@@ -20967,6 +20987,17 @@ Cluster metadata can correlate activity for an opaque worker and named-worker sc
 Runner diagnostics do not persist command content in Kubernetes annotations or container logs, and scratch files go to memory-backed volumes; see [Off-cluster scratch workers](https://docs.mindroom.chat/deployment/kubernetes/#off-cluster-scratch-workers) for operator limits.
 The Kubernetes machine identity provisions workers but never authenticates runner requests; each runner has its own token and is reached over private certificate-verified HTTPS without redirects.
 The cluster operator owns admission, namespace and network isolation, and independent expiry, including resources left by a failed launch.
+
+`run_worker_command` is separately authorized from everyday `run_shell_command`; stale placement arguments never change an ordinary shell's route.
+When policy requires worker-command approval, only an exact card can authorize the call; timed grants and thread auto-approve windows cannot substitute for it.
+The fleet checks the approved image reference and isolation before admitting each approved worker command, including commands resumed from a single approval batch.
+Approval policy and previews see the effective environment alias, including on follow-up calls, not the image reference.
+Exact approvals bind the effective alias and image, so changing to another alias or rotating the configured image for the pending call requires a new approval.
+The optional operator-defined runner image is digest-pinned and runs in empty isolated scratch without workspace mounts, shared files, credentials or CLI grants.
+For explicit transfers, the primary reads only named regular files in the requester's authorized agent workspace, including its private instance, and never follows links.
+The primary rechecks live tool authority and named-worker eligibility after provisioning and before publishing output, including the live shell route and the direct-human requirement for auxiliary scratch.
+It validates the entire returned file set before creating each output atomically without replacing an existing entry.
+Transfers carry at most eight files, at most 10 MiB each and 20 MiB total per direction, on the authenticated worker connection, not through tool history or command streams.
 
 ### Config and state kept out of workers
 
@@ -22454,6 +22485,9 @@ async def run_reads_first(ctx: ToolBeforeBatchContext) -> None:
 ```
 
 ### Redacting credentials
+
+The built-in `shell.run_worker_command` appears as `run_shell_command` to [tool hooks](https://docs.mindroom.chat/hooks/#gate), so existing shell policies continue to apply.
+Check `ctx.arguments.get("worker")` when your policy needs to distinguish a named-worker call.
 
 To keep or show text from a tool call, such as a shell command or a search query, without the credentials it may carry, pass it through `redact_sensitive_text` from `mindroom.plugin_api`, which needs plugin API 1.17:
 
@@ -24768,6 +24802,10 @@ Hooks run one after another, and the first hook that calls `ctx.decline(reason)`
 The tool does not run, and the model receives the reason in the tool result.
 A gate hook that fails or times out does not block the tool call.
 
+The built-in `shell.run_worker_command` keeps the historical hook name `run_shell_command` in `tool:before_batch`, `tool:before_call`, `tool:after_call`, and `tool:result_transform` as `tool_name`, and in `tool:environment` as `function_name`.
+Use the `worker` key in `arguments` to distinguish named-worker calls from ordinary ones.
+The alias does not fire a hook twice, and execution records keep the actual function name.
+
 ```python
 from mindroom.plugin_api import hook
 
@@ -25059,6 +25097,7 @@ async def route_github_through_proxy(ctx: ToolEnvironmentContext) -> None:
 - `ctx.decline(reason)` refuses the call, for example when a credential the command needs cannot be fetched: the tool does not run, locally or in a worker, and as with a `tool:before_call` decline the model receives the reason in the tool result and `tool:after_call` hooks see `blocked`.
   When several hooks decline, the first in hook order gives the reason.
 - The hooks run once per tool call, and their changes reach only the commands that call runs, so calls in other replies never see them.
+  An environment hook can still decline an isolated or scratch command, but those workers never receive its environment changes.
   A terminal that a [`terminal_write(action="open")`](https://docs.mindroom.chat/tools/execution-and-coding/#terminal) call starts keeps that call's changes in its shell for as long as it runs, so later replies and people type with them, while a terminal a person opens from a chat client gets none.
 - Only the `shell` tool's commands and the terminals `terminal_write(action="open")` starts receive the changes, but the hooks run before every tool call, so check `ctx.function_name` or `ctx.registered_toolkit` first.
 - The [agent CLI](https://docs.mindroom.chat/tools/agent-cli/)'s variables, the egress proxy variables from the [egress broker](https://docs.mindroom.chat/deployment/egress-broker/) or a worker's own egress settings, `MINDROOM_AGENT_WORKSPACE`, and in a worker the [workspace home contract](https://docs.mindroom.chat/deployment/sandbox-proxy/#workspace-home-contract) variables such as `HOME` still apply over a hook's changes, and the `PATH` entries MindRoom adds go ahead of a `PATH` a hook sets.
@@ -27845,6 +27884,13 @@ workers:
 
 #### Worker settings
 
+`MINDROOM_KUBERNETES_WORKER_ENVIRONMENTS_JSON` is a primary-only JSON object, empty by default, mapping aliases to `{"image": "repository@sha256:…", "description": "Public software description"}`.
+With Helm, set this catalog on the primary via `env.extra`, not `workers.kubernetes.extraEnv`.
+An alias must match `[a-z][a-z0-9-]{0,31}`: a lowercase letter followed by up to 31 lowercase letters, digits, or hyphens.
+Use an image that runs the deployment's compatible MindRoom runner, pinned by digest, with the extra software already installed.
+A selected image runs only in empty isolated named workers, without the agent's workspace mounts or credentials.
+Default workers and named workers without a selected environment use the normal worker image.
+
 The runtime chart sets these environment variables from its values; set them directly when deploying the backend without Helm.
 Further options, such as extra labels, annotations, volumes, containers, and the seccomp profile, are in `cluster/k8s/runtime/values.yaml` and `src/mindroom/workers/backends/kubernetes_config.py`.
 
@@ -28013,12 +28059,15 @@ Writes to these tmpfs volumes count against the writing container's memory limit
 Size the worker's memory profile for the command and its files together.
 The pod retains its separate `ephemeral-storage` request and limit of `2Gi` by default, or the explicit `MINDROOM_KUBERNETES_WORKER_TMP_SIZE_LIMIT` if set.
 See [Named workers](https://docs.mindroom.chat/tools/execution-and-coding/#named-workers) and [Dedicated workers](https://docs.mindroom.chat/tools/agent-orchestration/#dedicated-workers) for placement at the call site.
-Scratch includes no files from the primary and its files are lost when the pod is removed.
+Scratch starts without files from the primary.
+Only `run_worker_command` can stage explicit `inputs` and bring back selected `outputs`; a dedicated subagent returns its answer, not its scratch files.
+Files left in scratch are lost when the pod is removed.
 Scratch workers expose opaque IDs and status in Kubernetes; use pod status and probes for availability and the authorized response or primary logs for detailed failures.
 The runner sends command output back to the primary, not to container logs.
 These defaults do not hide activity from privileged cluster observers, restrict what programs can transmit, or promise zero retention; they do not change what MindRoom normally stores on the primary or in Matrix.
 
-**Approve once** applies to the exact call shown, but a [timed grant](https://docs.mindroom.chat/tool-approval/#auto-approval-for-a-few-minutes) covers the operation across eligible local and remote calls, not just the placement shown on the card.
+Explicit worker commands that need approval can only be approved for the exact call shown.
+For eligible subagent calls, a [timed grant](https://docs.mindroom.chat/tool-approval/#auto-approval-for-a-few-minutes) covers the operation across eligible local and remote calls, not just the placement shown on the card.
 
 #### Explicit scratch shells beside a Docker primary
 
@@ -28030,7 +28079,7 @@ The agent needs `defaults.allow_shell_without_worker: true`, explicit `worker_to
 This lane is only for top-level interactive Matrix replies to messages directly written by one verified human Matrix account.
 A bridge alias must still resolve to the same human requester when the command is dispatched.
 Ordinary responder access does not make routed handoffs, bots, automated relays, or batches from different Matrix accounts eligible for scratch, even when the accounts share a requester.
-In an eligible reply, explicitly name a [shell worker](https://docs.mindroom.chat/tools/execution-and-coding/#named-workers) to use empty Kubernetes scratch for that reply; omitting `worker` or passing null keeps the ordinary local shell.
+In an eligible reply, use [`run_worker_command`](https://docs.mindroom.chat/tools/execution-and-coding/#named-workers) to run in empty Kubernetes scratch; ordinary `run_shell_command` stays local.
 This opt-in does not give subagents, workflows, scripts, or detached calls a scratch route, and a failed remote call never falls back to local execution or Docker.
 
 ## Backup and Restore
@@ -28493,7 +28542,8 @@ If a configuration change would move a reply awaiting approval onto or off a thr
 Run the primary with a positive `MINDROOM_WORKER_CLEANUP_INTERVAL_SECONDS` and make sure the cleanup loop is running before opting in: thread calls that need to start a worker fail while cleanup is disabled.
 As with ordinary dedicated subagent workers, idle cleanup stops and then retires thread workers without deleting the shared workspaces.
 Budget backend capacity for active threads: the named-worker quota does not limit them.
-Upgrade the primary and worker images together to a release with worker protocol 19 before enabling this option.
+Thread workers were introduced in worker protocol 19.
+Upgrade the primary and worker runners together so they use the same protocol version (20 in this release) before enabling this option.
 
 Before rolling back to a release without thread workers, stop accepting new work and stop plugins from starting workers from saved thread targets; disabling `thread_workers` alone does not stop those plugin starts.
 On the current release, finish or cancel affected paused replies and jobs, including pending approvals, because the older release can resume them on the normal worker even after the thread worker's container has drained.
@@ -31298,6 +31348,18 @@ Unset or `0` disables the probe (the default), and any other value below `60` fa
 Use this page when upgrading an existing deployment across a release that needs operator action.
 Each section names the change, what to do before or after the upgrade, and what does not carry over.
 Always back up configuration and persistent storage before replacing the running version, and never run two backend versions against the same storage at once.
+
+## Scheduled named-shell commands
+
+After upgrading to [explicit named-worker commands](https://docs.mindroom.chat/tools/execution-and-coding/#named-workers), `run_shell_command` no longer accepts `worker`, `resource_profile`, `sandbox`, `mount_dir`, or `mount_read_only`, even with values such as `{"worker": null}` or `{"sandbox": false}`.
+For an ordinary shell task that included any of those arguments, cancel it and reschedule with `run_shell_command` without the removed arguments, obtaining fresh approval if required.
+For a task that selected a named worker, cancel it and reschedule with `run_worker_command`, then have the requester approve the new task.
+The old approval cannot transfer to either replacement task, even if it allowed any arguments.
+
+## Timed approvals for plugin worker commands
+
+If an existing plugin exposes a function named `run_worker_command`, timed approval grants and offers for that function do not carry across the upgrade, even if they were scoped to an action.
+Choose one-time approval on an otherwise-current pending card, or request fresh approval.
 
 ## External call transcription
 

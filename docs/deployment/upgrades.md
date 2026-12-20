@@ -8,6 +8,18 @@ Use this page when upgrading an existing deployment across a release that needs 
 Each section names the change, what to do before or after the upgrade, and what does not carry over.
 Always back up configuration and persistent storage before replacing the running version, and never run two backend versions against the same storage at once.
 
+## Scheduled named-shell commands
+
+After upgrading to [explicit named-worker commands](../tools/execution-and-coding.md#named-workers), `run_shell_command` no longer accepts `worker`, `resource_profile`, `sandbox`, `mount_dir`, or `mount_read_only`, even with values such as `{"worker": null}` or `{"sandbox": false}`.
+For an ordinary shell task that included any of those arguments, cancel it and reschedule with `run_shell_command` without the removed arguments, obtaining fresh approval if required.
+For a task that selected a named worker, cancel it and reschedule with `run_worker_command`, then have the requester approve the new task.
+The old approval cannot transfer to either replacement task, even if it allowed any arguments.
+
+## Timed approvals for plugin worker commands
+
+If an existing plugin exposes a function named `run_worker_command`, timed approval grants and offers for that function do not carry across the upgrade, even if they were scoped to an action.
+Choose one-time approval on an otherwise-current pending card, or request fresh approval.
+
 ## External call transcription
 
 Mixed Core versions within one deployment are unsupported: the old Core can interpret an external start as a native join.

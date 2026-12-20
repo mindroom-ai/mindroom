@@ -81,7 +81,7 @@ class InlineApprovals:
         name, toolkit = execution.tool_name, call.function.registered_toolkit
         timeout = self.timeout if self.timeout is not None else self.config.tool_approval.timeout_days * 86400
         required = False
-        arguments = approval_arguments(name, execution.tool_args, self.paths)
+        arguments = approval_arguments(name, execution.tool_args, self.paths, toolkit_name=toolkit)
         try:
             if approval_policy_names(self.config, self.tools, toolkit, name):
                 required, rule_timeout = await evaluate_tool_approval(

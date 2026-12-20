@@ -106,6 +106,9 @@ class ToolCallContext:
     tool_output_reader: ToolOutputReader | None = None
     # A person's grant to execute this call (including a matching timed grant), not approval by policy alone.
     human_approved: bool = False
+    # An exact worker approval binds the placement it showed, even if the name was still free.
+    approved_worker_digest: str | None = None
+    worker_approval_options: Mapping[str, object] | None = None
     # A prepared dispatch can recheck its exact call on the owning loop after a blocking worker start.
     reauthorize: Callable[[], None] | None = field(default=None, repr=False, compare=False)
 
