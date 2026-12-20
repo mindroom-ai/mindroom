@@ -9,7 +9,7 @@ import nio
 
 from mindroom.logging_config import get_logger
 from mindroom.matrix.event_types import MINDROOM_SERVER_EVENT_TYPE
-from mindroom.matrix.http_protocol import HTTP_PROTOCOL_VERSION
+from mindroom.matrix.http_protocol import HTTP_PROTOCOL_VERSION, matrix_http_enabled
 from mindroom.matrix.state_failures import StateFailure, state_failure
 from mindroom.matrix_openid import openid_audience
 from mindroom.worker_computer.provider import worker_computer_provider
@@ -48,7 +48,12 @@ def server_state_content(
             "api_origin": origin,
             "computer": worker_computer_provider(entity_name, config, runtime_paths) is not None,
         }
-    if api_enabled and matrix_http_device_id and len(matrix_http_device_id) <= 255:
+    if (
+        api_enabled
+        and matrix_http_device_id
+        and len(matrix_http_device_id) <= 255
+        and matrix_http_enabled(runtime_paths)
+    ):
         content["matrix_http"] = {"v": HTTP_PROTOCOL_VERSION, "device_id": matrix_http_device_id}
     entity = config.agents.get(entity_name) or config.teams.get(entity_name)
     role = entity.role.strip() if entity is not None else ""

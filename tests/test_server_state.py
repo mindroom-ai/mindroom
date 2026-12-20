@@ -385,6 +385,14 @@ def test_p1_server_state_advertises_matrix_http_independently_of_origin(
     }
 
 
+@pytest.mark.parametrize(("value", "advertised"), [("false", False), ("0", False), ("true", True)])
+def test_server_state_omits_matrix_http_when_disabled(tmp_path: Path, value: str, advertised: bool) -> None:
+    """Turning Matrix HTTP off removes the hint Chat uses to pick the Matrix carrier."""
+    paths = _paths(tmp_path, MINDROOM_MATRIX_HTTP_ENABLED=value)
+    content = server_state_content("helper", CONFIG, paths, api_enabled=True, matrix_http_device_id="DEV1234567")
+    assert ("matrix_http" in content) is advertised
+
+
 @pytest.mark.parametrize(
     ("olm", "device", "advertised"),
     [(None, "DEV1234567", False), (object(), "", False), (object(), "DEV1234567", True)],
