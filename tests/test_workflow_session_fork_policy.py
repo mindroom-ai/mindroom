@@ -15,7 +15,6 @@ from mindroom.delegation.state import child_execution_identity
 from mindroom.delegation.storage import open_child_storage
 from mindroom.delegation.targets import resolve_follow_up_target
 from mindroom.mcp.config import MCPServerConfig
-from mindroom.workflow_runs.store import WorkflowRunStoreError
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.fakes.summary_model import summary_model
 from tests.support.turn_mocks import install_model_providers
@@ -115,7 +114,7 @@ async def test_ordinary_immediate_switch_can_use_a_newly_allowed_configured_mode
     await stack.result("@0", "session", {"name": "parent", "model": "default"})
     assert await stack.result("@1", "turn", ask("@0", 1, "Investigate")) == "switched answer"
     assert alternate.requests
-    with pytest.raises(WorkflowRunStoreError, match="exact session history is unavailable"):
+    with pytest.raises(NodeFailed, match="exact session history is unavailable"):
         await stack.result("@2", "session", fork("@0", 1, "branch"))
 
 
@@ -172,10 +171,10 @@ async def test_mixed_policy_source_correction_cannot_be_forked(stack: WorkflowSt
     await stack.result("@0", "session", {"name": "parent"})
     assert await stack.result("@1", "turn", ask("@0", 1, "Investigate") | {"schema": {"type": "boolean"}}) is True
     if changed:
-        with pytest.raises(WorkflowRunStoreError, match="Cannot fork"):
+        with pytest.raises(NodeFailed, match="Cannot fork"):
             await stack.result("@2", "session", fork("@0", 1, "branch"))
         live = config
-        with pytest.raises(WorkflowRunStoreError, match="Cannot fork"):
+        with pytest.raises(NodeFailed, match="Cannot fork"):
             await stack.result("@2", "session", fork("@0", 1, "branch"))
         assert len(model.requests) == 2
     else:
@@ -346,7 +345,7 @@ async def test_fork_compaction_uses_only_pinned_destinations(
         assert local.summary is not None
         assert await stack.result("@4", "turn", ask("@2", 2, "Follow up")) == "Continued after compaction"
         assert any("Condensed finding" in message.get_content_string() for message in model.requests[-1].messages)
-        with pytest.raises(WorkflowRunStoreError, match="exact session history is unavailable"):
+        with pytest.raises(NodeFailed, match="exact session history is unavailable"):
             await stack.result("@5", "session", fork("@2", 2, "nested"))
     elif changed == "mid-turn":
         # A failed fold can still leave a viable request on the turn's already-bound chat route.

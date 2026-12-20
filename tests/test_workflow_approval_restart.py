@@ -34,7 +34,6 @@ from mindroom.script_runs.broker import ScriptRuntimeUnavailableError
 from mindroom.tool_jobs.instances import get_background_runtime
 from mindroom.workflow_runs import engine as engine_module
 from mindroom.workflow_runs.models import WorkflowNodeState, WorkflowRunState
-from mindroom.workflow_runs.store import WorkflowRunStoreError
 from tests.fakes.scripted_model import Await, answer, calls, tool_call, usage
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.tool_job_helpers import (
@@ -449,7 +448,7 @@ async def test_ordinary_approval_resume_cannot_attest_to_mixed_fork_history(
     assert durable_checked == changed
     branch = fork("@0", 1, "branch")
     if changed:
-        with pytest.raises(WorkflowRunStoreError, match="exact session history is unavailable"):
+        with pytest.raises(NodeFailed, match="exact session history is unavailable"):
             await gated.result("@2", "session", branch)
     else:
         await gated.result("@2", "session", branch)

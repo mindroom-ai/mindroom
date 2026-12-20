@@ -174,20 +174,23 @@ async def test_fork_rejects_busy_unknown_stale_and_untrusted_source(stack: Workf
     pending = await stack.submit("@1", "turn", ask("@0", 1, "run"))
     try:
         await asyncio.wait_for(entered.wait(), SETTLE_TIMEOUT_SECONDS)
-        with pytest.raises(WorkflowRunStoreError, match="already in a turn"):
+        with pytest.raises(NodeFailed, match="already in a turn"):
             await stack.result("@2", "session", fork("@0", 1, "busy"))
     finally:
         release.set()
     assert (await stack.settled(pending)).result == "complete"
-    for args, diagnostic in (
-        (fork("@99", 0, "missing"), "unknown or stale"),
-        (fork("@0", 0, "stale"), "stale session turn boundary"),
-        (fork("@0", 2, "unsettled"), "settled turn history"),
-        (fork("@0", 1, "root"), "different name"),
-        (fork("@0", 1, "forged") | {"session_id": "foreign", "tools": ["shell"]}, "settled turn number"),
+    for index, (args, diagnostic) in enumerate(
+        (
+            (fork("@99", 0, "missing"), "unknown or stale"),
+            (fork("@0", 0, "stale"), "stale session turn boundary"),
+            (fork("@0", 2, "unsettled"), "settled turn history"),
+            (fork("@0", 1, "root"), "different name"),
+            (fork("@0", 1, "forged") | {"session_id": "foreign", "tools": ["shell"]}, "settled turn number"),
+        ),
+        start=3,
     ):
-        with pytest.raises(WorkflowRunStoreError, match=diagnostic):
-            await stack.result("@2", "session", args)
+        with pytest.raises(NodeFailed, match=diagnostic):
+            await stack.result(f"@{index}", "session", args)
 
 
 @pytest.mark.asyncio
@@ -203,7 +206,7 @@ async def test_removed_history_cannot_be_seeded_after_registration(stack: Workfl
         assert delete_runs_in_transaction(conn, storage.names, [child.run_id], session_id=child.session_id) == {
             child.run_id,
         }
-    with pytest.raises(WorkflowRunStoreError, match="exact session history is unavailable"):
+    with pytest.raises(NodeFailed, match="exact session history is unavailable"):
         await stack.result("@3", "session", fork("@0", 1, "other"))
     with pytest.raises(NodeFailed, match="exact session history is unavailable"):
         await stack.result("@4", "turn", ask("@2", 1, "what was it?"))
@@ -329,7 +332,7 @@ async def test_named_fork_can_move_earlier_on_edited_resume(stack: WorkflowStack
     await stack.resume(stack.run_id, source="def main(args): return 2")
     assert (await stack.submit("@0", "session", {"name": "root"})).cached
     assert (await stack.submit("@1", "session", fork("@0", 0, "branch"))).state == "completed"
-    with pytest.raises(WorkflowRunStoreError, match="needs its own peer name"):
+    with pytest.raises(NodeFailed, match="needs its own peer name"):
         await stack.result("@3", "session", fork("@0", 0, "branch"))
 
 
@@ -365,9 +368,13 @@ async def test_replayed_fork_rechecks_peer_name_on_adoption(stack: WorkflowStack
     await stack.submit("@1", "group", group, members)
     await stack.result("/1:p1@0", "session", {"name": "branch"})
     saved = _node(stack, "/1:p0@0")
-    with pytest.raises(WorkflowRunStoreError, match="needs its own peer name"):
+    with pytest.raises(WorkflowRunStoreError if recorded else NodeFailed, match="needs its own peer name"):
         await stack.result("/1:p0@0", "session", branch)
-    assert _node(stack, "/1:p0@0") == saved
+    refused = _node(stack, "/1:p0@0")
+    if recorded:
+        assert refused == saved
+    else:
+        assert (refused.name, refused.handle, refused.generation) == (None, None, saved.generation + 1)
 
 
 @pytest.mark.asyncio
@@ -438,7 +445,7 @@ async def test_nested_fork_rejects_pruning_in_the_branch_copy(stack: WorkflowSta
     assert inherited.content == sentinel
     assert update_pruned_tool_outputs(storage, session=session, add_ids=[inherited.id])
 
-    with pytest.raises(WorkflowRunStoreError, match="exact session history is unavailable"):
+    with pytest.raises(NodeFailed, match="exact session history is unavailable"):
         await stack.result("@5", "session", fork("@2", 1, "registered-after-prune"))
     with pytest.raises(NodeFailed, match="exact session history is unavailable"):
         await stack.result("@6", "turn", ask("@4", 1, "extend nested branch"))
@@ -580,7 +587,7 @@ async def test_failed_turn_retry_only_reuses_a_fork_child_for_the_same_work(stac
         if retry in {"ordinary", "unchanged"}:
             assert same_child
             assert "stale fact" in tools
-            with pytest.raises(WorkflowRunStoreError, match="exact session history is unavailable"):
+            with pytest.raises(NodeFailed, match="exact session history is unavailable"):
                 await stack.result("@5", "session", fork(session, 2, "nested"))
             return
 
@@ -726,7 +733,7 @@ async def test_rebuilt_fork_uses_the_owned_prefix_after_replaying_an_earlier_ask
     nest = fork("@2", 1, "nested")
     second_ask = ask("@2", 2, "New second question")
     if disruption == "pruned-owned-seed":
-        with pytest.raises(WorkflowRunStoreError, match="exact session history is unavailable"):
+        with pytest.raises(NodeFailed, match="exact session history is unavailable"):
             await stack.result("@5", "session", nest)
         with pytest.raises(NodeFailed, match="exact session history is unavailable"):
             await stack.result("@4", "turn", second_ask)
@@ -758,10 +765,10 @@ async def test_fork_lineage_changes_for_new_parent_generation_but_not_later_turn
     await stack.result("@4", "turn", ask("@2", 1, "branch question"))
     await stack.finish_attempt("round one")
     await stack.resume(stack.run_id, source="def main(args): return 2")
-    with pytest.raises(WorkflowRunStoreError, match="unknown or stale session"):
+    with pytest.raises(NodeFailed, match="unknown or stale session"):
         await stack.result("@6", "session", fork("@0", 0, "not a current source"))
     with pytest.raises(WorkflowRunStoreError, match="registered in the current workflow attempt"):
-        await stack.result("@6", "turn", ask("@2", 1, "not a current branch"))
+        await stack.result("@7", "turn", ask("@2", 1, "not a current branch"))
     stack.child_script(answer("new later"))
     assert await register_and_ask_parent("changed later question")
     assert _node(stack, "@2").generation == 1

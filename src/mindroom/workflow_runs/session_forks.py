@@ -23,7 +23,7 @@ from mindroom.llm.message_meta import UNSET
 from mindroom.llm.messages import media_items
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.llm.usage import MessageMetrics
-from mindroom.native_compaction import native_history_is_copyable
+from mindroom.native_compaction import AFTER_CHECKPOINT_KEY, native_history_is_copyable
 from mindroom.session_storage.checkpoint import checkpoint_read_errors
 from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.session_storage.types import ConversationSession
@@ -95,7 +95,15 @@ def fork_seed(node: WorkflowNode) -> _ForkSeed | None:
 
 
 def _message_digest(run: RunRecord) -> str:
-    return result_digest([message.to_dict() for message in run.messages])
+    messages = [message.to_dict() for message in run.messages]
+    for message in messages:
+        if AFTER_CHECKPOINT_KEY in (data := message.get("provider_data") or {}):
+            # The store may stamp this checkpoint after settlement without changing the answer.
+            if rest := {key: value for key, value in data.items() if key != AFTER_CHECKPOINT_KEY}:
+                message["provider_data"] = rest
+            else:
+                del message["provider_data"]
+    return result_digest(messages)
 
 
 def _paired_calls(run: RunRecord) -> bool:
@@ -323,6 +331,8 @@ async def verify_fork_history(
     """Verify and return pinned rows without copying them."""
     try:
         return await asyncio.to_thread(_read_fork_history, child, config, paths, cut["history"], local=local)
+    except SessionForkError:
+        raise  # Preserve the distinction from a storage failure (also caught as ValueError below).
     except checkpoint_read_errors() as exc:
         raise SessionForkError(_HISTORY_UNAVAILABLE) from exc
 

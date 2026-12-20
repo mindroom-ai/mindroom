@@ -194,10 +194,14 @@ class _TurnContext:
 
 @dataclass(frozen=True, slots=True)
 class _ForkContext:
-    parent: WorkflowNode
+    parent: WorkflowNode | str  # A refusal before the parent and cut could be resolved.
     earlier: list[WorkflowNode]
     newer: bool
     digest: str
+
+
+class _ForkAdmissionError(WorkflowRunStoreError):
+    """An expected pre-dispatch fork refusal, not a transient runtime failure."""
 
 
 async def _lineage_context(
@@ -209,7 +213,10 @@ async def _lineage_context(
     if request.kind == "turn":
         return await run_blocking_until_complete(_turn_context, engine, run, request.key, request.args)
     if request.kind == "session" and "fork" in request.args:
-        return await run_blocking_until_complete(_fork_context, engine, run, request.key, request.args)
+        try:
+            return await run_blocking_until_complete(_fork_context, engine, run, request.key, request.args)
+        except _ForkAdmissionError as exc:
+            return _ForkContext(str(exc), [], False, node_digest(request.kind, request.args))
     return None
 
 
@@ -636,7 +643,7 @@ def _unverified_recovery(prefix: Prefix, saved: WorkflowNode) -> Never:
     _recovery_mismatch(prefix, f"Cannot verify recovered call n{saved.seq}.")
 
 
-async def _admit_live(
+async def _admit_live(  # noqa: C901 - one protected replay and dispatch boundary
     engine: WorkflowEngine,
     run: WorkflowRun,
     attempt: ScriptRunRecord,
@@ -656,7 +663,11 @@ async def _admit_live(
         amendments.write_fence(engine, run)
         if action == "current":
             return receipt(await asked(engine, run, saved, run.epoch))
-        return await _reuse_saved(engine, run, saved, request, members, action)
+        try:
+            return await _reuse_saved(engine, run, saved, request, members, action)
+        except _ForkAdmissionError:
+            if action != "hit":
+                raise  # A protected successful registration cannot be turned into a refusal.
     if protected is not None:
         # A matching reconciliation can retire this obligation, but cannot skip any other one.
         _check_recovery_boundary(prefix, request.key)
@@ -684,6 +695,7 @@ async def _admit_live(
     if (
         previous is not None
         and request.meta.get("cached") is not False
+        and action == "run"
         and not (lineage and any(not turn.cached for turn in lineage.earlier))
         and run.source_digest == run.previous_source_digest
     ):
@@ -784,8 +796,12 @@ async def _prove_fork_replay(
         msg = "This workflow call already registered a different session."
         raise WorkflowRunStoreError(msg)
     if action == "recorded":
+        if saved.state is WorkflowNodeState.FAILED:
+            if saved.wire_digest != wire:
+                _unverified_recovery(prefix, saved)
+            return  # A refusal proves only the exact request, not that it registered a lineage.
         fork = await _lineage_context(engine, run, request)
-        if not isinstance(fork, _ForkContext) or fork.digest != saved.digest:
+        if not isinstance(fork, _ForkContext) or isinstance(fork.parent, str) or fork.digest != saved.digest:
             _unverified_recovery(prefix, saved)
 
 
@@ -813,7 +829,12 @@ async def _reuse_saved(  # noqa: C901, PLR0912 - shared adoption and reattachmen
     action: Action,
 ) -> NodeReceipt:
     """Adopt a saved outcome or live call for this attempt."""
-    if saved.attempt != run.attempt and saved.kind == "session" and "fork" in saved.request:
+    if (
+        saved.attempt != run.attempt
+        and saved.kind == "session"
+        and saved.state is WorkflowNodeState.COMPLETED
+        and "fork" in saved.request
+    ):
         await _check_fork_name(engine, run, saved)
     if action == "recorded":
         if saved.attempt != run.attempt:
@@ -1163,19 +1184,26 @@ async def _check_fork_name(engine: WorkflowEngine, run: WorkflowRun, node: Workf
         for peer in peers
     ):
         msg = "A session fork needs its own peer name."
-        raise WorkflowRunStoreError(msg)
+        raise _ForkAdmissionError(msg)
 
 
 async def _save_fork(engine: WorkflowEngine, run: WorkflowRun, node: WorkflowNode, fork: _ForkContext) -> NodeReceipt:
-    if fork.newer:
-        msg = "Cannot fork a stale session turn boundary."
-        raise WorkflowRunStoreError(msg)
-    await _check_fork_name(engine, run, node)
-    try:
-        registered = await register_fork(engine, run, node, fork.parent, fork.earlier)
-    except (AgentNodeError, SessionForkError) as exc:
-        raise WorkflowRunStoreError(str(exc)) from exc
-    return await _save_immediate(engine, run, registered)
+    if isinstance(fork.parent, str):
+        message = fork.parent
+    elif fork.newer:
+        message = "Cannot fork a stale session turn boundary."
+    else:
+        try:
+            await _check_fork_name(engine, run, node)
+            registered = await register_fork(engine, run, node, fork.parent, fork.earlier)
+        except (_ForkAdmissionError, AgentNodeError, SessionForkError) as exc:
+            if isinstance(exc, SessionForkError) and exc.__cause__ is not None:
+                raise WorkflowRunStoreError(str(exc)) from exc  # A storage read fault is not a replayable refusal.
+            message = str(exc)
+        else:
+            return await _save_immediate(engine, run, registered)
+    refused = replace(node, name=None, state=WorkflowNodeState.FAILED, error={"kind": "refused", "message": message})
+    return await _save_immediate(engine, run, refused)
 
 
 def _validate_wait(kind: str, args: dict[str, object], *, started_at: str) -> datetime | None:
@@ -1333,7 +1361,7 @@ def _fork_context(engine: WorkflowEngine, run: WorkflowRun, key: str, args: dict
         or name.strip() in ("", "*", "script")
     ):
         msg = "A session fork needs a source session key, a settled turn number and a distinct name."
-        raise WorkflowRunStoreError(msg)
+        raise _ForkAdmissionError(msg)
     parent = engine.store.get_node(run.run_id, parent_key)
     if (
         parent is None
@@ -1343,20 +1371,20 @@ def _fork_context(engine: WorkflowEngine, run: WorkflowRun, key: str, args: dict
         or parent.stale
     ):
         msg = "Cannot fork an unknown or stale session."
-        raise WorkflowRunStoreError(msg)
+        raise _ForkAdmissionError(msg)
     if name.strip() == (parent.name or "").strip():
         msg = "A session fork must have a different name from its parent."
-        raise WorkflowRunStoreError(msg)
+        raise _ForkAdmissionError(msg)
     turns = [t for t in engine.store.session_turns(run.run_id, parent_key) if t.attempt == run.attempt and not t.stale]
     if any(t.state in LIVE_NODE_STATES for t in turns):
-        raise WorkflowRunStoreError(_SESSION_BUSY.format(name=parent.name or parent_key))
+        raise _ForkAdmissionError(_SESSION_BUSY.format(name=parent.name or parent_key))
     earlier = sorted((t for t in turns if _turn_number(t) <= boundary), key=_turn_number)
     if len(earlier) != boundary or any(
         _turn_number(turn) != number or turn.state is not WorkflowNodeState.COMPLETED
         for number, turn in enumerate(earlier, 1)
     ):
         msg = "Cannot fork a session without a consecutive, settled turn history."
-        raise WorkflowRunStoreError(msg)
+        raise _ForkAdmissionError(msg)
     lineage = [(parent.key, parent.digest, parent.generation), *((t.key, t.digest, t.generation) for t in earlier)]
     digest = result_digest({"kind": "session", "args": args, "lineage": lineage})
     return _ForkContext(parent, earlier, len(turns) > len(earlier), digest)
