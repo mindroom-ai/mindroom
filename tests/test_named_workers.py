@@ -77,8 +77,8 @@ from mindroom.workers.named import (
     NamedWorkerCall,
     NamedWorkerError,
     ensure_named_worker,
+    named_shell_refusal,
     named_worker_call,
-    named_workers_refusal,
     sandbox_mount_relative_path,
 )
 from mindroom.workers.placements import DedicatedWorkerPlacement, dedicated_worker_placement
@@ -965,7 +965,7 @@ def test_named_workers_need_the_agent_setting_the_kubernetes_backend_and_cleanup
     )
 
     def refusal() -> str | None:
-        return named_workers_refusal(agent_name, config, runtime_paths)
+        return named_shell_refusal(agent_name, config, runtime_paths, routed=True)
 
     if cleanup_runs:
         with idle_worker_cleanup_owner():
@@ -1602,7 +1602,8 @@ async def test_cli_catalog_explains_why_named_workers_are_not_offered(
         await owner.close()
 
     assert receipt["status"] == "failed"
-    assert receipt["outcome"] == named_workers_refusal("code", config, runtime_paths)
+    reason = "Named workers are off" if named_workers == 0 else "per requester and agent"
+    assert reason in str(receipt["outcome"])
     assert receipt["error_kind"] == "named_worker_refusal"
     assert not posts
 

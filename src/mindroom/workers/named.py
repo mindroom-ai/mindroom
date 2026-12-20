@@ -93,7 +93,6 @@ __all__ = [
     "named_worker_approval_lock",
     "named_worker_call",
     "named_worker_owner",
-    "named_workers_refusal",
     "parse_named_worker_sandbox",
     "require_worker_command_approval",
     "resolve_locked_worker_options",
@@ -476,7 +475,7 @@ def auxiliary_scratch_reply(agent_name: str | None) -> ToolRuntimeContext | None
     return None
 
 
-def named_workers_refusal(
+def _named_workers_refusal(
     agent_name: str | None,
     config: Config | None,
     runtime_paths: RuntimePaths,
@@ -531,7 +530,7 @@ def named_shell_refusal(
             return "Auxiliary scratch requires a local shell in an interactive reply."
     elif not routed and not scratch_workers_enabled(runtime_paths):
         return "Named workers require a worker-routed shell."
-    return named_workers_refusal(agent_name, config, runtime_paths, auxiliary_scratch=auxiliary_scratch)
+    return _named_workers_refusal(agent_name, config, runtime_paths, auxiliary_scratch=auxiliary_scratch)
 
 
 def parse_named_worker_sandbox(
@@ -615,7 +614,7 @@ def resolve_named_worker_scope(
     runtime_paths: RuntimePaths,
 ) -> tuple[str, frozenset[str] | None]:
     """Verify named-worker eligibility and return ``(owner_scope_worker_key, private_agent_names)``."""
-    if (refusal := named_workers_refusal(agent_name, config, runtime_paths)) is not None:
+    if (refusal := _named_workers_refusal(agent_name, config, runtime_paths)) is not None:
         raise NamedWorkerError(refusal)
     assert config is not None
     assert agent_name is not None
@@ -723,7 +722,7 @@ def named_worker_call(
             else "sandbox, mount_dir, and mount_read_only configure a named worker; set worker too."
         )
         raise NamedWorkerError(msg)
-    refusal = named_workers_refusal(agent_name, config, runtime_paths, auxiliary_scratch=auxiliary_scratch)
+    refusal = _named_workers_refusal(agent_name, config, runtime_paths, auxiliary_scratch=auxiliary_scratch)
     if refusal is not None:
         raise NamedWorkerError(refusal)
     validated_name, validated_profile = validate_named_worker_options(name, resource_profile)
