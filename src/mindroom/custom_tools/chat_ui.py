@@ -98,7 +98,10 @@ _CHAT_UI_INSTRUCTIONS = (
     "chat_ui only affects MindRoom Chat (never the user's computer/browser). Side panels share one slot."
 )
 
-
+_CANVAS_EXAMPLES_HINT = (
+    "When explaining something users could better understand by experimenting, "
+    "embed interactive examples directly alongside the explanation using `show_canvas`."
+)
 # Added only when the agent has both show_canvas and open_panel.
 _REAL_WEBSITE_HINT = (
     "To show a real website, open it in your worker browser (first call shows the Computer panel); a canvas cannot."
@@ -234,6 +237,8 @@ class ChatUITools(Toolkit):
         """Return cross-function Chat UI rules and enabled dynamic hints for ``function_names``."""
         enabled = set(function_names)
         lines: list[str] = []
+        if "show_canvas" in enabled:
+            lines.append(_CANVAS_EXAMPLES_HINT)
         if {"show_canvas", "open_panel"} <= enabled:
             lines.append(_REAL_WEBSITE_HINT)
         # Remote assets include the library source, and the libraries hint says no other source works.
