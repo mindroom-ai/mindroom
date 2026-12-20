@@ -906,6 +906,8 @@ def _amendment_ack(amendment: Amendment) -> dict[str, str]:
             "Amendment not applied yet. The owning agent is notified automatically when it settles if it still has "
             "access. If you need a reviewer skip, request it now; don't wait for this amendment to apply."
         )
+    elif amendment.status == "rejected" and amendment.detail is not None:
+        receipt["detail"] = amendment.detail
     return receipt
 
 

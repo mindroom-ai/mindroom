@@ -1119,7 +1119,15 @@ def main(args):
             '    return "original"',
             '    try:\n        _gateway().source("sub", key="@1")\n    except Exception:\n        pass\n    raise RuntimeError("after prefetch")',
         )
-        await _amend(parity_stack, run.run_id, source=candidate, reason="Review")
+        proposal = {
+            "action": "amend",
+            "run_id": run.run_id,
+            "source": candidate,
+            "reason": "Review",
+            "call_id": "prefetch-edit",
+        }
+        queued = json.loads(await parity_stack.call("workflow_write", **proposal))
+        assert queued["status"] == "queued"
     finally:
         release.set()
     done = await parity_stack.engine.wait(run.run_id)
@@ -1129,6 +1137,12 @@ def main(args):
         "rejected",
         "Candidate changed or could not read an original saved workflow.",
     )
+    assert json.loads(await parity_stack.call("workflow_write", **proposal)) == {
+        "run_id": run.run_id,
+        "id": queued["id"],
+        "status": "rejected",
+        "detail": decision.detail,
+    }
     assert parity_stack.store.get_source(run.run_id, 1, "sub") is None
     assert parity_stack.store.get_node(run.run_id, "@1") is None
 
