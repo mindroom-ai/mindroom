@@ -468,6 +468,7 @@ async def evaluate_tool_approval(
     default_timeout_seconds: float | None = None,
     requester_id: str | None = None,
     toolkit_name: str | None = None,
+    arguments_projected: bool = False,
 ) -> tuple[bool, float]:
     """Return the approval decision for one tool call, and how long its card stays open.
 
@@ -480,7 +481,8 @@ async def evaluate_tool_approval(
     default_timeout = (
         config.tool_approval.timeout_days * 86400 if default_timeout_seconds is None else default_timeout_seconds
     )
-    arguments = approval_arguments(tool_name, arguments, runtime_paths)
+    if not arguments_projected:
+        arguments = approval_arguments(tool_name, arguments, runtime_paths)
     requires_approval, timeout_seconds = await _evaluate_rules(
         config,
         runtime_paths,

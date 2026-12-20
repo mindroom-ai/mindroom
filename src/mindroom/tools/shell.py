@@ -794,8 +794,8 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                 args: Shell command string or argv list.
                 resource_profile: Compute size, selected on first use.
                 environment: Installed software, selected on first use; requires empty isolated scratch.
-                inputs: Workspace-relative files to stage in empty isolated scratch before execution.
-                outputs: Workspace-relative files to bring back on success without replacing any local files.
+                inputs: Workspace-relative files to stage without overwriting worker files; use fresh paths or a new worker.
+                outputs: Workspace-relative files to bring back on success without overwriting local files; use fresh paths.
                 sandbox: Isolate from the workspace and credentials.
                 mount_dir: Optional workspace subdirectory to mount in the sandbox.
                 mount_read_only: Mount that subdirectory read-only.

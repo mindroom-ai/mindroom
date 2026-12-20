@@ -1055,6 +1055,7 @@ def _prepare_command_files(
     *,
     allow_write: bool,
     authorize: Callable[[], None],
+    cancellation: WorkerCallCancellation | None,
 ) -> tuple[WorkerFileRequest, Callable[[WorkerFileBatch], None]]:
     context = get_tool_runtime_context()
     if context is None or (files.outputs and (not allow_write or context.turn_restrictions.denies_all)):
@@ -1094,6 +1095,8 @@ def _prepare_command_files(
                 msg = "The authorized workspace changed while the command ran."
                 raise ValueError(msg)
             require_new_files(workspace, files.outputs)
+            if cancellation is not None and cancellation.cancelled:
+                raise asyncio.CancelledError
             publish_workspace_files(workspace, {path: data[path] for path in files.outputs})
 
     return WorkerFileRequest(inputs=batch, outputs=files.outputs), deliver
@@ -1122,7 +1125,12 @@ def _call_proxy_sync(  # noqa: C901, PLR0912, PLR0915 - one worker lease owns ex
         proxy_config = replace(proxy_config, proxy_url=None, proxy_token=None)
     authorize_named_shell = functools.partial(_check_live_named_shell, stand_ins, auxiliary_scratch=auxiliary_scratch)
     transfer, deliver = (
-        _prepare_command_files(files, allow_write=stand_ins.allow_worker_file_output, authorize=authorize_named_shell)
+        _prepare_command_files(
+            files,
+            allow_write=stand_ins.allow_worker_file_output,
+            authorize=authorize_named_shell,
+            cancellation=cancellation,
+        )
         if files is not None
         else (None, None)
     )

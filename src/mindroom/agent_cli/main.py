@@ -175,8 +175,16 @@ def _add_workers_run(groups: argparse._SubParsersAction[argparse.ArgumentParser]
     run = workers.add_parser("run", usage="mindroom-agent workers run NAME [options] -- COMMAND [ARG ...]")
     workers.add_parser("list-environments", help="List the named worker software available to this reply")
     run.add_argument("--environment", help="Operator-defined software alias")
-    run.add_argument("--input", action="append", help="Workspace-relative file to stage (repeatable)")
-    run.add_argument("--output", action="append", help="Workspace-relative file to return on success (repeatable)")
+    run.add_argument(
+        "--input",
+        action="append",
+        help="Stage a workspace-relative file at a fresh worker path (repeatable)",
+    )
+    run.add_argument(
+        "--output",
+        action="append",
+        help="Return a workspace-relative file to a fresh local path (repeatable)",
+    )
     run.add_argument("name", help="the worker's name: 1 to 32 lowercase letters, digits, or hyphens")
     run.add_argument(
         "--resource-profile",

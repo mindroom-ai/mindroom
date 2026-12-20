@@ -6,6 +6,7 @@ import asyncio
 import json
 import threading
 import time
+from contextlib import nullcontext
 from contextvars import copy_context
 from dataclasses import replace
 from pathlib import Path
@@ -22,6 +23,8 @@ from mindroom.agent_cli.minimal_agent import minimal_turn
 from mindroom.agent_cli.minimal_mode_preflight import minimal_mode_problems
 from mindroom.agent_loop.model_loop import LoopHooks
 from mindroom.approval import manager as approval_manager
+from mindroom.approval import response as approval_response
+from mindroom.approval.tool_approval import evaluate_tool_approval
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.approval import ToolApprovalConfig
@@ -49,7 +52,7 @@ from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_function import ToolGate, ToolOutcome
 from mindroom.tool_system.toolkits import adapt_toolkit, toolkit_function
-from mindroom.tool_system.worker_proxy_client import execute_worker_proxy_request
+from mindroom.tool_system.worker_proxy_client import WorkerCallCancellation, execute_worker_proxy_request
 from mindroom.tool_system.worker_routing import (
     ToolExecutionIdentity,
     named_worker_key,
@@ -1069,7 +1072,7 @@ def _route_through(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("competing", ["same", "sandbox", "image"])
+@pytest.mark.parametrize("competing", ["same", "sandbox", "image", "same-image"])
 async def test_worker_job_approval_cannot_inherit_a_different_placement(
     runtime_paths: RuntimePaths,
     backend: _FakeBackend,
@@ -1077,16 +1080,18 @@ async def test_worker_job_approval_cannot_inherit_a_different_placement(
     competing: str,
 ) -> None:
     """A job's pending approval cannot adopt a sibling's newly locked placement."""
-    if competing == "image":
+    if competing in {"image", "same-image"}:
+        image = "runner/tools@sha256:" + "a" * 64
         runtime_paths = replace(
             runtime_paths,
             process_env={
                 **runtime_paths.process_env,
                 "MINDROOM_KUBERNETES_WORKER_ENVIRONMENTS_JSON": json.dumps(
                     {
-                        "tools": {"image": "runner/tools@sha256:" + "a" * 64, "description": "Extra tools"},
+                        "tools": {"image": image, "description": "Extra tools"},
                     },
                 ),
+                **({"MINDROOM_KUBERNETES_WORKER_IMAGE": image} if competing == "same-image" else {}),
             },
         )
     shell, _ = _worker_shell(runtime_paths)
@@ -1117,9 +1122,11 @@ async def test_worker_job_approval_cannot_inherit_a_different_placement(
         with tool_runtime_context(context), background_runtime_scope(runtime_paths, runtime):
             async with execution_resources(response=True), asyncio.TaskGroup() as tasks:
                 job_id = call_job_id(owner, "run", "call")
-                command: dict[str, object] = {"worker": "box", "args": "true"}
-                if competing == "image":
-                    command["sandbox"] = True
+                command: dict[str, object] = {
+                    "worker": "box",
+                    "args": "true",
+                    **({"sandbox": True} if competing in {"image", "same-image"} else {}),
+                }
                 result = tasks.create_task(call_job_tool(actor, "run_worker_command", command))
                 card_event_id = "$script-approval:" + tool_job_run_id(job_id) + ":call"
                 card = await wait_for_pending_card(cards.approvals, room_id=owner.room_id, card_event_id=card_event_id)
@@ -1133,7 +1140,7 @@ async def test_worker_job_approval_cannot_inherit_a_different_placement(
                     worker="box",
                     args="printf sibling",
                     sandbox=competing != "same",
-                    **({"environment": "tools"} if competing == "image" else {}),
+                    **({"environment": "tools"} if competing in {"image", "same-image"} else {}),
                 )
                 assert len(posts) == 1
                 approved = await resolve_card_event(
@@ -1156,6 +1163,58 @@ async def test_worker_job_approval_cannot_inherit_a_different_placement(
             assert len(posts) == 2
     finally:
         await manager.shutdown()
+        await runtime.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("placement_changes", [False, True])
+async def test_worker_job_policy_can_approve_without_a_card(
+    runtime_paths: RuntimePaths,
+    backend: _FakeBackend,
+    monkeypatch: pytest.MonkeyPatch,
+    placement_changes: bool,
+) -> None:
+    """An auto-approved policy decision must not be mistaken for a saved human approval."""
+    shell, _ = _worker_shell(runtime_paths)
+    worker = toolkit_job_tools(shell, authored_name="shell")["run_worker_command"]
+    actor = job_actor(replace(worker, function=replace(worker.function, gate=ToolGate.JOB)), name="code")
+    config = _CONFIG.model_copy(
+        update={
+            "tool_approval": ToolApprovalConfig.model_validate(
+                {
+                    "default": "auto_approve",
+                    "rules": [
+                        {"match": "run_worker_command", "arguments": {"sandbox": True}, "action": "require_approval"},
+                    ],
+                },
+            ),
+        },
+    )
+    posts = _route_through(monkeypatch, backend)
+    if placement_changes:
+
+        async def evaluate_then_admit(*args: Any, **kwargs: Any) -> tuple[bool, float]:  # noqa: ANN401 - evaluator seam
+            decision = await evaluate_tool_approval(*args, **kwargs)
+            await worker.function.entrypoint(worker="box", args="printf sibling", sandbox=True)
+            return decision
+
+        monkeypatch.setattr(approval_response, "evaluate_tool_approval", evaluate_then_admit)
+    runtime = await tool_job_runtime(runtime_paths.storage_root)
+    try:
+        with (
+            tool_runtime_context(_tool_context(runtime_paths, config=config)),
+            background_runtime_scope(
+                runtime_paths,
+                runtime,
+            ),
+        ):
+            async with execution_resources(response=True):
+                outcome = await call_job_tool(actor, "run_worker_command", {"worker": "box", "args": "true"})
+        assert outcome.is_error == placement_changes, outcome.content
+        if placement_changes:
+            assert "placement changed" in str(outcome.content)
+        assert len(posts) == 1
+    finally:
         await runtime.shutdown()
 
 
@@ -2667,6 +2726,59 @@ def test_eager_shell_only_defers_the_worker_command(runtime_paths: RuntimePaths,
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("observer", ["preview", "policy"])
+async def test_worker_followup_uses_its_locked_environment_alias(
+    runtime_paths: RuntimePaths,
+    backend: _FakeBackend,
+    monkeypatch: pytest.MonkeyPatch,
+    observer: str,
+) -> None:
+    """Review and effective policy see the same public selector as the first command."""
+    from mindroom.approval.placement import approval_card_arguments  # noqa: PLC0415
+
+    image = "runner/tools@sha256:" + "a" * 64
+    paths = replace(
+        runtime_paths,
+        process_env={
+            **runtime_paths.process_env,
+            "MINDROOM_KUBERNETES_WORKER_ENVIRONMENTS_JSON": json.dumps(
+                {"tools": {"image": image, "description": "Extra tools"}},
+            ),
+        },
+    )
+    shell, _ = _worker_shell(paths)
+    worker = _offered_entrypoint(shell, "run_worker_command")
+    _route_through(monkeypatch, backend)
+    config = _CONFIG.model_copy(
+        update={
+            "tool_approval": ToolApprovalConfig.model_validate(
+                {
+                    "default": "auto_approve",
+                    "rules": [
+                        {
+                            "match": "run_worker_command",
+                            "arguments": {"environment": "tools"},
+                            "action": "require_approval",
+                        },
+                    ],
+                },
+            ),
+        },
+    )
+    args = {"worker": "box", "args": "true"}
+    with tool_runtime_context(_tool_context(paths, config=config)):
+        async with execution_resources(response=True, jobs_enabled=False):
+            await worker(**args, environment="tools")
+            if observer == "preview":
+                preview, _ = approval_card_arguments("run_worker_command", args, paths)
+                assert preview["environment"] == "tools"
+                assert image not in repr(preview)
+            else:
+                required, _ = await evaluate_tool_approval(config, paths, "run_worker_command", args, "code", None)
+                assert required
+
+
+@pytest.mark.asyncio
 async def test_environment_selection_is_isolated_locked_and_approval_bound(
     runtime_paths: RuntimePaths,
     backend: _FakeBackend,
@@ -2750,8 +2862,8 @@ def _native_file_transfer_config(*, scratch: bool) -> Config:
         pytest.param(False, True, id="revokes_route"),
     ],
 )
-@pytest.mark.parametrize("revoke_at", [None, "startup", "delivery"])
-async def test_native_worker_files_with_jobs_disabled_recheck_named_grant(
+@pytest.mark.parametrize("revoke_at", [None, "startup", "delivery", "stop"])
+async def test_native_worker_files_with_jobs_disabled_recheck_named_grant(  # noqa: C901, PLR0915 - one transfer through actual runner I/O and three interruption points
     runtime_paths: RuntimePaths,
     scratch_paths: RuntimePaths,
     backend: _FakeBackend,
@@ -2766,7 +2878,14 @@ async def test_native_worker_files_with_jobs_disabled_recheck_named_grant(
     config = _native_file_transfer_config(scratch=scratch)
     persist_entity_accounts(config, paths)
     live = config.model_copy(deep=True)
-    context = replace(_tool_context(paths, config=config), config_provider=lambda: live)
+    stopping: WorkerCallCancellation | None = None
+
+    def live_config() -> Config:
+        if stopping is not None:
+            stopping.cancel()
+        return live
+
+    context = replace(_tool_context(paths, config=config), config_provider=live_config)
     workspace = context.agent_workspace_root(create=True)
     (workspace / "source").write_bytes(b"\0\xff\n")
     model = ScriptedModel(
@@ -2813,11 +2932,15 @@ async def test_native_worker_files_with_jobs_disabled_recheck_named_grant(
 
     def send(**kwargs: Any) -> object:  # noqa: ANN401 - proxy seam
         sent.append(kwargs["request"])
-        if revoke_at == "delivery":
+        if revoke_at in {"delivery", "stop"}:
             deliver = kwargs["on_files"]
 
             def revoke_then_deliver(files: object) -> None:
-                revoke()
+                nonlocal stopping
+                if revoke_at == "stop":
+                    stopping = kwargs["cancellation"]
+                else:
+                    revoke()
                 deliver(files)
 
             kwargs["on_files"] = revoke_then_deliver
@@ -2829,14 +2952,19 @@ async def test_native_worker_files_with_jobs_disabled_recheck_named_grant(
     try:
         with tool_runtime_context(context), background_runtime_scope(paths, runtime):
             async with execution_resources(response=True, jobs_enabled=False):
-                _, record = await run_loop(
-                    build.spec,
-                    [Message(role="user", content="Copy the selected file.")],
-                    hooks=LoopHooks(tool_middleware=agent_tool_middleware(build)),
-                    request_template=build.request_template,
-                )
+                with pytest.raises(asyncio.CancelledError) if revoke_at == "stop" else nullcontext():
+                    _, record = await run_loop(
+                        build.spec,
+                        [Message(role="user", content="Copy the selected file.")],
+                        hooks=LoopHooks(tool_middleware=agent_tool_middleware(build)),
+                        request_template=build.request_template,
+                    )
     finally:
         await runtime.shutdown()
+    if revoke_at == "stop":
+        assert len(sent) == 1
+        assert not (workspace / "result").exists()
+        return
     [call] = record.tools
     assert bool(call.is_error) == (revoke_at is not None), call.result
     if revoke_at is None:

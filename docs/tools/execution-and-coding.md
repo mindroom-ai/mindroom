@@ -342,9 +342,12 @@ run_worker_command("e2e-1", "bash e2e/shard.sh 1 2", resource_profile="large", b
   Another reply's calls with the same name get a worker of their own.
 - `resource_profile` is `small`, `standard`, or `large`, the [background script profiles](../deployment/kubernetes.md#worker-settings), and sizes the worker when its name is first used; omitting it gives the worker the normal worker resources.
 - Select an operator-provided software `environment` on the first use of a name, or omit it to inherit the worker's choice (the normal image for a new worker).
-- `inputs` stages named files from the agent workspace before execution, and `outputs` brings back the named files only on successful exit, never replacing an existing file.
-- Paths are literal non-hidden workspace-relative files, not relative to `workdir`; each direction allows up to eight files, 10 MiB per file and 20 MiB total.
+- `inputs` stages files before execution without overwriting worker files, and `outputs` brings them back on success without overwriting agent workspace files.
+  Use fresh paths for updated files, or a new worker to stage inputs at the same paths.
+- Use literal non-hidden paths relative to the workspace, not `workdir`, without symlinks in the path or linked files.
+  Each direction allows up to eight files, 10 MiB per file and 20 MiB total.
 - An environment or explicit files requires an empty isolated worker without mounts; use a new name if an existing worker shares the workspace.
+- If the configured image changes the worker placement while approval is pending, retry the call for a new approval.
 - If output transfer fails, check the reported files and the command's effects before trying again.
   A later call that asks for another size fails.
   Commands in Kubernetes workers (not Docker workers) get the `sandbox-runner` container's CPU limit in `MINDROOM_WORKER_CPUS` and derived `OMP_NUM_THREADS`, `PYTHON_CPU_COUNT`, and `PYTEST_XDIST_AUTO_NUM_WORKERS` so GNU `nproc` (BusyBox `nproc` ignores `OMP_NUM_THREADS`) and parallel tools match the worker container; `free` still reports the host node, so read `MINDROOM_WORKER_MEMORY_BYTES` or cgroup v2 `/sys/fs/cgroup/memory.max` for the container memory limit.

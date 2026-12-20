@@ -170,7 +170,7 @@ async def ask_tool_call_approval(
     )
     approved = decision.status == "approved"
     worker_digest = None
-    if approved and name == "run_worker_command" and plan.calls[0].decision is None:
+    if approved and name == "run_worker_command":
         worker_digest = decision.arguments_digest
         if worker_digest is None:
             return ToolJobApproval(False, "The approved worker placement could not be verified; retry the request.")
@@ -260,6 +260,12 @@ async def _decide(
     manager = approval_manager.get_approval_store()
     arguments = dict(tool.tool_args or {})
     if call.decision is not None:
+        if call.tool_name == "run_worker_command" and call.human_approval_required is False:
+            return BackgroundApprovalDecision(
+                "approved" if call.approved else "denied",
+                call.reason,
+                arguments_digest=call.arguments_digest,
+            )
         if (
             call.approved
             and requests_approval_placement(call.tool_name, arguments)
@@ -312,6 +318,7 @@ async def _decide(
         ),
         response_event_id=response_event_id,
         explicit_confirmation=tool.approval_type == EXPLICIT_CONFIRMATION_APPROVAL_TYPE,
+        **({"expected_worker_digest": call.arguments_digest} if call.tool_name == "run_worker_command" else {}),
     )
 
 

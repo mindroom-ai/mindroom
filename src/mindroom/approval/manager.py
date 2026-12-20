@@ -375,6 +375,7 @@ class ApprovalManager:
         grant_operation: ApprovalOperation | None = None,
         response_event_id: str | None = None,
         explicit_confirmation: bool = False,
+        expected_worker_digest: str | None = None,
     ) -> BackgroundApprovalDecision:
         """Publish and await one durable exact-call background approval.
 
@@ -429,8 +430,15 @@ class ApprovalManager:
                 ),
             },
         )
-        if reservation is None:
-            return BackgroundApprovalDecision(status="denied", reason="Tool approval card could not be prepared.")
+        if reservation is None or (
+            expected_worker_digest is not None and reservation.arguments_digest != expected_worker_digest
+        ):
+            reason = (
+                "Tool approval card could not be prepared."
+                if reservation is None
+                else "The named worker placement changed before its approval card was ready; retry the request."
+            )
+            return BackgroundApprovalDecision(status="denied", reason=reason)
         call = CallKey.detached(origin.run_id, origin.call_id)
         # Registered before the card is reserved, so a decision that commits at any point after it, an active grant's
         # included, ends the wait.

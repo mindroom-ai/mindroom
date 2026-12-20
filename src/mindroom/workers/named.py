@@ -260,7 +260,7 @@ class _NamedWorkerFleet:
             raise NamedWorkerError(sandbox_mount_dir_runtime_class_refusal(runtime_class))
         if call.check_approved_placement is not None:
             environment = call.environment if worker is None else worker.environment
-            call.check_approved_placement(environment.image if environment is not None else None, effective_sandbox)
+            call.check_approved_placement(environment, effective_sandbox)
         if worker is None:
             worker = self.workers[worker_key] = _NamedWorker(
                 effective_profile,
@@ -310,7 +310,7 @@ class NamedWorkerCall:
     sandbox: WorkerSandboxConfig | None = None
     sandbox_specified: bool = False
     environment: WorkerEnvironment | None = None
-    check_approved_placement: Callable[[str | None, WorkerSandboxConfig | None], None] | None = None
+    check_approved_placement: Callable[[WorkerEnvironment | None, WorkerSandboxConfig | None], None] | None = None
 
     @property
     def auxiliary_scratch(self) -> bool:
@@ -377,7 +377,7 @@ def named_worker_approval_lock(
     worker: object,
     *,
     auxiliary_scratch: bool,
-) -> tuple[str | None, WorkerSandboxConfig | None] | None:
+) -> tuple[WorkerEnvironment | None, WorkerSandboxConfig | None] | None:
     """Read an admitted worker's effective placement without creating a fleet or granting it access."""
     context = get_tool_runtime_context()
     owner = _current_named_worker_owner() or (context.turn_id if context is not None else None)
@@ -388,7 +388,7 @@ def named_worker_approval_lock(
         if fleet is not None:
             for admitted in fleet.workers.values():
                 if admitted.name == worker:
-                    return admitted.environment.image if admitted.environment else None, admitted.sandbox
+                    return admitted.environment, admitted.sandbox
     return None
 
 

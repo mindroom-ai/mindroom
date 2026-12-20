@@ -17,7 +17,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.event_journal.approval_calls import ApprovalCall
     from mindroom.llm.runs import ToolExecution
-    from mindroom.workers.models import WorkerSandboxConfig
+    from mindroom.workers.models import WorkerEnvironment, WorkerSandboxConfig
 
 __all__ = [
     "approval_arguments",
@@ -50,39 +50,8 @@ def _scratch_placement(name: str, arguments: Mapping[str, object] | None, runtim
 
 
 def approval_arguments(name: str, arguments: dict[str, Any] | None, runtime_paths: RuntimePaths) -> dict[str, Any]:
-    """Show and judge the effective sandbox, preserving explicitly conflicting input for refusal."""
-    args = dict(arguments or {})
-    placement = _scratch_placement(name, args, runtime_paths)
-    locked = _worker_approval_lock(name, args, runtime_paths)
-    return _project_arguments(name, args, placement, locked[1] if locked is not None else None)
-
-
-def _worker_approval_lock(
-    name: str,
-    args: Mapping[str, object],
-    runtime_paths: RuntimePaths,
-) -> tuple[str | None, WorkerSandboxConfig | None] | None:
-    return (
-        named_worker_approval_lock(args.get("worker"), auxiliary_scratch=auxiliary_scratch_selected(runtime_paths))
-        if name == "run_worker_command"
-        else None
-    )
-
-
-def _project_arguments(
-    name: str,
-    args: dict[str, Any],
-    placement: str | None,
-    locked_sandbox: WorkerSandboxConfig | None,
-) -> dict[str, Any]:
-    scratch = placement is not None
-    if name == "run_worker_command":
-        if locked_sandbox is not None and not any(
-            args.get(flag) is not None for flag in ("sandbox", "mount_dir", "mount_read_only")
-        ):
-            args = {**args, "sandbox": True, **asdict(locked_sandbox)}
-        scratch = scratch or any(args.get(key) for key in ("environment", "inputs", "outputs"))
-    return project_scratch_sandbox(args, scratch_placement=scratch)
+    """Judge the same public arguments the card shows, never the internal image reference."""
+    return approval_card_arguments(name, arguments, runtime_paths)[0]
 
 
 def approval_card_arguments(
@@ -93,13 +62,22 @@ def approval_card_arguments(
     """Project the card preview and its binding from one snapshot before any awaits."""
     placement = _scratch_placement(name, arguments, runtime_paths)
     args = dict(arguments or {})
-    locked = _worker_approval_lock(name, args, runtime_paths)
-    effective = _project_arguments(name, args, placement, locked[1] if locked is not None else None)
     if name != "run_worker_command":
+        effective = project_scratch_sandbox(args, scratch_placement=placement is not None)
         return effective, None if placement is None else approval_arguments_digest(arguments, placement=placement)
-    environment = args.get("environment")
-    selected = configured_worker_environments(runtime_paths).get(environment) if isinstance(environment, str) else None
-    image_override = selected.image if selected is not None else locked[0] if locked is not None else None
+    inherited, locked_sandbox = named_worker_approval_lock(
+        args.get("worker"),
+        auxiliary_scratch=placement == "auxiliary-kubernetes-scratch",
+    ) or (None, None)
+    alias = args.get("environment")
+    selected = configured_worker_environments(runtime_paths).get(alias) if isinstance(alias, str) else inherited
+    effective = dict(args)
+    if alias is None and selected is not None:
+        effective["environment"] = selected.alias
+    if locked_sandbox is not None and all(args.get(key) is None for key in ("sandbox", "mount_dir", "mount_read_only")):
+        effective.update(sandbox=True, **asdict(locked_sandbox))
+    scratch = placement is not None or any(effective.get(key) for key in ("environment", "inputs", "outputs"))
+    effective = project_scratch_sandbox(effective, scratch_placement=scratch)
     try:
         sandbox, _ = parse_named_worker_sandbox(
             effective.get("sandbox"),
@@ -112,20 +90,21 @@ def approval_card_arguments(
     except NamedWorkerError:
         # Keep invalid options visible to policy and on the card; dispatch will refuse them.
         sandbox = None
-    return effective, _worker_command_digest(args, runtime_paths, image_override, sandbox, placement)
+    return effective, _worker_command_digest(args, runtime_paths, selected, sandbox, placement)
 
 
 def _worker_command_digest(
     arguments: Mapping[str, object],
     runtime_paths: RuntimePaths,
-    image_override: str | None,
+    environment: WorkerEnvironment | None,
     sandbox: WorkerSandboxConfig | None,
     placement: str | None,
 ) -> str:
     return approval_arguments_digest(
         {
             "arguments": dict(arguments),
-            "image": image_override or configured_worker_image(runtime_paths),
+            "environment": environment.alias if environment is not None else None,
+            "image": environment.image if environment is not None else configured_worker_image(runtime_paths),
             "sandbox": sandbox is not None,
             "mount_dir": sandbox.mount_dir if sandbox is not None else None,
             "mount_read_only": sandbox.mount_read_only if sandbox is not None else False,
@@ -138,12 +117,12 @@ def require_worker_command_approval(
     approved_digest: str,
     arguments: Mapping[str, object],
     runtime_paths: RuntimePaths,
-    image_override: str | None,
+    environment: WorkerEnvironment | None,
     sandbox: WorkerSandboxConfig | None,
 ) -> None:
     """Compare the approved binding to the effective placement under the fleet's admission lock."""
     placement = _scratch_placement("run_worker_command", arguments, runtime_paths)
-    if approved_digest != _worker_command_digest(arguments, runtime_paths, image_override, sandbox, placement):
+    if approved_digest != _worker_command_digest(arguments, runtime_paths, environment, sandbox, placement):
         msg = "The named worker placement changed while approval was pending; retry the request."
         raise NamedWorkerError(msg)
 

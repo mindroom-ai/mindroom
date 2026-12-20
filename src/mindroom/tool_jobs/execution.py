@@ -989,12 +989,12 @@ async def _run_operation(
         decision = await approval()
         if not decision.approved:
             return BackgroundOutcome("denied", denial_note_for(decision.reason))
-        if decision.human_approved:
+        if decision.human_approved or decision.approved_worker_digest is not None:
             call = replace(
                 call,
                 context=replace(
                     call.context,
-                    human_approved=True,
+                    human_approved=decision.human_approved,
                     approved_worker_digest=decision.approved_worker_digest,
                 ),
             )

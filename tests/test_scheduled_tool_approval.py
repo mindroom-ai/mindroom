@@ -2251,6 +2251,61 @@ async def test_a_stored_call_runs_nothing_before_the_approval_runtime_is_ready()
 
 
 @pytest.mark.asyncio
+async def test_scheduled_worker_admission_gets_the_spent_placement_binding(
+    journal_database: Callable[[], EventJournalStore],
+    tmp_path: Path,
+) -> None:
+    """Spend an actual scheduled worker card and carry its exact placement into the live call."""
+    from mindroom.approval.placement import approval_tool_digest  # noqa: PLC0415
+
+    class Shell(Toolkit):
+        def __init__(self) -> None:
+            super().__init__(name="shell", tools=[self.run_worker_command])
+
+        def run_worker_command(self, worker: str, args: str) -> str:
+            """Run the scheduled command on its worker."""
+            return f"{worker}: {args}"
+
+    binding = replace(
+        _binding(),
+        tool_name="run_worker_command",
+        toolkit_name="shell",
+        arguments_json=canonical_arguments({"worker": "box", "args": "true"}),
+    )
+    manager = _manager(journal_database(), tmp_path, [])
+    checked = []
+
+    async def observe_admission(call: ToolCall, call_next: ToolNext) -> object:
+        if call.function.name == binding.tool_name:
+            checked.append((call.function.gate, call.context.approved_worker_digest))
+        return await call_next(call.arguments)
+
+    agent = _live_agent(toolkit=Shell(), toolkit_name="shell", gate=ToolGate.JOB, middleware=(observe_admission,))
+    try:
+        assert await manager.request_scheduled_call_approval(
+            binding,
+            approver_user_id=_REQUESTER,
+            scheduled_for_text="9:00 AM EDT",
+            any_arguments_offered=True,
+        )
+        assert (await _decide(manager, "approved")).consumed
+        assert await _arm(manager) == "armed"
+        assert await _run(manager, agent) == "box: true"
+        assert checked == [
+            (
+                None,
+                approval_tool_digest(
+                    binding.tool_name,
+                    json.loads(binding.arguments_json),
+                    manager.runtime_paths,
+                ),
+            ),
+        ]
+    finally:
+        await manager.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_live_function_runs_once_under_the_runs_tool_call_policy(
     journal_database: Callable[[], EventJournalStore],
     tmp_path: Path,
