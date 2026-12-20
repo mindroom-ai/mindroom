@@ -11,6 +11,7 @@ from dataclasses import dataclass
 
 __all__ = [
     "APPROVAL_TABLES",
+    "JOURNAL_LIVE_TURN_ADMISSIONS_TABLE",
     "OUTBOX_PAYLOAD_OR_INTENT_CHECK",
     "OUTBOX_TABLE",
     "PENDING_STATE",
@@ -51,6 +52,13 @@ UNRESOLVED_EDITS_TABLE = """
         content_json TEXT NOT NULL,
         event_type TEXT NOT NULL DEFAULT 'm.room.message',
         PRIMARY KEY (principal_id, room_id, target_event_id, sender, event_type)
+    )
+"""
+
+JOURNAL_LIVE_TURN_ADMISSIONS_TABLE = """
+    CREATE TABLE IF NOT EXISTS journal_live_turn_admissions (
+        receipt_order BIGINT PRIMARY KEY REFERENCES journal_events(receipt_order) ON DELETE CASCADE,
+        runtime_generation TEXT NOT NULL
     )
 """
 
@@ -367,12 +375,7 @@ _TABLES = (
         UNIQUE (principal_id, event_id)
     )
     """,
-    """
-    CREATE TABLE IF NOT EXISTS journal_live_turn_admissions (
-        receipt_order BIGINT PRIMARY KEY REFERENCES journal_events(receipt_order) ON DELETE CASCADE,
-        runtime_generation TEXT NOT NULL
-    )
-    """,
+    JOURNAL_LIVE_TURN_ADMISSIONS_TABLE,
     """
     CREATE TABLE IF NOT EXISTS room_member_joins (
         principal_id TEXT NOT NULL,

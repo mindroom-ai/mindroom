@@ -100,6 +100,7 @@ async def test_an_approval_an_earlier_release_left_pending_is_cancelled(
     legacy_database.execute(owner)
     legacy_database.execute(_CARD_AND_CALL)
     legacy_database.execute(f"UPDATE approval_continuations SET state = '{state}' WHERE approval_id = 'approval'")  # noqa: S608
+    assert legacy_database.query(_table_query(legacy_database.postgres, "journal_live_turn_admissions")) == []
     source = "$edit" if owner is _CONTEXT_OWNER else "$first"
     for _ in range(2):
         store = legacy_database.open()
@@ -111,6 +112,7 @@ async def test_an_approval_an_earlier_release_left_pending_is_cancelled(
             assert await principal.replies.for_event("$answer") is None
         finally:
             await store.close()
+        assert legacy_database.query("SELECT receipt_order FROM journal_live_turn_admissions") == []
         assert legacy_database.query("SELECT * FROM approval_cards") == []
         assert legacy_database.query("SELECT * FROM approval_calls") == []
         # The emptied call table is replaced by one with the columns the earlier release lacked.

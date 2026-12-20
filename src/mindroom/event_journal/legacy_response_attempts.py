@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 from mindroom.logging_config import get_logger
 
 from . import journal
+from .schema import JOURNAL_LIVE_TURN_ADMISSIONS_TABLE, create_statement
 
 if TYPE_CHECKING:
     from .backend import Transaction
@@ -42,6 +43,8 @@ def upgrade_continuation_identity(transaction: Transaction, inspector: SchemaIns
     # No columns: no approval_continuations table yet, or one a pre-Nio-1 upgrade just retired.
     if not continuation_columns or "span_id" in continuation_columns:
         return
+    # Settling legacy sources clears live admissions before the rest of the current schema is installed.
+    transaction.execute(create_statement(JOURNAL_LIVE_TURN_ADMISSIONS_TABLE, inspector.dialect))
     transaction.execute("ALTER TABLE approval_continuations ADD COLUMN span_id TEXT")
     transaction.execute("ALTER TABLE approval_continuations ADD COLUMN claim_span_id TEXT")
     # Releases before approval cards kept none to drop.
