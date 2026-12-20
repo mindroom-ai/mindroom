@@ -337,6 +337,25 @@ async def test_workflow_shell_without_worker_options_refuses_service_before_quot
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("worker", "message"),
+    [(None, "unexpected keyword argument 'worker'"), (False, "worker must")],
+)
+async def test_raw_workflow_shell_worker_selector_does_not_fall_back(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    worker: object,
+    message: str,
+) -> None:
+    """Raw tool calls forward even falsey selectors; unlike the typed shell SDK they do not discard them."""
+    with _k8s_shell_harness(stack, monkeypatch) as (backend, requests, _workspace):
+        with pytest.raises(NodeFailed, match=message):
+            await stack.result("@0", "tool", tool_args("shell", "run_shell_command", args="true", worker=worker))
+        assert not requests
+        assert not backend.specs
+
+
+@pytest.mark.asyncio
 async def test_workflow_shell_ordinary_calls_do_not_need_an_early_proof(
     stack: WorkflowStack,
     monkeypatch: pytest.MonkeyPatch,

@@ -188,7 +188,7 @@ def test_shell_reads_the_exit_status_from_the_receipt_and_sends_the_command_unch
 ) -> None:
     """The exit status comes from the receipt, so nothing in the command can fake it."""
     gateway.respond = lambda _request: completed({"output": "2 failed\n", "exit_code": 1})
-    result = sdk.shell("pytest -x  # a trailing comment", cached=False)
+    result = sdk.shell("pytest -x  # a trailing comment", cached=False, worker=None)
     assert (result.ok, result.exit_code, result.output) == (False, 1, "2 failed\n")
     assert gateway.nodes[0]["args"] == {
         "toolkit": "shell",
