@@ -443,7 +443,8 @@ def main(args):
 
 `fork(name=None)` branches the conversation through the source's latest `ask()`, including stored tool calls and results, without calling the model or running those tools again.
 Every `ask()` through that point must have succeeded; a fork cannot skip a failed ask.
-A source turn that resumed under a different policy or used a newly granted model mid-turn still works, but cannot be included in a fork.
+An ordinary session can finish a turn after resuming under a different policy or switching to a newly granted, already configured model mid-turn, but that turn cannot be included in a fork.
+A pinned branch instead fails to resume after approval if its policy changed and refuses mid-turn switches to newly granted models.
 You can fork before the first `ask()` or fork an existing branch.
 The branch registers under its own peer name, but regular named `spawn()` and `agent()` calls can still share a name and receive the same peer messages.
 The branch retains the source's agent options except `output_path` and does not see later turns in the source or other branches.
