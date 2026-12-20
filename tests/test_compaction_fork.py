@@ -41,10 +41,11 @@ from mindroom.history.summarizer import (
     summarize_runs,
 )
 from mindroom.history.summary_call import (
+    CompactionDeadline,
+    CompactionDeadlineExceededError,
     CompactionForkToolCallError,
     CompactionSummaryIncompleteError,
     CompactionSummaryOutputLimitError,
-    _CompactionSummaryTimeoutError,
     request_compaction_summary,
 )
 from mindroom.history.summary_fork import SummaryFork, build_scope_fork, holds_fold_basis, prepare_fork_request
@@ -61,6 +62,7 @@ from mindroom.hooks.enrichment import is_transient_context
 from mindroom.llm.errors import (
     MALFORMED_TOOL_CALL,
     QUOTA_EXHAUSTED,
+    TRANSPORT_TIMEOUT,
     AuthenticationFailed,
     CodexIncludedUsageExhausted,
     ContextWindowExceeded,
@@ -343,7 +345,7 @@ async def _wire_fork(
     return await request_compaction_summary(
         model=model,
         request=fork_req,
-        timeout_seconds=10.0,
+        deadline=CompactionDeadline(10.0),
         on_usage=None,
         reject_tool_calls=True,
     )
@@ -428,7 +430,7 @@ async def test_request_compaction_summary_rejects_tool_calls_after_billing(stop_
         await request_compaction_summary(
             model=model,
             request=req,
-            timeout_seconds=10.0,
+            deadline=CompactionDeadline(10.0),
             on_usage=on_usage,
             reject_tool_calls=True,
         )
@@ -449,23 +451,23 @@ async def test_request_compaction_summary_warns_on_usage_error_and_propagates_ti
         assert (
             await call(
                 model=ScriptedModel([[UsageReported(metrics), turn]]),
-                timeout_seconds=10.0,
+                deadline=CompactionDeadline(10.0),
                 on_usage=_broken_usage,
             )
             == "summary"
         )
     assert any(entry.get("event") == "compaction_summary_usage_save_failed" for entry in logs)
 
-    with pytest.raises(_CompactionSummaryTimeoutError):
+    with pytest.raises(CompactionDeadlineExceededError):
         await call(
             model=ScriptedModel([[Await(lambda: asyncio.sleep(0.05)), turn]]),
-            timeout_seconds=0.01,
+            deadline=CompactionDeadline(0.01),
             on_usage=None,
         )
 
     started = asyncio.Event()
     task = asyncio.create_task(
-        call(model=ScriptedModel([[_wait_step(started), turn]]), timeout_seconds=10.0, on_usage=None),
+        call(model=ScriptedModel([[_wait_step(started), turn]]), deadline=CompactionDeadline(10.0), on_usage=None),
     )
     await started.wait()
     task.cancel()
@@ -1888,7 +1890,11 @@ async def test_fork_fallback_refusal_and_timeout_budget() -> None:
     # 2. ModelSafeguardRefusal WITHOUT fallback and fork timeout both bound XML fallback to max_attempts=1.
     for steps, timeout_s, expected_reason in [
         ([_raise_step(refusal)], 10.0, "safeguard_refusal"),
-        ([Await(lambda: asyncio.sleep(0.05)), *summary_steps("late")], 0.01, "timeout"),
+        (
+            [_raise_step(ProviderError("transport timed out", provider="openai", code=TRANSPORT_TIMEOUT))],
+            10.0,
+            "timeout",
+        ),
     ]:
         err = ProviderUnavailable("transient", provider="openai")
         xml_primary = summary_model(err, "no-retry", model_id=_ID.id, provider=_ID.provider)
@@ -2009,17 +2015,16 @@ async def test_warm_fork_codex_exhaustion_skips_the_bound_active_provider() -> N
 
 @pytest.mark.parametrize("backup_fails", [False, True], ids=["backup-serves", "primary-xml-last"])
 @pytest.mark.asyncio
-async def test_fork_timeout_downgrades_to_cold_xml(*, backup_fails: bool) -> None:
+async def test_earlier_transport_timeout_downgrades_to_cold_xml(*, backup_fails: bool) -> None:
     primary = summary_model("primary XML", model_id=_ID.id, provider=_ID.provider)
     fallback = summary_model(
         ProviderError("no quota", provider="openai", code=QUOTA_EXHAUSTED) if backup_fails else "fallback XML",
         model_id="fallback-model",
     )
     fork_model, summarizer, fork, runs = _fork_case(
-        [_wait_step(asyncio.Event())],
+        [_raise_step(ProviderError("transport timed out", provider="openai", code=TRANSPORT_TIMEOUT))],
         primary,
         xml_fallback=fallback,
-        timeout_s=0.01,
     )
     attempts: list[str] = []
     summarizer = replace(summarizer, on_model_attempt=attempts.append)
@@ -2038,6 +2043,27 @@ async def test_fork_timeout_downgrades_to_cold_xml(*, backup_fails: bool) -> Non
         assert (summary, served) == ("fallback XML", "fallback")
         assert attempts == [summarizer.model.name, "fallback"]
         assert not primary.requests
+
+
+@pytest.mark.asyncio
+async def test_warm_fork_exhausting_the_operation_deadline_does_not_downgrade() -> None:
+    """An expired warm call must not dispatch cold or claim it is falling back."""
+    primary = summary_model("Unexpected primary", model_id=_ID.id, provider=_ID.provider)
+    fallback = summary_model("Unexpected fallback")
+    fork_model, summarizer, fork, runs = _fork_case(
+        [_wait_step(asyncio.Event())],
+        primary,
+        xml_fallback=fallback,
+        timeout_s=0.25,
+    )
+
+    with capture_logs() as logs, pytest.raises(TimeoutError):
+        await summarize_runs(summarizer, None, runs, fork=fork)
+
+    assert len(fork_model.requests) == 1
+    assert not primary.requests
+    assert not fallback.requests
+    assert not any("fork_fallback_reason" in entry for entry in logs)
 
 
 @pytest.mark.asyncio

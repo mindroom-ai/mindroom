@@ -95,7 +95,7 @@ if TYPE_CHECKING:
 
     from mindroom.history.request_messages import TurnMessages
     from mindroom.history.session_runs import DueConversation
-    from mindroom.history.summary_call import SummaryUsageRecorder
+    from mindroom.history.summary_call import CompactionDeadline, SummaryUsageRecorder
     from mindroom.history.types import ScopeSummary
     from mindroom.llm.provider import ModelProvider
     from mindroom.llm.runs import AnyRunRecord
@@ -825,7 +825,7 @@ class SummaryCalls:
         model: ModelProvider,
         summary_input: str,
         summary_prompt: str,
-        timeout_seconds: float,  # noqa: ARG002
+        deadline: CompactionDeadline,  # noqa: ARG002
         on_usage: SummaryUsageRecorder | None = None,
         keep_thinking_setting: bool = False,  # noqa: ARG002
         committed_work: asyncio.Event | None = None,  # noqa: ARG002

@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from dataclasses import replace
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
@@ -19,6 +18,7 @@ from mindroom.history.replay import estimate_prompt_visible_history_tokens, esti
 from mindroom.history.runtime import history_budget_for_runs, scope_fork_from_warm_frame
 from mindroom.history.storage import read_scope_state, record_summary_usage, set_pending_idle_compaction
 from mindroom.history.summarizer import Summarizer, SummaryModel
+from mindroom.history.summary_call import CompactionDeadline
 from mindroom.history.tool_pruning import tier1_min_headroom
 from mindroom.history.types import PendingIdleCompaction, owner_scope
 from mindroom.llm.prompt_cache import prompt_activity_window
@@ -51,6 +51,7 @@ if TYPE_CHECKING:
 __all__ = [
     "compact_idle_scope",
     "fast_below_idle_threshold",
+    "idle_compaction_deadline",
     "idle_compaction_window",
     "idle_policy_eligible",
     "idle_session_blocked",
@@ -277,6 +278,11 @@ def _idle_replay_budget(
     return None
 
 
+def idle_compaction_deadline(plan: ResolvedHistoryExecutionPlan) -> CompactionDeadline:
+    """Start an idle compaction with its shorter ceiling, before preparing its provider and fork."""
+    return CompactionDeadline(min(plan.compaction_timeout_seconds, _IDLE_COMPACTION_MAX_TIMEOUT_SECONDS))
+
+
 async def compact_idle_scope(  # noqa: C901 - share completion for native checkpoints and text summaries
     context: ScopeSessionContext,
     inputs: HistoryPreparationInputs,
@@ -284,6 +290,7 @@ async def compact_idle_scope(  # noqa: C901 - share completion for native checkp
     config: Config,
     *,
     idle_threshold: int,
+    deadline: CompactionDeadline | None = None,
     before_request: Callable[[], None] | None = None,
     clock: Callable[[], float] = time.time,
 ) -> CompactionOutcome | None:
@@ -294,6 +301,8 @@ async def compact_idle_scope(  # noqa: C901 - share completion for native checkp
     runs = scope_visible_runs(session)
     if (anchor := latest_idle_answer(runs)) is None:
         return None
+    deadline = deadline or idle_compaction_deadline(plan)
+    deadline.remaining()
     _, requester_id, answer = anchor
     started_wall, started_mono = clock(), time.monotonic()
     timing = _idle_timing(session.updated_at, answer, started_wall)
@@ -301,6 +310,7 @@ async def compact_idle_scope(  # noqa: C901 - share completion for native checkp
     fork = await scope_fork_from_warm_frame(context, inputs, model=model, config=config, runs=runs, fork_only=True)
     if fork is None:
         return None
+    deadline.remaining()
     budget = await asyncio.to_thread(
         _idle_replay_budget,
         fork,
@@ -387,16 +397,16 @@ async def compact_idle_scope(  # noqa: C901 - share completion for native checkp
         )
         return outcome
 
-    timeout = min(plan.compaction_timeout_seconds, _IDLE_COMPACTION_MAX_TIMEOUT_SECONDS)
     native = fork.request.native_compaction is not None and model.capabilities.native_compaction_on_demand
     if native:
         outcome = await compact_native_scope(
             context,
-            replace(plan, compaction_timeout_seconds=timeout),
+            plan,
             fork,
             runs,
             before_tokens=request_tokens,
             threshold_tokens=idle_threshold,
+            deadline=deadline,
             warm_clock=clock,
             before_request=before_request,
             on_usage=on_usage,
@@ -421,7 +431,7 @@ async def compact_idle_scope(  # noqa: C901 - share completion for native checkp
     summarizer = Summarizer(
         model=SummaryModel(fork.sizer.model, plan.active_model_name, fork.input_limit_tokens),
         prompt=config.get_prompt("COMPACTION_SUMMARY_PROMPT"),
-        timeout_seconds=timeout,
+        timeout_seconds=deadline.timeout_seconds,
         history_settings=inputs.history_settings,
         session_id=session.session_id,
         scope=owner_scope(session),
@@ -445,5 +455,6 @@ async def compact_idle_scope(  # noqa: C901 - share completion for native checkp
         complete=persist_pending_marker,
         model=fork.sizer.model,
         fork=fork,
+        deadline=deadline,
         require_unmodified_tail=True,
     )
