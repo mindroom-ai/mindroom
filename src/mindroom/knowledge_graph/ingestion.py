@@ -148,7 +148,7 @@ def _progress(
     turns: list[LoggedRun],
     *,
     cutoff: float,
-    kinds: tuple[str, ...] = _EPISODE_KINDS,
+    kinds: tuple[str, ...],
 ) -> IngestionSessionState:
     """Return the conversation's progress, with where each kind starts fixed when it is first read."""
     entry = sessions.setdefault(session_id, _new_session_state())
@@ -468,7 +468,7 @@ class KnowledgeGraphIngestionWorker:
                 )
                 try:
                     with agent_ai_policy_scope(config, scope.agent_name):
-                        outcome = await self._add(scope, state, entry, kind, rendered, usage, now)
+                        outcome = await self._add(scope, state, entry, rendered, usage, now)
                 except StaleGraphScopeError:
                     return clean if added else None
                 if outcome is None:
@@ -489,13 +489,13 @@ class KnowledgeGraphIngestionWorker:
         scope: GraphScope,
         state: _GraphState,
         entry: IngestionSessionState,
-        kind: str,
         rendered: RenderedEpisode,
         usage: UsageTarget,
         now: float,
     ) -> bool | None:
         """Add one episode; return True when added, False when dropped, and None when it waits for a later pass."""
-        piece = [kind, *entry["markers"][kind]]
+        kind = rendered.episode.kind
+        piece: list[str | int] = [kind, *entry["markers"][kind]]
         try:
             await self.store.add_episode(scope, rendered.episode, usage)
             dropped = False

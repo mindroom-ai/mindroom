@@ -16,7 +16,6 @@ __all__ = [
     "latest_for_delivery",
     "load",
     "newest_reply_id_for_sources",
-    "previously_claimed_sources",
     "record_tool_call",
     "save",
     "tool_calls",
@@ -153,25 +152,6 @@ def newest_reply_id_for_sources(transaction: Transaction, principal_id: str, eve
         (principal_id, *event_ids),
     )
     return None if row is None else str(row["reply_id"])
-
-
-def previously_claimed_sources(
-    transaction: Transaction,
-    principal_id: str,
-    span_id: str,
-    event_ids: tuple[str, ...],
-) -> set[str]:
-    """Find original sources of any other claim, including spans that no longer own their sources."""
-    placeholders = ", ".join("?" for _ in event_ids)
-    rows = transaction.fetchall(
-        f"""
-        SELECT DISTINCT event_id FROM reply_span_sources
-        WHERE principal_id = ? AND event_id IN ({placeholders})
-          AND role IN ('logical', 'discovery') AND span_id <> ?
-        """,  # noqa: S608 - placeholders only
-        (principal_id, *event_ids, span_id),
-    )
-    return {str(row["event_id"]) for row in rows}
 
 
 def save(transaction: Transaction, principal_id: str, span: Span) -> None:

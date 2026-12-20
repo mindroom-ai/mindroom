@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import time
+from contextlib import nullcontext
 from dataclasses import replace
 from typing import TYPE_CHECKING
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -35,8 +36,11 @@ from mindroom.memory.functions import (
 from mindroom.response_sources import Owned, ResponseSources
 from mindroom.router.route_event import build_route_content
 from mindroom.run_metadata_keys import GRAPH_MEMORY_INPUT_KEY, MATRIX_SOURCE_EVENT_IDS_METADATA_KEY
+from mindroom.session_storage.store import ConversationStore
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
-from tests.fakes.scripted_model import answer, calls, tool_call
+from mindroom.turn_record import RevisionSnapshotChangedError
+from mindroom.turn_store import SourcePreparation
+from tests.fakes.scripted_model import Await, answer, calls, tool_call
 from tests.journal_helpers import admit_dispatch_event
 from tests.response_runner_helpers import _plain_request, _target
 from tests.support.delivery import parsed_route
@@ -60,6 +64,7 @@ from tests.test_response_payload_preparation import _held, _preparation, _reques
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from mindroom.reply_turn.request import ResponseRequest
     from tests.test_reply_endings_characterization import _Turn
 
 _BRIDGE = "@bridge_user:localhost"
@@ -117,22 +122,65 @@ async def test_new_private_instance_learns_turn_completed_before_first_poll(
     assert not await _pass(_worker(config, paths, store), config, now=now + 5)
 
 
+async def _interrupt_split_attempt(turn: _Turn, request: ResponseRequest, running: asyncio.Event, why: str) -> None:
+    if why == "streaming":
+        await _shut_down_after_showing(turn, running, "Earlier work.", request=request)
+        await _restart_reply_runtime(turn)
+        return
+    if why == "superseded":
+        stale = AsyncMock(side_effect=[SourcePreparation(), RevisionSnapshotChangedError("stale")])
+        with pytest.raises(RevisionSnapshotChangedError):
+            await turn.runner.generate_response(replace(request, prepare_source_turn=stale))
+        assert not turn.agent_runs()
+        return
+    attempt = asyncio.create_task(turn.runner.generate_response(request))
+    try:
+        await asyncio.wait_for(running.wait(), timeout=5)
+        assert len(turn.models["default"].requests) == 1
+        assert not turn.agent_runs()
+        await _restart_reply_runtime(turn)
+    finally:
+        # A dead process cannot save the cancelled run as a graceful shutdown would.
+        with patch.object(ConversationStore, "_save", side_effect=OSError("process lost before save")):
+            attempt.cancel()
+            await asyncio.gather(attempt, return_exceptions=True)
+    assert not turn.agent_runs()
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("prior", ["file", "old-graph", "same-graph", "moved-session"])
+@pytest.mark.parametrize(
+    "prior",
+    ["file", "old-graph", "same-graph", "moved-session", "other-requester", "unknown-provenance"],
+)
+@pytest.mark.parametrize("interrupted", ["streaming", "superseded", "takeover"])
 async def test_split_graph_retries_keep_each_sources_original_admission(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     prior: str,
+    interrupted: str,
 ) -> None:
     """Split retries only learn their answered originals, under the first claim's graph and session."""
     running = asyncio.Event()
+
+    async def in_request_zero() -> None:
+        running.set()
+        await asyncio.Future()
+
+    first_attempt = {
+        "streaming": [_streams_then_blocks("Earlier work.", running)],
+        "superseded": [],
+        "takeover": [[Await(in_request_zero)]],
+    }[interrupted]
     turn = await _turn(
         tmp_path,
         monkeypatch,
         streaming=True,
-        scripts={"default": [_streams_then_blocks("Earlier work.", running), answer("First"), answer("Second")]},
+        scripts={"default": [*first_attempt, answer("First"), answer("Second")]},
     )
     _enable_matrix_graph(turn)
+    if prior == "other-requester":
+        assert turn.bot.client is not None
+        turn.bot.client.rooms[_ROOM].add_member("@bob:localhost", "Bob", None)
     config = turn.bot.config
     if prior == "file":
         config.agents["general"].memory_backend = "file"
@@ -148,17 +196,24 @@ async def test_split_graph_retries_keep_each_sources_original_admission(
         original_human_prompts=originals,
         matrix_run_metadata={MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: [_SOURCE, sibling]},
     )
-    await _shut_down_after_showing(turn, running, "Earlier work.", request=batch)
+    await _interrupt_split_attempt(turn, batch, running, interrupted)
     config.agents["general"].memory_backend = "graph"
     if prior == "old-graph":
         config.knowledge_graph.generation += 1
-    await _restart_reply_runtime(turn)
+    if prior == "unknown-provenance":
+        # An upgraded journal has the original source rows, but not a recognizable first-claim stamp.
+        await turn.bot.journal_principal()._write(
+            lambda tx, principal: tx.execute(
+                "UPDATE journal_events SET first_memory_scope = NULL WHERE principal_id = ? AND event_id IN (?, ?)",
+                (principal, _SOURCE, sibling),
+            ),
+        )
     store = _FakeStore()
     worker = _worker(config, turn.bot.runtime_paths, store)
     now = time.time()
     monkeypatch.setattr("mindroom.session_storage.store.time", lambda: now)
     expected = []
-    for event_id, text in originals:
+    for (event_id, text), response in zip(originals, ("First", "Second"), strict=True):
         now += 2  # Give each answer its own session update timestamp.
         target = _target(thread_id="$other-thread" if prior == "moved-session" else None, reply_to_event_id=event_id)
         request = replace(
@@ -167,7 +222,12 @@ async def test_split_graph_retries_keep_each_sources_original_admission(
             original_human_prompts=((event_id, text),),
             matrix_run_metadata={MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: [event_id]},
         )
+        if prior == "other-requester":
+            envelope = request.response_envelope
+            origin = replace(envelope.origin, requester_id="@bob:localhost")
+            request = replace(request, user_id=origin.requester_id, response_envelope=replace(envelope, origin=origin))
         assert await turn.runner.generate_response(request) == Owned()
+        assert turn.homeserver.bodies[-1].endswith(response)
         assert not await turn.bot.journal_principal().is_pending(event_id)
         await _pass(worker, config, now=now + 5)
         if prior == "same-graph":
@@ -197,15 +257,15 @@ async def test_graph_learns_human_reply_to_automation(tmp_path: Path, monkeypatc
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mutation_first", [True, False], ids=["save-then-replay", "save-on-replay"])
+@pytest.mark.parametrize("mutation_at", ["first", "replay", "lost-first-run"])
 async def test_graph_mutation_excludes_the_source_across_replay(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    *,
-    mutation_first: bool,
+    mutation_at: str,
 ) -> None:
     """Neither the original attempt nor its replay makes a solitary save request independent evidence."""
     running = asyncio.Event()
+    mutation_first = mutation_at != "replay"
     save = calls(tool_call("memory", "save", action="add", content="I work at Orchard"))
     # A tool call leaves native work to recover even when the provider's last text was cut off.
     check = calls(tool_call("calculate", "check", action="multiply", a=2, b=3))
@@ -232,18 +292,32 @@ async def test_graph_mutation_excludes_the_source_across_replay(
         original_human_prompts=((_SOURCE, text),),
         matrix_run_metadata={MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: [_SOURCE]},
     )
-    await _shut_down_after_showing(turn, running, "Working on it.", request=request)
+    storage = (
+        patch.object(ConversationStore, "_save", side_effect=OSError("process lost before save"))
+        if mutation_at == "lost-first-run"
+        else nullcontext()
+    )
+    with storage:
+        await _shut_down_after_showing(turn, running, "Working on it.", request=request)
+    if mutation_at == "lost-first-run":
+        assert not turn.agent_runs()
     await _restart_reply_runtime(turn)
     assert await turn.runner.generate_response(request) == Owned()
-    original, replay = turn.agent_runs()
-    assert original.status is replay.status is RunStatus.completed
-    assert (original.metadata or {})[GRAPH_MEMORY_INPUT_KEY]["admitted"] == [_SOURCE]
-    assert (replay.metadata or {})[GRAPH_MEMORY_INPUT_KEY]["admitted"] == []
-    mutated, other = (original, replay) if mutation_first else (replay, original)
-    [mutation] = mutated.tools or ()
-    assert mutation.tool_name == "memory"
-    assert mutation.is_error is False
-    assert all(call.tool_name != "memory" for call in other.tools or ())
+    *earlier, replay = turn.agent_runs()
+    assert replay.status is RunStatus.completed
+    assert (replay.metadata or {})[GRAPH_MEMORY_INPUT_KEY]["sources"] == ([] if mutation_first else [[_SOURCE, text]])
+    if earlier:
+        [original] = earlier
+        assert original.status is RunStatus.completed
+        assert (original.metadata or {})[GRAPH_MEMORY_INPUT_KEY]["sources"] == [[_SOURCE, text]]
+        mutated, other = (original, replay) if mutation_first else (replay, original)
+        [mutation] = mutated.tools or ()
+        assert mutation.tool_name == "memory"
+        assert mutation.is_error is False
+        assert all(call.tool_name != "memory" for call in other.tools or ())
+    assert [row["memory"] for row in await list_all_agent_memories("general", config, paths, limit=1)] == [
+        "I work at Orchard",
+    ]
     store = _FakeStore()
     assert await _pass(_worker(config, paths, store), config, now=time.time() + 5)
     assert not store.episodes

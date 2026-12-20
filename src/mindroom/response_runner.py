@@ -59,6 +59,7 @@ from mindroom.history.storage import has_queued_force_compaction, read_scope_sta
 from mindroom.history.turn_recorder import TurnRecorder
 from mindroom.hooks.execution import bot_judgment_observation
 from mindroom.judgment.cold_cache import idle_seconds_before_turn, select_cold_cache_model
+from mindroom.knowledge_graph.scope import authorized_graph_memory_scope
 from mindroom.llm.message_meta import EMPTY_META, MessageMeta
 from mindroom.matrix.conversation_hydration import ConversationReadError
 from mindroom.matrix.guarded_rooms import allowed_send, guarded_room
@@ -72,7 +73,7 @@ from mindroom.matrix_content_keys import (
     STREAM_STATUS_PENDING,
     collapsed_reply_content,
 )
-from mindroom.memory.graph_admission import human_input_record
+from mindroom.memory.graph_admission import human_input_record, memory_claim_scope
 from mindroom.message_target import MessageTarget
 from mindroom.mid_turn_judgment import create_mid_turn_gate
 from mindroom.orchestration.runtime import log_cancelled_response
@@ -862,6 +863,7 @@ class ResponseRunner:
         request: ResponseRequest,
         *,
         history_scope: HistoryScope,
+        execution_identity: ToolExecutionIdentity | None = None,
     ) -> ResponseRequest | SourceFate:
         """Claim the reply this request answers, after the first source gate passed.
 
@@ -875,6 +877,13 @@ class ResponseRunner:
             if not await self._follow_up_due(request):
                 return Unclaimed(UnclaimedReason.NOT_DUE)
             request = await self._tighten_follow_up_request(request)
+        graph = self._graph_input_name(request, execution_identity) if history_scope.kind == "agent" else None
+        # Authenticated handoffs claim their discovery originals, never the steward's carrier text.
+        originals = (
+            request.prompt_source_event_ids
+            if request.payload_preparation is not None and request.payload_preparation.human_route
+            else tuple(event_id for event_id, _ in request.original_human_prompts)
+        )
         handle = await self.deps.replies.claim(
             sources=request.sources,
             room_id=request.room_id,
@@ -885,6 +894,9 @@ class ResponseRunner:
             driving_edit_id=request.response_envelope.source_event_id if request.edit_regeneration else None,
             existing_event_id=request.existing_event_id,
             interactive_span_id=request.interactive_span_id,
+            memory_claim=(self._memory_claim_scope(request, graph), frozenset(originals))
+            if graph and originals
+            else None,
         )
         if handle is ClaimRefused.NOTHING_TO_RUN:
             self.deps.logger.info(
@@ -1476,6 +1488,7 @@ class ResponseRunner:
         *,
         history_scope: HistoryScope,
         reply_entity_names: tuple[str, ...] = (),
+        execution_identity: ToolExecutionIdentity | None = None,
     ) -> ResponseRequest | SourceFate:
         """Pass locked authorization and terminal-source gates, then claim the reply, before setup."""
         if not await self.locked.request_remains_authorized(request, reply_entity_names=reply_entity_names):
@@ -1486,7 +1499,11 @@ class ResponseRunner:
         if not isinstance(prepared, ResponseRequest):
             assert not isinstance(prepared, _TerminalClaimedSource)
             return prepared
-        claimed = await self._claim_reply_span(prepared, history_scope=history_scope)
+        claimed = await self._claim_reply_span(
+            prepared,
+            history_scope=history_scope,
+            execution_identity=execution_identity,
+        )
         if not isinstance(claimed, ResponseRequest):
             return claimed
         if claimed.on_reply_claimed is not None:
@@ -2040,6 +2057,7 @@ class ResponseRunner:
             request,
             history_scope=history_scope,
             reply_entity_names=member_names,
+            execution_identity=execution_identity,
         )
         if not isinstance(admitted, ResponseRequest):
             return admitted
@@ -3025,6 +3043,28 @@ class ResponseRunner:
             return resolved_model
         return selected
 
+    def _graph_input_name(self, request: ResponseRequest, identity: ToolExecutionIdentity | None) -> str | None:
+        config, paths = self.deps.runtime.config, self.deps.runtime_paths
+        origin = request.response_envelope.origin
+        if (
+            not uses_graph_memory(config, self.deps.agent_name)
+            or identity is None
+            or identity.requester_id != origin.requester_id
+            or request.contact is not None
+            or request.interactive_span_id is not None
+            or request.edit_regeneration
+            or request.rerun_of_event_id is not None
+            or not _requested_by_a_person(origin, config, paths)
+        ):
+            return None
+        scope = authorized_graph_memory_scope(self.deps.agent_name, config, paths, identity, None)
+        return scope.graph_name if scope is not None else None
+
+    @staticmethod
+    def _memory_claim_scope(request: ResponseRequest, graph: str) -> str:
+        envelope = request.response_envelope
+        return memory_claim_scope(graph, envelope.target.session_id, envelope.requester_id)
+
     async def _prepare_agent_turn(
         self,
         request: ResponseRequest,
@@ -3043,16 +3083,10 @@ class ResponseRunner:
         if (
             config is admission_config
             and request.original_human_prompts
-            and request.contact is None
-            and request.interactive_span_id is None
-            and not request.edit_regeneration
-            and request.rerun_of_event_id is None
-            and uses_graph_memory(config, self.deps.agent_name)
-            and _requested_by_a_person(request.response_envelope.origin, config, self.deps.runtime_paths)
+            and (graph := self._graph_input_name(request, execution_identity)) is not None
         ):
-            # A split retry can open a new reply, but only a source's first claim can admit it to Graph.
-            previously_claimed = await handle.runtime.store.replies.previously_claimed_sources(
-                handle.span_id,
+            admitted = await handle.runtime.store.replies.memory_sources(
+                self._memory_claim_scope(request, graph),
                 tuple(event_id for event_id, _ in request.original_human_prompts),
             )
             request = replace(
@@ -3060,14 +3094,11 @@ class ResponseRunner:
                 matrix_run_metadata={
                     **(request.matrix_run_metadata or {}),
                     GRAPH_MEMORY_INPUT_KEY: human_input_record(
-                        request.original_human_prompts,
-                        previously_claimed=previously_claimed,
+                        tuple(source for source in request.original_human_prompts if source[0] in admitted),
                         source_count=len(request.prompt_source_event_ids or request.sources.logical_source_event_ids),
-                        agent=self.deps.agent_name,
+                        graph=graph,
                         requester=request.response_envelope.origin.requester_id,
-                        config=config,
-                        runtime_paths=self.deps.runtime_paths,
-                        identity=execution_identity,
+                        cap=config.knowledge_graph.ingest.max_episode_chars,
                     ),
                 },
             )

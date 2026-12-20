@@ -97,6 +97,7 @@ from mindroom.config.resolution import (
     team_memory_backend,
     uses_graph_memory,
     uses_graph_store,
+    uses_knowledge_graph,
 )
 from mindroom.config.resolution import cheap_model as agent_cheap_model
 from mindroom.config.schema_hints import DashboardJsonSchema, dashboard_hint, redact_config_for_display
@@ -1886,17 +1887,10 @@ class Config(BaseModel):
         def selects_graph(backend: object) -> bool:
             return (self.memory.backend if backend is None else backend) == "graph"
 
-        def check(
-            name: str,
-            enabled: bool | None,
-            backend: object,
-            *,
-            active: bool = False,
-            edits: bool = False,
-        ) -> None:
-            nonlocal needs_model
-            legacy = self.defaults.knowledge_graph if enabled is None else enabled
-            graph = selects_graph(backend)
+        def legacy_enabled(flag: bool | None) -> bool:
+            return self.defaults.knowledge_graph if flag is None else flag
+
+        def check(name: str, legacy: bool, graph: bool, *, edits: bool = False) -> None:
             if legacy and graph:
                 msg = (
                     f"Agent {name!r} would ingest into the graph twice with knowledge_graph: true and "
@@ -1906,28 +1900,22 @@ class Config(BaseModel):
             if edits and not legacy:
                 msg = f"Agent {name!r} knowledge_graph_edits needs knowledge_graph: true"
                 raise ValueError(msg)
-            needs_model |= graph or (active and legacy)
 
         for name, agent in self.agents.items():
-            check(
-                name,
-                agent.knowledge_graph,
-                agent.memory_backend,
-                active=True,
-                edits=bool(agent.knowledge_graph_edits),
-            )
+            legacy, graph = uses_knowledge_graph(self, name), uses_graph_memory(self, name)
+            check(name, legacy, graph, edits=bool(agent.knowledge_graph_edits))
+            needs_model |= legacy or graph
         flag = TypeAdapter(bool | None)
         for name, template in self.personal_agents.items():
             agent = template.agent
-            check(f"personal_agents.{name}.agent", agent.knowledge_graph, agent.memory_backend)
+            graph = selects_graph(agent.memory_backend)
+            check(f"personal_agents.{name}.agent", legacy_enabled(agent.knowledge_graph), graph)
+            needs_model |= graph
             for user, overrides in template.users.items():
-                backend = overrides.get("memory_backend", agent.memory_backend)
-                if selects_graph(backend):
-                    check(
-                        f"personal_agents.{name}.users[{user}]",
-                        flag.validate_python(overrides.get("knowledge_graph", agent.knowledge_graph)),
-                        backend,
-                    )
+                if selects_graph(overrides.get("memory_backend", agent.memory_backend)):
+                    enabled = flag.validate_python(overrides.get("knowledge_graph", agent.knowledge_graph))
+                    check(f"personal_agents.{name}.users[{user}]", legacy_enabled(enabled), graph=True)
+                    needs_model = True
         settings = self.knowledge_graph
         if not needs_model:
             return self

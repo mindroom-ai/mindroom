@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from mindroom.ai_policy import agent_ai_policy_scope, allowed_tags, retained_destination
+from mindroom.ai_policy import agent_ai_policy_scope, is_retained_embedder_allowed
 from mindroom.approval.tool_approval import tool_may_require_approval
 from mindroom.authorization import is_sender_allowed_for_responder
 from mindroom.knowledge_graph.scope import authorized_graph_memory_scope
@@ -81,10 +81,7 @@ def authorized_recall_scope(  # noqa: PLR0911 - independent fail-closed authorit
     portable_search = not build.spec.model.capabilities.native_tool_search
     for policy in (config,) if live is None or live is config else (config, live):
         with agent_ai_policy_scope(policy, agent):
-            accepted = allowed_tags(policy.ai_policy, "embedding")
-            if accepted is not None and accepted.isdisjoint(
-                retained_destination(config.memory.embedder, policy.memory.embedder).tags,
-            ):
+            if not is_retained_embedder_allowed(config, policy):
                 return None
         if not _offers_memory_search(policy, agent, paths, identity, portable=portable_search):
             return None
@@ -120,7 +117,7 @@ def _offers_memory_search(
             or tool_may_require_approval(config, "memory", agent_name=agent, fixed_arguments={"action": "search"})
         ):
             return False
-        target = resolve_agent_execution(agent, config, paths, identity).worker_target
+        target = resolve_agent_execution(agent, config, paths, execution_identity=identity).worker_target
         functions, _ = tools.functions_for(entry, paths, target, validate_filters=True)
         if functions is None or "memory" not in functions:
             return False

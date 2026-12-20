@@ -102,6 +102,18 @@ def _upgrade_projected_event_type(transaction: Transaction, inspector: SchemaIns
     transaction.execute("ALTER TABLE unresolved_edits_with_type RENAME TO unresolved_edits")
 
 
+# LEGACY_COMPAT: Journal rows admitted without a first-memory-scope slot.
+# Legacy format: Journal event rows had no durable first-claim memory scope.
+# Last legacy release: v2026.12.569 at the Graph branch's pinned main; Graph claims were not released.
+# Handling: Keep these rows NULL; Graph cannot infer admission from unknown prior claims.
+# Coverage: the unknown-provenance case in tests/test_graph_memory_turns.py::test_split_graph_retries_keep_each_sources_original_admission.
+def _upgrade_first_memory_scope(transaction: Transaction, inspector: SchemaInspector) -> None:
+    columns = inspector.columns("journal_events")
+    if columns and "first_memory_scope" not in columns:
+        transaction.execute("ALTER TABLE journal_events ADD COLUMN first_memory_scope TEXT")
+        transaction.execute("ALTER TABLE journal_events ADD COLUMN memory_mutation BOOLEAN NOT NULL DEFAULT FALSE")
+
+
 type _JournalUpgrade = Callable[[Transaction, SchemaInspector], None]
 
 _JOURNAL_UPGRADES: tuple[_JournalUpgrade, ...] = (
@@ -117,6 +129,7 @@ _JOURNAL_UPGRADES: tuple[_JournalUpgrade, ...] = (
     _upgrade_turn_media_provenance,
     _upgrade_source_disposition,
     _upgrade_projected_event_type,
+    _upgrade_first_memory_scope,
 )
 
 

@@ -337,6 +337,8 @@ class _SpanToolCalls:
             call_id=call_id,
             entry_json=_entry_json(replace(entry, type="tool_call_started")),
             now_ns=time.time_ns(),
+            # Summary-only tool calls omit arguments, so an unknown memory action can't prove it was a read.
+            memory_mutation=tool_name == "memory" and (not args or args.get("action") in ("add", "update", "delete")),
         ):
             # A Stop committed before this start, or the span ended: the tool must not run. A synchronous tool's
             # hooks run on a thread the Stop's cancellation never reaches, so this refusal is what stops it.
@@ -657,6 +659,7 @@ class ReplyRuntime:
         driving_edit_id: str | None = None,
         existing_event_id: str | None = None,
         interactive_span_id: str | None = None,
+        memory_claim: tuple[str, frozenset[str]] | None = None,
     ) -> SpanHandle | ClaimRefused:
         """Claim the reply one span answers, its rows named by its sources, or say why no span opened."""
         empty = Presentation(
@@ -676,7 +679,7 @@ class ReplyRuntime:
         candidates = (request.span_id,) if interactive_span_id is None else (request.span_id, interactive_span_id)
         with self._expecting(candidates):
             applied = await self.committed(
-                await self.store.replies.claim(request, existing_event_id=existing_event_id),
+                await self.store.replies.claim(request, existing_event_id=existing_event_id, memory_claim=memory_claim),
             )
         return await self._opened(
             applied.transition,

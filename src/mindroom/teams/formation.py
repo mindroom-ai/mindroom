@@ -471,24 +471,24 @@ def _resolve_team_request(
             outcome=TeamOutcome.REJECT,
             reason=_team_resolution_reason(rejected_members, reason_prefix=reason_prefix),
         )
-    if not explicit and eligible_count == 1:
+    if explicit or eligible_count > 1:
+        return TeamResolution.team(
+            intent=intent,
+            requested_members=requested_members,
+            member_statuses=member_statuses,
+            mode=mode,
+        )
+    if eligible_count == 1:
         return TeamResolution.individual(
             intent=intent,
             requested_members=requested_members,
             member_statuses=member_statuses,
         )
-    if not explicit and eligible_count == 0:
-        return TeamResolution(
-            intent=intent,
-            requested_members=requested_members,
-            member_statuses=member_statuses,
-            outcome=TeamOutcome.NONE,
-        )
-    return TeamResolution.team(
+    return TeamResolution(
         intent=intent,
         requested_members=requested_members,
         member_statuses=member_statuses,
-        mode=mode,
+        outcome=TeamOutcome.NONE,
     )
 
 

@@ -6925,6 +6925,7 @@ depends_on = [
     "mindroom.usage.turn",
     "mindroom.usage.turn_storage",
     "mindroom.memory.graph_admission",
+    "mindroom.knowledge_graph.scope",
 ]
 
 [[modules]]
@@ -7504,7 +7505,6 @@ visibility = ["mindroom.memory._graph_backend"]
 [[modules]]
 path = "mindroom.memory.graph_admission"
 depends_on = [
-    "mindroom.knowledge_graph.scope",
     "mindroom.matrix.visible_body",
     "mindroom.memory.prompting",
 ]

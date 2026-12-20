@@ -406,12 +406,34 @@ def approval_released(
 # Claims
 
 
+def _memory_sources(
+    transaction: Transaction,
+    principal_id: str,
+    scope: str,
+    event_ids: tuple[str, ...],
+) -> set[str]:
+    """Return positively claimed originals without a durable memory mutation veto."""
+    if not event_ids:
+        return set()
+    placeholders = ", ".join("?" for _ in event_ids)
+    rows = transaction.fetchall(
+        f"""
+        SELECT event_id FROM journal_events
+        WHERE principal_id = ? AND event_id IN ({placeholders})
+          AND first_memory_scope = ? AND NOT memory_mutation
+        """,  # noqa: S608 - placeholders only
+        (principal_id, *event_ids, scope),
+    )
+    return {str(row["event_id"]) for row in rows}
+
+
 def claim(
     transaction: Transaction,
     principal_id: str,
     request: rl.ClaimRequest,
     *,
     existing_event_id: str | None = None,
+    memory_claim: tuple[str, frozenset[str]] | None = None,
 ) -> AppliedTransition:
     """Find the reply a span continues and claim it, in one transaction.
 
@@ -457,7 +479,24 @@ def claim(
         admitted = journal.admitted_membership_owner(transaction, principal_id, request.sources.pending_event_ids[0])
         if admitted is not None:
             request = replace(request, membership_epoch=admitted[1])
-    return apply(transaction, principal_id, rl.claim(request, context))
+    applied = apply(transaction, principal_id, rl.claim(request, context))
+    if (span := applied.transition.claimed) is not None:
+        scope, eligible = memory_claim or ("-", frozenset())
+        for event_id in sorted(set(span.sources.logical_source_event_ids) | set(span.sources.discovery_event_ids)):
+            transaction.execute(
+                """
+                UPDATE journal_events SET first_memory_scope = ?
+                WHERE principal_id = ? AND room_id = ? AND event_id = ? AND first_memory_scope = ''
+                  AND kind IN ('message', 'media')
+                  AND NOT EXISTS (
+                    SELECT 1 FROM reply_span_sources AS prior
+                    WHERE prior.principal_id = journal_events.principal_id AND prior.event_id = journal_events.event_id
+                      AND prior.role IN ('logical', 'discovery') AND prior.span_id <> ?
+                  )
+                """,
+                (scope if event_id in eligible else "-", principal_id, request.room_id, event_id, span.span_id),
+            )
+    return applied
 
 
 # ---------------------------------------------------------------------------
@@ -886,6 +925,7 @@ def _start_tool_call(
     call_id: str,
     entry_json: str,
     now_ns: int,
+    memory_mutation: bool = False,
 ) -> bool:
     """Record a tool call before it runs only while its span may still start one; return whether it may run."""
     span = reply_spans.load(transaction, principal_id, span_id)
@@ -900,6 +940,16 @@ def _start_tool_call(
         entry_json=entry_json,
         now_ns=now_ns,
     )
+    if memory_mutation:
+        sources = span.sources.discovery_event_ids or span.sources.logical_source_event_ids
+        if len(sources) == 1:
+            transaction.execute(
+                """
+                UPDATE journal_events SET memory_mutation = TRUE
+                WHERE principal_id = ? AND event_id = ? AND first_memory_scope NOT IN ('', '-') AND NOT memory_mutation
+                """,
+                (principal_id, sources[0]),
+            )
     return True
 
 
@@ -1008,11 +1058,19 @@ class ReplyStore(PrincipalRows):
         """Return every span of one reply, oldest first."""
         return await self._read(reply_spans.for_reply, reply_id)
 
-    async def previously_claimed_sources(self, span_id: str, event_ids: tuple[str, ...]) -> set[str]:
-        """Return the originals already claimed by other spans of this principal."""
-        return await self._read(reply_spans.previously_claimed_sources, span_id, event_ids)
+    async def memory_sources(self, scope: str, event_ids: tuple[str, ...]) -> set[str]:
+        """Return originals durably allowed to teach this memory scope."""
+        return await self._read(_memory_sources, scope, event_ids)
 
-    async def start_tool_call(self, *, span_id: str, call_id: str, entry_json: str, now_ns: int) -> bool:
+    async def start_tool_call(
+        self,
+        *,
+        span_id: str,
+        call_id: str,
+        entry_json: str,
+        now_ns: int,
+        memory_mutation: bool = False,
+    ) -> bool:
         """Record a tool call before the tool runs, when its span may still start one; return whether it may run."""
         return await self._write(
             _start_tool_call,
@@ -1020,6 +1078,7 @@ class ReplyStore(PrincipalRows):
             call_id=call_id,
             entry_json=entry_json,
             now_ns=now_ns,
+            memory_mutation=memory_mutation,
         )
 
     async def record_tool_call(self, *, span_id: str, call_id: str, entry_json: str, now_ns: int) -> None:
@@ -1048,9 +1107,15 @@ class ReplyStore(PrincipalRows):
         """Return the bot instance that owns this principal's replies now."""
         return await self._read(reply_messages.active_generation)
 
-    async def claim(self, request: rl.ClaimRequest, *, existing_event_id: str | None = None) -> AppliedTransition:
+    async def claim(
+        self,
+        request: rl.ClaimRequest,
+        *,
+        existing_event_id: str | None = None,
+        memory_claim: tuple[str, frozenset[str]] | None = None,
+    ) -> AppliedTransition:
         """Find and claim the reply one span continues; see ``claim``."""
-        return await self._write(claim, request, existing_event_id=existing_event_id)
+        return await self._write(claim, request, existing_event_id=existing_event_id, memory_claim=memory_claim)
 
     async def decide(
         self,

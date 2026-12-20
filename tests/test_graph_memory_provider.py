@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, patch
@@ -44,8 +45,10 @@ from tests.test_knowledge_graph_ingestion import T0, _FakeStore, _no_redactions,
 from tests.test_knowledge_graph_store import _HashEmbedder, _seed_fact
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncIterator, Callable
     from pathlib import Path
 
+    from mindroom.constants import RuntimePaths
     from mindroom.llm.runs import RunRecord
 
 
@@ -58,6 +61,17 @@ def _config(*, private: bool = False) -> Config:
             "knowledge_graph": {"model": "luna", "ingest": {"idle_seconds": 1}},
         },
     )
+
+
+@asynccontextmanager
+async def _installed_store(config: Callable[[], Config], paths: RuntimePaths) -> AsyncIterator[GraphitiStore]:
+    store = GraphitiStore(config, paths, asyncio.get_running_loop())
+    set_knowledge_graph_store(store)
+    try:
+        yield store
+    finally:
+        set_knowledge_graph_store(None)
+        await store.close()
 
 
 def _extraction_result(kind: type, facts: list[str]) -> dict:
@@ -100,10 +114,10 @@ async def test_graph_ingestion_crud_and_restart(tmp_path: Path) -> None:  # noqa
         run.metadata[MATRIX_SOURCE_EVENT_IDS_METADATA_KEY] = ["$human"]
         run.metadata[MATRIX_SEEN_EVENT_IDS_METADATA_KEY] = ["$seen"]
         run.metadata[GRAPH_MEMORY_INPUT_KEY] = {
+            "claim_bound": True,
             "graph": scope.graph_name,
             "sender": "@alice:x",
             "source_count": 1,
-            "admitted": ["$human", "$seen"],
             "sources": [["$human", "; ".join(graph_facts)], ["$seen", "Observed context, not answered input"]],
         }
 
@@ -125,9 +139,7 @@ async def test_graph_ingestion_crud_and_restart(tmp_path: Path) -> None:  # noqa
         patch.object(graph_store_module, "create_configured_embedder", return_value=_HashEmbedder()),
         patch.object(MindRoomLLMClient, "_extract", new=extract_mock),
     ):
-        store = GraphitiStore(lambda: config, paths, asyncio.get_running_loop())
-        set_knowledge_graph_store(store)
-        try:
+        async with _installed_store(lambda: config, paths) as store:
             worker = KnowledgeGraphIngestionWorker(**options, store=store)
             assert await _pass(worker, config, now=T0 + 20)
             facts = await list_all_agent_memories(*caller)
@@ -147,16 +159,11 @@ async def test_graph_ingestion_crud_and_restart(tmp_path: Path) -> None:  # noqa
             assert replacement is not None
             assert replacement["memory"] == "Alice works remotely"
             assert "metadata" not in replacement  # Never cite old evidence for corrected text.
-        finally:
-            set_knowledge_graph_store(None)
-            await store.close()
         extracted = extract_mock.await_count
         # Crash window: the episode committed, but its cursor did not. Replay still sees that original source ID.
         cursor = paths.storage_root / "knowledge_graph" / "ingestion" / f"{scope.graph_name}.json"
         cursor.unlink()
-        store = GraphitiStore(lambda: config, paths, asyncio.get_running_loop())
-        set_knowledge_graph_store(store)
-        try:
+        async with _installed_store(lambda: config, paths) as store:
             assert await _pass(
                 KnowledgeGraphIngestionWorker(**options, store=store),
                 config,
@@ -171,9 +178,7 @@ async def test_graph_ingestion_crud_and_restart(tmp_path: Path) -> None:  # noqa
             await update_agent_memory(mentor["id"], "Alice mentors at Grove", *caller)
             await delete_agent_memory(note["id"], *caller)
             await add_agent_memory("An exact note remains after a graph reset", *caller)
-            config = config.model_copy(
-                update={"knowledge_graph": config.knowledge_graph.model_copy(update={"generation": 1})},
-            )
+            config = _new_generation(config)
             caller = ("mind", config, paths)
             assert graph_scope("mind", config, paths, None) != scope
             assert await _pass(
@@ -186,9 +191,6 @@ async def test_graph_ingestion_crud_and_restart(tmp_path: Path) -> None:  # noqa
                 "An exact note remains after a graph reset",
                 "Alice mentors at Grove",
             }
-        finally:
-            set_knowledge_graph_store(None)
-            await store.close()
 
 
 def _ids(rows: list[dict]) -> set[str]:
@@ -213,10 +215,10 @@ async def test_idle_ingestion_ignores_an_approval_pending_save_and_its_denial(tm
             assert run.metadata is not None
             run.metadata[MATRIX_SOURCE_EVENT_IDS_METADATA_KEY] = [event_id]
             run.metadata[GRAPH_MEMORY_INPUT_KEY] = {
+                "claim_bound": True,
                 "graph": scope.graph_name,
                 "sender": "@alice:x",
                 "source_count": 1,
-                "admitted": [event_id] if run.run_id in ("original", "save") else [],
                 "sources": [[event_id, text]],
             }
         runs[1].tools = [
@@ -267,9 +269,7 @@ async def test_same_text_records_are_independently_editable(tmp_path: Path, firs
     scope = graph_scope(*caller, None)
     saved = "Alice works at Orchard"
     with patch.object(graph_store_module, "create_configured_embedder", return_value=_HashEmbedder()):
-        store = GraphitiStore(lambda: config, paths, asyncio.get_running_loop())
-        set_knowledge_graph_store(store)
-        try:
+        async with _installed_store(lambda: config, paths) as store:
             learned, sibling = [
                 f"gf:{await _seed_fact(store, scope, fact=saved, source_description=source, valid_at=datetime.now(UTC))}"
                 for source in ("memory_human: first", "memory_human: second")
@@ -305,9 +305,6 @@ async def test_same_text_records_are_independently_editable(tmp_path: Path, firs
             await delete_agent_memory(other, *caller)
             assert _ids(await list_all_agent_memories(*caller, limit=1)) == {sibling}
             assert _ids((await search_agent_memories(saved, *caller, limit=1)).results) == {sibling}
-        finally:
-            set_knowledge_graph_store(None)
-            await store.close()
 
 
 @pytest.mark.asyncio
@@ -319,9 +316,7 @@ async def test_current_validity_applies_before_the_limit(tmp_path: Path) -> None
     past = datetime.now(UTC) - timedelta(days=1)
     future = past + timedelta(days=2)
     with patch.object(graph_store_module, "create_configured_embedder", return_value=_HashEmbedder()):
-        store = GraphitiStore(lambda: config, paths, asyncio.get_running_loop())
-        set_knowledge_graph_store(store)
-        try:
+        async with _installed_store(lambda: config, paths) as store:
             current = await _seed_fact(
                 store,
                 scope,
@@ -350,9 +345,6 @@ async def test_current_validity_applies_before_the_limit(tmp_path: Path) -> None
             hits = await search_agent_memories("red striped umbrella", *caller, limit=1)
             assert hits.degraded_reason is None
             assert _ids(hits.results) == {f"gf:{current}"}
-        finally:
-            set_knowledge_graph_store(None)
-            await store.close()
 
 
 @pytest.mark.asyncio
@@ -395,9 +387,7 @@ async def test_full_note_matches_leave_a_slot_for_graph_search(tmp_path: Path) -
         await add_agent_memory(text, *caller)
     query = "I work at Orchard"
     with patch.object(graph_store_module, "create_configured_embedder", return_value=_HashEmbedder()):
-        store = GraphitiStore(lambda: config, paths, asyncio.get_running_loop())
-        set_knowledge_graph_store(store)
-        try:
+        async with _installed_store(lambda: config, paths) as store:
             fact = await _seed_fact(
                 store,
                 graph_scope(*caller, None),
@@ -414,9 +404,6 @@ async def test_full_note_matches_leave_a_slot_for_graph_search(tmp_path: Path) -
                 degraded = await search_agent_memories(query, *caller, limit=3)
             assert degraded.degraded_reason == detail
             assert len(degraded.results) == 3
-        finally:
-            set_knowledge_graph_store(None)
-            await store.close()
     outage = await search_agent_memories(query, *caller, limit=3)
     assert outage.degraded_reason == "graph search is unavailable"
     assert len(outage.results) == 3

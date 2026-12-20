@@ -1,9 +1,7 @@
-"""Turn stored runs into graph episodes.
+"""Turn stored runs into graph episodes with source-specific provenance.
 
-Episodes come only from what was said and what tools returned, never from text the model writes for the graph.
-Each episode has one kind, because Graphiti records provenance per episode: ``conversation`` holds what people and the
-agent said, each line labeled with its speaker's one name, and ``tool_results`` holds what the tools the model chose
-returned. Each episode carries the agents and people it knows, whose names the extraction instructions list.
+Graph memory learns only from original human input bound to the graph at first claim.
+Legacy graph episodes use conversation utterances and observed tool results as separate evidence.
 """
 
 from __future__ import annotations
@@ -11,7 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import partial
 from typing import TYPE_CHECKING, Literal
@@ -221,7 +219,8 @@ def render_episodes(
     def flush() -> None:
         if lines and newest is not None and progress is not None:
             known = names.known_entities(agent_name, speakers)
-            episode = _episode(episode_kind, lines, newest, settings, calls, known)
+            source_id = f"{newest.session_id} {newest.run_id}"
+            episode = _episode(episode_kind, source_id, lines, newest, settings, calls, known)
             rendered.append(RenderedEpisode(episode, progress, run_requester(newest)))
         lines.clear()
         calls.clear()
@@ -263,17 +262,21 @@ def render_episodes(
 
 def _graph_admission(run: RunRecord, graph_name: str, requester: str | None) -> dict[str, object] | None:
     proof = (run.metadata or {}).get(GRAPH_MEMORY_INPUT_KEY)
-    if isinstance(proof, dict) and proof.get("graph") == graph_name and proof.get("sender") == requester:
+    if (
+        isinstance(proof, dict)
+        and proof.get("claim_bound") is True
+        and proof.get("graph") == graph_name
+        and proof.get("sender") == requester
+    ):
         return proof
     return None
 
 
-def _graph_source_policies(
+def _graph_mutation_vetoes(
     attempts: Sequence[LoggedRun],
     graph_name: str,
-) -> tuple[set[tuple[str, str]], set[str]]:
-    """Collect affirmative admissions and singleton mutation vetoes from this session only."""
-    admitted: set[tuple[str, str]] = set()
+) -> set[str]:
+    """Keep singleton mutation vetoes from this session, including unfinished runs."""
     excluded: set[str] = set()
     for _, run in attempts:
         if not isinstance(run, RunRecord):
@@ -283,11 +286,6 @@ def _graph_source_policies(
         if proof is None or requester is None:
             continue
         actual = source_event_ids(run.metadata)
-        first = proof.get("admitted")
-        if isinstance(first, list):
-            admitted.update(
-                (event_id, requester) for event_id in first if isinstance(event_id, str) and event_id in actual
-            )
         if proof.get("source_count") != 1:
             continue  # A batch cannot attribute a mutation to any one sibling.
         if not any(
@@ -300,7 +298,7 @@ def _graph_source_policies(
             source = sources[0]
             if isinstance(source, list) and len(source) == 2 and isinstance(source[0], str) and source[0] in actual:
                 excluded.add(source[0])
-    return admitted, excluded
+    return excluded
 
 
 def render_human_episodes(
@@ -318,10 +316,10 @@ def render_human_episodes(
     """Project eligible input from the redaction-checked turns, with vetoes from the same snapshot's whole log.
 
     The first eligible occurrence owns the event's position, even if the cursor is already past it.
-    Unfinished attempts can prove the original admission or a veto, never supply episode text.
+    Unfinished attempts can supply a veto, never episode text.
     """
     episodes: list[RenderedEpisode] = []
-    admitted, seen = _graph_source_policies(attempts, graph_name)
+    seen = _graph_mutation_vetoes(attempts, graph_name)
     for seq, run in completed:
         if not isinstance(run, RunRecord) or is_recovered_run(run) or is_interrupted_replay_run(run):
             continue
@@ -343,12 +341,7 @@ def render_human_episodes(
             if not isinstance(source, list) or len(source) != 2 or not all(isinstance(item, str) for item in source):
                 continue
             event_id, text = source
-            if (
-                event_id in seen
-                or event_id not in answered
-                or (event_id, requester) not in admitted
-                or not event_id.startswith("$")
-            ):
+            if event_id in seen or event_id not in answered or not event_id.startswith("$"):
                 continue
             seen.add(event_id)
             progress = (seq, index)
@@ -356,6 +349,7 @@ def render_human_episodes(
                 continue
             episode = _episode(
                 "memory_human",
+                event_id,
                 [f"{by.name}: {one_line(_clean(text, settings.max_episode_chars))}"],
                 run,
                 settings,
@@ -365,7 +359,7 @@ def render_human_episodes(
             # A source is one stable episode, independent of batches, run IDs and ingestion settings.
             episodes.append(
                 RenderedEpisode(
-                    replace(episode, name=f"memory_human {event_id}"),
+                    episode,
                     progress,
                     requester,
                 ),
@@ -410,6 +404,7 @@ def _episode_items(
 
 def _episode(
     kind: EpisodeKind,
+    source_id: str,
     lines: list[str],
     last_run: AnyRunRecord,
     settings: KnowledgeGraphIngestConfig,
@@ -424,7 +419,7 @@ def _episode(
         description = f"{description}; calls: {listed}{more}"
     return EpisodeInput(
         kind=kind,
-        name=f"{kind} {last_run.session_id} {last_run.run_id}",
+        name=f"{kind} {source_id}",
         body="\n".join(lines)[: settings.max_episode_chars],
         source_description=description,
         reference_time=datetime.fromtimestamp(last_run.created_at, UTC),
