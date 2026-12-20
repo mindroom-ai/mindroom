@@ -376,6 +376,10 @@ async def _start_job(stack: LocalWorkflowStack, source: str, **arguments: object
     return handle
 
 
+async def _amend(stack: LocalWorkflowStack, run_id: str, *, source: str, reason: str) -> dict[str, str]:
+    return json.loads(await stack.call("workflow_write", action="amend", run_id=run_id, source=source, reason=reason))
+
+
 async def _ended_job(stack: LocalWorkflowStack, job_id: str) -> BackgroundJob:
     async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
         return (await stack.jobs.wait(job_id, owner=stack.context.execution_identity, depth=0)).job

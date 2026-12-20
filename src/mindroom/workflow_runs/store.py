@@ -2076,7 +2076,7 @@ def _offer_cut(
 
 
 def _proved_skip_cut(cut: list[WorkflowNode], group_key: str) -> bool:
-    """Prove a skip-only failure at the end of a root group or a chain of inline saved run() calls."""
+    """Prove a recorded skip in the reported fan-out at a root or inline saved run() boundary."""
     groups = {node.key: node for node in cut if node.kind == "group" and node.state is WorkflowNodeState.COMPLETED}
     fanout = groups.get(group_key)
     if fanout is None or fanout.request.get("op") not in {"parallel", "foreach"}:
@@ -2090,14 +2090,14 @@ def _proved_skip_cut(cut: list[WorkflowNode], group_key: str) -> bool:
         anchor = parent
     if any(not node.lane and node.idx > anchor.idx for node in cut):
         return False
-    root_prefix = f"/{anchor.idx}:"
     fanout_prefix = f"{fanout.lane}/{fanout.idx}:"
-    errors = [
-        node for node in cut if node.lane.startswith(root_prefix) and node.state is not WorkflowNodeState.COMPLETED
-    ]
-    return any(node.lane.startswith(fanout_prefix) for node in errors) and all(
-        node.kind == "agent" and node.state is WorkflowNodeState.FAILED and (node.error or {}).get("kind") == "skipped"
-        for node in errors
+    # Only the SDK sees which errors escaped; every row, even a handled failure, still needs exact replay.
+    return any(
+        node.lane.startswith(fanout_prefix)
+        and node.kind == "agent"
+        and node.state is WorkflowNodeState.FAILED
+        and (node.error or {}).get("kind") == "skipped"
+        for node in cut
     )
 
 

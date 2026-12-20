@@ -1873,7 +1873,6 @@ async def _finish(
                 and continuation is not None
                 and (launch := engine.launch_for(run)) is not None
                 and launch.supports_skip_cut
-                and not engine.shutting_down
                 and await _can_offer_skip_cut(engine, run)
             ):
                 await amendments.offer_at_cut(
@@ -1881,7 +1880,6 @@ async def _finish(
                     run,
                     f"skip:{skipped_group}",
                     skipped_group=skipped_group,
-                    drain_safe=True,
                     compatible=True,
                 )
             amendments.write_fence(engine, run, drain_safe=True)

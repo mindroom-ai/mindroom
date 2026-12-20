@@ -10,6 +10,8 @@ An intentional skip occupies its original error index in `PartialFailure` and is
 Explicit reruns and changed calls retain their usual meaning.
 For an unprepared script, queue a complete amendment before requesting the skip, then offer it only at an uncaught skip-only fan-out failure after the join.
 This cut needs recorded skip evidence, not an exception name supplied by the script, and the candidate must prove the same prefix, including any enclosing saved-source pin, before it can do any new work.
+Only the SDK can distinguish handled lane failures from escaping errors, but even handled failures must replay exactly.
+A skip-only report with a pending amendment cannot drain as a terminal failure during shutdown, so recovery can still offer a queued rescue without applying an interrupted validation.
 A worker that did not negotiate the failure cut cannot skip reviewers, but keeps its ordinary amendment behavior.
 A mid-group rewrite could abandon active peers, and treating this as retryable cancellation or building a second replay engine could rerun a reviewer or lose a result.
 Without a valid candidate or a handler in the original script, the run still fails with its recorded results intact.

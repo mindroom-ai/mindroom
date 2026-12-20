@@ -153,6 +153,9 @@ async def offer_at_cut(
     _require_current(engine, run)
     if not engine.shutting_down and run.run_id not in engine.validations:
         await _offer(engine, run, cut, compatible=compatible, drain_safe=drain_safe, skipped_group=skipped_group)
+    if skipped_group is not None and engine.shutting_down:
+        # Drain failures with nothing to rescue rather than replay calls an unamended restart need not protect.
+        drain_safe = await run_blocking_until_complete(engine.store.pending_amendment, run.run_id) is None
     if (active := _parked_validation(engine, run, drain_safe=drain_safe)) is not None:
         if cut == active.cut:
             raise AmendmentControl("offer", revision=active.revision, source=active.source)  # noqa: EM101 - Protocol action, not an error message.
