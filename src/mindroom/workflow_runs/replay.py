@@ -21,7 +21,7 @@ from mindroom.workflow_runs.models import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator
+    from collections.abc import Callable, Iterable, Iterator
 
     from mindroom.workflow_runs.models import NodeRequest
 
@@ -305,19 +305,26 @@ def owns_child_group(parent: WorkflowNode, group: WorkflowNode) -> bool:
     return group_start is None or parent_start is None or group_start >= parent_start
 
 
-def fanout_branch(node: WorkflowNode, group: WorkflowNode | None) -> int | None:
-    """Return the node's index within its current parallel/foreach group, if any."""
-    if (
-        group is None
-        or group.stale
-        or node.stale
-        or group.attempt != node.attempt
-        or group.kind != "group"
-        or group.request.get("op") not in ("parallel", "foreach")
-        or node.lane not in (members := group.members or ())
-    ):
+def fanout_branch(
+    node: WorkflowNode,
+    get_node: Callable[[str, str], WorkflowNode | None],
+) -> tuple[WorkflowNode, int] | None:
+    """Find the nearest current fan-out and branch index, looking through inline saved workflows only."""
+    if node.stale:
         return None
-    return members.index(node.lane)
+    lane = node.lane
+    while (key := parent_group(lane)) is not None:
+        group = get_node(node.run_id, key)
+        if group is None or group.stale or group.attempt != node.attempt or group.kind != "group":
+            break
+        op = group.request.get("op")
+        if op in ("parallel", "foreach"):
+            members = group.members or ()
+            return (group, members.index(lane)) if lane in members else None
+        if op != "run" or group.state is not WorkflowNodeState.COMPLETED or group.members != (lane,):
+            break
+        lane, _ = split_key(key)
+    return None
 
 
 def parent_group(lane: str) -> str | None:

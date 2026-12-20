@@ -158,6 +158,7 @@ These guarantees cover recorded workflow SDK calls, not file writes, subprocesse
 ### Skip a running reviewer
 
 Find the running standalone `agent()` call with `workflow_read(action="get", run_id=...)`, then use `action="node"` to read its `branch.group_id` and zero-based `branch.index` in `parallel()` or `foreach()`.
+This also works when a fan-out item calls the reviewer through an inline saved `run()`.
 If the current script handles the intended skip, request it directly; otherwise **first** queue a complete `amend` that wraps the identical group or its enclosing saved `run()` with a handler like this, using the reported index:
 
 ```python
@@ -179,6 +180,8 @@ Older workflow workers refuse the skip without stopping the reviewer.
 A `requested` receipt is not proof of a skip: inspect `action="node"` for the real outcome, and check `action="get"` for the amendment decision and final report.
 An answer that won the race is kept, and the pending amendment can still apply at an ordinary cut.
 A stop with unknown effects is not a clean skip or an undo.
+If a reviewer may need to be skipped, give it the review material upfront or use known read-only tools.
+Even `git diff` through a general shell tool can count as a possible write and prevent a clean skip.
 The skip-specific cut opens only after the group has settled and the original would fail from the skip alone.
 An uncaught failure without an accepted replacement still fails the run, with the other results retained at their original positions.
 Ordinary resume of the same call reuses a clean skip; use explicit `rerun` to retry it deliberately.

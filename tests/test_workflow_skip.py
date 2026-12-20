@@ -211,6 +211,68 @@ async def test_live_skip_keeps_nine_reviews_and_continues(
     await wait_for_status(stack.jobs, handle["job_id"], "completed")
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("workflow_database", ["sqlite", "postgres"], indirect=True)
+async def test_skip_inside_saved_foreach_item_uses_the_outer_index(
+    parity_stack: LocalWorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Inline saved calls are transparent to the foreach result and the indexed skip rescue."""
+    stack = parity_stack
+    model, entered, _ = _hold_one_reviewer(stack, monkeypatch, peer_count=0)
+    workspace = stack.context.agent_workspace_root(create=True)
+    save_source(workspace, "review", 'from mindroom.workflow import run\n\ndef main(args): return run("inner", args)\n')
+    save_source(
+        workspace,
+        "inner",
+        """\
+from mindroom.workflow import agent, tool
+
+
+def main(args):
+    if args["prompt"] == "peer":
+        return tool("counter", "append", cached=False, line="peer report")
+    return agent(args["prompt"])
+""",
+    )
+    source = """\
+from mindroom.workflow import AgentError, PartialFailure, foreach, run
+
+
+def reviews():
+    return foreach(["peer", "review"], lambda prompt: run("review", {"prompt": prompt}))
+
+
+def main(args):
+    return reviews()
+"""
+    candidate = source.replace(
+        "    return reviews()",
+        """    try:
+        return reviews()
+    except PartialFailure as exc:
+        if set(exc.errors) != {1} or not isinstance(exc.errors[1], AgentError) or exc.errors[1].kind != "skipped":
+            raise
+        return exc.results""",
+    )
+    handle = await _start_job(stack, source)
+    run_id = handle["run_id"]
+    await stack.until(entered.is_set)
+    reviewer = await _working_review(stack)
+    node_id = f"n{reviewer.seq}"
+    detail = json.loads(await stack.call("workflow_read", action="node", run_id=run_id, node_id=node_id))
+    group = stack.store.get_node(run_id, "@0")
+    assert group is not None
+    assert detail.get("branch") == {"group_id": f"n{group.seq}", "index": 1}
+    assert (await _amend(stack, run_id, source=candidate, reason="Use the peer report"))["status"] == "queued"
+    await stack.call("workflow_write", action="skip", run_id=run_id, node_id=node_id, reason="Enough")
+    done = await stack.engine.wait(run_id)
+    assert (done.state, done.result) == (WorkflowRunState.COMPLETED, ["appended", None])
+    assert [decision.status for decision in stack.store.amendments(run_id)] == ["applied"]
+    assert (len(model.requests), stack.counting_tool.lines) == (1, ["peer report"])
+    await wait_for_status(stack.jobs, handle["job_id"], "completed")
+
+
 async def _working_review(stack: LocalWorkflowStack) -> WorkflowNode:
     run_id = stack.run_id
 

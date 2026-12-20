@@ -94,7 +94,6 @@ from mindroom.workflow_runs.replay import (
     indeterminate,
     is_direct_agent,
     may_have_written,
-    parent_group,
     receipt,
     unless_proven,
 )
@@ -809,13 +808,11 @@ async def skip_agent(
         or not node.handle.dispatched
         or not is_direct_agent(node)
         or node.handle.ref != _turn_job_id(run, node.key, node.generation, 1)
-        or (group_key := parent_group(node.lane)) is None
         or runtime is None
         or runtime.jobs.retained_job(node.handle.ref) is None
     ):
         raise WorkflowRunStoreError(_SKIP_TARGET)
-    group = await run_blocking_until_complete(engine.store.get_node, run.run_id, group_key)
-    if fanout_branch(node, group) is None:
+    if await run_blocking_until_complete(fanout_branch, node, engine.store.get_node) is None:
         raise WorkflowRunStoreError(_SKIP_TARGET)
     refusal = engine.live_control_refusal(run)
 
@@ -1457,6 +1454,7 @@ def _turn_outcome(
         cause = "timeout" if kind == "timeout" else outcome.cause
         return indeterminate(node, text or None, cause=cause)
     state = WorkflowNodeState.CANCELLED if kind == "cancelled" else WorkflowNodeState.FAILED
+    # Keep kind first: the store uses that JSON prefix to preserve skips without parsing diagnostics.
     return state, None, {"kind": kind, "message": text}
 
 

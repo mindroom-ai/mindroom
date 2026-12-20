@@ -88,7 +88,7 @@ from mindroom.workflow_runs.models import (
 )
 from mindroom.workflow_runs.nodes import resolve_source
 from mindroom.workflow_runs.peers import all_messages, all_state, steer
-from mindroom.workflow_runs.replay import calling_node, fanout_branch, nested_key, parent_group, result_digest
+from mindroom.workflow_runs.replay import calling_node, fanout_branch, nested_key, result_digest
 from mindroom.workflow_runs.saved import list_saved, save_source
 from mindroom.workflow_runs.start import (
     preflight_source,
@@ -1396,10 +1396,9 @@ def _node_detail(store: WorkflowRunStore, node: WorkflowNode) -> dict[str, objec
         "links": node.links,
         "runtime": node_runtime_facts(node, usage),
     }
-    if not node.stale and (key := parent_group(node.lane)) is not None:
-        group = store.get_node(node.run_id, key)
-        if group is not None and (index := fanout_branch(node, group)) is not None:
-            detail["branch"] = {"group_id": f"n{group.seq}", "index": index}
+    if (branch := fanout_branch(node, store.get_node)) is not None:
+        group, index = branch
+        detail["branch"] = {"group_id": f"n{group.seq}", "index": index}
     return detail
 
 

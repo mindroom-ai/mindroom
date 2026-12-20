@@ -2251,6 +2251,8 @@ def _forget_after(connection: WorkflowConnection, run_id: str, key: str, attempt
     # A reservation is attempt zero; the engine creates nodes only after the first attempt starts.
     if attempt <= 1:
         return
+    # Agent outcomes write kind first. Read only that prefix: PostgreSQL jsonb rejects even an escaped NUL.
+    skip_prefix = _dumps({"kind": "skipped"})[:-1]
     if isinstance(connection, PostgresConnection):
         lanes: list[str] = []
         indices: list[int] = []
@@ -2264,7 +2266,7 @@ def _forget_after(connection: WorkflowConnection, run_id: str, key: str, attempt
             """
             UPDATE workflow_nodes n SET digest = ? WHERE run_id = ?
             AND state != 'indeterminate' AND digest != '' AND attempt < ? AND protected = 0
-            AND (state != 'failed' OR kind != 'agent' OR error_json::jsonb ->> 'kind' IS DISTINCT FROM 'skipped')
+            AND (state != 'failed' OR kind != 'agent' OR substr(error_json, 1, ?) != ?)
             AND EXISTS (
                 SELECT 1 FROM unnest(?::text[], ?::bigint[]) AS g(lane, idx)
                 WHERE (n.lane = g.lane AND n.idx > g.idx)
@@ -2272,7 +2274,7 @@ def _forget_after(connection: WorkflowConnection, run_id: str, key: str, attempt
                       AND COALESCE(substring(substr(n.lane, char_length(g.lane) + 2) FROM '^[+-]{0,1}[0-9]+')::bigint, 0) > g.idx)
             )
             """,
-            (DIRTY_DIGEST, run_id, attempt, lanes, indices),
+            (DIRTY_DIGEST, run_id, attempt, len(skip_prefix), skip_prefix, lanes, indices),
         )
         return
     group = key
@@ -2281,11 +2283,20 @@ def _forget_after(connection: WorkflowConnection, run_id: str, key: str, attempt
         connection.execute(
             "UPDATE workflow_nodes SET digest = :dirty WHERE run_id = :run "
             "AND state != 'indeterminate' AND digest != '' "
-            "AND (state != 'failed' OR kind != 'agent' OR json_extract(error_json, '$.kind') IS NOT 'skipped') "
+            "AND (state != 'failed' OR kind != 'agent' OR substr(error_json, 1, :skip_size) != :skip) "
             "AND attempt < :attempt AND protected = 0 "
             "AND ((lane = :lane AND idx > :idx) "
             "OR (substr(lane, 1, :size + 1) = :lane || '/' AND CAST(substr(lane, :size + 2) AS INTEGER) > :idx))",
-            {"dirty": DIRTY_DIGEST, "run": run_id, "attempt": attempt, "lane": lane, "idx": index, "size": len(lane)},
+            {
+                "dirty": DIRTY_DIGEST,
+                "run": run_id,
+                "attempt": attempt,
+                "lane": lane,
+                "idx": index,
+                "size": len(lane),
+                "skip_size": len(skip_prefix),
+                "skip": skip_prefix,
+            },
         )
         group = parent_group(lane)
 

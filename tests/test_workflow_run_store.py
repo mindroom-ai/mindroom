@@ -1656,6 +1656,24 @@ def test_call_that_runs_makes_exactly_what_follows_it_in_earlier_attempts_run_ag
     assert _saved(store, "@10").digest == "digest"
 
 
+def test_dirtying_keeps_only_genuine_skips_even_with_nul_in_a_failed_diagnostic(
+    open_backend_store: OpenStore,
+    tmp_path: Path,
+) -> None:
+    """A failed reviewer can be dirtied without interpreting or rewriting its diagnostic."""
+    store = open_backend_store(tmp_path / "w.sqlite3")
+    store.reserve_run(_run())
+    failed = {"kind": "failed", "message": 'Provider diagnostic\x00{"kind":"skipped"}'}
+    skipped = {"kind": "skipped", "message": "The owner skipped this review."}
+    for key, error in (("@1", failed), ("@2", skipped)):
+        store.put_node(_node(key, kind="agent", state=WorkflowNodeState.FAILED, error=error), 0)
+
+    store.put_node(_node("@0", attempt=2), 0, dirty_after=True)
+
+    assert (_saved(store, "@1").digest, _saved(store, "@1").error) == (DIRTY_DIGEST, failed)
+    assert (_saved(store, "@2").digest, _saved(store, "@2").error) == ("digest", skipped)
+
+
 def test_first_attempt_and_a_clean_stamp_blank_nothing(open_backend_store: OpenStore, tmp_path: Path) -> None:
     """Rows of the attempt that writes are never earlier ones, and a write without `dirty_after` leaves digests alone."""
     store = open_backend_store(tmp_path / "w.sqlite3")
