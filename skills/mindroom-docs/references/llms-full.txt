@@ -11540,8 +11540,33 @@ def review_loop(task, test_command):
 - Each turn is its own background job and usage entry, and the graph shows turn nodes linked to their session node with a turn count.
 - A session handles one turn at a time: calling `s.ask(...)` while `s` is already in a turn fails with `Session '<name>' is already in a turn. Wait for it or spawn another agent.`.
 - Different sessions can run concurrently, for example `parallel([lambda: a.ask(x), lambda: b.ask(y)])`.
-- On resume, a turn whose message and earlier session history match its saved turn is reused from cache. A new turn after the last saved turn continues the saved child. If an earlier turn changed or reran as a new generation (in any lane), later turns of that session miss too; the first changed turn after saved turns starts a fresh child with an `Earlier conversation:` transcript of the saved turns before it, and later turns continue that fresh child.
+- On resume, a turn whose message and earlier session history match its saved turn is reused from cache.
+  A new turn after the last saved turn continues the saved child.
+  If an earlier turn changed or reran as a new generation (in any lane), later turns of that session miss too.
+  The first changed turn after saved turns starts a fresh child with an `Earlier conversation:` transcript for ordinary sessions or the verified message history for forks.
 - Peer messages queued for a session between turns are placed in front of its next `s.ask(...)` message under `Messages received since your last turn:`.
+
+### Branch a conversation
+
+```python
+from mindroom.workflow import parallel, spawn
+
+
+def main(args):
+    researcher = spawn("researcher")
+    researcher.ask("Investigate the cause of the slow build.")
+    a = researcher.fork("quick-fix")
+    b = researcher.fork("long-term-fix")
+    researcher.ask("Write a short status update for the team.")
+    return parallel([lambda: a.ask("Propose a quick fix."), lambda: b.ask("Propose a long-term fix.")])
+```
+
+`fork(name=None)` takes the session's conversation at its last completed `ask()`, including stored tool calls and results, without calling the model or running those tools again.
+You can fork before the first `ask()` or fork a fork.
+The branch gets its own peer name and conversation, retains the source's agent options except `output_path`, and does not see later turns in the source or other branches.
+Normal history limits still apply.
+Wait for a busy session to finish before forking: a fork needs a settled history that can still be replayed, and refuses rather than substituting a transcript if history was lost or compacted.
+The first branch ask also needs that history to seed its child; once seeded, subsequent branch asks no longer depend on the source rows.
 
 ## Questions
 

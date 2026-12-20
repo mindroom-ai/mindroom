@@ -251,3 +251,4 @@ You can fork before the first `ask()` or fork a fork.
 The branch gets its own peer name and conversation, retains the source's agent options except `output_path`, and does not see later turns in the source or other branches.
 Normal history limits still apply.
 Wait for a busy session to finish before forking: a fork needs a settled history that can still be replayed, and refuses rather than substituting a transcript if history was lost or compacted.
+The first branch ask also needs that history to seed its child; once seeded, subsequent branch asks no longer depend on the source rows.
