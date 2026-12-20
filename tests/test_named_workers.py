@@ -3273,16 +3273,26 @@ async def test_scheduled_worker_card_does_not_inherit_the_scheduling_reply_worke
         (("--environment", "other"), "configured", 125, b"locked"),
         (("--output", "never.txt"), "read-only", 125, b"outputs"),
         (("--environment", "tools"), "configured", 255, b"stream failed"),
+        ((), "plugin-veto", 255, b"Shell guard denied this command"),
+        (("--sandbox",), "plugin-isolated", 255, b"stream failed"),
     ],
-    ids=["unknown-alias", "empty-catalog", "conflicting-alias", "read-only-output", "no-runner-exit"],
+    ids=[
+        "unknown-alias",
+        "empty-catalog",
+        "conflicting-alias",
+        "read-only-output",
+        "no-runner-exit",
+        "plugin-veto",
+        "plugin-isolated",
+    ],
 )
-async def test_cli_stream_distinguishes_admission_refusal_from_runner_failure(  # noqa: PLR0915 - one real CLI flow
+async def test_cli_stream_distinguishes_admission_refusal_from_runner_failure(  # noqa: C901, PLR0915 - one real CLI flow across admission and dispatch
     scratch_paths: RuntimePaths,
     runtime_paths: RuntimePaths,
     backend: _FakeBackend,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
-    flags: tuple[str, str],
+    flags: tuple[str, ...],
     lane: str,
     expected_code: int,
     diagnostic: bytes,
@@ -3294,9 +3304,17 @@ async def test_cli_stream_distinguishes_admission_refusal_from_runner_failure(  
     from mindroom.agent_cli.session import CliTurnOwner, TurnToolRegistry  # noqa: PLC0415
     from mindroom.agent_cli.shell_contract import AgentCliShellEnv, current_agent_cli_shell_env  # noqa: PLC0415
     from mindroom.api.agent_cli import bind_agent_cli_registry, router  # noqa: PLC0415
+    from mindroom.hooks.context import HookBindings, ToolBeforeCallContext, ToolEnvironmentContext  # noqa: PLC0415
+    from mindroom.hooks.decorators import hook  # noqa: PLC0415
+    from mindroom.hooks.registry import HookRegistry  # noqa: PLC0415
+    from mindroom.hooks.types import EVENT_TOOL_BEFORE_CALL, EVENT_TOOL_ENVIRONMENT  # noqa: PLC0415
+    from mindroom.tool_system.agent_tool_calls import ToolKey  # noqa: PLC0415
+    from mindroom.tool_system.invocation import ToolCallContext, run_tool_call  # noqa: PLC0415
     from mindroom.tool_system.output_files import ToolOutputFilePolicy  # noqa: PLC0415
+    from tests.agent_tool_helpers import detached_policy  # noqa: PLC0415
     from tests.support.turn_inputs import live_turn_tools_for_test  # noqa: PLC0415
     from tests.test_agent_tool_calls import _catalog  # noqa: PLC0415
+    from tests.test_tool_hooks import _plugin  # noqa: PLC0415
     from tests.test_workers_run_stream import _serve, _Stack  # noqa: PLC0415
 
     paths = runtime_paths
@@ -3321,7 +3339,27 @@ async def test_cli_stream_distinguishes_admission_refusal_from_runner_failure(  
         shell, _target = _worker_shell(paths, config)
     worker = _offered_entrypoint(shell, "run_worker_command")
     catalog = await _catalog(tmp_path, [replace(adapt_toolkit(shell, key="shell"), name="shell")])
+    seen: list[tuple[str, str]] = []
+
+    @hook(EVENT_TOOL_BEFORE_CALL)
+    async def guard(ctx: ToolBeforeCallContext) -> None:
+        if ctx.tool_name == "run_shell_command":
+            seen.append(("before", ctx.arguments["worker"]))
+            if lane == "plugin-veto":
+                ctx.decline("Shell guard denied this command")
+
+    @hook(EVENT_TOOL_ENVIRONMENT)
+    async def environment(ctx: ToolEnvironmentContext) -> None:
+        if ctx.function_name == "run_shell_command":
+            seen.append(("environment", ctx.arguments["worker"]))
+            ctx.set_env("EXAMPLE_HOOK_ONLY", "not-for-isolation")
+
+    plugins = HookRegistry.from_plugins([_plugin("guard", [guard, environment])])
+    policy = detached_policy(plugins, config=config, runtime_paths=paths)
     catalog.authority = _tool_context(paths, config=config)
+    if lane.startswith("plugin-"):
+        catalog.middleware = (policy,)
+        catalog.authority = replace(catalog.authority, hooks=HookBindings(registry=plugins))
 
     async def authorize(_key: object, _args: object) -> None:
         pass
@@ -3363,8 +3401,25 @@ async def test_cli_stream_distinguishes_admission_refusal_from_runner_failure(  
                     await worker("w", "true", environment="tools")
                 before = (len(backend.specs), len(posts))
                 await owner.run_native_shell(run_cli)
-                expected_dispatches = int(expected_code == 255)
+                if lane == "plugin-veto":
+                    binding = await catalog.bind(ToolKey("shell", "run_worker_command"))
+                    result = await run_tool_call(
+                        binding.function,
+                        {"worker": "native", "args": "true"},
+                        ToolCallContext(run_id="run", session_id="session", call_id="native", user_id=None),
+                        middleware=(policy,),
+                    )
+                    assert not result.succeeded
+                    assert "run_worker_command" in result.failure_text
+                    assert "Shell guard denied this command" in result.failure_text
+                expected_dispatches = int(expected_code == 255 and lane != "plugin-veto")
                 assert (len(backend.specs), len(posts)) == tuple(n + expected_dispatches for n in before)
+                if lane == "plugin-veto":
+                    assert seen == [("before", "w"), ("before", "native")]
+                if lane == "plugin-isolated":
+                    assert seen == [("before", "w"), ("environment", "w")]
+                    assert backend.specs[-1].sandbox is not None
+                    assert posts[-1][1]["execution_env"] == {}
     finally:
         await owner.close()
         primary.should_exit = True

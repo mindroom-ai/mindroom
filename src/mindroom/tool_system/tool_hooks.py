@@ -29,6 +29,7 @@ from mindroom.agent_activity.recorder import (
     record_activity,
     tool_activity_scope,
 )
+from mindroom.agent_cli.shell_contract import SHELL_FUNCTION, is_shell_command
 from mindroom.ai_policy import (
     agent_ai_policy_scope,
     refresh_active_ai_policy_scope,
@@ -122,6 +123,7 @@ __all__ = [
     "resolve_tool_batch_hooks",
     "run_async_entrypoint_blocking_call",
     "run_sync_tool_entrypoint",
+    "tool_hook_name",
     "track_sync_tool_completion",
 ]
 
@@ -255,6 +257,11 @@ async def owned_sync_tool_completion(
             await wait_for_future_until_complete(asyncio.gather(*started, return_exceptions=True))
 
 
+def tool_hook_name(function: ToolFunction) -> str:
+    """Keep the historical shell policy name in plugin hooks, not in execution or audit records."""
+    return SHELL_FUNCTION if is_shell_command(function.registered_toolkit, function.name) else function.name
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class _ResolvedToolContext:
     """Who a tool call runs for and what its hooks receive; the room, thread, and requester are its identity's."""
@@ -272,6 +279,7 @@ class _ResolvedToolContext:
     shown: bool = False
     turn_id: str | None = None
     parent_turn_id: str | None = None
+    plugin_tool_name: str | None = None
 
     @property
     def current_config(self) -> Config:
@@ -587,7 +595,7 @@ async def _emit_after_call(
 ) -> None:
     after_context = ToolAfterCallContext(
         **resolved_context.call_hook_context_kwargs(EVENT_TOOL_AFTER_CALL, arguments),
-        tool_name=tool_name,
+        tool_name=resolved_context.plugin_tool_name or tool_name,
         result=result,
         error=error,
         blocked=blocked,
@@ -641,7 +649,7 @@ async def _transform_result_with_status(
     control = stops or is_oauth_connection_required_result(text if isinstance(result, ToolValue) else result)
     context = ToolResultTransformContext(
         **resolved.call_hook_context_kwargs(EVENT_TOOL_RESULT_TRANSFORM, arguments),
-        tool_name=tool_name,
+        tool_name=resolved.plugin_tool_name or tool_name,
         result=text,
     )
     transformed, hooks_ran = await emit_tool_result_transform(resolved.hooks.registry, context, rewritable=not control)
@@ -667,7 +675,7 @@ async def _run_before_hooks(
     """Run the before-call hooks; return the declined result when one of them declines the call."""
     before_context = ToolBeforeCallContext(
         **resolved_context.call_hook_context_kwargs(EVENT_TOOL_BEFORE_CALL, arguments),
-        tool_name=tool_name,
+        tool_name=resolved_context.plugin_tool_name or tool_name,
     )
     before_hooks_started_at = time.perf_counter()
     emit_timing_event(
@@ -706,7 +714,7 @@ async def _collect_environment(
     context = ToolEnvironmentContext(
         **resolved_context.hook_context_kwargs(EVENT_TOOL_ENVIRONMENT),
         arguments=arguments,
-        function_name=tool_name,
+        function_name=resolved_context.plugin_tool_name or tool_name,
         registered_toolkit=registered_toolkit,
     )
     environment = await emit_collect_environment(resolved_context.hooks.registry, context)
@@ -1478,6 +1486,8 @@ def build_tool_hook_middleware(
                 runtime_paths=runtime_paths,
                 origin=origin,
             )
+            if (hook_name := tool_hook_name(function)) != function.name:
+                resolved = replace(resolved, plugin_tool_name=hook_name)
             key = None
             if record_activity and resolved.room_id and activity_enabled(resolved.runtime_paths):
                 key = (

@@ -67,7 +67,7 @@ from mindroom.tool_system.invocation import JobAdmission
 from mindroom.tool_system.runtime_context import DetachedRequesterContext, detached_tool_scope, live_config_context
 from mindroom.tool_system.tool_hooks import build_tool_hook_middleware
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
-from tests.agent_loop.helpers import add, boom, echo, gated, run_loop, run_record, spec, toolkit
+from tests.agent_loop.helpers import add, boom, gated, run_loop, run_record, spec, toolkit
 from tests.authorization_helpers import isolated_membership_index
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.history_helpers import replay_settings
@@ -211,11 +211,21 @@ def test_agent_and_leader_runs_install_their_hooks_in_order(tmp_path: Path, monk
 
 
 @pytest.mark.asyncio
-async def test_headless_leader_batch_policy_runs_before_per_call_hooks(tmp_path: Path) -> None:
+@pytest.mark.parametrize("registered_toolkit", ["shell", "other"], ids=["worker", "homonym"])
+async def test_headless_leader_batch_policy_runs_before_per_call_hooks(
+    tmp_path: Path,
+    registered_toolkit: str,
+) -> None:
     """The shared planner sees admitted siblings and can decline them without per-call middleware or a pause."""
     paths = test_runtime_paths(tmp_path)
     config = bind_runtime_paths(Config(), paths)
     seen: list[tuple[str, str]] = []
+    policy_name = "run_shell_command" if registered_toolkit == "shell" else "run_worker_command"
+
+    async def run_worker_command(worker: str, args: str) -> str:
+        assert worker == "box"
+        return args
+
     agent_name = "squad"
     requester = "@alice:example.org"
     session = "session-1"
@@ -223,14 +233,15 @@ async def test_headless_leader_batch_policy_runs_before_per_call_hooks(tmp_path:
     @hook(EVENT_TOOL_BEFORE_BATCH, agents=(agent_name,))
     async def plan(ctx: ToolBeforeBatchContext) -> None:
         assert [(call.index, call.tool_name, call.paused) for call in ctx.calls] == [
-            (1, "echo", False),
+            (1, policy_name, False),
             (2, "boom", False),
             (3, "add", True),
         ]
         assert (ctx.agent_name, ctx.requester_id, ctx.session_id) == (agent_name, requester, session)
         assert (ctx.room_id, ctx.thread_id, ctx.shown) == (None, None, False)
+        assert ctx.calls[0].arguments == {"worker": "box", "args": "done"}
         for call in ctx.calls:
-            if call.tool_name != "echo":
+            if call.tool_name != policy_name:
                 call.decline("Run echo by itself.")
 
     @hook(EVENT_TOOL_BEFORE_CALL)
@@ -253,7 +264,7 @@ async def test_headless_leader_batch_policy_runs_before_per_call_hooks(tmp_path:
         [
             calls(
                 tool_call("missing", "missing"),
-                tool_call("echo", "echo", text="done"),
+                tool_call("run_worker_command", "echo", worker="box", args="done"),
                 tool_call("boom", "declined", reason="never ran"),
                 tool_call("add", "declined-gate", a=1, b=2),
             ),
@@ -264,7 +275,13 @@ async def test_headless_leader_batch_policy_runs_before_per_call_hooks(tmp_path:
     record = run_record()
     record.failing_tools = {"boom": FailingTool(failures=2), "add": FailingTool(failures=3)}
     messages = [Message(role="user", content="Work on this.")]
-    agent = spec(model, toolkit(echo, boom), gated(add), max_tool_calls_per_turn=3)
+    agent = spec(
+        model,
+        toolkit(run_worker_command, name=registered_toolkit, registered_toolkit=registered_toolkit),
+        toolkit(boom),
+        gated(add),
+        max_tool_calls_per_turn=3,
+    )
     built = replace(_built_team(model), leader_middleware=middleware, tool_hook_registry=plugins.hooks)
     hooks = leader_loop_hooks(built, turn)
     detached = DetachedRequesterContext(
@@ -296,8 +313,8 @@ async def test_headless_leader_batch_policy_runs_before_per_call_hooks(tmp_path:
         *((ToolStarted, call_id) for call_id in ("missing", "echo", "declined", "declined-gate")),
         *((ToolCompleted, call_id) for call_id in ("missing", "declined", "declined-gate", "echo")),
     ]
-    assert {phase for phase, name in seen if name == "echo"} == {"before", "after", "transform"}
-    assert len(seen) == 3
+    assert seen == [(phase, policy_name) for phase in ("before", "transform", "after")]
+    assert "run_worker_command" in {tool.tool_name for tool in record.tools}
     assert record.counted_tool_calls == 3
     assert not record.requirements
     assert record.failing_tools == {"boom": FailingTool(failures=2), "add": FailingTool(failures=3)}

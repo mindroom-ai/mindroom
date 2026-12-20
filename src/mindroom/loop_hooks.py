@@ -60,7 +60,7 @@ from mindroom.tool_jobs.consumption import acknowledge_saved_run
 from mindroom.tool_jobs.execution import agent_tool_middleware, job_definitions_hook
 from mindroom.tool_jobs.notices import clear_turn_start_job_notes, job_notice_hook
 from mindroom.tool_system.runtime_context import live_runtime_config
-from mindroom.tool_system.tool_hooks import resolve_tool_batch_hooks
+from mindroom.tool_system.tool_hooks import resolve_tool_batch_hooks, tool_hook_name
 from mindroom.usage.storage import carry_request_usage
 from mindroom.workflow_runs.peer_delivery import peer_mail_hooks
 
@@ -479,7 +479,7 @@ def _tool_batch_planner(
         calls = tuple(
             ToolBatchCall(
                 tool_call_id=call.execution.tool_call_id,
-                tool_name=call.execution.tool_name,
+                tool_name=tool_hook_name(call.function),
                 index=call.index,
                 arguments=call.execution.tool_args or {},
                 paused=call.execution.is_paused,

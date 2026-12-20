@@ -621,6 +621,7 @@ visibility = [
     "mindroom.approval.tool_approval",
     "mindroom.tool_system.agent_tool_calls",
     "mindroom.tool_system.tool_environment",
+    "mindroom.tool_system.tool_hooks",
     "mindroom.shell.output_capture",
     "mindroom.shell.policy",
     "mindroom.custom_tools.terminal",
@@ -11223,6 +11224,7 @@ depends_on = [
     "mindroom.agent_activity.classify",
     "mindroom.agent_activity.models",
     "mindroom.agent_activity.recorder",
+    "mindroom.agent_cli.shell_contract",
     "mindroom.ai_policy",
     "mindroom.config.resolution",
     "mindroom.tool_system.declarations",
@@ -13696,7 +13698,7 @@ from = ["mindroom.tool_system.tool_hooks"]
 visibility = ["mindroom._headless_workflow"]
 
 [[interfaces]]
-expose = ["resolve_tool_batch_hooks"]
+expose = ["resolve_tool_batch_hooks", "tool_hook_name"]
 from = ["mindroom.tool_system.tool_hooks"]
 visibility = ["mindroom.loop_hooks"]
 
