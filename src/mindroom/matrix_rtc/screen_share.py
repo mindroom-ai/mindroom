@@ -9,7 +9,7 @@ import time
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID
 
 from mindroom.llm.media import Image
@@ -22,6 +22,7 @@ __all__ = [
     "SCREEN_SHARE_EVENT",
     "ScreenConsent",
     "ScreenShare",
+    "ScreenSource",
     "current_native_control",
     "current_screen_image",
     "current_screen_turn",
@@ -39,6 +40,8 @@ _MAX_BYTES = 256 * 1024
 _CONTROL_MAX_AGE_MS = 3000
 _VISION_MAX_AGE_MS = 5000
 
+type ScreenSource = Literal["screen", "camera"]
+
 
 def _now_ms() -> int:
     return time.monotonic_ns() // 1_000_000
@@ -53,6 +56,7 @@ class ScreenShare:
     device_id: str
     share_id: str
     track_sid: str
+    source: ScreenSource = "screen"
 
     @property
     def identity(self) -> str:
@@ -64,6 +68,7 @@ class ScreenShare:
         return {
             "v": 2 if native else 1,
             **({"mode": _NATIVE_MODE} if native else {}),
+            **({"source": "camera"} if native and self.source == "camera" else {}),
             "room_id": self.room_id,
             "device_id": device_id,
             "share_id": self.share_id,
@@ -85,6 +90,9 @@ def parse_screen_share(
     fields = {"v", "room_id", "device_id", "share_id", "track_sid", "active"}
     if native:
         fields.add("mode")
+    camera = native and content.get("source") == "camera"
+    if camera:
+        fields.add("source")
     media_e2ee = content.keys() == fields
     if not media_e2ee and (content.keys() != fields | {"media_e2ee"} or content["media_e2ee"] is not False):
         return None
@@ -103,11 +111,16 @@ def parse_screen_share(
     ):
         return None
     try:
-        if str(UUID(share)) != share:
+        nonce = UUID(share)
+        if str(nonce) != share or (camera and nonce.version != 4):
             return None
     except ValueError:
         return None
-    return ScreenShare(room, sender, device_id, share, sid), content["active"], media_e2ee
+    return (
+        ScreenShare(room, sender, device_id, share, sid, "camera" if camera else "screen"),
+        content["active"],
+        media_e2ee,
+    )
 
 
 @dataclass(slots=True)
@@ -249,10 +262,10 @@ class ScreenConsent:
             if share == self._share and (native_ready is not None) == (self._native is not None):
                 self.clear()
             return True
+        self.clear()
         ready = available()
         if ready is None:
             return False
-        self.clear()
         if not ready:
             if ack:
                 ack(False)
@@ -264,6 +277,7 @@ class ScreenConsent:
             "identity": share.identity,
             "share_id": share.share_id,
             "track_sid": share.track_sid,
+            "source": share.source,
         }
         if native_ready is not None:
             assert native_admit is not None
@@ -386,7 +400,7 @@ class ScreenConsent:
         if self._turn is None:
             if self._native is None:
                 turn = self._decode(data)
-            elif control_action is not None and (share := self.current()) is not None:
+            elif control_action is not None and (share := self.current()) is not None and share.source == "screen":
                 turn = _Turn(self, share, self._captured, None)
         if turn is not None:
             turn.native_action = control_action

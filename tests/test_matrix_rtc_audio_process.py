@@ -170,9 +170,11 @@ class FakeLiveBridge:
         generation: int,
         ready: Callable[[], None],
         callback: Callable[[str, int], None],
+        *,
+        source: str = "screen",
     ) -> None:
         """Expose independent publication readiness and sample events to the test."""
-        self.calls.append(("native_screen", identity, share, sid, generation))
+        self.calls.append(("native_screen", identity, share, sid, generation, source))
         self.native_ready = ready
         self.matched = callback
 

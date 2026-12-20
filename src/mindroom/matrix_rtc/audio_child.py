@@ -133,6 +133,7 @@ class _AudioChild:
                     generation,
                     lambda: self._send({"type": "ScreenReady", "share_id": share_id, "generation": generation}),
                     lambda share_id, captured: self._sample(share_id, captured, generation=generation),
+                    source=message["source"],
                 )
         elif kind == "AdmitScreen":
             self._bridge.admit_native_screen(message["generation"])

@@ -16,6 +16,7 @@ from contextlib import asynccontextmanager, nullcontext, suppress
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from functools import partial
+from pathlib import Path
 from types import MethodType, ModuleType, SimpleNamespace
 from typing import TYPE_CHECKING, Any, Literal, cast
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
@@ -168,7 +169,6 @@ from tests.test_matrix_rtc_audio_process import FakeLiveBridge, _until, proxy_br
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
     from collections.abc import Set as AbstractSet
-    from pathlib import Path
 
     from starlette.types import Message
 
@@ -819,11 +819,11 @@ async def test_matrixrtc_membership_advertises_native_video_from_join_profile(tm
 
         writes = client.room_put_state.await_args_list
         assert [write.args[1] for write in writes] == [CALL_MEMBER_EVENT_TYPE, CALL_MEMBER_EVENT_TYPE]
-        hint = "io.mindroom.native_video"
-        if profile == "live-video":
-            assert [write.args[2].get(hint) is True for write in writes] == [True, True]
-        else:
-            assert all(hint not in write.args[2] for write in writes)
+        for hint in ("io.mindroom.native_video", "io.mindroom.native_camera"):
+            if profile == "live-video":
+                assert all(write.args[2][hint] is True for write in writes)
+            else:
+                assert all(hint not in write.args[2] for write in writes)
     finally:
         await manager.shutdown()
 
@@ -10442,10 +10442,12 @@ async def test_limited_sync_fences_screen_before_history_page(  # noqa: C901, PL
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("deliver_frame_keys")
 @pytest.mark.parametrize("encrypted", [True, False])
+@pytest.mark.parametrize("source", ["screen", "camera"])
 async def test_native_ready_and_first_sample_pin_call_without_delegation(  # noqa: PLR0915 - one consent lifecycle
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     encrypted: bool,
+    source: str,
 ) -> None:
     """Drive authenticated Matrix Start/Stop through both IPC endpoints without calling the provider."""
     send = AsyncMock()
@@ -10454,7 +10456,21 @@ async def test_native_ready_and_first_sample_pin_call_without_delegation(  # noq
     monkeypatch.setattr("mindroom.matrix_rtc.call_manager.build_call_tools", _screen_tools)
     monkeypatch.setattr("mindroom.matrix_rtc.call_manager.CallTranscript.record", turns)
     client, room = _client(), _room(encrypted=encrypted)
-    event = partial(_screen_event, native=True, encrypted=encrypted)
+    fixture = json.loads(Path(__file__).with_name("fixtures").joinpath("matrix_rtc_visual_share_v2.json").read_text())
+    wire = fixture["cases"][f"{source}_{'encrypted' if encrypted else 'plain'}"]
+    share = wire["start"]["share_id"]
+
+    def consent(phase: str, **overrides: str) -> AuthenticatedToDeviceEvent:
+        content = {**wire[phase], **overrides}
+        user, device = fixture["caller_user_id"], content["device_id"]
+        kind = fixture["event_types"][phase]
+        return AuthenticatedToDeviceEvent(
+            source={"type": kind, "sender": user, "content": content},
+            sender=user,
+            type=kind,
+            authenticated_sender=AuthenticatedDevice(user, device, "curve", "signing"),
+        )
+
     async with proxy_bridge(encrypted=encrypted) as (bridge, media, _):
         manager = _manager(client, bridge, tmp_path, _live_config(native_video=True))
         try:
@@ -10476,51 +10492,52 @@ async def test_native_ready_and_first_sample_pin_call_without_delegation(  # noq
             child.options.on_conversation_turn("user", "Before screen", time.time())
             await _until(lambda: turns.call_count == 1)
             stopped = str(uuid4())
-            await manager.on_to_device_event(event(stopped, active=False))
-            await manager.on_to_device_event(event(str(uuid4()), device="ALICESECOND", authenticated="ALICESECOND"))
+            await manager.on_to_device_event(consent("stop", share_id=stopped))
+            await manager.on_to_device_event(consent("start", share_id=str(uuid4()), device_id="ALICESECOND"))
             assert not logical.screen_call.is_set()  # Stop and a non-caller Start do not fence Desktop.
-            await manager.on_to_device_event(event(stopped))
+            await manager.on_to_device_event(consent("start", share_id=stopped))
             assert logical.screen_call.is_set()  # Authenticated intent fences Desktop even if Stop won.
             await bridge.connect(GRANT)
             assert child.native_ready is None
             assert bridge.current_screen_share() is None
             assert logical.screen_device_id is None
             send.assert_not_called()
-            share = str(uuid4())
-            await manager.on_to_device_event(event(share))
+            await manager.on_to_device_event(consent("start"))
             await _until(lambda: child.native_ready is not None)
             assert child.native_ready is not None
             assert child.matched is not None
+            ipc = next(call for call in child.calls if call[0] == "native_screen")
+            identity = f"{fixture['caller_user_id']}:{wire['start']['device_id']}"
+            assert ipc[1:4] == (identity, share, wire["start"]["track_sid"])
+            assert ipc[-1] == source
             assert logical.screen_call.is_set()
             assert bridge.current_screen_share() is None
             assert send.await_count == 0
             child.native_ready()
             await _until(lambda: send.await_count == 1)
-            expected = {
-                "v": 2,
-                "mode": "openai_live_video",
-                "room_id": ROOM_ID,
-                "device_id": BOT_DEVICE,
-                "share_id": share,
-                "track_sid": "TR_test",
-                "active": True,
-            }
-            assert send.await_args.kwargs["event_type"] == "io.mindroom.screen_share_ready.v2"
-            assert send.await_args.kwargs["content"] == expected
+            assert send.await_args.kwargs["event_type"] == fixture["event_types"]["ready"]
+            assert send.await_args.kwargs["content"] == wire["ready"]
             assert send.await_args.kwargs["authorize"]()
             assert logical.screen_device_id is None  # READY must not imply exposure or a public-transcript change.
-            await manager.on_to_device_event(_screen_event(share, active=False, encrypted=encrypted))
+            stop = consent("stop")
+            wrong_source = {k: v for k, v in wire["stop"].items() if k != "source"}
+            if source == "screen":
+                wrong_source["source"] = "camera"
+            await manager.on_to_device_event(replace(stop, source={**stop.source, "content": wrong_source}))
             child.matched(share, time.monotonic_ns() // 1_000_000)
             await _until(lambda: send.await_count == 2)
-            assert send.await_args.kwargs["event_type"] == "io.mindroom.screen_share_ack.v2"
-            assert send.await_args.kwargs["content"] == expected
+            assert send.await_args.kwargs["event_type"] == fixture["event_types"]["ack"]
+            assert send.await_args.kwargs["content"] == wire["ack"]
             assert logical.screen_device_id == "ALICEDEV"
+            if source == "camera":
+                with pytest.raises(RuntimeError, match="Live desktop transport unavailable"):
+                    bridge.bind_desktop(Mock(), identity=identity, share_id=share)
             child.options.on_conversation_turn("assistant", "A private value", time.time())
-            await manager.on_to_device_event(event(share, active=False))
+            await manager.on_to_device_event(stop)
             child.matched(share, time.monotonic_ns() // 1_000_000)
             child.options.on_conversation_turn("assistant", "Historical private value", time.time())
             await _until(lambda: send.await_count == 3)
-            assert send.await_args.kwargs["content"] == {**expected, "active": False}
+            assert send.await_args.kwargs["content"] == wire["nack"]
             assert bridge.current_screen_share() is None
             assert logical.screen_device_id == "ALICEDEV"
             assert logical.screen_call.is_set()
