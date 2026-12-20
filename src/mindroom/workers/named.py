@@ -86,6 +86,7 @@ __all__ = [
     "auxiliary_scratch_reply",
     "deserialize_sandbox_config",
     "ensure_named_worker",
+    "named_shell_refusal",
     "named_worker_approval_lock",
     "named_worker_call",
     "named_worker_owner",
@@ -95,7 +96,6 @@ __all__ = [
     "resolve_named_worker_scope",
     "sandbox_mount_relative_path",
     "serialize_sandbox_config",
-    "shell_offers_named_workers",
     "validate_effective_sandbox",
     "validate_named_worker_options",
 ]
@@ -453,31 +453,21 @@ def _auxiliary_scratch_refusal(config: Config, runtime_paths: RuntimePaths) -> s
     return None
 
 
-def shell_offers_named_workers(
+def named_shell_refusal(
     agent_name: str | None,
     config: Config | None,
     runtime_paths: RuntimePaths,
     *,
     routed: bool,
-) -> bool:
-    """Whether a primary shell can offer explicit named placement even if it normally runs locally."""
-    if auxiliary_scratch_selected(runtime_paths):
-        return (
-            not routed
-            and auxiliary_scratch_reply(agent_name) is not None
-            and named_workers_refusal(
-                agent_name,
-                config,
-                runtime_paths,
-                auxiliary_scratch=True,
-            )
-            is None
-        )
-    return (routed or scratch_workers_enabled(runtime_paths)) and named_workers_refusal(
-        agent_name,
-        config,
-        runtime_paths,
-    ) is None
+) -> str | None:
+    """Use the same shell placement rules for discovery and live named-worker authorization."""
+    auxiliary_scratch = auxiliary_scratch_selected(runtime_paths)
+    if auxiliary_scratch:
+        if routed or auxiliary_scratch_reply(agent_name) is None:
+            return "Auxiliary scratch requires a local shell in an interactive reply."
+    elif not routed and not scratch_workers_enabled(runtime_paths):
+        return "Named workers require a worker-routed shell."
+    return named_workers_refusal(agent_name, config, runtime_paths, auxiliary_scratch=auxiliary_scratch)
 
 
 def parse_named_worker_sandbox(

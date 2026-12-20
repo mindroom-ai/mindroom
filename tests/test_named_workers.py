@@ -2731,8 +2731,25 @@ async def file_transfer_runner(tmp_path: Path) -> AsyncGenerator[tuple[str, str]
         await serving
 
 
+def _native_file_transfer_config(*, scratch: bool) -> Config:
+    config = _CONFIG.model_copy(deep=True)
+    config.background_tool_jobs.enabled = False
+    config.agents["code"].tools = ["shell"]
+    config.agents["code"].worker_tools = [] if scratch else ["shell"]
+    if scratch:
+        config.defaults.allow_shell_without_worker = True
+    return config
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("scratch", [False, True], ids=["workspace-kubernetes", "exclusive-scratch"])
+@pytest.mark.parametrize(
+    ("scratch", "revoke_route"),
+    [
+        pytest.param(False, False, id="workspace-kubernetes"),
+        pytest.param(True, False, id="exclusive-scratch"),
+        pytest.param(False, True, id="revokes_route"),
+    ],
+)
 @pytest.mark.parametrize("revoke_at", [None, "startup", "delivery"])
 async def test_native_worker_files_with_jobs_disabled_recheck_named_grant(
     runtime_paths: RuntimePaths,
@@ -2741,16 +2758,12 @@ async def test_native_worker_files_with_jobs_disabled_recheck_named_grant(
     file_transfer_runner: tuple[str, str],
     monkeypatch: pytest.MonkeyPatch,
     scratch: bool,
+    revoke_route: bool,
     revoke_at: str | None,
 ) -> None:
     """An assembled native call can transfer files, but worker capability revocation fences input and publication."""
     paths = scratch_paths if scratch else runtime_paths
-    config = _CONFIG.model_copy(deep=True)
-    config.background_tool_jobs.enabled = False
-    config.agents["code"].tools = ["shell"]
-    if scratch:
-        config.agents["code"].worker_tools = []
-        config.defaults.allow_shell_without_worker = True
+    config = _native_file_transfer_config(scratch=scratch)
     persist_entity_accounts(config, paths)
     live = config.model_copy(deep=True)
     context = replace(_tool_context(paths, config=config), config_provider=lambda: live)
@@ -2787,9 +2800,15 @@ async def test_native_worker_files_with_jobs_disabled_recheck_named_grant(
     ensure = backend.ensure_worker
     sent = []
 
+    def revoke() -> None:
+        if revoke_route:
+            live.agents["code"].worker_tools = []
+        else:
+            live.agents["code"].named_workers = 0
+
     def reach(spec: WorkerSpec, **kwargs: Any) -> WorkerHandle:  # noqa: ANN401 - backend seam
         if revoke_at == "startup":
-            live.agents["code"].named_workers = 0
+            revoke()
         return replace(ensure(spec, **kwargs), endpoint=endpoint, auth_token=token)
 
     def send(**kwargs: Any) -> object:  # noqa: ANN401 - proxy seam
@@ -2798,7 +2817,7 @@ async def test_native_worker_files_with_jobs_disabled_recheck_named_grant(
             deliver = kwargs["on_files"]
 
             def revoke_then_deliver(files: object) -> None:
-                live.agents["code"].named_workers = 0
+                revoke()
                 deliver(files)
 
             kwargs["on_files"] = revoke_then_deliver
@@ -2823,7 +2842,7 @@ async def test_native_worker_files_with_jobs_disabled_recheck_named_grant(
     if revoke_at is None:
         assert (workspace / "result").read_bytes() == b"\0\xff\n"
     else:
-        assert "Named workers are off" in str(call.result)
+        assert ("require a worker-routed shell" if revoke_route else "Named workers are off") in str(call.result)
         assert not (workspace / "result").exists()
     assert ("Command ended, but file transfer failed:" in str(call.result)) == (revoke_at == "delivery")
     assert len(sent) == (0 if revoke_at == "startup" else 1)

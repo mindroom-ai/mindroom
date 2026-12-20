@@ -34,7 +34,7 @@ from mindroom.tool_system.worker_routing import (
     supports_tool_name_for_worker_scope,
     unsupported_shared_only_integration_message,
 )
-from mindroom.workers.named import shell_offers_named_workers
+from mindroom.workers.named import named_shell_refusal
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -284,11 +284,9 @@ def get_tool_by_name(
             init_kwargs["allow_without_worker"] = (
                 runtime_config is not None and runtime_config.defaults.allow_shell_without_worker
             )
-            named = not (sandbox_required or in_sandbox_request) and shell_offers_named_workers(
-                routing_agent_name,
-                runtime_config,
-                runtime_paths,
-                routed=routed,
+            named = (
+                not (sandbox_required or in_sandbox_request)
+                and named_shell_refusal(routing_agent_name, runtime_config, runtime_paths, routed=routed) is None
             )
             hybrid_shell = named and not routed
             init_kwargs["named_workers"] = named

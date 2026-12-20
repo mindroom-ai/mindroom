@@ -50,7 +50,7 @@ from mindroom.tool_system.context_scope import current_tool_call, get_tool_runti
 from mindroom.tool_system.declarations import SupportsPrimaryCallPlacement
 from mindroom.tool_system.dedicated_threads import WORKER_PROXY_CALL_EXECUTOR
 from mindroom.tool_system.media_transport import decode_media_result, is_media_result_envelope
-from mindroom.tool_system.placement import primary_owns_tool_settings, sandbox_proxy_config
+from mindroom.tool_system.placement import primary_owns_tool_settings, sandbox_proxy_config, tool_placement
 from mindroom.tool_system.progress import report_tool_metadata, structured_result_requested, structured_tool_result
 from mindroom.tool_system.runtime_context import (
     WorkerProgressEvent,
@@ -110,8 +110,8 @@ from mindroom.workers.named import (
     NamedWorkerError,
     auxiliary_scratch_reply,
     ensure_named_worker,
+    named_shell_refusal,
     named_worker_call,
-    named_workers_refusal,
     sandbox_mount_relative_path,
 )
 from mindroom.workers.placements import (
@@ -1350,12 +1350,16 @@ def _check_live_named_shell(stand_ins: WorkerStandIns, *, auxiliary_scratch: boo
     else:
         config = live_runtime_config() or stand_ins.runtime_config
         agent_name = stand_ins.worker_target.routing_agent_name if stand_ins.worker_target is not None else None
-    if refusal := named_workers_refusal(
-        agent_name,
-        config,
-        stand_ins.runtime_paths,
-        auxiliary_scratch=auxiliary_scratch,
-    ):
+    paths = stand_ins.runtime_paths
+    routed = (
+        config is not None
+        and agent_name in config.agents
+        and tool_placement(paths, stand_ins.tools).runs_in_worker(
+            "shell",
+            config.resolve_agent(agent_name).tools.worker_tools,
+        )
+    )
+    if refusal := named_shell_refusal(agent_name, config, paths, routed=routed):
         raise NamedWorkerError(refusal)
     _check_named_shell_authority()
 
