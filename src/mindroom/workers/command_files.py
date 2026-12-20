@@ -8,7 +8,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from mindroom.atomic_file import atomic_write_file_at
+from mindroom.atomic_file import AtomicFileCleanupError, atomic_write_file_at
 from mindroom.inline_byte_limits import MAX_MEDIA_BYTES, MAX_TOTAL_MEDIA_BYTES
 from mindroom.path_confinement import open_directory_within_root, open_regular_file_within_root
 from mindroom.workers.protocol import WorkerFile, WorkerFileBatch
@@ -78,6 +78,10 @@ def publish_workspace_files(workspace: int, data: Mapping[str, bytes]) -> None:
                 atomic_write_file_at(directory, relative.name, replace=False) as file,
             ):
                 file.write(payload)
+        except AtomicFileCleanupError as exc:
+            written.append(repr(path))
+            msg = f"Temporary transfer link cleanup failed for {path!r}; already published {', '.join(written)}."
+            raise ValueError(msg) from exc
         except (OSError, ValueError) as exc:
             partial = f"; already published {', '.join(written)}" if written else ""
             msg = f"Cannot publish transfer file {path!r}: destination exists or is not writable{partial}."

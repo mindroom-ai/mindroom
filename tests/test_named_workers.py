@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
+import os
 import threading
 import time
 from contextlib import nullcontext
@@ -3476,3 +3478,27 @@ def test_explicit_file_round_trip_never_follows_links_or_overwrites(tmp_path: Pa
     assert (tmp_path / "binary").read_bytes() == b"\0\xff\n"
     assert (tmp_path / "output/deep").read_bytes() == b"\0\xff\n"
     assert (tmp_path / "output/empty").read_bytes() == b""
+
+
+def test_explicit_file_publication_reports_linked_output_when_temp_cleanup_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A cleanup error cannot undo or hide a destination already linked into the workspace."""
+    from mindroom.workers.command_files import command_workspace, publish_workspace_files  # noqa: PLC0415
+
+    unlink = os.unlink
+
+    def fail_unlink(path: str, *, dir_fd: int | None = None) -> None:
+        if dir_fd is not None and path.startswith(".mindroom-") and (tmp_path / "second").exists():
+            raise PermissionError(errno.EACCES, "cannot unlink", path)
+        unlink(path, dir_fd=dir_fd)
+
+    with monkeypatch.context() as hooks, command_workspace(tmp_path) as root:
+        hooks.setattr(os, "unlink", fail_unlink)
+        with pytest.raises(ValueError, match=r"cleanup.*already published 'first', 'second'"):
+            publish_workspace_files(root, {"first": b"one", "second": b"two", "third": b"three"})
+    assert (tmp_path / "first").read_bytes() == b"one"
+    assert (tmp_path / "second").read_bytes() == b"two"
+    assert (tmp_path / "second").stat().st_nlink == 2
+    assert not (tmp_path / "third").exists()
