@@ -41,8 +41,8 @@ from tests.runtime_fakes import openai_compat_app
 from tests.scripted_agent_helpers import stored_runs
 from tests.support.turn_inputs import drain_coalescing
 from tests.support.turn_mocks import install_model_providers
-from tests.test_graph_memory_turns import _enable_matrix_graph, _text
-from tests.test_knowledge_graph_ingestion import _FakeStore, _pass, _worker
+from tests.test_graph_memory_turns import _enable_matrix_graph, _text, _turn_worker
+from tests.test_knowledge_graph_ingestion import _FakeStore, _pass
 from tests.test_reply_endings_characterization import (
     _REQUESTER,
     _SOURCE,
@@ -420,7 +420,7 @@ async def test_deleted_graph_note_and_signed_reasoning_survive_approval_restart(
     assert result["tool_use_id"] == call["id"]
     assert "6" in json.dumps(result["content"])
     store = _FakeStore()
-    assert await _pass(_worker(config, paths, store), config, now=time.time() + 5)
+    assert await _pass(_turn_worker(restarted, store), config, now=time.time() + 5)
     episodes = {episode.name: episode.body for _, episode, _ in store.episodes}
     assert set(episodes) == {f"memory_human {_SOURCE}", "memory_human $fresh"}
     assert prompt in episodes[f"memory_human {_SOURCE}"]

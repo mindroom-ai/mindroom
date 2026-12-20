@@ -383,6 +383,7 @@ def _loop_hooks(  # noqa: C901 - composes independent optional hooks
         ),
     )
     checkpoint = checkpoint_hooks(turn.storage, on_saved=acknowledge_saved_run) if turn.checkpoints else None
+    checkpoint_dispatch = checkpoint.before_dispatch if checkpoint is not None else None
 
     async def before_dispatch(state: LoopState, planned: Sequence[PlannedCall]) -> None:
         handle = current_span()
@@ -396,8 +397,8 @@ def _loop_hooks(  # noqa: C901 - composes independent optional hooks
             and not await handle.runtime.store.replies.veto_memory_proposal(handle.reply_id, handle.span_id)
         ):
             raise asyncio.CancelledError
-        if checkpoint is not None:
-            await checkpoint.before_dispatch(state, planned)
+        if checkpoint_dispatch is not None:
+            await checkpoint_dispatch(state, planned)
 
     if checkpoint is not None:
         before_request.append(checkpoint.before_request)
@@ -438,7 +439,7 @@ def _loop_hooks(  # noqa: C901 - composes independent optional hooks
         retry_empty_output=retry_empty_output,
         rewrite_tool_calls=resolve_call_tool_calls if deferred_tools.portable else None,
         plan_tool_batch=_tool_batch_planner(turn, scope.scope_id, tool_hook_registry, agent_name=batch_hook_agent_name),
-        before_dispatch=before_dispatch,
+        before_dispatch=before_dispatch if current_span() is not None else checkpoint_dispatch,
         tool_middleware=tool_middleware,
         after_tool_batch=(
             *((ai_runtime.queued_notice_after_tool_batch(notice_text, steering=steering),) if queued_notices else ()),
