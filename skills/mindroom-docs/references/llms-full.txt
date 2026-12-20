@@ -28033,8 +28033,9 @@ Writes to these tmpfs volumes count against the writing container's memory limit
 Size the worker's memory profile for the command and its files together.
 The pod retains its separate `ephemeral-storage` request and limit of `2Gi` by default, or the explicit `MINDROOM_KUBERNETES_WORKER_TMP_SIZE_LIMIT` if set.
 See [Named workers](https://docs.mindroom.chat/tools/execution-and-coding/#named-workers) and [Dedicated workers](https://docs.mindroom.chat/tools/agent-orchestration/#dedicated-workers) for placement at the call site.
-Scratch starts without files from the primary, except for files explicitly staged with `inputs`.
-Files left in scratch are lost when the pod is removed; use `outputs` to bring back the files you need.
+Scratch starts without files from the primary.
+Only `run_worker_command` can stage explicit `inputs` and bring back selected `outputs`; a dedicated subagent returns its answer, not its scratch files.
+Files left in scratch are lost when the pod is removed.
 Scratch workers expose opaque IDs and status in Kubernetes; use pod status and probes for availability and the authorized response or primary logs for detailed failures.
 The runner sends command output back to the primary, not to container logs.
 These defaults do not hide activity from privileged cluster observers, restrict what programs can transmit, or promise zero retention; they do not change what MindRoom normally stores on the primary or in Matrix.
