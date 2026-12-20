@@ -859,28 +859,7 @@ async def _run_tool_batch(
     message = turn.message
     assert message.tool_calls
     record = state.record
-    answers = _tool_batch_answers(turn, state, hooks.answer_tool_calls)
-    if answers is not None:
-        batch = answered_tool_batch(answers)
-    else:
-        if hooks.rewrite_tool_calls is not None:
-            message.tool_calls = hooks.rewrite_tool_calls(message.tool_calls, state.offered.functions)
-        batch = plan_tool_batch(
-            message.tool_calls,
-            state.offered.functions,
-            calls_so_far=record.counted_tool_calls,
-            max_tool_calls_per_turn=state.max_tool_calls_per_turn,
-            entity=_entity(record),
-            failing_tools=record.failing_tools,
-            definitions=request.tools,
-        )
-        message.tool_calls = [
-            clear_tool_call_arguments(call)
-            if isinstance(planned_call, RefusedCall) and planned_call.malformed_arguments
-            else call
-            for call, planned_call in zip(message.tool_calls, batch.calls, strict=True)
-        ]
-        batch = await _plan_fresh_batch(hooks.plan_tool_batch, state, batch)
+    batch = await _prepare_fresh_batch(turn, state, hooks, request)
     _record_batch(record, batch)
     await _after_turn(hooks, state, request, message)
     _notify_usage_updated(hooks, state)
@@ -941,19 +920,57 @@ def _tool_batch_answers(
     raise error
 
 
-async def _plan_fresh_batch(plan: PlanToolBatchHook | None, state: LoopState, batch: ToolBatch) -> ToolBatch:
+async def _prepare_fresh_batch(
+    turn: TurnCompleted,
+    state: LoopState,
+    hooks: LoopHooks,
+    request: ModelRequest,
+) -> ToolBatch:
+    message = turn.message
+    assert message.tool_calls
+    functions = state.offered.functions
+    rewrite = hooks.rewrite_tool_calls
+    resolved_calls = rewrite(message.tool_calls, functions) if rewrite is not None else message.tool_calls
+    batch = None
     try:
-        if has_memory_write_proposal(batch, state.offered.functions):
+        if has_memory_write_proposal(resolved_calls, functions):
             await record_memory_write_proposal()
+        # Refusals keep the original wire calls, even when inspecting the resolved form found a write.
+        if (answers := _tool_batch_answers(turn, state, hooks.answer_tool_calls)) is not None:
+            return answered_tool_batch(answers)
+        batch = plan_tool_batch(
+            resolved_calls,
+            functions,
+            calls_so_far=state.record.counted_tool_calls,
+            max_tool_calls_per_turn=state.max_tool_calls_per_turn,
+            entity=_entity(state.record),
+            failing_tools=state.record.failing_tools,
+            definitions=request.tools,
+        )
+        message.tool_calls = [
+            clear_tool_call_arguments(call)
+            if isinstance(planned_call, RefusedCall) and planned_call.malformed_arguments
+            else call
+            for call, planned_call in zip(resolved_calls, batch.calls, strict=True)
+        ]
+        plan = hooks.plan_tool_batch
         return await plan(state, batch) if plan is not None and batch.planned else batch
     except asyncio.CancelledError:
-        # The assistant message is already in history. Record this batch so recovery cannot match a reused call ID
-        # to an earlier execution or treat a call we never dispatched as potentially having run.
+        # Keep a refusal per call so recovery cannot mistake an old execution for one never dispatched here.
         reason = "Tool call not executed because the run was cancelled during batch planning."
-        calls = tuple(
-            decline_planned_call(call, reason) if isinstance(call, PlannedCall) else call for call in batch.calls
-        )
-        _record_batch(state.record, replace(batch, calls=calls))
+        if batch is None:
+            batch = answered_tool_batch(
+                [
+                    failed_answer(call.get("id"), (call.get("function") or {}).get("name"), reason)
+                    for call in message.tool_calls
+                ],
+            )
+        else:
+            calls = tuple(
+                decline_planned_call(call, reason) if isinstance(call, PlannedCall) else call for call in batch.calls
+            )
+            batch = replace(batch, calls=calls)
+        _record_batch(state.record, batch)
         raise
 
 

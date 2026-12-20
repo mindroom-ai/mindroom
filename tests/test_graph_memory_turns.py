@@ -6,7 +6,7 @@ import asyncio
 import time
 from contextlib import nullcontext
 from dataclasses import replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -41,7 +41,7 @@ from mindroom.session_storage.store import ConversationStore
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
 from mindroom.turn_record import RevisionSnapshotChangedError
 from mindroom.turn_store import SourcePreparation
-from tests.fakes.scripted_model import Await, answer, calls, tool_call
+from tests.fakes.scripted_model import Await, answer, calls, raw_tool_call, tool_call
 from tests.journal_helpers import admit_dispatch_event
 from tests.response_runner_helpers import _plain_request, _target
 from tests.support.delivery import parsed_route
@@ -67,9 +67,11 @@ if TYPE_CHECKING:
 
     from mindroom.knowledge_graph.store import GraphStore
     from mindroom.reply_turn.request import ResponseRequest
+    from tests.fakes.scripted_model import ScriptStep
     from tests.test_reply_endings_characterization import _Turn
 
 _BRIDGE = "@bridge_user:localhost"
+_RICH_REPLY = "> <@agent:example.org> Earlier note\n\n"
 
 
 def _turn_worker(turn: _Turn, store: GraphStore) -> KnowledgeGraphIngestionWorker:
@@ -341,31 +343,51 @@ async def test_graph_mutation_excludes_the_source_across_replay(
     assert not store.episodes
 
 
+def _cut_off(*proposals: dict[str, Any]) -> list[ScriptStep]:
+    truncated = raw_tool_call("memory", "truncated", '{"action":"add","content":')
+    *steps, completed = calls(*proposals, truncated)
+    assert isinstance(completed, TurnCompleted)
+    return [*steps, replace(completed, stop_reason="output_limit")]
+
+
 @pytest.mark.asyncio
-async def test_graph_ignores_cut_off_memory_call_replayed_in_history(
+@pytest.mark.parametrize(
+    ("kind", "interrupted"),
+    [("native", False), ("native", True), ("portable", True), ("malformed", False)],
+)
+async def test_graph_observes_fresh_writes_in_refused_output_limit_batch(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    kind: str,
+    *,
+    interrupted: bool,
 ) -> None:
-    """Taking over a reply does not admit an old write-looking call that the output limit already refused."""
+    """A completed write vetoes learning even when no calls run, including after reply takeover."""
     running = asyncio.Event()
-    proposal = tool_call("memory", "cut-off", action="add", content="Orchard")
-    *steps, completed = calls(proposal)
-    assert isinstance(completed, TurnCompleted)
+    proposal = tool_call("memory", "save", action="add", content="Orchard")
+    if kind == "portable":
+        proposal = tool_call(
+            "call_tool",
+            "save",
+            name="memory.memory",
+            arguments={"action": "add", "content": "Orchard"},
+        )
     turn = await _turn(
         tmp_path,
         monkeypatch,
-        streaming=True,
-        tools=["calculator", "memory"],
+        streaming=interrupted,
+        tools=[{"memory": {"defer": True}}] if kind == "portable" else ["memory"],
         scripts={
             "default": [
-                calls(tool_call("calculate", "check", action="multiply", a=2, b=3)),
-                [*steps, replace(completed, stop_reason="output_limit")],
-                _streams_then_blocks("Working on it.", running),
+                _cut_off(*(() if kind == "malformed" else (proposal,))),
+                *([_streams_then_blocks("Working on it.", running)] if interrupted else []),
                 answer("Finished"),
             ],
         },
     )
     _enable_matrix_graph(turn)
+    add = AsyncMock(side_effect=AssertionError("The refused batch must not run a memory write"))
+    monkeypatch.setattr("mindroom.custom_tools.memory.add_agent_memory", add)
     text = "I work at Orchard"
     request = replace(
         _plain_request(_target()),
@@ -373,17 +395,80 @@ async def test_graph_ignores_cut_off_memory_call_replayed_in_history(
         original_human_prompts=((_SOURCE, text),),
         matrix_run_metadata={MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: [_SOURCE]},
     )
-    await _shut_down_after_showing(turn, running, "Working on it.", request=request)
-    await _restart_reply_runtime(turn)
+    if interrupted:
+        await _shut_down_after_showing(turn, running, "Working on it.", request=request)
+        assert await turn.pending()
+        await _restart_reply_runtime(turn)
     assert await turn.runner.generate_response(request) == Owned()
     final = await turn.final()
     assert final is not None
     assert final.acknowledged_event_id is not None
-    replay = turn.models["default"].requests[-1]
-    assert any(proposal in (message.tool_calls or ()) for message in replay.messages)
+    assert turn.homeserver.bodies[-1].endswith("Finished")
+    model = turn.models["default"]
+    if kind == "portable":
+        assert "call_tool" in {tool.name for tool in model.requests[0].tools}
+    correction = model.requests[1].messages
+    if kind != "malformed":
+        assert any(proposal in (message.tool_calls or ()) for message in correction)
+    refusal = [message for message in correction if message.role == "tool"]
+    assert [message.tool_call_id for message in refusal] == (
+        ["truncated"] if kind == "malformed" else ["save", "truncated"]
+    )
+    assert all(
+        message.tool_call_error and "hit the output limit" in message.get_content_string() for message in refusal
+    )
+    add.assert_not_called()
     store = _FakeStore()
     assert await _pass(_turn_worker(turn, store), turn.bot.config, now=time.time() + 5)
-    assert [episode.name for _, episode, _ in store.episodes] == [f"memory_human {_SOURCE}"]
+    assert [episode.name for _, episode, _ in store.episodes] == (
+        [f"memory_human {_SOURCE}"] if kind == "malformed" else []
+    )
+
+
+@pytest.mark.asyncio
+async def test_graph_ignores_cut_off_memory_call_replayed_in_history(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A prior turn's refused write in model history cannot veto the current turn's unrelated original."""
+    proposal = tool_call("memory", "old-save", action="add", content="Unrelated note")
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=False,
+        show_tool_calls=False,
+        tools=["memory"],
+        scripts={"default": [_cut_off(proposal), answer("Earlier answer"), answer("Finished")]},
+    )
+    _enable_matrix_graph(turn)
+    prior = "$previous"
+    await turn.bot.journal_principal().admit(
+        InboundEvent(prior, _ROOM, None, EventKind.MESSAGE, EventClass.ACTIONABLE, _REQUESTER, 1, {}),
+    )
+    previous = _plain_request(_target(reply_to_event_id=prior), source_event_id=prior)
+    assert await turn.runner.generate_response(previous) == Owned()
+    assert turn.homeserver.bodies[-1] == "Earlier answer"
+
+    text = "I work at Orchard"
+    request = replace(
+        _plain_request(_target()),
+        prompt=text,
+        original_human_prompts=((_SOURCE, text),),
+        matrix_run_metadata={MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: [_SOURCE]},
+    )
+    assert await turn.runner.generate_response(request) == Owned()
+    final = await turn.final()
+    assert final is not None
+    assert final.acknowledged_event_id is not None
+    assert turn.homeserver.bodies[-1] == "Finished"
+    replay = turn.models["default"].requests[-1]
+    assert any(proposal in (message.tool_calls or ()) for message in replay.messages)
+    assert any(message.tool_call_id == "old-save" and message.tool_call_error for message in replay.messages)
+    store = _FakeStore()
+    assert await _pass(_turn_worker(turn, store), turn.bot.config, now=time.time() + 5)
+    [(_, episode, _)] = store.episodes
+    assert episode.name == f"memory_human {_SOURCE}"
+    assert episode.body.endswith(text)
 
 
 @pytest.mark.asyncio
@@ -406,7 +491,12 @@ async def test_graph_learns_authored_sources_of_a_routed_batch(
         room.add_member(_BRIDGE, "Alice (bridge)", None)
     texts = {"$first": "I work at Orchard", "$second": "I play the flute"}
     commands = (
-        {"$goal": "  @General /goal Check the inventory", "$resume": "!goal resume", "$help": "/help"}
+        {
+            "$goal": "  @General /goal Check the inventory",
+            "$resume": "!goal resume",
+            "$help": "/help",
+            "$quoted-goal": _RICH_REPLY + "/goal Schedule the inventory",
+        }
         if case == "with-commands"
         else {}
     )
@@ -424,6 +514,8 @@ async def test_graph_learns_authored_sources_of_a_routed_batch(
             "$spoken-save": VOICE_PREFIX + "Remember: I play jazz",
         }
     bodies = texts | commands
+    if case == "with-commands":
+        bodies["$second"] = _RICH_REPLY + texts["$second"]
     source_ids = list(dict.fromkeys((*bodies, *media)))
     for index, event_id in enumerate(source_ids, 2):
         content = _text(turn, bodies.get(event_id, ""), thread=_SOURCE)
@@ -480,6 +572,7 @@ async def test_graph_learns_authored_sources_of_a_routed_batch(
     await drain_coalescing(bot)
     [request] = turn.models["default"].requests
     assert body in request.messages[-1].get_content_string()
+    assert turn.homeserver.bodies[-1] == "OK"
     store = _FakeStore()
     assert await _pass(_turn_worker(turn, store), bot.config, now=time.time() + 5)
     evidence = {episode.name: episode.body for _, episode, _ in store.episodes}
@@ -490,6 +583,7 @@ async def test_graph_learns_authored_sources_of_a_routed_batch(
     }
     assert evidence.keys() == expected.keys()
     assert all(evidence[name].endswith(text) and VOICE_PREFIX not in evidence[name] for name, text in expected.items())
+    assert all(_RICH_REPLY not in text for text in evidence.values())
 
 
 @pytest.mark.asyncio
@@ -667,6 +761,8 @@ async def test_only_assertions_become_evidence_alongside_memory_commands(
         ("$add-destination", "Add to memory: Alice works at Orchard"),
         ("$save-possessive", "Please save this in your memory: Alice works at Orchard"),
         ("$correction", "Could you update the memory about Alice to say she works remotely?"),
+        ("$quoted-goal", "[09:30 UTC] " + _RICH_REPLY + "/goal Check the inventory"),
+        ("$quoted-assertion", _RICH_REPLY + "I play the flute"),
     )
     for i, (event, text) in enumerate(events, 2):
         await _dispatch_room_message(turn, event, i, _text(turn, text, thread=_SOURCE))
@@ -675,9 +771,16 @@ async def test_only_assertions_become_evidence_alongside_memory_commands(
     assert ("memory" in {tool.name for tool in request.tools}) is bool(tools)
     originals = [m.get_content_string() for m in request.messages if m.role == "user" and not m.is_turn_context]
     assert all(any(text in message for message in originals) for _, text in events)
+    assert turn.homeserver.bodies[-1] == "OK"
     store = _FakeStore()
     config = turn.bot.config
     assert await _pass(_turn_worker(turn, store), config, now=time.time() + 5)
-    assert [episode.name for _, episode, _ in store.episodes] == ["memory_human $assertion", "memory_human $status"]
+    assert [episode.name for _, episode, _ in store.episodes] == [
+        "memory_human $assertion",
+        "memory_human $status",
+        "memory_human $quoted-assertion",
+    ]
+    assert store.episodes[2][1].body.endswith("I play the flute")
+    assert _RICH_REPLY not in store.episodes[2][1].body
     assert "Alice works at Orchard" in store.episodes[0][1].body
     assert "The Atlas worker now has 32 GB of memory" in store.episodes[1][1].body

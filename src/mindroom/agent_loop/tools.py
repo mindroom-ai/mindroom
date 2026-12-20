@@ -414,12 +414,17 @@ def _plan_call(
     return PlannedCall(function=function, execution=execution, index=index)
 
 
-def has_memory_write_proposal(batch: ToolBatch, functions: Mapping[str, ToolFunction]) -> bool:
-    """Recognize typed writes in a freshly decoded batch, including calls refused before dispatch."""
-    for call in batch.calls:
-        arguments = call.execution.tool_args
-        function = functions.get(call.execution.tool_name)
-        if function is None or arguments is None or not is_memory_write(function, arguments):
+def has_memory_write_proposal(tool_calls: Sequence[Mapping[str, Any]], functions: Mapping[str, ToolFunction]) -> bool:
+    """Decode only memory candidates and recognize typed writes before the batch can be refused."""
+    function = functions.get("memory")
+    if function is None:
+        return False
+    for call in tool_calls:
+        payload = call.get("function") or {}
+        if payload.get("name") != "memory":
+            continue
+        arguments = parse_tool_arguments(payload.get("arguments"), function)
+        if not isinstance(arguments, dict) or not is_memory_write(function, arguments):
             continue
         try:
             validate_tool_arguments(function, arguments)

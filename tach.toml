@@ -7522,10 +7522,7 @@ visibility = ["mindroom.memory._graph_backend"]
 
 [[modules]]
 path = "mindroom.memory.graph_admission"
-depends_on = [
-    "mindroom.matrix.visible_body",
-    "mindroom.memory.prompting",
-]
+depends_on = ["mindroom.memory.prompting"]
 visibility = ["mindroom.response_runner"]
 
 [[modules]]
@@ -7736,6 +7733,7 @@ visibility = [
     "mindroom.reply_turn.enrichment",
     "mindroom.user_turn_time",
     "mindroom.memory.graph_admission",
+    "mindroom.turns.facts",
 ]
 
 [[modules]]
@@ -9041,7 +9039,7 @@ visibility = [
     "mindroom.matrix.client_visible_messages",
     "mindroom.matrix.message_content",
     "mindroom.thread_utils",
-    "mindroom.memory.graph_admission",
+    "mindroom.turns.facts",
 ]
 
 [[modules]]
@@ -22804,7 +22802,16 @@ depends_on = ["mindroom.constants"]
 
 [[modules]]
 path = "mindroom.turns.facts"
-depends_on = ["mindroom.commands.parsing", "mindroom.constants", "mindroom.dispatch_source", "mindroom.turn_origin", "mindroom.turn_record", "mindroom.turn_restrictions"]
+depends_on = [
+    "mindroom.commands.parsing",
+    "mindroom.constants",
+    "mindroom.dispatch_source",
+    "mindroom.matrix.visible_body",
+    "mindroom.memory.prompting",
+    "mindroom.turn_origin",
+    "mindroom.turn_record",
+    "mindroom.turn_restrictions",
+]
 
 [[modules]]
 path = "mindroom.usage.stats_storage"

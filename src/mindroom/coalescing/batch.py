@@ -556,8 +556,12 @@ def build_prepared_turn(
         for item in ordered_pending_events
         if item.event.event_id not in source_event_revisions
         and not EventInfo.from_event(item.event.source).is_edit
-        and (text := authored_prompt_for_event(item.event, source_event_prompts[item.event.event_id]))
-        and item.facts.admits_human_evidence(text)
+        and (
+            text := item.facts.human_evidence_text(
+                authored_prompt_for_event(item.event, source_event_prompts[item.event.event_id]),
+            )
+        )
+        is not None
     )
     return PreparedTurn(
         original_human_prompts=human_prompts,

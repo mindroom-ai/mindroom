@@ -4,8 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from mindroom.matrix.visible_body import strip_matrix_rich_reply_fallback
-from mindroom.memory.prompting import redact_memory_text, strip_user_turn_time_prefix
+from mindroom.memory.prompting import redact_memory_text
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -19,11 +18,8 @@ def human_input_record(
     scope: str,
     cap: int,
 ) -> dict[str, object]:
-    """Carry bounded authenticated inputs; only the journal can authorize learning them."""
+    """Carry bounded normalized originals; only the journal can authorize learning them."""
     return {
         "scope": scope,
-        "sources": [
-            [event_id, redact_memory_text(strip_matrix_rich_reply_fallback(strip_user_turn_time_prefix(text)))[:cap]]
-            for event_id, text in sources
-        ],
+        "sources": [[event_id, redact_memory_text(text)[:cap]] for event_id, text in sources],
     }

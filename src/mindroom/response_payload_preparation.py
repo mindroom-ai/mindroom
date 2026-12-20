@@ -207,8 +207,8 @@ class ResponsePayloadPreparer:
                 body = transcript.removeprefix(VOICE_PREFIX)
             elif is_matrix_media_msgtype(msgtype):
                 body = caption_from_media_content(source.content, source.content.get("body"))
-            if body and facts.admits_human_evidence(body):
-                prompts.append((event_id, body))
+            if body and (text := facts.human_evidence_text(body)) is not None:
+                prompts.append((event_id, text))
         return tuple(prompts)
 
     async def _with_routed_edit(
