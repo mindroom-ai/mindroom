@@ -385,6 +385,7 @@ async def offer_authored_turn(
     responder_id = locked.deps.matrix_full_id
     # Retain the original evidence through both dispatch vetoes and fixed reply settlement.
     observed = capture_room_dispatch_evidence(client, request.room_id, source_event_id=event_id) if client else None
+    membership_checks: list[Callable[[], bool]] = []
 
     def authority() -> bool:
         return (
@@ -394,19 +395,23 @@ async def offer_authored_turn(
             and hooks.registry is registry
             and runtime.accepting_work
             and observed()
+            and all(check() for check in membership_checks)
         )
 
-    async def read_source() -> ResolvedVisibleMessage | None:
+    async def read_source(*, capture_grants: bool = False) -> ResolvedVisibleMessage | None:
         if (
             not authority()
-            or not await locked.request_remains_authorized(request)
+            or not await locked.request_remains_authorized(
+                request,
+                membership_checks=membership_checks if capture_grants else None,
+            )
             or canonical_human_requester_id(author, runtime.config, hooks.runtime_paths) != request.user_id
         ):
             return None
         return await _read_unedited_source(locked, request.room_id, event_id)
 
     try:
-        source = await read_source()
+        source = await read_source(capture_grants=True)
     except Exception:
         # An unavailable optional proof must not postpone an otherwise admissible ordinary response.
         return None

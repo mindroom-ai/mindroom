@@ -18,6 +18,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 from nio.durable import DurableSync, RecordKind, SyncBatch, SyncRecord
 
+from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.config.models import ModelConfig
 from mindroom.delivery_gateway import DeliveryGateway
 from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
@@ -38,10 +39,18 @@ from mindroom.usage.stats import collect_admin_usage
 from tests.access_schema_support import joined_members_response, member_event, refresh_memberships
 from tests.bot_helpers import _hook_plugin, unique_room_send_responses
 from tests.response_runner_helpers import _bot, _noop_typing
-from tests.runtime_fixture_helpers import make_matrix_client_mock
 from tests.support.turn_deps import unwrap_extracted_collaborator
 from tests.support.turn_mocks import patch_response_runner_module
-from tests.test_authored_turn import _chat_stream, _human_request, _live_request, _source_edit
+from tests.test_authored_turn import (
+    _GRANT_ROOM,
+    _UNRELATED_ROOM,
+    _chat_stream,
+    _human_request,
+    _leave_grant,
+    _live_request,
+    _requester_grants,
+    _source_edit,
+)
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Mapping
@@ -52,7 +61,7 @@ if TYPE_CHECKING:
 
     from mindroom.event_journal.store import PrincipalStore
     from mindroom.llm.provider import ModelProvider, ModelRequest, StreamEvent
-    from mindroom.plugin_api import AfterResponseContext, AuthoredTurnContext
+    from mindroom.plugin_api import AfterResponseContext, AuthoredTurn, AuthoredTurnContext
     from mindroom.reply_scope import SpanHandle
 
 
@@ -339,6 +348,16 @@ async def test_fixed_reply_drops_observed_invite_during_final_check(tmp_path: Pa
         pytest.param("headers_source", "sliding:repeated_join", id="parsed_sliding_repeat"),
         pytest.param("headers_source", "sliding:history_replacement", id="parsed_sliding_history"),
         pytest.param(None, "sliding:stop_cleanup", id="parsed_sliding_stop_cleanup"),
+        pytest.param("grant_body", "grant_leave", id="cross_room_leave"),
+        pytest.param("grant_body", "grant_aba", id="cross_room_aba"),
+        pytest.param("grant_body", "grant_index_replaced", id="grant_index_replaced"),
+        pytest.param("grant_body", "grant_healthy", id="healthy_cross_room"),
+        pytest.param("grant_body", "grant_static", id="static_survives_leave"),
+        pytest.param("grant_body", "grant_static_replaced", id="static_survives_index_replacement"),
+        pytest.param("grant_body", "grant_unrelated", id="unrelated_grant_room_update_and_refresh"),
+        pytest.param("grant_body", "grant_either_room", id="current_room_grant_survives_cross_room_leave"),
+        pytest.param("grant_body", "grant_current_leave", id="cross_room_grant_survives_current_room_leave"),
+        pytest.param("grant_body", "grant_current_aba", id="current_room_aba"),
     ],
 )
 async def test_isolated_after_response_wire_is_stateless(  # noqa: C901, PLR0912, PLR0915 - one wire flow across dispatch stages
@@ -372,19 +391,27 @@ async def test_isolated_after_response_wire_is_stateless(  # noqa: C901, PLR0912
     request, _ = _human_request(bot)
     paths = runner.deps.runtime_paths
     memberships = runner.deps.runtime.agent_reply_memberships
-    observer = make_matrix_client_mock()
-    observer.joined_rooms.return_value = nio.JoinedRoomsResponse(rooms=[request.room_id])
-    observer.joined_members.return_value = joined_members_response(request.room_id, request.user_id)
-    await refresh_memberships(memberships, config, paths, observer)
+    grant_modes = {
+        "grant_static": "static",
+        "grant_static_replaced": "static",
+        "grant_unrelated": "mirror",
+        "grant_either_room": "either_room",
+        "grant_current_leave": "either_room",
+        "grant_current_aba": "current",
+    }
+    mode = grant_modes.get(mutation or "", "cross_room" if barrier == "grant_body" else "current")
+    observer = await _requester_grants(bot, request, mode)
     assert await runner.locked.request_remains_authorized(request)
     operation = "responses" if api == "responses" else "chat/completions"
     received = bytearray()
     wire_started, wire_finished = asyncio.Event(), asyncio.Event()
     completions: list[str] = []
     refused: list[IsolatedCompletionError] = []
+    offered: list[AuthoredTurn] = []
+    callback_authority: list[bool] = []
     cancelled = False
     paused, resume = asyncio.Event(), asyncio.Event()
-    expect_headers = barrier in {"headers", "headers_source"}
+    expect_headers = barrier in {"headers", "headers_source", "grant_body"}
     headers_written = False
     authorizations, consent, edited = 0, True, False
     invited = False
@@ -435,6 +462,18 @@ async def test_isolated_after_response_wire_is_stateless(  # noqa: C901, PLR0912
             await pause("headers")
 
     async def traced_send(client: IsolatedHttpClient, request: httpx2.Request, *, stream: bool) -> httpx2.Response:
+        if barrier == "grant_body":
+            prepare = client._prepare_dispatch
+
+            async def after_grant_check() -> Callable[[], bool] | None:
+                check = await prepare()
+                if headers_written:
+                    assert check is not None
+                    assert check()
+                    await pause("grant_body")
+                return check
+
+            client._prepare_dispatch = after_grant_check
         request.extensions["trace"] = trace
         return await send(client, request, stream=stream)
 
@@ -526,7 +565,8 @@ async def test_isolated_after_response_wire_is_stateless(  # noqa: C901, PLR0912
         source_client.room_redact.side_effect = cleanup
 
     @hook(EVENT_TURN_AUTHORED)
-    async def authored(_ctx: AuthoredTurnContext) -> AuthoredReply:
+    async def authored(ctx: AuthoredTurnContext) -> AuthoredReply:
+        offered.append(ctx.turn)
         if mutation == "stop_cleanup":
             await stop_recorded.wait()
         return AuthoredReply("Public answer")
@@ -549,6 +589,12 @@ async def test_isolated_after_response_wire_is_stateless(  # noqa: C901, PLR0912
         nonlocal cancelled
         turn = ctx.authored_turn
         assert turn is not None
+        [origin] = offered
+        assert turn is origin
+        predicate = turn.capture_authority() if barrier == "grant_body" else None
+        if barrier == "grant_body":
+            assert predicate is not None
+            assert await asyncio.to_thread(predicate)
         route = turn.model_route()
         assert route is not None
         assert route.api == api
@@ -564,6 +610,8 @@ async def test_isolated_after_response_wire_is_stateless(  # noqa: C901, PLR0912
             raise
         else:
             completions.append(translated)
+        if predicate is not None:
+            callback_authority.append(await asyncio.to_thread(predicate))
 
     plugin = _hook_plugin("fixture", [authored, after])
     bot.orchestrator.hook_registry_state.registry = HookRegistry.from_plugins([plugin])
@@ -596,7 +644,33 @@ async def test_isolated_after_response_wire_is_stateless(  # noqa: C901, PLR0912
                     await paused.wait()
                     if expect_headers:
                         await wire_started.wait()
-                    if mutation == "edit":
+                    if barrier == "grant_body":
+                        assert authorizations == 2
+                        assert mutation is not None
+                        if mutation in {"grant_index_replaced", "grant_static_replaced"}:
+                            replacement = AgentReplyMembershipIndex()
+                            await refresh_memberships(replacement, config, paths, observer)
+                            bot.orchestrator.agent_reply_memberships = replacement
+                        elif mutation == "grant_unrelated":
+                            assert memberships.mark_room_unready(
+                                config,
+                                paths,
+                                _UNRELATED_ROOM,
+                                observer_user_id=observer.user_id,
+                                reason="sync_lost",
+                            )
+                            await refresh_memberships(memberships, config, paths, observer)
+                        elif mutation != "grant_healthy":
+                            room_id = request.room_id if mutation.startswith("grant_current_") else _GRANT_ROOM
+                            _leave_grant(
+                                bot,
+                                observer.user_id,
+                                request.user_id,
+                                room_id,
+                                rejoin=mutation.endswith("aba"),
+                            )
+                        assert await runner.locked.request_remains_authorized(request) is (mutation != "grant_leave")
+                    elif mutation == "edit":
                         edited = True
                     elif mutation == "requester":
                         assert memberships.apply_member_event(
@@ -652,14 +726,30 @@ async def test_isolated_after_response_wire_is_stateless(  # noqa: C901, PLR0912
         source_client.room_redact.assert_awaited_once_with(request.room_id, "$stop", reason="Reply removed")
         assert source_client.room_send.await_count == 3
     assert cancelled is (mutation == "cancel")
-    if barrier is not None and mutation not in {"other_room_invite", "repeated_join", "history_replacement"}:
+    allowed_at_barrier = {
+        "other_room_invite",
+        "repeated_join",
+        "history_replacement",
+        "grant_healthy",
+        "grant_static",
+        "grant_static_replaced",
+        "grant_unrelated",
+        "grant_either_room",
+        "grant_current_leave",
+    }
+    if barrier is not None and mutation not in allowed_at_barrier:
         assert received == b""
+        if barrier == "grant_body":
+            assert callback_authority == [False]
         assert wire_started.is_set() is expect_headers
         assert completions == []
         assert len(refused) == (mutation != "cancel")
-        assert authorizations == (2 if expect_headers else 1)
+        # A grant lost before the second preparation vetoes before calling the plugin again.
+        assert authorizations == (2 if expect_headers and mutation != "requester" else 1)
         return
     assert authorizations == 2
+    if barrier == "grant_body":
+        assert callback_authority == [True]
     assert len(refused) == (mutation == "output_limit")
     body = json.loads(received)
     assert body.get("store") is (False if api == "responses" else None)

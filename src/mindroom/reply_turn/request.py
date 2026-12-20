@@ -84,6 +84,7 @@ def requester_remains_authorized(
     runtime_paths: RuntimePaths,
     membership_index: AgentReplyMembershipIndex,
     reply_entity_names: Sequence[str] = (),
+    membership_checks: list[Callable[[], bool]] | None = None,
 ) -> bool:
     """Recheck one requester under serialized ownership with resolved membership."""
     return is_sender_allowed_for_entity_replies_in_room(
@@ -94,6 +95,7 @@ def requester_remains_authorized(
         runtime_paths,
         membership_index,
         require_resolved_membership=True,
+        membership_checks=membership_checks,
     )
 
 

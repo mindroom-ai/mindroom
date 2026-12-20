@@ -25,6 +25,7 @@ from mindroom.api.client_sessions import client_session_store
 from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.budgets import BudgetsConfig
 from mindroom.config.models import ModelConfig, ModelPricing, ReasoningConfig
+from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.dispatch_recovery_context import turn_dispatch_recovery_scope
 from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND
 from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
@@ -32,6 +33,7 @@ from mindroom.hooks import authored as authored_hooks
 from mindroom.hooks.registry import HookRegistry
 from mindroom.matrix.client_visible_messages import RawRoomEventResponse
 from mindroom.matrix.room_membership import invalidate_membership_lookups
+from mindroom.matrix.state import MatrixState
 from mindroom.matrix_content_keys import STREAM_STATUS_KEY
 from mindroom.plugin_api import (
     EVENT_MESSAGE_AFTER_RESPONSE,
@@ -53,11 +55,17 @@ from mindroom.turn_origin import TurnIntent
 from mindroom.turn_record import SourceDisposition
 from mindroom.turn_restrictions import TurnRestrictions
 from mindroom.usage.stats import collect_admin_usage
-from tests.access_schema_support import joined_members_response, refresh_memberships
+from tests.access_schema_support import (
+    joined_members_response,
+    member_event,
+    refresh_memberships,
+    with_responder_access,
+)
 from tests.bot_helpers import _hook_plugin, unique_room_send_responses
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
+from tests.matrix_state_helpers import save_matrix_state
 from tests.response_runner_helpers import _bot, _noop_typing, _plain_request, _target
-from tests.runtime_fixture_helpers import readable_text_sidecar
+from tests.runtime_fixture_helpers import make_matrix_client_mock, readable_text_sidecar
 from tests.support.turn_deps import unwrap_extracted_collaborator
 from tests.support.turn_mocks import install_model_providers, patch_response_runner_module
 from tests.test_response_payload_preparation import _preparation
@@ -82,6 +90,47 @@ if TYPE_CHECKING:
     )
     from mindroom.reply_turn.locked_turn import LockedTurns
     from mindroom.reply_turn.request import ResponseRequest
+
+
+_GRANT_ROOM = "!grant:localhost"
+_UNRELATED_ROOM = "!unrelated:localhost"
+
+
+async def _requester_grants(bot: AgentBot, request: ResponseRequest, mode: str = "current") -> AsyncMock:
+    """Publish real ready rows independently of the replying client's roster and source evidence."""
+    config, paths = bot.config, bot.runtime_paths
+    rooms = [request.room_id]
+    if mode != "current":
+        with_responder_access(
+            config,
+            bot.agent_name,
+            current_room_members=mode == "either_room",
+            members_of_rooms=["mirror" if mode == "mirror" else "grant"],
+            users=["@us*:localhost"] if mode == "static" else [],
+        )
+        state = MatrixState.load(runtime_paths=paths)
+        state.add_room("grant", _GRANT_ROOM, "#grant:localhost", "Grant")
+        if mode == "mirror":
+            with_responder_access(config, ROUTER_AGENT_NAME, current_room_members=True, members_of_rooms=["grant"])
+            state.add_room("mirror", _GRANT_ROOM, "#mirror:localhost", "Mirror")
+        save_matrix_state(state, paths)
+        rooms.extend([_GRANT_ROOM, _UNRELATED_ROOM])
+    observer = make_matrix_client_mock()
+    observer.joined_rooms.return_value = nio.JoinedRoomsResponse(rooms=rooms)
+    observer.joined_members.side_effect = lambda room_id: joined_members_response(room_id, request.user_id)
+    await refresh_memberships(bot.orchestrator.agent_reply_memberships, config, paths, observer)
+    return observer
+
+
+def _leave_grant(bot: AgentBot, observer_id: str, user_id: str, room_id: str, *, rejoin: bool = False) -> None:
+    """Apply observed membership transitions without changing the reply client's view."""
+    for membership in ("leave", "join") if rejoin else ("leave",):
+        assert bot.orchestrator.agent_reply_memberships.apply_member_event(
+            bot.config,
+            room_id,
+            member_event(user_id, membership),
+            control_user_id=observer_id,
+        )
 
 
 def _human_event(event_id: str, content: dict[str, object], *, room_id: str = "!room:localhost") -> nio.RoomMessageText:
@@ -305,28 +354,37 @@ async def test_authored_turn_binds_to_the_acknowledged_final_reply(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("veto_before_enqueue", [True, False], ids=["veto", "recover-recorded"])
+@pytest.mark.usefixtures("enforce_turn_authorization")
+@pytest.mark.parametrize("mutation", ["invite", "grant_leave", "grant_aba", "recover_recorded"])
 async def test_authored_authority_only_vetoes_the_first_terminal_enqueue(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     journal_store: EventJournalStore,
-    *,
-    veto_before_enqueue: bool,
+    mutation: str,
 ) -> None:
-    """An observed invite vetoes an unrecorded answer, not a frozen answer's recovery."""
+    """Observed revocation vetoes an unrecorded answer, not a frozen answer's recovery."""
     bot = _bot(tmp_path, journal_store=journal_store)
     request, _ = _human_request(bot)
+    cross_room = mutation != "invite"
+    observer = await _requester_grants(bot, request, "cross_room" if cross_room else "current")
+    memberships = bot.orchestrator.agent_reply_memberships
+    runner = unwrap_extracted_collaborator(bot._response_runner)
     model = ScriptedModel([answer("Ordinary fallback")])
     install_model_providers(monkeypatch, {"default": model})
     deliveries: list[str] = []
     attempts: list[object] = []
 
-    def observe_invite() -> None:
-        invite = {"type": "m.room.member", "state_key": "@guest:localhost", "content": {"membership": "invite"}}
-        invalidate_membership_lookups(
-            [SyncRecord(RecordKind.TIMELINE, request.room_id, invite)],
-            account_id=bot.matrix_id.full_id,
-        )
+    async def revoke() -> None:
+        if cross_room:
+            _leave_grant(bot, observer.user_id, request.user_id, _GRANT_ROOM, rejoin=mutation == "grant_aba")
+            assert await runner.locked.request_remains_authorized(request) is (mutation == "grant_aba")
+            assert memberships.is_current_room_member(request.user_id, request.room_id, bot.config, bot.runtime_paths)
+        else:
+            invite = {"type": "m.room.member", "state_key": "@guest:localhost", "content": {"membership": "invite"}}
+            invalidate_membership_lookups(
+                [SyncRecord(RecordKind.TIMELINE, request.room_id, invite)],
+                account_id=bot.matrix_id.full_id,
+            )
 
     @hook(EVENT_TURN_AUTHORED, agents=["general"], rooms=[request.room_id])
     async def authored(_ctx: AuthoredTurnContext) -> AuthoredReply:
@@ -337,9 +395,10 @@ async def test_authored_authority_only_vetoes_the_first_terminal_enqueue(
         span = current_span()
         assert span is not None
         deliveries.append(span.span.delivery_id)
-        if veto_before_enqueue:
+        if mutation != "recover_recorded":
+            assert await runner.locked.request_remains_authorized(request)
             await asyncio.sleep(0)
-            observe_invite()
+            await revoke()
 
     async def send(
         *,
@@ -349,8 +408,8 @@ async def test_authored_authority_only_vetoes_the_first_terminal_enqueue(
     ) -> nio.RoomSendResponse | nio.RoomSendError:
         if content.get(STREAM_STATUS_KEY) == "completed":
             attempts.append(kwargs.get("tx_id"))
-            if len(attempts) == 1:
-                observe_invite()
+            if len(attempts) == 1 and mutation == "recover_recorded":
+                await revoke()
                 return nio.RoomSendError(message="No response", status_code="M_UNKNOWN")
             return nio.RoomSendResponse(event_id="$answer", room_id=room_id)
         return nio.RoomSendResponse(event_id="$placeholder", room_id=room_id)
@@ -362,12 +421,12 @@ async def test_authored_authority_only_vetoes_the_first_terminal_enqueue(
         _live_request(request),
         patch_response_runner_module(typing_indicator=_noop_typing, should_use_streaming=AsyncMock(return_value=False)),
     ):
-        await unwrap_extracted_collaborator(bot._response_runner).generate_response(request)
+        await runner.generate_response(request)
 
     [delivery_id] = deliveries
     principal = bot.journal_principal()
     row = await principal.load_matrix_delivery(delivery_id=delivery_id, stage=WriteStage.FINAL)
-    if veto_before_enqueue:
+    if mutation != "recover_recorded":
         assert row is None
         assert not attempts
     else:

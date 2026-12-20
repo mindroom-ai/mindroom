@@ -29,7 +29,7 @@ from mindroom.requester_identity import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Sequence
+    from collections.abc import Callable, Iterable, Sequence
 
     import nio
 
@@ -115,6 +115,7 @@ def _responder_reply_authorization(
     membership_index: AgentReplyMembershipIndex,
     *,
     observed_room: nio.MatrixRoom | None = None,
+    membership_checks: list[Callable[[], bool]] | None = None,
 ) -> _ReplyAuthorizationDecision:
     """Allow any proven grant before considering unresolved relevant membership.
 
@@ -127,26 +128,22 @@ def _responder_reply_authorization(
     access = resolve_responder_access(config, entity_name)
     allowed = allowed or (resolved_sender in config.administrators and administrators_pass_access(config, entity_name))
     allowed = allowed or any(fnmatchcase(resolved_sender, allowed_user) for allowed_user in access.users)
-    allowed = allowed or (
-        room_id is not None
-        and access.current_room_members
-        and membership_index.is_current_room_member(resolved_sender, room_id, config, runtime_paths)
-    )
-    allowed = allowed or (
-        bool(access.members_of_rooms)
-        and membership_index.is_allowed(
+    current_room_id = room_id if access.current_room_members else None
+    if not allowed and (current_room_id is not None or access.members_of_rooms):
+        allowed = membership_index.is_allowed(
             resolved_sender,
             access.members_of_rooms,
             config,
             runtime_paths,
+            current_room_id=current_room_id,
+            membership_checks=membership_checks,
         )
-    )
     if allowed:
         return _ReplyAuthorizationDecision.ALLOWED
     if membership_index.grants_pending(
         config,
         joined_rooms=access.members_of_rooms,
-        current_room_id=room_id if access.current_room_members else None,
+        current_room_id=current_room_id,
     ):
         return _ReplyAuthorizationDecision.PENDING
     if (
@@ -228,12 +225,14 @@ def is_sender_allowed_for_entity_replies_in_room(
     *,
     require_resolved_membership: bool = False,
     observed_room: nio.MatrixRoom | None = None,
+    membership_checks: list[Callable[[], bool]] | None = None,
 ) -> bool:
     """Require conversation access to every execution entity for one current room.
 
     ``room_id`` is the conversation the sender is already part of, not a target
     room this predicate entitles them to; see ``is_sender_allowed_for_responder``.
     ``observed_room`` is the answering bot's own synced view of that room.
+    When allowed, ``membership_checks`` receives one veto for each entity that relied on room grants.
     """
     decisions = {
         _responder_reply_authorization(
@@ -244,6 +243,7 @@ def is_sender_allowed_for_entity_replies_in_room(
             runtime_paths,
             membership_index,
             observed_room=observed_room,
+            membership_checks=membership_checks,
         )
         for entity_name in entity_names
     }

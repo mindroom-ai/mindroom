@@ -743,16 +743,19 @@ class ResolvingMembership(AgentReplyMembershipIndex):
         super().__init__()
         self.state = "pending"
 
-    def is_current_room_member(
+    def is_allowed(
         self,
         sender_id: str,
-        room_id: str,
+        joined_rooms: Sequence[str],
         config: Config,
         runtime_paths: RuntimePaths,
+        *,
+        current_room_id: str | None = None,
+        membership_checks: list[Callable[[], bool]] | None = None,
     ) -> bool:
         """Return whether the test proved the sender a member."""
-        del sender_id, room_id, config, runtime_paths
-        return self.state == "member"
+        del sender_id, joined_rooms, config, runtime_paths, membership_checks
+        return current_room_id is not None and self.state == "member"
 
     def grants_pending(
         self,
