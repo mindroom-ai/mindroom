@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from mindroom.matrix.event_types import WORKFLOW_RUN_CONTENT_KEY
 
@@ -76,6 +76,7 @@ __all__ = [
     "is_no_reply_prefix",
     "is_silent_schedule_no_report_response",
     "is_standalone_no_reply",
+    "without_event_nonce",
     "without_no_report_lines",
 ]
 
@@ -222,3 +223,22 @@ TRIGGER_HEALTH_KEY = "io.mindroom.trigger_health"
 def is_member_notification(content: Mapping[str, object]) -> bool:
     """Return whether a content layer is marked as a non-dispatching member notification."""
     return content.get(MEMBER_NOTIFICATION_CONTENT_KEY) is True
+
+
+def without_event_nonce(event_or_content: Mapping[str, Any]) -> dict[str, Any]:
+    """Copy a public event view or history payload without private revision proof material.
+
+    Matrix event JSON may contain an edit, earlier content, or bundled events in nested objects and lists.
+    Never mutate the original: the live proof still needs the nonce on the decrypted wire event.
+    """
+    return {
+        key: _without_nested_event_nonce(value) for key, value in event_or_content.items() if key != EVENT_NONCE_KEY
+    }
+
+
+def _without_nested_event_nonce(value: object) -> object:
+    if isinstance(value, dict):
+        return without_event_nonce(value)
+    if isinstance(value, list):
+        return [_without_nested_event_nonce(item) for item in value]
+    return value

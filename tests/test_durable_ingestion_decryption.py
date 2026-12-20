@@ -16,8 +16,10 @@ from nio.durable import DurableSyncConfig, RecordKind, SlidingSyncConfig, SyncBa
 from nio.durable.model import CryptoEvidence
 
 from mindroom.event_journal.models import EventKind, IngestionBatchIntegrityError
+from mindroom.matrix.conversation_hydration import _projected_from_event
 from mindroom.matrix.durable_ingestion import _consume_one_ingestion_batch
 from mindroom.matrix.journal_ingress import ingestion_timeline_views
+from mindroom.matrix_content_keys import EVENT_NONCE_KEY
 from tests.durable_sync_helpers import skip_crypto_maintenance
 from tests.journal_membership_helpers import admit_room_membership
 from tests.test_durable_ingestion_admission import Session, principal_for
@@ -26,7 +28,8 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
-    from mindroom.event_journal.store import EventJournalStore
+    from mindroom.event_journal.models import JournalEvent
+    from mindroom.event_journal.store import EventJournalStore, PrincipalStore
 
 ACCOUNT = "@bot:example.org"
 SENDER = "@alice:example.org"
@@ -116,6 +119,7 @@ async def test_real_nio_late_decryption_preserves_work_and_history_silence(
         assert clear is not None
         assert clear.kind is EventKind.MESSAGE
         assert clear.thread_id == "$thread"
+        await _assert_visible_history_omits_nonce(principal, clear)
         assert await principal.is_pending("$late-key") is (provenance is not nio.TimelineEventProvenance.HISTORY)
         await principal.settle("$late-key")
         await send_frame("duplicate", {"num_live": 1, "timeline": [encrypted]})
@@ -143,6 +147,54 @@ async def test_real_nio_late_decryption_preserves_work_and_history_silence(
         await client.close()
 
 
+async def _assert_visible_history_omits_nonce(principal: PrincipalStore, clear: JournalEvent) -> None:
+    assert EVENT_NONCE_KEY not in json.dumps(dict(clear.source))
+    page = await principal.read_conversation(room_id=ROOM, thread_id="$thread", limit=10)
+    assert page.messages[0].content == {
+        "body": "late key",
+        "msgtype": "m.text",
+        "m.relates_to": {"rel_type": "m.thread", "event_id": "$thread"},
+    }
+
+
+@pytest.mark.asyncio
+async def test_decrypted_hydration_does_not_project_revision_nonces(journal_store: EventJournalStore) -> None:
+    """Cold history may install the edit before its original without retaining any proof material."""
+    principal = journal_store.principal(ACCOUNT)
+    await admit_room_membership(principal, ROOM, "join")
+    original = {"msgtype": "m.text", "body": "original", EVENT_NONCE_KEY: "A" * 43}
+    revision = {
+        "msgtype": "m.text",
+        "body": "* updated",
+        EVENT_NONCE_KEY: "B" * 43,
+        "m.relates_to": {"rel_type": "m.replace", "event_id": "$original"},
+        "m.new_content": {"msgtype": "m.text", "body": "updated", EVENT_NONCE_KEY: "C" * 43},
+    }
+    for event_id, timestamp, content in (("$revision", 20, revision), ("$original", 10, original)):
+        event = nio.Event.parse_event(
+            {
+                "type": "m.room.message",
+                "event_id": event_id,
+                "sender": SENDER,
+                "origin_server_ts": timestamp,
+                "content": content,
+            },
+        )
+        assert isinstance(event, nio.RoomMessageText)
+        event.decrypted = True
+        projected = _projected_from_event(ROOM, event, self_sender=ACCOUNT)
+        assert projected is not None
+        assert await principal.install_hydrated_conversation(
+            room_id=ROOM,
+            thread_id=None,
+            events=(projected,),
+            complete=True,
+            expected_membership_epoch=await principal.membership_epoch(ROOM),
+        )
+    page = await principal.read_conversation(room_id=ROOM, thread_id=None, limit=10)
+    assert [message.content for message in page.messages] == [{"body": "updated", "msgtype": "m.text"}]
+
+
 def _encrypted_thread_message() -> tuple[dict[str, object], InboundGroupSession]:
     """Encrypt one threaded message and return its matching inbound key."""
     peer = OlmAccount()
@@ -162,6 +214,7 @@ def _encrypted_thread_message() -> tuple[dict[str, object], InboundGroupSession]
                 "content": {
                     "msgtype": "m.text",
                     "body": "late key",
+                    EVENT_NONCE_KEY: "A" * 43,
                     "m.relates_to": {"rel_type": "m.thread", "event_id": "$thread"},
                 },
             },

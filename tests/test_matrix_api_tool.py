@@ -29,7 +29,7 @@ from mindroom.custom_tools.matrix_api import MatrixApiTools, _MatrixSearchRespon
 from mindroom.custom_tools.matrix_helpers import check_rate_limit
 from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND
 from mindroom.entity_resolution import entity_identity_registry
-from mindroom.matrix_content_keys import STREAM_STATUS_KEY
+from mindroom.matrix_content_keys import EVENT_NONCE_KEY, STREAM_STATUS_KEY
 from mindroom.message_target import MessageTarget
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.registry import builtin_tool_registry
@@ -971,6 +971,40 @@ async def test_matrix_api_get_event_happy_path() -> None:
         "tool": "matrix_api",
     }
     ctx.client.room_get_event.assert_awaited_once_with(ctx.room_id, "$evt:localhost")
+
+
+@pytest.mark.asyncio
+async def test_matrix_api_get_event_omits_revision_nonces_from_model_output() -> None:
+    """Inspect a decrypted message without disclosing the original or bundled replacement proof material."""
+    tool = MatrixApiTools()
+    ctx = _make_context()
+    replacement = _raw_event(
+        event_id="$edit",
+        room_id=ctx.room_id,
+        content={
+            "msgtype": "m.text",
+            "body": "* updated",
+            EVENT_NONCE_KEY: "B" * 43,
+            "m.relates_to": {"rel_type": "m.replace", "event_id": "$evt:localhost"},
+            "m.new_content": {"msgtype": "m.text", "body": "updated", EVENT_NONCE_KEY: "C" * 43},
+        },
+    )
+    root = _raw_event(room_id=ctx.room_id, content={"msgtype": "m.text", "body": "original", EVENT_NONCE_KEY: "A" * 43})
+    root["unsigned"] = {"m.relations": {"m.replace": replacement}}
+    response = nio.RoomGetEventResponse.from_dict(root)
+    assert isinstance(response, nio.RoomGetEventResponse)
+    assert isinstance(response.event, nio.RoomMessageText)
+    response.event.decrypted = True
+    ctx.client.room_get_event.return_value = response
+
+    with tool_runtime_context(ctx):
+        output = await tool.matrix_api_read(action="get_event", event_id="$evt:localhost")
+
+    assert EVENT_NONCE_KEY not in output
+    event = json.loads(output)["event"]
+    assert event["content"]["body"] == "original"
+    assert event["unsigned"]["m.relations"]["m.replace"]["content"]["m.new_content"]["body"] == "updated"
+    assert EVENT_NONCE_KEY in response.event.source["content"]  # Private proof reads must not be affected.
 
 
 @pytest.mark.asyncio

@@ -23,7 +23,7 @@ from mindroom.matrix.history_visibility import (
     read_event_timestamp_result,
 )
 from mindroom.matrix.thread_forks import thread_fork_reference
-from mindroom.matrix_content_keys import THREAD_SUMMARY_CONTENT_KEY
+from mindroom.matrix_content_keys import THREAD_SUMMARY_CONTENT_KEY, without_event_nonce
 from mindroom.matrix_filtered_state import AUTHORIZATION_STATE_TYPES, read_filtered_room_state
 from mindroom.requester_identity import equivalent_requester_ids, is_human_requester_id, is_persisted_managed_entity_id
 from mindroom.thread_tags import THREAD_TAGS_EVENT_TYPE, parse_thread_tag_state_key
@@ -302,7 +302,10 @@ class RoomReadHistoryWindow:
         return allowed
 
     async def sanitize_event(self, event: dict[str, Any]) -> dict[str, Any]:
-        """Remove predecessor content and bundled events the requester cannot read."""
+        """Remove private proof material and attached events the requester cannot read."""
+        return without_event_nonce(await self._visible_event(event))
+
+    async def _visible_event(self, event: dict[str, Any]) -> dict[str, Any]:
         raw = event.get("unsigned")
         if not isinstance(raw, dict):
             return event
@@ -314,7 +317,7 @@ class RoomReadHistoryWindow:
                 unsigned.pop("prev_sender", None)
         if isinstance(redaction := raw.get("redacted_because"), dict):
             if await self.allows_raw_event(redaction):
-                unsigned["redacted_because"] = await self.sanitize_event(redaction)
+                unsigned["redacted_because"] = await self._visible_event(redaction)
             else:
                 unsigned.pop("redacted_because")
         if isinstance(relations := raw.get("m.relations"), dict):
@@ -335,7 +338,7 @@ class RoomReadHistoryWindow:
                 ):
                     if not await self.allows_raw_event(value):
                         continue
-                    value = await self.sanitize_event(value)
+                    value = await self._visible_event(value)
             visible[kind] = value
         return visible
 
@@ -346,7 +349,7 @@ class RoomReadHistoryWindow:
                 continue
             entry = bundle[key]
             if isinstance(entry, dict) and await self.allows_raw_event(entry):
-                visible[key] = await self.sanitize_event(entry)
+                visible[key] = await self._visible_event(entry)
             elif key == "latest_event":
                 return None
             else:

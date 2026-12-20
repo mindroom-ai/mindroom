@@ -38,6 +38,7 @@ from mindroom.matrix_content_keys import (
     THREAD_SUMMARY_CONTENT_KEY,
     UNREADABLE_EDIT_NOTICE,
     UNREADABLE_SIDECAR_NOTICE,
+    without_event_nonce,
 )
 from mindroom.tool_system.events import body_without_tool_markers
 
@@ -141,6 +142,10 @@ class ResolvedVisibleMessage:
     event_type: str = "m.room.message"
     """The logical event's original cleartext wire type, which replacements cannot change."""
 
+    def __post_init__(self) -> None:
+        """Keep the ordinary visible message separate from its private wire proof."""
+        self.content = without_event_nonce(self.content)
+
     @classmethod
     def from_message_data(
         cls,
@@ -159,7 +164,7 @@ class ResolvedVisibleMessage:
             else message_data.get("body", ""),
             timestamp=message_data["timestamp"],
             event_id=message_data["event_id"],
-            content={key: value for key, value in message_data["content"].items() if key != EVENT_NONCE_KEY},
+            content=message_data["content"],
             thread_id=thread_id,
             latest_event_id=latest_event_id,
             original_is_summary=THREAD_SUMMARY_CONTENT_KEY in message_data["content"],
@@ -230,7 +235,7 @@ class ResolvedVisibleMessage:
         self.edited_timestamp = timestamp
         self.latest_event_id = latest_event_id
         if content is not None:
-            self.content = {key: value for key, value in content.items() if key != EVENT_NONCE_KEY}
+            self.content = without_event_nonce(content)
         self.refresh_stream_status()
 
     @property

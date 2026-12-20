@@ -37,6 +37,7 @@ from mindroom.matrix_content_keys import (
     ROUTE_REVISION_KEY,
     SILENT_SCHEDULE_EVENT_TYPE,
     is_member_notification,
+    without_event_nonce,
 )
 from mindroom.matrix_identifiers import has_agent_username, storable_matrix_id
 from mindroom.router.route_event import ROUTE_CONTENT_FORBIDDEN_KEYS, ROUTE_SOURCE_MARKS
@@ -236,6 +237,7 @@ def _event_source(event: _MatrixEvent) -> dict[str, object]:
     source, and pops invite content while parsing, so both are restored here.
     Without them a recovered event would replay as a different, less trusted
     event than the one that was admitted.
+    Revision proof nonces are only used in live verification and are not replay inputs.
     """
     source = dict(event.source)
     source.pop(_SECURITY_METADATA_KEY, None)
@@ -248,7 +250,7 @@ def _event_source(event: _MatrixEvent) -> dict[str, object]:
         }
     if isinstance(event, nio.InviteMemberEvent):
         source["content"] = dict(event.content)
-    return source
+    return without_event_nonce(source)
 
 
 def _inbound_event(

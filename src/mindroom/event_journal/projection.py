@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 
 from mindroom.matrix.sidecar_content import holds_unresolved_sidecar
+from mindroom.matrix_content_keys import without_event_nonce
 from mindroom.matrix_identifiers import storable_matrix_id
 
 from . import turn_rows
@@ -114,7 +115,7 @@ _is_newer = is_newer_revision
 
 
 def _dumps(content: Mapping[str, object]) -> str:
-    return json.dumps(content, ensure_ascii=True, separators=(",", ":"), sort_keys=True)
+    return json.dumps(without_event_nonce(content), ensure_ascii=True, separators=(",", ":"), sort_keys=True)
 
 
 def _stored_body(content: Mapping[str, object], receipt_order: int) -> tuple[str | None, int | None]:
@@ -141,7 +142,7 @@ def _loads(content_json: str) -> Mapping[str, object]:
     if not isinstance(decoded, dict):
         msg = "Projected content must be a JSON object"
         raise TypeError(msg)
-    return cast("Mapping[str, object]", decoded)
+    return without_event_nonce(decoded)
 
 
 def is_redacted(

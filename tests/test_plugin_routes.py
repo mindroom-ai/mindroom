@@ -29,7 +29,7 @@ from mindroom.api.listener import serve_listener
 from mindroom.api.plugin_routes import FramedWebsocketDenials, mount_plugin_routes
 from mindroom.config.main import Config
 from mindroom.config.runtime import validate_config_with_runtime
-from mindroom.constants import RuntimePaths, resolve_runtime_paths
+from mindroom.constants import AGENT_AUTHORED_KEY, RuntimePaths, resolve_runtime_paths
 from mindroom.http_validation import validation_error_response
 from mindroom.matrix.client_session import MindRoomAsyncClient
 from mindroom.matrix.client_visible_messages import RawRoomEventResponse
@@ -1248,7 +1248,17 @@ def _encrypt_verification_row(matrix: MindRoomAsyncClient, row: dict) -> dict:
 
 @pytest.mark.parametrize(
     "case",
-    ["root", "pair-missing", "different-thread", "changed-time", "redacted", "edited", "wrong-author", "below-floor"],
+    [
+        "root",
+        "pair-missing",
+        "different-thread",
+        "changed-time",
+        "redacted",
+        "edited",
+        "wrong-author",
+        "below-floor",
+        "agent-authored",
+    ],
 )
 def test_plugin_verifies_the_authenticated_callers_unedited_source(tmp_path: Path, case: str) -> None:
     """A reply may be threaded on its source, but the original source and its author must still match."""
@@ -1266,6 +1276,8 @@ def test_plugin_verifies_the_authenticated_callers_unedited_source(tmp_path: Pat
         source["unsigned"] = {"redacted_because": {}}
     elif case == "different-thread":
         source["content"]["m.relates_to"] = {"rel_type": "m.thread", "event_id": "$other"}
+    if case == "agent-authored":
+        source["content"][AGENT_AUTHORED_KEY] = False  # The owner uses presence, not truthiness.
     edit = _replacement_row("$edit", 225)
     edit["sender"] = ALICE
     edit["content"]["m.relates_to"]["event_id"] = "$source"

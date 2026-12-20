@@ -61,6 +61,7 @@ from mindroom.event_sources import (
 from mindroom.hooks.state import group_room_state_events
 from mindroom.hooks.types import RoomStateEvent, format_hook_source
 from mindroom.logging_config import get_logger
+from mindroom.matrix.agent_authored import carries_agent_authored_marker
 from mindroom.matrix.client_visible_messages import read_verified_message
 from mindroom.matrix.history_visibility import RoomHistory, RoomHistoryState, is_valid_history_timestamp
 from mindroom.matrix.reserved_content import validate_plugin_content_keys
@@ -280,6 +281,7 @@ async def _verified_source_timestamp(
         or source.latest_event_id != event_id
         or source.timestamp != timestamp
         or source.content.get("msgtype") != "m.text"
+        or carries_agent_authored_marker(source.content)
         or not source.thread_id_known
         or not (source.thread_id == thread_id or (thread_id == event_id and live.can_be_thread_root))
     ):

@@ -26,7 +26,7 @@ from mindroom.event_journal.history_recovery import (
     RoomHistoryRecovery,
 )
 from mindroom.logging_config import get_logger
-from mindroom.matrix_content_keys import ROUTE_REVISION_KEY
+from mindroom.matrix_content_keys import ROUTE_REVISION_KEY, without_event_nonce
 from mindroom.matrix_identifiers import storable_matrix_id
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.turn_restrictions import TurnRestrictions, from_legacy_hook_source, parse_turn_restrictions
@@ -1775,7 +1775,7 @@ def _journal_event(row: Row) -> JournalEvent:
         kind=kind,
         sender=row["sender"],
         origin_server_ts=int(row["origin_server_ts"]),
-        source=source,
+        source=without_event_nonce(source),
         receipt_order=int(row["receipt_order"]),
         semantic_consumer=(
             SemanticConsumer(row["semantic_consumer"]) if row["semantic_consumer"] is not None else None
