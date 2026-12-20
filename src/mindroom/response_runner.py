@@ -195,6 +195,7 @@ if TYPE_CHECKING:
     from mindroom.active_runs import ActiveRunPublisher
     from mindroom.agent_cli.cli_approval_waits import CliWaiters
     from mindroom.approval.continuation_runner import ApprovalContinuationRunner
+    from mindroom.config.cold_cache import ColdCacheConfig
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.event_journal.models import JournalEvent
@@ -478,7 +479,6 @@ class _LockedTurn:
     team_mode: str | None = None
     collect_only: bool = False
     authored_turn: AuthoredTurn | None = None
-    planned_model_name: str | None = None
 
 
 @dataclass(frozen=True)
@@ -2200,14 +2200,14 @@ class ResponseRunner:
                 )
                 if team is None:
                     assert runtime_model is not None
-                    agent_turn = await self._prepare_agent_turn(
+                    return await self._prepare_agent_turn(
                         prepared,
+                        source_request=request,
                         runtime_model=runtime_model,
                         history_scope=history_scope,
                         execution_identity=execution_identity,
                         participation=participation,
                     )
-                    return await self._offer_authored_turn(request, agent_turn) if response_kind == "ai" else agent_turn
                 assert team_models is not None
                 return await self._prepare_team_turn(
                     prepared,
@@ -2266,36 +2266,6 @@ class ResponseRunner:
                 )
             return replace(team, team_mode=mode.value)
         return team
-
-    async def _offer_authored_turn(
-        self,
-        source_request: ResponseRequest,
-        turn: _LockedTurn,
-    ) -> _LockedTurn | _AuthoredFixed:
-        if turn.collect_only:
-            return turn
-        request = turn.request
-        target = request.response_envelope.target
-        admission = await offer_authored_turn(
-            self.locked,
-            source_request,
-            request,
-            model_scope=ModelScope(
-                entity=self.deps.agent_name,
-                room_id=target.room_id,
-                thread_id=target.resolved_thread_id,
-                explicit=request.scheduled_model,
-                planned=turn.planned_model_name,
-            ),
-            budget=replace(self._turn_budget(request), log_fallback=False),
-            model_name=turn.runtime.active_model_name,
-            participation=turn.runtime.participation,
-        )
-        if admission is None:
-            return turn
-        if admission.reply is not None:
-            return _AuthoredFixed(request, FixedReply(admission.reply.text), admission.turn)
-        return replace(turn, authored_turn=admission.turn)
 
     async def _settle_fixed_reply(
         self,
@@ -2958,6 +2928,22 @@ class ResponseRunner:
         self._note_final_delivery_timing(request, delivery)
         return delivery
 
+    def _agent_model_scope(
+        self,
+        request: ResponseRequest,
+        *,
+        active_model_name: str | None = None,
+        planned_model_name: str | None = None,
+    ) -> ModelScope:
+        target = request.response_envelope.target
+        return ModelScope(
+            entity=self.deps.agent_name,
+            room_id=target.room_id,
+            thread_id=target.resolved_thread_id,
+            explicit=active_model_name if active_model_name is not None else request.scheduled_model,
+            planned=planned_model_name,
+        )
+
     @timed("prepare_response_runtime")
     async def prepare_response_runtime(
         self,
@@ -2975,12 +2961,10 @@ class ResponseRunner:
         turn_model = resolve_turn_model(
             self.deps.runtime.config,
             self.deps.runtime_paths,
-            ModelScope(
-                entity=self.deps.agent_name,
-                room_id=resolved_target.room_id,
-                thread_id=resolved_target.resolved_thread_id,
-                explicit=active_model_name if active_model_name is not None else request.scheduled_model,
-                planned=planned_model_name,
+            self._agent_model_scope(
+                request,
+                active_model_name=active_model_name,
+                planned_model_name=planned_model_name,
             ),
             self._turn_budget(request),
         )
@@ -3044,6 +3028,33 @@ class ResponseRunner:
         # Without a claimed reply, nothing settles the sources but their caller.
         return Owned() if claimed else Unclaimed(UnclaimedReason.DECLINED)
 
+    def _cold_cache_route(
+        self,
+        request: ResponseRequest,
+        runtime_model: TurnModel,
+        thread_id: str | None,
+    ) -> tuple[ColdCacheConfig, str] | None:
+        """Return the model-assisted routing option, without handing any text to a judge."""
+        if request.response_envelope.origin.restrictions.no_tools:
+            return None
+        config = self.deps.runtime.config
+        agent = config.agents.get(self.deps.agent_name)
+        if (
+            agent is None
+            # Scheduled, thread, and room choices are explicit, and an earlier switch is a thread choice.
+            or runtime_model.overridden
+            or runtime_model.model_name != agent.model
+            # Only a thread can be switched for good.
+            or thread_id is None
+            # A regenerated or resumed answer follows one the agent model just gave.
+            or request.edit_regeneration
+            or _has_stopped_work()
+            # The judge cannot see media, and the cheap model may not read it.
+            or request.has_media
+        ):
+            return None
+        return cold_cache(config, self.deps.agent_name)
+
     async def _cold_cache_model(
         self,
         request: ResponseRequest,
@@ -3053,27 +3064,11 @@ class ResponseRunner:
     ) -> str:
         """Let a judge move a thread whose prompt cache went cold to the agent's cheap model."""
         resolved_model = runtime_model.model_name
-        if request.response_envelope.origin.restrictions.no_tools:
-            return resolved_model
-        config = self.deps.runtime.config
-        agent = config.agents.get(self.deps.agent_name)
-        if (
-            agent is None
-            # Scheduled, thread, and room choices are explicit, and an earlier switch is a thread choice.
-            or runtime_model.overridden
-            or resolved_model != agent.model
-            # Only a thread can be switched for good.
-            or thread_id is None
-            # A regenerated or resumed answer follows one the agent model just gave.
-            or request.edit_regeneration
-            or _has_stopped_work()
-            # The judge cannot see media, and the cheap model may not read it.
-            or request.has_media
-        ):
-            return resolved_model
-        cold_cache_route = cold_cache(config, self.deps.agent_name)
+        cold_cache_route = self._cold_cache_route(request, runtime_model, thread_id)
         if cold_cache_route is None:
             return resolved_model
+        assert thread_id is not None
+        config = self.deps.runtime.config
         settings, cheap_model = cold_cache_route
         selected = await select_cold_cache_model(
             settings,
@@ -3109,15 +3104,16 @@ class ResponseRunner:
             return resolved_model
         return selected
 
-    async def _prepare_agent_turn(
+    async def _prepare_agent_turn(  # noqa: C901 - ordered planning, authored admission, and stream preparation
         self,
         request: ResponseRequest,
         *,
+        source_request: ResponseRequest,
         runtime_model: TurnModel,
         history_scope: HistoryScope,
         execution_identity: ToolExecutionIdentity,
         participation: ParticipationGate | None,
-    ) -> _LockedTurn:
+    ) -> _LockedTurn | _AuthoredFixed:
         """Prepare an admitted agent turn: its model, runtime, effects, and the stream that runs it."""
         config = self.deps.runtime.config
         kickoff = await contact_kickoff_item(config, self.deps.runtime_paths, request.response_envelope)
@@ -3152,9 +3148,27 @@ class ResponseRunner:
         resolve = partial(resolve_turn_plan, participation=participation, replay=replay)
         plan = None if saved else await resolve(self.deps.tool_runtime, request, runtime_model, execution_identity)
         selection = None if request.requires_model_loop else saved or (plan.workflow if plan else None)
+        planned_model = plan.model_name if plan else None
+        admission = None
+        # Turns that still need a judge cannot identify their route without first sending the text to a model.
+        if (
+            selection is None
+            and history_scope.kind != "team"
+            and (planned_model is not None or self._cold_cache_route(request, runtime_model, request.thread_id) is None)
+        ):
+            admission = await offer_authored_turn(
+                self.locked,
+                source_request,
+                request,
+                model_scope=self._agent_model_scope(request, planned_model_name=planned_model),
+                budget=replace(self._turn_budget(request), log_fallback=False),
+                participation=participation,
+            )
+            if admission is not None and admission.reply is not None:
+                return _AuthoredFixed(request, FixedReply(admission.reply.text), admission.turn)
         active_model_name = (
             None
-            if selection or (plan and plan.model_name)
+            if selection or planned_model
             else await self._cold_cache_model(request, runtime_model=runtime_model, thread_id=request.thread_id)
         )
         if request.pipeline_timing is not None:
@@ -3163,7 +3177,7 @@ class ResponseRunner:
             normalized_request,
             show_tool_calls=self._turn_show_tool_calls(),
             active_model_name=active_model_name,
-            planned_model_name=plan.model_name if plan else None,
+            planned_model_name=planned_model,
             participation=participation,
         )
         if plan is not None:
@@ -3261,7 +3275,11 @@ class ResponseRunner:
                 storage=partial(self.deps.state_writer.create_storage, execution_identity, scope=history_scope),
             ),
             collect_only=selection is not None,
-            planned_model_name=plan.model_name if plan else None,
+            authored_turn=(
+                admission.turn
+                if admission is not None and admission.turn.model_name == runtime.active_model_name
+                else None
+            ),
             post_response_deps=lambda: self.locked.post_response_deps(
                 request,
                 queue_memory_persistence=queue_memory_persistence,

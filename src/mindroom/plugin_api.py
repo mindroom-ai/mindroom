@@ -175,7 +175,7 @@ from mindroom.plugin_worker_services import (
     stop_worker_service,
 )
 from mindroom.providers.isolated import IsolatedModelRoute
-from mindroom.providers.registry import build_model_provider
+from mindroom.providers.registry import build_model_provider, isolated_route
 from mindroom.public_fetch import PublicFetchError, PublicFetchResult, fetch_public_url, fetch_public_url_sync
 from mindroom.redaction import redact_sensitive_text
 from mindroom.requester_identity import (
@@ -443,6 +443,7 @@ __all__ = [
     "is_access_checked_requester_id",
     "is_human_user",
     "is_platform_administrator",
+    "isolated_route",
     "load_worker_target",
     "oauth_connect_url",
     "oauth_runtime_bootstrapper",

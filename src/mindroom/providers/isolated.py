@@ -23,7 +23,13 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.llm.provider import ModelProvider, ModelRequest, StreamEvent
 
-__all__ = ["IsolatedHttpClient", "IsolatedModelRoute", "isolated_model_logging", "isolated_route", "stateless_config"]
+__all__ = [
+    "IsolatedHttpClient",
+    "IsolatedModelRoute",
+    "isolated_model_logging",
+    "resolve_isolated_model_route",
+    "stateless_config",
+]
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -77,7 +83,7 @@ _ALLOWED_WIRE_FIELDS = frozenset(
 )
 
 
-def isolated_route(model_name: str, model: ModelConfig, paths: RuntimePaths) -> IsolatedModelRoute | None:
+def resolve_isolated_model_route(model_name: str, model: ModelConfig, paths: RuntimePaths) -> IsolatedModelRoute | None:
     """Resolve a credential-free operation URL with the same endpoint and API precedence as the normal adapter."""
     provider = provider_route(model.provider)
     settings = model.extra_kwargs or {}

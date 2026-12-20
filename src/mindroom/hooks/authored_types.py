@@ -44,7 +44,12 @@ class AuthoredTurn:
     thread_id: str | None
     _check: Callable[[], Awaitable[bool]] = field(repr=False, compare=False)
     _route: Callable[[], IsolatedModelRoute | None] = field(repr=False, compare=False)
-    _complete: Callable[[IsolatedModelRoute, str, Sequence[str]], Awaitable[str]] = field(repr=False, compare=False)
+    _complete: Callable[[IsolatedModelRoute, str, Sequence[str], Callable[[], Awaitable[bool]]], Awaitable[str]] = (
+        field(
+            repr=False,
+            compare=False,
+        )
+    )
 
     async def source_is_current(self) -> bool:
         """Check the exact source and requester again while this callback is active."""
@@ -54,10 +59,17 @@ class AuthoredTurn:
         """Return the live supported route for this turn's budgeted model, if still available."""
         return self._route() if self._active() else None
 
-    async def complete(self, prompt: str, *, route: IsolatedModelRoute, instructions: Sequence[str] = ()) -> str:
-        """Check the approved route at the wire and return only its one-shot text."""
+    async def complete(
+        self,
+        prompt: str,
+        *,
+        route: IsolatedModelRoute,
+        authorize: Callable[[], Awaitable[bool]],
+        instructions: Sequence[str] = (),
+    ) -> str:
+        """Recheck the approved route and the plugin's live authorization before sending once."""
         if self._active():
-            return await self._complete(route, prompt, instructions)
+            return await self._complete(route, prompt, instructions, authorize)
         msg = "The isolated completion capability is not active."
         raise IsolatedCompletionError(msg)
 

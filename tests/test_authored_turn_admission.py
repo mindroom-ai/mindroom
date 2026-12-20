@@ -1,0 +1,154 @@
+"""Ingress and routing tests for the admitted authored-turn hook."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from typing import TYPE_CHECKING
+from unittest.mock import AsyncMock
+from uuid import uuid4
+
+import nio
+import pytest
+
+from mindroom import plugin_api
+from mindroom.config.cold_cache import ColdCacheConfig
+from mindroom.config.models import ModelConfig
+from mindroom.event_journal.models import (
+    EventClass,
+    EventKind,
+    IngestionBatchAdmission,
+    IngestionRecordAdmission,
+    IngestionRecordDisposition,
+)
+from mindroom.hooks.registry import HookRegistry
+from mindroom.matrix.client_visible_messages import RawRoomEventResponse
+from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
+from mindroom.plugin_api import EVENT_TURN_AUTHORED, AuthoredReply, hook
+from tests.bot_helpers import _hook_plugin, unique_room_send_responses
+from tests.fakes.scripted_model import ScriptedModel, answer
+from tests.response_runner_helpers import _bot, _noop_typing, _target
+from tests.support.turn_deps import unwrap_extracted_collaborator
+from tests.support.turn_inputs import drain_coalescing
+from tests.support.turn_mocks import install_model_providers, patch_response_runner_module
+from tests.test_authored_turn import _human_event, _human_request
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from mindroom.plugin_api import AuthoredTurnContext
+
+
+@pytest.mark.asyncio
+async def test_journal_offers_only_the_first_live_admission(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Dispatch a live event, its redelivery, and pending journal work without a live admission."""
+    bot = _bot(tmp_path)
+    assert bot.client is not None
+    unique_room_send_responses(bot.client)
+    room = nio.MatrixRoom("!room:localhost", bot.matrix_id.full_id)
+    bot.client.rooms = {room.room_id: room}
+    mentions = {"m.mentions": {"user_ids": [room.own_user_id]}}
+    fresh = _human_event("$fresh", mentions)
+    pending = _human_event("$pending", mentions)
+    bot.client._send = AsyncMock(return_value=RawRoomEventResponse(fresh))
+    model = ScriptedModel([answer("Ordinary answer to the replay")])
+    install_model_providers(monkeypatch, {"default": model})
+    offered: list[str] = []
+
+    @hook(EVENT_TURN_AUTHORED)
+    async def authored(ctx: AuthoredTurnContext) -> AuthoredReply:
+        offered.append(ctx.turn.source_event_id)
+        return AuthoredReply("Public reply")
+
+    bot.orchestrator.hook_registry_state.registry = HookRegistry.from_plugins([_hook_plugin("aid", [authored])])
+    journal = bot._journal_dispatcher
+    principal = bot.journal_principal()
+    generation, stream_id = uuid4(), uuid4()
+    await principal.load_or_create_ingestion_consumer(new_generation=generation)
+    await principal.bind_ingestion_stream(generation=generation, stream_id=stream_id)
+
+    async def ingest(event: nio.RoomMessageText, sequence: int, provenance: nio.TimelineEventProvenance) -> None:
+        admission = IngestionRecordAdmission(
+            IngestionRecordDisposition.SEMANTIC_EVENT,
+            event=_inbound_event(room.room_id, event, EventKind.MESSAGE, EventClass.ACTIONABLE),
+            projected=_projected_event(room.room_id, event, EventKind.MESSAGE, self_sender=room.own_user_id),
+        )
+        facts = await principal.admit_ingestion_batch(IngestionBatchAdmission(stream_id, sequence, (admission,)))
+        await bot._after_ingestion_admission(admission, facts.record_facts[0], provenance)
+        journal.wake()
+
+    await ingest(fresh, 1, nio.TimelineEventProvenance.LIVE)
+    with patch_response_runner_module(
+        typing_indicator=_noop_typing,
+        should_use_streaming=AsyncMock(return_value=False),
+    ):
+        assert await journal.drain_once() == 1
+        await drain_coalescing(bot)
+        assert offered == [fresh.event_id]
+        await ingest(fresh, 1, nio.TimelineEventProvenance.LIVE)
+        assert await journal.drain_once() == 0
+        bot.client._send = AsyncMock(return_value=RawRoomEventResponse(pending))
+        await ingest(pending, 2, nio.TimelineEventProvenance.RECOVERED)
+        assert await journal.drain_once() == 1
+        await drain_coalescing(bot)
+    assert offered == [fresh.event_id]
+    assert len(model.requests) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("explicit_model", [True, False])
+async def test_authored_turn_never_runs_after_cold_cache_judging(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    explicit_model: bool,
+) -> None:
+    """A known model can settle a fixed answer, but a model-assisted route never offers the hook."""
+    bot = _bot(tmp_path)
+    runner = unwrap_extracted_collaborator(bot._response_runner)
+    unique_room_send_responses(bot.client)
+    request, _ = _human_request(bot)
+    target = _target(thread_id="$event")
+    request = replace(
+        request,
+        response_envelope=replace(request.response_envelope, target=target),
+        scheduled_model="default" if explicit_model else None,
+    )
+    config = runner.deps.runtime.config
+    config.models["cheap"] = ModelConfig(provider="openai", id="cheap-model")
+    config.agents["general"].cheap_model = "cheap"
+    config.defaults.cold_cache = ColdCacheConfig()
+    judge = AsyncMock(return_value="cheap")
+    model = ScriptedModel([answer("Ordinary answer")])
+    install_model_providers(monkeypatch, {"default": model, "cheap": model})
+    offered: list[str] = []
+
+    @hook(EVENT_TURN_AUTHORED)
+    async def authored(ctx: AuthoredTurnContext) -> AuthoredReply:
+        offered.append(ctx.turn.model_name)
+        return AuthoredReply("Fixed answer")
+
+    bot.orchestrator.hook_registry_state.registry = HookRegistry.from_plugins([_hook_plugin("aid", [authored])])
+    with patch_response_runner_module(typing_indicator=_noop_typing, select_cold_cache_model=judge):
+        await runner.generate_response(request)
+
+    assert offered == (["default"] if explicit_model else [])
+    assert judge.await_count == len(model.requests) == (0 if explicit_model else 1)
+
+
+def test_isolated_route_uses_effective_configured_endpoint(tmp_path: Path) -> None:
+    """Resolve an operator choice before constructing a turn or authenticating to a provider."""
+    runner = unwrap_extracted_collaborator(_bot(tmp_path)._response_runner)
+    config = runner.deps.runtime.config
+    config.models["default"] = ModelConfig(
+        provider="llama_cpp",
+        id="fixture",
+        extra_kwargs={"base_url": "http://127.0.0.1:1/v1", "client_params": {"base_url": "http://localhost:2/v1/"}},
+    )
+    assert plugin_api.isolated_route(config, runner.deps.runtime_paths, "default") == plugin_api.IsolatedModelRoute(
+        model_name="default",
+        provider="llama_cpp",
+        model_id="fixture",
+        api="chat_completions",
+        endpoint="http://localhost:2/v1/chat/completions",
+    )
+    assert plugin_api.isolated_route(config, runner.deps.runtime_paths, "missing") is None

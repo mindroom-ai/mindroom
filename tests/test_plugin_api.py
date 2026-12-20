@@ -252,6 +252,7 @@ _EXPORTS = [
     "is_access_checked_requester_id",
     "is_human_user",
     "is_platform_administrator",
+    "isolated_route",
     "load_worker_target",
     "oauth_connect_url",
     "oauth_runtime_bootstrapper",
@@ -535,6 +536,7 @@ _SIGNATURES = {
     "google_workspace_oauth_providers": "(workspace)",
     "hook": "(event, *, name, priority, timeout_ms, agents, rooms, required, scope)",
     "is_access_checked_requester_id": "(user_id, config, runtime_paths)",
+    "isolated_route": "(config, runtime_paths, model_name)",
     "is_human_user": "(user_id, config, runtime_paths)",
     "is_platform_administrator": "(user_id, config, runtime_paths)",
     "load_worker_target": "(data)",
@@ -647,7 +649,7 @@ _MEMBERS = {
     "mindroom.plugin_api.AuthoredTurn": {
         "source_is_current": "(self)",
         "model_route": "(self)",
-        "complete": "(self, prompt, *, route, instructions)",
+        "complete": "(self, prompt, *, route, authorize, instructions)",
     },
     "mindroom.plugin_api.MemoryProvider": {
         "context_label": "property",
@@ -951,7 +953,7 @@ _ELSEWHERE_SIGNATURES = {
 }
 
 # The plugin API version these pins describe, and their digest.
-_PINNED_VERSION = ((1, 72), "6c26aaebe20d874ac7a64b6c914167edec9a8b37b11b040865c2f1f918caed1e")
+_PINNED_VERSION = ((1, 72), "6d4a06b4db1e521f8d3711f956dfefde3b81afd26afa75ce701e5601b95d13b4")
 
 
 def _is_enum(obj: object) -> bool:
