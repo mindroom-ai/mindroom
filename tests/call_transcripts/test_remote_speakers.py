@@ -88,7 +88,7 @@ class _Worker:
             if self.fail:
                 return None
             if chunks[0].samples == 192_000:
-                return bytes([7] * 50 + [4] * 50 + [7] * 50)
+                return bytes([7] * 400 + [4] * 400 + [7] * 400)
             return b"\x07" * (sum(chunk.samples + chunk.separator for chunk in chunks) // FRAME_SAMPLES)
         finally:
             self.stopped.set()

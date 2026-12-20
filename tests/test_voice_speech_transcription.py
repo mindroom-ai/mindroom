@@ -419,7 +419,7 @@ async def test_zero_duration_word_stays_anonymous_between_reliable_words(
     requests = _patch_stt(monkeypatch, lambda _: httpx.Response(200, json=reply))
 
     async def frames(_model: Path, _chunks: list[diarization._AudioChunk]) -> bytes:
-        return bytes([7] * 50)
+        return bytes([7] * 400)
 
     monkeypatch.setattr(diarization, "_run_worker", frames)
     result = await SpeechTranscriber(test_runtime_paths(tmp_path)).transcribe(

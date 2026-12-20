@@ -882,7 +882,7 @@ async def test_private_recheck_after_diarization_distinguishes_reload_from_failu
         assert service is not None
         call_id = await _end_timed_capture(service, clock, personal_only=True)
         agent.client.room_get_visibility.side_effect = visibility
-        with patch("mindroom.call_transcripts.diarization._run_worker", return_value=bytes([7] * 50)) as worker:
+        with patch("mindroom.call_transcripts.diarization._run_worker", return_value=bytes([7] * 400)) as worker:
             async with asyncio.timeout(5):
                 await service.tick()
                 await checking.wait()
@@ -995,7 +995,7 @@ async def test_unbinding_during_diarization_does_not_postpone_transcript(  # noq
     async def worker(*_args: object) -> bytes:
         if phase == "worker":
             await wait_for_unbind()
-        return bytes([7] * 50)
+        return bytes([7] * 400)
 
     checks = 0
 

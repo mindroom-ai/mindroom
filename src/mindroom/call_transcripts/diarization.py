@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from mindroom.background_tasks import run_blocking_until_complete, run_coroutine_until_complete
-from mindroom.call_transcripts.nemotron_worker import FRAME_SAMPLES, HEADER, OVERLAP, RATE
+from mindroom.call_transcripts.nemotron_worker import FRAME_SAMPLES, HEADER, OVERLAP, RATE, SEPARATOR_SAMPLES
 from mindroom.call_transcripts.segments import SpeechResult, SpeechSegment, validated_segments
 from mindroom.voice.word_times import speech_tokens
 
@@ -95,7 +95,9 @@ def _pack(clips: Sequence[RemoteClip]) -> tuple[list[_AudioChunk], list[_Placeme
             continue
         seen.add(digest)
         separator = (
-            FRAME_SAMPLES if last_end is not None and clip.line.said_at - last_end >= FRAME_SAMPLES / RATE else 0
+            SEPARATOR_SAMPLES
+            if last_end is not None and clip.line.said_at - last_end >= SEPARATOR_SAMPLES / RATE
+            else 0
         )
         first = cursor + separator
         cursor = first + samples

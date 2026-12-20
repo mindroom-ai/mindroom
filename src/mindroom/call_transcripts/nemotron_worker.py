@@ -14,11 +14,13 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     import numpy as np
     from numpy.typing import NDArray
+    from torch import Tensor
 
-__all__ = ["FRAME_SAMPLES", "HEADER", "MAX_CLIPS", "MAX_MEDIA_SECONDS", "OVERLAP", "RATE"]
+__all__ = ["FRAME_SAMPLES", "HEADER", "MAX_CLIPS", "MAX_MEDIA_SECONDS", "OVERLAP", "RATE", "SEPARATOR_SAMPLES"]
 
 RATE = 16_000
-FRAME_SAMPLES = 1280  # 10 ms feature hop, 8x encoder subsampling.
+FRAME_SAMPLES = 160  # 10 ms between output logits, despite 8x encoder subsampling.
+SEPARATOR_SAMPLES = 1280  # 80 ms clip-gap threshold and silence padding.
 OVERLAP = 9  # 0 = no confident channel, 1-8 = exclusive channel, 9 = competing channels.
 MAX_CLIPS = 4096
 MAX_MEDIA_SECONDS = 3600
@@ -98,7 +100,7 @@ def _read_audio() -> NDArray[np.float32]:
             and extent <= MAX_MEDIA_SECONDS * RATE
             and 0 < samples <= 30 * RATE
             and 0 < length <= 1_000_000
-            and separator in {0, FRAME_SAMPLES}
+            and separator in {0, SEPARATOR_SAMPLES}
         ):
             msg = "Invalid recording extent"
             raise ValueError(msg)
@@ -138,27 +140,35 @@ def _predict(directory: Path, pcm: NDArray[np.float32]) -> bytes:
             model.config.chunk_right_context,
             model.config.head_config.num_speakers,
         )
-        != (RATE, 160, 8, 340, 40, 8)
+        != (RATE, FRAME_SAMPLES, 8, 340, 40, 8)
     ):
         msg = "Unexpected Nemotron loader or geometry"
         raise ValueError(msg)
     with torch.inference_mode():
         inputs = processor(pcm, sampling_rate=RATE, return_tensors="pt")
         output = model(**inputs)
-        logits = output.logits
-        valid = len(pcm) // 160
-        if (
-            output.speaker_cache is not None
-            or logits.shape != (1, valid + 1, 8)
-            or int(inputs.attention_mask.sum()) != valid
-            or not torch.isfinite(logits).all()
-        ):
-            msg = "Unexpected Nemotron output"
+        if output.speaker_cache is not None:
+            msg = "Unexpected Nemotron streaming cache"
             raise ValueError(msg)
-        # The stock head repeats each encoder frame across eight feature hops; keep only complete 80 ms cells.
-        scores = logits[0, : (valid // 8) * 8 : 8].sigmoid()
-        strongest, channel = scores.max(dim=-1)
-        frames = torch.where((scores >= 0.30).sum(dim=-1) > 1, OVERLAP, torch.where(strongest >= 0.70, channel + 1, 0))
+        return _score_frames(output.logits, inputs.attention_mask, len(pcm) // FRAME_SAMPLES)
+
+
+def _score_frames(logits: Tensor, mask: Tensor, valid: int) -> bytes:
+    import torch  # noqa: PLC0415 - optional worker dependency
+
+    if (
+        logits.shape != (1, valid + 1, 8)
+        or mask.shape != (1, valid + 1)
+        or not (mask[0, :valid] == 1).all()
+        or mask[0, valid] != 0
+        or not torch.isfinite(logits).all()
+    ):
+        msg = "Unexpected Nemotron output"
+        raise ValueError(msg)
+    # Learned subpixel upsampling gives distinct logits at each hop; exclude the padded final row.
+    scores = logits[0, :valid].sigmoid()
+    strongest, channel = scores.max(dim=-1)
+    frames = torch.where((scores >= 0.30).sum(dim=-1) > 1, OVERLAP, torch.where(strongest >= 0.70, channel + 1, 0))
     return frames.to(torch.uint8).numpy().tobytes()
 
 
