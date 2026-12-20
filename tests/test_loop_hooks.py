@@ -66,7 +66,9 @@ from mindroom.tool_system.context_scope import detached_requester_context
 from mindroom.tool_system.invocation import JobAdmission
 from mindroom.tool_system.runtime_context import DetachedRequesterContext, detached_tool_scope, live_config_context
 from mindroom.tool_system.tool_hooks import build_tool_hook_middleware
+from mindroom.tool_system.toolkits import adapt_toolkit
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+from mindroom.tools.shell import shell_tools
 from tests.agent_loop.helpers import add, boom, gated, run_loop, run_record, spec, toolkit
 from tests.authorization_helpers import isolated_membership_index
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
@@ -87,6 +89,7 @@ if TYPE_CHECKING:
     from mindroom.judgment.state import JudgmentRequest
     from mindroom.llm.provider import TurnCompleted
     from mindroom.tool_system.invocation import ToolCall, ToolNext
+    from mindroom.tool_system.tool_function import AdaptedToolkit
 
 
 async def _middleware(call: ToolCall, call_next: ToolNext) -> object:
@@ -98,9 +101,9 @@ def _stages(hooks: Sequence[object]) -> list[str]:
     return [hook.__qualname__.split(".")[0] for hook in hooks]
 
 
-def _agent_build(model: ScriptedModel) -> AgentBuild:
+def _agent_build(model: ScriptedModel, *toolkits: AdaptedToolkit) -> AgentBuild:
     return AgentBuild(
-        spec=AgentSpec(id="general", name="General", model=model, system_messages=(), toolkits=()),
+        spec=AgentSpec(id="general", name="General", model=model, system_messages=(), toolkits=toolkits),
         prompt=PromptSpec(role="test", instructions=()),
         request_template=ModelRequest(
             messages=(),
@@ -121,9 +124,9 @@ def _agent_build(model: ScriptedModel) -> AgentBuild:
     )
 
 
-def _built_team(model: ScriptedModel) -> BuiltTeam:
+def _built_team(model: ScriptedModel, *toolkits: AdaptedToolkit) -> BuiltTeam:
     return BuiltTeam(
-        spec=team_spec("squad", "Squad", model, "You lead the squad.", ()),
+        spec=team_spec("squad", "Squad", model, "You lead the squad.", (), toolkits=toolkits),
         history_settings=replay_settings(),
         timezone="UTC",
         leader_middleware=(_middleware,),
@@ -155,7 +158,8 @@ def test_agent_and_leader_runs_install_their_hooks_in_order(tmp_path: Path, monk
         runtime_paths,
     )
     model = ScriptedModel([])
-    build = _agent_build(model)
+    shell = adapt_toolkit(shell_tools()(runtime_paths=runtime_paths, named_workers=True), key="shell")
+    build = _agent_build(model, shell)
     turn = _hook_turn(config, runtime_paths)
     settled = Mock()
     settled.attach_mock(Mock(wraps=freeze_worker_approval_options), "freeze")
@@ -168,7 +172,7 @@ def test_agent_and_leader_runs_install_their_hooks_in_order(tmp_path: Path, monk
         turn,
         participation=ParticipationGate(),
     )
-    leader = leader_loop_hooks(_built_team(model), turn)
+    leader = leader_loop_hooks(_built_team(model, shell), turn)
 
     assert _stages(agent.before_request) == [
         "child_usage_hook",
