@@ -9491,32 +9491,33 @@ def test_off_cluster_scratch_launch_has_no_primary_storage(
         replace(spec, sandbox=WorkerSandboxConfig(mount_dir="repo")),
     ):
         with pytest.raises(WorkerBackendError, match="scratch"):
-            backend.ensure_worker(denied)
+            backend.ensure_worker(denied, now=1)
     assert apps.deployments == core.services == core.secrets == {}
-    handle = backend.ensure_worker(spec)
+    handle = backend.ensure_worker(spec, now=1)
     worker_id = handle.worker_id
     assert handle.endpoint == f"https://workers.example.org/{worker_id}/api/sandbox-runner/execute"
     assert (storage_root.exists(), set(storage_root.rglob("*"))) == storage_before
     opaque_key = _assert_scratch_manifests(apps, core, paths, config, handle, spec)
     assert handle.worker_key == spec.worker_key
     with pytest.raises(WorkerBackendError, match="empty scratch"):
-        backend.ensure_worker(replace(spec, sandbox=None))
-    assert backend.ensure_worker(spec).incarnation == handle.incarnation
+        backend.ensure_worker(replace(spec, sandbox=None), now=2)
+    assert backend.ensure_worker(spec, now=2).incarnation == handle.incarnation
     assert len(apps.created_bodies) == 1
     if pin is named_worker_key:
         assert backend.has_named_worker(spec.worker_key)
-    found = backend.get_worker(spec.worker_key)
+    found = backend.get_worker(spec.worker_key, now=2)
     assert found is not None
     assert (found.worker_key, found.auth_token) == (spec.worker_key, handle.auth_token)
-    touched = backend.touch_worker(spec.worker_key, now=handle.last_used_at + 1)
+    touched = backend.touch_worker(spec.worker_key, now=3)
     assert touched is not None
-    assert touched.last_used_at == handle.last_used_at + 1
-    [listed] = backend.list_workers()
+    assert touched.last_used_at == 3
+    [listed] = backend.list_workers(now=3)
     assert (listed.worker_id, listed.worker_key) == (worker_id, opaque_key)
     uid = apps.deployments[worker_id].metadata.uid
     failed = backend.record_failure(
         spec.worker_key,
         "private-command-and-output-sentinel",
+        now=4,
         incarnation=handle.incarnation,
     )
     assert failed.status == "failed"
