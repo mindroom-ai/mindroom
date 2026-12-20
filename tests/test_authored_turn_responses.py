@@ -1,12 +1,14 @@
-"""OpenAI Responses wire coverage for the delivered authored-turn callback."""
+"""Actual provider-body coverage for the delivered authored-turn callback."""
 
 from __future__ import annotations
 
 import asyncio
 import json
+from contextlib import suppress
+from dataclasses import replace
 from typing import TYPE_CHECKING
-from unittest.mock import AsyncMock
 
+import nio
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
@@ -20,48 +22,141 @@ from mindroom.plugin_api import (
     IsolatedCompletionError,
     hook,
 )
+from mindroom.providers.isolated import IsolatedHttpClient
+from mindroom.usage.stats import collect_admin_usage
+from tests.access_schema_support import joined_members_response, member_event, refresh_memberships
 from tests.bot_helpers import _hook_plugin, unique_room_send_responses
 from tests.response_runner_helpers import _bot, _noop_typing
+from tests.runtime_fixture_helpers import make_matrix_client_mock
 from tests.support.turn_deps import unwrap_extracted_collaborator
 from tests.support.turn_mocks import patch_response_runner_module
-from tests.test_authored_turn import _human_request, _source_edit
+from tests.test_authored_turn import _chat_stream, _human_request, _source_edit
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Callable, Mapping
     from pathlib import Path
+    from typing import Literal
 
-    import nio
+    import httpx2
 
+    from mindroom.llm.provider import ModelProvider, ModelRequest, StreamEvent
     from mindroom.plugin_api import AfterResponseContext, AuthoredTurnContext
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("revocation", [None, "edit", "requester"])
-async def test_openai_responses_wire_is_stateless(  # noqa: C901, PLR0915 - one wire flow across the authorizer await
+@pytest.mark.usefixtures("enforce_turn_authorization")
+@pytest.mark.parametrize("api", ["chat_completions", "responses"])
+@pytest.mark.parametrize(
+    "revocation",
+    [
+        None,
+        "edit",
+        "requester",
+        "source",
+        "observer",
+        "observer_cancel",
+        "headers",
+        "headers_edit",
+        "headers_requester",
+        "headers_source",
+    ],
+)
+async def test_isolated_after_response_wire_is_stateless(  # noqa: C901, PLR0915 - one wire flow across dispatch stages
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    api: Literal["chat_completions", "responses"],
     revocation: str | None,
 ) -> None:
-    """An after-response call is stateless and refuses stale authority even after the reply has settled."""
+    """A live callback sends no private body if either owner loses proof before the body handoff."""
     bot = _bot(tmp_path)
     unique_room_send_responses(bot.client)
     runner = unwrap_extracted_collaborator(bot._response_runner)
     config = runner.deps.runtime.config
     request, _ = _human_request(bot)
-    received: list[dict[str, object]] = []
+    paths = runner.deps.runtime_paths
+    memberships = runner.deps.runtime.agent_reply_memberships
+    observer = make_matrix_client_mock()
+    observer.joined_rooms.return_value = nio.JoinedRoomsResponse(rooms=[request.room_id])
+    observer.joined_members.return_value = joined_members_response(request.room_id, request.user_id)
+    await refresh_memberships(memberships, config, paths, observer)
+    assert await runner.locked.request_remains_authorized(request)
+    operation = "responses" if api == "responses" else "chat/completions"
+    received = bytearray()
+    wire_started, wire_finished = asyncio.Event(), asyncio.Event()
     completions: list[str] = []
     refused: list[IsolatedCompletionError] = []
-    authorizing, resume_authorizer = asyncio.Event(), asyncio.Event()
+    cancelled = False
+    paused, resume = asyncio.Event(), asyncio.Event()
+    barrier = {
+        "edit": "authorize",
+        "requester": "authorize",
+        "observer_cancel": "observer",
+        "headers_edit": "headers",
+        "headers_requester": "headers",
+    }.get(revocation, revocation)
+    expect_headers = barrier in {"headers", "headers_source"}
+    headers_written = False
+    authorizations, consent, edited = 0, True, False
+
+    async def pause(stage: str) -> None:
+        if stage == barrier:
+            paused.set()
+            await resume.wait()
 
     async def replacements(*_args: object, **_kwargs: object) -> AsyncIterator[nio.RoomMessageText]:
-        yield _source_edit()
+        if authorizations:
+            await pause("headers_source" if headers_written else "source")
+        if edited:
+            yield _source_edit()
+
+    assert bot.client is not None
+    bot.client.room_get_event_relations = replacements
+
+    stream_once = IsolatedHttpClient.stream_once
+
+    def observe(client: IsolatedHttpClient, inner: ModelProvider, request: ModelRequest) -> AsyncIterator[StreamEvent]:
+        async def on_send(body: Mapping[str, object]) -> None:
+            await request.on_send(body)
+            # A collaborator returning from this await must not clear the host's cancellation guard.
+            with suppress(asyncio.CancelledError):
+                await pause("observer")
+
+        return stream_once(client, inner, replace(request, on_send=on_send))
+
+    if barrier == "observer":
+        monkeypatch.setattr(IsolatedHttpClient, "stream_once", observe)
+
+    send = IsolatedHttpClient.send
+
+    async def trace(event: str, _info: Mapping[str, object]) -> None:
+        nonlocal headers_written
+        if event == "http11.send_request_headers.complete":
+            headers_written = True
+            await pause("headers")
+
+    async def traced_send(client: IsolatedHttpClient, request: httpx2.Request, *, stream: bool) -> httpx2.Response:
+        request.extensions["trace"] = trace
+        return await send(client, request, stream=stream)
+
+    if expect_headers:
+        monkeypatch.setattr(IsolatedHttpClient, "send", traced_send)
 
     async def wire(req: web.Request) -> web.Response:
-        received.append(await req.json())
+        wire_started.set()
+        try:
+            async for chunk in req.content.iter_any():
+                received.extend(chunk)
+        except ConnectionError:
+            return web.Response(status=400)
+        finally:
+            wire_finished.set()
+        if api == "chat_completions":
+            return web.Response(text=_chat_stream("fixture"), content_type="text/event-stream")
         response = {
             "id": "fixture-response",
             "status": "completed",
             "model": "fixture",
+            "usage": {"input_tokens": 11, "output_tokens": 2, "total_tokens": 13},
             "output": [
                 {
                     "type": "message",
@@ -81,60 +176,86 @@ async def test_openai_responses_wire_is_stateless(  # noqa: C901, PLR0915 - one 
     async def authored(_ctx: AuthoredTurnContext) -> AuthoredReply:
         return AuthoredReply("Public answer")
 
-    async def authorize() -> bool:
-        authorizing.set()
-        await resume_authorizer.wait()
-        return True
+    def still_consents() -> bool:
+        return consent
+
+    async def authorize() -> Callable[[], bool]:
+        nonlocal authorizations
+        await pause("authorize")
+        authorizations += 1
+        return still_consents
 
     @hook(EVENT_MESSAGE_AFTER_RESPONSE)
     async def after(ctx: AfterResponseContext) -> None:
+        nonlocal cancelled
         turn = ctx.authored_turn
         assert turn is not None
         route = turn.model_route()
         assert route is not None
-        assert route.api == "responses"
+        assert route.api == api
         assert ctx.result.response_event_id == "$sent1"
         try:
             translated = await turn.complete(ctx.result.response_text, route=route, authorize=authorize)
         except IsolatedCompletionError as error:
             refused.append(error)
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
         else:
             completions.append(translated)
 
-    bot.orchestrator.hook_registry_state.registry = HookRegistry.from_plugins([_hook_plugin("aid", [authored, after])])
+    plugin = _hook_plugin("fixture", [authored, after])
+    bot.orchestrator.hook_registry_state.registry = HookRegistry.from_plugins([plugin])
     app = web.Application()
-    app.router.add_post("/v1/responses", wire)
+    app.router.add_post(f"/v1/{operation}", wire)
     async with TestServer(app) as server:
         config.models["default"] = ModelConfig(
             id="fixture",
             provider="openai",
-            api="responses",
+            api=api,
             api_key="fixture",
-            extra_kwargs={
-                "base_url": str(server.make_url("/v1")),
-                "store": True,
-            },
+            extra_kwargs={"base_url": str(server.make_url("/v1")), "store": True},
         )
         with patch_response_runner_module(typing_indicator=_noop_typing):
             async with asyncio.timeout(10), asyncio.TaskGroup() as tasks:
-                tasks.create_task(runner.generate_response(request))
-                await authorizing.wait()
-                if revocation == "edit":
-                    assert bot.client is not None
-                    bot.client.room_get_event_relations = replacements
-                elif revocation == "requester":
-                    monkeypatch.setattr(runner.locked, "request_remains_authorized", AsyncMock(return_value=False))
-                resume_authorizer.set()
+                turn = tasks.create_task(runner.generate_response(request))
+                if revocation is not None:
+                    await paused.wait()
+                    if expect_headers:
+                        await wire_started.wait()
+                    if revocation in {"edit", "headers_edit"}:
+                        edited = True
+                    elif revocation in {"requester", "headers_requester"}:
+                        assert memberships.apply_member_event(
+                            config,
+                            request.room_id,
+                            member_event(request.user_id, "leave", previous="join"),
+                            control_user_id=observer.user_id,
+                        )
+                        assert not await runner.locked.request_remains_authorized(request)
+                    elif revocation == "observer_cancel":
+                        turn.cancel()
+                    else:
+                        consent = False
+                    resume.set()
+                    if expect_headers:
+                        await wire_finished.wait()
 
+    assert authorizations == 1
+    assert cancelled is (revocation == "observer_cancel")
     if revocation is not None:
-        assert received == []
+        assert received == b""
+        assert wire_started.is_set() is expect_headers
         assert completions == []
-        assert len(refused) == 1
+        assert len(refused) == (revocation != "observer_cancel")
         return
     assert not refused
-    [body] = received
-    assert body["store"] is False
+    body = json.loads(received)
+    assert body.get("store") is (False if api == "responses" else None)
     assert "tools" not in body
     assert "previous_response_id" not in body
-    assert "Public answer" in json.dumps(body["input"])
-    assert completions == ["Translated answer"]
+    assert "Public answer" in json.dumps(body["input" if api == "responses" else "messages"])
+    assert completions == (["Translated answer"] if api == "responses" else ["Isolated answer"])
+    usage = collect_admin_usage(config=config, runtime_paths=paths, include_requests=True)
+    assert usage.totals.total_tokens == 13
+    assert usage.session_count == 0

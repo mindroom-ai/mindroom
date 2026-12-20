@@ -7,7 +7,7 @@ import json
 import logging
 import time
 from dataclasses import replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 from unittest.mock import AsyncMock
 
 import nio
@@ -43,7 +43,7 @@ from tests.support.turn_mocks import install_model_providers, patch_response_run
 from tests.test_response_payload_preparation import _preparation
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Callable
     from pathlib import Path
 
     import httpx2
@@ -315,6 +315,11 @@ def _chat_stream(model: str) -> str:
         "plugin_revoked",
         "plugin_error",
         "plugin_cancel",
+        "legacy_boolean",
+        "predicate_truthy",
+        "predicate_error",
+        "predicate_awaitable",
+        "predicate_cancel",
         "budget",
     ],
 )
@@ -395,6 +400,29 @@ async def test_isolated_completion_wire(  # noqa: C901, PLR0915 - one wire flow,
 
     monkeypatch.setattr(IsolatedHttpClient, "send", change_at_dispatch)
 
+    async def invalid_predicate() -> bool:
+        return True
+
+    def still_consents() -> bool:
+        if case == "predicate_truthy":
+            return cast("bool", 1)
+        if case == "predicate_error":
+            raise RuntimeError(sentinel)
+        if case == "predicate_cancel":
+            raise asyncio.CancelledError
+        return plugin_consent
+
+    async def authorize() -> Callable[[], bool] | None:
+        if case == "plugin_cancel":
+            raise asyncio.CancelledError
+        if not plugin_consent and case == "plugin_error":
+            raise RuntimeError(sentinel)
+        if case == "legacy_boolean":
+            return cast("Callable[[], bool]", True)
+        if case == "predicate_awaitable":
+            return cast("Callable[[], bool]", invalid_predicate)
+        return still_consents if plugin_consent else None
+
     @hook(EVENT_TURN_AUTHORED)
     async def authored(ctx: AuthoredTurnContext) -> AuthoredReply:
         nonlocal active_hook, cancelled
@@ -403,15 +431,9 @@ async def test_isolated_completion_wire(  # noqa: C901, PLR0915 - one wire flow,
         assert ctx.turn.model_route() == route
         assert route.endpoint == f"{endpoint}/chat/completions"
 
-        async def authorize() -> bool:
-            if case == "plugin_cancel":
-                raise asyncio.CancelledError
-            if not plugin_consent and case == "plugin_error":
-                raise RuntimeError(sentinel)
-            return plugin_consent
-
         if case in {"plugin_revoked", "plugin_error"}:
-            assert await authorize()
+            assert (check := await authorize()) is not None
+            assert check() is True
         try:
             completion = await ctx.turn.complete(
                 sentinel,
@@ -450,8 +472,9 @@ async def test_isolated_completion_wire(  # noqa: C901, PLR0915 - one wire flow,
             await runner.generate_response(request)
 
     assert successes == (["Isolated answer"] if case in {"success", "budget"} else [])
-    assert cancelled is (case in {"cancel", "plugin_cancel"})
-    assert len(refused) == (case not in {"success", "cancel", "plugin_cancel"})
+    cancelled_cases = {"cancel", "plugin_cancel", "predicate_cancel"}
+    assert cancelled is (case in cancelled_cases)
+    assert len(refused) == (case != "success" and case not in cancelled_cases)
     assert all(error.__context__ is None and sentinel not in str(error) for error in refused)
     if case in {"success", "redirect", "error", "cancel", "budget"}:
         [body] = received

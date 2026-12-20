@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from collections.abc import Mapping
@@ -173,13 +174,44 @@ async def _ignore_send(_body: Mapping[str, Any]) -> None:
     """The dispatch evidence for this request belongs to the guarded HTTP send, not SDK preparation."""
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class _GuardedBody(httpx2.AsyncByteStream):
+    payload: bytes
+    validate: Callable[[], bool] | None
+    source_current: Callable[[], Awaitable[bool]]
+
+    def require_current(self, *, source_is_current: bool = True) -> None:
+        task = asyncio.current_task()
+        if task is not None and task.cancelling():
+            raise asyncio.CancelledError
+        allowed = source_is_current is True and self.validate is not None and self.validate() is True
+        if task is not None and task.cancelling():
+            raise asyncio.CancelledError
+        if not allowed:
+            msg = "Isolated model dispatch refused."
+            raise ValueError(msg)
+
+    @override
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        # Opening the connection and writing headers can outlast the earlier source proof.
+        self.require_current(source_is_current=await self.source_current())
+        yield self.payload
+
+
 class IsolatedHttpClient(httpx2.AsyncClient):
     """One request, without redirects, environment proxies, or a second handoff."""
 
-    def __init__(self, route: IsolatedModelRoute, validate: Callable[[], Awaitable[bool]]) -> None:
+    def __init__(
+        self,
+        route: IsolatedModelRoute,
+        prepare_dispatch: Callable[[], Awaitable[Callable[[], bool] | None]],
+        *,
+        source_current: Callable[[], Awaitable[bool]],
+    ) -> None:
         super().__init__(trust_env=False, follow_redirects=False)
         self.route = route
-        self.validate = validate
+        self._prepare_dispatch = prepare_dispatch
+        self._source_current = source_current
         self._on_dispatch = _ignore_send
         self._sent = False
 
@@ -199,7 +231,8 @@ class IsolatedHttpClient(httpx2.AsyncClient):
         ):
             msg = "Unexpected isolated model operation."
             raise ValueError(msg)
-        body = json.loads(request.content)
+        payload = request.content
+        body = json.loads(payload)
         require_no_store = self.route.api == "responses" or request.url.host == _VENDOR_HOST
         if (
             not isinstance(body, dict)
@@ -209,10 +242,13 @@ class IsolatedHttpClient(httpx2.AsyncClient):
             or body.get("tool_choice", "none") != "none"
             or body.get("include", []) not in ([], ["reasoning.encrypted_content"])
             or (require_no_store and body.get("store") is not False)
-            or not await self.validate()
         ):
             msg = "Isolated model dispatch refused."
             raise ValueError(msg)
+        guarded = _GuardedBody(payload, await self._prepare_dispatch(), self._source_current)
+        guarded.require_current()
         self._sent = True
         await self._on_dispatch(body)
+        guarded.require_current()
+        request.stream = guarded
         return await super().send(request, stream=kwargs.get("stream", False), follow_redirects=False)

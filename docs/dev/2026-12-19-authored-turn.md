@@ -19,11 +19,14 @@ The revision of an original event is `(0, source_event_id)` and the IDs on the t
 `mindroom.plugin_api.isolated_route(config: Config, runtime_paths: RuntimePaths, model_name: str) -> IsolatedModelRoute | None` lets an operator resolve the same effective endpoint and operation before any turn, without opening a connection or loading credentials.
 `turn.model_route() -> IsolatedModelRoute | None` describes the live audited operation for the selected model, not an estimate from the agent's default model or a guarantee that a subsequent call is still authorized.
 `IsolatedModelRoute` exposes `model_name: str`, `provider: str`, `model_id: str`, `api: Literal["chat_completions", "responses"]`, and `endpoint: str`, with `endpoint` giving the complete credential-free HTTP operation URL.
-After checking the route, call `await turn.complete(prompt: str, *, route: IsolatedModelRoute, authorize: Callable[[], Awaitable[bool]], instructions: Sequence[str] = ()) -> str`.
-The required `authorize` callback runs at the guarded send after request preparation, and should return `True` only if the plugin can still verify consent and the live room audience.
-Core rechecks the source revision and requester after the authorizer returns, so changes during the plugin lookup can still refuse dispatch.
-These live checks are sequential rather than an atomic snapshot, and consent cannot recall an already dispatched request.
-A denial or exception refuses the request before any provider handoff.
+After checking the route, call `await turn.complete(prompt: str, *, route: IsolatedModelRoute, authorize: Callable[[], Awaitable[Callable[[], bool] | None]], instructions: Sequence[str] = ()) -> str`.
+The required `authorize` callback runs after request preparation and returns `None` if the plugin cannot verify current consent and the live room audience.
+Otherwise it returns a synchronous predicate that reads the plugin's local revocation state without I/O or side effects and returns literal `True` only while that proof is still valid.
+Core verifies the current source revision, replacement relations, and requester after awaiting the plugin's proof, so an edit during the plugin lookup still refuses dispatch.
+Core rechecks the predicate and live host policy after recording the attempt.
+After the HTTP transport has opened the connection and written headers, Core repeats the live source and requester checks, then rechecks live host policy and the predicate before releasing the private body.
+A missing, invalid, or failing proof refuses the body without logging its error details.
+This is not an atomic snapshot of Matrix and plugin state: a change that has not been observed locally or occurs after the transport has taken the body cannot recall it.
 `IsolatedCompletionError` is the payload-free refusal or failure, and cancellation still propagates as `asyncio.CancelledError`.
 `AfterResponseContext.authored_turn: AuthoredTurn | None` identifies the same turn after verified delivery.
 Use the [reply revision ID](../hooks.md#message-objects) to bind a result to the completed answer without treating a later edit of the same Matrix reply as that answer.
@@ -37,4 +40,4 @@ Adaptive turns that still need to decide whether to participate proceed normally
 Supported operations are direct OpenAI Responses or Chat Completions and loopback OpenAI-compatible endpoints on `/v1`, with a narrow set of model options and no redirects or ambient proxies.
 The route names the requested model and actual HTTP destination, not the provider's internal routing or retention policy.
 In `mindroom.plugin_testing`, `await loaded.fire("turn:authored", agent=..., sender=..., room=..., body=...)` returns the public reply or `None` and accepts `model_route` and an async `complete(route, prompt, instructions)` fake to exercise a plugin without a real provider.
-The harness checks `authorize` before invoking that fake.
+The harness awaits `authorize` and requires its predicate to return literal `True` before invoking that fake.

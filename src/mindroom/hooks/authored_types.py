@@ -6,6 +6,7 @@ import asyncio
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from inspect import iscoroutine
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -44,12 +45,10 @@ class AuthoredTurn:
     thread_id: str | None
     _check: Callable[[], Awaitable[bool]] = field(repr=False, compare=False)
     _route: Callable[[], IsolatedModelRoute | None] = field(repr=False, compare=False)
-    _complete: Callable[[IsolatedModelRoute, str, Sequence[str], Callable[[], Awaitable[bool]]], Awaitable[str]] = (
-        field(
-            repr=False,
-            compare=False,
-        )
-    )
+    _complete: Callable[
+        [IsolatedModelRoute, str, Sequence[str], Callable[[], Awaitable[Callable[[], bool] | None]]],
+        Awaitable[str],
+    ] = field(repr=False, compare=False)
 
     async def source_is_current(self) -> bool:
         """Check the exact source and requester again while this callback is active."""
@@ -64,14 +63,39 @@ class AuthoredTurn:
         prompt: str,
         *,
         route: IsolatedModelRoute,
-        authorize: Callable[[], Awaitable[bool]],
+        authorize: Callable[[], Awaitable[Callable[[], bool] | None]],
         instructions: Sequence[str] = (),
     ) -> str:
-        """Recheck the approved route and the plugin's live authorization before sending once."""
-        if self._active():
-            return await self._complete(route, prompt, instructions, authorize)
-        msg = "The isolated completion capability is not active."
-        raise IsolatedCompletionError(msg)
+        """Send once if the plugin returns a live synchronous proof and the host still authorizes the turn."""
+        if not self._active():
+            msg = "The isolated completion capability is not active."
+            raise IsolatedCompletionError(msg)
+        task = asyncio.current_task()
+        if task is not None and task.cancelling():
+            raise asyncio.CancelledError
+
+        async def prove() -> Callable[[], bool] | None:
+            try:
+                predicate = await authorize()
+            except (Exception, SystemExit):
+                return None
+            if not callable(predicate):
+                return None
+
+            def confirm() -> bool:
+                if not self._active():
+                    return False
+                try:
+                    allowed: object = predicate()
+                    if iscoroutine(allowed):
+                        allowed.close()  # Refuse an accidental async predicate without an unawaited-coroutine warning.
+                except (Exception, SystemExit):
+                    return False
+                return allowed is True
+
+            return confirm
+
+        return await self._complete(route, prompt, instructions, prove)
 
     def _active(self) -> bool:
         current = _CURRENT_AUTHORED.get()

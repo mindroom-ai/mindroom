@@ -297,6 +297,7 @@ Custom events default to 1000 ms.
 - **`message:cancelled`**: `ctx.info.failure_reason` is `cancelled_by_user`, `sync_restart_cancelled`, or `interrupted` for a cancellation; `suppressed_by_hook`, `silent_no_report`, `empty_prompt`, or `contact_turn` for an answer withheld on purpose; and `error`, `hook_failed`, `delivery_failed`, `nothing_to_show`, `reply_write_refused`, or `approval_not_started` for a failure.
 - **Authored turns**: Return an `AuthoredReply` from an agent-scoped `turn:authored` hook to settle a public reply or return `None` to let normal generation proceed.
   `message:after_response` can carry the same `ctx.authored_turn` bound to the delivered Matrix reply.
+  An isolated completion requires an async authorizer that returns a local revocation check, not a one-time decision.
   The [authored-turn contract](dev/2026-12-19-authored-turn.md) lists the public types, supported isolated completion routes, and fail-closed cases.
   Plugins using this contract need at least `"mindroom_plugin_api": "1.72"`.
 - **Per-turn plans**: Return a `TurnPlan` from an agent-scoped `turn:resolve_plan` hook to propose a model alias (optionally `name@level`) or `standard`/`minimal` mode for this turn only.

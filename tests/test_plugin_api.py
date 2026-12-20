@@ -818,6 +818,8 @@ _MEMBERS = {
     },
 }
 
+_AUTHORED_AUTHORIZE_ANNOTATION = "Callable[[], Awaitable[Callable[[], bool] | None]]"
+
 # The attributes docs/plugins.md has a route read on an exception it catches, by owning class; each instance sets them,
 # so `_MEMBERS` cannot pin them.
 _EXCEPTION_ATTRIBUTES = {"mindroom.plugin_api.OAuthConnectionRequired": ["connect_url"]}
@@ -953,7 +955,7 @@ _ELSEWHERE_SIGNATURES = {
 }
 
 # The plugin API version these pins describe, and their digest.
-_PINNED_VERSION = ((1, 72), "6d4a06b4db1e521f8d3711f956dfefde3b81afd26afa75ce701e5601b95d13b4")
+_PINNED_VERSION = ((1, 72), "45666df56b2f60a2e4712c48b150efeb3078e611a23152955b5f75b59601fa05")
 
 
 def _is_enum(obj: object) -> bool:
@@ -1266,6 +1268,7 @@ def test_the_pins_record_the_plugin_api_version_they_describe() -> None:
         _HTTP_EXPORTS,
         _TESTING_EXPORTS,
         _ELSEWHERE_SIGNATURES,
+        _AUTHORED_AUTHORIZE_ANNOTATION,
     ]
     digest = hashlib.sha256(json.dumps(pins, sort_keys=True).encode()).hexdigest()
 
@@ -1273,6 +1276,13 @@ def test_the_pins_record_the_plugin_api_version_they_describe() -> None:
         "The plugin API changed: bump PLUGIN_API_VERSION in mindroom/tool_system/plugin_imports.py, the minor for an "
         f"addition and the major for a breaking change, and set _PINNED_VERSION to (the new version, {digest!r})."
     )
+
+
+def test_authored_completion_requires_a_revocable_authorizer() -> None:
+    """The unreleased authored capability does not accept a one-time boolean authorization."""
+    authorize = inspect.signature(plugin_api.AuthoredTurn.complete).parameters["authorize"]
+    assert authorize.default is inspect.Parameter.empty
+    assert authorize.annotation == _AUTHORED_AUTHORIZE_ANNOTATION
 
 
 def test_approval_info_types_resolve_runtime_annotations() -> None:

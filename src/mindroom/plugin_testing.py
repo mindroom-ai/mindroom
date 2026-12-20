@@ -552,13 +552,16 @@ class LoadedPlugin:
             route: IsolatedModelRoute,
             prompt: str,
             instructions: Sequence[str],
-            authorize: Callable[[], Awaitable[bool]],
+            authorize: Callable[[], Awaitable[Callable[[], bool] | None]],
         ) -> str:
-            try:
-                allowed = await authorize()
-            except Exception:
-                allowed = False
-            if allowed is not True:
+            confirm = await authorize()
+            task = asyncio.current_task()
+            if task is not None and task.cancelling():
+                raise asyncio.CancelledError
+            allowed = confirm is not None and confirm() is True
+            if task is not None and task.cancelling():
+                raise asyncio.CancelledError
+            if not allowed:
                 msg = "Isolated completion refused or unavailable."
                 raise IsolatedCompletionError(msg)
             return await completion(route, prompt, instructions)
