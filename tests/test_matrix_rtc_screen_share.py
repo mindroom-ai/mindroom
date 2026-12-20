@@ -258,13 +258,21 @@ def test_native_wire_reuses_publication_identity_without_cross_mode() -> None:
     }
 
 
-def test_rejects_noncanonical_visual_share_wire_payloads() -> None:
-    """The shared fixture's invalid variant payloads must never establish consent."""
+def test_visual_share_wire_enforces_source_specific_consent() -> None:
+    """Reject invalid payloads without imposing the camera UUID version on screen shares."""
     fixture = json.loads(Path(__file__).with_name("fixtures").joinpath("matrix_rtc_visual_share_v2.json").read_text())
-    for label, content in fixture["rejected_consent"].items():
-        assert parse_screen_share(content, fixture["caller_user_id"], "ALICEDEV", native=content["v"] == 2) is None, (
-            label
-        )
+    sender = fixture["caller_user_id"]
+    rejected = fixture["rejected_consent"]
+    for label, content in rejected.items():
+        assert parse_screen_share(content, sender, "ALICEDEV", native=content["v"] == 2) is None, label
+
+    screen = rejected["camera_wrong_uuid_version"].copy()
+    del screen["source"]
+    parsed = parse_screen_share(screen, sender, "ALICEDEV", native=True)
+    assert parsed is not None
+    share, _, _ = parsed
+    assert share.source == "screen"
+    assert share.share_id == screen["share_id"]
 
 
 @pytest.mark.asyncio

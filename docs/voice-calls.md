@@ -602,7 +602,7 @@ A lingering membership keeps the agent in the call, and counted as active work b
 
 ## Limitations
 
-- No outgoing video from the agent or generic screen or camera shares; [explicit sharing](#showing-the-agent-a-screen) requires the private `live` call path.
+- No outgoing video from the agent or generic screen or camera shares; [explicit sharing](#sharing-a-screen-or-camera-with-the-agent) requires the private `live` call path.
 - One human Matrix user per call, possibly on several devices.
 - Cascaded speech services must be OpenAI-compatible transcription and speech endpoints.
 - Legacy 1:1 `m.call.*` calls (non-MatrixRTC) are not supported.

@@ -44,6 +44,7 @@ A new share requires fresh approval and a fresh share ID, including after an int
 Keep the strict `io.mindroom.screen_share.v1` and `io.mindroom.screen_share_ack.v1` messages unchanged for stills; a `source` field is invalid in v1.
 For native video use `io.mindroom.screen_share.v2` and `io.mindroom.screen_share_ack.v2`, with `v: 2`, `mode: openai_live_video`, and the same room, sending device, share, publication and active fields as v1.
 In v2 Start, Stop, Ready and Ack, omit `source` for a window or display and require `source: camera` for a camera; any other value is invalid.
+Camera `share_id` values must be canonical UUIDv4 strings; screen shares keep accepting canonical UUID strings regardless of version.
 Bind the source to the publication's video kind, exact SID and LiveKit source and name (`SOURCE_SCREENSHARE` with `mindroom.screen.v1:<share_id>` or `SOURCE_CAMERA` with `mindroom.camera.v1:<share_id>`).
 Use one consent slot across both sources so a replacement retires the previous share before subscribing to another one.
 As in v1, only Start and Stop for unencrypted media carry `media_e2ee: false` and the acknowledgement never negotiates media encryption.
