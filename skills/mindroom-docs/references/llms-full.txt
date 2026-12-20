@@ -7041,6 +7041,7 @@ Remote audio expires after two hours in a live call or 90 seconds after the call
 Restart, reload, or disable clears retained audio without discarding the transcribed text.
 
 Install the optional packages in the Python environment that runs MindRoom, after installing MindRoom itself.
+The worker runs that interpreter in isolated mode (`-I`), so it cannot see packages installed with `--user` or exposed through `PYTHONPATH`.
 These are the local CPU stack versions verified on arm64 macOS; provision a compatible CPU PyTorch wheel on other platforms.
 
 ```bash

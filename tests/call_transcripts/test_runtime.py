@@ -842,8 +842,63 @@ async def _settle_capture(service: CallTranscriptService) -> None:
 
 
 @pytest.mark.asyncio
-async def test_unbinding_during_diarization_does_not_postpone_transcript(tmp_path: Path) -> None:
-    """A bot restart stops inference and the next bound check posts plain speech without backoff."""
+@pytest.mark.parametrize("model_dir", [None, "/model"])
+async def test_temporary_unbind_does_not_restart_native_notes(tmp_path: Path, model_dir: str | None) -> None:
+    """An unrelated bot restart does not abandon a paid notes request, with or without speaker estimates."""
+    paths, clock = test_runtime_paths(tmp_path), FakeClock()
+    config = Config.model_validate(
+        {
+            "models": {"notes": {"provider": "openai", "id": "notes-model"}},
+            "calls": {"transcripts": {"enabled": True, "notes_model": "notes", "nemotron_model_dir": model_dir}},
+        },
+    )
+    before, after = _router(), _router()
+    before.client.room_send.return_value = nio.RoomSendResponse("$row", ROOM)
+    after.client.room_send.return_value = nio.RoomSendResponse("$sent", ROOM)
+    runtime = _capture_runtime(paths, config, _bots(before), clock)
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def write_notes(_transcript: CallTranscript) -> str:
+        started.set()
+        await release.wait()
+        return "Meeting notes"
+
+    try:
+        service = runtime.service()
+        assert service is not None
+        call = await service.join(ROOM, ANN)
+        await asyncio.gather(*service._settling.values())
+        clock.advance(5)
+        with patch(
+            "mindroom.call_transcripts.transcriber.SpeechTranscriber.transcribe",
+            return_value=SpeechResult("Hi"),
+        ):
+            assert await service.speech(call.id, ANN, audio=_wav(), started_at=call.started_at)
+        await service.leave(call.id, ANN)
+        clock.advance(31)
+        with patch("mindroom.call_transcripts.notes.ModelNotesWriter.write_notes", side_effect=write_notes) as notes:
+            async with asyncio.timeout(5):
+                await service.tick()
+                await started.wait()
+                [settling] = service._settling.values()
+                runtime.unbind()
+                _bind(runtime, config, _bots(after))
+                release.set()
+                await asyncio.wait([settling])
+                await _settle_capture(service)
+            notes.assert_awaited_once()
+        _assert_capture_posted_once(CallTranscriptStore(paths.storage_root), call.id, after)
+    finally:
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["preflight", "worker", "recheck"])
+async def test_unbinding_during_diarization_does_not_postpone_transcript(  # noqa: PLR0915
+    tmp_path: Path,
+    phase: str,
+) -> None:
+    """A bot restart stops the optional attempt and the next bound check posts plain speech without backoff."""
     paths, clock = test_runtime_paths(tmp_path), FakeClock()
     config = Config(calls=CallsConfig(transcripts=CallTranscriptsConfig(enabled=True, nemotron_model_dir="/model")))
     before, after = _router(), _router()
@@ -863,12 +918,26 @@ async def test_unbinding_during_diarization_does_not_postpone_transcript(tmp_pat
     runtime = _capture_runtime(paths, config, _bots(before), clock)
     started, stopped = asyncio.Event(), asyncio.Event()
 
-    async def worker(*_args: object) -> None:
+    async def wait_for_unbind() -> None:
         started.set()
         try:
             await asyncio.Event().wait()
         finally:
             stopped.set()
+
+    async def worker(*_args: object) -> bytes:
+        if phase == "worker":
+            await wait_for_unbind()
+        return bytes([7] * 50)
+
+    checks = 0
+
+    async def room_state(room_id: str) -> nio.RoomGetStateResponse:
+        nonlocal checks
+        checks += 1
+        if (phase, checks) in {("preflight", 1), ("recheck", 2)}:
+            await wait_for_unbind()
+        return nio.RoomGetStateResponse(events=events, room_id=room_id)
 
     try:
         service = runtime.service()
@@ -880,20 +949,27 @@ async def test_unbinding_during_diarization_does_not_postpone_transcript(tmp_pat
         with patch("mindroom.call_transcripts.transcriber.SpeechTranscriber.transcribe", return_value=result):
             assert await service.speech(call.id, ANN, audio=_wav(4), started_at=call.started_at, speaker_role="remote")
         await service.leave(call.id, ANN)
+        await asyncio.gather(*service._settling.values())
+        before.client.room_get_state.side_effect = room_state
         clock.advance(31)
-        with patch("mindroom.call_transcripts.diarization._run_worker", side_effect=worker):
+        with patch("mindroom.call_transcripts.diarization._run_worker", side_effect=worker) as infer:
             async with asyncio.timeout(5):
                 await service.tick()
                 await started.wait()
                 [settling] = service._settling.values()
                 runtime.unbind()
+                if phase != "worker":
+                    _bind(runtime, config, _bots(after))  # Rebind before the old Matrix read unwinds.
                 await asyncio.wait([settling])
+            assert infer.await_count == (phase != "preflight")
         assert stopped.is_set()
         store = CallTranscriptStore(paths.storage_root)
         assert (pending := store.call(call.id)) is not None
         assert pending.retry_at is None
+        assert pending.transcript_done_at is None
 
-        _bind(runtime, config, _bots(after))
+        if phase == "worker":
+            _bind(runtime, config, _bots(after))
         await _settle_capture(service)
         _assert_capture_posted_once(store, call.id, after)
         after.client.room_get_state.assert_awaited()

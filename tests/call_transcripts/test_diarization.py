@@ -101,6 +101,8 @@ async def test_replay_cannot_supply_extra_evidence_or_get_its_own_label(monkeypa
 
 def test_worker_decodes_synthetic_wav_and_trimmed_ogg_in_memory() -> None:
     """One second in each admitted format gives exactly 16,000 mono samples, not encoder padding."""
+    pytest.importorskip("av")
+    pytest.importorskip("numpy")
     stream = io.BytesIO()
     with wave.open(stream, "wb") as writer:
         writer.setparams((1, 2, 16_000, 0, "NONE", "not compressed"))

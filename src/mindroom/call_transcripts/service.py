@@ -420,6 +420,7 @@ class CallTranscriptService:
         """Each call's one task making its Matrix writes, by call, so no call's writes wait for another's."""
         self._written_notes: dict[str, str] = {}
         self._remote_speech = RemoteSpeech()
+        self._remote_speaker_passes: set[asyncio.Task[None]] = set()
 
     def accepts_ogg_opus(self) -> bool:
         """Whether the operator has enabled Ogg/Opus for the currently configured STT endpoint."""
@@ -774,6 +775,12 @@ class CallTranscriptService:
     def configure_remote_speakers(self, config: Config | None) -> None:
         """Fence retained audio and worker results across runtime changes, including an unbind."""
         self._remote_speech.configure(config)
+
+    def unbind_remote_speakers(self) -> None:
+        """Discard media and end stale optional attempts without interrupting ordinary writes or paid notes."""
+        self.configure_remote_speakers(None)
+        for task in self._remote_speaker_passes:
+            task.cancel()
 
     def cancel_writes(self) -> None:
         """Cancel the calls' Matrix writes in progress at once: each is made after the next start, and posted once."""
@@ -1137,29 +1144,42 @@ class CallTranscriptService:
         await self._post_message(call, message, with_notes=notes is not None)
 
     async def _with_remote_speakers(self, call: StoredCall, lines: list[StoredLine]) -> list[StoredLine]:
+        """Authorize external settlement, scoping unbind cancellation to the optional pre-notes attempt."""
+        self.configure_remote_speakers(self._config_provider())
+        if not self._remote_speech.collects(call.id, self._clock()):
+            await self._external.require(call)
+            return lines
+        # Cover both Matrix checks, not just inference: a temporary unbind is not a failed write.
+        owner = asyncio.current_task()
+        assert owner is not None
+        self._remote_speaker_passes.add(owner)
+        try:
+            return await self._run_remote_speaker_pass(call, lines)
+        finally:
+            self._remote_speaker_passes.discard(owner)
+
+    async def _run_remote_speaker_pass(self, call: StoredCall, lines: list[StoredLine]) -> list[StoredLine]:
         """Authorize external settlement, with a bounded optional speaker pass outside the room lock."""
         assert call.ended_at is not None
-        self.configure_remote_speakers(self._config_provider())
         generation = self._remote_speech.generation
         loop = asyncio.get_running_loop()
         deadline = loop.time() + REMOTE_PASS_SECONDS
         splits = None
-        if self._remote_speech.collects(call.id, self._clock()):
-            try:
-                await self._external.require(call, deadline=deadline)
-                async with asyncio.timeout_at(deadline):
-                    # A config published during preflight invalidates the old capture before infer can consume it.
-                    self.configure_remote_speakers(self._config_provider())
-                    splits = await self._remote_speech.infer(call.id, lines, self._clock)
-                if splits is None:
-                    return lines  # No inference ran; the preflight already authorized ordinary publication.
-            except TimeoutError:
-                pass
-            except CallRefusedError as refusal:
-                if refusal.code != "unavailable":
-                    raise
-            finally:
-                self._remote_speech.discard(call.id)
+        try:
+            await self._external.require(call, deadline=deadline)
+            async with asyncio.timeout_at(deadline):
+                # A config published during preflight invalidates the old capture before infer can consume it.
+                self.configure_remote_speakers(self._config_provider())
+                splits = await self._remote_speech.infer(call.id, lines, self._clock)
+            if splits is None:
+                return lines  # No inference ran; the preflight already authorized ordinary publication.
+        except TimeoutError:
+            pass
+        except CallRefusedError as refusal:
+            if refusal.code != "unavailable":
+                raise
+        finally:
+            self._remote_speech.discard(call.id)
 
         # The ordinary pre-notes authorization also rechecks the audience after inference, even on fallback.
         await self._external.require(call)
@@ -1271,6 +1291,9 @@ class CallTranscriptService:
 
     async def _revoke_external(self, call: StoredCall) -> None:
         """Finish a revoked capture durably under the room lock, even after Stop."""
+        # Once loss of access is confirmed, recording that decision is no longer optional.
+        if (owner := asyncio.current_task()) is not None:
+            self._remote_speaker_passes.discard(owner)
         async with self._room_lock(call.room_id):
             await self._finish(call, given_up="external-destination-changed", revoke_privacy=True)
 
