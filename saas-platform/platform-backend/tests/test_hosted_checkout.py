@@ -83,7 +83,12 @@ def test_first_purchase_is_paused_before_customer_or_checkout_operations(hosted_
     response = checkout(tier, cycle)
 
     assert response.status_code == 403
-    assert "paused" in response.json()["detail"]
+    assert response.json() == {
+        "detail": {
+            "code": "hosted_purchases_paused",
+            "message": "New hosted subscriptions are temporarily paused. You can self-host MindRoom or try again later.",
+        }
+    }
     assert account["stripe_customer_id"] == customer_id
     gateway.Customer.create.assert_not_called()
     assert not gateway.checkout.Session.mock_calls

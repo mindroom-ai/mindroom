@@ -25,9 +25,10 @@ router = APIRouter()
 _HOSTED_PRICE = "mindroom_hosted_checkout_price"
 _CHECKOUT_CHANGED = "Checkout changed while you were opening it; please try again"
 _NEW_HOSTED_PURCHASES_PAUSED = True
-_PURCHASE_PAUSED_DETAIL = (
-    "New hosted subscriptions are temporarily paused. You can self-host MindRoom or try again later."
-)
+_PURCHASE_PAUSED_DETAIL = {
+    "code": "hosted_purchases_paused",
+    "message": "New hosted subscriptions are temporarily paused. You can self-host MindRoom or try again later.",
+}
 
 
 @dataclass(frozen=True)
