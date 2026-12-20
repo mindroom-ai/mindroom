@@ -737,6 +737,7 @@ async def test_ios_video_sender_is_not_a_speaker_and_loses_its_exact_grant_on_dr
     drift: str,
 ) -> None:
     """Start can precede the native SFU connection; only the verified parent supplies speech."""
+    await room.screen.aclose()
     local = "@agent:x:A"
     live = LiveVoiceBridge(local_identity=local, e2ee_enabled=True)
     live.set_participant_identities(frozenset({_CALLER}))
@@ -786,6 +787,7 @@ async def test_ios_video_sender_is_not_a_speaker_and_loses_its_exact_grant_on_dr
         valid = session.publish_video.call_args.args[1]
         assert valid()
         assert live._caller_speech_source() == (_CALLER, mic.sid)
+        room.publication.set_subscribed.assert_called_once_with(True)
         match drift:
             case "extra_track":
                 extra = MagicMock(spec_set=rtc.RemoteTrackPublication)
@@ -795,6 +797,7 @@ async def test_ios_video_sender_is_not_a_speaker_and_loses_its_exact_grant_on_dr
                     rtc.TrackSource.SOURCE_MICROPHONE,
                     True,
                 )
+                extra.encryption_type = rtc.EncryptionType.GCM
                 publisher.track_publications[extra.sid] = extra
                 room.emit("track_published", extra, publisher)
             case "third_peer":
@@ -815,7 +818,7 @@ async def test_ios_video_sender_is_not_a_speaker_and_loses_its_exact_grant_on_dr
         assert not valid()
         assert not live._screen.active()
         samples.assert_called_with(_SHARE, 0)
-        room.publication.set_subscribed.assert_called_with(False)
+        assert room.publication.set_subscribed.call_args_list == [call(True), call(False)]
         session.clear_video.assert_called_once_with()
         session.stop.assert_not_called()
         if drift in {"stop", "stall"}:

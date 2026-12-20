@@ -73,6 +73,11 @@ class CallMember:
     expires_ms: int
     livekit_service_url: str | None = None
 
+    @property
+    def membership_identity(self) -> tuple[str, str, int]:
+        """Identify this join: refreshes repeat its creation timestamp, while rejoins replace it."""
+        return self.user_id, self.device_id, self.created_ts
+
     def is_expired(self, now_ms: int) -> bool:
         """Whether the membership state event has outlived its validity window."""
         return now_ms >= self.created_ts + self.expires_ms

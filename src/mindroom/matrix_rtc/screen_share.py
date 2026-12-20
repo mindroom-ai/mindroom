@@ -16,6 +16,7 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from mindroom.llm.media import Image
+from mindroom.matrix_rtc.audio_protocol import encode_key
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -324,11 +325,12 @@ class ScreenConsent:
             self._native_ready, self._native_admit = native_ready, native_admit
             message["generation"] = self._generation
         if is_ios_source(share.source):
-            # A hung child must not leave an unreleased grant pending indefinitely.
+            # The client retries Start while the parent key is missing.
+            # This deadline starts only for an accepted grant awaiting the child's first sample.
             self._expiry = asyncio.get_running_loop().call_later(_PENDING_IOS_S, self._expire, share, 0)
             if parent_key is not None:
                 # Only this local IPC message carries the derived key, never the Olm transcript.
-                message["sender_key"] = base64.b64encode(_derive_ios_key(parent_key, share.share_id)).decode("ascii")
+                message["sender_key"] = encode_key(_derive_ios_key(parent_key, share.share_id))
         self._send(message)
         return True
 

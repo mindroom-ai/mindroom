@@ -51,7 +51,7 @@ class _Consent:
     on_video: Callable[[rtc.VideoFrame, int, Callable[[], bool]], None] | None = field(default=None, compare=False)
     source: ScreenSource = "screen"
     parent: rtc.RemoteParticipant | None = field(default=None, compare=False)
-    prepare_receiver: Callable[[], None] | None = field(default=None, compare=False, repr=False)
+    prepare_receiver: Callable[[str], None] | None = field(default=None, compare=False, repr=False)
 
     @property
     def publisher(self) -> str:
@@ -185,7 +185,7 @@ class ScreenTrack:
         on_ready: Callable[[], None] | None = None,
         on_video: Callable[[rtc.VideoFrame, int, Callable[[], bool]], None] | None = None,
         source: ScreenSource = "screen",
-        prepare_receiver: Callable[[], None] | None = None,
+        prepare_receiver: Callable[[str], None] | None = None,
     ) -> None:
         """Accept only a caller-validated Olm opt-in for the current call."""
         if self._closed:
@@ -268,7 +268,7 @@ class ScreenTrack:
                 self.clear()
                 return
             if consent.prepare_receiver is not None:
-                consent.prepare_receiver()
+                consent.prepare_receiver(consent.publisher)
             self._publication = pub
             pub.set_subscribed(True)
             if consent.on_ready is not None and self._consent is consent:

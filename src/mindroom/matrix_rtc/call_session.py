@@ -148,11 +148,6 @@ class CallSessionDeps:
     begin_bridge_close: Callable[[], None] | None = None
 
 
-def _caller_membership(member: CallMember) -> tuple[str, str, int]:
-    # Renewals change expiry, not the membership that owns the key.
-    return member.user_id, member.device_id, member.created_ts
-
-
 @dataclass(slots=True)
 class _CallerFrameKey:
     membership: tuple[str, str, int]
@@ -220,7 +215,7 @@ class CallSession:
         current = self._caller_frame_key
         if (
             current is not None
-            and current.membership == _caller_membership(member)
+            and current.membership == member.membership_identity
             and (current.sender, current.index) == (sender, index)
         ):
             return current.token, current.key
@@ -334,7 +329,7 @@ class CallSession:
         if self._stopped:
             return
         if self._caller_frame_key is not None and (
-            len(members) != 1 or _caller_membership(members[0]) != self._caller_frame_key.membership
+            len(members) != 1 or members[0].membership_identity != self._caller_frame_key.membership
         ):
             self._caller_frame_key = None
         self._members = members
@@ -380,7 +375,7 @@ class CallSession:
             current = self._caller_frame_key
             if current is None or received.received_at_ms >= current.received_at_ms:
                 admitted = _CallerFrameKey(
-                    _caller_membership(member),
+                    member.membership_identity,
                     sender,
                     inbound.key_index,
                     inbound.key,

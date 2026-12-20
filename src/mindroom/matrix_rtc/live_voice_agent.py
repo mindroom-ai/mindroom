@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any
 from mindroom.background_tasks import wait_for_future_until_complete
 from mindroom.logging_config import exception_frames, get_logger
 from mindroom.matrix_rtc.live_relay import LiveRelay, desktop_turn
-from mindroom.matrix_rtc.screen_share import ios_publisher_identity, is_ios_source, native_control_action
+from mindroom.matrix_rtc.screen_share import is_ios_source, native_control_action
 from mindroom.matrix_rtc.screen_track import LatestScreenFrame, ScreenTrack, media_mode_matches, receiver_enabled
 from mindroom.matrix_rtc.spoken_turns import merge_spoken_turns
 from mindroom.matrix_rtc.voice_agent import (
@@ -818,7 +818,7 @@ class LiveVoiceBridge(LiveVoiceSession, RealtimeVoiceBridge):
         on_ready: Callable[[], None] | None = None,
         on_video: Callable[[rtc.VideoFrame, int, Callable[[], bool]], None] | None = None,
         source: ScreenSource = "screen",
-        prepare_receiver: Callable[[], None] | None = None,
+        prepare_receiver: Callable[[str], None] | None = None,
     ) -> None:
         if (
             self._roster_vacated
@@ -892,11 +892,11 @@ class LiveVoiceBridge(LiveVoiceSession, RealtimeVoiceBridge):
                 on_frame(share_id, captured)
             self._publish_native(grant)
 
-        def prepare_receiver() -> None:
+        def prepare_receiver(publisher: str) -> None:
             assert sender_key is not None
             # It is not a MatrixRTC member and must not enter the audio key or roster path.
             try:
-                self._room.e2ee_manager.key_provider.set_key(ios_publisher_identity(identity, share_id), sender_key, 0)
+                self._room.e2ee_manager.key_provider.set_key(publisher, sender_key, 0)
             finally:
                 self._restore_data_key()
 

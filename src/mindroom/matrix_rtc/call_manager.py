@@ -386,12 +386,8 @@ def _effective_starting_speaking_rate(
 
 
 def _membership_identities(members: Iterable[CallMember]) -> _MembershipIdentities:
-    """Identify each call membership; a client refresh keeps its identity and a rejoin replaces it.
-
-    A join carries no ``created_ts`` and is timestamped by the server; refreshes repeat
-    that timestamp as ``created_ts``, so both parse to the same creation time.
-    """
-    return frozenset((member.user_id, member.device_id, member.created_ts) for member in members)
+    """Return the membership identities that make up a call roster."""
+    return frozenset(member.membership_identity for member in members)
 
 
 def _rejoined_since_block(logical_call: _LogicalCallState, members: Iterable[CallMember]) -> bool:
