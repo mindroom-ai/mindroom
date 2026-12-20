@@ -15,6 +15,11 @@ For an ordinary shell task that included any of those arguments, cancel it and r
 For a task that selected a named worker, cancel it and reschedule with `run_worker_command`, then have the requester approve the new task.
 The old approval cannot transfer to either replacement task, even if it allowed any arguments.
 
+## Timed approvals for plugin worker commands
+
+If an existing plugin exposes a function named `run_worker_command`, timed approval grants and offers for that function do not carry across the upgrade, even if they were scoped to an action.
+Choose one-time approval on an otherwise-current pending card, or request fresh approval.
+
 ## External call transcription
 
 Mixed Core versions within one deployment are unsupported: the old Core can interpret an external start as a native join.

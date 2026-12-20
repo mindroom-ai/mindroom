@@ -89,7 +89,9 @@ def test_worker_commands_never_have_a_timed_grant_scope(sandbox: bool) -> None:
     args = {"worker": "box", "args": "true", "sandbox": sandbox}
     for toolkit in (None, "shell", "openclaw_compat"):
         assert grant_operation(config, name, args, toolkit_name=toolkit) is None
-    assert not is_current_grant_operation(name, ApprovalOperation(approval_binding(config), name).key)
+    binding = approval_binding(config)
+    assert not is_current_grant_operation(name, ApprovalOperation(binding, name).key)
+    assert not is_current_grant_operation(name, f'{binding}:["run_worker_command","demo_plugin","list"]')
 
 
 def test_worker_command_homonym_grant_binds_its_toolkit() -> None:
