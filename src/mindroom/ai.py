@@ -31,6 +31,7 @@ from mindroom.approval.resume import resume_from_session
 from mindroom.constants import CLAUDE_CODE_PARKED_TTL_SECONDS
 from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost
 from mindroom.delegation.execution import delegation_call_job, drive_delegation_stream
+from mindroom.delegation.fork_policy import validate_fork_policy
 from mindroom.delegation.lifecycle import (
     child_terminal_answer,
     child_tool_runtime_context,
@@ -1368,10 +1369,13 @@ async def run_delegated_child_response(
         runtime_paths=runtime_paths,
         execution_identity=replace(identity, agent_name=child.caller_agent_name),
     )
+    validate_fork_policy(child, authorized_config)
     if isinstance(authorized_config, str):
         return authorized_config
     # A caller's pre-approval overlay replaces the live config for the child's run.
     active_config = approval_config if approval_config is not None else authorized_config
+    if active_config is not authorized_config:
+        validate_fork_policy(child, active_config)
     knowledge = (
         None
         if child.worker_sandbox is not None

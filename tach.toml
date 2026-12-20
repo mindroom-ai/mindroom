@@ -987,6 +987,7 @@ depends_on = [
     "mindroom.ai_runtime",
     "mindroom.approval.resume",
     "mindroom.delegation.execution",
+    "mindroom.delegation.fork_policy",
     "mindroom.delegation.lifecycle",
     "mindroom.delegation.state",
     "mindroom.execution_preparation",
@@ -14609,7 +14610,7 @@ visibility = ["mindroom.orchestrator"]
 path = "mindroom.delegation.fork_policy"
 depends_on = ["mindroom.delegation.state", "mindroom.delegation.storage"]
 visibility = [
-    "mindroom.delegation.continuation",
+    "mindroom.ai",
     "mindroom.delegation.execution",
     "mindroom.workflow_runs.agent_nodes",
     "mindroom.workflow_runs.nodes",
@@ -16450,7 +16451,6 @@ depends_on = [
     "mindroom.delegation.background",
     "mindroom.delegation.cost",
     "mindroom.delegation.execution",
-    "mindroom.delegation.fork_policy",
     "mindroom.delegation.lifecycle",
     "mindroom.delegation.personas",
     "mindroom.delegation.recovery",

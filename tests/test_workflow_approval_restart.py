@@ -18,9 +18,10 @@ import pytest_asyncio
 
 from mindroom.approval import manager as approval_manager
 from mindroom.budgets.run_budget import lookup_workflow_budget_binding
-from mindroom.delegation import continuation, recovery
+from mindroom.config.approval import ApprovalRuleConfig
+from mindroom.delegation import continuation, execution, recovery
 from mindroom.delegation.background import delegation_child
-from mindroom.delegation.lifecycle import child_own_usage
+from mindroom.delegation.lifecycle import child_own_usage, note_child_run_id
 from mindroom.delegation.recovery import read_child_run
 from mindroom.delegation.state import child_card_id
 from mindroom.event_journal.approval_calls import CallKey, tool_job_run_id
@@ -41,7 +42,7 @@ from tests.tool_job_helpers import (
     reserve_job_card,
     wait_for_status,
 )
-from tests.workflow_fork_helpers import ask, fork
+from tests.workflow_fork_helpers import ask, configure_model_switch, fork
 from tests.workflow_helpers import NodeFailed, WorkflowStack, workflow_stack
 
 if TYPE_CHECKING:
@@ -50,6 +51,8 @@ if TYPE_CHECKING:
 
     from mindroom.approval.tool_approval import BackgroundScriptToolOrigin
     from mindroom.config.models import ModelPricing
+    from mindroom.constants import RuntimePaths
+    from mindroom.delegation.state import DelegationChild
     from mindroom.event_journal.approval_calls import BackgroundApprovalDecision
     from mindroom.workflow_runs.models import WorkflowNode
 
@@ -385,6 +388,48 @@ async def test_fork_approval_cannot_resume_on_replaced_endpoint(gated: WorkflowS
         await gated.result("@3", "turn", turn)
     assert not model.requests
     assert not gated.counting_tool.lines
+
+
+@pytest.mark.asyncio
+async def test_fork_rechecks_authorized_route_after_approved_model_switch(
+    gated: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An approved switch can finish its predecessor but cannot send history to a newly changed destination."""
+    cards: _Cards = gated.cards  # type: ignore[attr-defined]
+    cards.node_key = "@3"
+    switch = configure_model_switch(gated)
+    config = live = gated.context.config
+    config.tool_approval.rules.append(ApprovalRuleConfig(match="thread_model", action="require_approval"))
+    gated.context = replace(gated.context, config_provider=lambda: live)
+    model = gated.child_script(answer("source finding"), calls(switch), answer("replacement finding"))
+
+    async def reload_after_switch(
+        child: DelegationChild,
+        run_id: str,
+        paths: RuntimePaths,
+        *,
+        model_name: str,
+        requested_model_name: str | None = None,
+    ) -> None:
+        nonlocal live
+        await note_child_run_id(child, run_id, paths, model_name=model_name, requested_model_name=requested_model_name)
+        assert model_name == "alternate"
+        live = config.model_copy(deep=True)
+        live.models["alternate"].host = "https://replacement.example.test"
+
+    monkeypatch.setattr(execution, "note_child_run_id", reload_after_switch)
+    await gated.result("@0", "session", {"name": "parent", "model": "default"})
+    await gated.result("@1", "turn", ask("@0", 1, "Investigate"))
+    await gated.result("@2", "session", fork("@0", 1, "branch"))
+    turn = ask("@2", 1, "Follow up")
+    await gated.submit("@3", "turn", turn)
+    await gated.until(lambda: cards.asked == ["switch"] and _node(gated, "@3").waiting_on == "approval")
+    await cards.decide("switch")
+    with pytest.raises(NodeFailed, match="model, persona, tools or worker policy changed"):
+        await gated.result("@3", "turn", turn)
+    assert live is not config
+    assert len(model.requests) == 2
 
 
 @pytest.mark.asyncio

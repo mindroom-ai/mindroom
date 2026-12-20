@@ -22,7 +22,7 @@ from mindroom.budgets.run_budget import BudgetLimit, lookup_workflow_budget_bind
 from mindroom.delegation.background import DELEGATION_VETOED_KEY, delegation_child
 from mindroom.delegation.cost import SubagentCost, received_delegation_ids, stored_direct_runs, stored_receipts
 from mindroom.delegation.execution import delegation_call_job
-from mindroom.delegation.fork_policy import FORK_POLICY, SessionForkError, fork_policy, require_fork_policy
+from mindroom.delegation.fork_policy import SessionForkError, fork_policy, validate_fork_policy
 from mindroom.delegation.lifecycle import (
     DelegationPendingError,
     NodeAdmissionRefusal,
@@ -407,6 +407,7 @@ async def load_follow_up_child(
         config=context.current_config,
         runtime_paths=context.runtime_paths,
         depth=run.depth,
+        workflow_run_id=run.run_id,
     )
     if lookup.target is not None:
         return lookup.target.previous_child
@@ -712,7 +713,7 @@ async def _admit_node_budget(
     return admission.budget, admission.parent
 
 
-async def launch_child(  # noqa: C901, PLR0912, PLR0915 - one ordered dispatch and authorization path
+async def launch_child(  # noqa: C901, PLR0915 - one ordered dispatch and authorization path
     engine: WorkflowEngine,
     run: WorkflowRun,
     node: WorkflowNode,
@@ -808,7 +809,8 @@ async def launch_child(  # noqa: C901, PLR0912, PLR0915 - one ordered dispatch a
                 else ({}, [])
             )
             if cut is not None:
-                require_fork_policy(cut["policy"], fork_policy(child, context.current_config))
+                child.workflow_fork_policy = cut["policy"]
+                validate_fork_policy(child, context.current_config)
         except SessionForkError as exc:
             raise AgentNodeError(str(exc)) from exc
         child.workflow_run_id, child.workflow_node_key, child.workflow_generation = (
@@ -818,8 +820,6 @@ async def launch_child(  # noqa: C901, PLR0912, PLR0915 - one ordered dispatch a
         )
         child.node_timeout_seconds = timeout
         spec = _turn_job_spec(context, child, authorized, job_runtime, owner, job_id, prompt, tool_name, call_args)
-        if cut is not None:
-            spec.adapter[FORK_POLICY] = cut["policy"]
         handle = DispatchHandle(
             "job",
             job_id,

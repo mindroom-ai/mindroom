@@ -19,7 +19,10 @@ Nesting or rebuilding uses the branch's own replay rows once it has them; neithe
 A verified empty restart checkpoint can count toward usage without contributing messages to a cut, but missing evidence or incomplete replay history still prevents a cut.
 A file-backed tool result can replay its stored receipt, not the referenced bytes, which may be inaccessible from the new sandbox.
 Pin the models the delegating agent permits, the budget fallback, and the effective compaction model with their fallback chains because an unchanged alias does not imply an unchanged destination.
+The model pin covers authored configuration such as an Ollama `host`, not the primary operator's routing, credentials, network, or environment settings such as `OPENAI_BASE_URL`.
 The execution policy also binds inherited tool availability and MCP server function filters, not MCP endpoints or credentials.
-Apply that pin before executing new or resumed branch work and when compaction selects a route from reloaded config, not when reading a retained outcome.
+The retained child owns this pin so a restarted job or a new envelope after an approved model switch cannot borrow authority from an earlier check.
+Apply that pin to freshly authorized config and any approval overlay before executing new or resumed branch work, and when compaction selects a route from reloaded config, not when reading a retained outcome.
+Only the owning workflow may continue a fork because an ordinary delegation would bypass the branch's lineage and budget.
 This check is conservative: a changed execution policy or missing evidence fails closed rather than granting a branch broader access or recovering older content from an audit archive.
 No provider cache reuse is implied.

@@ -14,7 +14,7 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.delegation.state import DelegationChild
 
-__all__ = ["FORK_POLICY", "SessionForkError", "fork_policy", "require_fork_policy"]
+__all__ = ["FORK_POLICY", "SessionForkError", "fork_policy", "require_fork_policy", "validate_fork_policy"]
 
 FORK_POLICY = "_fork_policy"
 
@@ -39,7 +39,10 @@ def _model_routes(child: DelegationChild, config: Config, summary: str | None) -
 
 
 def fork_policy(child: DelegationChild, config: Config) -> str:
-    """Save equality evidence, not configuration or resolved credentials, for a child under this cut."""
+    """Pin authored model configuration, including configured hosts, not operator routing or resolved credentials.
+
+    The primary's environment (such as OPENAI_BASE_URL) and network are outside this evidence.
+    """
     scoped = config.resolve_agent(child.child_agent_name)
     policy = [
         asdict(replace(child_execution_identity(child), session_id=None)),
@@ -70,3 +73,13 @@ def require_fork_policy(saved: str | None, actual: str) -> None:
     if saved != actual:
         msg = "Cannot fork or continue this branch: its agent, model, persona, tools or worker policy changed."
         raise SessionForkError(msg)
+
+
+def validate_fork_policy(child: DelegationChild, config: Config | str) -> None:
+    """Refuse branch work under a config that does not match the retained child's pin."""
+    if child.workflow_fork_policy is None:
+        return
+    if isinstance(config, str):
+        # A returned authorization refusal could be mistaken for success from the completed predecessor.
+        raise SessionForkError(config)
+    require_fork_policy(child.workflow_fork_policy, fork_policy(child, config))

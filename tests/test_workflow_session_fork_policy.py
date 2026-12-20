@@ -10,8 +10,10 @@ import pytest
 from mindroom.config.budgets import BudgetsConfig
 from mindroom.config.models import CompactionConfig, ModelConfig, ModelPricing
 from mindroom.delegation.background import delegation_child
+from mindroom.delegation.sessions import SubagentSessionError, reserve_subagent_turn
 from mindroom.delegation.state import child_execution_identity
 from mindroom.delegation.storage import open_child_storage
+from mindroom.delegation.targets import resolve_follow_up_target
 from mindroom.mcp.config import MCPServerConfig
 from mindroom.workflow_runs.store import WorkflowRunStoreError
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
@@ -23,6 +25,43 @@ from tests.workflow_helpers import NodeFailed
 
 if TYPE_CHECKING:
     from tests.workflow_helpers import WorkflowStack
+
+
+@pytest.mark.asyncio
+async def test_only_the_workflow_can_continue_a_fork_session(stack: WorkflowStack) -> None:
+    """A branch's exposed ID cannot admit external work, but an ordinary handle and a branch ask still work."""
+    model = stack.child_script(answer("source"), answer("branch"), answer("follow-up"))
+    await stack.result("@0", "session", {"name": "parent"})
+    await stack.result("@1", "turn", ask("@0", 1, "Investigate"))
+    await stack.result("@2", "session", fork("@0", 1, "branch"))
+    await stack.result("@3", "turn", ask("@2", 1, "Branch question"))
+
+    context = stack.context
+    for key in ("@1", "@3"):
+        child = delegation_child(stack.node_job(key))
+        target = await resolve_follow_up_target(
+            {"subagent_id": child.subagent_id, "message": "An external follow-up"},
+            owner=context.execution_identity,
+            config=context.config,
+            runtime_paths=context.runtime_paths,
+            depth=0,
+        )
+        if key == "@1":
+            assert not isinstance(target, str)
+            assert target.previous_child is not None
+            assert target.previous_child.delegation_id == child.delegation_id
+        else:
+            assert isinstance(target, str)
+            assert "workflow" in target
+
+    branch = delegation_child(stack.node_job("@3"))
+    assert branch.workflow_fork_policy is not None
+    for changed in (replace(branch, workflow_run_id=None), replace(branch, workflow_fork_policy=None)):
+        with pytest.raises(SubagentSessionError, match="ownership or policy"):
+            await reserve_subagent_turn(changed, owner=context.execution_identity, runtime_paths=context.runtime_paths)
+
+    assert await stack.result("@4", "turn", ask("@2", 2, "Another branch question")) == "follow-up"
+    assert [m.content for m in model.requests[-1].messages if m.role == "assistant"] == ["source", "branch"]
 
 
 @pytest.mark.asyncio
