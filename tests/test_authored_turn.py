@@ -194,6 +194,7 @@ async def test_authored_turn_binds_to_the_acknowledged_final_reply(
         "extra-field",
         "forwarded",
         "goal",
+        "malformed-relation",
         "mixed",
         "non-string-mode",
         "recovery",
@@ -211,9 +212,11 @@ async def test_unproven_turns_cannot_offer_a_fixed_reply(
     """Never let the authored hook create effects from ordinary but ineligible sources."""
     bot = _bot(tmp_path)
     runner = unwrap_extracted_collaborator(bot._response_runner)
+    unique_room_send_responses(bot.client)
     rejected_content: dict[str, dict[str, object]] = {
         "forwarded": {"m.forwarded": "$elsewhere"},
         "extra-field": {"io.mindroom.mid_turn": "auto", "io.example.unknown": True},
+        "malformed-relation": {"io.mindroom.mid_turn": "auto", "m.relates_to": {"rel_type": []}},
         "unknown-mode": {"io.mindroom.mid_turn": "unknown"},
         "non-string-mode": {"io.mindroom.mid_turn": {"mode": "auto"}},
     }
@@ -236,13 +239,18 @@ async def test_unproven_turns_cannot_offer_a_fixed_reply(
             request = replace(request, rerun_of_event_id="$previous")
     request = replace(request, response_envelope=replace(request.response_envelope, origin=origin))
     offered: list[AuthoredTurnContext] = []
+    delivered: list[str] = []
 
     @hook(EVENT_TURN_AUTHORED)
     async def authored(ctx: AuthoredTurnContext) -> AuthoredReply:
         offered.append(ctx)
         return AuthoredReply("Unexpected")
 
-    bot.orchestrator.hook_registry_state.registry = HookRegistry.from_plugins([_hook_plugin("aid", [authored])])
+    @hook(EVENT_MESSAGE_AFTER_RESPONSE)
+    async def after(ctx: AfterResponseContext) -> None:
+        delivered.append(ctx.result.response_text)
+
+    bot.orchestrator.hook_registry_state.registry = HookRegistry.from_plugins([_hook_plugin("aid", [authored, after])])
     install_model_providers(monkeypatch, {"default": ScriptedModel([answer("Normal answer")])})
     with (
         patch_response_runner_module(typing_indicator=_noop_typing, should_use_streaming=AsyncMock(return_value=False)),
@@ -253,6 +261,8 @@ async def test_unproven_turns_cannot_offer_a_fixed_reply(
         else:
             await runner.generate_response(request)
     assert not offered
+    if case == "malformed-relation":
+        assert delivered == ["Normal answer"]
 
 
 def _chat_stream(model: str) -> str:

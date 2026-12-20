@@ -104,7 +104,7 @@ def _authored_text(source: ResolvedVisibleMessage, author: str) -> str | None:
     ):
         return None
     relation = content.get("m.relates_to")
-    if relation is not None and (not isinstance(relation, dict) or relation.get("rel_type") not in {None, "m.thread"}):
+    if relation is not None and (not isinstance(relation, dict) or relation.get("rel_type") not in (None, "m.thread")):
         return None
     text = content.get("body")
     if not isinstance(text, str):
