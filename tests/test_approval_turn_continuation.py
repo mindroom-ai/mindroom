@@ -461,7 +461,7 @@ async def test_a_named_shell_call_gets_a_worker_after_approval_pauses_its_reply(
                     2**62,
                     decision=ApprovalDecision.APPROVED,
                     toolkit_name="shell",
-                    arguments_digest=approval_tool_digest("run_worker_command", args, paths),
+                    arguments_digest=approval_tool_digest("run_worker_command", args, paths, toolkit_name="shell"),
                 )
                 for call_id, args in batch.items()
             ),

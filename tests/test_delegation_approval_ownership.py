@@ -146,7 +146,7 @@ async def test_approved_delegated_shell_reaches_the_childs_named_worker(
         [call] = plan.calls
         assert (call.invoking_agent, call.toolkit_name, call.tool_name) == ("child", "shell", "run_worker_command")
         assert (call.human_approval_required, call.decision) == (True, None)
-        assert call.arguments_digest == approval_tool_digest(call.tool_name, args, paths)
+        assert call.arguments_digest == approval_tool_digest("run_worker_command", args, paths, toolkit_name="shell")
         result = await resume(
             approval_executor(config, paths),
             paused,

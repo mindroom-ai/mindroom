@@ -206,8 +206,19 @@ def test_auxiliary_shell_approval_is_distinct_from_exclusive_and_ordinary_placem
     primary = replace(paths, process_env={**paths.process_env, "MINDROOM_SCRATCH_WORKER_BACKEND": ""})
     exclusive = replace(paths, process_env={**paths.process_env, "MINDROOM_WORKER_BACKEND": "kubernetes"})
     named_call = {"worker": "backend", "resource_profile": "large"}
-    assert len({approval_tool_digest("run_worker_command", named_call, p) for p in (paths, primary, exclusive)}) == 3
-    assert approval_arguments("run_worker_command", named_call, paths) == {**named_call, "sandbox": True}
+    assert (
+        len(
+            {
+                approval_tool_digest("run_worker_command", named_call, p, toolkit_name="shell")
+                for p in (paths, primary, exclusive)
+            },
+        )
+        == 3
+    )
+    assert approval_arguments("run_worker_command", named_call, paths, toolkit_name="shell") == {
+        **named_call,
+        "sandbox": True,
+    }
     for function, arguments in (
         ("run_shell_command", {"args": "true"}),
         ("run_subagent", {"agent": "code", "dedicated_worker": True}),

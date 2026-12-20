@@ -1295,7 +1295,13 @@ async def _checked_scheduled_call(
         msg = "Only a human requester can pre-approve a scheduled tool call."
         raise SchedulingError(msg)
     # A scheduled call runs in a new reply, just as its card and receipt are bound to a fresh placement.
-    projected, _ = approval_card_arguments(tool_name, arguments, runtime_paths, fresh_worker=True)
+    projected, _ = approval_card_arguments(
+        tool_name,
+        arguments,
+        runtime_paths,
+        toolkit_name=call.function.registered_toolkit,
+        fresh_worker=True,
+    )
     try:
         requires_approval, _timeout_seconds = await evaluate_tool_approval(
             config,

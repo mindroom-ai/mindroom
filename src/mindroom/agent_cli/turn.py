@@ -950,7 +950,12 @@ class LiveTurnTools(TurnToolBridge):
                 raise RuntimeError(msg)
             # Native iterator has closed; no catalog mutation lock spans human time.
             with self.catalog.tool_scope():
-                freeze_worker_approval_options((waiting,), runtime.runtime_paths, self.catalog.agent_name)
+                freeze_worker_approval_options(
+                    (waiting,),
+                    runtime.runtime_paths,
+                    self.catalog.agent_name,
+                    {binding.function.name: binding.function},
+                )
             await self.checkpoint.persist_approval(parent)
             presentation = CollectedStreamPresentation(
                 show_tool_calls=True,

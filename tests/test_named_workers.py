@@ -108,6 +108,7 @@ if TYPE_CHECKING:
 
     from mindroom.constants import RuntimePaths
     from mindroom.event_journal.models import MatrixDelivery
+    from mindroom.event_journal.store import EventJournalStore
     from mindroom.tool_system.authoring import Toolkit
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
@@ -3118,11 +3119,19 @@ async def test_worker_followup_uses_its_locked_environment_alias(
         async with execution_resources(response=True, jobs_enabled=False):
             await worker(**args, environment="tools")
             if observer == "preview":
-                preview, _ = approval_card_arguments("run_worker_command", args, paths)
+                preview, _ = approval_card_arguments("run_worker_command", args, paths, toolkit_name="shell")
                 assert preview["environment"] == "tools"
                 assert image not in repr(preview)
             else:
-                required, _ = await evaluate_tool_approval(config, paths, "run_worker_command", args, "code", None)
+                required, _ = await evaluate_tool_approval(
+                    config,
+                    paths,
+                    "run_worker_command",
+                    args,
+                    "code",
+                    None,
+                    toolkit_name="shell",
+                )
                 assert required
 
 
@@ -3169,9 +3178,23 @@ async def test_same_name_for_two_team_members_keeps_each_worker_approval_placeme
             with tool_runtime_context(context):
                 await worker(**args, environment=alias)
         with tool_runtime_context(parent):
-            preview, digest = approval_card_arguments("run_worker_command", args, paths, agent_name="helper")
+            preview, digest = approval_card_arguments(
+                "run_worker_command",
+                args,
+                paths,
+                toolkit_name="shell",
+                agent_name="helper",
+            )
             assert preview.get("environment") == "two"
-            required, _ = await evaluate_tool_approval(config, paths, "run_worker_command", args, "helper", None)
+            required, _ = await evaluate_tool_approval(
+                config,
+                paths,
+                "run_worker_command",
+                args,
+                "helper",
+                None,
+                toolkit_name="shell",
+            )
             assert required
         with tool_runtime_context(replace(parent, agent_name="helper")):
             result = await run_tool_call(
@@ -3189,6 +3212,96 @@ async def test_same_name_for_two_team_members_keeps_each_worker_approval_placeme
             assert result.succeeded, result.failure_text
     assert posts[0][1]["worker_key"] != posts[1][1]["worker_key"]
     assert posts[1][1]["worker_key"] == posts[2][1]["worker_key"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("toolkit", ["plugin_worker", "shell", "openclaw_compat"])
+async def test_worker_approval_projection_requires_the_shell_toolkit(
+    runtime_paths: RuntimePaths,
+    toolkit: str,
+    journal_database: Callable[[], EventJournalStore],
+) -> None:
+    """The policy, actual card preview, and saved approval use the same verified toolkit."""
+    from mindroom.approval.placement import approval_arguments  # noqa: PLC0415
+    from mindroom.approval.response import plan_approval_calls, timed_grant_operation  # noqa: PLC0415
+    from mindroom.approval.resume import approval_decisions  # noqa: PLC0415
+    from mindroom.config.approval import ApprovalRuleConfig  # noqa: PLC0415
+    from mindroom.event_journal.approval_calls import ApprovalDecision  # noqa: PLC0415
+    from mindroom.llm.runs import RunRequirement, ToolExecution  # noqa: PLC0415
+    from mindroom.tool_system.tool_function import POLICY_CONFIRMATION_APPROVAL_TYPE  # noqa: PLC0415
+    from tests.test_scheduled_tool_approval import _manager  # noqa: PLC0415
+
+    runtime_paths = replace(
+        runtime_paths,
+        process_env={
+            **runtime_paths.process_env,
+            "MINDROOM_KUBERNETES_WORKER_ENVIRONMENTS_JSON": json.dumps(
+                {"prod": {"image": "runner/test@sha256:" + "a" * 64, "description": "Test tools"}},
+            ),
+        },
+    )
+    config = _CONFIG.model_copy(deep=True)
+    config.tool_approval.rules = [
+        ApprovalRuleConfig(match="run_worker_command", arguments={"sandbox": True}, action="auto_approve"),
+        ApprovalRuleConfig(match="run_worker_command", action="require_approval"),
+    ]
+    context = _tool_context(runtime_paths, config=config)
+    tool = ToolExecution(
+        tool_call_id="call",
+        tool_name="run_worker_command",
+        tool_args={"environment": "prod"},
+        requires_confirmation=True,
+        approval_type=POLICY_CONFIRMATION_APPROVAL_TYPE,
+    )
+    plan = await plan_approval_calls(
+        [(tool, "code")],
+        config=config,
+        runtime_paths=runtime_paths,
+        requester_id=context.requester_id,
+        toolkit_owners={("code", tool.tool_name): toolkit},
+        room_id=context.room_id,
+        thread_id=context.resolved_thread_id,
+    )
+    [call] = plan.calls
+    worker = toolkit != "plugin_worker"
+    assert call.human_approval_required is not worker
+    assert (timed_grant_operation(config, tool, call) is None) is worker
+    assert approval_arguments(tool.tool_name, tool.tool_args, runtime_paths) == tool.tool_args
+    manager = _manager(journal_database(), runtime_paths.storage_root, [])
+    manager.runtime_paths = runtime_paths
+    try:
+        card = await manager.prepare_reply_card(
+            approval_id="approval",
+            continuation_id="continuation",
+            continuation_generation=0,
+            entity_name="code",
+            response_event_id="$reply",
+            tool_call_id=call.tool_call_id,
+            tool_name=call.tool_name,
+            toolkit_name=toolkit,
+            arguments=dict(tool.tool_args or {}),
+            room_id=context.room_id,
+            requester_id=context.requester_id,
+            approver_user_id=context.requester_id,
+            expires_at_ns=call.expires_at_ns,
+            agent_name="code",
+            thread_id=context.resolved_thread_id,
+            grant_operation=None,
+        )
+        assert card is not None
+        shown = card.payload["arguments"]
+        assert isinstance(shown, dict)
+        assert (shown.get("sandbox") is True) is worker
+        assert card.arguments_digest == (call.arguments_digest if worker else None)
+        decisions = approval_decisions(
+            [replace(call, decision=ApprovalDecision.APPROVED)],
+            [RunRequirement(tool_execution=tool)],
+            runtime_paths,
+        )
+        [approved] = decisions.approved
+        assert (approved.approved_worker_digest is not None) is worker
+    finally:
+        await manager.shutdown()
 
 
 @pytest.mark.asyncio
@@ -3308,9 +3421,9 @@ async def test_cli_stream_distinguishes_admission_refusal_from_runner_failure(  
     from mindroom.hooks.decorators import hook  # noqa: PLC0415
     from mindroom.hooks.registry import HookRegistry  # noqa: PLC0415
     from mindroom.hooks.types import EVENT_TOOL_BEFORE_CALL, EVENT_TOOL_ENVIRONMENT  # noqa: PLC0415
-    from mindroom.tool_system.agent_tool_calls import ToolKey  # noqa: PLC0415
     from mindroom.tool_system.invocation import ToolCallContext, run_tool_call  # noqa: PLC0415
     from mindroom.tool_system.output_files import ToolOutputFilePolicy  # noqa: PLC0415
+    from mindroom.tool_system.tool_access import ToolKey  # noqa: PLC0415
     from tests.agent_tool_helpers import detached_policy  # noqa: PLC0415
     from tests.support.turn_inputs import live_turn_tools_for_test  # noqa: PLC0415
     from tests.test_agent_tool_calls import _catalog  # noqa: PLC0415
@@ -3471,10 +3584,11 @@ async def test_environment_selection_is_isolated_locked_and_approval_bound(
     assert all("environment" not in payload["kwargs"] for _, payload in posts)
     args = {"worker": "new", "args": "true", "environment": "tools"}
     rotated = replace(paths, process_env={**paths.process_env, key: paths.process_env[key].replace("a" * 64, "b" * 64)})
-    assert approval_tool_digest("run_worker_command", args, paths) != approval_tool_digest(
+    assert approval_tool_digest("run_worker_command", args, paths, toolkit_name="shell") != approval_tool_digest(
         "run_worker_command",
         args,
         rotated,
+        toolkit_name="shell",
     )
 
 

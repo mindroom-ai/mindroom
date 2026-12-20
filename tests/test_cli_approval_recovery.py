@@ -300,6 +300,7 @@ async def test_cli_worker_follow_up_uses_its_approved_inherited_environment(tmp_
             tool.tool_name,
             tool.tool_args,
             paths,
+            toolkit_name="shell",
             agent_name="helper",
             worker_options=tool.worker_approval_options,
         )

@@ -1099,7 +1099,7 @@ async def test_approved_team_member_shell_reaches_its_named_worker(
             tool_name="run_worker_command",
             invoking_agent="checker",
             toolkit_name="shell",
-            arguments_digest=approval_tool_digest("run_worker_command", args, team.runtime_paths),
+            arguments_digest=approval_tool_digest("run_worker_command", args, team.runtime_paths, toolkit_name="shell"),
             expires_at_ns=2**62,
         )
         result = await team.resume(paused, approved=True, approvals=(call,))

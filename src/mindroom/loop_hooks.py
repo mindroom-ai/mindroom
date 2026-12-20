@@ -65,7 +65,7 @@ from mindroom.usage.storage import carry_request_usage
 from mindroom.workflow_runs.peer_delivery import peer_mail_hooks
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Mapping, Sequence
     from pathlib import Path
 
     from mindroom.agent_loop.build import AgentBuild
@@ -101,6 +101,7 @@ if TYPE_CHECKING:
     from mindroom.teams.members import BuiltTeam
     from mindroom.tool_jobs.execution import JobActor
     from mindroom.tool_system.invocation import ToolMiddleware
+    from mindroom.tool_system.tool_function import ToolFunction
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 
@@ -176,6 +177,7 @@ def agent_loop_hooks(
         show_tool_limit=build.surface.mode != "minimal",
         tool_middleware=agent_tool_middleware(build),
         tool_hook_registry=build.tool_hook_registry,
+        functions=build.spec.functions,
         participation=participation,
         job_definitions=jobs,
         # A delegated child cannot collect jobs; its caller hears when they end. A team member hears of its
@@ -243,6 +245,7 @@ def leader_loop_hooks(built: BuiltTeam, turn: HookTurn) -> LoopHooks:
         deferred_tools=DeferredTools(),
         tool_middleware=built.leader_middleware,
         tool_hook_registry=built.tool_hook_registry,
+        functions=built.spec.leader.functions,
         # Hook filters name the configured team, not the channel-specific routing identity.
         batch_hook_agent_name=built.configured_team_name,
         participation=None,
@@ -304,6 +307,7 @@ def _loop_hooks(  # noqa: C901 - composes independent optional hooks
     queued_notices: bool,
     steering: bool,
     tool_hook_registry: HookRegistry | None = None,
+    functions: Mapping[str, ToolFunction] | None = None,
     batch_hook_agent_name: str | None = None,
     before_compaction: tuple[BeforeRequestHook, ...] = (),
     continue_after_text: tuple[ContinueAfterTextHook, ...] = (),
@@ -413,6 +417,7 @@ def _loop_hooks(  # noqa: C901 - composes independent optional hooks
                 record.requirements,
                 turn.runtime_paths,
                 batch_hook_agent_name or scope.scope_id,
+                functions or {},
             )
         settle_compaction_at_loop_end(
             messages,

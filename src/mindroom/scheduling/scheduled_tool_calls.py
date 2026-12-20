@@ -22,7 +22,12 @@ from mindroom.config.worker_backend import auxiliary_scratch_selected
 from mindroom.delegation.state import is_delegate_toolkit_function
 from mindroom.json_utils import has_only_finite_numbers, object_with_unique_keys
 from mindroom.scheduling.errors import SchedulingError
-from mindroom.tool_approval_grants import ANY_ARGUMENTS, canonical_arguments
+from mindroom.tool_approval_grants import (
+    ANY_ARGUMENTS,
+    canonical_arguments,
+    is_shell_toolkit,
+    requires_exact_worker_approval,
+)
 from mindroom.tool_system.invocation import run_tool_call
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_access import validate_tool_arguments
@@ -186,7 +191,7 @@ def _resolve_live_function(
     if (reason := unschedulable_reason(tool_name, function, stored_toolkit=toolkit_name)) is not None:
         return reason
     assert function is not None
-    if (function.registered_toolkit, function.name) == ("shell", "run_worker_command") and auxiliary_scratch_selected(
+    if requires_exact_worker_approval(function.name, function.registered_toolkit) and auxiliary_scratch_selected(
         runtime_paths,
     ):
         return "Auxiliary scratch worker commands require a direct human reply and cannot run as a scheduled call."
@@ -257,7 +262,7 @@ async def run_scheduled_call(  # noqa: C901, PLR0911 - one refusal per broken co
     # this runner's call, never the stored call or its arguments, so its hooks read it as hidden.
     # The reply reports the stored call's result; it cannot replace the approved action.
     call_context = replace(live.context, call_id=f"scheduled-{task_id}")
-    if claimed.tool_name == "run_worker_command":
+    if requires_exact_worker_approval(claimed.tool_name, function.registered_toolkit):
         if claimed.placement_digest is None:
             await manager.record_scheduled_call_outcome(task_id, "failed")
             return _refused(task_id, _REFUSALS["placement"])
@@ -293,20 +298,33 @@ def _prepare_run(  # noqa: PLR0911 - one refusal per broken condition
         context.agent_name,
     ):
         return _REFUSALS["elsewhere"]
+    arguments_text = call.arguments_json
+    arguments = json.loads(arguments_text)
+    # LEGACY_COMPAT: Scheduled named shell selectors must be re-approved, never translated.
+    # Legacy format: a stored shell.run_shell_command call with a non-null worker selector, including any-arguments scope.
+    # Last legacy release: v2026.12.580 still writes this format; the explicit worker-command release replaces it.
+    # Handling: Refuse the original call before validating any override or spending its approval.
+    # Coverage: tests/test_scheduled_tool_approval.py::test_retired_named_shell_schedule_refuses_without_spending_approval.
+    if (
+        call.tool_name == "run_shell_command"
+        and is_shell_toolkit(call.toolkit_name)
+        and arguments.get("worker") is not None
+    ):
+        return "cancel this legacy schedule, reschedule it with `run_worker_command` and obtain fresh approval"
     resolved = _resolve_live_function(live, call.tool_name, context.runtime_paths, call.toolkit_name)
     if isinstance(resolved, str):
         return resolved
-    arguments_text = call.arguments_json
     if arguments_json is not None:
         replacement = _parse_arguments(arguments_json)
         if isinstance(replacement, str):
             return replacement
-        arguments_text = canonical_arguments(replacement)
+        arguments = replacement
+        arguments_text = canonical_arguments(arguments)
         if arguments_text != call.arguments_json and (
             call.approved_scope != ANY_ARGUMENTS or resolved.authored_confirmation
         ):
             return _REFUSALS["arguments"]
-    invalid = _invalid_arguments(resolved.function, json.loads(arguments_text))
+    invalid = _invalid_arguments(resolved.function, arguments)
     if invalid is not None:
         return invalid
     approver_id = resolve_tool_approval_approver(context.config, context.runtime_paths, call.requester_id)

@@ -4,6 +4,13 @@ Use this page when upgrading an existing deployment across a release that needs 
 Each section names the change, what to do before or after the upgrade, and what does not carry over.
 Always back up configuration and persistent storage before replacing the running version, and never run two backend versions against the same storage at once.
 
+## Scheduled named-shell commands
+
+A scheduled `run_shell_command` call that used `worker` no longer runs after upgrading to [explicit named-worker commands](https://docs.mindroom.chat/tools/execution-and-coding/#named-workers).
+Cancel the old task and reschedule it with `run_worker_command`, then have the requester approve the new task.
+The old approval cannot transfer to the new task, even if it allowed any arguments.
+Scheduled ordinary shell calls without a worker selector are unchanged.
+
 ## External call transcription
 
 Mixed Core versions within one deployment are unsupported: the old Core can interpret an external start as a native join.

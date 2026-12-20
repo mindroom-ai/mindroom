@@ -86,8 +86,23 @@ def test_worker_commands_never_have_a_timed_grant_scope(sandbox: bool) -> None:
     """The exact command's approval cannot preapprove later images or workspace access."""
     config = Config()
     name = "run_worker_command"
-    assert grant_operation(config, name, {"worker": "box", "args": "true", "sandbox": sandbox}) is None
+    args = {"worker": "box", "args": "true", "sandbox": sandbox}
+    for toolkit in (None, "shell", "openclaw_compat"):
+        assert grant_operation(config, name, args, toolkit_name=toolkit) is None
     assert not is_current_grant_operation(name, ApprovalOperation(approval_binding(config), name).key)
+
+
+def test_worker_command_homonym_grant_binds_its_toolkit() -> None:
+    """A timed approval for a non-shell command cannot transfer to another toolkit of the same name."""
+    config = Config()
+    name = "run_worker_command"
+    first = grant_operation(config, name, {}, toolkit_name="first_plugin")
+    second = grant_operation(config, name, {}, toolkit_name="second_plugin")
+    assert first is not None
+    assert second is not None
+    assert is_current_grant_operation(name, first.key)
+    assert is_current_grant_operation(name, second.key)
+    assert first.key != second.key
 
 
 @pytest.mark.asyncio

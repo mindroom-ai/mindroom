@@ -23,6 +23,7 @@ from mindroom.event_journal.approval_calls import ApprovalCall, BackgroundApprov
 from mindroom.event_journal.approval_cards import TIMEOUT_REASON
 from mindroom.llm.runs import ToolExecution
 from mindroom.reply_scope import current_reply_event_id
+from mindroom.tool_approval_grants import requires_exact_worker_approval
 from mindroom.tool_jobs.control import current_job_id, job_checkpoint, job_stopped_by_shutdown
 from mindroom.tool_jobs.execution_authority import check_current_execution_authority, current_job_call
 from mindroom.tool_jobs.instances import get_background_runtime
@@ -150,7 +151,12 @@ async def ask_tool_call_approval(
         tool_args=dict(call.arguments),
         approval_type=POLICY_CONFIRMATION_APPROVAL_TYPE,
     )
-    tool.worker_approval_options = pending_worker_options(tool, runtime_paths, agent_name=owner.agent_name)
+    tool.worker_approval_options = pending_worker_options(
+        tool,
+        runtime_paths,
+        agent_name=owner.agent_name,
+        toolkit_name=call.tool.function.registered_toolkit,
+    )
     plan = await plan_approval_calls(
         ((tool, owner.agent_name),),
         config=config,
@@ -173,7 +179,7 @@ async def ask_tool_call_approval(
     )
     approved = decision.status == "approved"
     worker_digest = None
-    if approved and name == "run_worker_command":
+    if approved and requires_exact_worker_approval(name, call.tool.function.registered_toolkit):
         worker_digest = decision.arguments_digest
         if worker_digest is None:
             return ToolJobApproval(False, "The approved worker placement could not be verified; retry the request.")
@@ -265,9 +271,11 @@ async def _decide(
     manager = approval_manager.get_approval_store()
     arguments = dict(tool.tool_args or {})
     if call.decision is not None:
-        worker_policy = call.tool_name == "run_worker_command" and call.human_approval_required is False
+        worker_policy = (
+            requires_exact_worker_approval(call.tool_name, call.toolkit_name) and call.human_approval_required is False
+        )
         worker_digest = call.arguments_digest if worker_policy else None
-        if call.approved and requests_approval_placement(call.tool_name, arguments):
+        if call.approved and requests_approval_placement(call.tool_name, arguments, toolkit_name=call.toolkit_name):
             if manager is None:
                 # Only standalone tool jobs cannot be resumed with earlier detached cards.
                 matches = fresh_call and worker_policy
@@ -275,7 +283,12 @@ async def _decide(
                 digest = (
                     worker_digest
                     if worker_policy
-                    else scratch_approval_digest(call.tool_name, arguments, runtime_paths)
+                    else scratch_approval_digest(
+                        call.tool_name,
+                        arguments,
+                        runtime_paths,
+                        toolkit_name=call.toolkit_name,
+                    )
                 )
                 matches = await manager.background_approval_matches(tool_job_run_id(job_id), call.tool_call_id, digest)
             if not matches:
@@ -322,7 +335,9 @@ async def _decide(
         ),
         response_event_id=response_event_id,
         explicit_confirmation=tool.approval_type == EXPLICIT_CONFIRMATION_APPROVAL_TYPE,
-        expected_worker_digest=call.arguments_digest if call.tool_name == "run_worker_command" else None,
+        expected_worker_digest=call.arguments_digest
+        if requires_exact_worker_approval(call.tool_name, call.toolkit_name)
+        else None,
         worker_options=tool.worker_approval_options,
     )
 

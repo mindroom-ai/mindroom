@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any
 
 from mindroom.config.worker_backend import auxiliary_scratch_selected, scratch_workers_enabled
 from mindroom.event_journal.approval_calls import approval_arguments_digest
+from mindroom.tool_approval_grants import requires_exact_worker_approval
 from mindroom.workers.backend_kinds import project_scratch_sandbox, requests_dedicated_worker
 from mindroom.workers.backends.kubernetes_config import configured_worker_environments
 from mindroom.workers.named import (
@@ -22,6 +23,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.event_journal.approval_calls import ApprovalCall
     from mindroom.llm.runs import RunRequirement, ToolExecution
+    from mindroom.tool_system.tool_function import ToolFunction
 
 __all__ = [
     "approval_arguments",
@@ -36,16 +38,27 @@ __all__ = [
 ]
 
 
-def requests_approval_placement(name: str, arguments: Mapping[str, object] | None) -> bool:
+def requests_approval_placement(
+    name: str,
+    arguments: Mapping[str, object] | None,
+    *,
+    toolkit_name: str | None = None,
+) -> bool:
     """Recognize dedicated subagent and named-worker placements, including workspace-backed named workers."""
     args = arguments or {}
     return (name == "run_subagent" and requests_dedicated_worker(args)) or (
-        name == "run_worker_command" or (name == "run_shell_command" and args.get("worker") is not None)
+        requires_exact_worker_approval(name, toolkit_name)
+        or (name == "run_shell_command" and args.get("worker") is not None)
     )
 
 
-def _scratch_placement(name: str, arguments: Mapping[str, object] | None, runtime_paths: RuntimePaths) -> str | None:
-    if not requests_approval_placement(name, arguments):
+def _scratch_placement(
+    name: str,
+    arguments: Mapping[str, object] | None,
+    runtime_paths: RuntimePaths,
+    toolkit_name: str | None,
+) -> str | None:
+    if not requests_approval_placement(name, arguments, toolkit_name=toolkit_name):
         return None
     if scratch_workers_enabled(runtime_paths):
         return "off-cluster-scratch"
@@ -59,10 +72,11 @@ def approval_arguments(
     arguments: dict[str, Any] | None,
     runtime_paths: RuntimePaths,
     *,
+    toolkit_name: str | None = None,
     agent_name: str | None = None,
 ) -> dict[str, Any]:
     """Judge the same public arguments the card shows, never the internal image reference."""
-    return approval_card_arguments(name, arguments, runtime_paths, agent_name=agent_name)[0]
+    return approval_card_arguments(name, arguments, runtime_paths, toolkit_name=toolkit_name, agent_name=agent_name)[0]
 
 
 def approval_card_arguments(
@@ -70,6 +84,7 @@ def approval_card_arguments(
     arguments: Mapping[str, object] | None,
     runtime_paths: RuntimePaths,
     *,
+    toolkit_name: str | None = None,
     agent_name: str | None = None,
     fresh_worker: bool = False,
     worker_options: Mapping[str, object] | None = None,
@@ -78,9 +93,9 @@ def approval_card_arguments(
 
     Set ``fresh_worker`` for a call running in a later reply, which cannot inherit this reply's worker lock.
     """
-    placement = _scratch_placement(name, arguments, runtime_paths)
+    placement = _scratch_placement(name, arguments, runtime_paths, toolkit_name)
     args = dict(arguments or {})
-    if name != "run_worker_command":
+    if not requires_exact_worker_approval(name, toolkit_name):
         effective = project_scratch_sandbox(args, scratch_placement=placement is not None)
         return effective, None if placement is None else approval_arguments_digest(arguments, placement=placement)
     effective = {**args, **(worker_options or {})}
@@ -122,12 +137,19 @@ def pending_worker_options(
     runtime_paths: RuntimePaths,
     *,
     agent_name: str,
+    toolkit_name: str | None,
 ) -> dict[str, object] | None:
     """Freeze only omitted selectors, before their live fleet (or the absence of one) can change."""
-    if tool.tool_name != "run_worker_command":
+    if not requires_exact_worker_approval(tool.tool_name, toolkit_name):
         return None
     args = tool.tool_args or {}
-    effective, _ = approval_card_arguments(tool.tool_name, args, runtime_paths, agent_name=agent_name)
+    effective, _ = approval_card_arguments(
+        tool.tool_name,
+        args,
+        runtime_paths,
+        toolkit_name=toolkit_name,
+        agent_name=agent_name,
+    )
     return {
         key: effective[key]
         for key in ("environment", "sandbox", "mount_dir", "mount_read_only")
@@ -139,15 +161,22 @@ def freeze_worker_approval_options(
     requirements: Iterable[RunRequirement],
     runtime_paths: RuntimePaths,
     agent_name: str,
+    functions: Mapping[str, ToolFunction],
 ) -> None:
     """Capture omitted options before the pause persists and can outlive its named workers."""
     for requirement in requirements:
         tool = requirement.tool_execution
-        if requirement.needs_confirmation and tool.worker_approval_options is None:
+        if (
+            requirement.needs_confirmation
+            and tool.worker_approval_options is None
+            and requirement.member_agent_id in (None, agent_name)
+            and (function := functions.get(tool.tool_name)) is not None
+        ):
             tool.worker_approval_options = pending_worker_options(
                 tool,
                 runtime_paths,
-                agent_name=requirement.member_agent_id or agent_name,
+                agent_name=agent_name,
+                toolkit_name=function.registered_toolkit,
             )
 
 
@@ -156,6 +185,7 @@ def approval_tool_digest(
     arguments: Mapping[str, object] | None,
     runtime_paths: RuntimePaths,
     *,
+    toolkit_name: str | None = None,
     agent_name: str | None = None,
     worker_options: Mapping[str, object] | None = None,
 ) -> str:
@@ -164,6 +194,7 @@ def approval_tool_digest(
         name,
         arguments,
         runtime_paths,
+        toolkit_name=toolkit_name,
         agent_name=agent_name,
         worker_options=worker_options,
     )
@@ -174,9 +205,11 @@ def scratch_approval_digest(
     name: str,
     arguments: Mapping[str, object] | None,
     runtime_paths: RuntimePaths,
+    *,
+    toolkit_name: str | None = None,
 ) -> str | None:
     """Return an exact placement binding for a named worker or scratch call, if one is required."""
-    return approval_card_arguments(name, arguments, runtime_paths)[1]
+    return approval_card_arguments(name, arguments, runtime_paths, toolkit_name=toolkit_name)[1]
 
 
 def approval_binds_tool(call: ApprovalCall, tool: ToolExecution, runtime_paths: RuntimePaths) -> bool:
@@ -185,6 +218,7 @@ def approval_binds_tool(call: ApprovalCall, tool: ToolExecution, runtime_paths: 
         tool.tool_name,
         tool.tool_args,
         runtime_paths,
+        toolkit_name=call.toolkit_name,
         agent_name=call.invoking_agent,
         worker_options=tool.worker_approval_options,
     )
@@ -192,7 +226,7 @@ def approval_binds_tool(call: ApprovalCall, tool: ToolExecution, runtime_paths: 
 
 def worker_approval_digest(call: ApprovalCall) -> str | None:
     """Extract an exact worker approval's original placement binding before normalizing its arguments."""
-    if not call.approved or call.tool_name != "run_worker_command":
+    if not call.approved or not requires_exact_worker_approval(call.tool_name, call.toolkit_name):
         return None
     if call.arguments_digest is None:
         msg = "The approved worker placement could not be verified; retry the request."

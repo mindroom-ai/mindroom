@@ -317,7 +317,7 @@ class ApprovalManager:
         worker_options: Mapping[str, object] | None = None,
     ) -> ApprovalCardReservation | None:
         """Prepare the frozen card payload of one paused-reply call without creating delivery debt."""
-        explicit_confirmation = explicit_confirmation or requires_exact_worker_approval(tool_name)
+        explicit_confirmation = explicit_confirmation or requires_exact_worker_approval(tool_name, toolkit_name)
         return await self._prepare_approval_card(
             approval_id=approval_id,
             tool_call_id=tool_call_id,
@@ -385,7 +385,7 @@ class ApprovalManager:
         ``explicit_confirmation`` excludes the card from both timed grants and auto-approve window sweeps.
         ``response_event_id`` names the reply event whose tool call the card gates, as a paused reply's card does.
         """
-        explicit_confirmation = explicit_confirmation or requires_exact_worker_approval(tool_name)
+        explicit_confirmation = explicit_confirmation or requires_exact_worker_approval(tool_name, origin.toolkit_name)
         cards = self.cards
         if cards is None:
             return BackgroundApprovalDecision(status="denied", reason=RUNTIME_NOT_READY_REASON)
@@ -522,7 +522,14 @@ class ApprovalManager:
         delivery_id = f"scheduled-approval:{binding.task_id}"
         arguments = json.loads(binding.arguments_json)
         any_arguments_offered = any_arguments_offered and (
-            approval_card_arguments(binding.tool_name, arguments, self.runtime_paths, fresh_worker=True)[1] is None
+            approval_card_arguments(
+                binding.tool_name,
+                arguments,
+                self.runtime_paths,
+                toolkit_name=binding.toolkit_name,
+                fresh_worker=True,
+            )[1]
+            is None
         )
         reservation = await self._prepare_approval_card(
             approval_id=delivery_id,
@@ -652,6 +659,7 @@ class ApprovalManager:
             tool_name,
             raw_arguments,
             self.runtime_paths,
+            toolkit_name=toolkit_name,
             agent_name=agent_name,
             fresh_worker=fresh_worker,
             worker_options=worker_options,

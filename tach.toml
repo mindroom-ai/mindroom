@@ -1962,6 +1962,7 @@ visibility = [
 [[modules]]
 path = "mindroom.approval.placement"
 depends_on = [
+    "mindroom.tool_approval_grants",
     "mindroom.workers.named",
     "mindroom.workers.backends.kubernetes_config",
     "mindroom.config.worker_backend",
@@ -16916,6 +16917,7 @@ visibility = [
 [[modules]]
 path = "mindroom.tool_jobs.approvals"
 depends_on = [
+    "mindroom.tool_approval_grants",
     "mindroom.approval.placement",
     "mindroom.approval.manager",
     "mindroom.approval.response",

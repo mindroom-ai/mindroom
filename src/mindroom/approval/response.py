@@ -152,6 +152,7 @@ async def plan_approval_calls(
             tool.tool_name,
             tool.tool_args,
             runtime_paths,
+            toolkit_name=toolkit_name,
             agent_name=invoking_agent,
             worker_options=tool.worker_approval_options,
         )
@@ -180,7 +181,7 @@ async def plan_approval_calls(
                 thread_id=thread_id,
                 allow_auto_approve_window=(
                     tool.approval_type != EXPLICIT_CONFIRMATION_APPROVAL_TYPE
-                    and not requires_exact_worker_approval(tool.tool_name)
+                    and not requires_exact_worker_approval(tool.tool_name, toolkit_name)
                 ),
             )
             decision, reason = (
@@ -298,7 +299,10 @@ async def _publish_cards(
         )
         if card is None:
             raise RuntimeError(failure_reason)
-        if requires_exact_worker_approval(call.tool_name) and card.arguments_digest != call.arguments_digest:
+        if (
+            requires_exact_worker_approval(call.tool_name, call.toolkit_name)
+            and card.arguments_digest != call.arguments_digest
+        ):
             msg = "The named worker placement changed before its approval card was ready; retry the request."
             raise RuntimeError(msg)
         cards.append(card)

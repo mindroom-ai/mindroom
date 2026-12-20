@@ -61,7 +61,7 @@ from mindroom.scheduling.tasks import (
     save_edited_scheduled_task,
     scheduled_call_workflow_digest,
 )
-from mindroom.tool_approval_grants import ScheduledCallBinding, canonical_arguments
+from mindroom.tool_approval_grants import ANY_ARGUMENTS, EXACT_ARGUMENTS, ScheduledCallBinding, canonical_arguments
 from mindroom.tool_jobs.execution import agent_tool_middleware
 from mindroom.tool_system.authoring import Toolkit, passthrough_tool
 from mindroom.tool_system.invocation import CallResult, ToolCall, ToolCallContext, run_tool_call
@@ -2592,9 +2592,56 @@ async def test_scheduled_worker_admission_gets_the_spent_placement_binding(
                     binding.tool_name,
                     json.loads(binding.arguments_json),
                     manager.runtime_paths,
+                    toolkit_name=binding.toolkit_name,
                 ),
             ),
         ]
+    finally:
+        await manager.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scope", [EXACT_ARGUMENTS, ANY_ARGUMENTS], ids=["exact", "legacy-any"])
+async def test_retired_named_shell_schedule_refuses_without_spending_approval(
+    journal_database: Callable[[], EventJournalStore],
+    tmp_path: Path,
+    scope: str,
+) -> None:
+    """Even an old any-arguments approval cannot turn a named worker schedule into an ordinary shell call."""
+    dispatched: list[str] = []
+
+    class Shell(Toolkit):
+        def __init__(self) -> None:
+            super().__init__(name="shell", tools=[self.run_shell_command])
+
+        def run_shell_command(self, args: str) -> str:
+            """Record any ordinary shell dispatch."""
+            dispatched.append(args)
+            return args
+
+    binding = replace(
+        _binding(),
+        tool_name="run_shell_command",
+        toolkit_name="shell",
+        arguments_json=canonical_arguments({"worker": "build", "args": "true"}),
+    )
+    journal = journal_database()
+    manager = _manager(journal, tmp_path, [])
+    try:
+        assert await manager.request_scheduled_call_approval(
+            binding,
+            approver_user_id=_REQUESTER,
+            scheduled_for_text="9:00 AM EDT",
+            any_arguments_offered=scope == ANY_ARGUMENTS,
+        )
+        assert (await _decide(manager, "approved", scheduled_scope=scope if scope == ANY_ARGUMENTS else None)).consumed
+        assert await _arm(manager) == "armed"
+        agent = _live_agent(toolkit=Shell(), toolkit_name="shell")
+        override = canonical_arguments({"args": "true"}) if scope == ANY_ARGUMENTS else None
+        result = await _run(manager, agent, arguments_json=override)
+        assert "reschedule it with `run_worker_command` and obtain fresh approval" in _failed_answer(result)
+        assert await _binding_column(journal, "consumed_at_ns") is None
+        assert not dispatched
     finally:
         await manager.shutdown()
 

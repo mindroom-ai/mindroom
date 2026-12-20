@@ -482,7 +482,13 @@ async def evaluate_tool_approval(
         config.tool_approval.timeout_days * 86400 if default_timeout_seconds is None else default_timeout_seconds
     )
     if not arguments_projected:
-        arguments = approval_arguments(tool_name, arguments, runtime_paths, agent_name=agent_name)
+        arguments = approval_arguments(
+            tool_name,
+            arguments,
+            runtime_paths,
+            toolkit_name=toolkit_name,
+            agent_name=agent_name,
+        )
     requires_approval, timeout_seconds = await _evaluate_rules(
         config,
         runtime_paths,
@@ -689,7 +695,8 @@ def scheduled_call_offers_any_arguments(
     if not config.tool_approval.scheduled_any_arguments or approver_id != requester_id or authored_confirmation:
         return False
     if runtime_paths is not None and (
-        approval_card_arguments(tool_name, arguments, runtime_paths, fresh_worker=True)[1] is not None
+        approval_card_arguments(tool_name, arguments, runtime_paths, toolkit_name=toolkit_name, fresh_worker=True)[1]
+        is not None
     ):
         return False
     operation = grant_operation(
