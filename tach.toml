@@ -1956,7 +1956,11 @@ visibility = [
 path = "mindroom.approval.placement"
 depends_on = [
     "mindroom.workers.named",
-    "mindroom.workers.backends.kubernetes_config","mindroom.config.worker_backend", "mindroom.event_journal", "mindroom.workers.backend_kinds"]
+    "mindroom.workers.backends.kubernetes_config",
+    "mindroom.config.worker_backend",
+    "mindroom.event_journal",
+    "mindroom.workers.backend_kinds",
+]
 
 [[modules]]
 path = "mindroom.approval.response"
@@ -11374,6 +11378,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.tool_system.sandbox_proxy"
 depends_on = [
+    "mindroom.approval.placement",
     "mindroom.workers.command_files",
     "mindroom.ai_policy",
     "mindroom.egress_broker.env",

@@ -157,15 +157,19 @@ def _persisted_lock(db: WorkflowRunStore, run_id: str, name: str) -> WorkflowRun
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("shell_allowlisted", [False, True])
 async def test_named_shell_scratch_approval_survives_same_mode_retry(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    shell_allowlisted: bool,
 ) -> None:
     """The saved sandbox and the broker's approval arguments agree even when the run worker is already locked."""
     with (
         workflow_stack(tmp_path) as stack,
         _k8s_shell_harness(stack, monkeypatch, scratch=True) as (backend, requests, _),
     ):
+        if shell_allowlisted:
+            stack.context.config.agents["watcher"].tools = [{"shell": {"include_tools": ["run_shell_command"]}}]
         stack.context.config.tool_approval = ToolApprovalConfig.model_validate(
             {
                 "default": "auto_approve",
@@ -176,7 +180,13 @@ async def test_named_shell_scratch_approval_survives_same_mode_retry(
         gate = stack.resolver.hold_approvals = asyncio.Event()
         try:
             await stack.submit("@0", "tool", tool_args(None, "run_shell_command", args="check", worker="box"))
-            await stack.until(lambda: len(stack.resolver.asks) == 1)
+
+            def failed_before_approval() -> bool:
+                node = stack.store.get_node(stack.run_id, "@0")
+                return node is not None and node.state == WorkflowNodeState.FAILED
+
+            await stack.until(lambda: len(stack.resolver.asks) == 1 or failed_before_approval())
+            assert stack.resolver.asks, stack.store.get_node(stack.run_id, "@0")
             locked = _persisted_lock(stack.store, stack.run_id, "box")
             assert locked is not None
             run = stack.store.get_run(stack.run_id)

@@ -10,6 +10,7 @@ from contextvars import copy_context
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -17,14 +18,18 @@ from urllib3.exceptions import ReadTimeoutError
 
 from mindroom import agents
 from mindroom.agent_cli.minimal_agent import minimal_turn
+from mindroom.approval import manager as approval_manager
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
+from mindroom.config.approval import ToolApprovalConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.config.worker_backend import WorkerBackendError
 from mindroom.constants import resolve_primary_runtime_paths
 from mindroom.credentials.manager import get_runtime_credentials_manager, save_scoped_credentials
 from mindroom.custom_tools.terminal import TerminalTools
+from mindroom.event_journal.approval_calls import tool_job_run_id
+from mindroom.event_journal.approval_cards import ApprovalDecisionMetadata
 from mindroom.llm.messages import system_text
 from mindroom.llm.provider import Capabilities
 from mindroom.message_target import MessageTarget
@@ -32,12 +37,13 @@ from mindroom.response_turn import AttemptResolved, CompletedAttempt
 from mindroom.terminal.resolution import agent_terminals
 from mindroom.tool_jobs.instances import background_runtime_scope
 from mindroom.tool_jobs.resources import ExecutionResourceReference, current_execution_resources, execution_resources
+from mindroom.tool_jobs.runtime import call_job_id
 from mindroom.tool_system import sandbox_proxy as sandbox_proxy_module
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import tool_runtime_context
-from mindroom.tool_system.tool_function import ToolOutcome
+from mindroom.tool_system.tool_function import ToolGate, ToolOutcome
 from mindroom.tool_system.toolkits import adapt_toolkit, toolkit_function
 from mindroom.tool_system.worker_proxy_client import execute_worker_proxy_request
 from mindroom.tool_system.worker_routing import (
@@ -61,10 +67,13 @@ from mindroom.workers.named import (
 )
 from mindroom.workers.placements import DedicatedWorkerPlacement, dedicated_worker_placement
 from mindroom.workers.runtime import idle_worker_cleanup_owner
+from tests.approval_card_helpers import card_content, resolve_card_event, wait_for_pending_card
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import persist_entity_accounts
+from tests.journal_membership_helpers import admit_room_membership
 from tests.runtime_fixture_helpers import make_conversation_reader_mock, make_relation_lookup
+from tests.support.approvals import approval_manager_for_test
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.test_kubernetes_worker_backend import _FakeAppsApi, _named_backend, _wire_fake_apis
 from tests.test_response_turn import _collect_turn, _ctx
@@ -74,13 +83,14 @@ from tests.test_sandbox_proxy import (
     _runner_routes_responder,
     _static_worker_manager_lease,
 )
-from tests.tool_job_helpers import job_actor, run_job_turn, tool_job_runtime, toolkit_job_tools
+from tests.tool_job_helpers import call_job_tool, job_actor, run_job_turn, tool_job_runtime, toolkit_job_tools
 from tests.turn_model_helpers import turn_model
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Callable, Iterator
 
     from mindroom.constants import RuntimePaths
+    from mindroom.event_journal.models import MatrixDelivery
     from mindroom.tool_system.authoring import Toolkit
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
@@ -1051,6 +1061,97 @@ def _route_through(
         _recording_client_class(captured_calls=posts, responder=responder),
     )
     return posts
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("competing", ["same", "sandbox", "image"])
+async def test_worker_job_approval_cannot_inherit_a_different_placement(
+    runtime_paths: RuntimePaths,
+    backend: _FakeBackend,
+    monkeypatch: pytest.MonkeyPatch,
+    competing: str,
+) -> None:
+    """A job's pending approval cannot adopt a sibling's newly locked placement."""
+    if competing == "image":
+        runtime_paths = replace(
+            runtime_paths,
+            process_env={
+                **runtime_paths.process_env,
+                "MINDROOM_KUBERNETES_WORKER_ENVIRONMENTS_JSON": json.dumps(
+                    {
+                        "tools": {"image": "runner/tools@sha256:" + "a" * 64, "description": "Extra tools"},
+                    },
+                ),
+            },
+        )
+    shell, _ = _worker_shell(runtime_paths)
+    worker = toolkit_job_tools(shell, authored_name="shell")["run_worker_command"]
+    actor = job_actor(replace(worker, function=replace(worker.function, gate=ToolGate.JOB)), name="code")
+    posts = _route_through(monkeypatch, backend)
+    config = _CONFIG.model_copy(update={"tool_approval": ToolApprovalConfig(default="require_approval")})
+    context = _tool_context(runtime_paths, config=config)
+    owner = context.execution_identity
+    assert owner.room_id is not None
+    assert owner.requester_id is not None
+    runtime = await tool_job_runtime(runtime_paths.storage_root)
+    cards = runtime.journal.principal("router@shared")
+    await admit_room_membership(cards, owner.room_id, "join")
+
+    async def send(delivery: MatrixDelivery) -> str:
+        return "$" + delivery.delivery_id + ("-edit" if delivery.edits_event_id is not None else "")
+
+    manager = approval_manager_for_test(
+        runtime_paths,
+        cards=cards,
+        prepare_approval_event=AsyncMock(side_effect=lambda _room, _thread, content, _sender: content),
+        send_approval_delivery=send,
+        responder_principal_id=lambda _name: cards.principal_id,
+    )
+    monkeypatch.setattr(approval_manager, "get_approval_store", lambda: manager)
+    try:
+        with tool_runtime_context(context), background_runtime_scope(runtime_paths, runtime):
+            async with execution_resources(response=True), asyncio.TaskGroup() as tasks:
+                job_id = call_job_id(owner, "run", "call")
+                command: dict[str, object] = {"worker": "box", "args": "true"}
+                if competing == "image":
+                    command["sandbox"] = True
+                result = tasks.create_task(call_job_tool(actor, "run_worker_command", command))
+                card_event_id = "$script-approval:" + tool_job_run_id(job_id) + ":call"
+                card = await wait_for_pending_card(cards.approvals, room_id=owner.room_id, card_event_id=card_event_id)
+                content = await card_content(cards, card)
+                assert content["arguments"] == command
+                assert card.explicit_confirmation
+                assert not card.offers_timed_approval
+                assert not posts
+                # A sibling reaches admission while the first command is still waiting for its decision.
+                await worker.function.entrypoint(
+                    worker="box",
+                    args="printf sibling",
+                    sandbox=competing != "same",
+                    **({"environment": "tools"} if competing == "image" else {}),
+                )
+                assert len(posts) == 1
+                approved = await resolve_card_event(
+                    cards.approvals,
+                    room_id=owner.room_id,
+                    card_event_id=card_event_id,
+                    requested_status="approved",
+                    reason=None,
+                    metadata=ApprovalDecisionMetadata(resolved_by=owner.requester_id, resolved_at="now"),
+                )
+                assert approved.recorded_status == "approved"
+            outcome = result.result()
+        if competing != "same":
+            assert outcome.is_error
+            assert "placement changed" in str(outcome.content)
+            assert len(backend.specs) == 1
+            assert len(posts) == 1
+        else:
+            assert not outcome.is_error
+            assert len(posts) == 2
+    finally:
+        await manager.shutdown()
+        await runtime.shutdown()
 
 
 @pytest.mark.asyncio

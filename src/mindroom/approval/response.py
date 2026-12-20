@@ -18,7 +18,7 @@ from mindroom.approval.tool_approval import (
 from mindroom.delegation.state import member_slot_id, pending_call_slot
 from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision
 from mindroom.message_target import MessageTarget
-from mindroom.tool_approval_grants import grant_operation
+from mindroom.tool_approval_grants import grant_operation, requires_exact_worker_approval
 from mindroom.tool_system.events import tool_markers_match_trace
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.tool_function import (
@@ -170,7 +170,10 @@ async def plan_approval_calls(
                 approver_id=approver_id,
                 room_id=room_id,
                 thread_id=thread_id,
-                allow_auto_approve_window=tool.approval_type != EXPLICIT_CONFIRMATION_APPROVAL_TYPE,
+                allow_auto_approve_window=(
+                    tool.approval_type != EXPLICIT_CONFIRMATION_APPROVAL_TYPE
+                    and not requires_exact_worker_approval(tool.tool_name)
+                ),
             )
             decision, reason = (
                 (None, None)

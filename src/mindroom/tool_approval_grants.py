@@ -42,6 +42,7 @@ __all__ = [
     "canonical_arguments",
     "grant_operation",
     "is_current_grant_operation",
+    "requires_exact_worker_approval",
     "valid_auto_approve_seconds",
 ]
 
@@ -95,14 +96,21 @@ class ApprovalOperation:
         }
 
 
+def requires_exact_worker_approval(tool_name: str) -> bool:
+    """A required worker command approval covers one call and its effective placement."""
+    return tool_name == "run_worker_command"
+
+
 def is_current_grant_operation(tool_name: str, operation: str) -> bool:
     """Reject persisted scopes for operations that can no longer receive the consent they offered."""
     # LEGACY_COMPAT: Pre-roster Desktop and Browser scopes did not bind a target.
     # Legacy format: action keys without a routing scope, last written by v2026.12.387 before multi-computer Desktop.
     # Handling: Reject Desktop scopes and Browser scopes without the host marker; exact-call approval is unaffected.
     # Coverage: tests/test_tool_approval_grants.py::test_pre_upgrade_desktop_offers_and_grants_are_stale_after_restart.
-    return tool_name not in _DESKTOP_GRANT_EXCLUSIONS and (
-        tool_name not in BROWSER_FUNCTION_NAMES or operation.partition(":")[2].startswith(_BROWSER_HOST_SCOPE)
+    return (
+        not requires_exact_worker_approval(tool_name)
+        and tool_name not in _DESKTOP_GRANT_EXCLUSIONS
+        and (tool_name not in BROWSER_FUNCTION_NAMES or operation.partition(":")[2].startswith(_BROWSER_HOST_SCOPE))
     )
 
 
@@ -306,7 +314,7 @@ def _browser_targets_computer(
 
 def _grant_excluded(tool_name: str, arguments: dict[str, object]) -> bool:
     # Pairings can change without changing an operation's config binding, even for an explicit computer selector.
-    if tool_name in _DESKTOP_GRANT_EXCLUSIONS:
+    if requires_exact_worker_approval(tool_name) or tool_name in _DESKTOP_GRANT_EXCLUSIONS:
         return True
     # Creating or replacing scheduled Python must never receive a timed grant, even without a registry.
     if tool_name == "triggers_write":

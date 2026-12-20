@@ -83,7 +83,7 @@ from mindroom.tool_system.toolkit_connections import (
     run_toolkit_lifecycle,
     toolkit_call_lifetime,
 )
-from mindroom.tool_system.toolkits import model_arguments, requires_connect
+from mindroom.tool_system.toolkits import model_arguments, requires_connect, toolkit_worker_stand_ins
 from mindroom.tool_system.worker_proxy_client import to_json_compatible
 from mindroom.tool_system.worker_routing import (
     ResolvedWorkerTarget,
@@ -816,7 +816,10 @@ class ScriptToolBroker:
                 execution_call.grant,
                 correlation_id,
                 placed_shell=bool(
-                    workflow_call and workflow_call.placed_shell and execution_call.grant == _SHELL_COMMAND,
+                    workflow
+                    and workflow_call
+                    and workflow_call.placed_shell
+                    and execution_call.grant == _SHELL_COMMAND,
                 ),
             )
             # The broker runs calls inline, and authored approval can happen before run_tool_call.
@@ -1076,7 +1079,6 @@ class ScriptToolBroker:
                 grant,
                 run_kind=run.run_kind,
                 rejected_toolkit_cleanup=self._close_rejected_toolkit,
-                placed_shell=placed_shell,
             )
         if resolved is None:
             raise _CurrentGrantRevokedError
@@ -1085,12 +1087,19 @@ class ScriptToolBroker:
             _validate_resolved_authority(run, context, worker_authority)
         except ValueError as exc:
             raise _AuthorityMismatchError(str(exc)) from exc
+        function = resolved.function
+        if placed_shell:
+            stand_ins = toolkit_worker_stand_ins(resolved.toolkit)
+            if stand_ins is None:
+                raise _CurrentGrantRevokedError
+            # Authorize the original shell function, but dispatch the workflow's validated placement plan.
+            function = replace(function, entrypoint=stand_ins.run_workflow_shell)
         return _PreparedExecution(
             context=context,
             correlation_id=correlation_id,
             source_config=source_config,
             toolkit=resolved.toolkit,
-            function=resolved.function,
+            function=function,
             approval_config=_background_approval_config(context, run),
         )
 

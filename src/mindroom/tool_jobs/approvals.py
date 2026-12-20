@@ -70,12 +70,12 @@ async def ask_job_approvals(
     runtime_paths: RuntimePaths,
     response_event_id: str | None,
     pre_execution: bool = False,
-) -> tuple[tuple[bool, str | None], ...]:
+) -> tuple[BackgroundApprovalDecision, ...]:
     """Ask the requester about each planned call through cards the job owns, and wait for every decision.
 
     ``response_event_id`` names the reply event whose tool calls these are, which each card then names.
     ``pre_execution`` marks an open wait for a standalone tool job that has not yet run its call.
-    Returns each call's decision and denial reason, in order. Any exit before then, a cancellation or a failure,
+    Returns each call's decision in order. Any exit before then, a cancellation or a failure,
     stops the card requests still open; the saves of the job's cancel request and end deny the cards already posted.
     """
     gated = any(call.decision is None for call in calls)
@@ -108,7 +108,7 @@ async def ask_job_approvals(
     # A relaunched workflow child may still be saved as waiting even if policy now decides every call.
     await runtime.set_awaiting_approval(job_id, awaiting=False, pre_execution_approval=False if pre_execution else None)
     job_checkpoint(approval=True)
-    return tuple((decision.status == "approved", decision.reason) for decision in decided)
+    return tuple(decided)
 
 
 @dataclass(frozen=True, slots=True)
@@ -118,6 +118,7 @@ class ToolJobApproval:
     approved: bool
     reason: str | None
     human_approved: bool = False
+    approved_worker_digest: str | None = None
 
 
 async def ask_tool_call_approval(
@@ -156,7 +157,7 @@ async def ask_tool_call_approval(
         room_id=owner.room_id,
         thread_id=owner.resolved_thread_id,
     )
-    [(approved, reason)] = await ask_job_approvals(
+    [decision] = await ask_job_approvals(
         runtime,
         job_id,
         plan.tools,
@@ -167,7 +168,18 @@ async def ask_tool_call_approval(
         response_event_id=response_event_id,
         pre_execution=True,
     )
-    return ToolJobApproval(approved, reason, human_approved=approved and plan.calls[0].human_approval_required is True)
+    approved = decision.status == "approved"
+    worker_digest = None
+    if approved and name == "run_worker_command" and plan.calls[0].decision is None:
+        worker_digest = decision.arguments_digest
+        if worker_digest is None:
+            return ToolJobApproval(False, "The approved worker placement could not be verified; retry the request.")
+    return ToolJobApproval(
+        approved,
+        decision.reason,
+        human_approved=approved and plan.calls[0].human_approval_required is True,
+        approved_worker_digest=worker_digest,
+    )
 
 
 async def ask_tool_call_review(

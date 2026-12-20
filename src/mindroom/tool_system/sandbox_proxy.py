@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any, cast
 import httpx
 
 from mindroom.ai_policy import narrowed_ai_policy
+from mindroom.approval.placement import require_worker_command_approval
 from mindroom.browser.call_limit import browser_request_budget_seconds
 from mindroom.config.worker_backend import (
     WorkerBackendError,
@@ -1274,8 +1275,6 @@ def _dispatch_proxy_sync(
     required_placement: WorkerPlacement | None,
 ) -> object:
     """Resolve placement after the executor queue, in the calling reply's context."""
-    named = None
-    files = None
     if stand_ins.tool_name == "shell":
         try:
             arguments = _bind_call(local, args, kwargs)
@@ -1296,20 +1295,41 @@ def _dispatch_proxy_sync(
             except ValueError:
                 msg = "Invalid transfer paths; use up to eight distinct non-hidden relative file paths per direction."
                 raise NamedWorkerError(msg) from None
-            files = selection if selection.inputs or selection.outputs else None
-            stand_ins, named = _resolve_named_shell_dispatch(stand_ins, arguments, isolated=files is not None)
-            function_name = "run_shell_command"
-            args = ()
-            kwargs = {
-                key: value
-                for key, value in (arguments | kwargs).items()
-                if key in {"args", "workdir", "tail", "kill_after", OUTPUT_PATH_ARGUMENT}
-            }
+            return _dispatch_named_shell_sync(
+                stand_ins,
+                arguments | kwargs,
+                cancellation,
+                required_placement=required_placement,
+                files=selection if selection.inputs or selection.outputs else None,
+            )
     return _call_proxy_sync(
         stand_ins=stand_ins,
         function_name=function_name,
         args=args,
         kwargs=kwargs,
+        cancellation=cancellation,
+        required_placement=required_placement,
+    )
+
+
+_SHELL_EXECUTION_ARGUMENTS = frozenset({"args", "workdir", "tail", "kill_after", OUTPUT_PATH_ARGUMENT})
+_WORKFLOW_PLACEMENT_ARGUMENTS = frozenset({"worker", "resource_profile", "sandbox", "mount_dir", "mount_read_only"})
+
+
+def _dispatch_named_shell_sync(
+    stand_ins: WorkerStandIns,
+    arguments: dict[str, object],
+    cancellation: WorkerCallCancellation,
+    *,
+    required_placement: WorkerPlacement | None = None,
+    files: WorkerFileSelection | None = None,
+) -> object:
+    stand_ins, named = _resolve_named_shell_dispatch(stand_ins, arguments, isolated=files is not None)
+    return _call_proxy_sync(
+        stand_ins=stand_ins,
+        function_name="run_shell_command",
+        args=(),
+        kwargs={key: value for key, value in arguments.items() if key in _SHELL_EXECUTION_ARGUMENTS},
         cancellation=cancellation,
         named=named,
         required_placement=required_placement,
@@ -1405,6 +1425,16 @@ def _resolve_named_shell_dispatch(
             ),
         )
     assert named is not None
+    if (call := current_tool_call()) is not None and (digest := call.context.approved_worker_digest) is not None:
+        named = replace(
+            named,
+            check_approved_placement=functools.partial(
+                require_worker_command_approval,
+                digest,
+                call.arguments,
+                runtime_paths,
+            ),
+        )
     return stand_ins, named
 
 
@@ -1488,6 +1518,30 @@ class WorkerStandIns:
             report_tool_metadata(not_started=True)
             msg = "Sandboxed subagent cannot execute tool calls on the primary."
             raise RuntimeError(msg)
+
+    async def run_workflow_shell(self, **arguments: object) -> object:
+        """Lower a workflow shell plan after the broker checks its live and persisted shell grant."""
+        if (
+            self.tool_name != "shell"
+            or "args" not in arguments
+            or arguments.keys() - _WORKFLOW_PLACEMENT_ARGUMENTS - _SHELL_EXECUTION_ARGUMENTS
+        ):
+            report_tool_metadata(not_started=True)
+            msg = "Invalid shell arguments for workflow placement."
+            raise NamedWorkerError(msg)
+        cancellation = WorkerCallCancellation()
+        try:
+            return await _run_in_worker_proxy_executor(
+                functools.partial(_dispatch_named_shell_sync, self, arguments, cancellation),
+            )
+        except NamedWorkerError:
+            report_tool_metadata(not_started=True)
+            note_call_refusal()
+            raise
+        except asyncio.CancelledError:
+            if cancellation.cancel():
+                note_call_cancelled_never_ran()
+            raise
 
     def __call__(self, function_name: str, local: Callable[..., object]) -> Callable[..., object]:
         """Return ``local``'s stand-in sending each call to the worker, except one its toolkit keeps here.

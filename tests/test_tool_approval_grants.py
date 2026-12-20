@@ -45,7 +45,13 @@ from mindroom.message_target import MessageTarget
 from mindroom.reply_lifecycle import ApprovalFailureKind
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.response_sources import ResponseSources
-from mindroom.tool_approval_grants import AUTO_APPROVE_OPTIONS, ApprovalOperation, approval_binding, grant_operation
+from mindroom.tool_approval_grants import (
+    AUTO_APPROVE_OPTIONS,
+    ApprovalOperation,
+    approval_binding,
+    grant_operation,
+    is_current_grant_operation,
+)
 from mindroom.tool_system.registry import builtin_tool_registry
 from tests.approval_card_helpers import (
     card_content,
@@ -73,6 +79,15 @@ if TYPE_CHECKING:
 
 
 _BROWSER_GRANT_REQUESTER = "@alice:example.org"
+
+
+@pytest.mark.parametrize("sandbox", [False, True])
+def test_worker_commands_never_have_a_timed_grant_scope(sandbox: bool) -> None:
+    """The exact command's approval cannot preapprove later images or workspace access."""
+    config = Config()
+    name = "run_worker_command"
+    assert grant_operation(config, name, {"worker": "box", "args": "true", "sandbox": sandbox}) is None
+    assert not is_current_grant_operation(name, ApprovalOperation(approval_binding(config), name).key)
 
 
 @pytest.mark.asyncio

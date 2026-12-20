@@ -990,7 +990,14 @@ async def _run_operation(
         if not decision.approved:
             return BackgroundOutcome("denied", denial_note_for(decision.reason))
         if decision.human_approved:
-            call = replace(call, context=replace(call.context, human_approved=True))
+            call = replace(
+                call,
+                context=replace(
+                    call.context,
+                    human_approved=True,
+                    approved_worker_digest=decision.approved_worker_digest,
+                ),
+            )
     with authorized_tool_call(owner, call):
         job_checkpoint()
         check_current_execution_authority()

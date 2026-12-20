@@ -16,7 +16,7 @@ from weakref import WeakValueDictionary
 from yaml import YAMLError
 
 from mindroom.approval.events import card_approvable
-from mindroom.approval.placement import approval_arguments, scratch_approval_digest
+from mindroom.approval.placement import approval_card_arguments, scratch_approval_digest
 from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.contacts.parties import party_name, resolve_target
@@ -49,6 +49,7 @@ from mindroom.tool_approval_grants import (
     ApprovalOperation,
     ScheduledCallBinding,
     approval_timestamp,
+    requires_exact_worker_approval,
     valid_auto_approve_seconds,
 )
 from mindroom.tool_system.tool_calls import sanitize_failure_text, sanitize_failure_value
@@ -315,6 +316,7 @@ class ApprovalManager:
         toolkit_name: str | None = None,
     ) -> ApprovalCardReservation | None:
         """Prepare the frozen card payload of one paused-reply call without creating delivery debt."""
+        explicit_confirmation = explicit_confirmation or requires_exact_worker_approval(tool_name)
         return await self._prepare_approval_card(
             approval_id=approval_id,
             tool_call_id=tool_call_id,
@@ -381,6 +383,7 @@ class ApprovalManager:
         ``explicit_confirmation`` excludes the card from both timed grants and auto-approve window sweeps.
         ``response_event_id`` names the reply event whose tool call the card gates, as a paused reply's card does.
         """
+        explicit_confirmation = explicit_confirmation or requires_exact_worker_approval(tool_name)
         cards = self.cards
         if cards is None:
             return BackgroundApprovalDecision(status="denied", reason=RUNTIME_NOT_READY_REASON)
@@ -631,7 +634,7 @@ class ApprovalManager:
         grant_operation: ApprovalOperation | None = None,
     ) -> ApprovalCardReservation | None:
         """Prepare one shared pending-card payload for a typed exact-call target."""
-        arguments = approval_arguments(tool_name, raw_arguments, self.runtime_paths)
+        arguments, arguments_digest = approval_card_arguments(tool_name, raw_arguments, self.runtime_paths)
         event_arguments = await asyncio.to_thread(_build_event_arguments, arguments)
         content = self._pending_event_content(
             approval_id=approval_id,
@@ -682,7 +685,7 @@ class ApprovalManager:
             approvable=card_approvable(prepared),
             grant_operation=grant_operation,
             sender_principal_id=sender_principal_id,
-            arguments_digest=scratch_approval_digest(tool_name, raw_arguments, self.runtime_paths),
+            arguments_digest=arguments_digest,
         )
 
     async def settle_background_approval(

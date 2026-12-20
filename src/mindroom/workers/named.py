@@ -61,7 +61,7 @@ from mindroom.workers.sandbox_mounts import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Mapping
+    from collections.abc import Callable, Iterator, Mapping
     from pathlib import Path
 
     from mindroom.config.main import Config
@@ -258,6 +258,9 @@ class _NamedWorkerFleet:
             and (runtime_class := configured_sandbox_mount_blocking_runtime_class(call.runtime_paths)) is not None
         ):
             raise NamedWorkerError(sandbox_mount_dir_runtime_class_refusal(runtime_class))
+        if call.check_approved_placement is not None:
+            environment = call.environment if worker is None else worker.environment
+            call.check_approved_placement(environment.image if environment is not None else None, effective_sandbox)
         if worker is None:
             worker = self.workers[worker_key] = _NamedWorker(
                 effective_profile,
@@ -307,6 +310,7 @@ class NamedWorkerCall:
     sandbox: WorkerSandboxConfig | None = None
     sandbox_specified: bool = False
     environment: WorkerEnvironment | None = None
+    check_approved_placement: Callable[[str | None, WorkerSandboxConfig | None], None] | None = None
 
     @property
     def auxiliary_scratch(self) -> bool:
