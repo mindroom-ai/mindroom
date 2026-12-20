@@ -2959,8 +2959,8 @@ async def test_hybrid_worker_commands_do_not_mint_primary_egress(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["command", "revoked", "service"])
-async def test_managed_search_authorizes_eager_shell_worker_discovery(
+@pytest.mark.parametrize("mode", ["command", "revoked", "revoked-after-start", "service"])
+async def test_managed_search_authorizes_eager_shell_worker_discovery(  # noqa: PLR0915 - one turn covers search, admission, and dispatch
     runtime_paths: RuntimePaths,
     backend: _FakeBackend,
     monkeypatch: pytest.MonkeyPatch,
@@ -2971,22 +2971,19 @@ async def test_managed_search_authorizes_eager_shell_worker_discovery(
         agents={"code": AgentConfig(display_name="Code", tools=["shell"], worker_scope="user_agent", named_workers=1)},
     )
     persist_entity_accounts(config, runtime_paths)
-    live = (
-        config.model_copy(
-            update={
-                "agents": {
-                    "code": AgentConfig(
-                        display_name="Code",
-                        tools=[{"shell": {"exclude_tools": ["run_worker_command"]}}],
-                        worker_scope="user_agent",
-                        named_workers=1,
-                    ),
-                },
-            },
-        )
-        if mode == "revoked"
-        else config
-    )
+    filtered = config.model_copy(deep=True)
+    filtered.agents["code"].tools = [{"shell": {"exclude_tools": ["run_worker_command"]}}]
+    live = filtered if mode == "revoked" else config
+    if mode == "revoked-after-start":
+        ensure = backend.ensure_worker
+
+        def provision_then_revoke(spec: WorkerSpec, **kwargs: Any) -> WorkerHandle:  # noqa: ANN401 - backend seam
+            nonlocal live
+            handle = ensure(spec, **kwargs)
+            live = filtered
+            return handle
+
+        monkeypatch.setattr(backend, "ensure_worker", provision_then_revoke)
     release = threading.Event()
 
     def respond(_url: str, _request: dict[str, object]) -> dict[str, object]:
@@ -3004,7 +3001,7 @@ async def test_managed_search_authorizes_eager_shell_worker_discovery(
     )
     runtime.authorize_execution = coordinator.publish_authorizer().authorize_execution
     arguments = {"worker": "box", "args": "true", **({"service": True} if mode == "service" else {})}
-    context = _tool_context(runtime_paths, config=config)
+    context = replace(_tool_context(runtime_paths, config=config), config_provider=lambda: live)
     model = ScriptedModel(
         [
             calls(tool_call("tool_search", "find", query="run_worker_command")),
@@ -3048,6 +3045,11 @@ async def test_managed_search_authorizes_eager_shell_worker_discovery(
             assert not posts
             return
         assert not discovered.is_error, discovered.result
+        if mode == "revoked-after-start":
+            assert invoked.is_error, invoked.result
+            assert len(backend.specs) == 1
+            assert not posts
+            return
         [definition] = json.loads(str(discovered.result))["matches"]
         assert definition["name"] == "run_worker_command"
         assert not invoked.is_error, invoked.result

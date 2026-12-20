@@ -1361,7 +1361,7 @@ def _dispatch_named_shell_sync(
 
 
 def _check_live_named_shell(stand_ins: WorkerStandIns, *, auxiliary_scratch: bool, require_grant: bool) -> None:
-    """Recheck the live route; file transfers and auxiliary scratch also require an exact live grant."""
+    """Recheck live routing and grants; transfers and auxiliary scratch cannot proceed without an exact grant."""
     if auxiliary_scratch:
         context, config = _live_auxiliary_shell_reply(stand_ins)
         agent_name = context.agent_name
@@ -1379,8 +1379,7 @@ def _check_live_named_shell(stand_ins: WorkerStandIns, *, auxiliary_scratch: boo
     )
     if refusal := named_shell_refusal(agent_name, config, paths, routed=routed):
         raise NamedWorkerError(refusal)
-    if auxiliary_scratch or require_grant:
-        _check_named_shell_authority()
+    _check_named_shell_authority(require_live=auxiliary_scratch or require_grant)
 
 
 def _live_auxiliary_shell_reply(stand_ins: WorkerStandIns) -> tuple[ToolRuntimeContext, Config]:
@@ -1400,13 +1399,13 @@ def _live_auxiliary_shell_reply(stand_ins: WorkerStandIns) -> tuple[ToolRuntimeC
     return context, config
 
 
-def _check_named_shell_authority() -> None:
+def _check_named_shell_authority(*, require_live: bool) -> None:
     # Deferred as the tool hook bridge is below: do not eagerly load the tool job runtime.
     from mindroom.tool_jobs.execution_authority import check_current_execution_authority  # noqa: PLC0415
 
     call = current_tool_call()
     reauthorize = call.context.reauthorize if call is not None else None
-    check_current_execution_authority(require_live=reauthorize is None)
+    check_current_execution_authority(require_live=require_live and reauthorize is None)
     if reauthorize is not None:
         reauthorize()
 
@@ -1455,7 +1454,7 @@ def _resolve_named_shell_dispatch(
 
     if auxiliary_scratch:
         assert context is not None
-        _check_named_shell_authority()
+        _check_named_shell_authority(require_live=True)
         # Use only this reply's live requester and agent for the scratch key, never changing toolkit placement.
         stand_ins = replace(
             stand_ins,
