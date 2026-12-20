@@ -68,7 +68,7 @@ from mindroom.tool_system.runtime_context import tool_runtime_context
 from tests.authorization_helpers import (
     make_test_tool_runtime_context,
 )
-from tests.fakes.scripted_model import ScriptedModel
+from tests.fakes.scripted_model import Await, ScriptedModel
 from tests.fakes.summary_model import summary_model, summary_turn
 from tests.fakes.token_counter import quarter_tokens
 from tests.history_helpers import (
@@ -1323,6 +1323,7 @@ async def test_compact_scope_history_emits_before_hook_for_each_persisted_chunk(
 )
 async def test_compaction_reports_the_committed_prefix_when_a_later_summary_fails(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
     *,
     observer_cancelled: bool,
     expires_in_backoff: bool,
@@ -1347,8 +1348,16 @@ async def test_compaction_reports_the_committed_prefix_when_a_later_summary_fail
         history_settings=history_settings,
         active_model_name="default",
     ).execution_plan
+    elapsed = 0.0
+
+    async def advance_time(seconds: float) -> None:
+        nonlocal elapsed
+        elapsed += seconds
+
     primary = summary_model(
-        "First chunk summary",
+        [Await(lambda: advance_time(1.5)), summary_turn("First chunk summary")]
+        if expires_in_backoff
+        else "First chunk summary",
         RateLimited("Retry later", provider="fake") if expires_in_backoff else "Oversized summary " * 100,
         "Unexpected retry",
         default=None,
@@ -1357,7 +1366,9 @@ async def test_compaction_reports_the_committed_prefix_when_a_later_summary_fail
     # Each input fits one run and is already below the floor for shrink retries.
     summarizer = _summarizer(primary, 1_200, fallback=SummaryModel(fallback, "backup", 1_200))
     if expires_in_backoff:
-        summarizer = replace(summarizer, timeout_seconds=0.75)
+        summarizer = replace(summarizer, timeout_seconds=2.0)
+        monkeypatch.setattr("mindroom.history.summary_call.monotonic", lambda: elapsed)
+        monkeypatch.setattr("mindroom.history.summarizer.asyncio.sleep", advance_time)
     history_budget = 200
     observed: list[CompactionHookContext] = []
 
@@ -1419,6 +1430,8 @@ async def test_compaction_reports_the_committed_prefix_when_a_later_summary_fail
     assert isinstance(progress, CompactionLifecycleProgress)
     assert isinstance(failure, CompactionLifecycleFailure)
     if expires_in_backoff:
+        # The backoff spends only the 0.5 seconds left after the first chunk.
+        assert elapsed == 2.0
         assert failure.status == "timeout"
     else:
         assert failure.summary_model == "backup"

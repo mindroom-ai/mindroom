@@ -70,7 +70,7 @@ _SUMMARY = ScopeSummary(
 _SUMMARY_FOLLOWS = MessageMeta(compaction_summary_follows=True)
 
 
-@pytest.mark.parametrize("case", ["limited", "unlimited", "disabled", "unavailable"])
+@pytest.mark.parametrize("case", ["limited", "unlimited", "summary-only", "disabled", "unavailable"])
 def test_final_replay_reports_actual_visible_and_selected_messages(case: str) -> None:
     old, recent, hidden = [
         RunRecord(run_id=name, agent_id=_AGENT.scope_id, status=RunStatus.completed)
@@ -97,6 +97,9 @@ def test_final_replay_reports_actual_visible_and_selected_messages(case: str) ->
         plan = replace(plan, mode="limited", num_history_runs=1, num_history_messages=4)
         tool_cap = 0
         limits = {"num_history_runs": 1, "num_history_messages": 4, "max_tool_calls_from_history": 0}
+    elif case == "summary-only":
+        plan = replace(plan, num_history_runs=0)
+        limits = {"num_history_runs": 0}
     elif case == "disabled":
         plan = NO_STORED_HISTORY
         limits = dict.fromkeys(("num_history_runs", "num_history_messages", "max_tool_calls_from_history"), 0)
@@ -105,9 +108,9 @@ def test_final_replay_reports_actual_visible_and_selected_messages(case: str) ->
     with capture_logs() as logs:
         history, summary = replayed_history(None if case == "unavailable" else session, _AGENT, settings, plan)
 
-    expected = {"limited": 2, "unlimited": 5, "disabled": 0, "unavailable": 0}[case]
+    expected = {"limited": 2, "unlimited": 5, "summary-only": 0, "disabled": 0, "unavailable": 0}[case]
     assert len(history) == expected
-    assert summary == (_SUMMARY if case in {"limited", "unlimited"} else None)
+    assert summary == (_SUMMARY if case not in {"disabled", "unavailable"} else None)
     [event] = [entry for entry in logs if entry["event"] == "Persisted history replay materialized"]
     counts = {"selected_messages": expected}
     if case != "unavailable":
