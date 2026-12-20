@@ -515,46 +515,85 @@ async def test_fork_after_restart_keeps_only_verified_replay_history(stack: Work
 
 
 @pytest.mark.asyncio
-async def test_fork_refuses_unpinned_history_replayed_by_a_successful_retry(stack: WorkflowStack) -> None:
-    """A same-child retry can see a failed turn's tool result even though its new generation doesn't pin it."""
-    sentinel = "invented-earlier-tool-result"
+@pytest.mark.parametrize("retry", ["ordinary", "unchanged", "edited", "explicit"])
+async def test_failed_turn_retry_only_reuses_a_fork_child_for_the_same_work(stack: WorkflowStack, retry: str) -> None:
+    """Edited and explicit fork retries discard failed-turn history; normal continuation still reuses its child."""
 
     class EvidenceTools(Toolkit):
         name = "evidence"
 
         @tool(read_only=True)
-        def read_evidence(self) -> str:
+        def read_evidence(self, fact: str) -> str:
             """Read the evidence for this inquiry."""
-            return sentinel
+            return fact
 
     with registered_toolkit("evidence", EvidenceTools, function_names=("read_evidence",)):
         stack.context.config.agents[stack.context.agent_name].tools.append(ToolConfigEntry(name="evidence"))
-        read = tool_call("read_evidence", "earlier-read")
-        stack.child_script(answer("First answer"), calls(read), *(answer("not JSON") for _ in range(SCHEMA_TURNS)))
-        source = {"name": "root"}
-        first = ask("@0", 1, "Start investigating")
-        second = ask("@0", 2, "Is the finding confirmed?") | {"schema": {"type": "boolean"}}
-        await stack.result("@0", "session", source)
-        await stack.result("@1", "turn", first)
+        session = "@0" if retry == "ordinary" else "@2"
+        prefix = [("@0", "session", {"name": "root"})]
+        inherited = []
+        if session == "@2":
+            prefix += [("@1", "turn", ask("@0", 1, "Read the source")), ("@2", "session", fork("@0", 1, "branch"))]
+            inherited = [calls(tool_call("read_evidence", "source", fact="inherited fact")), answer("Parent answer")]
+        prefix.append(("@3", "turn", ask(session, 1, "Start investigating")))
+        stale = tool_call("read_evidence", "earlier-read", fact="stale fact")
+        stack.child_script(
+            *inherited,
+            answer("First answer"),
+            calls(stale),
+            *(answer("not JSON") for _ in range(SCHEMA_TURNS)),
+        )
+        second = ask(session, 2, "Is the old finding confirmed?") | {"schema": {"type": "boolean"}}
+        for key, kind, args in prefix:
+            await stack.result(key, kind, args)
         with pytest.raises(NodeFailed) as failure:
-            await stack.result("@2", "turn", second)
+            await stack.result("@4", "turn", second)
         assert failure.value.kind == "schema"
-        failed = _node(stack, "@2")
+        failed = _node(stack, "@4")
         assert not failed.links.get("made")
-        old = delegation_child(stack.node_job("@2"))
+        old = delegation_child(stack.node_job("@4"))
+        if retry == "unchanged":
+            storage = open_child_storage(
+                stack.context.config,
+                stack.context.runtime_paths,
+                child_execution_identity(old),
+            )
+            child_session = storage.load_session(old.session_id)
+            assert child_session is not None
+            original = next(msg.id for msg in child_session.runs[0].messages if msg.role == "tool")
+            assert update_pruned_tool_outputs(storage, session=child_session, add_ids=[original])
 
         await stack.end_attempt(ScriptRunState.FAILED)
-        await stack.resume(stack.run_id)
-        assert (await stack.submit("@0", "session", source)).cached
-        assert (await stack.submit("@1", "turn", first)).cached
-        model = stack.child_script(answer("true"))
-        assert await stack.result("@2", "turn", second) is True
-        assert _node(stack, "@2").generation > failed.generation
-        assert delegation_child(stack.node_job("@2")).session_id == old.session_id
-        assert any(msg.role == "tool" and msg.content == sentinel for msg in model.requests[0].messages)
+        await stack.resume(
+            stack.run_id,
+            **({"source": "def main(args): return 2"} if retry == "edited" else {}),
+            rerun=[f"n{failed.seq}"] if retry == "explicit" else [],
+        )
+        for key, kind, args in prefix:
+            assert (await stack.submit(key, kind, args)).cached
+        model = stack.child_script(answer("true"), answer("Nested answer"))
+        revised = second | {"message": "Is the new finding confirmed?"} if retry == "edited" else second
+        assert await stack.result("@4", "turn", revised) is True
+        assert _node(stack, "@4").generation > failed.generation
+        same_child = delegation_child(stack.node_job("@4")).session_id == old.session_id
+        tools = [m.content for m in model.requests[0].messages if m.role == "tool"]
+        if retry in {"ordinary", "unchanged"}:
+            assert same_child
+            assert "stale fact" in tools
+            with pytest.raises(WorkflowRunStoreError, match="exact session history is unavailable"):
+                await stack.result("@5", "session", fork(session, 2, "nested"))
+            return
 
-        with pytest.raises(WorkflowRunStoreError, match="exact session history is unavailable"):
-            await stack.result("@3", "session", fork("@0", 2, "branch"))
+        assert tools == ["inherited fact"]
+        assert not same_child
+        await stack.result("@5", "session", fork(session, 2, "nested"))
+        assert await stack.result("@6", "turn", ask("@5", 1, "Check our work")) == "Nested answer"
+        expected = ["Parent answer", "First answer"]
+        for request, assistants in zip(model.requests, (expected, [*expected, "true"]), strict=True):
+            assert [m.content for m in request.messages if m.role == "tool"] == ["inherited fact"]
+            assert [m.content for m in request.messages if m.role == "assistant" and m.content] == assistants
+            if retry == "edited":
+                assert not any("Is the old finding confirmed?" in msg for msg in _users(request))
 
 
 @pytest.mark.asyncio

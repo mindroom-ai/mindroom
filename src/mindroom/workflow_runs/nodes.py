@@ -1383,6 +1383,7 @@ async def _prepare_turn(
                 saved is not None
                 and saved.state in (WorkflowNodeState.FAILED, WorkflowNodeState.CANCELLED)
                 and not saved.links.get("made")
+                and (saved.digest == turn_ctx.digest or fork_cut(turn_ctx.session) is None)
             ):
                 allowed.add((saved.key, saved.generation))
             fits = not (
