@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 
 from mindroom.agent_loop.helper import complete_prompt_with_failed_usage
 from mindroom.ai_policy import entity_ai_policy_scope, is_model_allowed
+from mindroom.constants import MID_TURN_MODE_KEY
 from mindroom.dispatch_recovery_context import turn_dispatch_recovery_active
 from mindroom.dispatch_source import MESSAGE_SOURCE_KIND
 from mindroom.helper_usage import record_system_usage
@@ -19,6 +20,7 @@ from mindroom.hooks.types import EVENT_TURN_AUTHORED
 from mindroom.matrix.agent_authored import carries_agent_authored_marker
 from mindroom.matrix.client_visible_messages import latest_visible_sources
 from mindroom.matrix.visible_body import strip_matrix_rich_reply_fallback
+from mindroom.mid_turn import MidTurnMode
 from mindroom.providers.isolated import IsolatedHttpClient, isolated_model_logging
 from mindroom.providers.registry import build_isolated_model_provider, isolated_model_route
 from mindroom.reply_lifecycle import SpanKind
@@ -40,7 +42,9 @@ if TYPE_CHECKING:
     from mindroom.reply_turn.request import ResponseRequest
 
 _MAX_SOURCE_AGE_SECONDS = 900
-_TEXT_FIELDS = frozenset({"body", "msgtype", "format", "formatted_body", "m.mentions", "m.relates_to"})
+_TEXT_FIELDS = frozenset(
+    {"body", "msgtype", "format", "formatted_body", "m.mentions", "m.relates_to", MID_TURN_MODE_KEY},
+)
 
 __all__ = ["AuthoredAdmission", "offer_authored_turn"]
 
@@ -84,6 +88,7 @@ def _origin(request: ResponseRequest) -> tuple[str, str] | None:
 
 def _authored_text(source: ResolvedVisibleMessage, author: str) -> str | None:
     content = source.content
+    mode = content.get(MID_TURN_MODE_KEY, MidTurnMode.AUTO)
     if (
         source.sender != author
         or source.event_type != "m.room.message"
@@ -94,6 +99,8 @@ def _authored_text(source: ResolvedVisibleMessage, author: str) -> str | None:
         or not source.original_timestamp_known
         or carries_agent_authored_marker(content)
         or content.keys() - _TEXT_FIELDS
+        or not isinstance(mode, str)
+        or mode not in MidTurnMode
     ):
         return None
     relation = content.get("m.relates_to")

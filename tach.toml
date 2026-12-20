@@ -10371,6 +10371,7 @@ path = "mindroom.hooks.authored"
 depends_on = [
     "mindroom.agent_loop.helper",
     "mindroom.ai_policy",
+    "mindroom.constants",
     "mindroom.dispatch_recovery_context",
     "mindroom.dispatch_source",
     "mindroom.helper_usage",
@@ -10381,6 +10382,7 @@ depends_on = [
     "mindroom.matrix.agent_authored",
     "mindroom.matrix.client_visible_messages",
     "mindroom.matrix.visible_body",
+    "mindroom.mid_turn",
     "mindroom.providers.isolated",
     "mindroom.providers.registry",
     "mindroom.reply_lifecycle",
@@ -17546,6 +17548,7 @@ depends_on = [
 ]
 visibility = [
     "mindroom.ai_runtime",
+    "mindroom.hooks.authored",
     "mindroom.mid_turn_judgment",
     "mindroom.reply_turn.request",
     "mindroom.response_lifecycle",

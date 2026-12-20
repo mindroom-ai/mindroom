@@ -50,8 +50,13 @@ if TYPE_CHECKING:
     from mindroom.reply_turn.request import ResponseRequest
 
 
-def _human_request(bot: AgentBot, **extra_content: object) -> tuple[ResponseRequest, int]:
-    request = _plain_request(_target())
+def _human_request(
+    bot: AgentBot,
+    *,
+    thread_id: str | None = None,
+    **extra_content: object,
+) -> tuple[ResponseRequest, int]:
+    request = _plain_request(_target(thread_id=thread_id))
     envelope = request.response_envelope
     request = replace(
         request,
@@ -74,18 +79,40 @@ def _human_request(bot: AgentBot, **extra_content: object) -> tuple[ResponseRequ
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("handled", "routed"), [(True, False), (False, False), (True, True)])
+@pytest.mark.parametrize(
+    ("handled", "routed", "mode", "thread_id"),
+    [
+        pytest.param(True, False, None, None, id="fixed"),
+        pytest.param(False, False, None, None, id="generated"),
+        pytest.param(True, True, None, None, id="routed"),
+        pytest.param(True, False, "auto", None, id="chat-root"),
+        pytest.param(True, False, "queue", "$thread", id="chat-thread-queue"),
+        pytest.param(True, False, "steer", "$thread", id="chat-thread-steer"),
+    ],
+)
 async def test_authored_turn_binds_to_the_acknowledged_final_reply(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     handled: bool,
     routed: bool,
+    mode: str | None,
+    thread_id: str | None,
 ) -> None:
     """A fixed answer skips the normal model, while either answer exposes its real Matrix event."""
     bot = _bot(tmp_path)
     runner = unwrap_extracted_collaborator(bot._response_runner)
     unique_room_send_responses(bot.client)
-    request, timestamp = _human_request(bot)
+    content: dict[str, object] = {}
+    if mode is not None:
+        content = {"io.mindroom.mid_turn": mode, "m.mentions": {"user_ids": [bot.matrix_id.full_id]}}
+    if thread_id is not None:
+        content["m.relates_to"] = {
+            "rel_type": "m.thread",
+            "event_id": thread_id,
+            "is_falling_back": True,
+            "m.in_reply_to": {"event_id": thread_id},
+        }
+    request, timestamp = _human_request(bot, thread_id=thread_id, **content)
     if routed:
         steward_text = "The steward's distinct prompt"
         origin = replace(
@@ -147,6 +174,7 @@ async def test_authored_turn_binds_to_the_acknowledged_final_reply(
     assert seen.turn.author_id == "@user:localhost"
     assert seen.turn.server_timestamp_ms == timestamp
     assert seen.turn.revision == (0, "$event")
+    assert seen.turn.thread_id == thread_id
     assert seen.turn.text == "A standalone help question"
     assert seen.turn.model_name == "default"
     assert final.result.response_text == ("Public acknowledgement" if handled else "Normal answer")
@@ -158,7 +186,21 @@ async def test_authored_turn_binds_to_the_acknowledged_final_reply(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "case",
-    ["automated", "delegated", "edited", "forwarded", "goal", "mixed", "relayed", "recovery", "rerun", "team"],
+    [
+        "automated",
+        "delegated",
+        "edited",
+        "extra-field",
+        "forwarded",
+        "goal",
+        "mixed",
+        "non-string-mode",
+        "recovery",
+        "relayed",
+        "rerun",
+        "team",
+        "unknown-mode",
+    ],
 )
 async def test_unproven_turns_cannot_offer_a_fixed_reply(
     tmp_path: Path,
@@ -168,7 +210,13 @@ async def test_unproven_turns_cannot_offer_a_fixed_reply(
     """Never let the authored hook create effects from ordinary but ineligible sources."""
     bot = _bot(tmp_path)
     runner = unwrap_extracted_collaborator(bot._response_runner)
-    request, _ = _human_request(bot, **({"m.forwarded": "$elsewhere"} if case == "forwarded" else {}))
+    rejected_content: dict[str, dict[str, object]] = {
+        "forwarded": {"m.forwarded": "$elsewhere"},
+        "extra-field": {"io.mindroom.mid_turn": "auto", "io.example.unknown": True},
+        "unknown-mode": {"io.mindroom.mid_turn": "unknown"},
+        "non-string-mode": {"io.mindroom.mid_turn": {"mode": "auto"}},
+    }
+    request, _ = _human_request(bot, **rejected_content.get(case, {}))
     origin = request.response_envelope.origin
     match case:
         case "automated":
