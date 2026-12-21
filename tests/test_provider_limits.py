@@ -936,9 +936,12 @@ async def test_policy_checks_the_codex_endpoint_before_probing_limits(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("subscription", "plan"), [("Claude Max 20x", "Max 20x"), ("Claude Ultra", "Ultra")])
 async def test_claude_code_fake_cli_isolation_rejection_and_timeout(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    subscription: str,
+    plan: str,
 ) -> None:
     """Claude Code probe scrubs env via launcher.py, sends no prompt, rejects API-key auth, and reaps on timeout."""
     record_file = tmp_path / "cli-record.json"
@@ -956,7 +959,7 @@ for line in sys.stdin:
     req_id = msg["request_id"]
     subtype = msg["request"]["subtype"]
     if subtype == "initialize":
-        resp = {{"account": {{"apiProvider": "firstParty", "subscriptionType": "Claude Max 20x", "apiKeySource": "claude.ai"}}}}
+        resp = {{"account": {{"apiProvider": "firstParty", "subscriptionType": {subscription!r}, "apiKeySource": "claude.ai"}}}}
     elif subtype == "get_usage":
         resp = {{"rate_limits": {{
             "five_hour": {{"utilization": 38.0, "resets_at": "2026-11-23T22:24:00Z"}},
@@ -986,7 +989,7 @@ for line in sys.stdin:
     )
 
     acct = snapshot.accounts[0]
-    assert acct.plan == "Max 20x"
+    assert acct.plan == plan
     assert acct.stale is False
     assert [(w.id, w.used_percent) for w in acct.windows] == [
         ("five_hour", 38.0),

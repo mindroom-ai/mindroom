@@ -54,7 +54,7 @@ UnavailableReason = Literal["unsupported", "not_signed_in", "probe_failed"]
 _CLAUDE_PROBE_TIMEOUT_SECONDS = 10.0
 _OPENROUTER_KEY_URL = f"{OPENROUTER_BASE_URL_DEFAULT}/key"
 
-_CLAUDE_PLAN_RE = re.compile(r"Claude (Pro|Team|Enterprise|Max( \d+x)?)")
+_CLAUDE_PLAN_RE = re.compile(r"Claude (Pro|Team|Enterprise|(?:Max|Ultra)( \d+x)?)")
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
 _CLAUDE_ISOLATION_ENV = {
     "DISABLE_AUTOUPDATER": "1",
