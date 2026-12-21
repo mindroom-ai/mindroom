@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, MagicMock
 import nio
 
 from mindroom.ai_run_metadata import model_payload
-from mindroom.approval.tool_approval import shutdown_approval_runtime
+from mindroom.approval.card_actions import shutdown_approval_runtime
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, ModelPricing

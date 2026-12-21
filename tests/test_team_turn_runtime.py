@@ -27,10 +27,10 @@ from structlog.testing import capture_logs
 from mindroom import ai_runtime, loop_hooks, response_turn
 from mindroom.agent_loop.model_loop import LoopHooks
 from mindroom.agent_loop.tools import MAX_CONSECUTIVE_TOOL_FAILURES
+from mindroom.approval.card_actions import shutdown_approval_runtime
 from mindroom.approval.manager import get_approval_store
 from mindroom.approval.receipt import _build_approval_receipt
 from mindroom.approval.receipt_readers import approval_receipt_context
-from mindroom.approval.tool_approval import shutdown_approval_runtime
 from mindroom.coalescing.batch import CoalescingKey, RequesterCoalescingOwner, build_prepared_turn
 from mindroom.config.approval import ApprovalRuleConfig
 from mindroom.config.main import Config

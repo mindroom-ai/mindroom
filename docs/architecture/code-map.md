@@ -184,7 +184,9 @@ Matrix sync callback
 | `room_tree/note.py` | The turn-context note naming the rooms above, beside, and under a room of a room tree, with their room IDs, filtered by the requester's room access |
 | `file_access.py` | Agent `file_access` resolution, the shared path authorization its callers, such as plugin tools, read and write model-supplied paths through, and the size-checked reads of files that upload tools send |
 | `orchestration/config_warnings.py` | Startup and reload warnings for risky but allowed config choices (foreign homeserver authorities, unconfined primary-process tools next to worker code tools) |
-| `approval/tool_approval.py` | Tool-call approval rule evaluation and public approval API |
+| `approval/policy.py` | Ordered approval rule matching, preflight checks, and the effective policy for a tool |
+| `approval/tool_approval.py` | Tool approval API: resolves call placement, MCP evidence, aliases, exemptions, and scripts |
+| `approval/card_actions.py` | Matrix approval card responses, grant revocation, active card checks, and approval runtime shutdown |
 | `approval/execution.py` | Agent reconstruction and exact-call execution for persisted native approval continuations |
 | `approval/resume.py` | Resuming a persisted paused agent run on the agent loop with exact decisions: its history replay, native history, hooks, and the parent continuation the delegation driver injects |
 | `approval/receipt.py` | The trusted approval receipt: the text naming each decided call of one tool-approval continuation, and the request hook that adds it to a reader's messages before its first request |

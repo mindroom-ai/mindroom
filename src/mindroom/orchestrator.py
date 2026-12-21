@@ -31,11 +31,11 @@ from mindroom.agents import ensure_default_agent_workspaces
 from mindroom.api.api_socket_holder import borrow_listening_sockets
 from mindroom.api.app_state import EmbeddedRuntime, ensure_app_state
 from mindroom.api.startup_probes import serve_startup_probes
+from mindroom.approval.card_actions import shutdown_approval_runtime
 from mindroom.approval.hook_events import ApprovalHookEvents
 from mindroom.approval.manager import approval_card_store, initialize_approval_store
 from mindroom.approval.plugin_decisions import bind_tool_approval_decisions
 from mindroom.approval.recovery import ApprovalRecovery
-from mindroom.approval.tool_approval import shutdown_approval_runtime
 from mindroom.approval.transport import ApprovalMatrixTransport
 from mindroom.attachments.storage import wait_for_attachment_cleanup_tasks
 from mindroom.automations.builtins import resolve_automation_definition

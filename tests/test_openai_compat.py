@@ -65,7 +65,7 @@ from mindroom.api.openai_request_parsing import (
     openai_incompatible_agents,
 )
 from mindroom.api.openai_streaming_protocol import OpenAIJSONResponse, OpenAIStreamingResponse, error_response
-from mindroom.approval.tool_approval import shutdown_approval_runtime
+from mindroom.approval.card_actions import shutdown_approval_runtime
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.budgets.monitor import BudgetMonitor
 from mindroom.config.access import ResponderAccessConfig

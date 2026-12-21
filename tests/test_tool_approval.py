@@ -8,6 +8,7 @@ import contextvars
 import json
 import re
 from datetime import UTC, date, datetime, timedelta
+from functools import partial
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
@@ -20,6 +21,11 @@ from mindroom import redaction
 from mindroom.agents import _apply_tool_approval_capability, _generated_function_visible
 from mindroom.approval import manager as approval_manager
 from mindroom.approval import transport as approval_transport
+from mindroom.approval.card_actions import (
+    MatrixApprovalAction,
+    handle_matrix_approval_action,
+    shutdown_approval_runtime,
+)
 from mindroom.approval.events import card_approvable
 from mindroom.approval.manager import (
     ApprovalActionResult,
@@ -31,17 +37,14 @@ from mindroom.approval.manager import (
     get_approval_store,
     initialize_approval_store,
 )
+from mindroom.approval.policy import rules_may_ask
 from mindroom.approval.recovery import ApprovalRecovery
 from mindroom.approval.response import plan_approval_calls
 from mindroom.approval.tool_approval import (
-    MatrixApprovalAction,
     ToolApprovalScriptError,
-    _rules_may_ask,
     evaluate_tool_approval,
-    handle_matrix_approval_action,
     human_gate,
     resolve_tool_approval_approver,
-    shutdown_approval_runtime,
     tool_may_require_approval,
     toolkit_approval_alias,
 )
@@ -2339,6 +2342,26 @@ def test_get_approval_store_returns_initialized_store(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("error", [RuntimeError, asyncio.CancelledError])
+async def test_interrupted_shutdown_discards_approval_script_state(tmp_path: Path, error: type[BaseException]) -> None:
+    paths = test_runtime_paths(tmp_path)
+    manager = initialize_approval_store_for_test(paths)
+    (tmp_path / "review.py").write_text(
+        "from itertools import count\ncalls = count()\ndef check(*args):\n    return next(calls) == 0\n",
+    )
+    config = Config(tool_approval={"rules": [{"match": "write", "script": "review.py"}]})
+
+    async def asks() -> bool:
+        return (await evaluate_tool_approval(config, paths, "write", {}, "code", None))[0]
+
+    assert await asks()
+    assert not await asks()
+    with patch.object(manager, "shutdown", side_effect=error), pytest.raises(error):
+        await shutdown_approval_runtime()
+    assert await asks()
+
+
+@pytest.mark.asyncio
 async def test_cancelled_shutdown_releases_approval_store(tmp_path: Path) -> None:
     """Cancellation cannot release the manager until its active retry and deadline tasks stop."""
     recovery = ApprovalRecovery(deliver_unavailable_notice=AsyncMock())
@@ -2695,11 +2718,12 @@ async def test_static_approval_checks_scope_agents_arguments_timeouts_and_approv
         paths,
     )
 
-    assert _rules_may_ask(config, "matrix_message", agent_name="guarded") == (True, 2 * 86400)
-    assert _rules_may_ask(config, "matrix_message", agent_name="free") == (False, 7 * 86400)
-    assert _rules_may_ask(config, "matrix_message") == (True, 2 * 86400)
+    may_ask = partial(rules_may_ask, config.tool_approval, approved_egress_enabled=config.approved_egress_enabled)
+    assert may_ask("matrix_message", agent_name="guarded") == (True, 2 * 86400)
+    assert may_ask("matrix_message", agent_name="free") == (False, 7 * 86400)
+    assert may_ask("matrix_message") == (True, 2 * 86400)
     # Approved egress cannot be bypassed by a conditional auto_approve and takes min(default, rule timeout).
-    assert _rules_may_ask(config, "request_network_access", agent_name="free") == (True, 3 * 86400)
+    assert may_ask("request_network_access", agent_name="free") == (True, 3 * 86400)
     assert await evaluate_tool_approval(
         config,
         paths,

@@ -41,11 +41,11 @@ from mindroom.agent_cli.session import CliAuthenticationError, CliOperationOwner
 from mindroom.api import config_lifecycle as api_config_lifecycle
 from mindroom.api import main as api_main
 from mindroom.api.app_state import app_state as get_app_state
+from mindroom.approval.card_actions import shutdown_approval_runtime
 from mindroom.approval.manager import (
     _ApprovalStartupSweep,
     get_approval_store,
 )
-from mindroom.approval.tool_approval import shutdown_approval_runtime
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.bot import AgentBot
 from mindroom.config.access import ResponderAccessConfig
