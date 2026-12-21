@@ -857,6 +857,87 @@ describe("egress services on the personal page", () => {
     ]);
   });
 
+  it("disables a service across its scope and enables it from the refreshed listing", async () => {
+    const mine = { ...userService, configured: true, key_configured: true };
+    listing[0].services = [configService, mine];
+    listing[0].scope = "user";
+    listing[0].scope_agents = ["Personal Mind", "Research Mind"];
+    await renderPage();
+    fireEvent.click(await rowAction("Disable service for My API"));
+    const dialog = await screen.findByRole("dialog", {
+      name: "Disable My API?",
+    });
+    expect(dialog).toHaveTextContent("Personal Mind, Research Mind");
+    expect(dialog).toHaveTextContent("path limits");
+    expect(dialog).toHaveTextContent("Other services may still apply");
+    expect(dialog).toHaveTextContent("key and rules stay saved");
+    expect(writes()).toEqual([]);
+
+    listing[0].services = [configService];
+    listing[0].inactive_services = [{ name: "mine", reason: "disabled" }];
+    await pressInDialog("Disable service");
+    const row = await screen.findByLabelText("Inactive service mine");
+    expect(row).toHaveTextContent("Disabled");
+    expect(screen.queryByLabelText("My API")).toBeNull();
+    const path = `${SERVICES}/mine/enabled`;
+    expect(writes()).toEqual([
+      { method: "PUT", path, body: { enabled: false } },
+    ]);
+
+    listing[0].services = [configService, mine];
+    listing[0].inactive_services = [];
+    fireEvent.click(
+      within(row).getByRole("button", { name: "Enable service mine" }),
+    );
+    expect(await screen.findByLabelText("My API")).toHaveTextContent(
+      "Key saved",
+    );
+    expect(row).not.toBeInTheDocument();
+    expect(writes()[1]).toEqual({
+      method: "PUT",
+      path,
+      body: { enabled: true },
+    });
+  });
+
+  it("keeps Disable off while editing the service or typing its key", async () => {
+    await renderPage();
+    fireEvent.click(await rowAction("Edit service for My API"));
+    const form = await screen.findByRole("form", { name: "Edit mine" });
+    fireEvent.change(within(form).getByLabelText("Display name"), {
+      target: { value: "Unsaved" },
+    });
+    expect(await rowAction("Disable service for My API")).toHaveAttribute(
+      "aria-disabled",
+      "true",
+    );
+    fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+    fireEvent.click(within(form).getByRole("button", { name: "Cancel" }));
+    fireEvent.click(screen.getByRole("button", { name: "Set key for My API" }));
+    fireEvent.change(screen.getByLabelText("My API API key"), {
+      target: { value: "unsaved" },
+    });
+    expect(await rowAction("Disable service for My API")).toHaveAttribute(
+      "aria-disabled",
+      "true",
+    );
+  });
+
+  it("keeps a disabled service available for retry if enabling fails", async () => {
+    listing[0].services = [];
+    listing[0].inactive_services = [{ name: "mine", reason: "disabled" }];
+    mutation = () => json({ detail: "Rules conflict" }, 409);
+    await renderPage();
+    const enable = await screen.findByRole("button", {
+      name: "Enable service mine",
+    });
+    fireEvent.click(enable);
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Rules conflict",
+    );
+    expect(enable).toBeEnabled();
+  });
+
   it("deletes a user service after confirmation", async () => {
     await renderPage();
     fireEvent.click(await rowAction("Delete service for My API"));
@@ -898,7 +979,7 @@ describe("egress services on the personal page", () => {
     await renderPage();
     const row = await screen.findByLabelText("GitHub");
     expect(within(row).queryByText(/administrator/)).toBeNull();
-    await expectNoAction(/Edit|Delete/, row);
+    await expectNoAction(/Edit|Delete|Disable/, row);
     // The key can still be set on it, as before.
     expect(
       within(row).getByRole("button", { name: "Set key for GitHub" }),
@@ -1610,7 +1691,7 @@ describe("inactive services on the personal page", () => {
     ).toBeEnabled();
   });
 
-  it("lists the entries without Delete when the caller cannot manage the agent", async () => {
+  it("lists the entries without actions when the caller cannot manage the agent", async () => {
     listing = [
       {
         agent_name: "personal",
@@ -1621,7 +1702,7 @@ describe("inactive services on the personal page", () => {
         managers: [],
         can_manage: false,
         services: [{ ...configService, is_shared: true, can_manage: false }],
-        inactive_services: inactive,
+        inactive_services: [...inactive, { name: "mine", reason: "disabled" }],
       },
     ];
     await renderPage();
@@ -2575,6 +2656,31 @@ describe("limiting a GitHub service to repositories", () => {
         restrict_only: true,
       },
     });
+  });
+
+  it("disables a limit without changing the administrator's service", async () => {
+    listing[0].services.push(limited("github-limited", "a/b"));
+    await renderPage();
+    fireEvent.click(await rowAction("Disable service for GitHub (a/b)"));
+    const dialog = await screen.findByRole("dialog");
+    expect(dialog).toHaveTextContent("path limits");
+    expect(dialog).toHaveTextContent("Personal Mind");
+    listing[0].services = [github()];
+    listing[0].inactive_services = [
+      { name: "github-limited", reason: "disabled" },
+    ];
+    await pressInDialog("Disable service");
+    await screen.findByRole("button", {
+      name: "Enable service github-limited",
+    });
+    expect(await rowAction("Limit to repositories for GitHub")).toBeVisible();
+    expect(writes()).toEqual([
+      {
+        method: "PUT",
+        path: `${SERVICES}/github-limited/enabled`,
+        body: { enabled: false },
+      },
+    ]);
   });
 
   it("removes the limit after asking, and nothing else", async () => {

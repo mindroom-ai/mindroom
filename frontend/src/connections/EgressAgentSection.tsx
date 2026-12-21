@@ -4,10 +4,12 @@ import { Button } from "@/components/ui/button";
 import {
   accountReuseDescription,
   deleteServiceWarning,
+  disableServiceWarning,
   personalScopeLine,
   removeLimitWarning,
   sharedAgentNote,
 } from "./accountCopy";
+import { ConfirmDialog } from "./ConfirmDialog";
 import { useConnectionsHost } from "./connectionsHost";
 import { InactiveServices } from "./EgressInactiveServices";
 import { EgressRecentRequests } from "./EgressRecentRequests";
@@ -31,6 +33,7 @@ import type {
   AuthoredEgressService,
   EgressAccess,
   EgressCredentialAgent,
+  EgressCredentialService,
   EgressOAuthLogin,
   EgressPreset,
   EgressPresetCatalog,
@@ -86,6 +89,9 @@ export function EgressAgentSection({
   const [editor, setEditor] = useState<EditorState | null>(null);
   const [editorDirty, setEditorDirty] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [disabling, setDisabling] = useState<EgressCredentialService | null>(
+    null,
+  );
   const [error, setError] = useState<string | null>(null);
   const [signInNext, setSignInNext] =
     useState<ServiceEditing["signInNext"]>(null);
@@ -185,6 +191,12 @@ export function EgressAgentSection({
   const saveKey = async (secret: string, name: string) => {
     if (await write(keyPath(agent.agent_name, name), "PUT", { secret }))
       onChanged();
+  };
+
+  const setEnabled = async (name: string, enabled: boolean) => {
+    const path = `${servicePath(agent.agent_name, name)}/enabled`;
+    setError(null);
+    if (await write(path, "PUT", { enabled })) onChanged();
   };
 
   const remove = async (name: string) => {
@@ -295,6 +307,7 @@ export function EgressAgentSection({
       if (editor !== null && editorDirty) setPendingEdit(name);
       else void edit(name);
     },
+    onDisable: agent.can_manage ? setDisabling : undefined,
     onDelete: (service) => remove(service.name),
     // Deleting a limit gives back what it narrowed instead.
     deleteWarning: (service) =>
@@ -397,6 +410,29 @@ export function EgressAgentSection({
           <AlertDescription>{error}</AlertDescription>
         </Alert>
       )}
+      {disabling && (
+        <ConfirmDialog
+          open
+          title={`Disable ${disabling.display_name}?`}
+          description={disableServiceWarning(
+            agent.scope,
+            agent.agent_display_name,
+            agent.scope_agents,
+            disabling.restrict_only,
+          )}
+          confirmLabel="Disable service"
+          destructive={false}
+          onCancel={() => setDisabling(null)}
+          onConfirm={() => {
+            setDisabling(null);
+            setEnabled(disabling.name, false).catch((cause) =>
+              setError(
+                errorText(cause, "Could not disable the service. Try again."),
+              ),
+            );
+          }}
+        />
+      )}
       {pendingEdit !== undefined && (
         <DiscardEditsNotice
           onDiscard={() => void edit(pendingEdit)}
@@ -495,6 +531,9 @@ export function EgressAgentSection({
           <InactiveServices
             services={agent.inactive_services}
             disabled={saving}
+            onEnable={
+              agent.can_manage ? (name) => setEnabled(name, true) : undefined
+            }
             onDelete={agent.can_manage ? remove : undefined}
           />
         </EgressServiceTable>

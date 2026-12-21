@@ -192,15 +192,34 @@ export function personalSandboxRefusal(provider: string): string {
   return `Personal ${provider} accounts can't be used in this sandbox, which other users' commands share. Add an API key instead.`;
 }
 
-/** What a service that refuses other paths on a host also does to the administrator's services there, and for whom. */
-export function administratorLimitNote(scope: EgressScope): string {
-  const reach = {
-    user_agent: "for this agent only",
+function serviceReach(scope: EgressScope, agent = "this agent"): string {
+  return {
+    user_agent: `for ${agent} only`,
     user: "for all your agents that share your personal workspace",
-    shared: "for everyone using this agent",
+    shared: `for everyone using ${agent}`,
     unscoped: "for every agent without a scope",
   }[scope];
-  return `This also limits services from your administrator on these hosts, ${reach}.`;
+}
+
+/** What a service that refuses other paths on a host also does to the administrator's services there, and for whom. */
+export function administratorLimitNote(scope: EgressScope): string {
+  return `This also limits services from your administrator on these hosts, ${serviceReach(scope)}.`;
+}
+
+export function disableServiceWarning(
+  scope: EgressScope,
+  agent: string,
+  agents: readonly string[],
+  limitOnly: boolean,
+): string {
+  const reach =
+    scope === "user" && agents.length
+      ? `${serviceReach(scope)} (${agents.join(", ")})`
+      : serviceReach(scope, agent);
+  const effect = limitOnly
+    ? `This service's path limits will stop applying ${reach}. That may allow access to more paths.`
+    : `Agent Keys will stop using this service's key or account and enforcing its path limits ${reach}.`;
+  return `${effect} Other services may still apply. ${limitOnly ? "The rules" : "The key and rules"} stay saved.`;
 }
 
 /** What removing a limit gives back, to whom, by the scope its store has. */
