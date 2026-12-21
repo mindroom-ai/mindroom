@@ -33,7 +33,7 @@ if TYPE_CHECKING:
     from mindroom.judgment.state import JudgmentRequest
 
 _MODELS: dict[str, dict[str, Any]] = {
-    "opus": {"provider": "anthropic", "id": "claude-opus-5-5", "context_window": 200_000},
+    "opus": {"provider": "anthropic", "id": "claude-opus-5-6", "context_window": 200_000},
     "haiku": {"provider": "anthropic", "id": "claude-haiku-5-5", "context_window": 200_000},
     "tiny": {"provider": "anthropic", "id": "claude-tiny", "context_window": 32_000},
     "unsized": {"provider": "anthropic", "id": "claude-unsized"},
@@ -367,7 +367,7 @@ async def test_select_cold_accepts(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     assert body is not None
     payload = json.loads(body)
     assert "cheaper model claude-haiku-5-5" in payload["question"]["instructions"]
-    assert "main model claude-opus-5-5" in payload["question"]["instructions"]
+    assert "main model claude-opus-5-6" in payload["question"]["instructions"]
     assert "conversation so far and the current request together" in payload["question"]["instructions"]
     assert "even when the current request alone looks simple" in payload["question"]["criteria"]["false"]
     conversation = payload["state"]["conversation"]

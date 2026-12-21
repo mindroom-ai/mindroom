@@ -13455,7 +13455,7 @@ from = ["mindroom.tool_system.runtime_context"]
 [[interfaces]]
 expose = ["live_config_context"]
 from = ["mindroom.tool_system.runtime_context"]
-visibility = ["mindroom.api.openai_compat", "mindroom.knowledge_graph.clients", "mindroom.response_runner", "mindroom.teams"]
+visibility = ["mindroom.api.openai_compat", "mindroom.knowledge_graph.clients", "mindroom.response_runner", "mindroom.router.relay", "mindroom.teams"]
 
 [[interfaces]]
 from = ["mindroom.tool_system.runtime_context"]
@@ -22514,6 +22514,7 @@ depends_on = [
     "mindroom.routing",
     "mindroom.turn_origin",
     "mindroom.turn_record",
+    "mindroom.tool_system.runtime_context",
 ]
 
 [[modules]]

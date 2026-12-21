@@ -342,7 +342,7 @@ def test_memory_conversation_skips_turns_without_a_cached_system_prompt_to_keep(
     )
     assert _memory_conversation(ctx, config, paths, scope_context, provider=disabled) is None
     # Claude Code cannot fork a prompt cache, but its live process can reuse a stable system prompt.
-    cli = replace(disabled, identity=model_identity(ModelConfig(provider="claude_code", id="claude-sonnet-5-5")))
+    cli = replace(disabled, identity=model_identity(ModelConfig(provider="claude_code", id="claude-sonnet-5-6")))
     cli_snapshot = _memory_conversation(ctx, config, paths, scope_context, provider=cli)
     assert cli_snapshot is not None
     assert cli_snapshot.cache_policy == PromptCachePolicy(warm_ttl_seconds=240.0, cold_ttl_seconds=1800.0)

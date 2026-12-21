@@ -2031,7 +2031,7 @@ async def test_realtime_call_tools_use_the_callers_budget_and_count_helper_usage
     config = Config(
         agents={AGENT: AgentConfig(display_name="Helper", model="large")},
         models={
-            "large": ModelConfig(provider="anthropic", id="claude-opus-5-5", pricing=ModelPricing(input=5, output=25)),
+            "large": ModelConfig(provider="anthropic", id="claude-opus-5-6", pricing=ModelPricing(input=5, output=25)),
             "cheap": ModelConfig(provider="anthropic", id="claude-haiku-5-5"),
         },
         budgets=BudgetsConfig(fallback_model="cheap", monthly_limit_usd=0),

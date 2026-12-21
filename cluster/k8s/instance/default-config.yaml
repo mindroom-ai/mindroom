@@ -26,11 +26,11 @@ models:
     context_window: 1000000
   opus:
     provider: openrouter
-    id: anthropic/claude-opus-5.5
+    id: anthropic/claude-opus-5.6
     context_window: 1000000
   sonnet:
     provider: openrouter
-    id: anthropic/claude-sonnet-5.5
+    id: anthropic/claude-sonnet-5.6
     context_window: 1000000
   haiku:
     provider: openrouter

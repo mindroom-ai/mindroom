@@ -9,22 +9,28 @@ from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import nio
 import pytest
+from structlog.testing import capture_logs
 
 from mindroom.attachments.storage import _attachment_id_for_event, register_local_attachment
 from mindroom.authorization import ResponderCandidatePermissions
 from mindroom.bot_runtime_view import BotRuntimeState
 from mindroom.config.agent import AgentConfig
+from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.main import Config
+from mindroom.config.models import ModelConfig, RouterConfig
 from mindroom.constants import ATTACHMENT_IDS_KEY, FORK_CONTENT_KEY, ORIGINAL_SENDER_KEY, SOURCE_KIND_KEY
 from mindroom.conversation_resolver import MessageContext
 from mindroom.dispatch_handoff import PreparedIngress, prepare_media_ingress
 from mindroom.dispatch_source import SCHEDULED_SOURCE_KIND
 from mindroom.event_journal.models import EventClass, EventKind
+from mindroom.llm.errors import ProviderUnavailable
 from mindroom.matrix.thread_history_result import ThreadHistoryResult
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.matrix_content_keys import ROUTE_EVENT_TYPE, SCHEDULED_HISTORY_LIMIT_KEY
 from mindroom.message_target import MessageTarget
 from mindroom.mid_turn import MidTurnMode
+from mindroom.orchestration.config_updates import build_config_update_plan
+from mindroom.providers import registry
 from mindroom.response_runner import ResponseRunner
 from mindroom.router.relay import execute_router_relay
 from mindroom.routing_judgment import ResponderSelection
@@ -46,6 +52,7 @@ from tests.bot_helpers import (
     make_test_agent_bot,
     unique_room_send_responses,
 )
+from tests.fakes.scripted_model import Await, ScriptedModel
 from tests.identity_helpers import entity_ids
 from tests.journal_helpers import admit_dispatch_event
 from tests.matrix_state_helpers import make_room_get_state_mock, room_state_from_room
@@ -64,6 +71,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.attachments.storage import AttachmentRecord
+    from mindroom.config.ai_policy import AIPurpose
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 
 
@@ -284,6 +292,86 @@ async def test_router_refreshes_deferred_fork_only_for_ai_selection(tmp_path: Pa
         [sent] = client.room_send.await_args_list
         route = parsed_route(sent.kwargs["content"], sender=owner.user_id)
         await _assert_fork_handoff_reply(config, route, local_history, fixed=mode == "fixed")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("purpose", ["routing", "judgment"])
+@pytest.mark.parametrize("during_refresh", [False, True], ids=["retry", "history-refresh"])
+async def test_router_selection_observes_published_ai_policy(
+    tmp_path: Path,
+    purpose: AIPurpose,
+    during_refresh: bool,
+) -> None:
+    """Revoke routing and implicit thread judgment before dispatch or between provider attempts."""
+    config = _config(tmp_path, "general", "calculator")
+    config.models["default"] = ModelConfig(provider="openai", id="router-test", tags=["allowed"])
+    config.router = RouterConfig(judgment="disabled")
+    config.ai_policy = AIPolicyConfig(default=["allowed"])
+    paths = runtime_paths_for(config)
+    runtime = ready_runtime(config, paths)
+    owner = _owner_user()
+    bot = make_test_agent_bot(owner, orchestrator=runtime)
+    room = _router_room(owner.user_id)
+    client = make_matrix_client_mock(user_id=owner.user_id)
+    bot.client = client
+    client.rooms[room.room_id] = room
+    client.room_send.return_value = _room_send_response("$route")
+    ids = entity_ids(config, paths)
+    for name in config.agents:
+        make_test_agent_bot(replace(owner, agent_name=name, user_id=ids[name].full_id), orchestrator=runtime)
+    plan = build_config_update_plan(
+        current_config=config,
+        new_config=config.model_copy(update={"ai_policy": AIPolicyConfig(default=[])}),
+        bots=runtime.agent_bots,
+    )
+    assert not plan.requires_response_drain
+
+    sender = "@user:localhost"
+    history = [make_visible_message(sender=sender, event_id="$root", body="Question")]
+    if purpose == "judgment":
+        history.extend(make_visible_message(sender=ids[name].full_id, body="Earlier answer") for name in config.agents)
+
+    async def refresh_history(*_args: object, **_kwargs: object) -> list[ResolvedVisibleMessage]:
+        if during_refresh:
+            runtime._publish_config(plan, staged=None)
+        return history
+
+    async def publish_and_fail() -> None:
+        runtime._publish_config(plan, staged=None)
+        msg = "overloaded"
+        raise ProviderUnavailable(msg, provider="Synthetic", retry_after_seconds=0.01)
+
+    model = ScriptedModel([] if during_refresh else [[Await(publish_and_fail)]])
+    deps = bot._turn_dispatcher.deps
+    with (
+        patch.object(
+            TurnPolicy,
+            "responder_candidates_for_room",
+            AsyncMock(return_value=[ids[name] for name in config.agents]),
+        ),
+        patch.object(deps.resolver, "fetch_thread_history", side_effect=refresh_history),
+        patch.object(registry, "_build_adapter", return_value=model),
+        patch.object(registry, "build_model_provider", wraps=registry.build_model_provider) as build,
+        capture_logs() as logs,
+    ):
+        await execute_router_relay(
+            deps,
+            room,
+            PreparedIngress(sender, "$current", "Go on", {"content": {"msgtype": "m.text", "body": "Go on"}}),
+            history,
+            thread_id="$root",
+            requester_user_id=sender,
+            restrictions=TurnRestrictions(),
+            requires_model_history_refresh=True,
+        )
+
+    assert runtime.config is plan.new_config
+    assert any(log["event"] == "provider_request_retried" for log in logs) is (not during_refresh)
+    assert len(model.requests) == (0 if during_refresh else 1)
+    [call] = build.call_args_list
+    assert call.args[0] is (plan.new_config if during_refresh else config)
+    assert call.kwargs["purpose"] == purpose
+    assert any(log["event"] == "ai_policy_blocked" and log["purpose"] == purpose for log in logs)
 
 
 class TestAgentBot(AgentBotTestBase):

@@ -111,7 +111,7 @@ _CURRENT_EVENT_ID = "$current:localhost"
 _CURRENT_TIMESTAMP_MS = 1_790_000_060_000
 _CORRELATION_ID = "correlation-1"
 _EARLIER_MESSAGE = "Our handbook moved to the new wiki last week."
-_ANTHROPIC = {"provider": "anthropic", "id": "claude-sonnet-5-5", "extra_kwargs": {"api_key": "test-key"}}
+_ANTHROPIC = {"provider": "anthropic", "id": "claude-sonnet-5-6", "extra_kwargs": {"api_key": "test-key"}}
 _OPENAI_CHAT = {
     "provider": "openai",
     "id": "gpt-6.1-sol",
@@ -120,7 +120,7 @@ _OPENAI_CHAT = {
 }
 _VERTEX_CLAUDE = {
     "provider": "vertexai_claude",
-    "id": "claude-sonnet-5-5",
+    "id": "claude-sonnet-5-6",
     "extra_kwargs": {"project_id": "test-project", "region": "us-east5"},
 }
 _CEREBRAS = {"provider": "cerebras", "id": "qwen-3.8-27b", "extra_kwargs": {"api_key": "test-key"}}
