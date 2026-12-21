@@ -134,7 +134,7 @@ from mindroom.reply_presentation import (
     Segment,
     encode_presentation,
 )
-from mindroom.reply_turn.enrichment import prepare_memory_and_model_context
+from mindroom.reply_turn.enrichment import interrupted_attempt_model_prompt, prepare_memory_and_model_context
 from mindroom.reply_turn.inbox import InboxResponses
 from mindroom.reply_turn.locked_turn import LockedTurns
 from mindroom.reply_turn.request import PreparedResponseRuntime, ResponseRequest, response_typing_indicator
@@ -2002,6 +2002,63 @@ async def test_claimed_approval_non_interruption_uses_ordinary_settlement(
     settle_failure.assert_awaited_once_with(continuation, failure)
 
 
+@pytest.mark.parametrize(
+    "outcomes",
+    [
+        "interrupted",
+        "failed",
+        "failed interrupted",
+        "succeeded",
+        "succeeded failed",
+        "succeeded interrupted",
+        "succeeded failed interrupted",
+    ],
+)
+def test_replay_instructions_distinguish_recorded_tool_outcomes(outcomes: str) -> None:
+    """Tell a replay to trust known successes, inspect failures, and verify unconfirmed calls before claiming success."""
+    calls = {
+        "succeeded": ToolTraceEntry(type="tool_call_completed", tool_name="noop"),
+        "failed": ToolTraceEntry(
+            type="tool_call_completed",
+            tool_name="fetch",
+            result_preview="Offline",
+            is_error=True,
+        ),
+        "interrupted": ToolTraceEntry(type="tool_call_started", tool_name="save_file"),
+    }
+    prompt = interrupted_attempt_model_prompt(
+        "Do the work",
+        span_kind=rl.SpanKind.REPLAY,
+        stopped_work=(),
+        recorded=tuple(calls[outcome] for outcome in outcomes.split()),
+    )
+    assert prompt is not None
+    instruction = prompt.split('<item key="interrupted_attempt" cache_policy="volatile">\n', 1)[1].split("\n\n", 1)[0]
+    assert ("their effects stand" in instruction) is (outcomes == "succeeded")
+    assert ("finished tool calls that succeeded stand" in instruction.lower()) is (
+        "succeeded" in outcomes and outcomes != "succeeded"
+    )
+    for clause in (
+        "do not call a finished tool with side effects again",
+        "a read-only call whose shortened result is not enough may run again",
+    ):
+        assert (clause in instruction) is ("succeeded" in outcomes)
+    assert ("Failed calls did not complete successfully and may have had partial side effects" in instruction) is (
+        "failed" in outcomes
+    )
+    if outcomes == "failed":
+        assert "inspect the error and verify state before retrying a side-effecting action" in instruction
+        assert "unless the retry is known to be safe" in instruction
+    for clause in (
+        "its outcome is unknown",
+        "check whether it already took effect before repeating it",
+        "do not report it as succeeded unless verified",
+    ):
+        assert (clause in instruction) is ("interrupted" in outcomes)
+    if outcomes == "interrupted":
+        assert "started the tool calls below" in instruction
+
+
 def test_a_replay_account_lists_finished_and_running_tools_without_team_chrome(tmp_path: Path) -> None:
     """The replayed turn learns which tools of the stopped attempt finished and which may still have been running."""
     runner = unwrap_extracted_collaborator(_bot(tmp_path)._response_runner)
@@ -2025,7 +2082,8 @@ def test_a_replay_account_lists_finished_and_running_tools_without_team_chrome(t
     assert 'The `report` tool was still running with input preview "{\\"pages\\": 3}"' in account
     assert "Team Response" not in account
     assert "No team consensus" not in account
-    assert "their effects stand: do not call a finished tool with side effects again" in account
+    assert "finished tool calls that succeeded stand: do not call a finished tool with side effects again" in account
+    assert "do not report it as succeeded unless verified" in account
 
 
 @pytest.mark.asyncio

@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   adaptConnectionsRequest,
   type ConnectionsRequest,
+  HttpStatusError,
   type RequestErrorMessages,
   requestConnection,
 } from "./request";
@@ -22,6 +23,16 @@ const request = (messages?: RequestErrorMessages) =>
 afterEach(() => vi.restoreAllMocks());
 
 describe("requestConnection error details", () => {
+  it.each([401, 403, 404, 405, 409, 412, 503])(
+    "carries HTTP %i separately from its message",
+    async (status) => {
+      reply({}, status);
+      await expect(request()).rejects.toBeInstanceOf(HttpStatusError);
+      reply({}, status);
+      await expect(request()).rejects.toMatchObject({ status });
+    },
+  );
+
   it.each([409, 412, 413, 422])(
     "shows the string detail of a %i",
     async (status) => {

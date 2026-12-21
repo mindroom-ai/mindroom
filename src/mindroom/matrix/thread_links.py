@@ -1,4 +1,4 @@
-"""The v1 Matrix thread-link wire format: one local marker per endpoint."""
+"""The v2 Matrix thread-link wire format: reciprocal peer selectors."""
 
 from __future__ import annotations
 
@@ -28,6 +28,7 @@ __all__ = [
 LINK_EVENT_TYPE = "io.mindroom.thread.link"
 _ID = re.compile("[0-9a-f]{64}")
 _FIELDS = {"v", "op", "id", "m.relates_to"}
+_LINK_FIELDS = _FIELDS | {"peer_room_id", "peer_thread_id"}
 
 
 def _matrix_id(value: object, prefix: str) -> TypeIs[str]:
@@ -70,27 +71,30 @@ class LinkMarker:
     op: Literal["link", "unlink"]
     id: str
     root_id: str
+    peer: Endpoint | None = None
 
 
 def link_content(marker: LinkMarker) -> dict[str, object]:
-    """Serialize one local marker without any counterpart information."""
-    return {
-        "v": 1,
+    """Serialize a link with its peer or an unlink with no peer selectors."""
+    content: dict[str, object] = {
+        "v": 2,
         "op": marker.op,
         "id": marker.id,
         "m.relates_to": {"rel_type": "m.reference", "event_id": marker.root_id},
     }
+    if marker.op == "link":
+        assert marker.peer is not None
+        content.update(peer_room_id=marker.peer.room_id, peer_thread_id=marker.peer.thread_id)
+    return content
 
 
 def parse_link_marker(content: Mapping[str, object]) -> LinkMarker | None:
-    """Accept only v1 local link/unlink markers and the delivery stamps."""
+    """Accept only v2 link/unlink markers and the delivery stamps."""
     fields = {key for key in content if key != SUPPRESS_PUSH_KEY and not is_restriction_stamp_key(key)}
     version, op, opaque, relation = (content.get(key) for key in ("v", "op", "id", "m.relates_to"))
     if (
-        fields != _FIELDS
-        or type(version) is not int
-        or version != 1
-        or op not in ("link", "unlink")
+        type(version) is not int
+        or version != 2
         or not isinstance(opaque, str)
         or _ID.fullmatch(opaque) is None
         or not isinstance(relation, dict)
@@ -99,4 +103,13 @@ def parse_link_marker(content: Mapping[str, object]) -> LinkMarker | None:
         or not is_event_id(root := relation.get("event_id"))
     ):
         return None
-    return LinkMarker("link" if op == "link" else "unlink", opaque, root)
+    if op == "unlink" and fields == _FIELDS:
+        return LinkMarker("unlink", opaque, root)
+    if (
+        op == "link"
+        and fields == _LINK_FIELDS
+        and is_room_id(peer_room_id := content.get("peer_room_id"))
+        and is_event_id(peer_thread_id := content.get("peer_thread_id"))
+    ):
+        return LinkMarker("link", opaque, root, Endpoint(peer_room_id, peer_thread_id))
+    return None

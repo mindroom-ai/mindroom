@@ -11,9 +11,11 @@ import json
 import sqlite3
 import textwrap
 import threading
+from copy import deepcopy
 from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
+from hashlib import sha256
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Literal
 from unittest.mock import AsyncMock, MagicMock
@@ -34,7 +36,7 @@ from mindroom.delegation.state import SubagentPersona
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.registry import HookRegistry
 from mindroom.hooks.types import EVENT_TOOL_AFTER_CALL, EVENT_TOOL_BEFORE_CALL, EVENT_TOOL_ENVIRONMENT
-from mindroom.llm.runs import RunStatus
+from mindroom.llm.runs import RunStatus, run_tool_executions
 from mindroom.orchestration.tool_job_runtime import ToolJobRuntimeCoordinator
 from mindroom.script_runs import manager as manager_module
 from mindroom.script_runs.manager import ScriptRunManager, ScriptRunManagerError
@@ -58,6 +60,7 @@ from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_
 from mindroom.workflow_runs import store as store_module
 from mindroom.workflow_runs.limits import WorkflowLimits, ceiling, duration_seconds
 from mindroom.workflow_runs.models import WorkflowNode, WorkflowNodeState, WorkflowRunState
+from mindroom.workflow_runs.peers import all_messages
 from mindroom.workflow_runs.start import reserve_workflow
 from tests.access_schema_support import with_responder_access
 from tests.agent_tool_helpers import toolkit_offers
@@ -87,6 +90,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.hooks.context import ToolAfterCallContext, ToolBeforeCallContext, ToolEnvironmentContext
+    from mindroom.tool_jobs.execution import JobActor
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.workflow_runs.models import WorkflowRun
 
@@ -438,24 +442,28 @@ async def test_redelivered_call_reattaches_and_launches_once(stack: WorkflowStac
     assert len(stack.store.list_runs()) == 1
 
 
+def _workflow_approval_actor(context: ToolRuntimeContext) -> JobActor:
+    toolkit = WorkflowTools(context.config)
+    offered = _apply_tool_approval_capability(
+        adapt_toolkit(toolkit, key="workflow"),
+        toolkit,
+        context.config,
+        tools=context.plugins.tools,
+        registered_tool_name="workflow",
+        resumable=True,
+        approvals_as_jobs=True,
+    )
+    tools = assembled_job_tools(((toolkit, function) for function in offered.functions), {})
+    return job_actor(*tools.values(), name=context.agent_name)
+
+
 @pytest.mark.asyncio
 async def test_require_approval_rule_launches_only_after_the_user_approves(tmp_path: Path) -> None:
     """An operator's approval rule gates the call like any other: no intent and no process before the approval."""
     with workflow_stack(tmp_path, extra_tools=("workflow",), require_approval=("workflow_write",)) as stack:
         await stack.open_jobs()
         context = stack.context
-        toolkit = WorkflowTools(context.config)
-        offered = _apply_tool_approval_capability(
-            adapt_toolkit(toolkit, key="workflow"),
-            toolkit,
-            context.config,
-            tools=context.plugins.tools,
-            registered_tool_name="workflow",
-            resumable=True,
-            approvals_as_jobs=True,
-        )
-        tools = assembled_job_tools(((toolkit, function) for function in offered.functions), {})
-        actor = job_actor(*tools.values(), name=context.agent_name)
+        actor = _workflow_approval_actor(context)
         session_id = context.execution_identity.session_id or "session"
         async with execution_resources():
             with tool_runtime_context(context):
@@ -463,7 +471,7 @@ async def test_require_approval_rule_launches_only_after_the_user_approves(tmp_p
                 paused = await run_job_turn(actor, model, session_id=session_id)
 
                 # The reply pauses for the approval, so the toolkit's job hook has not been asked yet.
-                assert tools["workflow_write"].function.gate is ToolGate.POLICY
+                assert actor.tools["workflow_write"].function.gate is ToolGate.POLICY
                 assert paused.status is RunStatus.paused
                 assert stack.scripts.launched == []
                 assert stack.store.list_runs() == []
@@ -474,6 +482,63 @@ async def test_require_approval_rule_launches_only_after_the_user_approves(tmp_p
         await stack.until(lambda: [run.state for run in stack.store.list_runs()] == [WorkflowRunState.RUNNING])
         assert len(stack.scripts.launched) == 1
         await stack.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["steer", "amend"])
+async def test_live_controls_use_ordinary_approval_without_starting_a_job(tmp_path: Path, action: str) -> None:
+    """The exact reviewed call has one inline effect only after ordinary interactive approval."""
+    with workflow_stack(tmp_path, extra_tools=("workflow",), require_approval=("workflow_write",)) as stack:
+        await stack.open_jobs()
+        try:
+            run = await stack.start(SCRIPT)
+            context = stack.context
+            actor = _workflow_approval_actor(context)
+            candidate = SCRIPT.replace("counted", "approved replacement")
+            arguments = {"action": action, "run_id": run.run_id} | (
+                {"message": "approved instruction"}
+                if action == "steer"
+                else {"source": candidate, "reason": "reviewed"}
+            )
+            async with execution_resources():
+                with tool_runtime_context(context):
+                    model = ScriptedModel([calls(tool_call("workflow_write", "review", **arguments))])
+                    paused = await run_job_turn(actor, model, session_id=context.session_id)
+                    assert paused.status is RunStatus.paused
+                    [requirement] = paused.requirements
+                    assert requirement.needs_confirmation
+                    assert requirement.tool_execution.tool_args == arguments
+                    assert all_messages(stack.store, run.run_id) == stack.store.amendments(run.run_id) == []
+                    assert len(stack.scripts.launched) == 1
+                    assert stack.jobs.retained_jobs() == ()
+                    receipts = []
+                    for delivery in (paused, deepcopy(paused)):
+                        finished = await resume_job_turn(actor, ScriptedModel([answer("Approved.")]), delivery)
+                        assert finished.status is RunStatus.completed
+                        [effect] = [item for item in run_tool_executions(finished) if item.tool_call_id == "review"]
+                        assert effect.confirmed
+                        assert not effect.is_error
+                        assert effect.result is not None
+                        receipts.append(json.loads(effect.result))
+            first, replayed = receipts
+            assert first == replayed
+            assert first["run_id"] == run.run_id
+            assert "job_id" not in first
+            messages, proposals = all_messages(stack.store, run.run_id), stack.store.amendments(run.run_id)
+            if action == "steer":
+                assert [mail["text"] for mail in messages] == [arguments["message"]]
+                assert not proposals
+            else:
+                [proposal] = proposals
+                assert (proposal.reason, proposal.to_digest) == (
+                    arguments["reason"],
+                    sha256(candidate.encode()).hexdigest(),
+                )
+                assert not messages
+            assert len(stack.scripts.launched) == 1
+            assert stack.jobs.retained_jobs() == ()
+        finally:
+            await stack.close()
 
 
 def _with_hooks(stack: WorkflowStack, *hooks: object) -> ToolRuntimeContext:
@@ -2141,6 +2206,19 @@ async def test_node_inspection_returns_request_result_and_error(stack: WorkflowS
 
 
 @pytest.mark.asyncio
+async def test_node_inspection_keeps_internal_fork_cut_private(stack: WorkflowStack) -> None:
+    """The bounded inline preview and the full export share the public request projection."""
+    await _started(stack)
+    await stack.result("@0", "session", {"name": "root"})
+    await stack.result("@1", "session", {"name": "branch", "fork": "@0", "turn": 0})
+    stored = stack.store.get_node(stack.run_id, "@1")
+    assert stored is not None
+    assert "fork" in stored.request
+    detail = json.loads(await stack.call("workflow_read", action="node", run_id=stack.run_id, node_id="n2"))
+    assert detail["request"] == {"name": "branch", "model": "default"}
+
+
+@pytest.mark.asyncio
 async def test_node_inspection_reads_usage_without_the_run_summary(
     stack: WorkflowStack,
     monkeypatch: pytest.MonkeyPatch,
@@ -2492,6 +2570,10 @@ async def test_workflow_help_teaches_the_sdk_and_lists_available_agents_models_a
         "max_cost_usd",
         "rerun",
         "description",
+        "message",
+        "reason",
+        "node_id",
+        "attempt",
     }
     assert functions["workflow_write"].parameters["required"] == ["action"]
 
@@ -2564,6 +2646,36 @@ def test_offered_workflow_description_example_is_valid_python(stack: WorkflowSta
     assert 'agent_name=args.get("agent")' in example
     tree = ast.parse(example)
     assert any(isinstance(node, ast.FunctionDef) and node.name == "main" for node in tree.body)
+
+
+@pytest.mark.asyncio
+async def test_workflow_help_shows_how_to_change_a_running_workflow(stack: WorkflowStack) -> None:
+    """Check live-control hints in the help and offered description, and parse the help's examples."""
+    guide = await stack.call("workflow_read", action="help")
+    live_help, _, _ = guide.partition("\nAdvanced workflow reference")
+    for hint in (
+        'action="steer"',
+        "inbox()",
+        'action="amend"',
+        'action="skip"',
+        'AgentError(kind="skipped")',
+        "include_source=True",
+        "amendments",
+        "overtaken",
+    ):
+        assert hint in live_help
+
+    examples = live_help.split("```python\n")[1:]
+    assert len(examples) == 2
+    for block in examples:
+        source, closing_fence, _ = block.partition("```")
+        assert closing_fence
+        tree = ast.parse(source)
+        assert any(isinstance(node, ast.FunctionDef) and node.name == "main" for node in tree.body)
+
+    description = toolkit_offers(WorkflowTools(), "workflow_write").description or ""
+    for hint in ("`steer`", "`amend`", "`skip`", "include_source=True", "`queued`", 'workflow_read(action="help")'):
+        assert hint in description
 
 
 @pytest.mark.asyncio

@@ -15,7 +15,7 @@ export function planState(subscription: PlanFields | null | undefined): PlanStat
   return subscription.stripe_subscription_ended ? 'ended' : 'needs_billing'
 }
 
-/** The plan an account is still on, or null when it may choose any plan because it has none or Stripe ended it. */
+/** The plan an account is still on, or null if it has no plan or Stripe ended it. */
 export function currentPlanTier(subscription: PlanFields | null | undefined): Subscription['tier'] | null {
   const state = planState(subscription)
   return subscription && (state === 'active' || state === 'needs_billing') ? subscription.tier : null
@@ -23,7 +23,10 @@ export function currentPlanTier(subscription: PlanFields | null | undefined): Su
 
 /** What an account whose plan cannot run an instance does next, as a sentence opener and a button. */
 export function planAction(state: Exclude<PlanState, 'active'>): { step: string; label: string; href: string } {
-  return state === 'none'
-    ? { step: 'Choose a plan', label: 'Choose a plan', href: '/dashboard/billing/upgrade' }
-    : { step: 'Add or restore billing', label: 'Open billing', href: '/dashboard/billing' }
+  if (state === 'none') return { step: 'A subscription is required', label: 'View billing', href: '/dashboard/billing' }
+  return {
+    step: state === 'ended' ? 'Check whether you can restore billing' : 'Add or restore billing',
+    label: 'Open billing',
+    href: '/dashboard/billing',
+  }
 }

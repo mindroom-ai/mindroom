@@ -2,41 +2,43 @@
 
 from __future__ import annotations
 
+import hmac
 import logging
 import math
+import re
 import threading
 import time
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
-from pathlib import Path
 from typing import TYPE_CHECKING, Literal, cast
 
+from mindroom.config.worker_backend import WorkerBackendError, WorkerBackendKind
 from mindroom.credentials.manager import get_runtime_credentials_manager, sync_shared_credentials_to_worker
 from mindroom.path_confinement import open_directory_within_root
 from mindroom.runtime_env_policy import SANDBOX_RUNTIME_ENV_BY_KEY
 from mindroom.tool_system.worker_routing import (
+    named_worker_key,
     pinned_worker_kind,
+    pinned_worker_state_scope_key,
     resolved_worker_key_scope,
+    subagent_worker_key,
     worker_dir_name,
     worker_id_for_key,
     worker_log_id,
 )
 from mindroom.workers.backend import (
-    WorkerBackendError,
+    AuxiliaryWorkerTouchError,
     effective_idle_status,
     filter_and_sort_worker_handles,
     mirrored_credential_services,
 )
-from mindroom.workers.backend_kinds import WorkerBackendKind
 from mindroom.workers.backends._dedicated_worker_common import (
     ScopedWorkspaceMount,
     SharedDirectoryMount,
-    plan_scoped_workspace_mounts,
+    idle_pinned_worker_expired,
     resolve_state_scope_worker_key,
     retire_pinned_worker,
     stable_json_digest,
-    subagent_worker_expired,
-    tailnet_ssh_marked,
 )
 from mindroom.workers.backends._lifecycle import (
     WorkerLifecycleState,
@@ -69,7 +71,6 @@ from mindroom.workers.models import (
     WorkerStatus,
 )
 from mindroom.workers.progress import WorkerStartReporter, WorkerWarmupProgress
-from mindroom.workers.sandbox_mounts import sandbox_mount_dir_runtime_class_refusal
 from mindroom.workers.worker_retirement import (
     open_worker_state_root,
     read_worker_identity,
@@ -79,22 +80,24 @@ from mindroom.workers.worker_retirement import (
 
 from . import kubernetes_resources as resources
 from .kubernetes_config import (
+    SCRATCH_WORKER_LABEL,
     KubernetesWorkerBackendConfig,
     kubernetes_backend_cleanup_signature,
     kubernetes_backend_config_signature,
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Callable, Iterator, Sequence
+    from pathlib import Path
 
     import httpx
 
     from mindroom.constants import RuntimePaths
+    from mindroom.workers.models import WorkerEnvironment
 
 __all__ = [
     "check_kubernetes_workers_absent_for_storage_upgrade",
     "configure_kubernetes_worker_backend",
-    "standalone_resource_manager",
 ]
 
 _READY_WORKER_REVALIDATE_SECONDS = 300.0
@@ -119,6 +122,8 @@ _RESTART_RUNTIME_HINT = (
     "restarting the pod picks up the worker's release."
 )
 
+_SCRATCH_KEY_PATTERN = re.compile(r"v1:scratch:user_agent:[0-9a-f]{64}:(?:named|subagent)=[0-9a-f]{32}:scratch")
+
 logger = logging.getLogger(__name__)
 
 
@@ -129,6 +134,30 @@ def _reported_setup(health: httpx.Response) -> object:
     except ValueError:
         return None
     return payload.get("setup") if isinstance(payload, dict) else None
+
+
+def _reconcile_worker_image(annotations: dict[str, str], sandbox: WorkerSandboxConfig | None) -> str | None:
+    """Read the persisted image override only for empty isolated scratch."""
+    return annotations.get(resources.ANNOTATION_WORKER_IMAGE) if sandbox == WorkerSandboxConfig() else None
+
+
+def _scratch_worker_key(root_token: str | None, worker_key: str) -> str:
+    """Project a pinned key to a scoped, opaque runner key that can also be discovered without a reverse map."""
+    if _SCRATCH_KEY_PATTERN.fullmatch(worker_key) is not None:
+        return worker_key
+    kind = pinned_worker_kind(worker_key)
+    scope = pinned_worker_state_scope_key(worker_key)
+    if scope is None or kind not in {"named", "subagent"} or resolved_worker_key_scope(scope) != "user_agent":
+        msg = "Off-cluster Kubernetes requires a named or dedicated user_agent worker."
+        raise WorkerBackendError(msg)
+    if not root_token:
+        msg = "A worker auth token is required for off-cluster Kubernetes workers."
+        raise WorkerBackendError(msg)
+    secret = root_token.encode()
+    owner = hmac.digest(secret, b"mindroom/scratch-scope/v1\0" + scope.encode(), "sha256").hex()
+    pin = hmac.digest(secret, b"mindroom/scratch-worker/v1\0" + worker_key.encode(), "sha256")[:16].hex()
+    pin_key = named_worker_key if kind == "named" else subagent_worker_key
+    return pin_key(f"v1:scratch:user_agent:{owner}:scratch", pin)
 
 
 @contextmanager
@@ -160,23 +189,13 @@ class _ReadyWorkerCacheEntry:
     shared_directory_mounts: tuple[SharedDirectoryMount, ...]
 
 
-def standalone_resource_manager(runtime_paths: RuntimePaths) -> resources.KubernetesResourceManager:
-    """Build a resource manager for startup maintenance without constructing a worker backend."""
-    return resources.KubernetesResourceManager(
-        runtime_paths=runtime_paths,
-        config=KubernetesWorkerBackendConfig.from_runtime(runtime_paths),
-        auth_token=None,
-        storage_root=runtime_paths.storage_root,
-    )
-
-
 def check_kubernetes_workers_absent_for_storage_upgrade(
     runtime_paths: RuntimePaths,
     *,
     timeout_seconds: float,
 ) -> None:
     """Verify Kubernetes worker absence without constructing a worker backend."""
-    standalone_resource_manager(runtime_paths).check_workers_absent_for_storage_upgrade(
+    resources.standalone_resource_manager(runtime_paths).check_workers_absent_for_storage_upgrade(
         timeout_seconds=timeout_seconds,
     )
 
@@ -186,10 +205,30 @@ def configure_kubernetes_worker_backend(
     *,
     auth_token: str | None,
     storage_root: Path,
+    auxiliary_scratch: bool = False,
 ) -> ConfiguredWorkerBackend:
     """Read the Kubernetes backend's settings once: the manager they identify, the workers it owns, and its build."""
     config = KubernetesWorkerBackendConfig.from_runtime(runtime_paths)
     storage_root = storage_root.expanduser().resolve()
+
+    def build(current_launch: Callable[[], WorkerLaunchConfig]) -> _KubernetesWorkerBackend:
+        manager = _KubernetesWorkerBackend(
+            runtime_paths=runtime_paths,
+            config=config,
+            auth_token=auth_token,
+            storage_root=storage_root,
+            current_launch=current_launch,
+            maintenance_request_timeout=_NAMED_WORKER_REQUEST_TIMEOUT_SECONDS if auxiliary_scratch else None,
+        )
+        if auxiliary_scratch:
+            # This lane is never part of Docker startup; fence legacy mounts before publishing it on first use.
+            from mindroom.workers.backends.legacy_state_root_mounts import (  # noqa: PLC0415
+                retire_kubernetes_state_root_worker_mounts,
+            )
+
+            retire_kubernetes_state_root_worker_mounts(manager._resources)
+        return manager
+
     return ConfiguredWorkerBackend(
         signature=kubernetes_backend_config_signature(
             config,
@@ -198,13 +237,7 @@ def configure_kubernetes_worker_backend(
             storage_root=storage_root,
         ),
         cleanup_signature=kubernetes_backend_cleanup_signature(config, runtime_paths, storage_root=storage_root),
-        build=lambda current_launch: _KubernetesWorkerBackend(
-            runtime_paths=runtime_paths,
-            config=config,
-            auth_token=auth_token,
-            storage_root=storage_root,
-            current_launch=current_launch,
-        ),
+        build=build,
     )
 
 
@@ -260,6 +293,8 @@ class _KubernetesWorkerBackend:
         config.pop("tailnet_ssh_release_id")
         # The sandbox mount admission policy does not affect script workers.
         config.pop("runtime_class_preserves_inodes")
+        if not config["scratch_url_template"]:
+            config.pop("scratch_url_template")
         return {
             "config": config,
             "owner": self.cleanup_locator,
@@ -275,9 +310,11 @@ class _KubernetesWorkerBackend:
         auth_token: str | None,
         storage_root: Path,
         current_launch: Callable[[], WorkerLaunchConfig],
+        maintenance_request_timeout: float | None = None,
     ) -> None:
         self.runtime_paths = runtime_paths
         self._current_launch = current_launch
+        self._maintenance_request_timeout = maintenance_request_timeout
         self.config = config
         self.auth_token = auth_token
         self.storage_root = storage_root.expanduser().resolve()
@@ -316,6 +353,24 @@ class _KubernetesWorkerBackend:
         progress_sink: ProgressSink | None = None,
     ) -> WorkerHandle:
         """Resolve or start the worker backing the given worker key, from the launch applied when its lock is held."""
+        if spec.environment is not None and spec.sandbox != WorkerSandboxConfig():
+            msg = "An alternate worker image requires empty isolated scratch."
+            raise WorkerBackendError(msg)
+        local_key = spec.worker_key
+        resource_scope_worker_key = None
+        if self.config.scratch_only:
+            if spec.sandbox != WorkerSandboxConfig():
+                msg = "Off-cluster Kubernetes requires a named or dedicated user_agent worker in empty scratch."
+                raise WorkerBackendError(msg)
+            resource_scope_worker_key = resolve_state_scope_worker_key(local_key, spec.state_scope_worker_key)
+            spec = WorkerSpec(
+                self._backend_key(local_key),
+                resource_profile=spec.resource_profile,
+                sandbox=spec.sandbox,
+                environment=spec.environment,
+                wait_for_setup=spec.wait_for_setup,
+                mirror_grantable_credentials=False,
+            )
         # A caller waiting behind another's start of this worker is sent that start's progress.
         with self._progress.subscribed(spec.worker_key, progress_sink):
             with self._worker_locks.for_key(spec.worker_key):
@@ -323,7 +378,12 @@ class _KubernetesWorkerBackend:
                 timestamp = time.time() if now is None else now
                 handle = self._reuse_cached_ready_worker(spec, launch, now=timestamp)
                 if handle is None:
-                    handle = self._provision_worker_locked(spec, launch, timestamp=timestamp)
+                    handle = self._provision_worker_locked(
+                        spec,
+                        launch,
+                        timestamp=timestamp,
+                        resource_scope_worker_key=resource_scope_worker_key,
+                    )
             # Outside the worker's lock, so a caller that only shows the worker goes on while tool callers wait here.
             if spec.wait_for_setup and (setup := self._setup_waits.get(spec.worker_key)) is not None:
                 started_at = time.monotonic()
@@ -334,7 +394,7 @@ class _KubernetesWorkerBackend:
                             self._wait_for_worker_setup(*due.pop())
                     finally:
                         handle = self._end_setup_wait(spec.worker_key, setup, time.monotonic() - started_at) or handle
-            return handle
+            return self._local_handle(handle, local_key)
 
     def _end_setup_wait(self, worker_key: str, setup: object, waited_seconds: float) -> WorkerHandle | None:
         """Record a worker as used now that its setup wait hands it to a caller, then forget the wait."""
@@ -355,12 +415,18 @@ class _KubernetesWorkerBackend:
         launch: WorkerLaunchConfig,
         *,
         timestamp: float,
+        resource_scope_worker_key: str | None,
     ) -> WorkerHandle:
         """Apply the worker's resources and wait until it is ready and speaks this runtime's protocol."""
         worker_key = spec.worker_key
         worker_id = self._worker_id(worker_key)
         state_subpath = self._state_subpath(worker_key)
         existing = self._resources.read_deployment(worker_id)
+        if existing is not None and self.config.scratch_only:
+            self._require_scratch_identity(existing, worker_key)
+            if existing.metadata.deletion_timestamp is not None:
+                msg = "Off-cluster scratch worker is being removed; retry with a new worker."
+                raise WorkerBackendError(msg)
         if existing is not None and int(existing.spec.replicas or 0) == 0 and pinned_worker_kind(worker_key) == "named":
             # A stopped named worker is never restarted: the reply that names it gets an empty one with its full
             # lifetime, where a restart would keep the old one's age and files.
@@ -394,11 +460,11 @@ class _KubernetesWorkerBackend:
             if existing is None and ephemeral_pod:
                 self._admit_ephemeral_worker(spec)
                 admitted_ephemeral = True
-            if existing is None and pinned_worker_kind(worker_key) is not None:
-                self._prepare_pinned_state(worker_key, state_subpath, launch, sandbox=spec.sandbox)
-            # kubelet resolves the read-only mirror subPath when the pod starts, so the
-            # primary validates and creates the worker's credential directories first.
-            get_runtime_credentials_manager(self.runtime_paths).for_worker(worker_key)
+            if not self.config.scratch_only:
+                if existing is None and pinned_worker_kind(worker_key) is not None:
+                    self._prepare_pinned_state(worker_key, state_subpath, launch, sandbox=spec.sandbox)
+                # kubelet binds read-only mirror subPaths during pod startup.
+                get_runtime_credentials_manager(self.runtime_paths).for_worker(worker_key)
             # kubelet creates missing subPath sources as root, so shared workspaces exist first;
             # the cache keeps these mounts to notice a workspace that appears after planning.
             workspace_mounts = self._plan_workspace_mounts(spec, launch, create_shared=True)
@@ -419,7 +485,9 @@ class _KubernetesWorkerBackend:
                     resource_profile=spec.resource_profile,
                     sandbox=spec.sandbox,
                     sandbox_agent_name=spec.sandbox_agent_name,
+                    image=spec.environment.image if spec.environment is not None else None,
                     recreate=replacing_stale_worker,
+                    resource_scope_worker_key=resource_scope_worker_key,
                 )
                 startup_triggered = should_restart or recreated
                 destructive_failure_allowed = destructive_failure_allowed or startup_triggered
@@ -444,13 +512,16 @@ class _KubernetesWorkerBackend:
                 )
                 if reporter is not None:
                     reporter.mark("pod_ready")
-                health = self._compatible_worker_health(worker_id, is_replacement=replacing_stale_worker)
+                health = self._compatible_worker_health(
+                    worker_id,
+                    environment=spec.environment,
+                    is_replacement=replacing_stale_worker,
+                )
                 if health is not None:
                     if reporter is not None:
                         reporter.mark("healthy")
                     break
-                # A mutable tag such as `:latest` keeps an older pod running after an upgrade, and
-                # the template is unchanged, so only a new pod pulls the tag again under `Always`.
+                # Replacing the pod lets kubelet resolve a mutable tag again under `Always`, even without drift.
                 replacing_stale_worker = True
             destructive_failure_allowed = False
             lifecycle = mark_worker_ready(lifecycle, now=timestamp)
@@ -536,18 +607,31 @@ class _KubernetesWorkerBackend:
         finally:
             reporter.finish(None)
 
-    def _compatible_worker_health(self, worker_id: str, *, is_replacement: bool) -> httpx.Response | None:
+    def _compatible_worker_health(
+        self,
+        worker_id: str,
+        *,
+        environment: WorkerEnvironment | None,
+        is_replacement: bool,
+    ) -> httpx.Response | None:
         """Return the ready worker's health answer, or None when it speaks another protocol and gets replaced.
 
         A replacement that still speaks another protocol is refused.
         """
         health = self._resources.read_worker_health(worker_id, timeout_seconds=self.config.ready_timeout_seconds)
+        worker = (
+            f"Kubernetes worker image '{self.config.image}'"
+            if environment is None
+            else f"Kubernetes worker environment '{environment.alias}'"
+        )
         mismatch = ready_worker_protocol_mismatch(
             health,
-            worker=f"Kubernetes worker image '{self.config.image}'",
-            # Under `Always` kubelet resolves the tag on every start, so no node can serve an older cached copy.
-            older_worker_hint=None if self.config.image_pull_policy == "Always" else _CACHED_IMAGE_HINT,
-            newer_worker_hint=_RESTART_RUNTIME_HINT,
+            worker=worker,
+            # Alternate environments pin a digest, and `Always` resolves mutable tags on each start.
+            older_worker_hint=_CACHED_IMAGE_HINT
+            if environment is None and self.config.image_pull_policy != "Always"
+            else None,
+            newer_worker_hint=_RESTART_RUNTIME_HINT if environment is None else None,
         )
         if mismatch is not None and is_replacement:
             # A worker is replaced once; a replacement that still mismatches fails the request.
@@ -556,9 +640,21 @@ class _KubernetesWorkerBackend:
 
     def touch_worker(self, worker_key: str, *, now: float | None = None) -> WorkerHandle | None:
         """Refresh last-used metadata for one existing worker, never moving its last use back."""
+        # Ordinary scopes and pins cannot identify a scratch worker.
+        if self.config.scratch_only and (
+            resolved_worker_key_scope(worker_key) != "user_agent"
+            or pinned_worker_kind(worker_key) not in {"named", "subagent"}
+        ):
+            return None
         timestamp = time.time() if now is None else now
+        handle = self._touch_worker(self._backend_key(worker_key), now=timestamp)
+        return self._local_handle(handle, worker_key) if handle is not None else None
+
+    def _touch_worker(self, worker_key: str, *, now: float) -> WorkerHandle | None:
+        if (timeout := self._maintenance_request_timeout) is not None:
+            return self._touch_auxiliary_worker(worker_key, now=now, timeout=timeout)
         with self._worker_locks.for_key(worker_key):
-            cached_handle = self._touch_cached_worker(worker_key, now=timestamp)
+            cached_handle = self._touch_cached_worker(worker_key, now=now)
             if cached_handle is not None:
                 return cached_handle
 
@@ -566,30 +662,86 @@ class _KubernetesWorkerBackend:
             deployment = self._resources.read_deployment(worker_id)
             if deployment is None:
                 return None
+            if self.config.scratch_only:
+                if deployment.metadata.deletion_timestamp is not None:
+                    return None
+                self._require_scratch_identity(deployment, worker_key)
 
             annotations = resources.with_lifecycle_transition(
                 deployment.metadata.annotations or {},
-                lambda state: touch_worker_lifecycle(state, now=max(timestamp, state.last_used_at)),
-                now=timestamp,
+                lambda state: touch_worker_lifecycle(state, now=max(now, state.last_used_at)),
+                now=now,
             )
-            self._resources.patch_deployment(worker_id, annotations=annotations)
+            if self.config.scratch_only:
+                if not self._resources.patch_deployment_annotations(
+                    worker_id,
+                    annotations=annotations,
+                    uid=deployment.metadata.uid,
+                ):
+                    return None
+            else:
+                self._resources.patch_deployment(worker_id, annotations=annotations)
             return self._handle_from_deployment(
                 deployment,
-                now=timestamp,
+                now=now,
                 annotations_override=annotations,
             )
+
+    def _touch_auxiliary_worker(self, worker_key: str, *, now: float, timeout: float) -> WorkerHandle | None:
+        """Refresh scratch usage within a bounded budget, or signal maintenance to retry."""
+        lock = self._worker_locks.for_key(worker_key)
+        deadline = time.monotonic() + timeout
+
+        def remaining() -> float:
+            budget = deadline - time.monotonic()
+            if budget <= 0:
+                raise TimeoutError
+            return budget
+
+        if not lock.acquire(timeout=timeout):
+            logger.warning("Auxiliary worker %s idle refresh skipped: busy", worker_log_id(worker_key))
+            msg = "Auxiliary worker idle refresh lock is busy."
+            raise AuxiliaryWorkerTouchError(msg)
+        try:
+            worker_id = self._worker_id(worker_key)
+            deployment = self._resources.read_deployment(worker_id, request_timeout=remaining())
+            if deployment is None or deployment.metadata.deletion_timestamp is not None:
+                return None
+            self._require_scratch_identity(deployment, worker_key)
+            uid = deployment.metadata.uid
+            entry = self._cached_ready_worker(worker_key, now=now)
+            if entry is not None and entry.incarnation != uid:
+                self._invalidate_ready_worker(worker_key)
+                return None
+            current = deployment.metadata.annotations or {}
+            state = resources.lifecycle_from_annotations(current, now=now)
+            lifecycle = touch_worker_lifecycle(state, now=max(now, state.last_used_at))
+            annotations = resources.usage_annotations(lifecycle)
+            patch = self._resources.patch_deployment_annotations
+            if not patch(worker_id, annotations=annotations, request_timeout=remaining(), uid=uid):
+                return None
+            if entry is not None:
+                self._store_ready_worker(replace(entry, lifecycle=lifecycle))
+            return self._handle_from_deployment(deployment, now=now, annotations_override=current | annotations)
+        except Exception as exc:
+            logger.warning("Scratch worker %s touch failed (%s)", worker_log_id(worker_key), type(exc).__name__)
+            msg = "Auxiliary worker idle refresh failed."
+            raise AuxiliaryWorkerTouchError(msg) from None
+        finally:
+            lock.release()
 
     def get_worker(self, worker_key: str, *, now: float | None = None) -> WorkerHandle | None:
         """Read one in-scope Deployment for the requested worker key."""
         timestamp = time.time() if now is None else now
-        deployment = self._resources.read_deployment(self._worker_id(worker_key))
+        backend_key = self._backend_key(worker_key)
+        deployment = self._resources.read_deployment(self._worker_id(backend_key))
         if (
             deployment is None
-            or (deployment.metadata.annotations or {}).get(resources.ANNOTATION_WORKER_KEY) != worker_key
+            or (deployment.metadata.annotations or {}).get(resources.ANNOTATION_WORKER_KEY) != backend_key
             or not self._resources.matches_discovery_labels(deployment)
         ):
             return None
-        return self._handle_from_deployment(deployment, now=timestamp)
+        return self._local_handle(self._handle_from_deployment(deployment, now=timestamp), worker_key)
 
     def list_workers(self, *, include_idle: bool = True, now: float | None = None) -> list[WorkerHandle]:
         """List workers known to this backend."""
@@ -601,6 +753,7 @@ class _KubernetesWorkerBackend:
 
     def has_named_worker(self, worker_key: str) -> bool:
         """Check one deployed named worker without listing the fleet."""
+        worker_key = self._backend_key(worker_key)
         with _named_worker_admission_read() as timeout:
             deployment = self._resources.read_deployment(self._worker_id(worker_key), request_timeout=timeout)
         if (
@@ -631,6 +784,18 @@ class _KubernetesWorkerBackend:
             return key
         return None
 
+    def _is_obsolete_scratch_worker(self, deployment: resources.KubernetesRunnerDeployment, worker_key: str) -> bool:
+        """Check for a scratch worker this primary can no longer reach by identity or auth."""
+        # LEGACY_COMPAT: Recognize scratch Deployments that used primary worker keys.
+        # Legacy format: raw pinned keys in scratch Deployment annotations.
+        # Last legacy release: the last scratch release before opaque runner keys ship; v2026.12.570 when verified.
+        # Handling: retire by the original key without adopting or rewriting the worker.
+        # Coverage: tests/test_kubernetes_scratch_workers.py (same-token-upgrade).
+        return self.config.scratch_only and (
+            _SCRATCH_KEY_PATTERN.fullmatch(worker_key) is None
+            or self._resources.has_stale_runner_auth(deployment, worker_key)
+        )
+
     def _admit_ephemeral_worker(self, spec: WorkerSpec) -> None:
         """Reserve one combined ephemeral sandbox/named-worker slot against ``named_workers_max``."""
         worker_key = spec.worker_key
@@ -643,11 +808,17 @@ class _KubernetesWorkerBackend:
                 raise WorkerBackendError(msg)
             with _named_worker_admission_read() as timeout:
                 deployments = self._resources.list_deployments(request_timeout=timeout)
-            live = {
-                key
-                for deployment in deployments
-                if (key := self._is_ephemeral_sandbox_deployment(deployment)) is not None
-            }
+            live = set()
+            for deployment in deployments:
+                if (key := self._is_ephemeral_sandbox_deployment(deployment)) is None:
+                    continue
+                # The namespace can run out of pods before MindRoom runs out of worker slots.
+                if self._is_obsolete_scratch_worker(deployment, key) and self._retire_obsolete_scratch_worker(
+                    key,
+                    worker_id=deployment.metadata.name,
+                ):
+                    continue
+                live.add(key)
             counted = live | self._starting_ephemeral_workers
             if worker_key not in counted and len(counted) >= self.named_workers_max:
                 msg = (
@@ -657,16 +828,55 @@ class _KubernetesWorkerBackend:
                 raise WorkerBackendError(msg)
             self._starting_ephemeral_workers.add(worker_key)
 
+    def _retire_obsolete_scratch_worker(self, worker_key: str, *, worker_id: str) -> bool:
+        """Free a slot only after confirming the obsolete worker is gone."""
+        from urllib3 import exceptions  # noqa: PLC0415 - Keep the optional Kubernetes transport off the import path.
+
+        if worker_id != self._worker_id(worker_key):
+            return False
+        lock = self._worker_locks.for_key(worker_key)
+        if not lock.acquire(blocking=False):
+            return False
+        try:
+            with _named_worker_admission_read() as timeout:
+                deployment = self._resources.read_deployment(worker_id, request_timeout=timeout)
+            if deployment is not None:
+                if not self._resources.matches_discovery_labels(deployment):
+                    return False
+                self._require_scratch_identity(deployment, worker_key)
+                if not self._is_obsolete_scratch_worker(deployment, worker_key):
+                    return False
+                self._delete_worker_resources(worker_key, worker_id, uid=deployment.metadata.uid)
+        except (WorkerBackendError, self._resources.api_exception, exceptions.HTTPError, OSError) as exc:
+            logger.warning(
+                "Obsolete scratch worker %s could not be retired (%s)",
+                worker_log_id(worker_key),
+                type(exc).__name__,
+            )
+            return False
+        else:
+            return True
+        finally:
+            lock.release()
+
     def named_worker_keys(self) -> frozenset[str]:
-        """Return the key of every named worker that exists, running or stopped, and is not being removed."""
+        """Return the keys of running or stopped named workers that can still be reached."""
         with _named_worker_admission_read() as timeout:
             deployments = self._resources.list_deployments(request_timeout=timeout)
-        keys = (
-            (deployment.metadata.annotations or {}).get(resources.ANNOTATION_WORKER_KEY, "")
-            for deployment in deployments
-            if deployment.metadata.deletion_timestamp is None
-        )
-        return frozenset(key for key in keys if pinned_worker_kind(key) == "named")
+        keys = set()
+        for deployment in deployments:
+            key = (deployment.metadata.annotations or {}).get(resources.ANNOTATION_WORKER_KEY, "")
+            if deployment.metadata.deletion_timestamp is not None or pinned_worker_kind(key) != "named":
+                continue
+            # Obsolete scratch workers still take physical slots until retired.
+            if self._is_obsolete_scratch_worker(deployment, key):
+                continue
+            keys.add(self.named_worker_inventory_key(key))
+        return frozenset(keys)
+
+    def named_worker_inventory_key(self, worker_key: str) -> str:
+        """Use the same opaque key for named-worker quota accounting and external discovery."""
+        return self._backend_key(worker_key)
 
     def cleanup_idle_workers(self, *, now: float | None = None) -> list[WorkerHandle]:
         """Scale idle workers to zero while retaining their state, and remove expired subagent workers with theirs."""
@@ -675,8 +885,18 @@ class _KubernetesWorkerBackend:
 
     def retire_worker(self, worker_key: str) -> None:
         """Remove one exact Kubernetes worker and all backend-owned state."""
+        worker_key = self._backend_key(worker_key)
         with self._worker_locks.for_key(worker_key):
             self._retire_worker_locked(worker_key)
+
+    def _require_scratch_identity(self, deployment: resources.KubernetesDeployment, worker_key: str) -> None:
+        if (
+            (deployment.metadata.labels or {}).get(SCRATCH_WORKER_LABEL) != "true"
+            or (deployment.metadata.annotations or {}).get(resources.ANNOTATION_WORKER_KEY) != worker_key
+            or not deployment.metadata.uid
+        ):
+            msg = "Kubernetes Deployment does not match the off-cluster scratch worker identity."
+            raise WorkerBackendError(msg)
 
     def _retire_worker_locked(self, worker_key: str) -> None:
         worker_id = self._worker_id(worker_key)
@@ -686,6 +906,12 @@ class _KubernetesWorkerBackend:
             msg = f"Kubernetes worker state path is invalid for retirement: {state_subpath!r}."
             raise WorkerBackendError(msg)
         try:
+            if self.config.scratch_only:
+                deployment = self._resources.read_deployment(worker_id)
+                if deployment is not None:
+                    self._require_scratch_identity(deployment, worker_key)
+                    self._delete_worker_resources(worker_key, worker_id, uid=deployment.metadata.uid)
+                return
             self._require_retirement_deployment(worker_id, worker_key, state_subpath)
             with (
                 open_worker_state_root(
@@ -695,20 +921,19 @@ class _KubernetesWorkerBackend:
                 ) as state,
                 state.retire(worker_key, _STATE_IDENTITY_PATH, _STATE_IDENTITY_FIELD_PATH),
             ):
-                self._invalidate_ready_worker(worker_key)
-                self._resources.delete_service(worker_id)
-                self._resources.delete_secret(worker_id)
-                # The Deployment goes last among the cluster objects, so a failure before it leaves the worker for
-                # idle cleanup, which finds workers by their Deployments, to retire again.
-                self._resources.delete_deployment(
-                    worker_id,
-                    timeout_seconds=self.config.ready_timeout_seconds,
-                )
+                self._delete_worker_resources(worker_key, worker_id)
         except WorkerBackendError:
             raise
         except (OSError, RecursionError, TypeError, ValueError, self._resources.api_exception) as exc:
             msg = f"Failed to retire Kubernetes worker '{worker_log_id(worker_key)}': {exc}"
             raise WorkerBackendError(msg) from exc
+
+    def _delete_worker_resources(self, worker_key: str, worker_id: str, *, uid: str | None = None) -> None:
+        self._invalidate_ready_worker(worker_key)
+        self._resources.delete_service(worker_id)
+        self._resources.delete_secret(worker_id)
+        # Delete the Deployment last so idle cleanup can retry any incomplete retirement.
+        self._resources.delete_deployment(worker_id, timeout_seconds=self.config.ready_timeout_seconds, uid=uid)
 
     def _prepare_pinned_state(
         self,
@@ -761,7 +986,7 @@ class _KubernetesWorkerBackend:
 
     def _cleanup_idle_deployments(
         self,
-        deployments: list[resources.KubernetesDeployment],
+        deployments: Sequence[resources.KubernetesRunnerDeployment],
         *,
         now: float,
     ) -> list[WorkerHandle]:
@@ -769,6 +994,10 @@ class _KubernetesWorkerBackend:
         cleaned: list[WorkerHandle] = []
         for deployment in deployments:
             handle = self._handle_from_deployment(deployment, now=now)
+            if self._is_obsolete_scratch_worker(deployment, handle.worker_key):
+                if self._retire_obsolete_scratch_worker(handle.worker_key, worker_id=handle.worker_id):
+                    cleaned.append(handle)
+                continue
             if self._cleanup_action(handle, deployment, now=now) is None:
                 continue
             worker_lock = self._worker_locks.for_key(handle.worker_key)
@@ -816,7 +1045,7 @@ class _KubernetesWorkerBackend:
 
         A pinned worker is stopped like any idle worker once it expires, and removed on a later pass, when it runs no
         pod: the removal then returns at once, and a failed one leaves the Deployment for the next pass. A subagent's
-        own worker expires with the idle timeout. A named worker expires once no call has run in it for its own,
+        or thread's own worker expires with the idle timeout. A named worker expires once no call has run in it for its own,
         shorter idle timeout, or once it reaches its maximum age whatever runs in it, and a stopped one is always
         removed, because its next start replaces it anyway. One an earlier process created is removed at once, pod
         and all: no reply can reach it, and until it is gone it counts against the limits of those that start.
@@ -835,7 +1064,7 @@ class _KubernetesWorkerBackend:
             now - handle.last_used_at >= self.config.named_worker_idle_timeout_seconds
             or now - handle.created_at >= self.config.named_worker_max_age_seconds
             if named or sandboxed_subagent
-            else subagent_worker_expired(handle, self.idle_timeout_seconds, now=now)
+            else idle_pinned_worker_expired(handle, self.idle_timeout_seconds, now=now)
         )
         if int(deployment.spec.replicas or 0) == 0:
             return "retire" if expired or named else None
@@ -843,7 +1072,7 @@ class _KubernetesWorkerBackend:
 
     def _retire_orphaned_pinned_workers(
         self,
-        deployments: list[resources.KubernetesDeployment],
+        deployments: Sequence[resources.KubernetesDeployment],
         *,
         now: float,
     ) -> None:
@@ -851,7 +1080,7 @@ class _KubernetesWorkerBackend:
 
         Idle cleanup finds workers by their Deployments, so nothing else would retry that removal. A worker directory
         without a Deployment is eligible after the grace period if retirement began or its startup manifest names
-        a subagent's or a named worker's key. Keep it while any dependent might still use it.
+        a pinned worker's key. Keep it while any dependent might still use it.
         """
         prefix_parts = tuple(part for part in self.config.storage_subpath_prefix.strip().split("/") if part)
         directories = worker_state_directories(self.storage_root, prefix_parts)
@@ -913,7 +1142,7 @@ class _KubernetesWorkerBackend:
 
     def _reconcile_drifted_deployments(
         self,
-        deployments: list[resources.KubernetesDeployment],
+        deployments: Sequence[resources.KubernetesDeployment],
         *,
         launch: WorkerLaunchConfig,
         now: float,
@@ -947,8 +1176,10 @@ class _KubernetesWorkerBackend:
         Reconciliation renders from the applied launch, so it waits until a config has been applied.
         """
         timestamp = time.time() if now is None else now
-        deployments = self._resources.list_deployments()
+        deployments = self._resources.list_deployments(request_timeout=self._maintenance_request_timeout)
         cleaned = self._cleanup_idle_deployments(deployments, now=timestamp)
+        if self.config.scratch_only:
+            return WorkerMaintenanceResult(cleaned=tuple(cleaned), reconciled=())
         self._retire_orphaned_pinned_workers(deployments, now=timestamp)
         launch = self._applied_launch_or_none() if self.config.reconcile_pod_templates else None
         reconciled = (
@@ -1009,6 +1240,7 @@ class _KubernetesWorkerBackend:
                 resource_profile=resource_profile,
                 sandbox=sandbox,
                 sandbox_agent_name=annotations.get(resources.ANNOTATION_SANDBOX_AGENT_NAME),
+                image=_reconcile_worker_image(annotations, sandbox),
             )
         except WorkerBackendError:
             logger.warning(
@@ -1035,6 +1267,7 @@ class _KubernetesWorkerBackend:
             return None
         annotations = dict(live.metadata.annotations or {})
         try:
+            sandbox = resources.parse_sandbox_annotation(annotations)
             self._resources.apply_deployment(
                 worker_key=live_handle.worker_key,
                 worker_id=live_handle.worker_id,
@@ -1045,8 +1278,9 @@ class _KubernetesWorkerBackend:
                 private_agent_names=resources.parse_private_agent_names_annotation(annotations),
                 state_scope_worker_key=resources.parse_state_scope_worker_key_annotation(annotations),
                 resource_profile=resources.parse_resource_profile_annotation(annotations),
-                sandbox=resources.parse_sandbox_annotation(annotations),
+                sandbox=sandbox,
                 sandbox_agent_name=annotations.get(resources.ANNOTATION_SANDBOX_AGENT_NAME),
+                image=_reconcile_worker_image(annotations, sandbox),
             )
         except WorkerBackendError:
             logger.warning(
@@ -1070,14 +1304,16 @@ class _KubernetesWorkerBackend:
     ) -> WorkerHandle:
         """Persist a failed worker startup or execution state."""
         timestamp = time.time() if now is None else now
-        with self._worker_locks.for_key(worker_key):
-            return self._record_failure_locked(
-                worker_key,
+        backend_key = self._backend_key(worker_key)
+        with self._worker_locks.for_key(backend_key):
+            handle = self._record_failure_locked(
+                backend_key,
                 failure_reason,
                 now=timestamp,
                 startup_count=startup_count,
                 incarnation=incarnation,
             )
+            return self._local_handle(handle, worker_key)
 
     def _record_failure_locked(
         self,
@@ -1095,6 +1331,10 @@ class _KubernetesWorkerBackend:
         if deployment is None:
             msg = f"Unknown worker '{worker_log_id(worker_key)}' for Kubernetes failure recording."
             raise WorkerBackendError(msg)
+        if self.config.scratch_only:
+            self._require_scratch_identity(deployment, worker_key)
+            # Exceptions and runner responses can quote the command or its output; keep only status in Kubernetes.
+            failure_reason = "Scratch worker failed; see the primary for details."
         current = self._handle_from_deployment(deployment, now=now)
         if (startup_count is not None and current.startup_count != startup_count) or (
             incarnation is not None and current.incarnation != incarnation
@@ -1118,6 +1358,8 @@ class _KubernetesWorkerBackend:
         )
 
     def _sync_shared_credentials(self, spec: WorkerSpec, launch: WorkerLaunchConfig) -> None:
+        if self.config.scratch_only:
+            return
         sync_shared_credentials_to_worker(
             spec.worker_key,
             allowed_services=mirrored_credential_services(spec, launch),
@@ -1130,22 +1372,17 @@ class _KubernetesWorkerBackend:
         launch: WorkerLaunchConfig,
         *,
         create_shared: bool,
+        prepare_private: bool = False,
     ) -> tuple[ScopedWorkspaceMount, ...]:
-        if (
-            spec.sandbox is not None
-            and spec.sandbox.mount_dir is not None
-            and (runtime_class := self.config.sandbox_mount_blocking_runtime_class) is not None
-        ):
-            raise WorkerBackendError(sandbox_mount_dir_runtime_class_refusal(runtime_class))
-        return plan_scoped_workspace_mounts(
-            worker_key=resolve_state_scope_worker_key(spec.worker_key, spec.state_scope_worker_key),
-            local_shared_storage_root=self._resources.storage_root,
-            worker_visible_shared_storage_root=Path(self.config.storage_mount_path),
+        return self._resources.plan_workspace_mounts(
+            spec.worker_key,
             private_agent_names=spec.private_agent_names,
-            resolved_agent_policies=launch.agent_policies,
-            create_shared=create_shared,
+            agent_policies=launch.agent_policies,
+            state_scope_worker_key=spec.state_scope_worker_key,
             sandbox=spec.sandbox,
             sandbox_agent_name=spec.sandbox_agent_name,
+            create_shared=create_shared,
+            prepare_private=prepare_private,
         )
 
     def _plan_shared_directory_mounts(
@@ -1174,22 +1411,24 @@ class _KubernetesWorkerBackend:
         # User workers and unmounted workers can gain a workspace while running, and mounted sandbox workers
         # must re-verify mount_dir existence and inode on cache hits.
         state_scope_worker_key = resolve_state_scope_worker_key(spec.worker_key, spec.state_scope_worker_key)
+        prepare_private = resolved_worker_key_scope(state_scope_worker_key) == "user"
         recheck_workspace_mounts = (
             not entry.workspace_mounts
-            or resolved_worker_key_scope(state_scope_worker_key) == "user"
+            or prepare_private
             or (spec.sandbox is not None and spec.sandbox.mount_dir is not None)
         )
         if recheck_workspace_mounts and entry.workspace_mounts != self._plan_workspace_mounts(
             spec,
             launch,
             create_shared=False,
+            prepare_private=prepare_private,
         ):
             self._invalidate_ready_worker(spec.worker_key)
             return None
         # Shared directories change at runtime, so the Deployment is re-applied whenever their mounts differ.
         # So it is when the tailnet SSH mark differs, which follows config the launch digest leaves out.
         shared_directory_mounts = self._plan_shared_directory_mounts(spec, launch)
-        if entry.shared_directory_mounts != shared_directory_mounts or entry.ssh != tailnet_ssh_marked(
+        if entry.shared_directory_mounts != shared_directory_mounts or entry.ssh != self._resources.tailnet_ssh_marked(
             spec.worker_key,
             launch,
             spec.state_scope_worker_key,
@@ -1247,11 +1486,18 @@ class _KubernetesWorkerBackend:
         return self._patch_cached_worker_usage(entry, now=now)
 
     def _patch_cached_worker_usage(self, entry: _ReadyWorkerCacheEntry, *, now: float) -> WorkerHandle | None:
+        if self.config.scratch_only:
+            live = self._resources.read_deployment(entry.worker_id)
+            if live is None or live.metadata.uid != entry.incarnation or live.metadata.deletion_timestamp is not None:
+                self._invalidate_ready_worker(entry.spec.worker_key)
+                return None
+            self._require_scratch_identity(live, entry.spec.worker_key)
         # A cached worker was ready when cached, so its touch writes it as ready without reading its Deployment.
         lifecycle = mark_worker_ready(entry.lifecycle, now=max(now, entry.lifecycle.last_used_at))
         exists = self._resources.patch_deployment_annotations(
             entry.worker_id,
             annotations=resources.usage_annotations(lifecycle),
+            uid=entry.incarnation if self.config.scratch_only else None,
         )
         if not exists:
             self._invalidate_ready_worker(entry.spec.worker_key)
@@ -1296,10 +1542,21 @@ class _KubernetesWorkerBackend:
         self._resources.delete_service(worker_id)
         self._resources.delete_secret(worker_id)
 
+    def _backend_key(self, worker_key: str) -> str:
+        return _scratch_worker_key(self.auth_token, worker_key) if self.config.scratch_only else worker_key
+
+    def _local_handle(self, handle: WorkerHandle, worker_key: str) -> WorkerHandle:
+        if not self.config.scratch_only:
+            return handle
+        return replace(handle, worker_key=worker_key, runner_worker_key=handle.worker_key)
+
     def _worker_id(self, worker_key: str) -> str:
-        return worker_id_for_key(worker_key, prefix=self.config.name_prefix)
+        key = f"scratch:{worker_key}" if self.config.scratch_only else worker_key
+        return worker_id_for_key(key, prefix=self.config.name_prefix)
 
     def _state_subpath(self, worker_key: str) -> str:
+        if self.config.scratch_only:
+            return "scratch"
         prefix = self.config.storage_subpath_prefix.strip().strip("/")
         worker_dir = worker_dir_name(worker_key)
         return f"{prefix}/{worker_dir}" if prefix else worker_dir
@@ -1357,7 +1614,7 @@ class _KubernetesWorkerBackend:
         incarnation: str | None,
     ) -> WorkerHandle:
         """Build a worker's handle; ``ssh`` says its Deployment carries the tailnet SSH mark."""
-        endpoint_root = resources.service_host(worker_id, self.config.namespace, self.config.worker_port)
+        endpoint_root = self._resources.worker_origin(worker_id)
         return worker_handle(
             worker_id=worker_id,
             worker_key=worker_key,

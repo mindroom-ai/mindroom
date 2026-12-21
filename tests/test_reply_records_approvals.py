@@ -46,9 +46,19 @@ from mindroom.matrix_content_keys import (
 from mindroom.memory.contracts import MemoryExposure
 from mindroom.reply_lifecycle import ApprovalFailureKind, NoteKind
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
-from mindroom.reply_presentation import Segment, decode_presentation, encode_presentation, note_segment, render_body
-from mindroom.reply_scope import current_span
-from mindroom.response_sources import Unclaimed, UnclaimedReason
+from mindroom.reply_presentation import (
+    Presentation,
+    Segment,
+    after_restart,
+    continued_by,
+    decode_presentation,
+    encode_presentation,
+    note_segment,
+    render_body,
+    with_answer,
+)
+from mindroom.reply_scope import current_span, recorded_pending_tool_calls
+from mindroom.response_sources import ResponseSources, Unclaimed, UnclaimedReason
 from mindroom.response_turn import CompletedApprovalRun, PausedAnswer, PausedAttempt, ResponsePausedForApproval
 from mindroom.run_metadata_keys import MATRIX_SOURCE_EVENT_REVISIONS_METADATA_KEY
 from mindroom.streaming import _StreamingResponse
@@ -58,6 +68,7 @@ from mindroom.tool_system.events import (
     StructuredStreamChunk,
     ToolTraceEntry,
     message_tool_trace,
+    serialize_tool_trace,
 )
 from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context
 from mindroom.tool_system.tool_function import POLICY_CONFIRMATION_APPROVAL_TYPE
@@ -99,7 +110,6 @@ if TYPE_CHECKING:
     from mindroom.event_journal.models import MatrixDelivery
     from mindroom.hooks.context import ToolBeforeCallContext
     from mindroom.message_target import MessageTarget
-    from mindroom.reply_presentation import Presentation
     from mindroom.reply_turn.request import ResponseRequest
     from mindroom.streaming import ProgressPublisher
     from tests.runtime_fakes import ReadyRuntime
@@ -972,6 +982,59 @@ async def test_a_chained_pause_pauses_the_resume_span_and_the_next_resume_answer
         assert _sent_bodies(bot) == ["Thinking...", "Reading document", "Reading the second document", "Both read."]
 
 
+async def test_a_relabelled_approval_segment_reconciles_only_within_its_continuation_group() -> None:
+    """A later label finds earlier records, but a reused ID is ambiguous only inside the same segment."""
+    turn = rl.Span(
+        span_id="turn",
+        reply_id="reply",
+        kind=rl.SpanKind.TURN,
+        delivery_id="$event",
+        sources=ResponseSources(("$event",), ("$event",)),
+        bot_generation="generation",
+        claimed_at_ns=1,
+        base_sequence=0,
+    )
+    first = replace(turn, span_id="first-resume", kind=rl.SpanKind.APPROVAL_RESUME, claimed_at_ns=2)
+    second = replace(first, span_id="second-resume", claimed_at_ns=3)
+    replay = replace(turn, span_id="replay", kind=rl.SpanKind.REPLAY, claimed_at_ns=4)
+    earlier = ToolTraceEntry(type="tool_call_started", tool_name="echo", tool_call_id="earlier")
+    reused = replace(earlier, tool_call_id="reused")
+    initial = Segment(
+        kind="answer",
+        text="🔧 `echo` [1] ⏳\n\n🔧 `echo` [2] ⏳",
+        span_id=turn.span_id,
+        tool_trace=(earlier, reused),
+    )
+    continued = continued_by(continued_by(Presentation(segments=(initial,)), first.span_id), second.span_id)
+    shown = with_answer(
+        continued,
+        Segment(kind="answer", text="🔧 `echo` [1] ⏳", span_id=replay.span_id, tool_trace=(reused,)),
+    )
+
+    def row(entry: ToolTraceEntry) -> tuple[str, ...]:
+        return tuple(map(json.dumps, serialize_tool_trace((entry,), include_internal=True)))
+
+    store = AsyncMock(spec=ReplyStore)
+    store.tool_calls_by_span.return_value = {
+        turn.span_id: row(replace(earlier, type="tool_call_completed", result_preview="from the turn")),
+        first.span_id: row(replace(reused, type="tool_call_completed", result_preview="from the first resume")),
+        second.span_id: row(reused),
+        replay.span_id: row(replace(reused, type="tool_call_completed", result_preview="from the replay")),
+    }
+
+    assert await recorded_pending_tool_calls(store, turn.reply_id, Presentation()) == {}
+    recorded = await recorded_pending_tool_calls(store, turn.reply_id, shown, spans=(turn, first, second, replay))
+    _, trace = render_body(after_restart(shown, recorded_by_span=recorded))
+
+    store.spans.assert_not_awaited()
+    store.tool_calls_by_span.assert_awaited_once_with((turn.span_id, first.span_id, second.span_id, replay.span_id))
+    assert [(entry.tool_call_id, entry.is_error, entry.result_preview) for entry in trace] == [
+        ("earlier", False, "from the turn"),
+        ("reused", True, "Interrupted before returning a result; outcome unknown."),
+        ("reused", False, "from the replay"),
+    ]
+
+
 async def test_a_resume_records_each_edit_below_earlier_work(tmp_path: Path) -> None:  # noqa: PLR0915
     """Two edits with the same body keep their own trace and team state, and the earlier span appears once."""
     earlier = Segment(kind="answer", text="Earlier partial", span_id="earlier-span")
@@ -1103,7 +1166,12 @@ async def test_a_resume_records_each_edit_below_earlier_work(tmp_path: Path) -> 
 
 @pytest.mark.parametrize(
     ("show_tool_calls", "source_kind", "shown"),
-    [(True, "message", True), (False, "message", False), (True, SILENT_SCHEDULE_SOURCE_KIND, False)],
+    [
+        (True, "message", True),
+        (False, "message", False),
+        (True, SILENT_SCHEDULE_SOURCE_KIND, True),
+        (False, SILENT_SCHEDULE_SOURCE_KIND, False),
+    ],
 )
 async def test_a_resumed_run_s_calls_tell_their_hooks_whether_the_reply_it_continues_shows_them(
     tmp_path: Path,

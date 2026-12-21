@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import asdict
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, Mock
@@ -34,13 +34,17 @@ from tests.test_desktop_live_bridge import _PIN, _SOURCE, _Host
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
+    from contextvars import Context
     from pathlib import Path
 
+    from mindroom.matrix_rtc.live_desktop import Observation
     from mindroom.tool_system.invocation import ToolCall, ToolNext
 
 pytestmark = pytest.mark.asyncio
 _MAC = PinnedMatrixDevice(ALICE, "HELPER", "helper-key")
 _JPEG = b"\xff\xd8\xff" + b"private-sentinel" * 3000 + b"\xff\xd9"
+_CLICK = {"action": "click", "x": 100, "y": 120}
+_BUSY = {"ok": False, "error": "busy"}
 
 
 _SHARE = ScreenShare("!call:example.org", ALICE, "CHAT", "8cb9e89d-da5a-48cc-bf64-7838631332c5", "TR_sid")
@@ -80,7 +84,11 @@ class _Link:
         self.agent = LiveDesktop(client, self.media, self.pairing, lambda: True)
         self.messages: list[str] = []
         self.parameters = {
-            **asdict(self.share),
+            "room_id": self.share.room_id,
+            "user_id": self.share.user_id,
+            "device_id": self.share.device_id,
+            "share_id": self.share.share_id,
+            "track_sid": self.share.track_sid,
             "agent_user_id": _PIN.user_id,
             "agent_device_id": _PIN.device_id,
             "source": _SOURCE,
@@ -133,6 +141,23 @@ def link(monkeypatch: pytest.MonkeyPatch) -> Iterator[_Link]:
         pair.host.bridge.close()
 
 
+async def _interrupt_click(link: _Link, monkeypatch: pytest.MonkeyPatch, image: Observation) -> Mock:
+    shown = asyncio.Event()
+    link.host.approve(monkeypatch, shown)
+    task = asyncio.create_task(link.agent.act(image, _CLICK))
+    await asyncio.wait_for(shown.wait(), 2)
+    replies = Mock(wraps=link.helper._send)
+    monkeypatch.setattr(link.helper, "_send", replies)
+    link.agent._transmit({"id": "same-gen", "command": {"action": "observe"}})
+    replies.assert_any_call({"id": "same-gen", "result": _BUSY})
+    link.agent.interrupt()
+    assert (await asyncio.wait_for(task, 1))["error"] == "interrupted"
+    link.host.dismiss.assert_called_once()
+    link.host.click.assert_not_called()
+    assert not link.agent.fresh(image)
+    return replies
+
+
 async def test_paired_encrypted_window_and_barge_in(link: _Link, monkeypatch: pytest.MonkeyPatch) -> None:
     """A real bridge and cipher round trip, interrupt confirmation, then steer a fresh delegation."""
     await asyncio.wait_for(link.helper.open(), 2)
@@ -142,19 +167,159 @@ async def test_paired_encrypted_window_and_barge_in(link: _Link, monkeypatch: py
     assert len(link.messages) > 5
     assert "sentinel" not in repr(link.messages)
     assert "sentinel" not in str(link.olm.await_args_list)
-    shown = asyncio.Event()
-    link.host.approve(monkeypatch, shown)
-    click = {"action": "click", "x": 100, "y": 120}
-    task = asyncio.create_task(link.agent.act(image, click))
-    await asyncio.wait_for(shown.wait(), 2)
-    link.agent.interrupt()
-    await asyncio.wait_for(task, 1)
-    link.host.dismiss.assert_called_once()
-    link.host.click.assert_not_called()
-    assert not link.agent.fresh(image)
+    await _interrupt_click(link, monkeypatch, image)
     assert await link.agent.observe()
     assert link.olm.await_count == 2
     assert not link.host.bridge._journal.has_pending_responses()
+
+
+async def test_desktop_offer_rejects_a_camera_publication(link: _Link) -> None:
+    """A valid window offer cannot borrow a camera publication with the same identity and SID."""
+    link.media.current_screen_share.return_value = replace(link.share, source="camera")
+    await link.agent.offer(_event(_MAC, link.helper._offer))
+    assert link.agent.closed
+    link.media.bind_desktop.assert_not_called()
+    link.olm.assert_not_awaited()
+
+
+def _watch_observation_arrival(link: _Link, monkeypatch: pytest.MonkeyPatch) -> asyncio.Future[object]:
+    arrived: asyncio.Future[object] = asyncio.get_running_loop().create_future()
+    transmit = link.agent._transmit
+
+    def notify(body: dict[str, object]) -> None:
+        transmit(body)  # _Link delivers the encrypted packet to the helper synchronously.
+        if not arrived.done() and body.get("command") == {"action": "observe"}:
+            arrived.set_result(body["id"])
+
+    monkeypatch.setattr(link.agent, "_transmit", notify)
+    return arrived
+
+
+def _pause_dispatch(link: _Link, monkeypatch: pytest.MonkeyPatch, action: str) -> tuple[asyncio.Event, asyncio.Event]:
+    paused, resume = asyncio.Event(), asyncio.Event()
+    dispatch = link.helper._live._dispatch
+
+    async def hold_dispatch(command: dict[str, object], generation: int) -> dict[str, object]:
+        result = await dispatch(command, generation)
+        if command.get("action") == action:
+            paused.set()
+            await resume.wait()
+        return result
+
+    monkeypatch.setattr(link.helper._live, "_dispatch", hold_dispatch)
+    return paused, resume
+
+
+@pytest.mark.parametrize("end", ["resume", "timeout", "interrupt", "revoke", "stop"])
+async def test_observe_while_interrupted_dispatch_cleans_up(
+    link: _Link,
+    monkeypatch: pytest.MonkeyPatch,
+    end: str,
+) -> None:
+    """A fresh observation may wait, but never outlive its turn or authorization."""
+    if end == "timeout":
+        monkeypatch.setattr(live_helper, "_OBSERVATION_REPLY_SECONDS", 0.05)
+    await asyncio.wait_for(link.helper.open(), 2)
+    image = await link.agent.observe()
+    assert image
+    cleaning, release = _pause_dispatch(link, monkeypatch, "click")
+    try:
+        replies = await _interrupt_click(link, monkeypatch, image)
+        await asyncio.wait_for(cleaning.wait(), 1)
+        work = link.helper._work
+        assert work is not None
+        # Neither a mutation nor a second observation may enter the waiting slot.
+        link.agent._transmit({"id": "mutation", "command": {**_CLICK, "state_id": image.state_id}})
+        replies.assert_any_call({"id": "mutation", "result": _BUSY})
+        arrived = _watch_observation_arrival(link, monkeypatch)
+        observing = asyncio.create_task(link.agent.observe())
+        request = await asyncio.wait_for(arrived, 1)
+        assert not any(call.args[0].get("id") == request for call in replies.call_args_list)
+        link.agent._transmit({"id": "concurrent", "command": {"action": "observe"}})
+        replies.assert_any_call({"id": "concurrent", "result": _BUSY})
+        if end == "timeout":
+            assert await asyncio.wait_for(observing, 1) is None
+            assert not work.done()
+            replies.assert_any_call({"id": request, "result": _BUSY})
+            assert not link.agent.closed
+            assert not link.helper.closed
+        elif end != "resume":
+            {
+                "interrupt": link.agent.interrupt,
+                "revoke": link.host.bridge.revoke_local_control,
+                "stop": link.helper.close,
+            }[end]()
+    finally:
+        release.set()
+    await asyncio.wait_for(work, 1)
+    fresh = await link.agent.observe() if end == "timeout" else await asyncio.wait_for(observing, 1)
+    link.host.click.assert_not_called()
+    if end in ("resume", "timeout"):
+        assert fresh is not None
+        assert fresh.state_id != image.state_id
+        assert fresh.jpeg == _JPEG
+        assert link.agent.fresh(fresh)
+    else:
+        assert fresh is None
+        assert link.agent.closed == (end != "interrupt")
+        link.host.ax.get_app_state.assert_called_once()
+
+
+async def test_reserved_observation_expires_during_capture(link: _Link, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cleanup can finish within the budget without giving the capture a new reply deadline."""
+    loop = asyncio.get_running_loop()
+    real_call_later = loop.call_later
+    timers: list[tuple[float, Callable[[], object], Mock]] = []
+
+    def call_later(
+        delay: float,
+        callback: Callable[..., object],
+        *args: object,
+        context: Context | None = None,
+    ) -> asyncio.TimerHandle | Mock:
+        if callback != link.helper._expire_reserved_observation:
+            return real_call_later(delay, callback, *args, context=context)
+        handle = Mock()
+        timers.append((delay, callback, handle))
+        return handle
+
+    monkeypatch.setattr(loop, "call_later", call_later)
+    await asyncio.wait_for(link.helper.open(), 2)
+    image = await link.agent.observe()
+    assert image
+    cleaning, finish_cleanup = _pause_dispatch(link, monkeypatch, "click")
+    capturing, finish_capture = _pause_dispatch(link, monkeypatch, "observe")
+    try:
+        replies = await _interrupt_click(link, monkeypatch, image)
+        await asyncio.wait_for(cleaning.wait(), 1)
+        work = link.helper._work
+        assert work is not None
+        arrived = _watch_observation_arrival(link, monkeypatch)
+        observing = asyncio.create_task(link.agent.observe())
+        request = await asyncio.wait_for(arrived, 1)
+        ((delay, callback, handle),) = timers
+        assert delay == live_helper._OBSERVATION_REPLY_SECONDS
+        finish_cleanup.set()
+        await asyncio.wait_for(capturing.wait(), 1)
+        assert not handle.cancel.called
+        callback()
+        assert await asyncio.wait_for(observing, 1) is None
+        assert not link.agent.closed
+        assert not link.helper.closed
+        assert not work.done()
+        link.agent._transmit({"id": "still-capturing", "command": {"action": "observe"}})
+        replies.assert_any_call({"id": "still-capturing", "result": _BUSY})
+    finally:
+        finish_cleanup.set()
+        finish_capture.set()
+    await asyncio.wait_for(work, 1)
+    # No late result or JPEG chunks may follow the single busy response.
+    assert [call.args[0] for call in replies.call_args_list if call.args[0].get("id") == request] == [
+        {"id": request, "result": _BUSY},
+    ]
+    fresh = await link.agent.observe()
+    assert fresh is not None
+    assert fresh.jpeg == _JPEG
 
 
 @pytest.mark.parametrize("loss", ["replay", "roster", "pin", "grant", "escape", "stop"])

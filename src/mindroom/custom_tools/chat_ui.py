@@ -10,6 +10,7 @@ import unicodedata
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Literal, get_args
+from urllib.parse import quote
 
 import nio
 from nio.api import RelationshipType
@@ -30,6 +31,7 @@ from mindroom.matrix.message_content import resolve_event_source_content
 from mindroom.matrix.provenance import TurnOutput, stamped
 from mindroom.matrix_content_keys import UI_ACTION_CONTENT_KEY
 from mindroom.path_confinement import read_regular_file_within_root
+from mindroom.reply_scope import current_span
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.turn_restrictions import turn_restrictions_from_trusted_content
@@ -96,7 +98,10 @@ _CHAT_UI_INSTRUCTIONS = (
     "chat_ui only affects MindRoom Chat (never the user's computer/browser). Side panels share one slot."
 )
 
-
+_CANVAS_EXAMPLES_HINT = (
+    "When explaining something users could better understand by experimenting, "
+    "embed interactive examples directly alongside the explanation using `show_canvas`."
+)
 # Added only when the agent has both show_canvas and open_panel.
 _REAL_WEBSITE_HINT = (
     "To show a real website, open it in your worker browser (first call shows the Computer panel); a canvas cannot."
@@ -112,6 +117,37 @@ _CANVAS_REMOTE_ASSETS_HINT = (
     "Canvas pages may load images, styles, fonts, media, and scripts from any https: address (e.g. real site assets); "
     "data fetches, workers, and nested frames stay blocked."
 )
+
+
+def _canvas_creation_fields(context: ToolRuntimeContext, *, inline: bool, share_state: bool) -> dict[str, object]:
+    """Build creation fields and bind inline canvases only to their live Matrix reply."""
+    fields: dict[str, object] = {}
+    if share_state:
+        fields["share_state"] = True
+    if not inline:
+        return fields
+    fields["inline"] = True
+    span = current_span()
+    if not context.matrix_reply_available or span is None or span.exited:
+        return fields
+    reply = span.reply
+    if (
+        reply.current_span_id == span.span_id
+        and reply.entity_name == context.agent_name
+        and reply.room_id == context.room_id
+        and reply.thread_id == context.resolved_thread_id
+    ):
+        fields["reply_id"] = span.reply_id
+    return fields
+
+
+def _canvas_place(title: str, room_id: str, event_id: str) -> str:
+    """Return a Markdown link with a plain label and two encoded Matrix IDs."""
+    safe_title = all(
+        char.isalnum() or char in " .,:;!?()-/%" or unicodedata.category(char).startswith("M") for char in title
+    )
+    label = f"Canvas: {title}" if safe_title else "Canvas"
+    return f"[{label}](https://matrix.to/#/{quote(room_id, safe='')}/{quote(event_id, safe='')})"
 
 
 def _canvas_edit_content(
@@ -201,6 +237,8 @@ class ChatUITools(Toolkit):
         """Return cross-function Chat UI rules and enabled dynamic hints for ``function_names``."""
         enabled = set(function_names)
         lines: list[str] = []
+        if "show_canvas" in enabled:
+            lines.append(_CANVAS_EXAMPLES_HINT)
         if {"show_canvas", "open_panel"} <= enabled:
             lines.append(_REAL_WEBSITE_HINT)
         # Remote assets include the library source, and the libraries hint says no other source works.
@@ -339,6 +377,7 @@ class ChatUITools(Toolkit):
         action_fields: dict[str, object],
         *,
         formatted_body: str | None = None,
+        placement_title: str | None = None,
     ) -> str:
         thread_id = context.resolved_thread_id
         latest_thread_event_id = context.reply_to_event_id
@@ -389,6 +428,11 @@ class ChatUITools(Toolkit):
             thread_id=thread_id,
             event_id=delivered.event_id,
             message="UI action request sent.",
+            **(
+                {"place": _canvas_place(placement_title, context.room_id, delivered.event_id)}
+                if placement_title
+                else {}
+            ),
         )
 
     async def _show_computer(self) -> str:
@@ -449,10 +493,12 @@ class ChatUITools(Toolkit):
         """Create/replace HTML canvas you wrote (charts, diagrams, mockups, pickers, forms, dashboards, slides) inline or panel.
 
         New: title + html or path. Replace: original canvas_event_id + html or path. Reopen unchanged: no call; user picks in room header.
-        Use when seeing/clicking beats text (quick choice: ask in reply). Prefer show_canvas over ASCII art; use ```mermaid fences for simple inline diagrams.
+        Use when visuals or trying values beat prose, even unasked (quick choice: ask in reply).
+        Prefer show_canvas over ASCII art; use ```mermaid fences for simple inline diagrams.
 
-        Layout: prefer inline=true (~700px desktop/360px phone) for in-flow/multi-step flows; panel (default) for persistent views/slides/long docs. New canvases appear below your reply text (refer as below/title).
-        Inline themed: html/body has no background/card/title banner/side padding/vh/height:100%; fixed px chart heights; keep forms themed (no raw/width); scroll-away restarts (use id/name or saveState); next step: update or new.
+        Prefer inline=true in flow (~700px desktop/360px phone), one call per independent example; panel (default) for persistent views/slides/long docs.
+        Use each returned `place` verbatim between related paragraphs in the final answer, alone between blank lines.
+        Themed inline (no raw/width): native controls, minimal CSS; no html/body background/card/title banner/side padding/vh/height:100%; fixed px chart heights; scroll-away restarts (id/name or saveState); next step: update/new.
         Site/app preview: inline=true, raw=true (no Chat styles/vars), width (320-2560, e.g. 1440/390, scaled; overrides inline rules; <=16:10, 568-1080px, vh/scroll work; panel uses own width).
 
         Sandbox & theme: responsive, SVG/CSS over images, summarize large data, skip needless interactivity, <=4 MB; only your HTML (appears as yours; typed data could leave; no real websites). Blocked: fetch/XHR/WebSockets, user data, external assets unless instructions allow (embed data: images; pass libraries for Chart.js/D3/Mermaid/KaTeX, never CDN).
@@ -491,10 +537,13 @@ class ChatUITools(Toolkit):
             return target
         metadata, title, original_restrictions = target
         context = context.with_turn_restrictions(original_restrictions)
+        create_fields = (
+            _canvas_creation_fields(context, inline=inline, share_state=share_state) if canvas_event_id is None else {}
+        )
         body = f"Interactive panel: {title}. Open it in MindRoom Chat to respond."
         canvas = await self._canvas_field(
             context,
-            metadata,
+            metadata | create_fields,
             body,
             title,
             page,
@@ -511,12 +560,9 @@ class ChatUITools(Toolkit):
                 requester_id,
                 "show_canvas",
                 body,
-                {
-                    "canvas": canvas,
-                    **({"share_state": True} if share_state else {}),
-                    **({"inline": True} if inline else {}),
-                },
+                {"canvas": canvas, **create_fields},
                 formatted_body=html_lib.escape(body),
+                placement_title=title if "reply_id" in create_fields else None,
             )
         return await self._update_canvas(context, canvas_event_id, body, {**metadata, "canvas": canvas})
 
@@ -591,6 +637,8 @@ class ChatUITools(Toolkit):
         metadata["thread_id"] = original.get("thread_id")
         if original.get("inline") is True:
             metadata["inline"] = True
+        if "reply_id" in original:
+            metadata["reply_id"] = original["reply_id"]
         if original.get("share_state") is True:
             metadata["share_state"] = True
         elif share_state:

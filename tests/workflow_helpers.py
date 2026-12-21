@@ -119,6 +119,7 @@ if TYPE_CHECKING:
     import pytest
 
     from mindroom.approval.tool_approval import BackgroundScriptToolOrigin
+    from mindroom.event_journal.store import EventJournalStore
     from mindroom.llm.provider import ModelProvider
     from mindroom.script_runs.manager import ScriptRunLimits
     from mindroom.script_runs.models import ScriptToolGrant
@@ -341,7 +342,7 @@ class CountingTool:
 
         class CounterTools(Toolkit):
             def __init__(self) -> None:
-                tools = [self.append, self.fail, self.fail_once, self.text, self.count, self.answer]
+                tools = [self.append, self.fail, self.fail_once, self.text, self.count, self.answer, self.keys]
                 super().__init__(name="counter", tools=tools)
 
             async def append(self, line: str) -> str:
@@ -363,6 +364,10 @@ class CountingTool:
                     msg = "The counter failed once."
                     raise RuntimeError(msg)
                 return "ok"
+
+            def keys(self, values: dict[str, int]) -> list[str]:
+                """Return mapping keys in the order the tool received them."""
+                return list(values)
 
             def count(self) -> int:
                 """Return how many calls the toolkit has had, which differs on every call."""
@@ -627,13 +632,13 @@ class HeldWrite:
 
     def __init__(
         self,
-        store: WorkflowRunStore,
+        owner: object,
         name: str,
         monkeypatch: pytest.MonkeyPatch,
         when: Callable[..., bool] = lambda *_args, **_options: True,
     ) -> None:
         self._entered, self._release, self.done = threading.Event(), threading.Event(), threading.Event()
-        write = getattr(store, name)
+        write = getattr(owner, name)
 
         def held(*args: Any, **options: Any) -> object:  # noqa: ANN401
             if self._entered.is_set() or not when(*args, **options):
@@ -645,7 +650,7 @@ class HeldWrite:
             finally:
                 self.done.set()
 
-        monkeypatch.setattr(store, name, held)
+        monkeypatch.setattr(owner, name, held)
 
     @property
     def stands(self) -> bool:
@@ -769,12 +774,14 @@ class WorkflowStack:
         counting_tool: CountingTool,
         *,
         database: ResolvedStoreDatabase | None = None,
+        job_journal: Callable[[], EventJournalStore] | None = None,
         **owner_options: Any,  # noqa: ANN401
     ) -> None:
         self.tmp_path = tmp_path
         self.counting_tool = counting_tool
         self.owner_options = owner_options
         self.database = database or ResolvedStoreDatabase(backend="sqlite")
+        self.open_job_journal = job_journal
         self.run_id = ""
         self.tokens: dict[str, str] = {}
         self.admission: JobGrant = "allowed"
@@ -833,7 +840,13 @@ class WorkflowStack:
         self.broker.open_call_admission()
         self.scripts = FakeScripts(self.script_store, self.broker)
         self.scripts.tokens = self.tokens
-        self.engine = WorkflowEngine(self.store, self.scripts, self.broker, clock=lambda: self.now)  # type: ignore[arg-type]
+        self.engine = WorkflowEngine(
+            self.store,
+            self.scripts,
+            self.broker,
+            clock=lambda: self.now,
+            runtime_paths=self.context.runtime_paths,
+        )  # type: ignore[arg-type]
         self.engine.owner_access = self._owner_access
         self.engine.owner_limits = self._owner_limits
         self.engine.agents = self._agents
@@ -966,6 +979,7 @@ class WorkflowStack:
             resource_profile=None,
             runtime_seconds_left=None,
             origin_job_id=None,
+            scratch_workers=self.engine.scratch_workers,
         )
         self.run_id = run.run_id
         run = replace(run, **options)
@@ -1043,6 +1057,7 @@ class WorkflowStack:
         """The job coordinator of the stack, for its passes over ended jobs."""
         self.jobs = await tool_job_runtime(
             paths.storage_root,
+            journal=self.open_job_journal() if self.open_job_journal is not None else None,
             grant=lambda _job: self.admission,
             # What the coordinator's runtime does for a job whose own handler is gone or declined.
             cancel=coordinator._interrupt,
@@ -1142,7 +1157,7 @@ class WorkflowStack:
                     return decoded["report"]
         return result
 
-    async def restart(self, *, kill: bool = False) -> WorkflowStack:
+    async def restart(self, *, kill: bool = False, jobs_enabled: bool | None = None) -> WorkflowStack:
         """Stop the runtimes and reopen them on the same databases, as a primary restart does.
 
         A primary that is killed closes nothing: its tasks stop where they are, and only what was saved survives.
@@ -1152,6 +1167,8 @@ class WorkflowStack:
         await self._stop_runtimes(kill=kill)
         await asyncio.to_thread(self.store.close)
         self._open()
+        if jobs_enabled is not None:
+            self.has_jobs = self.context.config.background_tool_jobs.enabled = jobs_enabled
         if self.has_jobs:
             await (await self.open_jobs()).recover()
         return self
@@ -1302,7 +1319,7 @@ def workflow_stack(
     with registered_toolkit(
         "counter",
         counting_tool.toolkit(),
-        function_names=("append", "fail", "fail_once", "text", "count", "answer"),
+        function_names=("append", "fail", "fail_once", "text", "count", "answer", "keys"),
     ):
         stack = stack_type(tmp_path, counting_tool, **owner_options)
         try:

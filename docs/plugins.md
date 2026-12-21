@@ -756,6 +756,9 @@ async def run_reads_first(ctx: ToolBeforeBatchContext) -> None:
 
 ### Redacting credentials
 
+The built-in `shell.run_worker_command` appears as `run_shell_command` to [tool hooks](hooks.md#gate), so existing shell policies continue to apply.
+Check `ctx.arguments.get("worker")` when your policy needs to distinguish a named-worker call.
+
 To keep or show text from a tool call, such as a shell command or a search query, without the credentials it may carry, pass it through `redact_sensitive_text` from `mindroom.plugin_api`, which needs plugin API 1.17:
 
 ```python
@@ -1907,7 +1910,6 @@ Implement unused optional methods as no-ops, returning `None` or `MemoryEntrypoi
 
 An empty result or missing read is not a refusal; raise `MemoryNotFoundError(memory_id)` for a missing mutation target, `MemoryPolicyError()` to refuse access, and `MemoryBackendUnavailableError()` for an outage.
 The last two report `Memory access denied.` and `Memory backend unavailable.`, respectively; unexpected provider errors are reported as unavailable without their raw details.
-A refusal during automatic recall or entrypoint loading stops the reply before model dispatch, whereas a failed automatic save does not undo a delivered reply.
 Only put a safe partial-search notice in `MemorySearchOutcome.degraded_reason`, never a denial or a raw provider error.
 
 ### Prompt reuse and reply references
@@ -1917,11 +1919,17 @@ Opt into `supports_entrypoint_context` only for stable, file-like text safe for 
 Keep dynamic or audience-dependent material in recall, not the preamble.
 Turn-local placement does not erase replayed history, summaries, saved tool results, displayed progress, provider caches, or earlier replies, and a final transform cannot take back text already streamed or data already seen by the model.
 
+A denial or outage during automatic recall or entrypoint loading, including an entrypoint reload after compaction, aborts preparation of a fresh reply before its model request is dispatched.
+A refusal from a tool during generation affects only that operation, and a deferred save failure does not undo a delivered reply.
+These pre-generation checks do not cover resumed attempts that reuse stored prompts, prior history or summaries, or changes to the audience or policy after recall.
+
 Call `ctx.expose(token)` for every contribution you return to a reply, including recall, search, list, get, and any similar rows returned by add.
 For an entrypoint, record a reference to the entire reusable source on each turn it is read, even if MindRoom keeps its previous copy in the preamble.
 `ctx.turn_id` matches the response hooks for the same turn, including team member calls and replies resumed after approval, and is `None` outside a turn.
 `ctx.exposures` returns an immutable tuple of contributions so far, `()` for an empty reply ledger, or `None` when there is no reply ledger.
 A deferred `store_conversation` receives the completed reply's frozen tuple, including contributions after approval, and `ctx.expose()` has no effect there or on detached calls.
+Exposure records are provenance, not permission to publish.
+Plugin API 1.71 does not provide a send-time authorization hook that rechecks reply memory against the live audience.
 Use non-secret strings and see [Reply memory exposures](hooks.md#reply-memory-exposures) for the snapshots, approval retention, and delivered event ID.
 
 ## Event sources
@@ -2194,6 +2202,8 @@ A plugin that uses the bridge states `"mindroom_plugin_api": "1.21"` in its mani
 
 A route reaches a worker service of its own plugin, or a server the agent runs in its worker, such as a web app it started from its shell, through `await worker_relay(connection, target)` from `mindroom.plugin_http`.
 `target` is the `worker_target` of an `AgentWorkspace` that `agent()` or `agents()` returned, so the caller's room and agent checks have run, or one a tool of the plugin recorded, also [across restarts](#keeping-a-target-across-restarts).
+An `AgentWorkspace` obtained by room and agent reaches the normal worker.
+To relay to a server started in a [thread worker](deployment/sandbox-proxy.md#thread-workers), use the target captured by a tool in that turn rather than rebuilding it from the room and agent.
 A tool with `requires_primary_runtime=True` passes its plugin's [context](#plugin-context) instead of `connection`, and only its own agent's `resolve_worker_target()`, since the relay checks no caller.
 It never starts the worker: it answers 503 with `The agent's worker is not running.` until the agent's first tool call there or an `ensure_worker_service` starts it, and after idle cleanup stops it, and 503 without a dedicated worker backend.
 

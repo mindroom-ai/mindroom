@@ -6,8 +6,8 @@ from typing import TYPE_CHECKING
 
 import pytest
 
+from mindroom.config.worker_backend import WorkerBackendError
 from mindroom.constants import resolve_runtime_paths
-from mindroom.workers.backend import WorkerBackendError
 from mindroom.workers.backends._config_helpers import (
     read_bool_env,
     read_env,

@@ -6,9 +6,8 @@ import math
 import time
 from typing import TYPE_CHECKING
 
+from mindroom.config.worker_backend import WorkerBackendError, WorkerBackendKind, worker_backend_kind
 from mindroom.runtime_env_policy import SANDBOX_RUNTIME_ENV_BY_KEY
-from mindroom.workers.backend import WorkerBackendError
-from mindroom.workers.backend_kinds import WorkerBackendKind, worker_backend_kind
 
 if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths

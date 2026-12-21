@@ -521,6 +521,26 @@ class ConversationStore:
         usage = run_usage_snapshot(run) if record_usage else None
         return self._save(session, _stored_dict(run), run_kind(run), usage=usage, state=state)
 
+    def save_replay_seed(self, session: ConversationSession, runs: Sequence[RunRecord]) -> None:
+        """Insert fresh completed replay runs together, without copying usage or mirroring the session."""
+        if not runs:
+            return
+
+        def write(connection: Connection) -> bool:
+            created = ensure_session_row(connection, self.names, session) is not None
+            for run in runs:
+                saved = _write_run(connection, self.names, session.session_id, _stored_dict(run), "agent", False, {})
+                if saved.outcome != "written":
+                    msg = "A replay seed run was refused by conversation storage."
+                    raise ValueError(msg)
+            _move_update_time(connection, self.names, session.session_id, int(time()))
+            return created
+
+        if self.write_transaction(session.session_id, write):
+            report_created_row(session)
+        if self.activity_scope is not None:
+            notify_session_activity(SessionActivity(self.activity_scope, session.session_id))
+
     def save_interrupted_record(
         self,
         session: ConversationSession,

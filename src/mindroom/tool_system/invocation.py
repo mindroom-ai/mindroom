@@ -106,6 +106,11 @@ class ToolCallContext:
     tool_output_reader: ToolOutputReader | None = None
     # A person's grant to execute this call (including a matching timed grant), not approval by policy alone.
     human_approved: bool = False
+    # An exact worker approval binds the placement it showed, even if the name was still free.
+    approved_worker_digest: str | None = None
+    worker_approval_options: Mapping[str, object] | None = None
+    # A prepared dispatch can recheck its exact call on the owning loop after a blocking worker start.
+    reauthorize: Callable[[], None] | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -277,6 +282,13 @@ def _items(value: object) -> list[Any]:
     return value if isinstance(value, list) else []
 
 
+def _strict_boolean_error(function: ToolFunction, arguments: Mapping[str, object]) -> str | None:
+    for name in function.strict_boolean_arguments:
+        if (value := arguments.get(name)) is not None and not isinstance(value, bool):
+            return f"{name} must be a boolean or null."
+    return None
+
+
 def parse_tool_arguments(
     raw_arguments: str | None,
     function: ToolFunction,
@@ -305,6 +317,8 @@ def parse_tool_arguments(
         return None
     if not isinstance(decoded, dict):
         return ToolArgumentError(_NOT_AN_OBJECT_ERROR_TEXT, "not_object")
+    if error_text := _strict_boolean_error(function, decoded):
+        return ToolArgumentError(error_text, "decode")
     cleaned = {
         name: value
         if name in function.literal_arguments or (function.offer_service and name == SERVICE_ARGUMENT)
@@ -330,6 +344,8 @@ async def run_tool_call(
     running from its stored arguments is as clean as a freshly parsed one.
     """
     call = ToolCall(function=function, arguments=model_arguments(arguments or {}, function), context=context)
+    if error_text := _strict_boolean_error(function, call.arguments):
+        return CallResult("failed", error=ValueError(error_text))
     runtime = get_tool_runtime_context()
     output_path = normalize_output_path_argument(call.arguments.get(OUTPUT_PATH_ARGUMENT))
     if runtime is not None and not runtime.tool_output_paths and output_path is not None:

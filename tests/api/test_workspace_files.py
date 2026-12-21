@@ -31,9 +31,23 @@ from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.main import Config
 from mindroom.constants import resolve_runtime_paths
+from mindroom.requester_identity import agent_instances
+from mindroom.session_storage.agent_storage import create_session_storage
+from mindroom.workers.backends._dedicated_worker_common import plan_scoped_workspace_mounts
 from mindroom.workspace_files import operations, raw, watch
 from tests.access_schema_support import joined_members_response
-from tests.api.test_plugin_room_agents import ALICE, BOB, CAROL, ROOM, _agents, _Room, _room, _turn_root
+from tests.api.test_plugin_room_agents import (
+    ALICE,
+    BOB,
+    CAROL,
+    ROOM,
+    _agents,
+    _Room,
+    _room,
+    _turn,
+    _turn_root,
+    _turn_worker,
+)
 from tests.runtime_fixture_helpers import test_runtime_paths
 from tests.test_plugin_client_stream import _serving
 from tests.workspace_files.test_watch import broken_scan
@@ -137,6 +151,30 @@ def test_an_agent_whose_tools_reach_no_files_opens_no_workspace(tmp_path: Path) 
     assert client.get(ALICE, "chat", "folder").status_code == 403
 
 
+@pytest.mark.parametrize("scratch", [False, True], ids=["ordinary", "scratch"])
+def test_room_omits_workspaces_backed_only_by_unavailable_workers(tmp_path: Path, *, scratch: bool) -> None:
+    """A worker-only shell grants neither a workspace nor terminal discovery in scratch mode."""
+    env = {"MINDROOM_WORKER_BACKEND": "kubernetes"}
+    if scratch:
+        env["MINDROOM_KUBERNETES_SCRATCH_WORKER_URL_TEMPLATE"] = "https://workers.example.org/{worker}"
+    coder = AgentConfig(
+        display_name="Coder",
+        tools=["shell"],
+        worker_tools=["shell"],
+        terminals="type",
+        access={"users": [ALICE]},
+    )
+    client = _Client(_room(tmp_path, {"coder": coder}, **env))
+    advertised = {
+        "agent_user_id": client.room.ids["coder"],
+        "display_name": "Coder",
+        "private": False,
+        "files": "write",
+        "terminal": "type",
+    }
+    assert client.workspaces(ALICE).json() == {"workspaces": [] if scratch else [advertised]}
+
+
 def test_bob_reads_but_cannot_change_and_carol_cannot_open(client: _Client) -> None:
     """A caller who may not post reads (200) and is refused every change (403); one the agent refuses gets 403."""
     assert client.put(ALICE, "coder", "file", {"path": "plan.md", "content": "# Plan\n"}).status_code == 200
@@ -176,6 +214,126 @@ def test_a_save_before_the_agent_s_first_turn_makes_the_workspace_a_turn_would(t
     assert saved.json()["etag"] == _etag(b"Dear diary\n")
     assert (root / "today" / "entry.md").read_text() == "Dear diary\n"
     assert _turn_root(client.room, "diary", ALICE) == root
+
+
+@pytest.fixture
+def room_with_private_siblings(tmp_path: Path, prior_use: str) -> _Room:
+    """Build a room whose two private agents use one requester worker."""
+    template = tmp_path / "template"
+    (template / "docs").mkdir(parents=True)
+    (template / "docs" / "starter.md").write_text("Starter", encoding="utf-8")
+    parent = AgentConfig(
+        display_name="Parent",
+        tools=["file"],
+        private=AgentPrivateConfig(per="user"),
+        access={"users": [ALICE]},
+    )
+    child = AgentConfig(
+        display_name="Child",
+        tools=["file"],
+        private=AgentPrivateConfig(
+            per="user",
+            root={"historical-ancestor": "new", "prepared-ancestor": "old"}.get(prior_use),
+            template_dir="template",
+            knowledge={"path": "docs"},
+        ),
+        access={"users": [ALICE]},
+    )
+    return _room(tmp_path, {"parent": parent, "child": child})
+
+
+@pytest.mark.parametrize(
+    ("prior_use", "first_write"),
+    [
+        ("none", "file"),
+        ("none", "folder"),
+        ("session", "file"),
+        ("historical-ancestor", "file"),
+        ("prepared-ancestor", "file"),
+    ],
+)
+def test_first_write_to_a_prepared_workspace_materializes_it(
+    room_with_private_siblings: _Room,
+    prior_use: str,
+    first_write: str,
+) -> None:
+    """The first save or folder creation initializes a prepared workspace, even for a discoverable agent."""
+    room = room_with_private_siblings
+    child = room.config.agents["child"]
+    client = _Client(room)
+    assert client.put(ALICE, "parent", "file", {"path": "parent.md", "content": "Parent"}).status_code == 200
+    worker_key = _turn_worker(room, "parent", ALICE)
+    assert worker_key is not None
+    runtime = _turn(room, "child", ALICE)
+    root = runtime.workspace.root
+    original = config = room.config
+    if prior_use == "session":
+        create_session_storage("child", config, room.paths, runtime.execution.execution_identity)
+    elif prior_use.endswith("ancestor"):
+        assert client.put(ALICE, "child", "file", {"path": "old.md", "content": "Previous root"}).status_code == 200
+        assert client.delete(ALICE, "child", "entry", path="docs/starter.md").status_code == 204
+        assert not runtime.state_root.exists()
+        config = _switch_private_root(room, child, "new/workspace")
+        root = root.parent / "new/workspace"
+    expected = [] if prior_use == "none" else [("child", ALICE)]
+    assert not root.exists()
+    assert agent_instances(config, room.paths, ["child"]) == expected
+    plan_scoped_workspace_mounts(
+        worker_key=worker_key,
+        local_shared_storage_root=room.paths.storage_root,
+        worker_visible_shared_storage_root=room.paths.storage_root,
+        private_agent_names=None,
+        resolved_agent_policies=config.get_agent_policies(),
+        create_shared=True,
+    )
+    assert root.is_dir()
+    assert client.get(ALICE, "child", "folder").json()["entries"] == []
+    assert agent_instances(config, room.paths, ["child"]) == expected
+
+    if prior_use.endswith("ancestor"):
+        # A pending new leaf must not reinitialize the old one or lose the pending scaffolding on a revert.
+        room.serve(original)
+        room.apply(original)
+        assert client.put(ALICE, "child", "file", {"path": "old.md", "content": "Edited"}).status_code == 200
+        assert not (runtime.workspace.root / "docs" / "starter.md").exists()
+        if prior_use == "prepared-ancestor":
+            config = _switch_private_root(room, child, "new")
+            root = root.parent
+        else:
+            room.serve(config)
+            room.apply(config)
+
+    if first_write == "file":
+        _assert_starter_already_exists(client)
+        assert client.put(ALICE, "child", "file", {"path": "new.md", "content": "Saved"}).status_code == 200
+    else:
+        assert client.post(ALICE, "child", "folder", {"path": "new"}).status_code == 204
+        assert (root / "new").is_dir()
+
+    assert (root / "docs" / "starter.md").read_text(encoding="utf-8") == "Starter"
+    [knowledge_link] = (root / "knowledge").iterdir()
+    assert knowledge_link.is_symlink()
+    assert knowledge_link.resolve() == root / "docs"
+    assert agent_instances(config, room.paths, ["child"]) == [("child", ALICE)]
+
+    if prior_use == "prepared-ancestor":
+        # Completing the parent path must not claim an independently prepared descendant.
+        _switch_private_root(room, child, "new/workspace")
+        _assert_starter_already_exists(client)
+
+
+def _assert_starter_already_exists(client: _Client) -> None:
+    conflict = client.put(ALICE, "child", "file", {"path": "docs/starter.md", "content": "Wrong", "create": True})
+    assert conflict.status_code == 409
+
+
+def _switch_private_root(room: _Room, child: AgentConfig, root: str) -> Config:
+    assert child.private is not None
+    moved_child = child.model_copy(update={"private": child.private.model_copy(update={"root": root})})
+    config = Config(agents=room.config.agents | {"child": moved_child}, server_emoji={"enabled": True})
+    room.serve(config)
+    room.apply(config)
+    return config
 
 
 def test_a_save_with_a_stale_etag_answers_409_with_the_current_one(client: _Client) -> None:

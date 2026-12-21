@@ -7,15 +7,10 @@ import time
 
 import httpx
 
+from mindroom.config.worker_backend import WorkerBackendError, WorkerBackendKind
 from mindroom.runtime_env_policy import SANDBOX_RUNTIME_ENV_BY_KEY
 from mindroom.tool_system.worker_routing import worker_dir_name
-from mindroom.workers.backend import (
-    WorkerBackendDefaults,
-    WorkerBackendError,
-    effective_idle_status,
-    filter_and_sort_worker_handles,
-)
-from mindroom.workers.backend_kinds import WorkerBackendKind
+from mindroom.workers.backend import WorkerBackendDefaults, effective_idle_status, filter_and_sort_worker_handles
 from mindroom.workers.backends._lifecycle import (
     DEFAULT_IDLE_TIMEOUT_SECONDS,
     WorkerLifecycleState,

@@ -431,6 +431,10 @@ def _batch_facts(ordered_pending_events: list[PendingEvent]) -> IngressFacts:
         ),
         original_sender=relayed.original_sender,
         original_sender_is_human=relayed.original_sender_is_human,
+        _mixed_authorship=not all(
+            event.facts.physical_sender == latest.physical_sender and event.facts.origin._human_authored
+            for event in ordered_pending_events
+        ),
         hook_source=next(iter(hook_sources), None),
         automation_origin=next(
             (event.facts.automation_origin for event in ordered_pending_events if event.facts.automation_origin),

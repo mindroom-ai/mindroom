@@ -398,7 +398,7 @@ async def test_progress_write_failure_does_not_change_the_workflow_outcome(
 async def test_restart_clears_progress_before_the_next_attempt_starts(stack: WorkflowStack) -> None:
     """Recovery retires the old attempt's progress even while the new attempt waits for its job."""
     await _started(stack)
-    await nodes_module.set_status(stack.engine, stack.attempt, "Checking samples")
+    await nodes_module.write_progress(stack.engine, stack.attempt, "Checking samples", status=True)
 
     await stack.restart(kill=True)
     assert await stack.recover() == []
@@ -1688,6 +1688,7 @@ def _script_runtime(
         pass_timeout_seconds=30.0,
         retention_seconds=3600.0,
         after_reconcile=None,
+        workflow_control_changed=asyncio.Event(),
     )
 
 

@@ -24,7 +24,7 @@ from contextvars import ContextVar
 from dataclasses import asdict, replace
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, Self, cast
+from typing import TYPE_CHECKING, Any, Literal, Self, cast
 from unittest.mock import MagicMock, patch
 
 import httpx
@@ -45,6 +45,7 @@ from mindroom.browser.call_limit import browser_request_budget_seconds
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.main import Config
 from mindroom.config.runtime import load_config, validate_config_with_runtime
+from mindroom.config.worker_backend import WorkerBackendError, WorkerBackendKind
 from mindroom.constants import (
     RETAINED_MEDIA_MAX_BYTES,
     RuntimePaths,
@@ -60,6 +61,7 @@ from mindroom.hooks.registry import HookRegistry
 from mindroom.llm.media import Image
 from mindroom.message_target import MessageTarget
 from mindroom.runtime_env_policy import SHARED_CREDENTIALS_PATH_ENV, VENDOR_TELEMETRY_ENV_VALUES
+from mindroom.runtime_resolution import resolve_agent_execution
 from mindroom.shell.background_scope import ShellBackgroundScope, bind_shell_background_scope, shell_background_scope
 from mindroom.shell.environment import shell_subprocess_env
 from mindroom.tool_jobs.control import JobControl, job_control_context
@@ -120,11 +122,10 @@ from mindroom.tool_system.worker_routing import (
     resolve_worker_target,
     serialize_tool_execution_identity,
     subagent_worker_key,
+    thread_worker_key,
 )
 from mindroom.tools import apify
 from mindroom.workers import runtime as workers_runtime_module
-from mindroom.workers.backend import WorkerBackendError
-from mindroom.workers.backend_kinds import WorkerBackendKind
 from mindroom.workers.backends import static_runner as static_runner_module
 from mindroom.workers.backends.local import local_worker_state_paths_for_root
 from mindroom.workers.backends.static_runner import StaticSandboxRunnerBackend
@@ -5117,6 +5118,8 @@ def test_scoped_dedicated_worker_payload_preserves_resolved_worker_key(monkeypat
 class _SpecRecordingWorkerManager:
     """Record each worker spec a route ensures, answering with one ready handle."""
 
+    cleanup_locator = None
+
     def __init__(self) -> None:
         self.specs: list[WorkerSpec] = []
 
@@ -5139,6 +5142,10 @@ class _SpecRecordingWorkerManager:
             last_used_at=10.0,
             created_at=10.0,
         )
+
+    def touch_worker(self, worker_key: str, *, now: float | None = None) -> None:
+        """Accept activity updates from the proxy."""
+        del worker_key, now
 
 
 _PLACED_SUBAGENT_ID = "d" * 32
@@ -5226,6 +5233,134 @@ def test_unplaced_session_routes_to_its_normal_worker(monkeypatch: pytest.Monkey
 
     assert manager.specs == [WorkerSpec(target.worker_key)]
     assert route.worker_key == target.worker_key
+
+
+def _thread_identity(thread_id: str | None = "$thread-a") -> ToolExecutionIdentity:
+    return ToolExecutionIdentity(
+        channel="matrix",
+        agent_name="code",
+        requester_id="@alice:example.org",
+        room_id="!room:example.org",
+        thread_id=thread_id,
+        resolved_thread_id=thread_id,
+        session_id="!room:example.org:$thread-a",
+    )
+
+
+def _thread_route(
+    monkeypatch: pytest.MonkeyPatch,
+    identity: ToolExecutionIdentity,
+    *,
+    thread_workers: bool = True,
+    private_per: Literal["user", "user_agent"] = "user_agent",
+    backend: WorkerBackendKind = WorkerBackendKind.KUBERNETES,
+    tool_name: str = "shell",
+    configless: bool = False,
+) -> tuple[ResolvedWorkerTarget, _SpecRecordingWorkerManager, WorkerRoute]:
+    monkeypatch.setenv("MINDROOM_WORKER_BACKEND", backend.value)
+    monkeypatch.setenv("MINDROOM_WORKER_CLEANUP_INTERVAL_SECONDS", "60")
+    runtime_paths = _configure_proxy_runtime(monkeypatch, proxy_url=None, execution_mode=None)
+    agent = AgentConfig(
+        display_name="Code",
+        private=AgentPrivateConfig(per=private_per),
+        thread_workers=thread_workers,
+    )
+    config = Config(agents={"code": agent}, models={})
+    execution = resolve_agent_execution("code", config, runtime_paths, identity)
+    target = execution.tool_worker_target(config, runtime_paths)
+    manager = _SpecRecordingWorkerManager()
+    route, _handle = sandbox_proxy_module.worker_route(
+        runtime_paths=runtime_paths,
+        runtime_config=None if configless else config,
+        tool_name=tool_name,
+        function_name="run_shell_command",
+        worker_target=target,
+        worker_manager=cast("WorkerBackend", manager),
+        base_dir=None,
+    )
+    return target, manager, route
+
+
+def test_thread_worker_refuses_to_start_without_idle_cleanup(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Opted-in thread calls cannot silently share a worker or start one nobody retires."""
+    with pytest.raises(RuntimeError, match="Thread workers require idle worker cleanup"):
+        _thread_route(monkeypatch, _thread_identity())
+
+
+@pytest.mark.parametrize("backend", [WorkerBackendKind.KUBERNETES, WorkerBackendKind.DOCKER])
+def test_a_thread_worker_agent_runs_each_thread_in_a_worker_of_its_own(
+    monkeypatch: pytest.MonkeyPatch,
+    backend: WorkerBackendKind,
+) -> None:
+    """Each thread gets its own worker, which serves the normal worker's workspaces and credentials."""
+    with workers_runtime_module.idle_worker_cleanup_owner():
+        target, manager, route = _thread_route(
+            monkeypatch,
+            _thread_identity("$thread-a"),
+            backend=backend,
+            configless=True,
+        )
+        other, other_manager, _ = _thread_route(monkeypatch, _thread_identity("$thread-b"), backend=backend)
+    assert target.worker_key is not None
+
+    pinned = thread_worker_key(target.worker_key, "!room:example.org", "$thread-a")
+    assert manager.specs == [
+        WorkerSpec(pinned, state_scope_worker_key=target.worker_key, private_agent_names=frozenset({"code"})),
+    ]
+    assert (route.worker_key, route.worker_scope) == (pinned, "user_agent")
+    assert other.private_agent_names == target.private_agent_names
+    assert other_manager.specs[0].worker_key not in {pinned, target.worker_key}
+    assert other_manager.specs[0].state_scope_worker_key == target.worker_key
+
+
+@pytest.mark.parametrize(
+    ("thread_id", "thread_workers", "backend"),
+    [
+        (None, True, WorkerBackendKind.KUBERNETES),
+        ("$thread-a", False, WorkerBackendKind.KUBERNETES),
+        ("$thread-a", True, WorkerBackendKind.STATIC_RUNNER),
+    ],
+    ids=["no-thread", "setting-off", "static-runner"],
+)
+def test_a_call_without_a_thread_worker_uses_its_normal_worker(
+    monkeypatch: pytest.MonkeyPatch,
+    thread_id: str | None,
+    thread_workers: bool,
+    backend: WorkerBackendKind,
+) -> None:
+    """A room-level call, an agent without the setting, and a backend without dedicated workers keep one worker."""
+    target, manager, route = _thread_route(
+        monkeypatch,
+        _thread_identity(thread_id),
+        thread_workers=thread_workers,
+        backend=backend,
+    )
+
+    assert manager.specs == [WorkerSpec(target.worker_key, private_agent_names=frozenset({"code"}))]
+    assert route.worker_key == target.worker_key
+
+
+def test_a_dedicated_subagent_placement_wins_over_its_thread_worker(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A subagent given a worker of its own runs there, not in its thread's worker."""
+    identity = _thread_identity("$thread-a")
+    session_id = identity.session_id
+    assert session_id is not None
+
+    with dedicated_worker_placement(session_id, DedicatedWorkerPlacement(_PLACED_SUBAGENT_ID)):
+        target, manager, _route = _thread_route(monkeypatch, identity)
+
+    assert target.worker_key is not None
+    assert manager.specs[0].worker_key == subagent_worker_key(target.worker_key, _PLACED_SUBAGENT_ID)
+
+
+def test_ordinary_browser_and_shell_share_the_thread_worker(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The deployment flag does not split shell and browser on a non-Computer agent."""
+    monkeypatch.setenv("MINDROOM_WORKER_COMPUTER_ENABLED", "true")
+    with workers_runtime_module.idle_worker_cleanup_owner():
+        target, _, shell = _thread_route(monkeypatch, _thread_identity(), private_per="user")
+        _, _, browser = _thread_route(monkeypatch, _thread_identity(), private_per="user", tool_name="browser")
+    assert shell.worker_key == browser.worker_key == target.thread_worker_key
+    assert browser.worker_key != target.worker_key
 
 
 def test_proxy_surfaces_runner_http_detail(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -5610,7 +5745,7 @@ def test_shutdown_primary_worker_manager_resets_cached_runtime_manager() -> None
         def shutdown(self) -> None:
             shutdown_calls.append(self._name)
 
-    workers_runtime_module._PRIMARY_WORKER_MANAGER_ENTRY = workers_runtime_module._WorkerManagerEntry(
+    workers_runtime_module._PRIMARY_WORKER_MANAGER_ENTRIES[False] = workers_runtime_module._WorkerManagerEntry(
         manager=_FakeWorkerManager("cached"),
         config_signature=("docker", "cached"),
     )
@@ -5618,7 +5753,7 @@ def test_shutdown_primary_worker_manager_resets_cached_runtime_manager() -> None
     workers_runtime_module.shutdown_primary_worker_manager(timeout_seconds=0.0)
 
     assert shutdown_calls == ["cached"]
-    assert workers_runtime_module._PRIMARY_WORKER_MANAGER_ENTRY is None
+    assert not workers_runtime_module._PRIMARY_WORKER_MANAGER_ENTRIES
     assert workers_runtime_module._RETIRED_PRIMARY_WORKER_MANAGER_ENTRIES == []
 
 
@@ -5783,7 +5918,7 @@ def test_shutdown_primary_worker_manager_keeps_leased_retired_manager_tracked_un
 
     workers_runtime_module.shutdown_primary_worker_manager(timeout_seconds=0.0)
 
-    assert workers_runtime_module._PRIMARY_WORKER_MANAGER_ENTRY is None
+    assert not workers_runtime_module._PRIMARY_WORKER_MANAGER_ENTRIES
     assert [lease._entry] == workers_runtime_module._RETIRED_PRIMARY_WORKER_MANAGER_ENTRIES
     assert manager.shutdown_calls == 0
 
@@ -8665,9 +8800,16 @@ def test_proxy_shell_scope_keeps_bounded_deadline_under_job_control(monkeypatch:
         deadline: float | None,
         cancellation: worker_proxy_client_module.WorkerCallCancellation | None,
         on_frame: Callable[[dict[str, object]], None] | None = None,
+        max_line: int | None = None,
     ) -> dict[str, object] | None:
         deadlines.append(deadline)
-        return original_read(response, deadline=deadline, cancellation=cancellation, on_frame=on_frame)
+        return original_read(
+            response,
+            deadline=deadline,
+            cancellation=cancellation,
+            on_frame=on_frame,
+            max_line=max_line,
+        )
 
     paths = _configure_proxy_runtime(
         monkeypatch,

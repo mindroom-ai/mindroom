@@ -4,11 +4,11 @@ import { useState, useEffect } from 'react'
 import { useSubscription, type Subscription } from '@/hooks/useSubscription'
 import { createPortalSession, getPricingConfig, type PricingConfig } from '@/lib/api'
 import { logger } from '@/lib/logger'
-import Link from 'next/link'
-import { formatRecordedPrice, isDowngrade, trialDays } from '@/lib/pricing-config'
+import { formatRecordedPrice, isDowngrade } from '@/lib/pricing-config'
 import { currentPlanTier, planState } from '@/lib/plan-state'
 import { DashboardLoader } from '@/components/dashboard/DashboardLoader'
 import { Loader2, CreditCard, Check, RefreshCw } from 'lucide-react'
+import { CheckoutNotice, recoveryMessage, SubscriptionUnavailable, usePlanOptions } from './plan-options'
 
 /** What the subscription pays per billing cycle, or its plan's monthly price without a recorded amount. */
 function formatPrice(subscription: Subscription | null, plan: PricingConfig['plans'][string] | undefined): string {
@@ -19,6 +19,7 @@ function formatPrice(subscription: Subscription | null, plan: PricingConfig['pla
 
 export default function BillingPage() {
   const { subscription, loading, refresh } = useSubscription()
+  const options = usePlanOptions(subscription)
   const [redirecting, setRedirecting] = useState(false)
   const [pricingConfig, setPricingConfig] = useState<PricingConfig | null>(null)
   const [pricingLoading, setPricingLoading] = useState(true)
@@ -61,6 +62,8 @@ export default function BillingPage() {
     return <DashboardLoader message="Loading billing information..." />
   }
 
+  if (!subscription) return <SubscriptionUnavailable />
+
   if (!pricingConfig) {
     return (
       <div className="flex items-center justify-center h-96">
@@ -72,7 +75,6 @@ export default function BillingPage() {
   const state = planState(subscription)
   const hasPlan = state !== 'none'
   const activePlanTier = currentPlanTier(subscription)
-  const trialDayCount = trialDays(pricingConfig)
   const currentPlan = pricingConfig.plans[subscription?.tier || 'free']
   const features = currentPlan?.features || []
   const tierInfo = {
@@ -130,10 +132,10 @@ export default function BillingPage() {
 
       {/* Current Plan */}
       <div className="bg-white dark:bg-gray-800 rounded-lg p-6 shadow-sm">
-        <div className="flex items-start justify-between">
+        <div className="flex flex-wrap items-start justify-between">
           <div>
             <h2 className="text-xl font-bold mb-2 dark:text-white">Current Plan</h2>
-            <div className="flex items-center gap-3 mb-2">
+            <div className="flex flex-wrap items-center gap-3 mb-2">
               <span className={`px-3 py-1 rounded-full text-sm font-medium ${
                 subscription?.cancelled_at && subscription?.status !== 'cancelled'
                   ? 'bg-yellow-100 text-yellow-700 dark:bg-yellow-900/50 dark:text-yellow-300'
@@ -168,24 +170,16 @@ export default function BillingPage() {
               )}
             </div>
 
-            {!hasPlan && (
-              <p className="text-sm text-gray-600 dark:text-gray-400 mb-4">
-                Choose a plan to run a hosted MindRoom instance{trialDayCount > 0 ? `; your first plan starts with a ${trialDayCount}-day free trial` : ''}.{' '}
-                <Link href="/dashboard/billing/upgrade" className="font-semibold text-brand-700 hover:underline dark:text-brand-400">
-                  Choose a plan
-                </Link>
-              </p>
-            )}
-
-            {state === 'ended' && (
-              <p className="text-sm text-gray-600 dark:text-gray-400 mb-4">
-                Your plan ended. Choose a plan to start your hosted instance again.
-              </p>
+            {options === 'paused' && <CheckoutNotice />}
+            {options === 'recovery' && (
+              <p className="text-sm text-gray-600 dark:text-gray-400 mb-4">Your plan ended. {recoveryMessage}</p>
             )}
 
             {state === 'needs_billing' && (
               <p className="text-sm text-gray-600 dark:text-gray-400 mb-4">
-                Your hosted instance is stopped until billing is fixed. Update your payment method in the billing portal.
+                {subscription?.status === 'incomplete'
+                  ? 'A successful payment is required to run your hosted instance. Manage your subscription in the billing portal.'
+                  : 'Your hosted instance is stopped until billing is fixed. Update your payment method in the billing portal.'}
               </p>
             )}
 
@@ -280,7 +274,7 @@ export default function BillingPage() {
       </div>
 
       {/* Payment Method */}
-      <div className="bg-white dark:bg-gray-800 rounded-lg p-6 shadow-sm">
+      {options === 'manage' && <div className="bg-white dark:bg-gray-800 rounded-lg p-6 shadow-sm">
         <h2 className="text-xl font-bold mb-4 dark:text-white">Payment Method</h2>
         {activePlanTier && subscription?.stripe_subscription_id ? (
           <>
@@ -297,20 +291,20 @@ export default function BillingPage() {
         ) : (
           <>
             <p className="text-gray-600 mb-4">
-              {activePlanTier ? 'No payment method on file. Upgrade your plan to add a payment method.' : 'Choose a plan to add a payment method.'}
+              No payment method on file. Upgrade your plan to add a payment method.
             </p>
             <button
               onClick={() => window.location.href = '/dashboard/billing/upgrade'}
               className="text-brand-700 hover:text-brand-800 dark:text-brand-300 dark:hover:text-brand-200 font-medium"
             >
-              {activePlanTier ? 'Upgrade Plan →' : 'Choose a plan →'}
+              Upgrade Plan →
             </button>
           </>
         )}
-      </div>
+      </div>}
 
-      {/* Available Plans - Show for all users */}
-      <div className="bg-white dark:bg-gray-800 rounded-lg p-6 shadow-sm">
+      {/* Available Plans */}
+      {(options === 'manage' || options === 'recovery') && <div className="bg-white dark:bg-gray-800 rounded-lg p-6 shadow-sm">
         <h2 className="text-xl font-bold mb-4 dark:text-white">Available Plans</h2>
         <div className="grid md:grid-cols-3 gap-4">
           {Object.entries(pricingConfig.plans)
@@ -368,7 +362,7 @@ export default function BillingPage() {
             View all plans and billing options →
           </button>
         </div>
-      </div>
+      </div>}
     </div>
   )
 }

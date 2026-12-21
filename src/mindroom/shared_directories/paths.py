@@ -8,6 +8,7 @@ from functools import partial
 from typing import TYPE_CHECKING
 
 from mindroom.api.sandbox_exec import runner_storage_root
+from mindroom.config.worker_backend import worker_backend_kind
 from mindroom.runtime_env_policy import SANDBOX_RUNTIME_ENV_BY_KEY
 from mindroom.shared_directories.store import (
     is_shareable_agent,
@@ -19,7 +20,6 @@ from mindroom.shared_directories.store import (
 from mindroom.shared_directories.tool_roots import SharedDirectoryRoot
 from mindroom.tool_system.placement import sandbox_proxy_config, tool_placement
 from mindroom.tool_system.worker_routing import SHARED_DIRECTORIES_DIRNAME
-from mindroom.workers.backend_kinds import worker_backend_kind
 from mindroom.workers.runtime import worker_visible_storage_root
 
 if TYPE_CHECKING:
@@ -52,7 +52,7 @@ def agent_reads_shares_in_worker(config: Config, runtime_paths: RuntimePaths, ag
     agent_tools = resolve_agent_tools(config, agent_name, tools)
     placement = tool_placement(runtime_paths, tools)
     return any(
-        agent_tools.runs_in_worker(tool_name, placement)
+        agent_tools.ordinary_tool_route(tool_name, placement) is True
         for tool_name in agent_tools.tool_names
         if tool_name in _SHARE_READING_TOOLS
     )

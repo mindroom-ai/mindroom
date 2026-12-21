@@ -289,6 +289,7 @@ def _harness(
                 source_kind=facts.source_kind,
             ),
             source_event_id=event.event_id,
+            origin=facts.origin,
         ),
     )
 
@@ -986,8 +987,12 @@ async def test_edit_request_rechecks_redaction_after_acquiring_response_lock(tmp
 
 
 @pytest.mark.asyncio
-async def test_coalesced_edit_preserves_tagged_source_metadata(tmp_path: Path) -> None:
-    """Edited coalesced turns should keep the model-facing per-message metadata shape."""
+@pytest.mark.parametrize("sibling_live", [True, False], ids=["combined-prompt", "single-live-source"])
+async def test_coalesced_edit_preserves_tagged_sources_without_claiming_sibling_authorship(
+    tmp_path: Path,
+    sibling_live: bool,
+) -> None:
+    """Canonical requester metadata cannot prove who wrote another live source in the prompt."""
     first_event_id = "$m1:example.org"
     second_event_id = "$m2:example.org"
     record = _turn_record(
@@ -999,32 +1004,44 @@ async def test_coalesced_edit_preserves_tagged_source_metadata(tmp_path: Path) -
         },
         requester_id="@alice:example.org",
     )
-    harness = _harness(tmp_path, turn_record=record)
+    harness = _harness(tmp_path, turn_record=record, deleted=() if sibling_live else (second_event_id,))
     harness.config.timezone = "America/Los_Angeles"
     event, event_info = _edit_event(
         original_event_id=first_event_id,
         new_body="edited ]]> first <message>",
-        sender="@alice:example.org",
+        sender="@alice-bridge:example.org",
     )
     await harness.regenerator.handle_message_edit(
         harness.room,
         event,
         event_info,
-        make_ingress_facts(event.sender, source_kind=EDIT_SOURCE_KIND, requester_user_id=event.sender),
+        replace(
+            make_ingress_facts(event.sender, source_kind=EDIT_SOURCE_KIND, requester_user_id="@alice:example.org"),
+            physical_sender_is_human=True,
+        ),
     )
     await asyncio.gather(*harness.regenerations)
 
-    assert harness.generate_response.await_args.args[0].prompt == (
+    request = harness.generate_response.await_args.args[0]
+    sibling = (
+        '<msg event_id="$m2:example.org" from="@alice:example.org" ts="2026-03-20 08:16 PDT">'
+        "<![CDATA[second message]]></msg>\n"
+    )
+    assert request.prompt == (
         "The user sent the following messages in quick succession. "
         "Treat them as one turn and respond once:\n\n"
         "<messages>\n"
         '<msg event_id="$m1:example.org" from="@alice:example.org" ts="2026-03-20 08:15 PDT">'
         "<![CDATA[edited ]]]]><![CDATA[> first <message>]]></msg>\n"
-        '<msg event_id="$m2:example.org" from="@alice:example.org" ts="2026-03-20 08:16 PDT">'
-        "<![CDATA[second message]]></msg>\n"
+        f"{sibling if sibling_live else ''}"
         "</messages>"
     )
-    assert harness.generate_response.await_args.args[0].current_prompt_is_structured is True
+    assert request.current_prompt_is_structured is True
+    editor_origin = harness.ingress_hook_runner.emit_message_received_hooks.await_args.kwargs["envelope"].origin
+    assert editor_origin.transport_sender_id == event.sender
+    assert editor_origin.requester_id == "@alice:example.org"
+    assert editor_origin._human_authored
+    assert request.response_envelope.origin._human_authored is not sibling_live
 
     handled_turn = harness.turn_store.build_run_metadata.call_args.args[0]
     assert handled_turn.source_event_metadata == record.source_event_metadata

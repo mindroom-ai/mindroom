@@ -253,6 +253,7 @@ Matrix sync callback
 | `tool_jobs/wait_note.py` | Generated wait guidance and exact recognition for size-limited tool previews |
 | `tool_jobs/detached.py` | `DetachedSessionJobs` owns the private headless session journal and coalesced notices; `DetachedJobTurn` gates admission and drains active jobs for one send |
 | `delegation/background.py` | A subagent call's job: the child it is known by, its saved snapshot, its outcome, and its cleanup inside the generic execution owner |
+| `delegation/fork_policy.py` | Pinned execution policy for delegated jobs that inherit a workflow session fork |
 | `delegation/steering.py` | Parent-owned in-process mailbox for updates to a running managed subagent turn |
 | `delegation/job_approvals.py` | A child's approval requests, asked through the cards of the job that runs it |
 | `tool_jobs/instances.py` | Per-storage-root settings and lookup of the scoped or published runtime |
@@ -288,7 +289,7 @@ Matrix sync callback
 | `orchestration/workflow_runtime.py` | Builds the workflow store and engine on the script runtime, ties the engine's life to the orchestrator's, and follows each script-runtime pass by settling runs whose attempts ended, resuming interrupted ones with their owner's live context, and pruning runs past the script retention |
 | `orchestration/script_checks.py` | Bridges scheduled `script_check` triggers onto `script_runs`: headless `ToolRuntimeContext` reconstruction, decoupled cold-launch timeout and process-exit observation (`observe_process_exit`), and tracked background worker retirement/pruning |
 | `custom_tools/script.py` | `script` agent tool: start, inspect, cancel, and list the requester's background scripts |
-| `custom_tools/workflow.py` | `workflow_read` and `workflow_write` agent tools: reserve a workflow run and start it as its background job or wait for it inline, read, cancel or resume the requester's runs, continue a run's job after a restart, and resume a run for its requester's control event |
+| `custom_tools/workflow.py` | `workflow_read` and `workflow_write` agent tools: reserve a workflow run and start it as its background job or wait for it inline, read, cancel or resume the requester's runs, and admit inline steering and amendments from the direct Matrix owner, continue a run's job after a restart, and resume a run for its requester's control event |
 | `script_runs/manager.py` | Starts, polls, and cancels script runs in a worker or unsafe-local, and finalizes their cleanup |
 | `script_runs/store.py` | The primary-only SQLite store of script runs and their tool-call receipts, with atomic state transitions |
 | `script_runs/legacy_schema.py` | Script-run columns that older releases' databases lack |
@@ -306,12 +307,14 @@ Matrix sync callback
 | `workflow_constants.py` | Receipt and continuation keys and local workflow storage paths |
 | `workflow_runs/models.py` | Workflow run and node records, their states, dispatch handles, and the run ID |
 | `workflow_runs/store.py` | The SQLite store of workflow runs, nodes, usage entries, and log lines, with versioned migrations, spilled large results, and the epoch that every write of an attempt must name |
-| `workflow_runs/replay.py` | Pure replay rules: a call's digest, lane keys, what a submitted call does with the node saved at its key, dirty lanes, and stale nodes |
+| `workflow_runs/amendments.py` | Proposal lifecycle and continuation handoff for live workflow amendments |
+| `workflow_runs/replay.py` | Shared workflow replay decisions, wire and canonical request evidence, and protected prefix coverage |
 | `workflow_runs/engine.py` | The workflow engine: a run's attempts on the script runtime and the one check that admits each, per-run coordination state and concurrency places, working time, ending an attempt or run, and the run's state from its attempt |
 | `workflow_runs/budget_recovery.py` | Workflow agent admission and restart spend floors, including checkpoints whose usage has not settled |
 | `workflow_runs/nodes.py` | Script gateway calls and node dispatch: admitting and replaying saved calls on resume, tool nodes and delegated gates on the broker with their dispatch handles, reconciling unsettled nodes from their handles, and observing script exit after finish |
 | `workflow_runs/interactions.py` | Human questions and peer waits on the engine: posting and closing question cards, child agent `ask_user` waits and requester answers, and peer message send/wait and script `inbox()` waits |
 | `workflow_runs/agent_nodes.py` | The agents of a workflow run: an `agent()` or session turn call started as a subagent job under the rules of `run_subagent`, the wait for that job with working time and approval waits, schema correction retries, settling the node from the child's own runs, and live node prompts |
+| `workflow_runs/session_forks.py` | Workflow session cuts, pinned replay rows, and history-only seeding of isolated child sessions |
 | `workflow_runs/recovery.py` | Which interruptions of an attempt resume its run on its own, and the pass that deletes intents no job holds, records how ended attempts left their runs, and replays the runs that no unfinished job owns |
 | `workflow_runs/answers.py` | What a run posts in its thread and how people answer it: signable thread notices measured as edits and sent with retries, question IDs and cards posted idempotently and edited when closed, which answers count and why one does not, the client's answer event with its rejection, and `!answer` |
 | `workflow_runs/structured.py` | Structured agent output: checks a call's JSON Schema, builds the prompt that asks for a matching value, reads the value from an answer, and says what is wrong with it |
@@ -336,6 +339,7 @@ Matrix sync callback
 | `agents.py` | `create_agent`: builds one configured agent's toolkits, prompt, model provider, and surface into an `AgentBuild` |
 | `config/main.py` | Root Pydantic schema, validation, and serialization without loading providers or building tool registries |
 | `config/runtime.py` | Load authored YAML, expand the agent roster, and validate against providers and tool registries |
+| `config/worker_backend.py` | The accepted `MINDROOM_WORKER_BACKEND` selectors, their backend kinds, and scratch-only Kubernetes selection |
 | `config/authored_overrides.py` | Layers authored tool overrides and defines the sentinel that clears an inherited override |
 | `config/resolution.py` | What one agent, team, or scope gets from the config, with inherited settings applied (`resolve_scope`, `resolve_agent`, and one function per fact) |
 | `config/personal_rooms.py` | Opt-in personal-room settings and validation for commands, aliases, and message templates |
@@ -639,15 +643,17 @@ Matrix sync callback
 | `call_transcripts/external_access.py` | External destination eligibility, pinned private consent, and confirmed revocation at read, write, and delivery boundaries |
 | `call_transcripts/routes.py` | `/api/call-transcripts/v1` over client sessions or Matrix HTTP: exact destination verification, native join, external start or heartbeat, leave, pause, speech, and live lines; 404 while transcripts are off, except live agent calls |
 | `call_transcripts/transcriber.py` | Speech-to-text of one stretch of a call through `transcribe_speech`, recording its usage |
+| `call_transcripts/segments.py` | Upload-relative speech results and validation of optional remote splits without losing transcript text |
 | `call_transcripts/notes.py` | A finished call's notes from `calls.transcripts.notes_model`: what it was about, decisions, action items, and open questions |
 | `matrix_rtc/realtime_tts.py` | LiveKit TTS for cascaded calls on `gpt-realtime` models |
+| `matrix_rtc/live_webrtc.py` | Native GPT-Live WebRTC session for audio and consented video, with caller-bound delegation and media revocation |
 | `matrix_rtc/live_relay.py` | Targeted reliable LiveKit packet relay and speech-interruption generation on the audio child |
 | `matrix_rtc/live_desktop.py` | Authenticates a paired helper against the active screen publication and manages volatile encrypted desktop requests |
 | `matrix_rtc/live_control.py` | Narrows an authorized Desktop tool to one observation and one delegated live action |
 | `matrix_rtc/audio_process.py` | Main-process side of a GPT-Live call whose media runs in its own process, plus the idle process started ahead of the next call |
 | `matrix_rtc/audio_child.py` | Child process that runs one GPT-Live call's LiveKit room, frame encryption, and agent session away from the MindRoom event loop |
 | `matrix_rtc/screen_share.py` | Authenticated publication consent, replay and freshness checks, and revocable turn-local image access in the primary process |
-| `matrix_rtc/screen_track.py` | The single encrypted screen subscription in the audio process, with a bounded, volatile JPEG slot |
+| `matrix_rtc/screen_track.py` | The single consent-bound screen subscription in the audio process, with a bounded, volatile JPEG slot |
 | `matrix_rtc/audio_protocol.py` | Length-prefixed JSON frames between MindRoom and a call's audio process |
 | `tool_system/agent_tools.py` | The toolkits one agent may use per turn (`AgentTools.candidates`) and where each runs |
 | `tool_system/placement.py` | Sandbox settings and the decision to run a tool in the primary or in a worker |
@@ -665,9 +671,10 @@ Matrix sync callback
 | `tool_system/dedicated_threads.py` | One thread per blocking call of a background job or worker proxy call, outside the bounded shared pools |
 | `workers/in_flight.py` | Workers with a call in flight, which idle cleanup refreshes before it runs |
 | `workers/named.py` | The workers a reply's shell calls name: the reply's ownership of them until it and its background jobs end, the limits a new one is admitted under, and their removal |
-| `workers/placements.py` | The sessions whose worker-routed calls run in a dedicated subagent worker, bound for each attempt of such a child |
+| `workers/command_files.py` | Bounded descriptor-relative file exchange for explicit worker commands. |
+| `workers/placements.py` | Conversation thread placements and session-bound dedicated subagent placements |
 | `workers/protocol.py` | The typed requests and responses the primary and its sandbox runners exchange, and the worker protocol version both check |
-| `workers/backend_kinds.py` | The worker backends `MINDROOM_WORKER_BACKEND` can select, the one table of its accepted values, and which backends are dedicated |
+| `workers/backend_kinds.py` | Whether worker calls see an agent workspace and whether delegation explicitly requests a dedicated worker |
 | `workers/progress.py` | Warmup progress of the workers a dedicated Docker or Kubernetes backend starts, sent to every caller waiting on the same worker |
 | `workers/backends/dedicated_launch.py` | The runner environment and startup manifest every dedicated Docker or Kubernetes worker starts with, from its backend's container layout |
 | `shell/process.py` | Managed OS process lifecycle, Linux idle/systemd slice launch wrapping, and Bash 126/127 launch classification (with `shell/_process_target.py` for verified cgroup v2 scope/session targeting and `shell/parent_death_exec.py` for parent-death supervision) |
@@ -842,8 +849,7 @@ Matrix sync callback
 | `custom_tools/thread_links.py` | Agent tool for listing, adding, and removing thread links |
 | `custom_tools/thread_link_access.py` | Requester and audience authorization for link evidence |
 | `custom_tools/thread_link_delivery.py` | Best-effort links after fresh Matrix message sends |
-| `custom_tools/thread_link_markers.py` | Link marker verification, pairing, and writes |
-| `custom_tools/thread_link_reads.py` | Bounded discovery and pagination of visible thread links |
+| `custom_tools/thread_link_markers.py` | Direct-peer verification, listing, and marker writes |
 | `custom_tools/thread_move.py` | Copies a thread the requester can read into another room with mention-guarded attribution; tags stay in the source room, where the tool posts a move notice and resolves the original |
 | `custom_tools/computer_announcement.py` | Tool hook that shows a chat_ui agent's worker computer in MindRoom Chat on its first worker browser call in a conversation |
 | `tools/react.py` | Tool-catalog registration for the reaction-only tool |
@@ -885,12 +891,14 @@ Matrix sync callback
 ## Persistent State
 
 [Data Persistence](../deployment/storage.md#data-persistence) lists the main directories under the storage root (`mindroom_data/` by default, overridable via `MINDROOM_STORAGE_PATH`).
-An agent's conversation database is `agent_state/agents/<agent>/sessions/<agent>.db` by default. Private agents keep the same per-agent layout under `agent_state/private_instances/<scope>/<agent>/`.
+An agent's conversation database is `agent_state/agents/<agent>/sessions/<agent>.db` by default.
+Private agents keep the same per-agent layout under `agent_state/private_instances/<scope>/<agent>/`.
 Its tables are named after its sessions table `<agent>_sessions`: `_log_runs` holds a row per run, `_log_messages` a row per stored message, `_log_tools` a row per tool execution, `_log_summaries` the compaction summary rows, `_log_removed` the runs that edits and redactions removed, `_log_meta` the layout version, run counter, and owner, and `_usage` the usage ledger.
 A database converted from the Agno layout keeps its pre-conversion copy beside it as `<agent>.db.pre-storage-v2`, and one converted from layout version 2 or 3 as `<agent>.db.pre-storage-v4`.
 `tracking/personal_agents.json` is the roster of agents generated from `personal_agents` templates, read on every config load.
 `tracking/contacts.json` holds the contacts between personal agents and people, written only by the primary.
-`tracking/agent_activity.sqlite` is the primary-written, retention-bounded native activity audit index. Approval rows keep metadata and link to the Matrix card without copying its arguments.
+`tracking/agent_activity.sqlite` is the primary-written, retention-bounded native activity audit index.
+Approval rows keep metadata and link to the Matrix card without copying its arguments.
 `tracking/listening_markers.json` holds where each listening agent has heard each listened room up to.
 `tracking/tailnet_ssh.json` holds link IDs, hostnames, and host private keys by worker key; only the primary writes it, and no worker mounts it.
 `call_transcripts/calls.db` holds live and recently ended calls between people, each call's lines until its transcript message is posted, what each call's row was last edited to say, who paused each call and since when, and when each person's app last checked in to each call.

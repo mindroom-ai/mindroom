@@ -13,6 +13,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 import pytest
+from structlog.testing import capture_logs
 
 from mindroom.agent_loop.output_limit import OutputLimitPolicy
 from mindroom.history import message_content
@@ -26,11 +27,17 @@ from mindroom.history.request_messages import (
     build_request,
     build_resume_request,
     filter_tool_calls,
+    replayed_history,
     scope_history_messages,
 )
 from mindroom.history.storage import new_scope_session
 from mindroom.history.summary_message import compaction_summary_message, mark_summary_follows
-from mindroom.history.types import HistoryScope, ScopeSummary
+from mindroom.history.types import (
+    NO_STORED_HISTORY,
+    HistoryScope,
+    ResolvedReplayPlan,
+    ScopeSummary,
+)
 from mindroom.hooks.enrichment import continuation_notice_message, runtime_enrichment_message
 from mindroom.llm.media import VIEWED_IMAGE_ID_PREFIX, Audio, File, Image, Video
 from mindroom.llm.message_meta import MessageMeta, ModelProvenance
@@ -39,6 +46,7 @@ from mindroom.llm.runs import AnyRunRecord, RunRecord, RunStatus, TeamRunRecord
 from mindroom.media_inputs import MediaInputs
 from mindroom.run_metadata_keys import MATRIX_EVENT_ID_METADATA_KEY
 from mindroom.session_storage.types import ConversationSession
+from tests.history_helpers import replay_settings
 from tests.llm.agno_dict_helpers import stored_run_record
 from tests.session_storage.goldens import LEGACY_AGNO3, loaded_sessions
 from tests.support.sessions import seed_session
@@ -60,6 +68,53 @@ _SUMMARY = ScopeSummary(
     updated_at=datetime(2027, 1, 15, tzinfo=UTC),
 )
 _SUMMARY_FOLLOWS = MessageMeta(compaction_summary_follows=True)
+
+
+@pytest.mark.parametrize("case", ["limited", "unlimited", "summary-only", "disabled", "unavailable"])
+def test_final_replay_reports_actual_visible_and_selected_messages(case: str) -> None:
+    session = replace(
+        new_scope_session(session_id="replay", scope=_AGENT),
+        runs=[
+            _agent_run("old", messages=[Message(role="user", content="old question")]),
+            _agent_run(
+                "recent",
+                messages=[
+                    Message(role="user", content="recent question"),
+                    Message(role="assistant", tool_calls=[{"id": "tool-1"}]),
+                    Message(role="tool", tool_call_id="tool-1", content="tool result"),
+                    Message(role="assistant", content="recent answer"),
+                ],
+            ),
+            _agent_run("hidden", messages=[Message(role="user", content="hidden question")], status=RunStatus.paused),
+        ],
+        summary=_SUMMARY,
+    )
+    plan = ResolvedReplayPlan(mode="configured", estimated_tokens=0, add_history_to_context=True)
+    tool_cap = None
+    limits = {}
+    if case == "limited":
+        plan = replace(plan, mode="limited", num_history_runs=1, num_history_messages=4)
+        tool_cap = 0
+        limits = {"num_history_runs": 1, "num_history_messages": 4, "max_tool_calls_from_history": 0}
+    elif case == "summary-only":
+        plan = replace(plan, num_history_runs=0)
+        limits = {"num_history_runs": 0}
+    elif case == "disabled":
+        plan = NO_STORED_HISTORY
+        limits = dict.fromkeys(("num_history_runs", "num_history_messages", "max_tool_calls_from_history"), 0)
+    settings = replay_settings(max_tool_calls_from_history=tool_cap)
+
+    with capture_logs() as logs:
+        history, summary = replayed_history(None if case == "unavailable" else session, _AGENT, settings, plan)
+
+    expected = {"limited": 2, "unlimited": 5, "summary-only": 0, "disabled": 0, "unavailable": 0}[case]
+    assert len(history) == expected
+    assert summary == (_SUMMARY if case not in {"disabled", "unavailable"} else None)
+    [event] = [entry for entry in logs if entry["event"] == "Persisted history replay materialized"]
+    counts = {"selected_messages": expected}
+    if case != "unavailable":
+        counts["available_messages"] = 5
+    assert event == {"event": "Persisted history replay materialized", "log_level": "info", **counts, **limits}
 
 
 def _golden(name: str) -> dict[str, Any]:

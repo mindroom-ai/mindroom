@@ -16,7 +16,7 @@ from mindroom.matrix_content_keys import ROUTE_EVENT_TYPE, SILENT_SCHEDULE_EVENT
 from mindroom.tool_system.events import tool_markers_in_text
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Mapping, Sequence
+    from collections.abc import AsyncIterator, Callable, Collection, Mapping, Sequence
 
 _MAX_EXACT_DELIVERY_SCAN_PAGES = 10
 
@@ -62,6 +62,37 @@ async def _backward_page(
         msg = f"{scan_name} room scan failed for {room_id}: {response}"
         raise RuntimeError(msg)  # noqa: TRY004
     return response
+
+
+async def recent_sender_messages(
+    client: nio.AsyncClient,
+    room_id: str,
+    *,
+    sender: str,
+    after_event_id: str | None,
+) -> AsyncIterator[nio.Event]:
+    """Read a bounded window of one sender's readable messages, stopping at a known root if supplied."""
+    token = None
+    seen_tokens: set[str] = set()
+    for _ in range(_MAX_EXACT_DELIVERY_SCAN_PAGES):
+        page = await _backward_page(client, room_id, token, ROOM_HISTORY_MESSAGE_TYPES, "sender history")
+        for event in page.chunk:
+            if not isinstance(event, (nio.Event, nio.BadEvent)):
+                continue
+            if event.event_id == after_event_id:
+                return
+            if not isinstance(event, nio.Event) or isinstance(event, nio.RedactedEvent) or event.sender != sender:
+                continue
+            source = event.source
+            if source.get("room_id") in (None, room_id) and source.get("type") == "m.room.message":
+                yield event
+        if not page.end:
+            return
+        if page.end in seen_tokens:
+            msg = f"sender history room scan repeated pagination token for {room_id}"
+            raise RuntimeError(msg)
+        token = page.end
+        seen_tokens.add(token)
 
 
 async def find_response_event_ids_via_room_messages(
@@ -340,4 +371,5 @@ __all__ = [
     "find_response_event_ids_via_room_messages",
     "find_route_event_id_via_room_messages",
     "missing_outbox_delivery_copy_indices_via_room_messages",
+    "recent_sender_messages",
 ]

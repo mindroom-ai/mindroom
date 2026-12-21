@@ -32,6 +32,7 @@ from mindroom.approval.manager import (
     initialize_approval_store,
 )
 from mindroom.approval.recovery import ApprovalRecovery
+from mindroom.approval.response import plan_approval_calls
 from mindroom.approval.tool_approval import (
     MatrixApprovalAction,
     ToolApprovalScriptError,
@@ -42,6 +43,7 @@ from mindroom.approval.tool_approval import (
     resolve_tool_approval_approver,
     shutdown_approval_runtime,
     tool_may_require_approval,
+    toolkit_approval_alias,
 )
 from mindroom.cli.config import _full_template
 from mindroom.cli.setup_matrix import unconfigured_self_hosted_matrix_selection
@@ -66,6 +68,7 @@ from mindroom.event_journal.models import (
     UnreadableMatrixDelivery,
 )
 from mindroom.event_journal.store import EventJournalStore
+from mindroom.llm.runs import ToolExecution
 from mindroom.matrix.large_messages import (
     _MATRIX_EVENT_HARD_LIMIT,
     _calculate_delivery_event_size,
@@ -76,6 +79,7 @@ from mindroom.reply_lifecycle import ApprovalFailureKind
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.requester_identity import mindroom_user_id
 from mindroom.response_sources import ResponseSources
+from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tools import approved_egress as _approved_egress  # noqa: F401 - registers the approval exemption
 from mindroom.tools import config_manager as _config_manager  # noqa: F401 - registers the approval exemptions
 from tests.approval_card_helpers import card_is_terminal, card_view
@@ -2093,40 +2097,109 @@ async def test_starter_config_asks_before_config_manager_changes_configuration(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tool_name", "toolkit_name"),
+    [
+        ("run_shell_command", None),
+        ("run_worker_command", "shell"),
+        ("run_worker_command", "openclaw_compat"),
+        ("run_worker_command", "plugin_worker"),
+    ],
+)
 async def test_shell_command_allowlist_only_approves_default_cwd_or_an_explicitly_matched_workdir(
     tmp_path: Path,
+    tool_name: str,
+    toolkit_name: str | None,
 ) -> None:
     """Changing the cwd falls through the command-only allowlist, but a rule can allow a named directory."""
     command = {"args": "cat report.txt"}
     config = Config(
         tool_approval=ToolApprovalConfig(
+            default="auto_approve",
             rules=[
-                ApprovalRuleConfig(match="run_shell_command", arguments=command, action="auto_approve"),
+                ApprovalRuleConfig(match=tool_name, arguments=command, action="auto_approve"),
                 ApprovalRuleConfig(
-                    match="run_shell_command",
+                    match=tool_name,
                     arguments={**command, "workdir": "reports"},
                     action="auto_approve",
                 ),
-                ApprovalRuleConfig(match="run_shell_command", action="require_approval", timeout_days=2),
+                ApprovalRuleConfig(match=tool_name, action="require_approval", timeout_days=2),
             ],
         ),
     )
     paths = test_runtime_paths(tmp_path)
-    for arguments in (command, {**command, "workdir": None}, {**command, "workdir": "reports"}):
-        assert await evaluate_tool_approval(config, paths, "run_shell_command", arguments, "mind", None) == (
-            False,
-            7 * 86400,
-        )
-    # Even spelling the default cwd explicitly requires a matching rule.
-    for workdir in ("/etc", "."):
+    worker_command = tool_name == "run_worker_command"
+    if worker_command:
+        command = {**command, "worker": "build"}
+    alias = toolkit_approval_alias(config, builtin_tool_registry(), toolkit_name, tool_name)
+    is_plugin = toolkit_name == "plugin_worker"
+    assert (alias is not None) is (worker_command and not is_plugin)
+    if alias is not None:
+        assert alias.judged_as == "run_shell_command"
+    explicit_workdir = {**command, "workdir": "reports"}
+    for arguments in (command, {**command, "workdir": None}, explicit_workdir):
+        assert await evaluate_tool_approval(
+            config,
+            paths,
+            tool_name,
+            arguments,
+            "mind",
+            alias,
+            toolkit_name=toolkit_name,
+        ) == (False, 7 * 86400)
+    # For built-in commands, even spelling the default cwd explicitly requires a matching rule.
+    for workdir in ("other", "."):
         arguments = {**command, "workdir": workdir}
-        assert await evaluate_tool_approval(config, paths, "run_shell_command", arguments, "mind", None) == (
-            True,
-            2 * 86400,
+        assert await evaluate_tool_approval(
+            config,
+            paths,
+            tool_name,
+            arguments,
+            "mind",
+            alias,
+            toolkit_name=toolkit_name,
+        ) == (not is_plugin, (7 if is_plugin else 2) * 86400)
+        # Static policy does not know the toolkit owner and must keep the fallback reachable.
+        assert tool_may_require_approval(config, tool_name, fixed_arguments=arguments)
+    assert tool_may_require_approval(config, tool_name, fixed_arguments=command)
+    assert not tool_may_require_approval(config, tool_name, fixed_arguments={**command, "workdir": None})
+    assert not tool_may_require_approval(config, tool_name, fixed_arguments=explicit_workdir)
+
+    if toolkit_name is not None:
+        tool = ToolExecution(tool_call_id="call", tool_name=tool_name, tool_args={**command, "workdir": "other"})
+        plan = await plan_approval_calls(
+            ((tool, "mind"),),
+            config=config,
+            runtime_paths=paths,
+            requester_id="@requester:localhost",
+            toolkit_owners={("mind", tool_name): toolkit_name},
+            room_id=None,
+            thread_id=None,
         )
-        assert tool_may_require_approval(config, "run_shell_command", fixed_arguments=arguments)
-    assert tool_may_require_approval(config, "run_shell_command", fixed_arguments=command)
-    assert not tool_may_require_approval(config, "run_shell_command", fixed_arguments={**command, "workdir": None})
+        [call] = plan.calls
+        assert call.human_approval_required is not is_plugin
+
+    if alias is not None:
+        # The worker-specific rule allows reports, but the real ordinary-shell alias still judges the cwd.
+        config.tool_approval.rules.extend(
+            [
+                ApprovalRuleConfig(
+                    match="run_shell_command",
+                    arguments={"args": command["args"]},
+                    action="auto_approve",
+                ),
+                ApprovalRuleConfig(match="run_shell_command", action="require_approval", timeout_days=3),
+            ],
+        )
+        assert await evaluate_tool_approval(
+            config,
+            paths,
+            tool_name,
+            explicit_workdir,
+            "mind",
+            alias,
+            toolkit_name=toolkit_name,
+        ) == (True, 3 * 86400)
 
 
 @pytest.mark.asyncio

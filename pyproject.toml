@@ -330,6 +330,9 @@ matrix_calls = [
   "livekit-agents[openai]>=1.8.9,<1.8.12",
 ]
 matrix-e2ee = []
+matrix_live_video = [
+  "aiortc>=1.17.2,<1.18",
+]
 matrix_message = []
 matrix_room = []
 matrix_user = []

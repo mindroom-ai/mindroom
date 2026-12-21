@@ -28,7 +28,7 @@ from mindroom.logging_config import current_log_file, exception_frames, get_logg
 from mindroom.matrix_rtc.audio_protocol import desktop_writable, encode_frame, encode_key, read_frame
 from mindroom.matrix_rtc.live_desktop import LiveDesktop, delegated_desktop
 from mindroom.matrix_rtc.live_relay import desktop_turn, valid_packet
-from mindroom.matrix_rtc.screen_share import ScreenConsent, ScreenShare
+from mindroom.matrix_rtc.screen_share import ScreenConsent, ScreenShare, native_control_action, verified_caller_turn
 from mindroom.matrix_rtc.voice_agent import LiveVoiceAgentOptions, LiveVoiceUsage
 
 if TYPE_CHECKING:
@@ -178,7 +178,7 @@ class ProcessLiveVoiceBridge:
         self._binding: str | None = None
         self._bound: asyncio.Event | None = None
         self._finishing = False
-        self._closing = False
+        self._close_task: asyncio.Task[None] | None = None
         self._closed = asyncio.Event()
         self._gone = asyncio.Event()
         self._termination_reported = False
@@ -189,6 +189,11 @@ class ProcessLiveVoiceBridge:
         self._screen_request: int | None = None
         self._channel = asyncio.get_running_loop().create_task(self._run_channel(main_socket))
 
+    @property
+    def media_e2ee(self) -> bool:
+        """The fixed mode passed to the audio child at startup."""
+        return self._encrypted
+
     def update_screen(
         self,
         share: ScreenShare,
@@ -197,25 +202,41 @@ class ProcessLiveVoiceBridge:
         allowed: Callable[[], bool],
         ack: Callable[[bool], None] | None = None,
         ready: Callable[[], bool] = lambda: True,
+        native_ready: Callable[[], None] | None = None,
+        parent_key: bytes | None = None,
     ) -> bool:
         """Report whether this publication was handled, so a pending Start remains retryable."""
 
         def authorized() -> bool:
-            return (
-                self._encrypted
-                and not self._closing
-                and not self._gone.is_set()
-                and self._roster == {share.identity}
-                and allowed()
-            )
+            return not self._delegation_stopped() and self._roster == {share.identity} and allowed()
 
         def available() -> bool | None:
             if not self._agent_started or not self._options or not ready():
                 return None
+            if native_ready is not None:
+                return self._options.native_video and self._options.on_native_exposure is not None
             check = self._options.screen_available
             return check() if check else False
 
-        return self._screen.update(share, active=active, allowed=authorized, ack=ack, available=available)
+        def mark_private() -> None:
+            assert self._options is not None
+            assert self._options.on_native_exposure is not None
+            self._options.on_native_exposure(share.device_id)
+
+        return self._screen.update(
+            share,
+            active=active,
+            allowed=authorized,
+            ack=ack,
+            available=available,
+            native_ready=native_ready,
+            native_admit=mark_private if native_ready is not None else None,
+            parent_key=parent_key,
+        )
+
+    def screen_capture_ready(self, share: ScreenShare) -> bool:
+        """Revalidate the native grant immediately before releasing the blank publisher."""
+        return self._screen.pending(share)
 
     def clear_screen(self) -> None:
         """Revoke vision and control without interrupting voice."""
@@ -277,11 +298,13 @@ class ProcessLiveVoiceBridge:
         if self._finishing:
             raise RuntimeError(unavailable)
         self.close_desktop()
+        share = self.current_screen_share()
         if (
-            not self._encrypted
+            share is None
+            or share.source != "screen"
+            or (share.identity, share.share_id) != (identity, share_id)
             or not self._agent_started
-            or self._closing
-            or self._termination_reported
+            or self._delegation_stopped()
             or not identity
             or self._roster != {identity}
             or str(UUID(share_id)) != share_id
@@ -335,6 +358,8 @@ class ProcessLiveVoiceBridge:
 
     def set_frame_key(self, participant_identity: str, key: bytes, key_index: int) -> None:
         """Install one participant's media frame key in the child."""
+        if participant_identity in self._roster:
+            self._screen.current()  # Revoke a derived sender before forwarding a changed parent key.
         self._send(
             {"type": "SetFrameKey", "identity": participant_identity, "key": encode_key(key), "index": key_index},
         )
@@ -353,6 +378,7 @@ class ProcessLiveVoiceBridge:
                 "api_key": options.api_key,
                 "voice": options.voice,
                 "speed": options.speed,
+                "native_video": options.native_video,
                 "instructions": instructions,
                 "greeting_instructions": options.greeting_instructions,
             },
@@ -361,27 +387,37 @@ class ProcessLiveVoiceBridge:
 
     def set_speaking_rate(self, rate: float) -> None:
         """Forward a speaking-rate adjustment to the child's live bridge."""
-        if not self._closing:
+        if self._close_task is None:
             self._send({"type": "SetSpeakingRate", "speed": rate})
 
-    async def aclose(self) -> None:
-        """Close the child's call, wait for its last events, then close the delegate."""
-        if self._closing:
+    def begin_close(self) -> None:
+        """Fence delegated work and signal Close before any teardown wait; keep reading final usage."""
+        if self._close_task is not None:
             return
-        self._closing = True
-        self.clear_screen()
-        if not self._gone.is_set():
-            self._send({"type": "Close"})
-            if not await self._wait_any(self._closed, self._gone, limit_s=_CLOSED_TIMEOUT_S):
-                logger.warning("call_audio_child_close_timed_out", timeout_s=_CLOSED_TIMEOUT_S)
-                self._child.kill()
+        self._close_task = asyncio.create_task(self._drain_close())
+        self._cancel_responds()
+        try:
+            self.clear_screen()
+        finally:
+            if not self._gone.is_set():
+                self._send({"type": "Close"})
+
+    async def aclose(self) -> None:
+        """Wait for the child's last events and close the responder once."""
+        self.begin_close()
+        assert self._close_task is not None
+        await asyncio.shield(self._close_task)
+
+    async def _drain_close(self) -> None:
+        if not self._gone.is_set() and not await self._wait_any(self._closed, self._gone, limit_s=_CLOSED_TIMEOUT_S):
+            logger.warning("call_audio_child_close_timed_out", timeout_s=_CLOSED_TIMEOUT_S)
+            self._child.kill()
         try:
             await asyncio.wait_for(self._child.wait(), _EXIT_TIMEOUT_S)
         except TimeoutError:
             self._child.kill()
         with contextlib.suppress(TimeoutError):
             await asyncio.wait_for(self._channel, _EXIT_TIMEOUT_S)
-        self._cancel_responds()
         await asyncio.gather(*self._responds.values(), return_exceptions=True)
         await self._finish_usage_saves()
         if self._options is not None and self._options.close_responder is not None:
@@ -436,30 +472,36 @@ class ProcessLiveVoiceBridge:
         elif kind == "DesktopPacket":
             self._receive_desktop(message["binding"], message["packet"])
         elif kind == "RespondRequest":
-            if "screen_frame" in message:
-                self._screen_request = message["req"]
-            self._responds[message["req"]] = asyncio.create_task(
-                self._respond(
-                    message["req"],
-                    message["prompt"],
-                    message.pop("screen_frame", None),
-                    message.get("desktop"),
-                ),
-            )
+            self._admit_respond(message)
         elif kind == "RespondCancel":
-            if (respond := self._responds.get(message["req"])) is not None:
+            if (respond := self._responds.get(message["req"])) is not None and not respond.cancelling():
                 respond.cancel()
         elif kind == "Closed":
             self._closed.set()
         else:
             self._dispatch_event(message)
 
+    def _admit_respond(self, message: dict[str, Any]) -> None:
+        has_screen_frame = "screen_frame" in message
+        # Transfer ownership even on refusal: the reader can retain its last IPC message while idle.
+        screen_frame = message.pop("screen_frame", None)
+        if self._delegation_stopped():
+            return
+        request = message["req"]
+        if has_screen_frame:
+            self._screen_request = request
+        self._responds[request] = asyncio.create_task(
+            self._respond(request, message["prompt"], screen_frame, message.get("desktop")),
+        )
+
     def _dispatch_event(self, message: dict[str, Any]) -> None:
         """Run the main-process callback for one event from the child's bridge."""
         kind = message["type"]
         options = self._options
         if kind == "ScreenFrame":
-            self._screen.sample(message["share_id"], message["capture_ts_ms"])
+            self._screen.sample(message["share_id"], message["capture_ts_ms"], generation=message.get("generation"))
+        elif kind == "ScreenReady":
+            self._screen.ready(message["share_id"], message["generation"])
         elif kind == "DiscardScreenFrame":
             if self._screen_request == message["req"]:
                 self._screen_request = None
@@ -487,12 +529,19 @@ class ProcessLiveVoiceBridge:
         options = self._options
         # The child delegates only after StartAgent, which is sent after the options are set.
         assert options is not None
-        desktop_turn.set(desktop)
-        delegated_desktop.set(self.live_desktop)
+        action = native_control_action(prompt) if options.native_video else None
+        desktop_turn.set(desktop if not options.native_video or action is not None else None)
+        control_action = action if desktop is not None and self.current_desktop_turn() else None
+        verified_caller_turn.set(options.native_video)
         try:
             # Both IPC messages can arrive in the same read before this task has even started.
-            with self._screen.turn(screen_frame if request == self._screen_request else None) as admitted:
+            with self._screen.turn(
+                screen_frame if request == self._screen_request else None,
+                control_action=control_action,
+            ) as admitted:
                 del screen_frame
+                allow_desktop = not options.native_video or (control_action is not None and admitted is not None)
+                delegated_desktop.set(self.live_desktop if allow_desktop else None)
                 if admitted is not None and options.on_screen_delegation is not None:
                     options.on_screen_delegation(admitted.device_id)
                 response = await options.respond(prompt, options.on_tools_executed)
@@ -505,17 +554,19 @@ class ProcessLiveVoiceBridge:
                 error_type=type(error).__name__,
                 traceback_frames=exception_frames(error),
             )
-            self._send({"type": "RespondError", "req": request, "message": type(error).__name__})
+            if not self._delegation_stopped():
+                self._send({"type": "RespondError", "req": request, "message": type(error).__name__})
         else:
-            self._send(
-                {
-                    "type": "RespondResult",
-                    "req": request,
-                    "text": response.text,
-                    "tool_names": list(response.tool_names),
-                    "turn_id": response.turn_id,
-                },
-            )
+            if not self._delegation_stopped():
+                self._send(
+                    {
+                        "type": "RespondResult",
+                        "req": request,
+                        "text": response.text,
+                        "tool_names": list(response.tool_names),
+                        "turn_id": response.turn_id,
+                    },
+                )
         finally:
             self._responds.pop(request, None)
 
@@ -551,16 +602,19 @@ class ProcessLiveVoiceBridge:
     def _child_gone(self) -> None:
         """Fail pending requests; an unexpected exit after start ends the call as retryable."""
         self._gone.set()
+        self._cancel_responds()
         self.clear_screen()
         for reply in self._replies.values():
             if not reply.done():
                 reply.set_exception(RuntimeError("call audio process exited"))
-        if self._closing:
+        if self._close_task is not None:
             return
-        self._cancel_responds()
         if self._agent_started:
             logger.warning("call_audio_child_exited_unexpectedly")
             self._report_termination(retryable=True)
+
+    def _delegation_stopped(self) -> bool:
+        return self._close_task is not None or self._termination_reported or self._gone.is_set()
 
     def _cancel_responds(self) -> None:
         """Cancel running delegations; one already cancelling keeps running its cleanup."""
@@ -572,6 +626,7 @@ class ProcessLiveVoiceBridge:
         if self._termination_reported:
             return
         self._termination_reported = True
+        self._cancel_responds()
         self.clear_screen()
         if self._options is not None and self._options.on_session_terminated is not None:
             self._options.on_session_terminated(retryable)

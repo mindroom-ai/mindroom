@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from mindroom.ai_policy import AIPolicyError
+from mindroom.call_transcripts.segments import SpeechResult
 from mindroom.helper_usage import record_system_usage
 from mindroom.logging_config import get_logger
 from mindroom.voice.handler import transcribe_speech
@@ -35,7 +36,7 @@ class SpeechTranscriber:
         seconds: float,
         mime_type: str = "audio/wav",
         prompt: str | None = None,
-    ) -> str | None:
+    ) -> SpeechResult | None:
         """Return what was said, recording the speech service's usage; None when it could not be transcribed."""
         settings = config.calls.transcripts
         languages = settings.languages
@@ -55,4 +56,4 @@ class SpeechTranscriber:
         if transcript.usage is not None:
             await record_system_usage(transcript.usage, runtime_paths=self.runtime_paths, kind="call_transcript")
         logger.debug("call_transcript_stretch_transcribed", call_id=call_id, user_id=user_id, seconds=seconds)
-        return transcript.text
+        return SpeechResult(text=transcript.text)

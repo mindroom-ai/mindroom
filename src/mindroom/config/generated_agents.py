@@ -96,6 +96,7 @@ def _generated_agent_data(
             "delegate_to": [created.agent_name] if can_self_delegate else [],
             "dedicated_subagent_workers": bool(can_self_delegate and creator_config.dedicated_subagent_workers),
             "named_workers": 0,
+            "thread_workers": False,
             "allow_self_config": False,
             "created_agents_per_owner": 0,
         }

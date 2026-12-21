@@ -14,12 +14,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from mindroom.config.worker_backend import WorkerBackendError
 from mindroom.runtime_env_policy import SANDBOX_RUNTIME_ENV_BY_KEY
 from mindroom.tool_system.worker_routing import worker_dir_name, worker_log_id
 from mindroom.workers.backend import (
     WorkerBackend,
     WorkerBackendDefaults,
-    WorkerBackendError,
     effective_idle_status,
     filter_and_sort_worker_handles,
 )

@@ -1867,8 +1867,12 @@ async def test_repeated_cancel_joins_the_in_flight_drain(tmp_path: Path, monkeyp
         cleaning.set()
         await release.wait()
 
-    async def recorded_request(entry: runtime_module._Entry) -> asyncio.Task[runtime_module.BackgroundJob]:
-        drain = await request_cancel(entry)
+    async def recorded_request(
+        entry: runtime_module._Entry,
+        *,
+        adapter_patch: Mapping[str, object] | None = None,
+    ) -> asyncio.Task[runtime_module.BackgroundJob]:
+        drain = await request_cancel(entry, adapter_patch=adapter_patch)
         drains.append(drain)
         if len(drains) == 2:
             joined.set()

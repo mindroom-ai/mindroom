@@ -42,9 +42,8 @@ type SendDelivery = Callable[[MatrixDelivery], Awaitable[str]]
 type ReplyRowEnqueuer = Callable[["ReplyRowRequest", "PreparedReplyRow"], Awaitable["ReplyRowEnqueue | None"]]
 type _ObserveDelivered = Callable[[MatrixDelivery, str], Awaitable[tuple[ProjectedEvent, ...]]]
 
-# Finding the Matrix event a previous attempt already produced, when the frozen
-# transaction ID can no longer prove there wasn't one. Returns the event ID if
-# the answer is already in the room, or ``None`` if it never arrived.
+# Read-only lookup of the Matrix event a previous attempt already produced, when
+# the frozen transaction ID is no longer proof. Returns the event ID on a hit.
 type ResolveDelivered = Callable[[MatrixDelivery], Awaitable[str | None]]
 
 type RecoveryReason = Literal[
@@ -187,10 +186,10 @@ class MatrixDeliveryWorker:
     # across a change of one, so the row has to remember which device's
     # namespace its frozen ID belongs to.
     sending_device_id: str | None = None
-    # How to find out whether an answer this process cannot vouch for is
-    # already in the room. Only consulted when the transaction ID has stopped
-    # being proof, which is the one case where resending blind duplicates.
+    # How to find an earlier attempt without resending it blindly.
     resolve_delivered: ResolveDelivered | None = None
+    # Finish missing writes before ACK, only for a hit in the current membership.
+    repair_delivered: Callable[[MatrixDelivery], Awaitable[None]] | None = None
     # Where a turn stops being the journal's work and becomes the outbox's: a
     # FINAL answer's enqueue settles the turn's journal sources, and this hears
     # their event IDs only after that commit, because an enqueue that rolled
@@ -612,6 +611,10 @@ class MatrixDeliveryWorker:
         if not self._transaction_id_still_deduplicates(claimed):
             already_delivered = await self._resolve_delivered_event(claimed)
             if already_delivered is not None:
+                if self.repair_delivered is not None and claimed.membership_epoch == await self.store.membership_epoch(
+                    claimed.room_id,
+                ):
+                    await self.repair_delivered(claimed)
                 return await self._acknowledge(claimed, already_delivered)
             # An actionable root card must not be duplicated after an
             # inconclusive bounded scan. Its terminal edit is different: the

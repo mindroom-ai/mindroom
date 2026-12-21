@@ -6557,7 +6557,8 @@
       "file_access": "unconfined",
       "function_names": [
         "run_shell_command",
-        "run_unsandboxed_shell_command"
+        "run_unsandboxed_shell_command",
+        "run_worker_command"
       ],
       "helper_text": null,
       "icon": "Terminal",
@@ -6924,7 +6925,7 @@
       "consumes_workspace_paths": false,
       "default_execution_target": "primary",
       "dependencies": null,
-      "description": "Run durable background Python workflows that fan out agents and tools in parallel, loop with checks, cap cost, and resume after failures",
+      "description": "Run durable Python workflows that fan out agents and tools, cap cost, resume, and support live steering, amendments, and reviewer skips",
       "display_name": "Workflows",
       "docs_url": "https://docs.mindroom.chat/tools/workflows/",
       "executes_code": true,

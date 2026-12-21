@@ -1,0 +1,45 @@
+{
+  "caller_user_id": "@alice:example.org",
+  "agent_user_id": "@agent:example.org",
+  "event_types": {"start": "io.mindroom.screen_share.v2", "stop": "io.mindroom.screen_share.v2", "ready": "io.mindroom.screen_share_ready.v2", "ack": "io.mindroom.screen_share_ack.v2"},
+  "cases": {
+    "screen_encrypted": {
+      "start": {"v": 2, "mode": "openai_live_video", "room_id": "!room:example.org", "device_id": "ALICEDEV", "share_id": "5bab3a27-9c5f-4a58-b996-38f5462331bf", "track_sid": "TR_test", "active": true},
+      "stop": {"v": 2, "mode": "openai_live_video", "room_id": "!room:example.org", "device_id": "ALICEDEV", "share_id": "5bab3a27-9c5f-4a58-b996-38f5462331bf", "track_sid": "TR_test", "active": false},
+      "ready": {"v": 2, "mode": "openai_live_video", "room_id": "!room:example.org", "device_id": "BOTDEV", "share_id": "5bab3a27-9c5f-4a58-b996-38f5462331bf", "track_sid": "TR_test", "active": true},
+      "ack": {"v": 2, "mode": "openai_live_video", "room_id": "!room:example.org", "device_id": "BOTDEV", "share_id": "5bab3a27-9c5f-4a58-b996-38f5462331bf", "track_sid": "TR_test", "active": true},
+      "nack": {"v": 2, "mode": "openai_live_video", "room_id": "!room:example.org", "device_id": "BOTDEV", "share_id": "5bab3a27-9c5f-4a58-b996-38f5462331bf", "track_sid": "TR_test", "active": false}
+    },
+    "screen_plain": {
+      "start": {"v": 2, "mode": "openai_live_video", "room_id": "!room:example.org", "device_id": "ALICEDEV", "share_id": "5bab3a27-9c5f-4a58-b996-38f5462331bf", "track_sid": "TR_test", "active": true, "media_e2ee": false},
+      "stop": {"v": 2, "mode": "openai_live_video", "room_id": "!room:example.org", "device_id": "ALICEDEV", "share_id": "5bab3a27-9c5f-4a58-b996-38f5462331bf", "track_sid": "TR_test", "active": false, "media_e2ee": false},
+      "ready": {"v": 2, "mode": "openai_live_video", "room_id": "!room:example.org", "device_id": "BOTDEV", "share_id": "5bab3a27-9c5f-4a58-b996-38f5462331bf", "track_sid": "TR_test", "active": true},
+      "ack": {"v": 2, "mode": "openai_live_video", "room_id": "!room:example.org", "device_id": "BOTDEV", "share_id": "5bab3a27-9c5f-4a58-b996-38f5462331bf", "track_sid": "TR_test", "active": true},
+      "nack": {"v": 2, "mode": "openai_live_video", "room_id": "!room:example.org", "device_id": "BOTDEV", "share_id": "5bab3a27-9c5f-4a58-b996-38f5462331bf", "track_sid": "TR_test", "active": false}
+    },
+    "camera_encrypted": {
+      "start": {"v": 2, "mode": "openai_live_video", "room_id": "!room:example.org", "device_id": "ALICEDEV", "share_id": "9c053c93-c19c-4c4c-b82c-50a134cc1951", "track_sid": "TR_camera", "active": true, "source": "camera"},
+      "stop": {"v": 2, "mode": "openai_live_video", "room_id": "!room:example.org", "device_id": "ALICEDEV", "share_id": "9c053c93-c19c-4c4c-b82c-50a134cc1951", "track_sid": "TR_camera", "active": false, "source": "camera"},
+      "ready": {"v": 2, "mode": "openai_live_video", "room_id": "!room:example.org", "device_id": "BOTDEV", "share_id": "9c053c93-c19c-4c4c-b82c-50a134cc1951", "track_sid": "TR_camera", "active": true, "source": "camera"},
+      "ack": {"v": 2, "mode": "openai_live_video", "room_id": "!room:example.org", "device_id": "BOTDEV", "share_id": "9c053c93-c19c-4c4c-b82c-50a134cc1951", "track_sid": "TR_camera", "active": true, "source": "camera"},
+      "nack": {"v": 2, "mode": "openai_live_video", "room_id": "!room:example.org", "device_id": "BOTDEV", "share_id": "9c053c93-c19c-4c4c-b82c-50a134cc1951", "track_sid": "TR_camera", "active": false, "source": "camera"}
+    },
+    "camera_plain": {
+      "start": {"v": 2, "mode": "openai_live_video", "room_id": "!room:example.org", "device_id": "ALICEDEV", "share_id": "9c053c93-c19c-4c4c-b82c-50a134cc1951", "track_sid": "TR_camera", "active": true, "source": "camera", "media_e2ee": false},
+      "stop": {"v": 2, "mode": "openai_live_video", "room_id": "!room:example.org", "device_id": "ALICEDEV", "share_id": "9c053c93-c19c-4c4c-b82c-50a134cc1951", "track_sid": "TR_camera", "active": false, "source": "camera", "media_e2ee": false},
+      "ready": {"v": 2, "mode": "openai_live_video", "room_id": "!room:example.org", "device_id": "BOTDEV", "share_id": "9c053c93-c19c-4c4c-b82c-50a134cc1951", "track_sid": "TR_camera", "active": true, "source": "camera"},
+      "ack": {"v": 2, "mode": "openai_live_video", "room_id": "!room:example.org", "device_id": "BOTDEV", "share_id": "9c053c93-c19c-4c4c-b82c-50a134cc1951", "track_sid": "TR_camera", "active": true, "source": "camera"},
+      "nack": {"v": 2, "mode": "openai_live_video", "room_id": "!room:example.org", "device_id": "BOTDEV", "share_id": "9c053c93-c19c-4c4c-b82c-50a134cc1951", "track_sid": "TR_camera", "active": false, "source": "camera"}
+    }
+  },
+  "rejected_consent": {
+    "explicit_screen": {"v": 2, "mode": "openai_live_video", "room_id": "!room:example.org", "device_id": "ALICEDEV", "share_id": "5bab3a27-9c5f-4a58-b996-38f5462331bf", "track_sid": "TR_test", "active": true, "source": "screen"},
+    "unknown_source": {"v": 2, "mode": "openai_live_video", "room_id": "!room:example.org", "device_id": "ALICEDEV", "share_id": "5bab3a27-9c5f-4a58-b996-38f5462331bf", "track_sid": "TR_test", "active": true, "source": "display"},
+    "null_source": {"v": 2, "mode": "openai_live_video", "room_id": "!room:example.org", "device_id": "ALICEDEV", "share_id": "5bab3a27-9c5f-4a58-b996-38f5462331bf", "track_sid": "TR_test", "active": true, "source": null},
+    "camera_stills": {"v": 1, "room_id": "!room:example.org", "device_id": "ALICEDEV", "share_id": "5bab3a27-9c5f-4a58-b996-38f5462331bf", "track_sid": "TR_test", "active": true, "source": "camera"},
+    "camera_explicit_e2ee": {"v": 2, "mode": "openai_live_video", "room_id": "!room:example.org", "device_id": "ALICEDEV", "share_id": "5bab3a27-9c5f-4a58-b996-38f5462331bf", "track_sid": "TR_test", "active": true, "source": "camera", "media_e2ee": true},
+    "camera_wrong_uuid_version": {"v": 2, "mode": "openai_live_video", "room_id": "!room:example.org", "device_id": "ALICEDEV", "share_id": "5bab3a27-9c5f-5a58-b996-38f5462331bf", "track_sid": "TR_test", "active": true, "source": "camera"},
+    "camera_bad_sid": {"v": 2, "mode": "openai_live_video", "room_id": "!room:example.org", "device_id": "ALICEDEV", "share_id": "5bab3a27-9c5f-4a58-b996-38f5462331bf", "track_sid": "TR camera", "active": true, "source": "camera"},
+    "camera_extra_field": {"v": 2, "mode": "openai_live_video", "room_id": "!room:example.org", "device_id": "ALICEDEV", "share_id": "5bab3a27-9c5f-4a58-b996-38f5462331bf", "track_sid": "TR_test", "active": true, "source": "camera", "facing": "front"}
+  }
+}

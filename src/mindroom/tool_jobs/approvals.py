@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
 from mindroom.approval import manager as approval_manager
+from mindroom.approval.placement import pending_worker_options, requests_approval_placement, scratch_approval_digest
 from mindroom.approval.response import plan_approval_calls, timed_grant_operation
 from mindroom.approval.tool_approval import BackgroundScriptToolOrigin, resolve_tool_approval_approver
 from mindroom.background_tasks import run_coroutine_until_complete
@@ -22,6 +23,7 @@ from mindroom.event_journal.approval_calls import ApprovalCall, BackgroundApprov
 from mindroom.event_journal.approval_cards import TIMEOUT_REASON
 from mindroom.llm.runs import ToolExecution
 from mindroom.reply_scope import current_reply_event_id
+from mindroom.tool_approval_grants import requires_exact_worker_approval
 from mindroom.tool_jobs.control import current_job_id, job_checkpoint, job_stopped_by_shutdown
 from mindroom.tool_jobs.execution_authority import check_current_execution_authority, current_job_call
 from mindroom.tool_jobs.instances import get_background_runtime
@@ -69,12 +71,12 @@ async def ask_job_approvals(
     runtime_paths: RuntimePaths,
     response_event_id: str | None,
     pre_execution: bool = False,
-) -> tuple[tuple[bool, str | None], ...]:
+) -> tuple[BackgroundApprovalDecision, ...]:
     """Ask the requester about each planned call through cards the job owns, and wait for every decision.
 
     ``response_event_id`` names the reply event whose tool calls these are, which each card then names.
     ``pre_execution`` marks an open wait for a standalone tool job that has not yet run its call.
-    Returns each call's decision and denial reason, in order. Any exit before then, a cancellation or a failure,
+    Returns each call's decision in order. Any exit before then, a cancellation or a failure,
     stops the card requests still open; the saves of the job's cancel request and end deny the cards already posted.
     """
     gated = any(call.decision is None for call in calls)
@@ -94,6 +96,7 @@ async def ask_job_approvals(
                 config=config,
                 runtime_paths=runtime_paths,
                 response_event_id=response_event_id,
+                fresh_call=pre_execution,
             ),
         )
         for tool, call in zip(tools, calls, strict=True)
@@ -107,7 +110,7 @@ async def ask_job_approvals(
     # A relaunched workflow child may still be saved as waiting even if policy now decides every call.
     await runtime.set_awaiting_approval(job_id, awaiting=False, pre_execution_approval=False if pre_execution else None)
     job_checkpoint(approval=True)
-    return tuple((decision.status == "approved", decision.reason) for decision in decided)
+    return tuple(decided)
 
 
 @dataclass(frozen=True, slots=True)
@@ -117,6 +120,8 @@ class ToolJobApproval:
     approved: bool
     reason: str | None
     human_approved: bool = False
+    approved_worker_digest: str | None = None
+    worker_approval_options: dict[str, object] | None = None
 
 
 async def ask_tool_call_approval(
@@ -146,6 +151,12 @@ async def ask_tool_call_approval(
         tool_args=dict(call.arguments),
         approval_type=POLICY_CONFIRMATION_APPROVAL_TYPE,
     )
+    tool.worker_approval_options = pending_worker_options(
+        tool,
+        runtime_paths,
+        agent_name=owner.agent_name,
+        toolkit_name=call.tool.function.registered_toolkit,
+    )
     plan = await plan_approval_calls(
         ((tool, owner.agent_name),),
         config=config,
@@ -155,7 +166,7 @@ async def ask_tool_call_approval(
         room_id=owner.room_id,
         thread_id=owner.resolved_thread_id,
     )
-    [(approved, reason)] = await ask_job_approvals(
+    [decision] = await ask_job_approvals(
         runtime,
         job_id,
         plan.tools,
@@ -166,7 +177,19 @@ async def ask_tool_call_approval(
         response_event_id=response_event_id,
         pre_execution=True,
     )
-    return ToolJobApproval(approved, reason, human_approved=approved and plan.calls[0].human_approval_required is True)
+    approved = decision.status == "approved"
+    worker_digest = None
+    if approved and requires_exact_worker_approval(name, call.tool.function.registered_toolkit):
+        worker_digest = decision.arguments_digest
+        if worker_digest is None:
+            return ToolJobApproval(False, "The approved worker placement could not be verified; retry the request.")
+    return ToolJobApproval(
+        approved,
+        decision.reason,
+        human_approved=approved and plan.calls[0].human_approval_required is True,
+        approved_worker_digest=worker_digest,
+        worker_approval_options=tool.worker_approval_options,
+    )
 
 
 async def ask_tool_call_review(
@@ -242,11 +265,39 @@ async def _decide(
     runtime_paths: RuntimePaths,
     response_event_id: str | None,
     expected_approver: str | None = None,
+    fresh_call: bool = False,
 ) -> BackgroundApprovalDecision:
     """Return a policy decision or post the job's card and wait for its decision."""
-    if call.decision is not None:
-        return BackgroundApprovalDecision("approved" if call.approved else "denied", call.reason)
     manager = approval_manager.get_approval_store()
+    arguments = dict(tool.tool_args or {})
+    if call.decision is not None:
+        worker_policy = (
+            requires_exact_worker_approval(call.tool_name, call.toolkit_name) and call.human_approval_required is False
+        )
+        worker_digest = call.arguments_digest if worker_policy else None
+        if call.approved and requests_approval_placement(call.tool_name, arguments, toolkit_name=call.toolkit_name):
+            if manager is None:
+                # Only standalone tool jobs cannot be resumed with earlier detached cards.
+                matches = fresh_call and worker_policy
+            else:
+                digest = (
+                    worker_digest
+                    if worker_policy
+                    else scratch_approval_digest(
+                        call.tool_name,
+                        arguments,
+                        runtime_paths,
+                        toolkit_name=call.toolkit_name,
+                    )
+                )
+                matches = await manager.background_approval_matches(tool_job_run_id(job_id), call.tool_call_id, digest)
+            if not matches:
+                return BackgroundApprovalDecision("denied", "Saved approval no longer matches the pending placement.")
+        return BackgroundApprovalDecision(
+            "approved" if call.approved else "denied",
+            call.reason,
+            arguments_digest=worker_digest,
+        )
     approver = resolve_tool_approval_approver(config, runtime_paths, owner.requester_id)
     # A live alias change must not expose the preflight diff to a different person.
     if expected_approver is not None and approver != expected_approver:
@@ -270,7 +321,7 @@ async def _decide(
         requester_id=owner.requester_id,
         approver_user_id=approver,
         tool_name=call.tool_name,
-        arguments=dict(tool.tool_args or {}),
+        arguments=arguments,
         timeout_seconds=max(0.0, (call.expires_at_ns - time.time_ns()) / 1_000_000_000),
         # Timed approvals bind to the conversation the job's reply answered, exactly as a paused reply's do.
         entity_name=owner.recipient,
@@ -284,6 +335,10 @@ async def _decide(
         ),
         response_event_id=response_event_id,
         explicit_confirmation=tool.approval_type == EXPLICIT_CONFIRMATION_APPROVAL_TYPE,
+        expected_worker_digest=call.arguments_digest
+        if requires_exact_worker_approval(call.tool_name, call.toolkit_name)
+        else None,
+        worker_options=tool.worker_approval_options,
     )
 
 

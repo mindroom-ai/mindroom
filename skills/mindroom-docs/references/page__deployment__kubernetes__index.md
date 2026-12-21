@@ -272,6 +272,13 @@ workers:
 
 #### Worker settings
 
+`MINDROOM_KUBERNETES_WORKER_ENVIRONMENTS_JSON` is a primary-only JSON object, empty by default, mapping aliases to `{"image": "repository@sha256:…", "description": "Public software description"}`.
+With Helm, set this catalog on the primary via `env.extra`, not `workers.kubernetes.extraEnv`.
+An alias must match `[a-z][a-z0-9-]{0,31}`: a lowercase letter followed by up to 31 lowercase letters, digits, or hyphens.
+Use an image that runs the deployment's compatible MindRoom runner, pinned by digest, with the extra software already installed.
+A selected image runs only in empty isolated named workers, without the agent's workspace mounts or credentials.
+Default workers and named workers without a selected environment use the normal worker image.
+
 The runtime chart sets these environment variables from its values; set them directly when deploying the backend without Helm.
 Further options, such as extra labels, annotations, volumes, containers, and the seccomp profile, are in `cluster/k8s/runtime/values.yaml` and `src/mindroom/workers/backends/kubernetes_config.py`.
 
@@ -312,9 +319,10 @@ The call that started it shows `worker <name>: preparing (<n>s)` while it waits 
 A command that streams its output, as `workers run` does, and a viewer that only shows the worker do not wait for that: the worker launches such a command itself, without the tool runtime.
 The tool runtime imports the plugins that set [`worker_preload`](https://docs.mindroom.chat/plugins/#importing-once-per-worker) once for all the worker's calls.
 
-Each worker's `/tmp` is disk-backed, and exceeding its size limit evicts that worker pod rather than refusing writes.
+On ordinary PVC-backed workers, `/tmp` is disk-backed, and exceeding its size limit evicts the pod rather than refusing writes.
+Tool subprocesses on those workers get a `TMPDIR` on persistent storage, so only explicit `/tmp` paths use the temporary volume.
 `MINDROOM_KUBERNETES_WORKER_TMP_SIZE_LIMIT` (for example `4Gi`) also requests and limits the same amount of container `ephemeral-storage`, which clusters such as GKE Autopilot otherwise cap at 1 GiB.
-Tool subprocesses already get a `TMPDIR` on persistent storage, so only explicit `/tmp` paths use this space.
+Off-cluster scratch workers use [memory-backed temporary storage](#off-cluster-scratch-workers) instead.
 
 Each Kubernetes worker's `sandbox-runner` container (not sidecars or the pod as a whole; Docker workers do not get these) receives its own limits from the Kubernetes downward API as `MINDROOM_KUBERNETES_POD_CPU_LIMIT` (CPU limit rounded up to whole CPUs, or node allocatable when no limit is set) and `MINDROOM_KUBERNETES_POD_MEMORY_LIMIT_BYTES` (memory limit in bytes, or node allocatable when unset).
 From those container markers, tool subprocesses, background scripts, plugin services, and `.mindroom/worker-env.sh` hooks receive `MINDROOM_WORKER_CPUS`, `MINDROOM_WORKER_MEMORY_BYTES`, `OMP_NUM_THREADS`, `PYTHON_CPU_COUNT`, and `PYTEST_XDIST_AUTO_NUM_WORKERS`, so GNU coreutils `nproc` (the worker image; BusyBox `nproc` ignores `OMP_NUM_THREADS`), OpenMP/BLAS, Python 3.13+ `os.cpu_count()`/`os.process_cpu_count()`, and `pytest -n auto` match the worker container instead of the node while keeping the runner process's own thread-pool budget unchanged.
@@ -376,6 +384,91 @@ Label that namespace with `pod-security.kubernetes.io/enforce=baseline` so admis
 ### Operations
 
 To list active and idle workers or run an idle-worker cleanup pass, use the dashboard's [Workers API](https://docs.mindroom.chat/dashboard/#workers-api).
+
+### Off-cluster scratch workers
+
+Use this option to keep the primary outside the cluster and run only explicitly named shell workers and dedicated subagents in Kubernetes.
+This setting makes the entire primary's Kubernetes backend scratch-only; ordinary workspace workers and default Kubernetes script workers cannot launch on it.
+A workflow's Python interpreter is placed separately from the named shell workers or dedicated subagents its script calls.
+For trusted scripts only, explicitly setting `MINDROOM_SANDBOX_EXECUTION_MODE=local` runs the workflow interpreter on the primary host.
+This [local execution](https://docs.mindroom.chat/tools/background-scripts/#local-execution) setting is runtime-wide, also changes default tool placement, and provides no secret isolation.
+Disable `thread_workers` for every agent before enabling this backend, because conversation threads cannot automatically start scratch workers.
+
+Before changing the worker backend, Kubernetes namespace, or scratch mode, finish or cancel and drain background scripts and workflows under the old configuration.
+Worker ownership does not transfer to the new configuration, so start new workflow runs rather than resuming the old ones.
+Before upgrading from a release that put local identities in scratch worker metadata, drain the old scratch calls and retire their workers; the new primary does not adopt them, and cleanup and independent expiry can still remove them.
+Removing old workers does not remove data already retained by cluster logs or backups.
+Before rotating the scratch runner token, finish or cancel and drain active scratch work, then stop the old primary before starting the new one with the new token.
+Do not overlap primaries managing the same scratch worker namespace during rotation, because a primary can retire workers using the other token.
+
+1. Run the primary with `MINDROOM_WORKER_BACKEND=kubernetes`, `MINDROOM_KUBERNETES_WORKER_IMAGE`, `MINDROOM_KUBERNETES_WORKER_NAMESPACE`, the runner authentication setting above, and idle-worker cleanup enabled.
+   Set `MINDROOM_KUBERNETES_SCRATCH_WORKER_URL_TEMPLATE` to a private HTTPS URL prefix, such as `https://{worker}.scratch.example.org` or `https://scratch.example.org/workers/{worker}`.
+   The template is unset by default and must contain exactly one literal `{worker}` as a whole DNS label or path segment, with no user info, query, or fragment.
+   The private ingress must map each rendered name to that worker's Service, strip any routing path prefix, serve `/healthz` and all `/api/sandbox-runner/...` operations without redirects, and support streaming and disconnect cancellation.
+   Use certificates trusted by the primary and restrict ingress to authorized primaries.
+2. Point the primary's kubeconfig at a dedicated scratch namespace using a renewable, noninteractive machine identity.
+   The primary must reach the Kubernetes API at startup even for local-only work, because it checks for legacy workers that mount primary state directories.
+   Grant that identity namespace-scoped access to get, list, create, patch, and delete worker Deployments, get and list their Pods and ReplicaSets for inspection, and get, create, patch, and delete worker Services and per-worker Secrets.
+   Do not give it cluster-wide privileges, share its identity with the pods, or configure a shared worker auth Secret or PVC.
+   Runner authentication is separate from kubeconfig authentication.
+3. Require restricted pod admission and quotas for pod count, CPU, memory, and ephemeral storage in that namespace.
+   Prohibit service-account tokens, privileged containers, host mounts, and injected credentials in worker pods, and restrict egress to explicitly approved destinations with no route back to the primary, Kubernetes API, metadata services, or private workload networks.
+   The workers need no callback to MindRoom.
+4. Install independent expiry in a separate maintenance namespace before enabling the primary.
+   Reserve enough scheduling capacity for its pod even when workers use their full quotas.
+   The [example expiry CronJob](https://github.com/mindroom-ai/mindroom/blob/main/cluster/k8s/scratch-workers/expiry.yaml) uses its own namespace-limited service account and deletes each labeled Deployment, Service, and Secret after its configured maximum age, even after a partial launch or when the primary is offline.
+   Create both namespaces and update the example's namespaces and target argument, leaving the Role and RoleBinding in the worker namespace and the CronJob and its account in the maintenance namespace.
+   Review the image pin, admission, and API egress before applying it with your operator identity.
+   `MINDROOM_KUBERNETES_NAMED_WORKER_MAX_AGE_SECONDS` sets the maximum age for both kinds of scratch worker, defaulting to four hours.
+   Actual removal can lag until the next expiry sweep.
+   The expiry job must be able to reach the Kubernetes API even when worker egress is denied.
+   In a disposable cluster, fill the scratch pod quota and stop the primary, then confirm the sweeper still starts and removes expired resources from the worker namespace.
+
+On the trusted primary, opt the agent into local execution explicitly:
+
+```yaml
+agents:
+  builder:
+    display_name: Builder
+    tools: [shell, delegate]
+    worker_tools: []
+    worker_scope: user_agent
+    named_workers: 2
+    dedicated_subagent_workers: true
+    delegate_to: [builder]
+defaults:
+  allow_shell_without_worker: true
+```
+
+Use an already trusted local shell; enabling scratch mode neither grants local shell access nor moves an existing worker-only shell onto the primary.
+`MINDROOM_KUBERNETES_NAMED_WORKERS_MAX` caps named workers and dedicated sandbox children together per deployment (default `16`, or `0` to disable both), in addition to agent and namespace quotas.
+Each scratch worker has a 1 GiB memory-backed work volume and a separate memory-backed temporary volume bounded by `MINDROOM_KUBERNETES_WORKER_TMP_SIZE_LIMIT` (default `1Gi`).
+Writes to these tmpfs volumes count against the writing container's memory limit, so a worker can run out of memory before filling either volume.
+Size the worker's memory profile for the command and its files together.
+The pod retains its separate `ephemeral-storage` request and limit of `2Gi` by default, or the explicit `MINDROOM_KUBERNETES_WORKER_TMP_SIZE_LIMIT` if set.
+See [Named workers](https://docs.mindroom.chat/tools/execution-and-coding/#named-workers) and [Dedicated workers](https://docs.mindroom.chat/tools/agent-orchestration/#dedicated-workers) for placement at the call site.
+Scratch starts without files from the primary.
+Only `run_worker_command` can stage explicit `inputs` and bring back selected `outputs`; a dedicated subagent returns its answer, not its scratch files.
+Files left in scratch are lost when the pod is removed.
+Scratch workers expose opaque IDs and status in Kubernetes; use pod status and probes for availability and the authorized response or primary logs for detailed failures.
+The runner sends command output back to the primary, not to container logs.
+These defaults do not hide activity from privileged cluster observers, restrict what programs can transmit, or promise zero retention; they do not change what MindRoom normally stores on the primary or in Matrix.
+
+Explicit worker commands that need approval can only be approved for the exact call shown.
+For eligible subagent calls, a [timed grant](https://docs.mindroom.chat/tool-approval/#auto-approval-for-a-few-minutes) covers the operation across eligible local and remote calls, not just the placement shown on the card.
+
+#### Explicit scratch shells beside a Docker primary
+
+Keep `MINDROOM_WORKER_BACKEND=docker` and the primary's existing Docker runner authentication and tool placement.
+Set `MINDROOM_SCRATCH_WORKER_BACKEND=kubernetes` (unset by default), `MINDROOM_KUBERNETES_SCRATCH_WORKER_URL_TEMPLATE`, and `MINDROOM_SCRATCH_WORKER_AUTH_TOKEN` to a separate runner secret that is not the Docker runner token.
+Use the scratch namespace, private HTTPS route, Kubernetes identity, image, and cluster-side expiry described above.
+Run the API server to clean up auxiliary scratch every 30 seconds, even when `MINDROOM_WORKER_CLEANUP_INTERVAL_SECONDS` is unset, without enabling Docker idle-worker cleanup.
+The agent needs `defaults.allow_shell_without_worker: true`, explicit `worker_tools: []` and positive `named_workers`; keep its existing `worker_scope` and Agent Keys settings.
+This lane is only for top-level interactive Matrix replies to messages directly written by one verified human Matrix account.
+A bridge alias must still resolve to the same human requester when the command is dispatched.
+Ordinary responder access does not make routed handoffs, bots, automated relays, or batches from different Matrix accounts eligible for scratch, even when the accounts share a requester.
+In an eligible reply, use [`run_worker_command`](https://docs.mindroom.chat/tools/execution-and-coding/#named-workers) to run in empty Kubernetes scratch; ordinary `run_shell_command` stays local.
+This opt-in does not give subagents, workflows, scripts, or detached calls a scratch route, and a failed remote call never falls back to local execution or Docker.
 
 ## Backup and Restore
 

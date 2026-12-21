@@ -6,7 +6,7 @@ import asyncio
 import base64
 import time
 from contextvars import ContextVar
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Protocol
 from uuid import uuid4
 
@@ -108,6 +108,7 @@ class LiveDesktop:
             and self._offer
             and self._computer
             and self._share
+            and self._share.source == "screen"
             and self._media.current_screen_share() == self._share
             and self._authorized()
             and authenticated_sender_matches(self._client, self._offer, self._computer.pin),
@@ -140,7 +141,7 @@ class LiveDesktop:
                     self.close()
                     return
                 self._computer = row
-                # The picker may have sent the offer before the first encrypted frame has arrived.
+                # The picker may have sent the offer before the first screen frame has arrived.
                 sample = asyncio.Event()
                 self._media.set_screen_listener(lambda _: sample.set())
                 if self._media.current_screen_share() is None:
@@ -148,8 +149,10 @@ class LiveDesktop:
                 share = self._media.current_screen_share()
                 if (
                     share is None
+                    or share.source != "screen"
                     or share.user_id != row.pin.user_id
-                    or any(value != data.get(name) for name, value in asdict(share).items())
+                    or (share.room_id, share.user_id, share.device_id, share.share_id, share.track_sid)
+                    != tuple(data.get(name) for name in ("room_id", "user_id", "device_id", "share_id", "track_sid"))
                 ):
                     self.close()
                     return

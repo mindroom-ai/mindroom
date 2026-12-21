@@ -168,13 +168,17 @@ async def test_full_call_reconciliation_covers_room_requests(tmp_path: Path) -> 
     bot = _agent_bot(tmp_path)
     manager = await start_call_manager(bot)
 
-    with patch.object(bot, "_run_sync_response_side_effects", new=AsyncMock()):
-        await bot._post_join_room_setup("!first:localhost")
-        bot.mark_sync_loop_started()
-        await bot._post_join_room_setup("!second:localhost")
-        await _complete_frame(bot)
-        await _settle()
+    await bot._post_join_room_setup("!first:localhost")
+    bot.mark_sync_loop_started()
+    await bot._post_join_room_setup("!second:localhost")
+    await bot._on_ingestion_frame_completion(False)
+    await _settle()
+    assert not bot.observes_room_members
+    manager.reconcile_joined_rooms.assert_not_awaited()
 
+    await _complete_frame(bot)
+    await _settle()
+    assert bot.observes_room_members
     manager.reconcile_joined_rooms.assert_awaited_once_with()
 
 

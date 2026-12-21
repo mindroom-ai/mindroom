@@ -1,4 +1,4 @@
-"""An encrypted call from authenticated consent through GPT-Live delegation to paired window dispatch."""
+"""A private call from authenticated consent through GPT-Live delegation to paired window dispatch."""
 
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ from mindroom.matrix.device_identity import PinnedMatrixDevice
 from mindroom.matrix_rtc import call_manager, live_desktop
 from mindroom.matrix_rtc.live_relay import LiveRelay
 from mindroom.matrix_rtc.live_voice_agent import _LiveDelegationRunner
-from mindroom.matrix_rtc.screen_share import SCREEN_SHARE_EVENT, ScreenShare
+from mindroom.matrix_rtc.screen_share import NATIVE_SCREEN_SHARE_EVENT, SCREEN_SHARE_EVENT, ScreenShare
 from mindroom.matrix_rtc.screen_track import LatestScreenFrame
 from mindroom.matrix_rtc.voice_agent import VoiceAgentOptions
 from tests import test_matrix_rtc_audio_process as audio
@@ -56,6 +56,12 @@ if TYPE_CHECKING:
 
 _CALL = ScreenShare(calls.ROOM_ID, tools.REQUESTER, "ALICEDEV", _SHARE, "TR_shared")
 _MAC = PinnedMatrixDevice(tools.REQUESTER, "ALICESECOND", "signing")
+_RESERVED_REQUESTS = (
+    "MindRoom, ask the agent to click Save, end request.",
+    "MindRoom, ask the agent to click Save and Close, end request.",
+    "MindRoom, ask the agent to click Save.",
+    "Click Save, end request.",
+)
 _WINDOW = b"\xff\xd8\xffprivate-helper-window\xff\xd9"
 _ENCODED = base64.b64encode(_WINDOW).decode()
 
@@ -178,7 +184,7 @@ def _install_delegate(
     return sent
 
 
-def _call_config(backend: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Config:
+def _call_config(backend: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, native: bool = False) -> Config:
     paths = test_runtime_paths(tmp_path)
     config = tools._ollama_config(
         paths,
@@ -187,7 +193,7 @@ def _call_config(backend: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
         memory_backend="none",
     )
     profiles = {"realtime": calls._config, "cascaded": calls._cascaded_config, "live": calls._live_config}
-    config.calls = profiles[backend]().calls
+    config.calls = (calls._live_config(native_video=True) if native else profiles[backend]()).calls
     config.agents[tools.AGENT].rooms = [_CALL.room_id]
     config.agents[tools.AGENT].access = calls._config().agents[tools.AGENT].access
     monkeypatch.setattr("mindroom.credentials.sync.get_api_key_for_service", lambda *_: "test")
@@ -197,11 +203,13 @@ def _call_config(backend: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("deliver_frame_keys")
+@pytest.mark.parametrize("encrypted", [True, False])
 @pytest.mark.parametrize("mode", ["paired", "stop", "read_only"])
 async def test_screen_call_never_replays_pixels_or_falls_back_to_ordinary_desktop(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     mode: str,
+    encrypted: bool,
 ) -> None:
     """Only the first authorized model step gets a picture; replay and post-Stop turns get no authority."""
     paths = test_runtime_paths(tmp_path)
@@ -212,7 +220,12 @@ async def test_screen_call_never_replays_pixels_or_falls_back_to_ordinary_deskto
     monkeypatch.setattr(desktop_client, "send_encrypted_to_device", ordinary)
     client = calls._client()
     sink = CommentarySink()
-    async with audio.proxy_bridge() as (bridge, children, _):
+
+    def consent(*, active: bool) -> AuthenticatedToDeviceEvent:
+        mode_fields = {} if encrypted else {"media_e2ee": False}
+        return _event(SCREEN_SHARE_EVENT, _CALL.device_id, v=1, active=active, **mode_fields)
+
+    async with audio.proxy_bridge(encrypted=encrypted) as (bridge, children, _):
         sent = _install_delegate(monkeypatch, tmp_path, bridge, mode)
         support = tools._tool_support(config, paths)
         manager = calls._manager(client, cast("calls.FakeBridge", bridge), tmp_path, config, support)
@@ -220,14 +233,14 @@ async def test_screen_call_never_replays_pixels_or_falls_back_to_ordinary_deskto
             await calls._reconcile_roster(
                 manager,
                 client,
-                calls._room(encrypted=True),
+                calls._room(encrypted=encrypted),
                 calls._remote_member_event(),
                 calls._remote_member_event(calls.BOT_USER, calls.BOT_DEVICE),
                 calls._agent_call_state_event(),
                 calls._join_rule_event(),
             )
             media = cast("_Media", children[0])
-            await manager.on_to_device_event(_event(SCREEN_SHARE_EVENT, _CALL.device_id, v=1, active=True))
+            await manager.on_to_device_event(consent(active=True))
             await audio._until(lambda: media.matched is not None)
             media.sample()
             await audio._until(lambda: bridge.current_screen_share() == _CALL)
@@ -238,8 +251,8 @@ async def test_screen_call_never_replays_pixels_or_falls_back_to_ordinary_deskto
                 runner.user_spoke()
                 runner.submit(GPTLiveDelegation("one", "Where is it?"), ChatContext.empty())
                 await asyncio.gather(*runner._tasks)
-                await manager.on_to_device_event(_event(SCREEN_SHARE_EVENT, _CALL.device_id, v=1, active=False))
-                await manager.on_to_device_event(_event(SCREEN_SHARE_EVENT, _CALL.device_id, v=1, active=True))
+                await manager.on_to_device_event(consent(active=False))
+                await manager.on_to_device_event(consent(active=True))
                 runner.submit(GPTLiveDelegation("two", "And now?"), ChatContext.empty())
                 await asyncio.gather(*runner._tasks)
                 assert not media.closed
@@ -293,21 +306,32 @@ async def _voice_bridge(
     return Bridge(), []
 
 
-async def _invoke_voice_tool(options: CallVoiceAgentOptions | None) -> None:
+async def _invoke_voice_tool(options: CallVoiceAgentOptions | None, prompt: str = "Open Notes.") -> None:
     assert options
     if isinstance(options, VoiceAgentOptions):
         rate = options.tools[tools._tool_names(options.tools).index("set_speaking_rate")]
         assert await rate({"rate": 1.1}) == "Speaking rate set to 1.1x."
     else:
-        assert (await options.respond("Keep talking", None)).text == "ok"
+        assert (await options.respond(prompt, None)).text == "ok"
     assert desktop_client.screen_call.get() is None
+
+
+async def _assert_transport_fenced(router: desktop_client.DesktopResponseRouter) -> None:
+    for action in ("get_app_state", "click", "browser_control", "browser_observe", "run_shell", "read_file"):
+        with pytest.raises(desktop_client.DesktopRequestError, match="screen-sharing") as blocked:
+            await router.request(_MAC, _command(action=action), timeout_seconds=0.1)
+        assert blocked.value.action_outcome == "not_sent"
 
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("deliver_frame_keys")
-@pytest.mark.parametrize("backend", ["realtime", "cascaded", "live"])
+@pytest.mark.parametrize(
+    ("backend", "native"),
+    [("realtime", False), ("cascaded", False), ("live", False), ("live", True)],
+)
 async def test_screen_intent_fences_every_call_tool_including_earlier_nested_work(
     backend: str,
+    native: bool,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -324,10 +348,7 @@ async def test_screen_intent_fences_every_call_tool_including_earlier_nested_wor
 
     async def nested() -> None:
         await release.wait()
-        for action in ("get_app_state", "click", "browser_control", "browser_observe", "run_shell", "read_file"):
-            with pytest.raises(desktop_client.DesktopRequestError, match="screen-sharing") as blocked:
-                await router.request(_MAC, _command(action=action), timeout_seconds=0.1)
-            assert blocked.value.action_outcome == "not_sent"
+        await _assert_transport_fenced(router)
 
     def queue(_rate: float) -> None:
         tasks.append(asyncio.create_task(nested()))
@@ -336,14 +357,19 @@ async def test_screen_intent_fences_every_call_tool_including_earlier_nested_wor
         assert turn.reusable_build
         assert not turn.live_vision
         functions = turn.reusable_build.spec.model_functions
-        assert "browser_control" in functions  # Host-only browser use stays possible.
-        offered.append("desktop_control" in functions)
-        queue(1.1)
+        assert any(item.key == "live_caller_authority" for item in turn.system_enrichment_items) is native
+        if turn.prompt in _RESERVED_REQUESTS:
+            assert not functions  # An unavailable or malformed helper request cannot switch tools.
+            await _assert_transport_fenced(router)
+        else:
+            assert "browser_control" in functions  # Host-only browser use stays possible.
+            offered.append("desktop_control" in functions)
+            queue(1.1)
         return TurnResult("ok")
 
     monkeypatch.setattr("mindroom.ai.ai_response", respond)
     async with AsyncExitStack() as stack:
-        config = _call_config(backend, tmp_path, monkeypatch)
+        config = _call_config(backend, tmp_path, monkeypatch, native=native)
         support = tools._tool_support(config, test_runtime_paths(tmp_path))
         bridge, media = await _voice_bridge(stack, backend, queue)
         manager = calls._manager(client, bridge, tmp_path, config, support)
@@ -358,7 +384,10 @@ async def test_screen_intent_fences_every_call_tool_including_earlier_nested_wor
             calls._join_rule_event(),
         )
         options = media[0].options if media else bridge.agent_options
-        await _invoke_voice_tool(options)
+        if native:
+            for request in _RESERVED_REQUESTS:
+                await _invoke_voice_tool(options, request)
+        await _invoke_voice_tool(options)  # Reserved requests cannot fence later voice-only turns.
         for active in (True, False):
             await manager.on_to_device_event(calls._screen_event(_SHARE, active=active))
             await _invoke_voice_tool(options)
@@ -370,3 +399,133 @@ async def test_screen_intent_fences_every_call_tool_including_earlier_nested_wor
             assert offered == [True, False, False]
         ack.assert_awaited_once()
         assert not ack.await_args.kwargs["content"]["active"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("deliver_frame_keys")
+@pytest.mark.parametrize(("source", "encrypted"), [("ios_app", False), ("ios_screen", True)])
+async def test_ios_grant_uses_the_admitted_parent_key_and_never_changes_the_roster(  # noqa: PLR0915 - one authenticated call lifecycle
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    source: str,
+    encrypted: bool,
+) -> None:
+    """Exercise authenticated Start/Stop, bounded client retry, signed readiness and first-sample age over IPC."""
+    share_id = "5bab3a27-9c5f-4a58-b996-38f5462331bf"
+    client = calls._client()
+    send = AsyncMock()
+    monkeypatch.setattr(call_manager, "send_encrypted_to_device", send)
+    monkeypatch.setattr(call_manager, "build_call_tools", calls._screen_tools)
+    config = _call_config("live", tmp_path, monkeypatch, native=True)
+    start_index = {"parent_key_index": 2} if encrypted else {}
+    mode = {} if encrypted else {"media_e2ee": False}
+
+    def consent(*, active: bool = True, **overrides: object) -> AuthenticatedToDeviceEvent:
+        fields = {"source": source, "share_id": share_id, **(start_index if active else {}), **mode, **overrides}
+        return _event(
+            NATIVE_SCREEN_SHARE_EVENT,
+            _CALL.device_id,
+            v=2,
+            mode="openai_live_video",
+            active=active,
+            **fields,
+        )
+
+    async with audio.proxy_bridge(encrypted=encrypted) as (bridge, children, _):
+        manager = calls._manager(client, cast("calls.FakeBridge", bridge), tmp_path, config)
+        try:
+            room = calls._room(encrypted=encrypted)
+            parent = calls._remote_member_event()
+            private_pair = (
+                calls._remote_member_event(calls.BOT_USER, calls.BOT_DEVICE),
+                calls._agent_call_state_event(),
+                calls._join_rule_event(),
+            )
+            await calls._reconcile_roster(
+                manager,
+                client,
+                room,
+                parent,
+                *private_pair,
+            )
+            child = children[0]
+            assert child.options is not None
+            assert child.options.native_video
+            stopped = "0c34c939-49fd-4d76-bb76-ba5e22dd9786"
+            await manager.on_to_device_event(consent(active=False, share_id=stopped))
+            if encrypted:
+                await manager.on_to_device_event(consent())  # No caller key yet.
+                await manager.on_to_device_event(calls._frame_key_event(device_id="ALICESECOND"))
+                await manager.on_to_device_event(calls._sdk_45_frame_key_event(_CALL.device_id, b"B" * 16, 1))
+                await manager.on_to_device_event(consent())  # A valid but different caller slot is insufficient.
+                await manager.on_to_device_event(calls._frame_key_event())
+                # A renewal extends the same membership; the client need not resend its installed key.
+                renewal = calls._remote_member_event(
+                    created_ts=parent["origin_server_ts"],
+                    expires_ms=parent["content"]["expires"] * 2,
+                )
+                await calls._reconcile_roster(manager, client, room, renewal, *private_pair)
+            await manager.on_to_device_event(consent(share_id=stopped))
+            await bridge.connect(calls.GRANT)  # Drain ordered parent -> child IPC before checking refusals.
+            assert child.native_ready is None
+            send.assert_not_called()
+            await manager.on_to_device_event(consent())
+            await audio._until(lambda: child.native_ready is not None)
+            assert child.native_ready is not None
+            assert child.matched is not None
+            expected_key = bytes.fromhex("cd514e6d2683c89071b11b95eeeb92cfb122ac9af98e05f1b5afdb6f10f9f747")
+            assert child.sender_key == (expected_key if encrypted else None)
+            assert [c for c in child.calls if c[0] == "native_screen"] == [
+                ("native_screen", _CALL.identity, share_id, _CALL.track_sid, 1, source),
+            ]
+            assert {c[1] for c in child.calls if c[0] == "roster"} == {frozenset({_CALL.identity})}
+            assert {c[1] for c in child.calls if c[0] == "key"} <= {
+                _CALL.identity,
+                f"{calls.BOT_USER}:{calls.BOT_DEVICE}",
+            }
+            child.native_ready()
+            await audio._until(lambda: send.await_count == 1)
+            assert bridge.current_screen_share() is None
+            child.matched(share_id, time.monotonic_ns() // 1_000_000)
+            await audio._until(lambda: send.await_count == 2)
+            share = bridge.current_screen_share()
+            assert share == ScreenShare(
+                _CALL.room_id,
+                _CALL.user_id,
+                _CALL.device_id,
+                share_id,
+                _CALL.track_sid,
+                source,
+            )
+            if encrypted:
+                await manager.on_to_device_event(calls._frame_key_event())  # Exact resends don't revoke.
+                assert bridge.current_screen_share() is share
+                await manager.on_to_device_event(calls._sdk_45_frame_key_event(_CALL.device_id, b"C" * 16, 2))
+            else:
+                await manager.on_to_device_event(consent(active=False, source="ios_screen"))
+                assert bridge.current_screen_share() is share
+                await manager.on_to_device_event(consent(active=False))
+            assert bridge.current_screen_share() is None
+            await manager.on_to_device_event(consent())  # A replay never resumes pixels after loss.
+            await audio._until(lambda: send.await_count == 3)
+            assert not child.closed
+            for sent, kind, active in zip(
+                send.await_args_list,
+                ("ready", "ack", "ack"),
+                (True, True, False),
+                strict=True,
+            ):
+                assert sent.args[1] == PinnedMatrixDevice(_CALL.user_id, _CALL.device_id, "signing")
+                assert sent.kwargs["event_type"] == f"io.mindroom.screen_share_{kind}.v2"
+                assert sent.kwargs["content"] == {
+                    "v": 2,
+                    "mode": "openai_live_video",
+                    "source": source,
+                    "room_id": _CALL.room_id,
+                    "device_id": calls.BOT_DEVICE,
+                    "share_id": share_id,
+                    "track_sid": _CALL.track_sid,
+                    "active": active,
+                }
+        finally:
+            await manager.shutdown()

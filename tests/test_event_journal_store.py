@@ -7076,6 +7076,25 @@ class TestApprovalContinuations:
         assert restored is not None
         assert restored.origin == replace(continuation.origin, acts_for_requester=False)
 
+    async def test_continuation_preserves_human_authorship_without_inventing_it_for_old_pauses(
+        self,
+        alice: PrincipalStore,
+    ) -> None:
+        """Exact approval can resume a verified prompt, but attribution on its own is not authorship."""
+        await self.admit_sources(alice)
+        continuation = self.continuation()
+        continuation = replace(continuation, origin=replace(continuation.origin, _human_authored=True))
+        await paused_for_approval(alice, continuation)
+        assert await alice.approvals.approval_continuation("approval-1") == continuation
+
+        stored = await self.stored_context(alice)
+        assert stored["origin"].pop("direct_human_authored") is True
+        stored["origin"]["human_authored"] = True  # Older evidence did not bind the whole batch to one author.
+        await self.store_context(alice, stored)
+        restored = await alice.approvals.approval_continuation("approval-1")
+        assert restored is not None
+        assert not restored.origin._human_authored
+
     @pytest.mark.parametrize(
         ("intent", "automation_origin", "local_only"),
         [

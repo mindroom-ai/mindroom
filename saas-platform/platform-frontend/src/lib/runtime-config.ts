@@ -5,6 +5,7 @@ export type RuntimeConfig = {
   supabaseUrl: string
   supabaseAnonKey: string
   platformDomain: string
+  turnstileSiteKey?: string
 }
 
 export { DEFAULT_API_URL }
@@ -40,6 +41,7 @@ export function getServerRuntimeConfig(
     supabaseUrl,
     supabaseAnonKey,
     platformDomain,
+    turnstileSiteKey: process.env.TURNSTILE_SITE_KEY?.trim() || undefined,
   }
 }
 

@@ -55,6 +55,7 @@ from mindroom.config.calls import CallsConfig, RealtimeCallProfile
 from mindroom.config.main import Config
 from mindroom.config.matrix import EventJournalConfig
 from mindroom.config.models import BackgroundToolJobsConfig, ModelConfig, RouterConfig
+from mindroom.config.worker_backend import WorkerBackendError
 from mindroom.constants import (
     ROUTER_AGENT_NAME,
     RuntimePaths,
@@ -123,7 +124,6 @@ from mindroom.tool_system.dedicated_threads import JOB_CALL_EXECUTOR
 from mindroom.tool_system.plugins import PluginGeneration, config_plugins
 from mindroom.tool_system.tool_hooks import owned_sync_tool_completion, run_sync_tool_entrypoint
 from mindroom.tool_system.worker_routing import resolve_worker_key
-from mindroom.workers.backend import WorkerBackendError
 from mindroom.workers.backends import docker as docker_backend_module
 from mindroom.workers.models import ConfiguredWorkerBackend, WorkerSpec
 from mindroom.workflow_runs.limits import WorkflowLimits
@@ -2120,7 +2120,7 @@ class TestAgentBot(AgentBotTestBase):
         self,
         tmp_path: Path,
     ) -> None:
-        """Fence script checks before the embedded API drains, then tear down the orchestrator."""
+        """Fence script checks and calls before the embedded API drains, then tear down the orchestrator."""
         reset_runtime_state()
         api_shutdown_started = asyncio.Event()
         api_allow_finish = asyncio.Event()
@@ -2128,10 +2128,8 @@ class TestAgentBot(AgentBotTestBase):
         api_cancelled = asyncio.Event()
         start_blocker = asyncio.Event()
         mock_orchestrator = _mock_runtime_orchestrator()
+        mock_orchestrator.agent_bots = {"helper": MagicMock()}
         mock_orchestrator.stop = AsyncMock()
-
-        async def _start() -> None:
-            await start_blocker.wait()
 
         async def _api_requests_shutdown_then_finishes(
             _host: str,
@@ -2156,7 +2154,7 @@ class TestAgentBot(AgentBotTestBase):
         async def _blocked_auxiliary_task(*_args: object, **_kwargs: object) -> None:
             await asyncio.Event().wait()
 
-        mock_orchestrator.start = AsyncMock(side_effect=_start)
+        mock_orchestrator.start = AsyncMock(side_effect=start_blocker.wait)
 
         with (
             patch("mindroom.orchestrator.setup_logging"),
@@ -2183,6 +2181,7 @@ class TestAgentBot(AgentBotTestBase):
                 mock_orchestrator.config_reload.begin_shutdown.assert_called_once()
                 mock_orchestrator.workflow_engine.begin_shutdown.assert_called_once()
                 mock_orchestrator.agent_cli_registry.begin_shutdown.assert_called_once()
+                mock_orchestrator.agent_bots["helper"].begin_call_shutdown.assert_called_once_with()
                 mock_orchestrator.stop.assert_not_awaited()
                 assert not main_task.done()
                 assert not api_cancelled.is_set()
@@ -6248,6 +6247,58 @@ async def test_shutdown_must_stop_startup_before_releasing_resources(
         stall_detector=None,
     )
     assert acquired_after_teardown == [], "Startup acquired new runtime resources after shutdown began"
+
+
+@pytest.mark.asyncio
+async def test_no_api_shutdown_joins_workflow_recovery_before_closing_engine(tmp_path: Path) -> None:
+    """Maintenance cannot enqueue a stop for a closed reply after the engine snapshots its tasks."""
+    context = _script_launch_context(tmp_path)
+    orchestrator = _MultiAgentOrchestrator(
+        runtime_paths=context.runtime_paths,
+        config=context.config,
+        api_enabled=False,
+    )
+    scripts, workflows = orchestrator._script_runtime, orchestrator._workflow_runtime
+    engine = orchestrator.workflow_engine
+    run = await reserve_workflow(
+        WorkflowLimits(),
+        engine,
+        context,
+        "turn:reply:delivery",
+        {"source": "def main(args): return args"},
+    )
+    assert run.state is WorkflowRunState.STARTING
+
+    checking_reply = asyncio.Event()
+    cancelling_reply_check = asyncio.Event()
+    finish_reply_check = asyncio.Event()
+
+    async def reply_open(agent: str, reply: str, delivery: str) -> bool:
+        assert (agent, reply, delivery) == (run.agent_name, "reply", "delivery")
+        checking_reply.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelling_reply_check.set()
+            await finish_reply_check.wait()
+        return False
+
+    workflows.reply_open = reply_open
+    scripts.worker_lease_provider = lambda _locator: None
+    scripts.reconcile_interval_seconds = 0  # Make the first full pass due immediately.
+    stop = None
+    try:
+        await scripts.start()
+        await workflows.start()
+        await asyncio.wait_for(checking_reply.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
+        stop = asyncio.create_task(orchestrator.stop())
+        await asyncio.wait_for(cancelling_reply_check.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
+        assert not engine.closed, "Workflow engine closed before the reply check finished cancelling"
+    finally:
+        finish_reply_check.set()
+        await (orchestrator.stop() if stop is None else stop)
+
+    assert engine.closed
 
 
 @pytest.mark.asyncio

@@ -17,6 +17,7 @@ from mindroom.history.summary_message import compaction_summary_message, is_scop
 from mindroom.history.tool_pruning import apply_pruned_tool_outputs
 from mindroom.history.types import history_scope_state_from_metadata
 from mindroom.llm.messages import is_continuation_notice, is_point_in_time_notice, is_queued_notice_message
+from mindroom.logging_config import get_logger
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping, Sequence
@@ -26,6 +27,9 @@ if TYPE_CHECKING:
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.media_inputs import MediaInputs
     from mindroom.session_storage.types import ConversationSession
+
+
+logger = get_logger(__name__)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -79,7 +83,23 @@ def scope_history_messages(
     Prompt messages never replay. Tool calls beyond ``max_tool_calls_from_history`` are left out, as is every media
     item except the newest viewed images.
     """
-    replayed = [run for run in runs if replays_in_scope(run, scope)]
+    return _project_history(
+        [run for run in runs if replays_in_scope(run, scope)],
+        num_history_runs=num_history_runs,
+        num_history_messages=num_history_messages,
+        max_tool_calls_from_history=max_tool_calls_from_history,
+        pruned_tool_outputs=pruned_tool_outputs,
+    )
+
+
+def _project_history(
+    replayed: Sequence[AnyRunRecord],
+    *,
+    num_history_runs: int | None,
+    num_history_messages: int | None,
+    max_tool_calls_from_history: int | None,
+    pruned_tool_outputs: Mapping[str, int] | None,
+) -> list[Message]:
     if num_history_runs is not None:
         if num_history_runs <= 0:
             return []
@@ -116,17 +136,33 @@ def replayed_history(
 
     A request without a scope or session, or whose plan replays nothing, sends its own messages only.
     """
-    if session is None or scope is None or plan is None or not plan.add_history_to_context:
-        return [], None
-    history = scope_history_messages(
-        session.runs,
-        scope=scope,
-        num_history_runs=plan.num_history_runs,
-        num_history_messages=plan.num_history_messages,
-        max_tool_calls_from_history=settings.max_tool_calls_from_history,
-        pruned_tool_outputs=history_scope_state_from_metadata(session.metadata).pruned_tool_output_map(),
+    if plan is not None and not plan.add_history_to_context:
+        plan = None
+    history: list[Message] = []
+    summary = None
+    fields = {
+        "num_history_runs": plan.num_history_runs if plan is not None else 0,
+        "num_history_messages": plan.num_history_messages if plan is not None else 0,
+        "max_tool_calls_from_history": settings.max_tool_calls_from_history if plan is not None else 0,
+    }
+    if session is not None and scope is not None:
+        visible = [run for run in session.runs if replays_in_scope(run, scope)]
+        fields["available_messages"] = sum(len(run.messages) for run in visible)
+        if plan is not None:
+            history = _project_history(
+                visible,
+                num_history_runs=plan.num_history_runs,
+                num_history_messages=plan.num_history_messages,
+                max_tool_calls_from_history=settings.max_tool_calls_from_history,
+                pruned_tool_outputs=history_scope_state_from_metadata(session.metadata).pruned_tool_output_map(),
+            )
+            summary = session.summary
+    logger.info(
+        "Persisted history replay materialized",
+        selected_messages=len(history),
+        **{key: value for key, value in fields.items() if value is not None},
     )
-    return history, session.summary
+    return history, summary
 
 
 def replayable_messages(runs: Iterable[AnyRunRecord]) -> list[Message]:

@@ -42,6 +42,7 @@ NEXT_TELEMETRY_DISABLED: "1"
 TURBO_TELEMETRY_DISABLED: "1"
 SUPABASE_URL: {{ .Values.supabase.url | default "" | quote }}
 SUPABASE_ANON_KEY: {{ .Values.supabase.anonKey | default "" | quote }}
+TURNSTILE_SITE_KEY: {{ .Values.supabase.turnstileSiteKey | default "" | quote }}
 STRIPE_PUBLISHABLE_KEY: {{ .Values.stripe.publishableKey | default "" | quote }}
 PLATFORM_BACKEND_URL: "http://platform-backend:8000"
 {{- end -}}

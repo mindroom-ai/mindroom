@@ -134,7 +134,7 @@ def is_live_inline_tool_output(message: Message) -> bool:
     text = _prunable_text(message, min_bytes=0)
     if text is None:
         return False
-    if message.tool_name == "run_shell_command":
+    if message.tool_name in {"run_shell_command", "run_worker_command"}:
         text = re.sub(rf"^{_WORKER_RESULT_HEADER}", "", text, count=1)
     receipt = _parse_output(text, allow_literal=True)
     # The CLI prints the call receipt itself, not just the protected tool's outcome.
