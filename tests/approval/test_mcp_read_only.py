@@ -72,14 +72,14 @@ async def test_direct_mcp_approval_checks_owner_and_catalog_health(
     manager = MCPServerManager(paths)
     await manager.sync_servers(config, discover=False)
 
-    async def requires_approval(toolkit_name: str | None = "mcp_demo") -> bool:
+    async def requires_approval(toolkit_name: str | None = "mcp_demo", *, alias: ApprovalAlias | None = None) -> bool:
         required, _ = await evaluate_tool_approval(
             config,
             paths,
             "demo_inspect",
             {},
             "code",
-            None,
+            alias,
             toolkit_name=toolkit_name,
         )
         return required
@@ -122,15 +122,10 @@ async def test_direct_mcp_approval_checks_owner_and_catalog_health(
                 assert not await requires_approval(None)
                 assert await requires_approval("calculator")
                 # The catalog vouches for the actual call, never for one projected by its alias.
-                required, _ = await evaluate_tool_approval(
-                    config,
-                    paths,
-                    "demo_inspect",
-                    {},
-                    "code",
-                    ApprovalAlias(judged_as="other_tool", judge=lambda args: [args]),
+                assert await requires_approval(
+                    None,
+                    alias=ApprovalAlias(judged_as="other_tool", judge=lambda args: [args]),
                 )
-                assert required
             with bind_current_tool_call(replace(call, function=replace(function, name="unrelated"))):
                 assert await requires_approval(None)
     finally:

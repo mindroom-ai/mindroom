@@ -86,13 +86,14 @@ async def test_inline_and_paused_approvals_use_the_owner_with_reachable_server_s
                 thread_id=None,
             )
             planned = await approvals.plan("code", state, batch)
+    needs_human = owner != "mcp_demo"
     [call] = pause.calls
-    assert call.decision is (ApprovalDecision.APPROVED if owner == "mcp_demo" else None)
-    assert call.human_approval_required is (owner != "mcp_demo")
+    assert call.decision is (None if needs_human else ApprovalDecision.APPROVED)
+    assert call.human_approval_required is needs_human
     assert planned.planned[0].execution.requires_confirmation is False
-    assert execution.human_approved is (owner != "mcp_demo")
+    assert execution.human_approved is needs_human
     assert [(request.toolkit_name, request.requester) for request in asked] == (
-        [(owner, requester)] if owner != "mcp_demo" else []
+        [(owner, requester)] if needs_human else []
     )
 
 
