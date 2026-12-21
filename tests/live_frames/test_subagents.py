@@ -112,8 +112,8 @@ def _scripted_runs() -> list[SubagentSnapshot]:
         model_name="opus",
         model={
             "config": "opus",
-            "display_name": "Opus 5.6",
-            "id": "anthropic/claude-opus-5.6",
+            "display_name": "Opus 5.5",
+            "id": "anthropic/claude-opus-5.5",
             "provider": "openrouter",
         },
         task="Find when version 2 shipped.",

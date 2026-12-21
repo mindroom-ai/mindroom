@@ -20,8 +20,8 @@
           "agent": "researcher",
           "model": {
             "config": "opus",
-            "display_name": "Opus 5.6",
-            "id": "anthropic/claude-opus-5.6",
+            "display_name": "Opus 5.5",
+            "id": "anthropic/claude-opus-5.5",
             "provider": "openrouter"
           },
           "subagent": "del-1",
@@ -71,8 +71,8 @@
           "agent": "researcher",
           "model": {
             "config": "opus",
-            "display_name": "Opus 5.6",
-            "id": "anthropic/claude-opus-5.6",
+            "display_name": "Opus 5.5",
+            "id": "anthropic/claude-opus-5.5",
             "provider": "openrouter"
           },
           "subagent": "del-1",
@@ -127,8 +127,8 @@
           "agent": "researcher",
           "model": {
             "config": "opus",
-            "display_name": "Opus 5.6",
-            "id": "anthropic/claude-opus-5.6",
+            "display_name": "Opus 5.5",
+            "id": "anthropic/claude-opus-5.5",
             "provider": "openrouter"
           },
           "subagent": "del-1",
@@ -204,8 +204,8 @@
           "agent": "researcher",
           "model": {
             "config": "opus",
-            "display_name": "Opus 5.6",
-            "id": "anthropic/claude-opus-5.6",
+            "display_name": "Opus 5.5",
+            "id": "anthropic/claude-opus-5.5",
             "provider": "openrouter"
           },
           "subagent": "del-1",
@@ -277,8 +277,8 @@
           "agent": "researcher",
           "model": {
             "config": "opus",
-            "display_name": "Opus 5.6",
-            "id": "anthropic/claude-opus-5.6",
+            "display_name": "Opus 5.5",
+            "id": "anthropic/claude-opus-5.5",
             "provider": "openrouter"
           },
           "subagent": "del-1",
