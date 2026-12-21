@@ -286,7 +286,11 @@ class EgressService(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     # Only user services store this switch; never offer it in the operator editor or dump it into config.yaml.
-    enabled: SkipJsonSchema[StrictBool] = Field(default=True, exclude_if=lambda enabled: enabled)
+    enabled: SkipJsonSchema[StrictBool] = Field(
+        default=True,
+        exclude_if=lambda enabled: enabled,
+        description="Whether a user service participates in Agent Keys; only user services can be disabled",
+    )
     preset: str | None = Field(
         default=None,
         description=(
