@@ -1185,7 +1185,7 @@ describe("ModelConfig", () => {
     if (!row) throw new Error("row not found");
 
     fireEvent.change(within(row).getByDisplayValue("anthropic"), {
-      target: { value: "claude 5.5" },
+      target: { value: "claude 5.6" },
     });
     fireEvent.click(within(row).getByRole("button", { name: "Save" }));
 

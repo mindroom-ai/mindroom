@@ -225,7 +225,7 @@ def test_launch_and_call_filters_see_the_toolkit_each_function_is_granted_from(
         Config(
             agents={"general": AgentConfig(display_name="General Agent", tools=["calculator"])},
             defaults=DefaultsConfig(tools=[]),
-            models={"default": ModelConfig(provider="anthropic", id="claude-sonnet-5-5")},
+            models={"default": ModelConfig(provider="anthropic", id="claude-sonnet-5-6")},
         ),
     )
     context = replace(
@@ -250,7 +250,7 @@ def test_script_filters_see_an_implied_tools_function_under_the_authored_toolkit
         Config(
             agents={"general": AgentConfig(display_name="General Agent", tools=["matrix_message"])},
             defaults=DefaultsConfig(tools=[]),
-            models={"default": ModelConfig(provider="anthropic", id="claude-sonnet-5-5")},
+            models={"default": ModelConfig(provider="anthropic", id="claude-sonnet-5-6")},
         ),
     )
     context = replace(
@@ -361,7 +361,7 @@ def test_launch_grants_exclude_chat_only_tools(tmp_path: Path, restricted: str) 
         Config(
             agents={"general": AgentConfig(display_name="General Agent", tools=["calculator", restricted])},
             defaults=DefaultsConfig(tools=[]),
-            models={"default": ModelConfig(provider="anthropic", id="claude-sonnet-5-5")},
+            models={"default": ModelConfig(provider="anthropic", id="claude-sonnet-5-6")},
         ),
     )
 
@@ -378,7 +378,7 @@ def test_launch_grants_exclude_claude_agent(tmp_path: Path) -> None:
         Config(
             agents={"general": AgentConfig(display_name="General Agent", tools=["calculator", "claude_agent"])},
             defaults=DefaultsConfig(tools=[]),
-            models={"default": ModelConfig(provider="anthropic", id="claude-sonnet-5-5")},
+            models={"default": ModelConfig(provider="anthropic", id="claude-sonnet-5-6")},
         ),
     )
 
@@ -395,7 +395,7 @@ def test_launch_grants_exclude_slack(tmp_path: Path) -> None:
         Config(
             agents={"general": AgentConfig(display_name="General Agent", tools=["calculator", "slack"])},
             defaults=DefaultsConfig(tools=[]),
-            models={"default": ModelConfig(provider="anthropic", id="claude-sonnet-5-5")},
+            models={"default": ModelConfig(provider="anthropic", id="claude-sonnet-5-6")},
         ),
     )
 
@@ -414,7 +414,7 @@ def test_launch_grants_leave_out_a_function_that_can_stop_the_run(tmp_path: Path
         Config(
             agents={"general": AgentConfig(display_name="General Agent", tools=["thread_model"])},
             defaults=DefaultsConfig(tools=[]),
-            models={"default": ModelConfig(provider="anthropic", id="claude-sonnet-5-5")},
+            models={"default": ModelConfig(provider="anthropic", id="claude-sonnet-5-6")},
         ),
     )
 
@@ -509,7 +509,7 @@ def test_a_call_adapts_only_its_granted_function(tmp_path: Path, monkeypatch: py
         Config(
             agents={"general": AgentConfig(display_name="General Agent", tools=["calculator"])},
             defaults=DefaultsConfig(tools=[]),
-            models={"default": ModelConfig(provider="anthropic", id="claude-sonnet-5-5")},
+            models={"default": ModelConfig(provider="anthropic", id="claude-sonnet-5-6")},
         ),
     )
 

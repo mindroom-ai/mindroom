@@ -625,7 +625,7 @@ def test_ai_run_metadata_splits_uncached_input_per_model() -> None:
                 ),
                 ModelMetrics(
                     tokens=TokenCounts(input_tokens=100, cache_read_tokens=900, cache_write_tokens=10),
-                    id="claude-sonnet-5-5",
+                    id="claude-sonnet-5-6",
                     provider="Anthropic",
                 ),
             ],

@@ -96,7 +96,7 @@ def test_curation_plans_without_the_vocabulary(tmp_path: Path, monkeypatch: pyte
     monkeypatch.setitem(families._encoders, "o200k_base", families._Encoder())
     monkeypatch.setattr(tiktoken, "get_encoding", offline)
     config, automation, root = _setup(tmp_path)
-    counter = counter_for_model(ModelIdentity(id="claude-opus-5-5", provider="anthropic"))
+    counter = counter_for_model(ModelIdentity(id="claude-opus-5-6", provider="anthropic"))
 
     plan = _plan_curation(config, root, "mind", automation, counter)
 

@@ -310,7 +310,7 @@ async def _claude_agent(tmp_path: Path, _monkeypatch: pytest.MonkeyPatch) -> Pat
     _config, paths, owner, _context = _conversation(tmp_path)
     response = AssistantMessage(
         content=[TextBlock(text="Fixed it")],
-        model="claude-sonnet-5-5",
+        model="claude-sonnet-5-6",
         usage={"input_tokens": 40, "output_tokens": 1, "cache_read_input_tokens": 5, "cache_creation_input_tokens": 2},
         message_id="msg-1",
     )

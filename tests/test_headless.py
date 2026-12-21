@@ -1031,7 +1031,7 @@ _HEADER_ROUTES: dict[str, dict[str, Any]] = {
     "responses": {**_OPENAI_ROUTE, "api": "responses"},
     "anthropic": {
         "provider": "anthropic",
-        "id": "claude-sonnet-5-5",
+        "id": "claude-sonnet-5-6",
         "api_key": "test-key",
         "extra_kwargs": {
             "base_url": "https://gateway.example",

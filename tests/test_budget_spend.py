@@ -362,7 +362,7 @@ def test_spend_charges_a_resumed_run_for_its_requests_this_month(
     config = _config()
     config.models["claude"] = ModelConfig(
         provider="anthropic",
-        id="claude-sonnet-5-5",
+        id="claude-sonnet-5-6",
         pricing=ModelPricing(
             input=1,
             output=0,
@@ -604,7 +604,7 @@ async def test_anthropic_memory_extraction_charges_and_exports_one_request(
 ) -> None:
     config = _config()
     paths = _paths(tmp_path)
-    model = "claude-sonnet-5-5"
+    model = "claude-sonnet-5-6"
     config.models["extraction"] = ModelConfig(
         provider="anthropic",
         id=model,
@@ -1037,7 +1037,7 @@ def test_reconciled_interrupted_request_exports_with_incomplete_coverage() -> No
 
 
 def test_retained_fallback_exports_proven_request_but_not_its_dispatch_remainder() -> None:
-    key = ("Anthropic", "claude-sonnet-5-5")
+    key = ("Anthropic", "claude-sonnet-5-6")
     run = _requested_run("partly-split", (NOW, key, 160))
     totals = TokenCounts(**_counters(160))
     proven = TokenCounts(**_counters(60))
@@ -1068,7 +1068,7 @@ def test_reconciled_retained_claude_requests_keep_matched_proof(
     monkeypatch: pytest.MonkeyPatch,
     provider: str,
 ) -> None:
-    key = (provider, "claude-sonnet-5-5")
+    key = (provider, "claude-sonnet-5-6")
     split_at, singleton_at, legacy_at = (NOW + timedelta(seconds=offset) for offset in (0, 2, 4))
     run = _requested_run("claude-mixed", (split_at, key, 160), (singleton_at, key, 160), (legacy_at, key, 160))
     tokens = TokenCounts(**_counters(160))

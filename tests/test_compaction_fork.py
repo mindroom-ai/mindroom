@@ -844,11 +844,11 @@ async def test_wire_anthropic_direct_fork_preserves_prefix_tools_thinking_and_la
         ("openai/gpt-6.2-sol", {"extra_body": {"route": "fallback"}}, "model_not_pinned"),
         ("openai/gpt-6.2-sol", {"preset": "@preset/fast"}, "model_not_pinned"),
         (
-            "anthropic/claude-opus-5.5",
+            "anthropic/claude-opus-5.6",
             {"tools": [{"type": "function", "function": {"name": "search"}, "cache_control": {"type": "ephemeral"}}]},
             "authored_cache_markers",
         ),
-        ("anthropic/claude-opus-5.5", {}, "cache_cold"),
+        ("anthropic/claude-opus-5.6", {}, "cache_cold"),
     ],
 )
 async def test_wire_idle_fork_skips_when_model_or_cache_at_dispatch_is_unproven(
@@ -908,9 +908,9 @@ async def test_wire_idle_fork_skips_when_model_or_cache_at_dispatch_is_unproven(
 @pytest.mark.parametrize(
     ("model_id", "cache_details", "idle_sends"),
     [
-        ("~anthropic/claude-opus-5.5", {"cached_tokens": 0, "cache_write_tokens": 0}, 0),
-        ("anthropic/claude-opus-5.5", {"cached_tokens": 0}, 1),
-        ("anthropic/claude-opus-5.5", {"cached_tokens": 0, "cache_write_tokens": 400}, 1),
+        ("~anthropic/claude-opus-5.6", {"cached_tokens": 0, "cache_write_tokens": 0}, 0),
+        ("anthropic/claude-opus-5.6", {"cached_tokens": 0}, 1),
+        ("anthropic/claude-opus-5.6", {"cached_tokens": 0, "cache_write_tokens": 400}, 1),
         ("openai/gpt-6.2-sol", {"cached_tokens": 0}, 1),
         ("openai/gpt-6.2-sol", {"cached_tokens": 0, "cache_write_tokens": 0}, 1),
     ],
@@ -966,7 +966,7 @@ async def test_wire_idle_fork_checks_openrouter_breakpoint_cache_usage(
 @pytest.mark.asyncio
 async def test_wire_openrouter_claude_prompt_hold_fork_is_read_only(tmp_path: Path) -> None:
     bodies: list[dict[str, Any]] = []
-    model_id = "anthropic/claude-opus-5.5"
+    model_id = "anthropic/claude-opus-5.6"
 
     def respond(request: Any) -> httpx.Response:  # noqa: ANN401
         bodies.append(json.loads(request.content))
