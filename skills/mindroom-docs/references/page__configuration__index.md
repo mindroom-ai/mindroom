@@ -37,7 +37,7 @@ This configuration runs one agent in a `lobby` room, with `ANTHROPIC_API_KEY` se
 models:
   default:
     provider: anthropic
-    id: claude-sonnet-5-5
+    id: claude-sonnet-5-6
 
 agents:
   assistant:

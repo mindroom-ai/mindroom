@@ -4,7 +4,7 @@
 ## Claude Through OpenRouter
 
 Use `provider: anthropic` with OpenRouter's Messages endpoint and set `context_window` to enable planning for Claude [native compaction](https://docs.mindroom.chat/configuration/history/#native-compaction).
-MindRoom detects the same Claude capabilities from Anthropic's ID (`claude-opus-5-5`) and OpenRouter's slug (`anthropic/claude-opus-5.5`).
+MindRoom detects the same Claude capabilities from Anthropic's ID (`claude-opus-5-6`) and OpenRouter's slug (`anthropic/claude-opus-5.6`).
 Set `base_url` to `https://openrouter.ai/api` without `/v1` because the Anthropic SDK appends it.
 Always set a model-specific OpenRouter `api_key`; without it, MindRoom can send your shared Anthropic key to OpenRouter.
 Any `ANTHROPIC_CUSTOM_HEADERS` are also sent to OpenRouter, even with a model-specific key.
@@ -17,7 +17,7 @@ The default Chat Completions route on `provider: openrouter` keeps text compacti
 models:
   openrouter_claude:
     provider: anthropic
-    id: claude-opus-5-5
+    id: claude-opus-5-6
     context_window: 1000000
     extra_kwargs:
       base_url: https://openrouter.ai/api

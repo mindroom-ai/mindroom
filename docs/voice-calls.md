@@ -144,7 +144,7 @@ This example uses GPT-Live for speech and the `default` model for delegated turn
 models:
   default:
     provider: anthropic
-    id: claude-opus-5-5
+    id: claude-opus-5-6
 
 agents:
   assistant:
@@ -254,7 +254,7 @@ This example uses OpenAI speech services and the faster `call_fast` model for ca
 models:
   default:
     provider: anthropic
-    id: claude-opus-5-5
+    id: claude-opus-5-6
   call_fast:
     provider: anthropic
     id: claude-haiku-5-5

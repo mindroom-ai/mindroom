@@ -546,7 +546,7 @@ manage_config(operation="inspect", path="/authorization")
 manage_config(
     operation="patch",
     changes=[
-        {"op": "replace", "path": "/models/default/id", "value": "claude-sonnet-5-5"},
+        {"op": "replace", "path": "/models/default/id", "value": "claude-sonnet-5-6"},
         {"op": "add", "path": "/agents/triage/instructions/-", "value": "Escalate anything urgent."},
     ],
 )
@@ -693,7 +693,7 @@ agents:
     model: default
     tools:
       - claude_agent:
-          model: claude-sonnet-5-5
+          model: claude-sonnet-5-6
           cwd: /workspace/project
           permission_mode: acceptEdits
           continue_conversation: true

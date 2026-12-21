@@ -34,7 +34,7 @@ With compaction enabled, MindRoom also checks every model request of a reply aga
 models:
   default:
     provider: anthropic
-    id: claude-sonnet-5-5
+    id: claude-sonnet-5-6
     context_window: 1000000  # 1M tokens
 
 defaults:
