@@ -3661,7 +3661,8 @@ def test_inactive_entries_of_a_shared_agent_are_listed_for_its_users_and_deleted
 def test_inactive_entries_count_toward_the_cap_until_deleted(egress_portal: dict[str, Any]) -> None:
     """A scope full of ignored entries cannot take another service, so the user must be able to delete them."""
     portal = egress_portal
-    _store_raw_entries(portal, {f"stale-{index}": {**_NOTES, "enabled": False} for index in range(50)})
+    invalid = {f"stale-{index}": {"rules": []} for index in range(49)}
+    _store_raw_entries(portal, {**invalid, "disabled": {**_NOTES, "enabled": False}})
 
     refused = _put_service(portal, "alice", "personal", "notes")
     assert refused.status_code == 422, refused.text

@@ -106,7 +106,7 @@ class InactiveUserService:
 
     name: str
     reason: InactiveReason
-    oauth_provider: str | None = None  # The login it names, its own or its preset's, read without validating it.
+    oauth_provider: str | None = None  # Best effort from the stored entry for shadowed or invalid services.
 
 
 class UserServiceConflictError(Exception):
@@ -187,9 +187,9 @@ def inactive_user_services(
             except ValueError:
                 reason = "invalid"
             else:
-                if service.enabled:
-                    continue
-                reason = "disabled"
+                if not service.enabled:
+                    inactive.append(InactiveUserService(name, "disabled", service.oauth_provider))
+                continue
         named = authored if isinstance(authored, dict) else {}
         provider = named.get("oauth_provider", EGRESS_PRESETS.get(str(named.get("preset")), {}).get("oauth_provider"))
         inactive.append(InactiveUserService(name, reason, provider if isinstance(provider, str) else None))

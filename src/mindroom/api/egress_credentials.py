@@ -657,17 +657,17 @@ def put_user_service(
 ) -> None:
     """Create or replace one of the scope's own services; with `If-None-Match: *` (the page's Add) only create it.
 
-    The body has the fields of a config service except `oauth_on_shared_workers`. Returns 413 for a body over 16 KiB,
-    409 for the name of a config service, and 422, always with a string detail, for a body that is not a JSON object,
-    an invalid service, a limit (count or size), a placeholder user services may not set, an unknown OAuth provider,
+    Returns 413 for a body over 16 KiB and 409 for a config service name or an edit to a disabled service.
+    Use the `/enabled` route to switch a service on or off. Returns 422 with a string detail for `enabled` or
+    `oauth_on_shared_workers` in the body, a body that is not a JSON object, an invalid service, a limit (count or
+    size), a placeholder user services may not set, an unknown OAuth provider,
     one on a shared or unscoped agent, or one whose rules leave its provider's preset hosts, a service's own account of a
     requester-scoped provider (GitHub, built-in Atlassian), or rules on hosts that `unmatched_hosts: deny` keeps closed.
     An Add of a name the scope already has is a 412, so it never takes over that service's key.
     """
     _require_egress_mutation(request)
     agent = _resolve_service_editor(request, requester_id, agent_name)
-    operator = agent.config.egress_broker
-    if name in operator.services:
+    if name in agent.config.egress_broker.services:
         raise HTTPException(409, str(UserServiceConflictError(name)), headers=CONNECTIONS_HEADERS)
     service = _parse_user_service(body)
     providers = _check_service_policy(agent, service)
@@ -706,11 +706,14 @@ def put_user_service_enabled(
     body: _ServiceEnabled,
     requester_id: _EgressUser,
 ) -> None:
-    """Switch a service of this scope on or off without replacing its settings, key, or account."""
+    """Switch a service of this scope on or off without replacing its settings, key, or account.
+
+    Returns 409 for a config service name and 422 for an invalid body or stored service, a size limit, or an
+    attempt to enable a service that no longer meets the host or credential policy.
+    """
     _require_egress_mutation(request)
     agent = _resolve_service_editor(request, requester_id, agent_name)
-    operator = agent.config.egress_broker
-    if name in operator.services:
+    if name in agent.config.egress_broker.services:
         raise HTTPException(409, str(UserServiceConflictError(name)), headers=CONNECTIONS_HEADERS)
     with consistent_read():
         try:
