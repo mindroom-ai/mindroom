@@ -1191,24 +1191,32 @@ def test_kubernetes_worker_tmp_has_an_eviction_size_limit(tmp_path: Path) -> Non
     assert pod_spec["containers"][0]["securityContext"]["readOnlyRootFilesystem"] is True
 
 
-def test_kubernetes_worker_tmp_size_limit_also_sizes_container_ephemeral_storage(tmp_path: Path) -> None:
+@pytest.mark.parametrize("request_override", [None, "2Gi"])
+def test_kubernetes_worker_tmp_size_limit_also_sizes_container_ephemeral_storage(
+    tmp_path: Path,
+    request_override: str | None,
+) -> None:
     """A configured /tmp size must not be undercut by a cluster-default container ephemeral-storage limit."""
     backend, apps_api, _core_api = _backend(
         runtime_paths=resolve_primary_runtime_paths(
             config_path=Path("config.yaml"),
             storage_path=tmp_path / "mindroom-test-storage",
         ),
-        tmp_size_limit="8Gi",
+        tmp_size_limit="50G",
     )
+    if request_override is not None:
+        initial = backend.script_recovery_signature()
+        backend.config = backend._resources.config = replace(backend.config, ephemeral_storage_request=request_override)
+        assert backend.script_recovery_signature() == initial
 
     backend.ensure_worker(_spec(_TEST_SCOPED_WORKER_KEY_A), now=10.0)
 
     pod_spec = apps_api.created_bodies[0]["spec"]["template"]["spec"]
     volumes = {volume["name"]: volume for volume in pod_spec["volumes"]}
-    assert volumes["worker-tmp"] == {"name": "worker-tmp", "emptyDir": {"sizeLimit": "8Gi"}}
+    assert volumes["worker-tmp"] == {"name": "worker-tmp", "emptyDir": {"sizeLimit": "50G"}}
     resources = pod_spec["containers"][0]["resources"]
-    assert resources["requests"] == {"memory": "256Mi", "cpu": "100m", "ephemeral-storage": "8Gi"}
-    assert resources["limits"] == {"memory": "1Gi", "cpu": "500m", "ephemeral-storage": "8Gi"}
+    assert resources["requests"] == {"memory": "256Mi", "cpu": "100m", "ephemeral-storage": request_override or "50G"}
+    assert resources["limits"] == {"memory": "1Gi", "cpu": "500m", "ephemeral-storage": "50G"}
 
 
 def test_kubernetes_worker_exposes_container_resource_limits_via_downward_api(tmp_path: Path) -> None:
@@ -9547,6 +9555,7 @@ def test_off_cluster_scratch_launch_has_no_primary_storage(
         storage_mount_path="/app/private-mount-sentinel",
         storage_subpath_prefix="private-prefix-sentinel",
         tmp_size_limit="512Mi",
+        ephemeral_storage_request="128Mi",
         user_resources={"@identity-requester:example.org": {"limits": {"memory": "3Gi"}}},
     )
     normal_key = "v1:identity-tenant:user_agent:~@identity-requester:example.org:identity-agent"
@@ -9652,7 +9661,7 @@ def _assert_scratch_manifests(
     [container] = pod["spec"]["containers"]
     limits = container["resources"]["limits"]
     assert limits["memory"] == (config.resources_for_profile("large")[1]["memory"] if spec.resource_profile else "3Gi")
-    assert limits["ephemeral-storage"] == "512Mi"
+    assert container["resources"]["requests"]["ephemeral-storage"] == limits["ephemeral-storage"] == "512Mi"
     assert container["securityContext"]["readOnlyRootFilesystem"] is True
     assert all("persistentVolumeClaim" not in volume for volume in pod["spec"]["volumes"])
     assert [v["emptyDir"] for v in pod["spec"]["volumes"] if "emptyDir" in v] == [
