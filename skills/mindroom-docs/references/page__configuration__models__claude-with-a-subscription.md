@@ -25,13 +25,13 @@ Set it up as the user that runs MindRoom:
 models:
   default:
     provider: claude_code
-    id: claude-sonnet-5-5
-    display_name: Claude Sonnet 5.5
+    id: claude-sonnet-5-6
+    display_name: Claude Sonnet 5.6
     context_window: 200000
   opus:
     provider: claude_code
-    id: claude-opus-5-5
-    display_name: Claude Opus 5.5
+    id: claude-opus-5-6
+    display_name: Claude Opus 5.6
     context_window: 200000
   haiku:
     provider: claude_code
@@ -46,7 +46,7 @@ defaults:
   thread_summary_model: haiku
 ```
 
-The `id` is any model ID or alias Claude Code takes for `--model`, such as `claude-opus-5-5` or `opus`, within what the plan includes.
+The `id` is any model ID or alias Claude Code takes for `--model`, such as `claude-opus-5-6` or `opus`, within what the plan includes.
 `extra_kwargs` accepts `cli_path`, the `claude` executable to run, and `effort`, one of `low`, `medium`, `high`, `xhigh`, or `max`.
 Without `cli_path`, MindRoom runs the `claude` on its `PATH`; interactive setup (`mindroom run` or `mindroom config init` in a terminal) pins `cli_path` when it detects `claude`, while non-interactive `--provider claude_code` keeps the config portable.
 Set `cli_path` manually when a service's `PATH` does not include it.

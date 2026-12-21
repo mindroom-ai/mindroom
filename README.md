@@ -436,7 +436,7 @@ agents:
 models:
   default:
     provider: anthropic
-    id: claude-sonnet-5-5
+    id: claude-sonnet-5-6
 
 knowledge_bases:
   engineering_docs:

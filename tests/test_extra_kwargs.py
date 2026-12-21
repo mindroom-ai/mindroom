@@ -1033,7 +1033,7 @@ def test_a_retired_role_map_fails_config_load_with_its_reason(tmp_path: Path, pr
 def test_a_claude_code_model_takes_only_its_cli_path_and_effort(tmp_path: Path) -> None:
     """The route signs in through Claude Code, so no endpoint, header, or environment setting reaches it."""
     runtime_paths = _runtime_paths(tmp_path)
-    model = {"provider": "claude_code", "id": "claude-sonnet-5-5"}
+    model = {"provider": "claude_code", "id": "claude-sonnet-5-6"}
     accepted = {"models": {"default": {**model, "extra_kwargs": {"cli_path": "/opt/claude", "effort": "high"}}}}
     refused = {"models": {"default": {**model, "extra_kwargs": {"base_url": "https://proxy.example", "env": {}}}}}
 

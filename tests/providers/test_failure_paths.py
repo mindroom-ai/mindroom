@@ -125,7 +125,7 @@ def _instant_retries(monkeypatch: pytest.MonkeyPatch) -> None:
 
 # --- Routes -------------------------------------------------------------------------------------------------------
 
-_CLAUDE_ID = "claude-sonnet-5-5"
+_CLAUDE_ID = "claude-sonnet-5-6"
 _OPENAI_ROUTES: dict[str, dict[str, Any]] = {
     "openai_chat": {"provider": "openai", "api": "chat_completions", "id": "gpt-6-astra", "api_key": "k"},
     "openrouter": {"provider": "openrouter", "id": "z-ai/glm-5.3", "api_key": "k"},

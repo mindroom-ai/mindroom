@@ -1079,7 +1079,7 @@ async def test_a_delegated_child_streams_frames_to_its_room(
     room = FrameRoom(encrypted=encrypted)
     child_turns = [calls(tool_call("calculate", "add", action="add", a=1, b=2)), answer("Three")]
     turn, runtime, paths, config = _delegating_turn(tmp_path, monkeypatch, child_turns)
-    config.models["default"] = ModelConfig(provider="anthropic", id="claude-opus-5-5", display_name="Opus 5.5")
+    config.models["default"] = ModelConfig(provider="anthropic", id="claude-opus-5-6", display_name="Opus 5.6")
     context, _bot = _in_room(runtime, room)
 
     with tool_runtime_context(context):
@@ -1088,7 +1088,7 @@ async def test_a_delegated_child_streams_frames_to_its_room(
     assert result.text.endswith("Done")
     frames = await _run_frames(room)
     first, last = frames[0], frames[-1]
-    model = {"config": "default", "display_name": "Opus 5.5", "id": "claude-opus-5-5", "provider": "anthropic"}
+    model = {"config": "default", "display_name": "Opus 5.6", "id": "claude-opus-5-6", "provider": "anthropic"}
     assert all(frame["meta"]["model"] == model for frame in frames)
     assert {frame["run"] for frame in frames} == {first["run"]}
     assert "snapshot" in first
@@ -1180,7 +1180,7 @@ async def test_subagent_usage_prices_the_run_model(
     [
         # Anthropic's own API counts cache reads and writes outside the input.
         (
-            ModelConfig(provider="anthropic", id="claude-opus-5-5"),
+            ModelConfig(provider="anthropic", id="claude-opus-5-6"),
             usage(100, 10, cache_read_tokens=900, cache_write_tokens=50),
         ),
         # So does Claude on Vertex AI, whose usage names the provider Gemini shares and here an ID without "claude".
@@ -1194,7 +1194,7 @@ async def test_subagent_usage_prices_the_run_model(
             usage(100, 10, cache_read_tokens=900, cache_write_tokens=50),
         ),
         # OpenRouter counts them in it.
-        (ModelConfig(provider="openrouter", id="anthropic/claude-opus-5.5"), usage(1_050, 10, cache_read_tokens=900)),
+        (ModelConfig(provider="openrouter", id="anthropic/claude-opus-5.6"), usage(1_050, 10, cache_read_tokens=900)),
     ],
     ids=["anthropic", "vertex_claude_custom_id", "vertex_claude_spelled_otherwise", "openrouter"],
 )

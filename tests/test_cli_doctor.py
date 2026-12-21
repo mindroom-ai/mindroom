@@ -70,7 +70,7 @@ def test_the_vertex_claude_probe_asks_for_one_output_token(tmp_path: Path, monke
         process_env={},
     )
     authored = {"project_id": "test-project", "region": "us-east5", "max_tokens": 4096}
-    model = ModelConfig(provider="vertexai_claude", id="claude-sonnet-5-5", extra_kwargs=authored)
+    model = ModelConfig(provider="vertexai_claude", id="claude-sonnet-5-6", extra_kwargs=authored)
 
     assert _validate_vertexai_claude_connection(model, runtime_paths) == (None, "probe stopped here")
     assert [config.extra_kwargs for config in built] == [{"timeout": 10, **authored, "max_tokens": 1}]
@@ -197,7 +197,7 @@ def test_rejected_vertex_credentials_fail_with_the_reason(tmp_path: Path, monkey
     )
     model = ModelConfig(
         provider="vertexai_claude",
-        id="claude-sonnet-5-5",
+        id="claude-sonnet-5-6",
         extra_kwargs={"project_id": "test-project", "region": "us-east5"},
     )
 
@@ -363,7 +363,7 @@ def test_doctor_checks_each_accepted_provider_spelling_as_the_route_the_runtime_
         models={
             "default": ModelConfig(provider="Ollama", id="qwen3.8:27b", host="http://gpu.example:11434"),
             "small": ModelConfig(provider=" ollama ", id="qwen3.8:27b"),
-            "claude": ModelConfig(provider="VertexAI-Claude", id="claude-sonnet-5-5"),
+            "claude": ModelConfig(provider="VertexAI-Claude", id="claude-sonnet-5-6"),
         },
         router=RouterConfig(model="default"),
     )
@@ -374,7 +374,7 @@ def test_doctor_checks_each_accepted_provider_spelling_as_the_route_the_runtime_
         ("http://gpu.example:11434/api/tags", None),
         ("http://localhost:11434/api/tags", None),
     ]
-    assert vertex_models == ["claude-sonnet-5-5"]
+    assert vertex_models == ["claude-sonnet-5-6"]
 
 
 def test_doctor_checks_the_env_files_ollama_server_for_a_model_without_a_host(

@@ -800,7 +800,7 @@ def test_a_stored_tool_turn_continues_whatever_the_model_name(tmp_path: Path) ->
 
 def _claude_tool_turn() -> list[Message]:
     """Return a Claude tool turn as a thread stores it: text beside a ``toolu_`` call, its result, then the answer."""
-    claude = MessageMeta(model=ModelProvenance("claude-sonnet-5-5", "Anthropic"))
+    claude = MessageMeta(model=ModelProvenance("claude-sonnet-5-6", "Anthropic"))
     call = {
         "id": "toolu_01Weather",
         "type": "function",

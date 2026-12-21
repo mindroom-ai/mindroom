@@ -4,7 +4,7 @@
 models:
   default:
     provider: openrouter
-    id: anthropic/claude-sonnet-5.5
+    id: anthropic/claude-sonnet-5.6
     context_window: 1000000
   fast:
     provider: openrouter

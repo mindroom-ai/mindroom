@@ -90,13 +90,13 @@ class ModelPreset:
 
 
 _ANTHROPIC_FABLE = "claude-fable-5-2"
-_ANTHROPIC_OPUS = "claude-opus-5-5"
-_ANTHROPIC_SONNET = "claude-sonnet-5-5"
+_ANTHROPIC_OPUS = "claude-opus-5-6"
+_ANTHROPIC_SONNET = "claude-sonnet-5-6"
 _ANTHROPIC_HAIKU = "claude-haiku-5-5"
 # The context window Claude Code gives a model id without its ``[1m]`` suffix.
 _CLAUDE_CODE_CONTEXT_WINDOW = 200_000
-# Claude in Amazon Bedrock (the bedrock-mantle endpoint `bedrock_claude` calls) does not serve Fable 5.2, which
-# Bedrock offers on its bedrock-runtime endpoint only, so this route keeps Fable 5.1.
+# Bedrock serves Fable 5.2, Opus 5.6, and Sonnet 5.6 only on bedrock-runtime, not the bedrock-mantle
+# endpoint `bedrock_claude` calls.
 _AWS_BEDROCK_CLAUDE_FABLE = "anthropic.claude-fable-5-1"
 _AWS_BEDROCK_CLAUDE_OPUS = "anthropic.claude-opus-5-5"
 _AWS_BEDROCK_CLAUDE_SONNET = "anthropic.claude-sonnet-5-5"
@@ -138,12 +138,12 @@ def openai_rejects_sampling_controls(model_id: str) -> bool:
 
 
 _OPENROUTER_CLAUDE_FABLE = "anthropic/claude-fable-5.2"
-_OPENROUTER_CLAUDE_OPUS = "anthropic/claude-opus-5.5"
-_OPENROUTER_CLAUDE_SONNET = "anthropic/claude-sonnet-5.5"
+_OPENROUTER_CLAUDE_OPUS = "anthropic/claude-opus-5.6"
+_OPENROUTER_CLAUDE_SONNET = "anthropic/claude-sonnet-5.6"
 # OpenRouter models proven to take a system message inside the conversation, keep it in place, and follow it over the
 # earlier system prompt (``providers/pipeline/prompt_hold.py``); a model joins once the same probes pass for it, so
 # the ids are literal, unmoved by the preferred defaults.
-OPENROUTER_SYSTEM_UPDATE_MODELS = frozenset({"anthropic/claude-opus-5.5"})
+OPENROUTER_SYSTEM_UPDATE_MODELS = frozenset({"anthropic/claude-opus-5.5", "anthropic/claude-opus-5.6"})
 _OPENROUTER_CLAUDE_HAIKU = "anthropic/claude-haiku-5.5"
 _OPENROUTER_GEMINI_HYDROGEN = f"google/{_GOOGLE_GEMINI_HYDROGEN}"
 _OPENROUTER_OPENAI_GPT = f"openai/{_OPENAI_GPT}"
@@ -215,7 +215,7 @@ CONFIG_INIT_MODEL_PRESETS: Mapping[str, ModelPreset] = MappingProxyType(
             "claude_code",
             _ANTHROPIC_SONNET,
             _CLAUDE_CODE_CONTEXT_WINDOW,
-            display_name="Claude Sonnet 5.5",
+            display_name="Claude Sonnet 5.6",
         ),
         "codex": ModelPreset("codex", _CODEX_GPT, _CODEX_CONTEXT_WINDOW, reasoning_effort="medium", display_name="Sol"),
         "github_copilot": ModelPreset("github_copilot", "auto", display_name="GitHub Copilot Auto"),
@@ -276,7 +276,7 @@ CONFIG_INIT_ADDITIONAL_MODELS: Mapping[str, tuple[tuple[str, ModelPreset], ...]]
                     "claude_code",
                     _ANTHROPIC_OPUS,
                     _CLAUDE_CODE_CONTEXT_WINDOW,
-                    display_name="Claude Opus 5.5",
+                    display_name="Claude Opus 5.6",
                 ),
             ),
             (

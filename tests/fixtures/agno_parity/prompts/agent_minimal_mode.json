@@ -28,7 +28,7 @@
           "extra_kwargs": {
             "api_key": "test-key"
           },
-          "id": "claude-sonnet-5-5",
+          "id": "claude-sonnet-5-6",
           "provider": "anthropic"
         }
       },
@@ -49,7 +49,7 @@
   "requests": [
     {
       "model": {
-        "id": "claude-sonnet-5-5",
+        "id": "claude-sonnet-5-6",
         "provider": "Anthropic"
       },
       "messages": [
