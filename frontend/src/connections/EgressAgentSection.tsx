@@ -207,12 +207,10 @@ export function EgressAgentSection({
     onChanged();
   };
 
-  // A service added from a preset takes its next free name.
-  const freeName = (presetId: string) =>
-    firstFreeName(presetId, [
-      ...agent.services.map((service) => service.name),
-      ...agent.inactive_services.map((service) => service.name),
-    ]);
+  const takenNames = [...agent.services, ...agent.inactive_services].map(
+    (service) => service.name,
+  );
+  const freeName = (presetId: string) => firstFreeName(presetId, takenNames);
   // The caller's own connected logins whose preset's hosts no service of this
   // personal agent covers, nor an ignored one with that login. Only accounts
   // of each user's own (GitHub, Atlassian); the others have their own choice.
@@ -307,7 +305,7 @@ export function EgressAgentSection({
       if (editor !== null && editorDirty) setPendingEdit(name);
       else void edit(name);
     },
-    onDisable: agent.can_manage ? setDisabling : undefined,
+    onDisable: setDisabling,
     onDelete: (service) => remove(service.name),
     // Deleting a limit gives back what it narrowed instead.
     deleteWarning: (service) =>
@@ -450,7 +448,7 @@ export function EgressAgentSection({
             initialRestrictOnly={
               editor.kind === "add" && editor.restrictOnly === true
             }
-            takenNames={agent.services.map((service) => service.name)}
+            takenNames={takenNames}
             configPlaceholders={configPlaceholderOwners(agent.services)}
             agentServices={agent.services}
             scope={agent.scope}

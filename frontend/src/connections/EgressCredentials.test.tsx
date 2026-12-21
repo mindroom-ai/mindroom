@@ -2673,7 +2673,10 @@ describe("limiting a GitHub service to repositories", () => {
     await screen.findByRole("button", {
       name: "Enable service github-limited",
     });
-    expect(await rowAction("Limit to repositories for GitHub")).toBeVisible();
+    fireEvent.click(await rowAction("Limit to repositories for GitHub"));
+    expect(await screen.findByLabelText("Name")).toHaveValue(
+      "github-limited-2",
+    );
     expect(writes()).toEqual([
       {
         method: "PUT",
