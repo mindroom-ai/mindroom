@@ -11096,7 +11096,7 @@ expose = [
 [[interfaces]]
 from = ["mindroom.egress_broker.user_services"]
 expose = ["load_authored_user_service"]
-visibility = ["mindroom.custom_tools.egress_credentials"]
+visibility = ["mindroom.api.egress_credentials", "mindroom.custom_tools.egress_credentials"]
 
 [[modules]]
 path = "mindroom.egress_broker.ca"
