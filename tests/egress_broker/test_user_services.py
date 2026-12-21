@@ -269,16 +269,26 @@ def test_invalid_stored_entry_is_skipped_by_name_only(manager: CredentialsManage
     assert "x.example.com" not in str(logs)
 
 
-def test_inactive_entries_are_the_shadowed_and_the_invalid_ones_with_their_reason(manager: CredentialsManager) -> None:
+def test_enabled_is_strict_and_only_for_user_services() -> None:
+    """A config service cannot be switched off, nor can a stored string masquerade as a boolean."""
+    for enabled in (False, True):
+        with pytest.raises(ValueError, match="enabled"):
+            EgressBrokerConfig.model_validate({"services": {"github": {"preset": "github", "enabled": enabled}}})
+    with pytest.raises(ValueError, match="enabled"):
+        _service(enabled="false")
+
+
+def test_inactive_entries_report_shadowed_then_invalid_then_disabled(manager: CredentialsManager) -> None:
     """The ignored entries are reported by name, shadowing first, without a log line for each listing."""
     good = _service().authored_model_dump()
     _store_raw(
         manager,
         {
             "good": good,
-            "github": good,
+            "github": {"preset": "github", "enabled": False},
+            "limit": {"preset": "github", "restrict_only": True, "enabled": False},
             "bad-auth": {"rules": [{"host": "x.example.com", "auth": {"type": "carrier-pigeon"}}]},
-            "opted-in": {**good, "oauth_on_shared_workers": True},
+            "opted-in": {"preset": "github", "oauth_on_shared_workers": True, "enabled": False},
             "Bad Name": good,
             "not-a-dict": "rules",
             # Both shadowed and invalid: the operator's service is the reason it is ignored.
@@ -292,16 +302,17 @@ def test_inactive_entries_are_the_shadowed_and_the_invalid_ones_with_their_reaso
     with capture_logs() as logs:
         inactive = inactive_user_services(config, manager, worker_target())
 
-    assert [(entry.name, entry.reason) for entry in inactive] == [
-        ("Bad Name", "invalid"),
-        ("bad-auth", "invalid"),
-        ("both", "shadowed"),
-        ("github", "shadowed"),
-        ("not-a-dict", "invalid"),
-        ("opted-in", "invalid"),
+    assert [(entry.name, entry.reason, entry.oauth_provider) for entry in inactive] == [
+        ("Bad Name", "invalid", None),
+        ("bad-auth", "invalid", None),
+        ("both", "shadowed", None),
+        ("github", "shadowed", "github"),
+        ("limit", "disabled", None),
+        ("not-a-dict", "invalid", None),
+        ("opted-in", "invalid", "github"),
     ]
     assert logs == []
-    assert list(load_user_services(manager, worker_target())) == ["good", "github"]
+    assert list(load_user_services(manager, worker_target())) == ["good", "github", "limit"]
     assert inactive_user_services(config, manager, worker_target(_BOB)) == []
     assert inactive_user_services(config, manager, None) == []
 

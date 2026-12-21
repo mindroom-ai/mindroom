@@ -1504,6 +1504,16 @@ class KubernetesResourceManager:
             stable_json_digest(workspace_source_inodes(workspace_mounts)) if sandbox is None else None,
         )
 
+    def _apply_ephemeral_storage_resources(self, requests: dict[str, str], limits: dict[str, str]) -> None:
+        scratch = self.config.scratch_only
+        # Preserve the pod's ephemeral-storage budget; disk-backed /tmp also counts against it.
+        limit = self.config.tmp_size_limit or ("2Gi" if scratch else None)
+        request = limit if scratch else self.config.ephemeral_storage_request or limit
+        if limit is not None:
+            limits["ephemeral-storage"] = limit
+        if request is not None:
+            requests["ephemeral-storage"] = request
+
     def _pod_template(
         self,
         *,
@@ -1527,10 +1537,7 @@ class KubernetesResourceManager:
             worker_key=resource_scope_worker_key or resolved_state_scope_worker_key,
         )
         scratch = self.config.scratch_only
-        ephemeral_limit = self.config.tmp_size_limit or ("2Gi" if scratch else None)
-        if ephemeral_limit is not None:
-            # Preserve the pod's ephemeral-storage budget; disk-backed /tmp also counts against it.
-            resource_requests["ephemeral-storage"] = resource_limits["ephemeral-storage"] = ephemeral_limit
+        self._apply_ephemeral_storage_resources(resource_requests, resource_limits)
         worker_labels = _labels(extra_labels=self._worker_labels, worker_id=worker_id)
         template_annotations = {} if scratch else dict(self.config.extra_annotations)
         template_annotations[ANNOTATION_WORKER_KEY] = worker_key

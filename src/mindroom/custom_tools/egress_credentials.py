@@ -220,7 +220,7 @@ _EDIT_EFFECTS = {
 
 
 def _is_api_key_service(service: EgressService) -> bool:
-    return service.oauth_provider is None and service_key_refusal(service) is None
+    return service.enabled and service.oauth_provider is None and service_key_refusal(service) is None
 
 
 def _review_value(value: object) -> str:
