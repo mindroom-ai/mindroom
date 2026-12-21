@@ -304,6 +304,30 @@ def test_participation_state_has_no_framework_dependencies() -> None:
 
 
 @pytest.mark.parametrize(
+    ("statement", "extra_blocked"),
+    [
+        ("from mindroom import _headless_approvals", ()),
+        ("from mindroom.approval import policy", ("mindroom.matrix", "mindroom.config.main", "mindroom.constants")),
+    ],
+)
+def test_approval_imports_without_matrix_delivery(statement: str, extra_blocked: tuple[str, ...]) -> None:
+    """Inline approval needs no card manager; matching rules needs no application config or runtime paths either."""
+    probe = f"""
+import sys
+
+class BlockDelivery:
+    def find_spec(self, fullname, path, target=None):
+        if fullname in ("mindroom.approval.manager", "nio", *{extra_blocked!r}):
+            raise AssertionError(f"Unexpected import: {{fullname}}")
+
+sys.meta_path.insert(0, BlockDelivery())
+{statement}
+"""
+    result = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, check=False, timeout=120)
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize(
     ("module", "forbidden"),
     [
         ("mindroom.workflow_constants", ("mindroom.constants",)),

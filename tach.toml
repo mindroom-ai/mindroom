@@ -618,7 +618,7 @@ visibility = [
     "mindroom.delegation.workers",
     "mindroom.tailnet_ssh.links",
     "mindroom.terminal.client",
-    "mindroom.approval.tool_approval",
+    "mindroom.approval.policy",
     "mindroom.tool_system.agent_tool_calls",
     "mindroom.tool_system.tool_environment",
     "mindroom.tool_system.tool_hooks",
@@ -1756,7 +1756,7 @@ visibility = [
     "mindroom.approval.response",
     "mindroom.approval.transport",
     "mindroom.orchestration.script_runtime",
-    "mindroom.approval.tool_approval",
+    "mindroom.approval.card_actions",
     "mindroom.commands.auto_approve_commands",
     "mindroom.scheduling.tasks",
     "mindroom.tool_jobs.approvals",
@@ -2095,7 +2095,7 @@ path = "mindroom.approval.inbound"
 depends_on = [
     "mindroom.matrix.event_info",
     "mindroom.matrix.visible_body",
-    "mindroom.approval.tool_approval",
+    "mindroom.approval.card_actions",
     "mindroom.authorization",
     "mindroom.requester_identity",
     "mindroom.tool_approval_grants",
@@ -2110,14 +2110,35 @@ visibility = [
 ]
 
 [[modules]]
+path = "mindroom.approval.card_actions"
+depends_on = ["mindroom.approval.manager", "mindroom.approval.tool_approval"]
+visibility = ["mindroom.approval.inbound", "mindroom.orchestrator", "mindroom.turns.ingress"]
+
+[[interfaces]]
+from = ["mindroom.approval.card_actions"]
+expose = [
+    "MatrixApprovalAction",
+    "handle_matrix_approval_action",
+    "is_process_active_approval_card",
+    "shutdown_approval_runtime",
+]
+
+[[modules]]
+path = "mindroom.approval.policy"
+depends_on = ["mindroom.agent_cli.shell_contract", "mindroom.config.approval"]
+visibility = ["mindroom.approval.tool_approval"]
+
+[[interfaces]]
+from = ["mindroom.approval.policy"]
+expose = ["effective_policy", "match_rule", "rule_timeout", "rules_may_ask"]
+
+[[modules]]
 path = "mindroom.approval.tool_approval"
 depends_on = [
     "mindroom.approval.placement",
-    "mindroom.agent_cli.shell_contract",
     "mindroom.approval.auto_approve_windows",
-    "mindroom.approval.manager",
+    "mindroom.approval.policy",
     "mindroom.background_tasks",
-    "mindroom.config.approval",
     "mindroom.constants",
     "mindroom.tool_system.approval_exemptions",
     "mindroom.tool_system.context_scope",
@@ -2137,18 +2158,16 @@ visibility = [
     "mindroom.delegation.workers",
     "mindroom.mcp_gateway.tools",
     "mindroom.agents",
-    "mindroom.approval.inbound",
+    "mindroom.approval.card_actions",
     "mindroom.approval.response",
     "mindroom.approval.tool_owners",
     "mindroom.commands.auto_approve_commands",
     "mindroom.matrix_rtc.call_tools",
     "mindroom.agent_cli.minimal_mode_preflight",
     "mindroom.orchestration.script_runtime",
-    "mindroom.orchestrator",
     "mindroom.scheduling.tasks",
     "mindroom.delegation.execution",
     "mindroom.tool_jobs.approvals",
-    "mindroom.turns.ingress",
     "mindroom.custom_tools.egress_credentials",
     "mindroom.custom_tools.temporary_secrets",
     "mindroom.custom_tools.email_invite",
@@ -6646,6 +6665,7 @@ depends_on = [
     "mindroom.agent_cli.session",
     "mindroom.api.listener",
     "mindroom.api.startup_probes",
+    "mindroom.approval.card_actions",
     "mindroom.approval.manager",
     "mindroom.approval.recovery",
     "mindroom.egress_broker.env",
@@ -6699,7 +6719,6 @@ depends_on = [
     "mindroom.room_steward",
     "mindroom.scheduling.runtime",
     "mindroom.thread_export.workspace_sync",
-    "mindroom.approval.tool_approval",
     "mindroom.tool_system.plugin_imports",
     "mindroom.tool_system.plugins",
     "mindroom.tool_system.skills",
@@ -12148,8 +12167,8 @@ path = "mindroom.turns.ingress"
 depends_on = [
     "mindroom.config.judgment_resolution",
     "mindroom.matrix_content_keys",
+    "mindroom.approval.card_actions",
     "mindroom.approval.inbound",
-    "mindroom.approval.tool_approval",
     "mindroom.coalescing.ingress_ticket",
     "mindroom.coalescing.policy",
     "mindroom.commands.parsing",
@@ -13906,22 +13925,24 @@ from = ["mindroom.approval.transport"]
 expose = [
     "NO_APPROVER_REASON",
     "BackgroundScriptToolOrigin",
-    "MatrixApprovalAction",
     "ToolApprovalDecision",
     "ToolApprovalScriptError",
     "approval_policy_names",
     "effective_tool_approval_policy",
     "evaluate_tool_approval",
-    "handle_matrix_approval_action",
     "human_gate",
-    "is_process_active_approval_card",
     "resolve_tool_approval_approver",
     "scheduled_call_offers_any_arguments",
-    "shutdown_approval_runtime",
     "tool_may_require_approval",
     "toolkit_approval_alias",
 ]
 from = ["mindroom.approval.tool_approval"]
+
+[[interfaces]]
+from = ["mindroom.approval.tool_approval"]
+expose = ["clear_approval_script_cache"]
+visibility = ["mindroom.approval.card_actions"]
+exclusive = true
 
 [[interfaces]]
 expose = [

@@ -14,8 +14,8 @@ import pytest
 
 from mindroom import interactive
 from mindroom import reply_lifecycle as rl
+from mindroom.approval.card_actions import shutdown_approval_runtime
 from mindroom.approval.failure import read_final
-from mindroom.approval.tool_approval import shutdown_approval_runtime
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.cancellation import request_task_cancel
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig

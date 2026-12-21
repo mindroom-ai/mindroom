@@ -12,7 +12,7 @@ import nio
 import pytest
 
 from mindroom import reply_lifecycle as rl
-from mindroom.approval.tool_approval import shutdown_approval_runtime
+from mindroom.approval.card_actions import shutdown_approval_runtime
 from mindroom.config.agent import RoomConfig
 from mindroom.constants import MID_TURN_MODE_KEY, SUBMISSION_CONTENT_KEY, VOICE_PREFIX
 from mindroom.event_journal.models import EventClass, EventKind

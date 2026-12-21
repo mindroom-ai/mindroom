@@ -12,9 +12,9 @@ import nio
 import pytest
 
 from mindroom.approval import manager as approval_manager
+from mindroom.approval.card_actions import MatrixApprovalAction, shutdown_approval_runtime
 from mindroom.approval.inbound import maybe_handle_tool_approval_reply
 from mindroom.approval.manager import ApprovalActionResult
-from mindroom.approval.tool_approval import MatrixApprovalAction, shutdown_approval_runtime
 from mindroom.coalescing.batch import PendingEvent, PreparedTurn, requester_coalescing_key
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
