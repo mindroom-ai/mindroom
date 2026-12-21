@@ -61,7 +61,7 @@ if TYPE_CHECKING:
     from mindroom.llm.provider import ModelProvider, StreamEvent
     from mindroom.response_turn import PausedAttempt, ResponseTurnContext
 
-_OPUS = "anthropic/claude-opus-5.5"
+_OPUS = "anthropic/claude-opus-5.6"
 _HAIKU = "anthropic/claude-haiku-5.5"
 _HEADER = "MindRoom system prompt update."
 _AMBER = "- End every reply with AMBER."

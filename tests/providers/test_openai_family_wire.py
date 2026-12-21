@@ -1352,7 +1352,7 @@ async def test_an_openrouter_stream_keeps_its_reasoning_details_and_routing_fiel
     encrypted = {"type": "reasoning.encrypted", "data": "c2VhbGVk", "format": "anthropic-claude-v1", "index": 1}
     built = _Built(
         tmp_path,
-        {"provider": "openrouter", "id": "anthropic/claude-sonnet-5.5", "api_key": "k"},
+        {"provider": "openrouter", "id": "anthropic/claude-sonnet-5.6", "api_key": "k"},
         _chat_reply(
             _chunk(
                 {"reasoning": "Rain is likely", "reasoning_details": [{**text, "text": "Rain is likely"}]},
@@ -3196,7 +3196,7 @@ async def test_openrouter_provider_responses_sends_low_effort(
         ("openai/gpt-6.2-sol", "https://openrouter.ai/api/v1", {}, True),
         ("openai/gpt-5.4", "https://openrouter.ai/api/v1", {}, True),
         ("openai/gpt-5.3-codex", "https://openrouter.ai/api/v1", {}, True),
-        ("anthropic/claude-opus-5.5", "https://openrouter.ai/api/v1", {}, False),
+        ("anthropic/claude-opus-5.6", "https://openrouter.ai/api/v1", {}, False),
         ("anthropic/gpt-6.2-sol", "https://openrouter.ai/api/v1", {}, False),
         (
             "openai/gpt-6.2-sol",
@@ -3226,7 +3226,7 @@ async def test_openrouter_provider_responses_sends_low_effort(
         (
             "openai/gpt-6.2-sol",
             "https://openrouter.ai/api/v1",
-            {"request_params": {"extra_body": {"model": "anthropic/claude-opus-5.5"}}},
+            {"request_params": {"extra_body": {"model": "anthropic/claude-opus-5.6"}}},
             False,
         ),
         (
@@ -3256,7 +3256,7 @@ async def test_openrouter_provider_responses_sends_low_effort(
             "openai/gpt-6.2-sol",
             "https://openrouter.ai/api/v1",
             {
-                "extra_body": {"models": ["anthropic/claude-opus-5.5"]},
+                "extra_body": {"models": ["anthropic/claude-opus-5.6"]},
                 "request_params": {"extra_body": {"provider": {"order": ["openai"]}}},
             },
             True,
@@ -4290,8 +4290,8 @@ async def test_a_temperature_override_is_sent_as_the_models_temperature(
             id="fixed-model-override",
         ),
         pytest.param(
-            {"provider": "openrouter", "id": "anthropic/claude-sonnet-5.5", "api_key": "test-key"},
-            id="claude-5.5-through-openrouter",
+            {"provider": "openrouter", "id": "anthropic/claude-sonnet-5.6", "api_key": "test-key"},
+            id="claude-5.6-through-openrouter",
         ),
         pytest.param(
             {"provider": "openrouter", "id": "anthropic/claude-fable-5.2@preset/review", "api_key": "test-key"},
@@ -5740,11 +5740,12 @@ def _runtime(tmp_path: Path, **env: str) -> ProviderRuntime:
     return provider_runtime(paths)
 
 
-def test_openrouter_system_updates_ignore_replaced_routing_overrides(tmp_path: Path) -> None:
+@pytest.mark.parametrize("model_id", ["anthropic/claude-opus-5.5", "anthropic/claude-opus-5.6"])
+def test_openrouter_system_updates_ignore_replaced_routing_overrides(tmp_path: Path, model_id: str) -> None:
     runtime = _runtime(tmp_path)
     config = ModelConfig(
         provider="openrouter",
-        id="anthropic/claude-opus-5.5",
+        id=model_id,
         api_key="test-key",
         extra_kwargs={"extra_body": {"provider": {"order": ["other"]}}},
     )
@@ -5852,7 +5853,7 @@ def test_openrouter_stays_on_chat_completions_without_responses_opt_in(tmp_path:
 
 def test_openrouter_claude_cache_breakpoints_are_chat_only(tmp_path: Path) -> None:
     runtime = _runtime(tmp_path)
-    chat = ModelConfig(provider="openrouter", id="anthropic/claude-sonnet-5.5", api_key="test-openrouter-key")
+    chat = ModelConfig(provider="openrouter", id="anthropic/claude-sonnet-5.6", api_key="test-openrouter-key")
     responses = chat.model_copy(update={"api": "responses"})
 
     assert build_provider(chat, runtime).capabilities.prompt_cache == EXTENDED_PROMPT_CACHE
@@ -5950,7 +5951,7 @@ def test_responses_fine_tune_supports_tool_search_but_not_native_compaction(tmp_
 
 def test_non_openai_family_provider_is_rejected(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="not an OpenAI-family provider"):
-        build_provider(ModelConfig(provider="anthropic", id="claude-sonnet-5-5"), _runtime(tmp_path))
+        build_provider(ModelConfig(provider="anthropic", id="claude-sonnet-5-6"), _runtime(tmp_path))
 
 
 def _calls(*call_ids: str) -> list[dict[str, Any]]:
@@ -6389,7 +6390,7 @@ async def test_openrouter_gemini_preserves_authored_cache_control_on_tool_text_p
         tmp_path,
         {
             "provider": "openrouter",
-            "id": "anthropic/claude-opus-5.5",
+            "id": "anthropic/claude-opus-5.6",
             "api_key": "k",
             "extra_kwargs": {"request_params": {"model": "google/gemini-4-neon"}},
         },
@@ -6576,7 +6577,7 @@ async def test_request_log_does_not_parse_or_rewrite_non_gemini_tool_results(tmp
 @pytest.mark.parametrize(
     "model_config",
     [
-        {"provider": "openrouter", "id": "anthropic/claude-opus-5.5", "api_key": "k"},
+        {"provider": "openrouter", "id": "anthropic/claude-opus-5.6", "api_key": "k"},
         {"provider": "openrouter", "id": "google/gemma-4-31b-it", "api_key": "k"},
         {"provider": "openrouter", "id": "z-ai/glm-5.3", "api_key": "k"},
         {"provider": "openai", "api": "chat_completions", "id": "google/gemini-4-neon", "api_key": "k"},

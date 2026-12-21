@@ -45,7 +45,7 @@ _A = "# Rules\n\n## Replies\n- End every reply with AMBER.\n\n## Tools\n- Prefer
 _B = _A.replace("AMBER", "VIOLET")
 _C = _A.replace("AMBER", "GREEN")
 _TURN = "Today is Wednesday."
-_OPUS = ModelIdentity(id="anthropic/claude-opus-5.5", provider="OpenRouter", endpoint="https://openrouter.ai/api/v1")
+_OPUS = ModelIdentity(id="anthropic/claude-opus-5.6", provider="OpenRouter", endpoint="https://openrouter.ai/api/v1")
 
 
 def _takes_updates(_request: ModelRequest) -> bool:

@@ -143,7 +143,7 @@ _OPENROUTER_CLAUDE_SONNET = "anthropic/claude-sonnet-5.6"
 # OpenRouter models proven to take a system message inside the conversation, keep it in place, and follow it over the
 # earlier system prompt (``providers/pipeline/prompt_hold.py``); a model joins once the same probes pass for it, so
 # the ids are literal, unmoved by the preferred defaults.
-OPENROUTER_SYSTEM_UPDATE_MODELS = frozenset({"anthropic/claude-opus-5.5"})
+OPENROUTER_SYSTEM_UPDATE_MODELS = frozenset({"anthropic/claude-opus-5.5", "anthropic/claude-opus-5.6"})
 _OPENROUTER_CLAUDE_HAIKU = "anthropic/claude-haiku-5.5"
 _OPENROUTER_GEMINI_HYDROGEN = f"google/{_GOOGLE_GEMINI_HYDROGEN}"
 _OPENROUTER_OPENAI_GPT = f"openai/{_OPENAI_GPT}"
