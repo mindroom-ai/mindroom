@@ -283,6 +283,7 @@ class _KubernetesWorkerBackend:
         config.pop("resource_requests")
         config.pop("resource_limits")
         config.pop("tmp_size_limit")
+        config.pop("ephemeral_storage_request")
         config.pop("user_resources")
         config.pop("named_worker_idle_timeout_seconds")
         config.pop("named_worker_max_age_seconds")

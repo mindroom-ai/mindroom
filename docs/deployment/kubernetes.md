@@ -326,6 +326,7 @@ The tool runtime imports the plugins that set [`worker_preload`](../plugins.md#i
 On ordinary PVC-backed workers, `/tmp` is disk-backed, and exceeding its size limit evicts the pod rather than refusing writes.
 Tool subprocesses on those workers get a `TMPDIR` on persistent storage, so only explicit `/tmp` paths use the temporary volume.
 `MINDROOM_KUBERNETES_WORKER_TMP_SIZE_LIMIT` (for example `4Gi`) also requests and limits the same amount of container `ephemeral-storage`, which clusters such as GKE Autopilot otherwise cap at 1 GiB.
+Set `MINDROOM_KUBERNETES_WORKER_EPHEMERAL_STORAGE_REQUEST` to a Kubernetes quantity (for example `2Gi`) to reserve less for scheduling without changing the `/tmp` size or container limit.
 Off-cluster scratch workers use [memory-backed temporary storage](#off-cluster-scratch-workers) instead.
 
 Each Kubernetes worker's `sandbox-runner` container (not sidecars or the pod as a whole; Docker workers do not get these) receives its own limits from the Kubernetes downward API as `MINDROOM_KUBERNETES_POD_CPU_LIMIT` (CPU limit rounded up to whole CPUs, or node allocatable when no limit is set) and `MINDROOM_KUBERNETES_POD_MEMORY_LIMIT_BYTES` (memory limit in bytes, or node allocatable when unset).

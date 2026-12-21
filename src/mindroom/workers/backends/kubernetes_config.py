@@ -133,6 +133,7 @@ _MEMORY_LIMIT_ENV = KUBERNETES_WORKER_BACKEND_CONFIG_ENV_BY_KEY["memory_limit"]
 _CPU_REQUEST_ENV = KUBERNETES_WORKER_BACKEND_CONFIG_ENV_BY_KEY["cpu_request"]
 _CPU_LIMIT_ENV = KUBERNETES_WORKER_BACKEND_CONFIG_ENV_BY_KEY["cpu_limit"]
 _TMP_SIZE_LIMIT_ENV = KUBERNETES_WORKER_BACKEND_CONFIG_ENV_BY_KEY["tmp_size_limit"]
+_EPHEMERAL_STORAGE_REQUEST_ENV = KUBERNETES_WORKER_BACKEND_CONFIG_ENV_BY_KEY["ephemeral_storage_request"]
 _USER_RESOURCES_JSON_ENV = KUBERNETES_WORKER_BACKEND_CONFIG_ENV_BY_KEY["user_resources_json"]
 _WORKER_ENVIRONMENTS_ENV = KUBERNETES_WORKER_BACKEND_CONFIG_ENV_BY_KEY["worker_environments_json"]
 _ENVIRONMENT_ALIAS = re.compile(r"[a-z][a-z0-9-]{0,31}")
@@ -594,6 +595,7 @@ class KubernetesWorkerBackendConfig:
     runtime_class_name: str | None = None
     runtime_class_preserves_inodes: bool = False
     tmp_size_limit: str | None = None
+    ephemeral_storage_request: str | None = None
     user_resources: dict[str, dict[str, dict[str, str]]] = field(default_factory=dict)
     image_pull_secrets: tuple[str, ...] = ()
     # A named worker is removed once no call has run in it for the idle timeout, or once it reaches the maximum age.
@@ -759,6 +761,7 @@ class KubernetesWorkerBackendConfig:
             ),
             reconcile_pod_templates=read_bool_env(env, _RECONCILE_POD_TEMPLATES_ENV, default=True),
             tmp_size_limit=read_env(env, _TMP_SIZE_LIMIT_ENV) or None,
+            ephemeral_storage_request=read_env(env, _EPHEMERAL_STORAGE_REQUEST_ENV) or None,
             user_resources=_read_user_resources_env(env),
             named_worker_idle_timeout_seconds=read_float_env(
                 env,
@@ -864,8 +867,14 @@ def kubernetes_backend_config_signature(
         signature = (*signature, "runtime-class-preserves-inodes")
     if config.tailnet_ssh_release_id is not None:
         signature = (*signature, f"tailnet-ssh-release:{config.tailnet_ssh_release_id}")
-    if config.tmp_size_limit is not None:
-        signature = (*signature, f"tmp-size-limit:{config.tmp_size_limit}")
+    signature += tuple(
+        f"{key}:{value}"
+        for key, value in (
+            ("tmp-size-limit", config.tmp_size_limit),
+            ("ephemeral-storage-request", config.ephemeral_storage_request),
+        )
+        if value is not None
+    )
     if config.user_resources:
         signature = (*signature, f"user-resources:{stable_signature_json(config.user_resources)}")
     if config.image_pull_secrets:
