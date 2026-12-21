@@ -271,8 +271,9 @@ def test_invalid_stored_entry_is_skipped_by_name_only(manager: CredentialsManage
 
 def test_enabled_is_strict_and_only_for_user_services() -> None:
     """A config service cannot be switched off, nor can a stored string masquerade as a boolean."""
-    with pytest.raises(ValueError, match="enabled"):
-        EgressBrokerConfig.model_validate({"services": {"github": {"preset": "github", "enabled": False}}})
+    for enabled in (False, True):
+        with pytest.raises(ValueError, match="enabled"):
+            EgressBrokerConfig.model_validate({"services": {"github": {"preset": "github", "enabled": enabled}}})
     with pytest.raises(ValueError, match="enabled"):
         _service(enabled="false")
 

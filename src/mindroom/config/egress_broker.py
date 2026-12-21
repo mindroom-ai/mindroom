@@ -8,6 +8,7 @@ import re
 from typing import TYPE_CHECKING, Literal, cast
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator, model_validator
+from pydantic.json_schema import SkipJsonSchema  # noqa: TC002
 
 from mindroom.config.egress_presets import EGRESS_PRESETS
 from mindroom.config.validation import CredentialServiceName  # noqa: TC001
@@ -284,11 +285,8 @@ class EgressService(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    enabled: StrictBool = Field(
-        default=True,
-        exclude_if=lambda enabled: enabled,
-        description="Whether a user service participates in Agent Keys; only user services can be disabled",
-    )
+    # Only user services store this switch; never offer it in the operator editor or dump it into config.yaml.
+    enabled: SkipJsonSchema[StrictBool] = Field(default=True, exclude_if=lambda enabled: enabled)
     preset: str | None = Field(
         default=None,
         description=(
