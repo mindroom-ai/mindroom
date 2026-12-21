@@ -97,12 +97,12 @@ PLACEHOLDER_VALUE = re.compile(rf"[A-Za-z0-9._:-]{{1,{PLACEHOLDER_VALUE_MAX_LENG
 
 type _ScopeKey = tuple[object, ...]
 type ServiceSource = Literal["config", "user"]
-type InactiveReason = Literal["shadowed", "invalid"]
+type InactiveReason = Literal["shadowed", "invalid", "disabled"]
 
 
 @dataclass(frozen=True)
 class InactiveUserService:
-    """A stored entry of a scope that the broker ignores: `shadowed` by a config service or `invalid` on load."""
+    """A stored entry the broker ignores because it is shadowed, invalid, or disabled."""
 
     name: str
     reason: InactiveReason
@@ -172,8 +172,8 @@ def inactive_user_services(
     """List, by name, the scope's stored entries that `effective_config` leaves out, with the reason.
 
     An entry is `shadowed` when `config` has a service of that name, whether or not it would still validate, and
-    `invalid` when it no longer validates as a user service. Both still count toward the scope's caps, and
-    `delete_user_service` removes either. This reads the credential store each time, so async callers run it in a
+    `invalid` when it no longer validates, and otherwise `disabled` when switched off. All still count toward the
+    scope's caps and can be deleted. This reads the credential store each time, so async callers run it in a
     thread, and logs nothing per entry, so a listing can call it.
     """
     inactive = []
@@ -183,11 +183,13 @@ def inactive_user_services(
             reason = "shadowed"
         else:
             try:
-                _validated(name, authored)
+                service = _validated(name, authored)
             except ValueError:
                 reason = "invalid"
             else:
-                continue
+                if service.enabled:
+                    continue
+                reason = "disabled"
         named = authored if isinstance(authored, dict) else {}
         provider = named.get("oauth_provider", EGRESS_PRESETS.get(str(named.get("preset")), {}).get("oauth_provider"))
         inactive.append(InactiveUserService(name, reason, provider if isinstance(provider, str) else None))
@@ -223,11 +225,8 @@ def save_user_service(
     if name in config_services:
         raise UserServiceConflictError(name)
     _check_user_service(service)
-    for variable, value in service.placeholder_env.items():
-        if error := _placeholder_error(variable, value):
-            raise ValueError(error)
-    if error := _oauth_provider_error(service, target, oauth_providers):
-        raise ValueError(error)
+    if service.enabled:
+        _check_service_credentials(service, target, oauth_providers)
     with _write_lock:
         stored = _stored_services(manager, target)
         new = name not in stored
@@ -347,7 +346,9 @@ def effective_config(
     if cached is not None:
         return cached
     own = {
-        name: service for name, service in load_user_services(manager, target).items() if name not in config.services
+        name: service
+        for name, service in load_user_services(manager, target).items()
+        if service.enabled and name not in config.services
     }
     merged = config.model_copy(update={"services": {**config.services, **own}}) if own else config
     _cache.store(key, generation, config, merged)
@@ -408,6 +409,19 @@ def _oauth_provider_hosts() -> dict[str, tuple[str, ...]]:
 
 # An OAuth token only works at its provider, so a user service may send one only to these hosts.
 _OAUTH_PROVIDER_HOSTS = _oauth_provider_hosts()
+
+
+def _check_service_credentials(
+    service: EgressService,
+    target: ResolvedWorkerTarget | None,
+    oauth_providers: Collection[str],
+) -> None:
+    """Require current credential policy for every activation, but never prevent switching a service off."""
+    for variable, value in service.placeholder_env.items():
+        if error := _placeholder_error(variable, value):
+            raise ValueError(error)
+    if error := _oauth_provider_error(service, target, oauth_providers):
+        raise ValueError(error)
 
 
 def _oauth_provider_error(

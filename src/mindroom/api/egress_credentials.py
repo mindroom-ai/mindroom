@@ -73,6 +73,7 @@ from mindroom.egress_broker.user_services import (
     consistent_read,
     delete_user_service,
     inactive_user_services,
+    load_authored_user_service,
     load_user_services,
     save_user_service,
     service_source,
@@ -84,10 +85,9 @@ from mindroom.requester_identity import resolve_human_requester_alias
 from mindroom.tool_system.plugins import config_plugins
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Collection
 
     from mindroom.config.agent import AgentConfig
-    from mindroom.config.egress_broker import EgressBrokerConfig
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.egress_broker.secrets import OAuthAccess, OAuthStatus
@@ -111,6 +111,7 @@ __all__ = [
     "list_egress_credentials",
     "put_egress_secret",
     "put_user_service",
+    "put_user_service_enabled",
     "resolve_egress_oauth_start",
     "router",
     "stop_egress_account_reuse",
@@ -281,8 +282,8 @@ class EgressCredentialAgent(BaseModel):
     `can_manage` says whether the caller may change them: their own agent, or a shared one they manage. Both are
     known even when the agent has no services yet. `inactive_services` lists the stored entries of the agent's
     scope that the broker ignores, so a user can still remove them: `shadowed` means an administrator's service has
-    the same name now, `invalid` that the entry no longer validates as a service. They count toward the scope's
-    limits.
+    the same name now, `invalid` that the entry no longer validates, and `disabled` that a manager switched it
+    off. They count toward the scope's limits.
 
     `scope` says whose store the services and keys live in: one `user_agent` agent's own, every `user` agent's
     of the caller, everyone's on a `shared` agent, or the global store of an `unscoped` one. `scope_agents` names
@@ -579,6 +580,9 @@ def _parse_user_service(body: object) -> EgressService:
     if not isinstance(body, dict):
         msg = "A service must be a JSON object"
         raise _unprocessable(msg)
+    if "enabled" in body:
+        msg = "Use the service's /enabled endpoint to enable or disable it"
+        raise _unprocessable(msg)
     if "oauth_on_shared_workers" in body:
         msg = "oauth_on_shared_workers can only be set by an administrator in config.yaml"
         raise _unprocessable(msg)
@@ -593,10 +597,34 @@ def _parse_user_service(body: object) -> EgressService:
         raise _unprocessable("; ".join(messages)) from exc
 
 
-def _require_hosts_within_operator_policy(operator: EgressBrokerConfig, service: EgressService) -> None:
-    """Refuse a service whose rules would apply on hosts that `unmatched_hosts: deny` keeps closed."""
-    if error := user_service_hosts_error(operator, service):
+def _check_service_policy(agent: AgentKeysScope, service: EgressService) -> Collection[str]:
+    """Check host and account policy before saving or re-enabling a service and return the known providers."""
+    if error := user_service_hosts_error(agent.config.egress_broker, service):
         raise _unprocessable(error)
+    providers = config_plugins(agent.config, agent.runtime_paths).oauth_providers
+    provider = providers.get(service.oauth_provider or "")
+    if service.oauth_separate_account and provider is not None and provider.requester_scoped_credentials:
+        # One requester's account of such a provider serves all their agents, and so would a service's own.
+        msg = (
+            f"A service of your own cannot have its own {provider.display_name} account yet, because "
+            f"{provider.display_name} accounts belong to each user, not to one agent; leave oauth_separate_account off"
+        )
+        raise _unprocessable(msg)
+    return providers.keys()
+
+
+def _save_service(agent: AgentKeysScope, name: str, service: EgressService, providers: Collection[str]) -> None:
+    try:
+        save_user_service(
+            agent.manager,
+            agent.target,
+            name,
+            service,
+            config_services=agent.config.egress_broker.services,
+            oauth_providers=providers,
+        )
+    except ValueError as exc:
+        raise _unprocessable(str(exc)) from exc
 
 
 @router.get("/agents/{agent_name}/services/{name}")
@@ -642,21 +670,14 @@ def put_user_service(
     if name in operator.services:
         raise HTTPException(409, str(UserServiceConflictError(name)), headers=CONNECTIONS_HEADERS)
     service = _parse_user_service(body)
-    _require_hosts_within_operator_policy(operator, service)
-    providers = config_plugins(agent.config, agent.runtime_paths).oauth_providers
-    provider = providers.get(service.oauth_provider or "")
-    if service.oauth_separate_account and provider is not None and provider.requester_scoped_credentials:
-        # One requester's account of such a provider serves all their agents, and so would a service's own.
-        msg = (
-            f"A service of your own cannot have its own {provider.display_name} account yet, because "
-            f"{provider.display_name} accounts belong to each user, not to one agent; leave oauth_separate_account off"
-        )
-        raise _unprocessable(msg)
+    providers = _check_service_policy(agent, service)
     # No other service write lands between an Add's check of the name, the account cleanup, and the save.
     with consistent_read():
         if if_none_match == "*" and name in stored_user_service_names(agent.manager, agent.target):
             raise HTTPException(412, "You already have a service with this name", headers=CONNECTIONS_HEADERS)
         stored = load_user_services(agent.manager, agent.target).get(name)
+        if stored is not None and not stored.enabled:
+            raise HTTPException(409, "Enable this service before editing it", headers=CONNECTIONS_HEADERS)
         same_own_account = (
             stored is not None and stored.oauth_separate_account and stored.oauth_provider == service.oauth_provider
         )
@@ -664,23 +685,47 @@ def put_user_service(
             # A delete that could not remove an own account, such as one while a config service shadowed the name,
             # left it behind; it goes before the service can use it.
             _remove_account(request, agent, name, service, by=requester_id)
-        try:
-            save_user_service(
-                agent.manager,
-                agent.target,
-                name,
-                service,
-                config_services=operator.services,
-                oauth_providers=providers.keys(),
-            )
-        except ValueError as exc:
-            raise _unprocessable(str(exc)) from exc
+        _save_service(agent, name, service, providers)
     if (
         stored is not None
         and stored.oauth_separate_account
         and (not service.oauth_separate_account or service.oauth_provider != stored.oauth_provider)
     ):
         _remove_account(request, agent, name, stored, by=requester_id)
+
+
+class _ServiceEnabled(EmptyMutation):
+    enabled: StrictBool
+
+
+@router.put("/agents/{agent_name}/services/{name}/enabled", status_code=204)
+def put_user_service_enabled(
+    request: Request,
+    agent_name: str,
+    name: str,
+    body: _ServiceEnabled,
+    requester_id: _EgressUser,
+) -> None:
+    """Switch a service of this scope on or off without replacing its settings, key, or account."""
+    _require_egress_mutation(request)
+    agent = _resolve_service_editor(request, requester_id, agent_name)
+    operator = agent.config.egress_broker
+    if name in operator.services:
+        raise HTTPException(409, str(UserServiceConflictError(name)), headers=CONNECTIONS_HEADERS)
+    with consistent_read():
+        try:
+            stored = load_authored_user_service(agent.manager, agent.target, name)
+        except ValueError as exc:
+            msg = "The stored service is invalid"
+            raise _unprocessable(msg) from exc
+        if stored is None:
+            raise HTTPException(404, "Service is not a service of your own", headers=CONNECTIONS_HEADERS)
+        _, service = stored
+        if service.enabled == body.enabled:
+            return
+        updated = service.model_copy(update={"enabled": body.enabled})
+        providers = _check_service_policy(agent, updated) if body.enabled else ()
+        _save_service(agent, name, updated, providers)
 
 
 @router.delete("/agents/{agent_name}/services/{name}", status_code=204)

@@ -269,6 +269,14 @@ def test_invalid_stored_entry_is_skipped_by_name_only(manager: CredentialsManage
     assert "x.example.com" not in str(logs)
 
 
+def test_enabled_is_strict_and_only_for_user_services() -> None:
+    """A config service cannot be switched off, nor can a stored string masquerade as a boolean."""
+    with pytest.raises(ValueError, match="enabled"):
+        EgressBrokerConfig.model_validate({"services": {"github": {"preset": "github", "enabled": False}}})
+    with pytest.raises(ValueError, match="enabled"):
+        _service(enabled="false")
+
+
 def test_inactive_entries_are_the_shadowed_and_the_invalid_ones_with_their_reason(manager: CredentialsManager) -> None:
     """The ignored entries are reported by name, shadowing first, without a log line for each listing."""
     good = _service().authored_model_dump()
@@ -276,9 +284,9 @@ def test_inactive_entries_are_the_shadowed_and_the_invalid_ones_with_their_reaso
         manager,
         {
             "good": good,
-            "github": good,
+            "github": {**good, "enabled": False},
             "bad-auth": {"rules": [{"host": "x.example.com", "auth": {"type": "carrier-pigeon"}}]},
-            "opted-in": {**good, "oauth_on_shared_workers": True},
+            "opted-in": {**good, "oauth_on_shared_workers": True, "enabled": False},
             "Bad Name": good,
             "not-a-dict": "rules",
             # Both shadowed and invalid: the operator's service is the reason it is ignored.
