@@ -53,17 +53,18 @@ def _unbudgeted_perf_counter_lines(source: str) -> list[tuple[int, str]]:
             return
         if isinstance(node, ast.FunctionDef) and node.name.startswith("test_"):
             test_name, budgeted = node.name, False
-        if isinstance(node, ast.With) and _is_cpu_budget_with(node):
-            budgeted = True
+        budgeted_with = isinstance(node, ast.With) and _is_cpu_budget_with(node)
         if (
             test_name is not None
             and not budgeted
+            and not budgeted_with
             and isinstance(node, ast.Call)
             and _is_perf_counter_call(node, time_modules, perf_counters)
         ):
             violations.append((node.lineno, test_name))
+        child_budgeted = True if budgeted_with else budgeted
         for child in ast.iter_child_nodes(node):
-            visit(child, test_name, budgeted=budgeted)
+            visit(child, test_name, budgeted=child_budgeted)
 
     visit(tree)
     return violations
@@ -95,9 +96,10 @@ def test_guard_flags_sync_tests_but_allows_async_and_budgeted_calls() -> None:
         "    time.perf_counter()\n\n"
         "def test_budgeted():\n"
         "    with cpu_budget(1):\n"
-        "        time.perf_counter()\n\n"
+        "        time.perf_counter()\n"
+        "    time.perf_counter()\n\n"
         "def test_mocked(monkeypatch):\n"
         '    monkeypatch.setattr(time, "perf_counter", object())\n'
     )
 
-    assert _unbudgeted_perf_counter_lines(source) == [(5, "test_raw"), (6, "test_raw")]
+    assert _unbudgeted_perf_counter_lines(source) == [(5, "test_raw"), (6, "test_raw"), (14, "test_budgeted")]
