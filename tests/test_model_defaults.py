@@ -234,7 +234,7 @@ def test_anthropic_frontier_presets_use_current_models() -> None:
     vertex_alternatives = dict(model_defaults.CONFIG_INIT_MODEL_ALTERNATIVES["vertexai_claude"])
 
     assert anthropic_alternatives["fable"] == model_defaults.ModelPreset("anthropic", "claude-fable-5-2", 1_000_000)
-    assert anthropic_alternatives["opus"] == model_defaults.ModelPreset("anthropic", "claude-opus-5-5", 1_000_000)
+    assert anthropic_alternatives["opus"] == model_defaults.ModelPreset("anthropic", "claude-opus-5-6", 1_000_000)
     assert model_defaults.CONFIG_INIT_MODEL_PRESETS["bedrock_claude"] == model_defaults.ModelPreset(
         "bedrock_claude",
         "anthropic.claude-opus-5-5",
@@ -252,7 +252,7 @@ def test_anthropic_frontier_presets_use_current_models() -> None:
     )
     assert openrouter_alternatives["opus"] == model_defaults.ModelPreset(
         "openrouter",
-        "anthropic/claude-opus-5.5",
+        "anthropic/claude-opus-5.6",
         1_000_000,
     )
     assert vertex_alternatives["fable"] == model_defaults.ModelPreset(
@@ -262,7 +262,7 @@ def test_anthropic_frontier_presets_use_current_models() -> None:
     )
     assert vertex_alternatives["opus"] == model_defaults.ModelPreset(
         "vertexai_claude",
-        "claude-opus-5-5",
+        "claude-opus-5-6",
         1_000_000,
     )
     assert model_defaults._SAAS_MODEL_PRESETS["fable"] == model_defaults.ModelPreset(
@@ -272,7 +272,7 @@ def test_anthropic_frontier_presets_use_current_models() -> None:
     )
     assert model_defaults._SAAS_MODEL_PRESETS["opus"] == model_defaults.ModelPreset(
         "openrouter",
-        "anthropic/claude-opus-5.5",
+        "anthropic/claude-opus-5.6",
         1_000_000,
     )
 
@@ -280,8 +280,8 @@ def test_anthropic_frontier_presets_use_current_models() -> None:
 @pytest.mark.parametrize(
     ("model_id", "supported"),
     [
-        ("claude-opus-5-5", True),
-        ("claude-sonnet-5-5", True),
+        ("claude-opus-5-6", True),
+        ("claude-sonnet-5-6", True),
         ("claude-haiku-5-5", True),
         ("claude-fable-5-2", True),
         ("claude-opus-5", True),
@@ -385,10 +385,10 @@ def test_sonnet_presets_use_current_generation() -> None:
     """Sonnet presets should track the current provider-specific Sonnet generation."""
     bedrock_alternatives = dict(model_defaults.CONFIG_INIT_MODEL_ALTERNATIVES["bedrock_claude"])
 
-    assert model_defaults.CONFIG_INIT_MODEL_PRESETS["anthropic"].id == "claude-sonnet-5-5"
-    assert model_defaults.CONFIG_INIT_MODEL_PRESETS["vertexai_claude"].id == "claude-sonnet-5-5"
-    assert model_defaults.CONFIG_INIT_MODEL_PRESETS["openrouter"].id == "anthropic/claude-sonnet-5.5"
-    assert model_defaults._SAAS_MODEL_PRESETS["sonnet"].id == "anthropic/claude-sonnet-5.5"
+    assert model_defaults.CONFIG_INIT_MODEL_PRESETS["anthropic"].id == "claude-sonnet-5-6"
+    assert model_defaults.CONFIG_INIT_MODEL_PRESETS["vertexai_claude"].id == "claude-sonnet-5-6"
+    assert model_defaults.CONFIG_INIT_MODEL_PRESETS["openrouter"].id == "anthropic/claude-sonnet-5.6"
+    assert model_defaults._SAAS_MODEL_PRESETS["sonnet"].id == "anthropic/claude-sonnet-5.6"
     assert bedrock_alternatives["sonnet"].id == "anthropic.claude-sonnet-5-5"
     assert bedrock_alternatives["haiku"].id == "anthropic.claude-haiku-5-5"
     assert "claude-sonnet-5" not in {
@@ -431,16 +431,16 @@ def test_openai_presets_use_current_models() -> None:
     assert model_defaults.CONFIG_INIT_HELPER_MODELS["codex"] == "luna"
     assert model_defaults.CONFIG_INIT_MODEL_PRESETS["claude_code"] == model_defaults.ModelPreset(
         "claude_code",
-        "claude-sonnet-5-5",
+        "claude-sonnet-5-6",
         200_000,
-        display_name="Claude Sonnet 5.5",
+        display_name="Claude Sonnet 5.6",
     )
     assert dict(model_defaults.CONFIG_INIT_ADDITIONAL_MODELS["claude_code"]) == {
         "opus": model_defaults.ModelPreset(
             "claude_code",
-            "claude-opus-5-5",
+            "claude-opus-5-6",
             200_000,
-            display_name="Claude Opus 5.5",
+            display_name="Claude Opus 5.6",
         ),
         "haiku": model_defaults.ModelPreset(
             "claude_code",
@@ -498,14 +498,14 @@ def test_config_init_openrouter_alternatives_cover_saas_openrouter_models() -> N
 @pytest.mark.parametrize(
     ("model_id", "rejects"),
     [
-        ("claude-sonnet-5-5", True),
+        ("claude-sonnet-5-6", True),
         ("anthropic.claude-opus-5-5", True),
         ("anthropic/claude-fable-5.1", True),
         ("anthropic/claude-fable-5.2@preset/review", True),
-        ("anthropic/claude-opus-4.5@preset/claude-opus-5-5", False),
+        ("anthropic/claude-opus-4.5@preset/claude-opus-5-6", False),
         ("anthropic/claude-fable-5.2@preset/claude-opus-4-5", True),
         ("@preset/review", False),
-        ("Claude-Opus-5-5", True),
+        ("Claude-Opus-5-6", True),
         ("claude-sonnet-4-5", False),
         ("claude-opus-4-7", True),
         ("anthropic/claude-opus-4.8", True),
@@ -519,9 +519,9 @@ def test_config_init_openrouter_alternatives_cover_saas_openrouter_models() -> N
         ("claude-haiku-4-5", False),
         ("claude-haiku-5-5@20261001", True),
         ("us.anthropic.claude-opus-4-7-v1:0", True),
-        ("claude-opus-5-5-20261001", True),
+        ("claude-opus-5-6-20261001", True),
         ("bedrock/us.anthropic.claude-sonnet-4-5-20250929-v1:0", False),
-        ("databricks-claude-sonnet-5-5", True),
+        ("databricks-claude-sonnet-5-6", True),
         ("anthropic/claude-fable-5.9", True),
         ("claude-opus-6-0", True),
         ("claude-nova-5-0", True),
@@ -529,11 +529,11 @@ def test_config_init_openrouter_alternatives_cover_saas_openrouter_models() -> N
         ("foreign/llama-3", False),
         ("anthropic/not-claude", False),
         ("vertex_ai/claude-opus-4-7@20260101", True),
-        ("azure_ai/claude-sonnet-5-5", True),
-        ("litellm_proxy/claude-sonnet-5-5", True),
+        ("azure_ai/claude-sonnet-5-6", True),
+        ("litellm_proxy/claude-sonnet-5-6", True),
         ("arn:aws:bedrock:us-east-1::foundation-model/anthropic.claude-3-5-sonnet-20241022-v2:0", False),
         ("arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-sonnet-5-5-v1:0", True),
-        ("arn:aws:bedrock:us-west-2:123456789012:application-inference-profile/claude-sonnet-5-5", False),
+        ("arn:aws:bedrock:us-west-2:123456789012:application-inference-profile/claude-sonnet-5-6", False),
     ],
 )
 def test_claude_sampling_rule_reads_the_model_behind_any_route_spelling(model_id: str, *, rejects: bool) -> None:
@@ -564,7 +564,7 @@ def test_claude_sampling_rule_reads_the_model_behind_any_route_spelling(model_id
         ("gpt-4.1", False),
         ("o3-mini", False),
         ("openai/gpt-4o", False),
-        ("anthropic/claude-sonnet-5.5", False),
+        ("anthropic/claude-sonnet-5.6", False),
         ("my-gpt-6-proxy", False),
     ],
 )
