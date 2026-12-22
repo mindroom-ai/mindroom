@@ -27,7 +27,7 @@ from mindroom.tool_system.worker_proxy_client import (
     _ndjson_lines,
     execute_worker_proxy_request,
 )
-from mindroom.workers.in_flight import touch_workers_in_flight
+from mindroom.workers.in_use import _touch_workers_in_flight
 from mindroom.workers.models import WorkerHandle
 from mindroom.workers.protocol import WORKER_PROTOCOL_VERSION, ExecuteRequest, ExecuteResponse
 
@@ -309,13 +309,13 @@ def test_a_call_keeps_its_worker_from_idle_cleanup_while_it_runs() -> None:
     manager = _Manager()
 
     def lines(_payload: dict[str, Any]) -> Iterator[str]:
-        touch_workers_in_flight(manager)
+        _touch_workers_in_flight(manager)
         during.extend(manager.touched)
         yield _result("done")
 
     _execute(lines, manager=manager)
     manager.touched.clear()
-    touch_workers_in_flight(manager)
+    _touch_workers_in_flight(manager)
 
     assert during == ["agent:test"]
     assert manager.touched == []

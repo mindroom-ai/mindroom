@@ -22,7 +22,7 @@ from mindroom.previews.relay import no_redirects, relay_websocket
 from mindroom.tool_system.placement import sandbox_proxy_config
 from mindroom.tool_system.sandbox_proxy import lease_worker_manager, worker_proxy_client_config, worker_route
 from mindroom.tool_system.worker_proxy_client import worker_request_headers
-from mindroom.workers.in_flight import worker_call_in_flight
+from mindroom.workers.in_use import worker_call_in_flight
 from mindroom.workers.models import worker_api_root
 
 if TYPE_CHECKING:
