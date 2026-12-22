@@ -72,7 +72,19 @@ _ROOM = "!room:localhost"
 
 
 def _bindings(callback: HookCallback) -> HookBindings:
-    hook = RegisteredHook("example", "collect", _EVENT, 0, None, callback, {}, 0, 0, ("agent",), (_ROOM,))
+    hook = RegisteredHook(
+        plugin_name="example",
+        hook_name="collect",
+        event_name=_EVENT,
+        priority=0,
+        timeout_ms=int(SETTLE_TIMEOUT_SECONDS * 1000),
+        callback=callback,
+        settings={},
+        plugin_order=0,
+        source_lineno=0,
+        agents=("agent",),
+        rooms=(_ROOM,),
+    )
     return HookBindings(registry=HookRegistry({_EVENT: (hook,)}))
 
 
