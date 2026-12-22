@@ -7,9 +7,9 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 from uuid import NAMESPACE_URL, uuid5
 
-from mindroom.constants import INTERACTIVE_ANSWER_TARGET_KEY, ORIGINAL_SENDER_KEY, SOURCE_KIND_KEY
+from mindroom.constants import INTERACTIVE_ANSWER_TARGET_KEY, ORIGINAL_SENDER_KEY, ROUTER_AGENT_NAME, SOURCE_KIND_KEY
 from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND
-from mindroom.event_journal.identity import agent_of_principal, matrix_user_of_principal
+from mindroom.event_journal.identity import agent_of_principal, journal_principal_id, matrix_user_of_principal
 from mindroom.requester_identity import (
     equivalent_requester_ids,
     is_human_requester_id,
@@ -31,7 +31,7 @@ __all__ = [
     "bind_interactive_answers",
 ]
 
-type InteractiveAnswerStatus = Literal["answered", "already_answered", "not_found"]
+type InteractiveAnswerStatus = Literal["submitted", "already_answered", "not_found"]
 
 _RUNTIME: OrchestratorRuntime | None = None
 
@@ -56,8 +56,9 @@ def bind_interactive_answers(runtime: OrchestratorRuntime | None) -> None:
 async def answer_interactive_question(
     question_event_id: str,
     *,
-    acting_user_id: str,
+    revision_event_id: str,
     option: int,
+    acting_user_id: str,
 ) -> InteractiveAnswerResult:
     """Answer one interactive question with option number ``option`` as ``acting_user_id``.
 
@@ -82,7 +83,16 @@ async def answer_interactive_question(
     if runtime is None:
         msg = "Interactive questions cannot be answered until MindRoom has started"
         raise RuntimeError(msg)
-    question = await runtime.event_journal_store().answerable_interactive_question(question_event_id)
+    principal_ids = tuple(
+        journal_principal_id(name, bot.client.user_id)
+        for name, bot in runtime.agent_bots.items()
+        if name != ROUTER_AGENT_NAME and bot.running and bot.client is not None
+    )
+    question = await runtime.event_journal_store().answerable_interactive_question(
+        question_event_id,
+        revision_event_id=revision_event_id,
+        principal_ids=principal_ids,
+    )
     if question is None:
         return InteractiveAnswerResult("not_found")
     requester_id = resolve_human_requester_alias(acting_user_id, runtime.config, runtime.runtime_paths)
@@ -97,6 +107,7 @@ async def answer_interactive_question(
         question.room_id,
         _answer_relay_content(
             question_event_id,
+            revision_event_id,
             question,
             option=option,
             requester_id=requester_id,
@@ -105,13 +116,16 @@ async def answer_interactive_question(
         provenance=UNRESTRICTED_OUTPUT,
         # A retry after a lost acknowledgement gets the event the homeserver already accepted.
         transaction_id=str(
-            uuid5(NAMESPACE_URL, f"mindroom-interactive-answer:{question_event_id}:{requester_id}:{option}"),
+            uuid5(
+                NAMESPACE_URL,
+                f"mindroom-interactive-answer:{question_event_id}:{revision_event_id}:{requester_id}:{option}",
+            ),
         ),
     )
     if not isinstance(outcome, DeliveredMatrixEvent):
         msg = "The answer could not be sent"
         raise RuntimeError(msg)  # noqa: TRY004 - a delivery failure, not a caller type error
-    return InteractiveAnswerResult("answered")
+    return InteractiveAnswerResult("submitted")
 
 
 async def _require_access(
@@ -122,12 +136,16 @@ async def _require_access(
     """Return the room and the client that posts the answer, once the requester may answer there."""
     import nio  # noqa: PLC0415 - keeps the Matrix client off plugin_api import
 
-    from mindroom.authorization import is_sender_allowed_for_responder  # noqa: PLC0415
+    from mindroom.authorization import ReplyMembershipPendingError, is_sender_allowed_for_responder  # noqa: PLC0415
+    from mindroom.contacts.store import is_contact_room  # noqa: PLC0415
     from mindroom.matrix.joined_members import read_joined_members  # noqa: PLC0415
 
     config, runtime_paths = runtime.config, runtime.runtime_paths
     if not is_human_requester_id(requester_id, config, runtime_paths):
         msg = "Only a person can answer an interactive question"
+        raise InteractiveAnswerRefusedError(msg)
+    if is_contact_room(runtime_paths, question.room_id):
+        msg = "Interactive questions cannot be answered from plugins in a contact room"
         raise InteractiveAnswerRefusedError(msg)
     # The owner account where it is joined, so the answer reads as posted on the person's behalf.
     poster = runtime.room_poster(question.room_id)
@@ -144,22 +162,32 @@ async def _require_access(
     if not isinstance(members, nio.JoinedMembersResponse):
         raise RuntimeError(membership_unavailable)  # noqa: TRY004 - homeserver lookup failed, not a caller type error
     requester_ids = equivalent_requester_ids(requester_id, config, runtime_paths)
-    if requester_ids.isdisjoint(member.user_id for member in members.members) or not is_sender_allowed_for_responder(
-        requester_id,
-        agent_of_principal(question.principal_id),
-        question.room_id,
-        config,
-        runtime_paths,
-        runtime.agent_reply_memberships,
-        require_resolved_membership=True,
-    ):
+    joined_ids = requester_ids.intersection(member.user_id for member in members.members)
+    try:
+        allowed = bool(joined_ids) and is_sender_allowed_for_responder(
+            requester_id,
+            agent_of_principal(question.principal_id),
+            question.room_id,
+            config,
+            runtime_paths,
+            runtime.agent_reply_memberships,
+            require_resolved_membership=True,
+        )
+    except ReplyMembershipPendingError as exc:
+        raise RuntimeError(membership_unavailable) from exc
+    if not allowed:
         msg = "This person cannot answer the question in its room"
+        raise InteractiveAnswerRefusedError(msg)
+    event_type = "m.room.encrypted" if room.encrypted else "m.room.message"
+    if not any(room.power_levels.can_user_send_message(user_id, event_type) for user_id in joined_ids):
+        msg = "This person cannot send messages in the question's room"
         raise InteractiveAnswerRefusedError(msg)
     return room, client
 
 
 def _answer_relay_content(
     question_event_id: str,
+    revision_event_id: str,
     question: AnswerableQuestion,
     *,
     option: int,
@@ -180,6 +208,9 @@ def _answer_relay_content(
         extra_content={
             SOURCE_KIND_KEY: TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
             ORIGINAL_SENDER_KEY: requester_id,
-            INTERACTIVE_ANSWER_TARGET_KEY: question_event_id,
+            INTERACTIVE_ANSWER_TARGET_KEY: {
+                "question_event_id": question_event_id,
+                "revision_event_id": revision_event_id,
+            },
         },
     )

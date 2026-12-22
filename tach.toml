@@ -678,7 +678,7 @@ visibility = [
     "mindroom.orchestration.workflow_runtime",
     "mindroom.approval.placement",
     "mindroom.approval.resume",
-    "mindroom.interactive_answers",
+    "mindroom.turns.interactive_answers",
     "mindroom.commands.goal_commands",
     "mindroom.owner_run_options",
     "mindroom.goal_mode",
@@ -2093,9 +2093,10 @@ visibility = [
 ]
 
 [[modules]]
-path = "mindroom.interactive_answers"
+path = "mindroom.turns.interactive_answers"
 depends_on = [
     "mindroom.authorization",
+    "mindroom.contacts.store",
     "mindroom.constants",
     "mindroom.dispatch_source",
     "mindroom.event_journal",
@@ -6778,7 +6779,7 @@ depends_on = [
     "mindroom.config.runtime",
     "mindroom.approval.hook_events",
     "mindroom.approval.plugin_decisions",
-    "mindroom.interactive_answers",
+    "mindroom.turns.interactive_answers",
     "mindroom.api.config_lifecycle",
     "mindroom.hooks.context",
     "mindroom.hooks.execution",
@@ -8137,7 +8138,7 @@ depends_on = [
     "mindroom.timing",
 ]
 visibility = [
-    "mindroom.interactive_answers",
+    "mindroom.turns.interactive_answers",
     "mindroom.custom_tools.poll_write",
     "mindroom.orchestrator",
     "mindroom.reactive_triggers.notices",
@@ -10637,7 +10638,7 @@ depends_on = [
 path = "mindroom.tool_system.context_scope"
 depends_on = []
 visibility = [
-    "mindroom.interactive_answers",
+    "mindroom.turns.interactive_answers",
     "mindroom.memory.functions",
     "mindroom.execution_preparation",
     "mindroom.owner_run_options",
@@ -10875,7 +10876,7 @@ depends_on = [
     "mindroom.redaction",
     "mindroom.requester_identity",
     "mindroom.approval.plugin_decisions",
-    "mindroom.interactive_answers",
+    "mindroom.turns.interactive_answers",
     "mindroom.oauth.discovery",
     "mindroom.automations.registry",
     "mindroom.automations.steps",
@@ -12190,6 +12191,7 @@ visibility = ["mindroom.bot"]
 [[modules]]
 path = "mindroom.turns.ingress"
 depends_on = [
+    "mindroom.constants",
     "mindroom.config.judgment_resolution",
     "mindroom.matrix_content_keys",
     "mindroom.approval.card_actions",

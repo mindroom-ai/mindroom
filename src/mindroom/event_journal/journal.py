@@ -1010,7 +1010,7 @@ def _snapshot_interactive_source(
     candidate = interactive_questions.source_candidate(event)
     if candidate is None:
         return
-    target_event_id, _key = candidate
+    target_event_id, _revision, _key = candidate
     membership_epoch = current_membership_epoch(transaction, principal_id, event.room_id)
     text_prompt = None
     if target_event_id is None:

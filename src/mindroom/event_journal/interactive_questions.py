@@ -15,7 +15,7 @@ from mindroom.interactive_models import (
 from mindroom.matrix_identifiers import storable_matrix_id
 
 from .identity import decode_thread_id, encode_thread_id, journal_principal_id
-from .membership_state import claim_membership_epoch, current_membership_epoch
+from .membership_state import claim_membership_epoch, current_active_membership_epoch
 from .models import EventClass, EventKind, SemanticConsumer
 from .schema import PENDING_STATE
 
@@ -289,7 +289,7 @@ def _snapshot_selection(
     )
 
 
-def source_candidate(event: InboundEvent) -> tuple[str | None, str] | None:
+def source_candidate(event: InboundEvent) -> tuple[str | None, str | None, str] | None:
     """Parse the prompt target and selection key; a text answer targets a question only when it names one."""
     if event.event_class is not EventClass.ACTIONABLE or event.kind not in {EventKind.MESSAGE, EventKind.REACTION}:
         return None
@@ -298,10 +298,7 @@ def source_candidate(event: InboundEvent) -> tuple[str | None, str] | None:
         return None
     content = cast("dict[str, object]", content)
     if event.kind is EventKind.MESSAGE:
-        body = content.get("body")
-        digit = body.strip() if isinstance(body, str) else ""
-        is_answer = len(digit) == 1 and digit.isdigit()
-        return (storable_matrix_id(content.get(INTERACTIVE_ANSWER_TARGET_KEY)), digit) if is_answer else None
+        return _text_source_candidate(content)
     relation = content.get("m.relates_to")
     if not isinstance(relation, dict):
         return None
@@ -309,18 +306,35 @@ def source_candidate(event: InboundEvent) -> tuple[str | None, str] | None:
     target = storable_matrix_id(relation.get("event_id"))
     key = relation.get("key")
     if relation.get("rel_type") == "m.annotation" and target is not None and isinstance(key, str):
-        return target, key
+        return target, None, key
     return None
 
 
-def _snapshot_reaction_candidate(
+def _text_source_candidate(content: Mapping[str, object]) -> tuple[str | None, str | None, str] | None:
+    body = content.get("body")
+    digit = body.strip() if isinstance(body, str) else ""
+    if len(digit) != 1 or not digit.isdigit():
+        return None
+    if INTERACTIVE_ANSWER_TARGET_KEY not in content:
+        return None, None, digit
+    answer = content[INTERACTIVE_ANSWER_TARGET_KEY]
+    if isinstance(answer, dict):
+        question = storable_matrix_id(answer.get("question_event_id"))
+        revision = storable_matrix_id(answer.get("revision_event_id"))
+        if question is not None and revision is not None:
+            return question, revision, digit
+    return None
+
+
+def _snapshot_targeted_candidate(
     transaction: Transaction,
     principal_id: str,
     event: InboundEvent,
     question_event_id: str,
     selection_key: str,
+    revision_event_id: str | None,
 ) -> None:
-    """Snapshot one reaction's visible prompt, if any."""
+    """Snapshot a reaction's visible prompt, or a relay's exact visible revision."""
     source = transaction.fetchone(
         """
         SELECT membership_epoch
@@ -340,7 +354,7 @@ def _snapshot_reaction_candidate(
     )
     if (
         question_row is None
-        or question_row["room_id"] != event.room_id
+        or (revision_event_id is not None and question_row["revision_event_id"] != revision_event_id)
         or int(question_row["membership_epoch"]) != membership_epoch
     ):
         return
@@ -452,10 +466,19 @@ class AnswerableQuestion:
     answered: bool
 
 
-def answerable_question(transaction: Transaction, question_event_id: str) -> AnswerableQuestion | None:
+def answerable_question(
+    transaction: Transaction,
+    *,
+    question_event_id: str,
+    revision_event_id: str,
+    principal_ids: tuple[str, ...],
+) -> AnswerableQuestion | None:
     """Load one question's visible revision in its owner's current membership, or None."""
+    if not principal_ids:
+        return None
+    placeholders = ", ".join("?" for _ in principal_ids)
     row = transaction.fetchone(
-        """
+        f"""
         SELECT iq.principal_id, iq.room_id, iq.question_json, iq.consumed_by_source_event_id,
                vm.thread_id, vm.membership_epoch
         FROM interactive_questions AS iq
@@ -464,16 +487,15 @@ def answerable_question(transaction: Transaction, question_event_id: str) -> Ans
          AND vm.room_id = iq.room_id
          AND vm.logical_event_id = iq.question_event_id
          AND vm.revision_event_id = iq.revision_event_id
-        WHERE iq.question_event_id = ?
-        ORDER BY vm.revision_ts DESC
+        WHERE iq.principal_id IN ({placeholders}) AND iq.question_event_id = ? AND iq.revision_event_id = ?
         LIMIT 1
-        """,
-        (question_event_id,),
+        """,  # noqa: S608 - only the placeholder count varies; IDs are bound
+        (*principal_ids, question_event_id, revision_event_id),
     )
     if row is None:
         return None
     principal_id, room_id = str(row["principal_id"]), str(row["room_id"])
-    membership_epoch = current_membership_epoch(transaction, principal_id, room_id)
+    membership_epoch = current_active_membership_epoch(transaction, principal_id, room_id)
     if int(row["membership_epoch"]) != membership_epoch:
         return None
     thread_id = decode_thread_id(str(row["thread_id"]))
@@ -524,16 +546,16 @@ def snapshot_source_candidate(
     transaction: Transaction,
     principal_id: str,
     event: InboundEvent,
-    candidate: tuple[str | None, str],
+    candidate: tuple[str | None, str | None, str],
     *,
     text_prompt: Row | None,
 ) -> None:
     """Freeze the visible prompt for an eligible source."""
-    target, key = candidate
+    target, revision, key = candidate
     if target is None:
         _snapshot_text_candidate(transaction, principal_id, event, key, text_prompt)
     else:
-        _snapshot_reaction_candidate(transaction, principal_id, event, target, key)
+        _snapshot_targeted_candidate(transaction, principal_id, event, target, key, revision)
 
 
 def _source_row(transaction: Transaction, principal_id: str, source_event_id: str) -> Row | None:

@@ -135,12 +135,6 @@ from mindroom.hooks.types import (
     TurnRerunStatus,
     WorkflowPlan,
 )
-from mindroom.interactive_answers import (
-    InteractiveAnswerRefusedError,
-    InteractiveAnswerResult,
-    InteractiveAnswerStatus,
-    answer_interactive_question,
-)
 from mindroom.judgment.observation import JudgmentSummary
 from mindroom.llm.media import Audio, File, Image, Video
 from mindroom.llm.provider import ModelProvider
@@ -234,6 +228,12 @@ from mindroom.tool_system.worker_routing import (
 )
 from mindroom.turn_model import ModelScope, resolve_turn_model
 from mindroom.turn_origin import SenderKind, TurnIntent, TurnOrigin, TurnTrust
+from mindroom.turns.interactive_answers import (
+    InteractiveAnswerRefusedError,
+    InteractiveAnswerResult,
+    InteractiveAnswerStatus,
+    answer_interactive_question,
+)
 
 __all__ = [
     "ACTIVE_THREAD_FOLLOW_UP_SOURCE_KIND",

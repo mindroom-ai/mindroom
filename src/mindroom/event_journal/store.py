@@ -264,10 +264,21 @@ class EventJournalStore:
             ),
         )
 
-    async def answerable_interactive_question(self, question_event_id: str) -> AnswerableQuestion | None:
-        """Return one question as an option number typed in its thread would meet it, whichever agent asked it."""
+    async def answerable_interactive_question(
+        self,
+        question_event_id: str,
+        *,
+        revision_event_id: str,
+        principal_ids: tuple[str, ...],
+    ) -> AnswerableQuestion | None:
+        """Return the named revision if it is still visible to its owner."""
         return await self.backend.read(
-            partial(interactive_questions.answerable_question, question_event_id=question_event_id),
+            partial(
+                interactive_questions.answerable_question,
+                question_event_id=question_event_id,
+                revision_event_id=revision_event_id,
+                principal_ids=principal_ids,
+            ),
         )
 
     async def redacted_event_ids(self, refs: Sequence[tuple[str, str]]) -> set[tuple[str, str]]:
