@@ -1610,7 +1610,7 @@ class ApprovalContinuationRunner:
                     ).model_name
                     # A continuation stored without its model learns it here, before the resume shows any progress.
                     note_reply_model(self.deps.runtime.config, team_model_name)
-                    with tool_runtime_context(tool_context):
+                    with tool_runtime_context(replace(tool_context, resumed_team_reply=True)):
                         result = await continue_paused_team_run(
                             member_names=continuation.team_member_names,
                             mode=TeamMode(continuation.team_mode or "coordinate"),

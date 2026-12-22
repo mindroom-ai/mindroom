@@ -188,6 +188,9 @@ class ThreadModelTools(Toolkit):
         if isinstance(resolved, str):
             return resolved
         context, thread_id = resolved
+        fixed_model = when == "after-toolcall" and context.resumed_team_reply and running_child_run() is None
+        if fixed_model:
+            when = "next-turn"
         # The turn runs on its own config while live reloads move on: a model removed since must not be saved for
         # later turns, and this turn cannot continue on one added since.
         current = context.current_config
@@ -263,6 +266,8 @@ class ThreadModelTools(Toolkit):
             )
         else:
             note = "The new model applies from the next message in this thread."
+        if fixed_model:
+            note = f"This reply can't change models now. {note}"
         model = config.models[model_name]
         return self._payload(
             "ok",
