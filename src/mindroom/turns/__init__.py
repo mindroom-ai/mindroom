@@ -15,7 +15,8 @@ Inbound Matrix turn pipeline (paths relative to src/mindroom)::
            -> edits: update a queued prompt or hand off to edit_regenerator.py
            -> new prompts: claim the event and resolve the conversation before shaping the input
                 -> voice/ingress.py (resolve the thread and start transcription readiness)
-                -> otherwise: conversation_resolver.py -> inbound_turn_normalizer.py
+                -> text and sidecar text previews: conversation_resolver.py -> inbound_turn_normalizer.py
+                -> images, videos, and other files: resolve the thread and queue prepare_media_ingress(event)
            -> commands: enter turns/dispatch.py directly, bypassing the gate
            -> interactive answers: turns/interactive_selection.py admits them in receipt order
            -> coalescing/ingress_lanes.py (wait for readiness, then hand off in per-room, per-sender order)
@@ -26,6 +27,7 @@ Inbound Matrix turn pipeline (paths relative to src/mindroom)::
                 -> command_turn_executor.py for commands; otherwise turn_policy.py decides ignore, route, or respond
                 -> turn_store.py records a pending response in event_journal/turn_rows.py before handoff
       -> response_runner.py (take the conversation lock, prepare the response, and run it)
+           -> response_payload_preparation.py calls inbound_turn_normalizer.py to register queued media
            -> reply_turn/locked_turn.py (run the attempt and settle the reply; also used for approval resumes)
                 -> ai.py or teams/envelope.py -> response_turn.py (shared stream driver and run record)
                 -> delivery_gateway.py -> streaming.py for live progress

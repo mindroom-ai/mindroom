@@ -258,7 +258,7 @@ Gemini API docs call `gemini-nano-banana-3` Nano Banana 3, while Vertex AI docs 
 **Finding code**: Search `src/mindroom/`.
 Every module opens with a docstring that says what it is for.
 When you change what a module does, keep its docstring accurate.
-The inbound turn pipeline is in `src/mindroom/turns/__init__.py`.
+The docstring of `src/mindroom/turns/__init__.py` shows the order of an inbound turn; update it when a step moves.
 See `docs/architecture/bot-runtime.md` for the reasons behind turn handling and `docs/architecture/agent-cli.md` for the design of minimal-mode ownership and recovery.
 
 ### SaaS Platform (`saas-platform/`)
