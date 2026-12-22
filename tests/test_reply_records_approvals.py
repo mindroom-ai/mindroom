@@ -77,7 +77,7 @@ from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_
 from tests.agent_tool_helpers import tool_policy
 from tests.approval_continuation_helpers import dispatch_approval
 from tests.bot_helpers import make_test_agent_bot
-from tests.fakes.scripted_model import ScriptedModel, calls, tool_call
+from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.history_helpers import seed_pending_idle_compaction
 from tests.response_runner_helpers import _bot, _noop_typing, _plain_request, _target
 from tests.streaming_metadata_helpers import stream_status, visible_content
@@ -268,16 +268,31 @@ async def test_an_approved_resume_completes_the_reply_it_paused(tmp_path: Path) 
 
 
 @pytest.mark.parametrize("streaming", [False, True])
-async def test_an_empty_model_budget_stop_completes_the_approved_reply(
+@pytest.mark.parametrize(
+    ("limit", "ending"),
+    [
+        pytest.param(1, "Stopped after reaching the model-call limit.", id="resumed-run"),
+        pytest.param(2, "Stopped after reaching the model-call limit.", id="model-switch"),
+        pytest.param(3, "Stopped after reaching the model-call limit.", id="fresh-attempt"),
+        pytest.param(4, "Tool approval continuation completed", id="no-limit-reached"),
+    ],
+)
+async def test_an_approved_reply_that_shows_nothing_completes_with_a_notice(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     streaming: bool,
+    limit: int,
+    ending: str,
 ) -> None:
-    """A resumed turn with hidden tool calls and no prose ends the paused reply with the budget notice."""
+    """A resumed turn with hidden tool calls and no prose ends the paused reply with the notice that says why.
+
+    The limit ends the resumed run itself, stops the attempt its model switch asks for, or ends that attempt; the
+    last case lets that attempt answer nothing.
+    """
     async with _approval_bot(tmp_path, requires_human=False) as bot:
         agent = bot.config.agents[bot.agent_name]
         agent.tools = ["calculator", "thread_model", "sleep"]
-        agent.max_model_calls_per_turn = 3
+        agent.max_model_calls_per_turn = limit
         bot.config.models["alternate"] = ModelConfig(provider="openai", id="alternate-model")
         bot.config.background_tool_jobs.enabled = False
         bot.config.tool_approval = ToolApprovalConfig(
@@ -290,19 +305,20 @@ async def test_an_empty_model_budget_stop_completes_the_approved_reply(
                     tool_call("thread_model", "switch", action="switch", model_name="alternate", when="after-toolcall"),
                 ),
                 calls(tool_call("sleep", "wait", seconds=0)),
+                answer(""),
             ],
         )
         install_model_providers(monkeypatch, {"default": model, "alternate": model})
         with patch_response_runner_module(should_use_streaming=AsyncMock(return_value=streaming)):
             await bot._response_runner.generate_response(_plain_request(_target(thread_id="$thread")))
 
-        assert len(model.requests) == 3
+        assert len(model.requests) == limit
         assert (await _reply(bot)).state is rl.ReplyState.COMPLETED
         assert await _span_kinds(bot) == [
             (rl.SpanKind.TURN, rl.SpanOutcome.PAUSED),
             (rl.SpanKind.APPROVAL_RESUME, rl.SpanOutcome.COMPLETED),
         ]
-        assert _sent_bodies(bot)[-1] == "Stopped after reaching the model-call limit."
+        assert _sent_bodies(bot)[-1] == ending
 
 
 @pytest.mark.parametrize("ending", ["approved", "failed"])

@@ -806,7 +806,6 @@ async def test_an_approval_resume_runs_system_enrich_for_the_run_it_resumes(
                 claimed,
                 request=runner.approvals.approval_response_request(claimed, target=target),
                 target=target,
-                tool_trace_collector=[],
                 progress=None,
             )
 

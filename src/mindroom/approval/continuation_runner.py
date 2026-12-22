@@ -1023,7 +1023,6 @@ class ApprovalContinuationRunner:
     ) -> tuple[FinalDeliveryOutcome, ApprovalContinuation]:
         """Deliver execution output against the latest native continuation generation."""
         resume_memory = resume_memory or _ResumeMemory()
-        tool_trace: list[ToolTraceEntry] = []
         provisional_ai_run: dict[str, Any] | None = None
         if claimed.runtime_model_name is not None:
             model = model_payload(self.deps.runtime.config, claimed.runtime_model_name)
@@ -1056,7 +1055,6 @@ class ApprovalContinuationRunner:
                 claimed,
                 request=request,
                 target=target,
-                tool_trace_collector=tool_trace,
                 memory_exposures=identity._memory_exposures,
                 on_tool_context=resume_memory.capture,
                 recorder=recorder,
@@ -1077,13 +1075,11 @@ class ApprovalContinuationRunner:
                     existing_event_id=claimed.response_event_id,
                     response_text=result.response_text,
                     identity=identity,
-                    tool_trace=tool_trace if claimed.show_tool_calls else None,
-                    hidden_tool_trace=(
-                        tuple(tool_trace) if claimed.origin.silent and not claimed.show_tool_calls else ()
-                    ),
+                    tool_trace=list(result.tool_trace) if claimed.show_tool_calls else None,
                     extra_content=merge_response_extra_content(result.metadata_content, claimed.attachment_ids),
                     progress=progress,
-                    empty_reply_text=model_call_limit_notice(recorder, quiet=request.allows_no_report),
+                    empty_reply_text=model_call_limit_notice(recorder, quiet=request.allows_no_report)
+                    or ("" if request.allows_no_report else "Tool approval continuation completed"),
                     run_succeeded=True,
                 ),
             )
@@ -1546,7 +1542,6 @@ class ApprovalContinuationRunner:
         *,
         request: ResponseRequest,
         target: MessageTarget,
-        tool_trace_collector: list[ToolTraceEntry],
         memory_exposures: list[MemoryExposure] | None = None,
         on_tool_context: Callable[[ToolRuntimeContext], None] | None = None,
         recorder: TurnRecorder | None = None,
@@ -1631,7 +1626,6 @@ class ApprovalContinuationRunner:
                             prior_tool_trace=paused_answer.tool_trace,
                             prior_presentation_state=paused_answer.team_state,
                             show_tool_calls=continuation.show_tool_calls,
-                            tool_trace_collector=tool_trace_collector,
                             turn_recorder=recorder,
                             progress=progress,
                             system_enrichment_items=system_enrichment_items,
@@ -1646,7 +1640,6 @@ class ApprovalContinuationRunner:
                         continuation,
                         paused_answer=paused_answer,
                         tool_context=tool_context,
-                        tool_trace_collector=tool_trace_collector,
                         turn_recorder=recorder,
                         progress=progress,
                         system_enrichment_items=system_enrichment_items,

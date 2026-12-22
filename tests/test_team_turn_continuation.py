@@ -322,7 +322,6 @@ async def test_a_switch_after_an_approval_applies_from_the_next_message_and_says
                 claimed,
                 request=_plain_request(team.runtime.target, source_event_id="$source"),
                 target=team.runtime.target,
-                tool_trace_collector=[],
                 progress=None,
             )
 

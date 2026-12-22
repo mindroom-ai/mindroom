@@ -769,7 +769,6 @@ async def test_hidden_child_pause_reuses_native_resume(tmp_path, monkeypatch, mo
                         tool_trace=tuple(presentation.tool_trace),
                     ),
                     runtime_context=runtime,
-                    tool_trace_collector=[],
                     authorize=authorize_binding,
                     run_child=child_response,
                     progress=None,

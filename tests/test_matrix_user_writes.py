@@ -633,7 +633,6 @@ async def _approve(
             continuation,
             paused_answer=PausedAnswer(text=paused.response_text, tool_trace=paused.tool_trace),
             tool_context=turn,
-            tool_trace_collector=[],
             quiet=False,
             progress=None,
             system_enrichment_items=(),

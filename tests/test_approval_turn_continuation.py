@@ -391,7 +391,6 @@ async def test_a_named_shell_call_gets_a_worker_after_approval_pauses_its_reply(
             approval,
             paused_answer=PausedAnswer(),
             tool_context=replace(context, runtime_paths=effective_paths),
-            tool_trace_collector=[],
             progress=None,
             system_enrichment_items=(),
             quiet=False,
@@ -706,7 +705,6 @@ async def test_approved_run_continues_after_a_same_turn_continuation(  # noqa: C
     )
     assert context is not None
     tool_context = replace(context, config=config, config_provider=None, runtime_paths=paths)
-    trace: list[ToolTraceEntry] = []
     run_ids: list[str] = []
 
     async def note_attempt(run_id: str, _model_name: str) -> None:
@@ -734,7 +732,6 @@ async def test_approved_run_continues_after_a_same_turn_continuation(  # noqa: C
                 continuation,
                 paused_answer=paused_answer,
                 tool_context=tool_context,
-                tool_trace_collector=trace,
                 quiet=False,
                 progress=None,
                 system_enrichment_items=(),
@@ -822,7 +819,7 @@ async def test_approved_run_continues_after_a_same_turn_continuation(  # noqa: C
     assert any(message.role == "tool" and message.tool_call_id == "approved" for message in last)
     assert any(message.role == "tool" and message.tool_call_id == "continue" for message in last)
     expected_tools = ["calculate", *(["thread_model"] if switch_when else []), "thread_model", "sleep"]
-    assert [entry.tool_name for entry in trace] == (expected_tools if show_tool_calls else [])
+    assert [entry.tool_name for entry in result.tool_trace] == expected_tools
     receipt_requests = [index for index, request in enumerate(model.requests) if carries_approval_receipt(request)]
     # Each resumed run's requests read its receipt; the first resumed run answers a next-turn switch in a second one.
     first, *later = resume_starts
@@ -893,7 +890,6 @@ async def test_approval_settlement_preserves_tool_boundary(
     events.append(_finished(content="After approval.", tools=[tool]))
 
     collected = await _collect_agent_continuation(_events(*events), presentation, run_id="run", progress=None)
-    trace: list[ToolTraceEntry] = []
     result = await _stream_continuation_turn(
         replace(
             _continuation_turn_context(continuation, model_name="default", metadata=None),
@@ -904,14 +900,13 @@ async def test_approval_settlement_preserves_tool_boundary(
         resume=TurnResume(CompletedAttempt(response_text=collected.terminal_content)),
         config=config,
         runtime_paths=paths,
-        tool_trace_collector=trace,
         progress=None,
         subagent_cost=SubagentCost(),
     )
     assert isinstance(result, CompletedApprovalRun)
     expected = "Before approval.\n\n" + ("🔧 `inspect` [1]\n\n" if show_tool_calls else "") + "After approval."
     assert result.response_text == expected
-    assert len(trace) == (1 if show_tool_calls else 0)
+    assert [entry.tool_call_id for entry in result.tool_trace] == ["call-1"]
 
 
 def test_a_resumed_turn_runs_as_an_answer_to_the_event_its_paused_turn_answered() -> None:
@@ -952,7 +947,6 @@ async def _settle_scripted(
         resume=TurnResume(CompletedAttempt()),
         config=config,
         runtime_paths=paths,
-        tool_trace_collector=[],
         progress=None,
         subagent_cost=SubagentCost(),
     )
@@ -1128,7 +1122,6 @@ async def test_approved_run_streams_progress_from_its_saved_presentation(
         continuation,
         paused_answer=PausedAnswer(text=saved.response_text, tool_trace=tuple(saved.tool_trace)),
         tool_context=turn_tool_context(config, paths, identity),
-        tool_trace_collector=[],
         quiet=False,
         progress=progress,
         system_enrichment_items=(),
@@ -1187,7 +1180,7 @@ def _approved_add_continuation(
     ("before", "reply"),
     [
         pytest.param("Adding first.", "Adding first.", id="wrote-before-the-pause"),
-        pytest.param(None, "Tool approval continuation completed", id="paused-without-text"),
+        pytest.param(None, "", id="paused-without-text"),
     ],
 )
 async def test_an_approved_run_that_answers_without_text_shows_its_earlier_text_once(
@@ -1200,7 +1193,7 @@ async def test_an_approved_run_that_answers_without_text_shows_its_earlier_text_
 
     Its run still holds what it carried over from the pause: the text it wrote before it, which the pause's saved
     reply already shows, or the paused notice, which no pause shows. A run that paused without text shows nothing,
-    so its reply ends with the completion note instead of the paused notice, which no longer holds once the call ran.
+    so its delivery ends the reply with the completion note, not the paused notice, which no longer holds.
     """
     paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "storage")
     config = bind_runtime_paths(
@@ -1229,7 +1222,6 @@ async def test_an_approved_run_that_answers_without_text_shows_its_earlier_text_
         continuation,
         paused_answer=PausedAnswer(text=paused.response_text, tool_trace=paused.tool_trace),
         tool_context=turn_tool_context(config, paths, identity),
-        tool_trace_collector=[],
         quiet=False,
         progress=None,
         system_enrichment_items=(),
@@ -1469,7 +1461,6 @@ async def _approve_add(
         continuation,
         paused_answer=PausedAnswer(text=paused.response_text, tool_trace=paused.tool_trace),
         tool_context=turn_tool_context(config, paths, identity),
-        tool_trace_collector=[],
         quiet=False,
         progress=None,
         system_enrichment_items=system_enrichment_items,
@@ -1593,7 +1584,6 @@ async def test_an_approved_run_rebuilds_from_the_plugins_its_turn_captured(
         continuation,
         paused_answer=PausedAnswer(text=paused.response_text, tool_trace=paused.tool_trace),
         tool_context=tool_context,
-        tool_trace_collector=[],
         quiet=False,
         progress=None,
         system_enrichment_items=(),
@@ -2219,7 +2209,6 @@ async def test_a_run_that_paused_without_text_shows_no_paused_notice_in_its_paus
         continuation,
         paused_answer=PausedAnswer(text=paused.response_text, tool_trace=paused.tool_trace),
         tool_context=turn_tool_context(config, paths, identity),
-        tool_trace_collector=[],
         quiet=False,
         progress=None,
         system_enrichment_items=(),
@@ -2284,7 +2273,6 @@ async def test_an_approved_run_settles_its_job_claims_once_it_ends(
         continuation,
         paused_answer=PausedAnswer(),
         tool_context=turn_tool_context(config, paths, identity),
-        tool_trace_collector=[],
         quiet=False,
         progress=None,
         system_enrichment_items=(),
@@ -2341,7 +2329,6 @@ async def test_fresh_attempt_pause_publishes_its_progress_before_returning_the_p
         resume=TurnResume(CompletedAttempt()),
         config=config,
         runtime_paths=paths,
-        tool_trace_collector=[],
         progress=progress,
         subagent_cost=SubagentCost(),
     )
@@ -2432,7 +2419,6 @@ async def test_a_call_made_before_an_approval_replays_whole_and_failed_when_the_
             continuation,
             paused_answer=PausedAnswer(text=segment.text, tool_trace=segment.tool_trace),
             tool_context=turn_tool_context(config, paths, identity),
-            tool_trace_collector=[],
             quiet=False,
             progress=None,
             system_enrichment_items=(),
@@ -2536,7 +2522,6 @@ async def test_an_approval_resume_answers_its_original_requester_s_steer(
                 continuation,
                 paused_answer=PausedAnswer(),
                 tool_context=tool_context,
-                tool_trace_collector=[],
                 quiet=False,
                 progress=None,
                 system_enrichment_items=(),

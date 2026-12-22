@@ -39,7 +39,6 @@ if TYPE_CHECKING:
     from mindroom.response_runner import ResponseRunner
     from mindroom.response_sources import SourceFate
     from mindroom.streaming import ProgressPublisher
-    from mindroom.tool_system.events import ToolTraceEntry
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
 
@@ -244,7 +243,6 @@ async def test_automatic_checkpoint_keeps_foreground_until_handoff(  # noqa: PLR
         *,
         request: ResponseRequest,
         target: MessageTarget,
-        tool_trace_collector: list[ToolTraceEntry],
         recorder: object,
         memory_exposures: object,
         on_tool_context: object,
@@ -254,7 +252,7 @@ async def test_automatic_checkpoint_keeps_foreground_until_handoff(  # noqa: PLR
         assert cli_approval_handler is None
         assert callable(on_tool_context)
         assert memory_exposures == []
-        del request, tool_trace_collector, recorder, progress
+        del request, recorder, progress
         generations.append(continuation.generation)
         assert continuation.continuation_count == 2
         if checkpoint == "chained" and len(generations) == 1:
@@ -340,7 +338,6 @@ async def test_human_approval_wait_releases_foreground_for_follow_up(tmp_path: P
         *,
         request: ResponseRequest,
         target: MessageTarget,
-        tool_trace_collector: list[ToolTraceEntry],
         recorder: object,
         memory_exposures: object,
         on_tool_context: object,
@@ -350,7 +347,7 @@ async def test_human_approval_wait_releases_foreground_for_follow_up(tmp_path: P
         assert cli_approval_handler is None
         assert callable(on_tool_context)
         assert memory_exposures == []
-        del continuation, request, target, tool_trace_collector, recorder, progress
+        del continuation, request, target, recorder, progress
         order.append("first batch")
         batch_started.set()
         await release_batch.wait()
