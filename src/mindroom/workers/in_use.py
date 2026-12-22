@@ -5,7 +5,8 @@ A worker can expire once it goes unused for its idle timeout. Each use resets th
 
 - a tool call executing in the worker, also as a background job,
   or a request or stream relayed to an app or plugin service
-- a shell command that moved to the background, through cleanup at the end of its turn or voice call
+- a shell command that moved to the background, until the turn, subagent run, or voice call
+  that started it has cleaned up
 - an unfinished background script that runs in the worker
 - an open Computer viewer stream, or an SSH connection its gateway recently reported as open
 
