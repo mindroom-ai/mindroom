@@ -636,7 +636,6 @@ async def test_response_runner_and_approval_continuation_stamp_resolved_in_turn(
             cont,
             request=req,
             target=ctx.target,
-            tool_trace_collector=[],
             progress=None,
         )
     assert isinstance(res, CompletedApprovalRun)

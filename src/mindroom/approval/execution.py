@@ -114,7 +114,6 @@ if TYPE_CHECKING:
     from mindroom.reply_ai_run_progress import ReplyAiRunProgress
     from mindroom.run_storage import RunStorage
     from mindroom.streaming import ProgressPublisher
-    from mindroom.tool_system.events import ToolTraceEntry
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.turn_model import TurnModel
 
@@ -361,7 +360,6 @@ async def _continue_persisted_agent(  # noqa: C901, PLR0912, PLR0915 - settle th
     paused_answer: PausedAnswer,
     config: Config,
     runtime_paths: RuntimePaths,
-    tool_trace_collector: list[ToolTraceEntry],
     tool_context: ToolRuntimeContext,
     progress: ProgressPublisher | None,
     subagent_cost: SubagentCost,
@@ -559,7 +557,6 @@ async def _continue_persisted_agent(  # noqa: C901, PLR0912, PLR0915 - settle th
         ),
         config=config,
         runtime_paths=runtime_paths,
-        tool_trace_collector=tool_trace_collector,
         progress=progress,
         subagent_cost=subagent_cost,
         turn_recorder=turn_recorder,
@@ -596,7 +593,6 @@ async def _stream_continuation_turn(
     *,
     config: Config,
     runtime_paths: RuntimePaths,
-    tool_trace_collector: list[ToolTraceEntry],
     progress: ProgressPublisher | None,
     resume: TurnResume,
     subagent_cost: SubagentCost,
@@ -667,12 +663,11 @@ async def _stream_continuation_turn(
         if error_info is not None:
             raise StructuredReplyError(message, error_info=error_info)
         raise RuntimeError(message)
-    if presentation.show_tool_calls:
-        tool_trace_collector.extend(tool_trace)
     return CompletedApprovalRun(
         response_text=response_text,
         metadata_content=run_metadata,
         login_fallback=completed[-1].login_fallback or (resume.attempt.login_fallback if resume.attempt else None),
+        tool_trace=tuple(tool_trace),
     )
 
 
@@ -714,7 +709,6 @@ class AgentApprovalExecution:
         *,
         paused_answer: PausedAnswer,
         tool_context: ToolRuntimeContext,
-        tool_trace_collector: list[ToolTraceEntry],
         progress: ProgressPublisher | None,
         system_enrichment_items: tuple[EnrichmentItem, ...],
         quiet: bool,
@@ -902,7 +896,6 @@ class AgentApprovalExecution:
                                 storage,
                                 paused_answer=paused_answer,
                                 runtime_context=tool_context,
-                                tool_trace_collector=tool_trace_collector,
                                 run_child=run_delegated_child_response,
                                 turn=ctx,
                                 authorize=lambda binding: authorize_prepared_tool_call(
@@ -923,7 +916,6 @@ class AgentApprovalExecution:
                                 ),
                                 config=config,
                                 runtime_paths=self.runtime_paths,
-                                tool_trace_collector=tool_trace_collector,
                                 progress=progress,
                                 subagent_cost=subagent_cost,
                                 turn_recorder=turn_recorder,
@@ -946,7 +938,6 @@ class AgentApprovalExecution:
                             paused_answer=paused_answer,
                             config=config,
                             runtime_paths=self.runtime_paths,
-                            tool_trace_collector=tool_trace_collector,
                             tool_context=tool_context,
                             progress=progress,
                             subagent_cost=subagent_cost,

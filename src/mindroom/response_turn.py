@@ -157,6 +157,8 @@ class CompletedApprovalRun:
     response_text: str
     metadata_content: dict[str, Any]
     login_fallback: FallbackLoginNotice | None = None
+    # Every call the run's presentation tracked, hidden ones included; the delivery decides what the reply shows.
+    tool_trace: tuple[ToolTraceEntry, ...] = ()
 
 
 def apply_exact_approval_decisions(

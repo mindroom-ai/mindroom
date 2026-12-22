@@ -609,7 +609,6 @@ async def test_approved_auxiliary_shell_and_followup_use_the_rebuilt_worker(  # 
                 restored,
                 paused_answer=PausedAnswer(text=paused.response_text, tool_trace=paused.tool_trace),
                 tool_context=replace(rebuilt, _matrix_reply_available=True),
-                tool_trace_collector=[],
                 quiet=False,
                 progress=None,
                 system_enrichment_items=(),

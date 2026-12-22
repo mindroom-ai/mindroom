@@ -61,7 +61,6 @@ if TYPE_CHECKING:
     from mindroom.run_storage import RunStorage
     from mindroom.streaming import ProgressPublisher
     from mindroom.tool_system.agent_tool_calls import PreparedAgentToolBinding, PreparedAgentToolCatalog
-    from mindroom.tool_system.events import ToolTraceEntry
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.tool_function import ToolValue
 
@@ -86,7 +85,6 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
     *,
     paused_answer: PausedAnswer,
     runtime_context: ToolRuntimeContext,
-    tool_trace_collector: list[ToolTraceEntry],
     authorize: Callable[[PreparedAgentToolBinding], Awaitable[None]],
     progress: ProgressPublisher | None,
     run_child: ChildResponseRunner | None = None,
@@ -372,9 +370,11 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
     ending = stopped or (persisted.metadata or {}).get(CONFIG_RELOAD_CALL) or decision.limit_message
     if ending is not None:
         presentation.append_text(ending)
-        if continuation.show_tool_calls:
-            tool_trace_collector.extend(presentation.tool_trace)
-        return CompletedApprovalRun(response_text=presentation.final_text(), metadata_content={})
+        return CompletedApprovalRun(
+            response_text=presentation.final_text(),
+            metadata_content={},
+            tool_trace=tuple(presentation.tool_trace),
+        )
     switch = decision.continuation
     if wake_folded:
         prompt = (
