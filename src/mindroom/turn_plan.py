@@ -32,6 +32,25 @@ if TYPE_CHECKING:
 __all__ = ["has_turn_planners", "resolve_turn_plan"]
 
 
+def _allows_workflow_discovery(
+    request: ResponseRequest,
+    model: TurnModel,
+    *,
+    participation: ParticipationGate | None,
+    replay: bool,
+) -> bool:
+    return (
+        not request.requires_model_loop
+        and not replay
+        and (participation is None or participation.approved)
+        and not model.overridden
+        and not request.edit_regeneration
+        and not request.has_media
+        and request.rerun_of_event_id is None
+        and not request.allows_no_report
+    )
+
+
 def _context(
     runtime: ToolRuntimeSupport,
     request: ResponseRequest,
@@ -59,11 +78,8 @@ def _context(
     )
     no_tools = request.response_envelope.origin.restrictions.no_tools
     tools = () if no_tools else resolve_agent_tools(config, agent, config_plugins(config, paths).tools).tool_names
-    rerun = request.rerun_of_event_id is not None
-    pinned = model.overridden or mode is not None
-    ordinary = not (request.edit_regeneration or request.has_media or rerun or request.allows_no_report)
     workflows = ()
-    if allow_workflows and ordinary and not pinned and "workflow" in tools and workflow_jobs_enabled(config, paths):
+    if allow_workflows and mode is None and "workflow" in tools and workflow_jobs_enabled(config, paths):
         with suppress(OSError, ValueError):
             require_workflow_placement(config, paths)
             workflows = tuple(item.name for item in list_saved(storage.workspace(config, paths).root))
@@ -85,7 +101,7 @@ def _context(
         minimal_mode_available=not no_tools and not minimal_mode_problems(config, paths, agent, identity),
         prompt_cache_idle_estimate=TurnPromptCacheEstimate(cache.status, cache.reason, idle),
         is_regeneration=request.edit_regeneration,
-        is_rerun=rerun,
+        is_rerun=request.rerun_of_event_id is not None,
         rerun_of_event_id=request.rerun_of_event_id,
         available_workflows=workflows,
     )
@@ -113,9 +129,7 @@ async def resolve_turn_plan(
         or not has_turn_planners(runtime)
     ):
         return None
-    allow_workflows = (
-        not request.requires_model_loop and not replay and (participation is None or participation.approved)
-    )
+    allow_workflows = _allows_workflow_discovery(request, model, participation=participation, replay=replay)
     try:
         context = await asyncio.to_thread(_context, runtime, request, model, identity, allow_workflows)
     except Exception:
