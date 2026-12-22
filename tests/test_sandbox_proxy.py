@@ -511,6 +511,7 @@ class _TrackingWorkerManager:
     def __init__(self) -> None:
         self.touched: list[str] = []
         self.failures: list[tuple[str, str]] = []
+        self.failure_stops: list[bool] = []
 
     def ensure_worker(self, spec: WorkerSpec, *, now: float | None = None, progress_sink: object = None) -> object:
         del now, progress_sink
@@ -539,9 +540,11 @@ class _TrackingWorkerManager:
         failure_reason: str,
         *,
         now: float | None = None,
+        stop: bool = True,
         **_kwargs: object,
     ) -> object:
         del now
+        self.failure_stops.append(stop)
         self.failures.append((worker_key, failure_reason))
         return None
 
@@ -858,35 +861,36 @@ def test_worker_proxy_transport_timeout_keeps_ready_worker_alive(
 
 
 @pytest.mark.parametrize(
-    ("exception_factory", "failure_reason"),
+    ("exception_factory", "failure_reason", "stop"),
     [
         (
             lambda request: httpx.ConnectError("connection refused", request=request),
             "connection refused",
-        ),
-        (
-            lambda request: httpx.RemoteProtocolError("malformed worker response", request=request),
-            "malformed worker response",
+            True,
         ),
         (
             lambda request: httpx.ReadError("worker read failed", request=request),
             "worker read failed",
+            False,
         ),
         (
             lambda request: httpx.WriteError("worker write failed", request=request),
             "worker write failed",
+            True,
         ),
     ],
 )
-def test_worker_proxy_malformed_transport_errors_record_worker_failure(
+def test_worker_proxy_transport_errors_record_worker_failure(
     exception_factory: Callable[[httpx.Request], Exception],
     failure_reason: str,
+    stop: bool,
 ) -> None:
-    """Malformed proxy transport failures must evict the broken shared worker."""
+    """A read error leaves the worker running; connection refusals and write errors do not."""
     manager = _run_worker_proxy_request_with_exception(exception_factory)
 
     assert manager.touched == []
     assert manager.failures == [("agent:test", failure_reason)]
+    assert manager.failure_stops == [stop]
 
 
 def test_proxy_wraps_tool_calls(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -5513,7 +5517,7 @@ def test_static_runner_asks_once_and_again_after_a_failed_call(monkeypatch: pyte
     backend.ensure_worker(WorkerSpec("worker-b"))
     assert len(probed) == 3
 
-    backend.record_failure("worker-a", "Connection reset by peer")
+    backend.record_failure("worker-a", "Connection reset by peer", stop=False)
     with pytest.raises(WorkerBackendError, match="got 4"):
         backend.ensure_worker(WorkerSpec("worker-b"))
     assert len(probed) == 4

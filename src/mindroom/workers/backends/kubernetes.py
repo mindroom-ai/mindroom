@@ -1302,8 +1302,9 @@ class _KubernetesWorkerBackend:
         now: float | None = None,
         startup_count: int | None = None,
         incarnation: str | None = None,
+        stop: bool = True,
     ) -> WorkerHandle:
-        """Persist a failed worker startup or execution state."""
+        """Record a failed worker startup or execution, optionally leaving the worker running."""
         timestamp = time.time() if now is None else now
         backend_key = self._backend_key(worker_key)
         with self._worker_locks.for_key(backend_key):
@@ -1313,6 +1314,7 @@ class _KubernetesWorkerBackend:
                 now=timestamp,
                 startup_count=startup_count,
                 incarnation=incarnation,
+                stop=stop,
             )
             return self._local_handle(handle, worker_key)
 
@@ -1325,6 +1327,7 @@ class _KubernetesWorkerBackend:
         annotations_override: dict[str, str] | None = None,
         startup_count: int | None = None,
         incarnation: str | None = None,
+        stop: bool = True,
     ) -> WorkerHandle:
         """Persist failure state while holding the worker provisioning lock."""
         worker_id = self._worker_id(worker_key)
@@ -1344,6 +1347,9 @@ class _KubernetesWorkerBackend:
             # named worker whose Deployment a new one replaced, which counts its starts from one again.
             return current
         self._invalidate_ready_worker(worker_key)
+        # Named-worker replies announce an empty start only after Deployment replacement, not pod replacement.
+        if not stop and pinned_worker_kind(worker_key) != "named":
+            return current
 
         annotations = resources.with_lifecycle_transition(
             {**(deployment.metadata.annotations or {}), **(annotations_override or {})},
