@@ -117,7 +117,7 @@ export function PaintedHouse() {
       <div className="house-scene relative">
         <div className="pointer-events-none absolute inset-0 [mask-image:linear-gradient(transparent,#000_9%)]">
           <picture>
-            <source media="(min-width: 640px)" srcSet="/house/day.avif" />
+            <source media="(min-width: 40rem)" srcSet="/house/day.avif" />
             <img
               src="/house/day-tall.avif"
               alt="A painted house cut open to show its rooms: attic, study, hall, kitchen, living room, mail room, workshop, and cellar"
@@ -126,7 +126,7 @@ export function PaintedHouse() {
             />
           </picture>
           <picture>
-            <source media="(min-width: 640px)" srcSet="/house/night.avif" />
+            <source media="(min-width: 40rem)" srcSet="/house/night.avif" />
             <img src="/house/night-tall.avif" alt="" fetchPriority="low" className={`${imageClass} opacity-0 motion-safe:transition-opacity motion-safe:duration-1200 dark:opacity-100`} />
           </picture>
         </div>
@@ -140,7 +140,7 @@ export function PaintedHouse() {
               aria-controls={panelId}
               aria-selected={room === active}
               tabIndex={room === active ? 0 : -1}
-              onPointerEnter={(event) => event.pointerType !== 'touch' && setActive(room)}
+              onPointerMove={(event) => event.pointerType !== 'touch' && setActive(room)}
               onFocus={() => setActive(room)}
               onClick={() => setActive(room)}
               style={roomBox(room)}
@@ -171,7 +171,7 @@ export function PaintedHouse() {
         aria-label={`${active.agent}, ${active.place}`}
         aria-live="polite"
         data-above={above || undefined}
-        style={{ '--bx': `${left + width / 2}%`, '--by': `${above ? top : top + height}%` } as CSSProperties}
+        style={{ '--bx': `${left + width / 2}%`, '--by': `${above ? top : top + height}%`, '--bw': `${width}%` } as CSSProperties}
       >
         <div key={active.agent} className="house-bubble flex gap-3 rounded-[18px] bg-(--bubble-card) pt-3.5 pr-[18px] pb-[15px] pl-3.5 text-[0.9375rem] leading-[1.42] shadow-[0_18px_40px_-12px_#0f0c2a80,0_3px_10px_-4px_#0f0c2a55] motion-safe:animate-rise dark:ring-1 dark:ring-white/15">
           <AgentAvatar name={active.avatar} size={44} />
@@ -185,13 +185,14 @@ export function PaintedHouse() {
               type="button"
               aria-disabled={isAnswered || undefined}
               onClick={() => !isAnswered && setAnswered([...answered, active])}
-              className={`mt-2 max-w-full rounded-xl px-3 py-2 text-left text-sm font-semibold leading-tight ${isAnswered
+              className={`peer mt-2 max-w-full rounded-xl px-3 py-2 text-left text-sm font-semibold leading-tight ${isAnswered
                 ? 'cursor-default self-end rounded-br-sm bg-brand-100 text-brand-950 dark:bg-brand-400/20 dark:text-brand-50'
                 : 'min-h-11 cursor-pointer bg-brand-600 text-white hover:bg-brand-700 sm:min-h-9 dark:bg-brand-400 dark:text-brand-950 dark:hover:bg-brand-300'}`}
             >
               {active.reply}
             </button>
-            {isAnswered && <p className="mt-2 motion-safe:animate-rise motion-safe:[animation-delay:500ms]">{active.answer}</p>}
+            {/* Delay a new answer, not one revisited without focus on the reply. */}
+            {isAnswered && <p className="mt-2 motion-safe:animate-rise motion-safe:peer-focus:[animation-delay:500ms]">{active.answer}</p>}
           </div>
         </div>
         <span aria-hidden="true" className={`house-tail pointer-events-none absolute size-[18px] rotate-45 bg-(--bubble-card) ${above ? 'rounded-br-sm dark:border-r dark:border-b' : 'rounded-tl-sm dark:border-t dark:border-l'} dark:border-white/15`} />

@@ -30,16 +30,16 @@
 }
 
 @media (hover: hover) {
-  .house:has(.house-plan:hover, .house-bubble:hover) [role='tab']:not([aria-selected='true'], :focus-visible) {
+  .house:has(.house-plan:hover, .house-panel:hover) [role='tab']:not([aria-selected='true'], :focus-visible) {
     background-color: #0f0c2a80;
   }
 
-  .dark .house:has(.house-plan:hover, .house-bubble:hover) [role='tab']:not([aria-selected='true'], :focus-visible) {
+  .dark .house:has(.house-plan:hover, .house-panel:hover) [role='tab']:not([aria-selected='true'], :focus-visible) {
     background-color: #07061ab8;
   }
 }
 
-@media (width >= 640px) {
+@media (width >= 40rem) {
   .house {
     float: right;
     height: 600px;
@@ -67,6 +67,19 @@
     background: none;
   }
 
+  /* Catch diagonal paths from the room edge to the reply. */
+  .house-panel::before {
+    content: '';
+    position: absolute;
+    top: var(--by);
+    left: var(--bx);
+    width: var(--bw);
+    height: 180px;
+    translate: -50% 0;
+    clip-path: polygon(0 0, 100% 0, 50% 100%);
+    pointer-events: auto;
+  }
+
   .house-bubble {
     position: absolute;
     top: var(--by);
@@ -77,15 +90,6 @@
     pointer-events: auto;
   }
 
-  /* Keep the route from the room into its reply interactive across the gap. */
-  .house-bubble::before {
-    content: '';
-    position: absolute;
-    bottom: 100%;
-    inset-inline: 0;
-    height: 12px;
-  }
-
   .house-tail {
     display: block;
     left: var(--bx);
@@ -94,11 +98,11 @@
   }
 
   .house-panel[data-above] .house-bubble { translate: 0 calc(-100% - 12px); }
-  .house-panel[data-above] .house-bubble::before { top: 100%; bottom: auto; }
+  .house-panel[data-above]::before { translate: -50% -100%; scale: 1 -1; }
   .house-panel[data-above] .house-tail { translate: -50% -23px; }
 }
 
-@media (width >= 1024px) {
+@media (width >= 64rem) {
   .house {
     position: absolute;
     inset: auto 0 0 auto;

@@ -18,7 +18,7 @@ describe('PaintedHouse', () => {
   it.each([
     ['click', fireEvent.click, 'Mind, in the attic', 'You packed too light for Norway last May. I kept the list.'],
     ['focus', fireEvent.focus, 'Research, in the study', 'Three sources agree. The fourth is from 2019, so I left it out.'],
-    ['pointer enter', fireEvent.pointerEnter, 'Calls, in the hall', 'Call me from the car. I will write it all down.'],
+    ['pointer move', fireEvent.pointerMove, 'Calls, in the hall', 'Call me from the car. I will write it all down.'],
   ])('changes the active room on %s', (_event, activate, room, line) => {
     render(<PaintedHouse />)
 
@@ -32,10 +32,10 @@ describe('PaintedHouse', () => {
     expect(screen.queryByText(plannerLine)).not.toBeInTheDocument()
   })
 
-  it('ignores touch pointer entry but still lets a tap select the room', () => {
+  it('ignores touch pointer movement but still lets a tap select the room', () => {
     render(<PaintedHouse />)
     const study = roomButton('Research, in the study')
-    const event = createEvent.pointerOver(study)
+    const event = createEvent.pointerMove(study)
     Object.defineProperty(event, 'pointerType', { value: 'touch' })
 
     fireEvent(study, event)
