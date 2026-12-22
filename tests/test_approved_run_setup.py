@@ -1,0 +1,612 @@
+"""What a reply's run is sent, stores and shows once an approval lets it go on.
+
+Each test pauses a real reply of the bot on a gated call, answers its cards in the journal, and lets the approval
+continue the reply, with a scripted model and real session storage. It reads what the model was sent, what the store
+holds, what the reply shows and which tools ran, so it holds however the run is set up again after the approval.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import threading
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple
+from unittest.mock import AsyncMock
+
+import pytest
+
+from mindroom.approval.execution import AgentApprovalExecution
+from mindroom.config.agent import AgentConfig
+from mindroom.config.approval import ToolApprovalConfig
+from mindroom.config.models import ModelConfig
+from mindroom.delegation.state import DelegationState, child_execution_identity
+from mindroom.dispatch_source import ScheduledHistoryBudget
+from mindroom.event_journal.approval_calls import CallKey
+from mindroom.event_journal.approval_cards import ApprovalDecisionMetadata
+from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
+from mindroom.event_journal.projection import ProjectedEvent
+from mindroom.history.run_checkpoint import FAILED_TURN_NOTE
+from mindroom.llm.errors import ModelOutputLimitError, RateLimited
+from mindroom.llm.messages import Message
+from mindroom.llm.provider import Capabilities, TurnCompleted, UsageReported
+from mindroom.llm.runs import RunRecord, RunStatus
+from mindroom.llm.usage import MessageMetrics
+from mindroom.memory.functions import MemoryPromptParts
+from mindroom.reply_lifecycle import ReplyState
+from mindroom.reply_presentation import decode_presentation
+from mindroom.run_metadata_keys import MATRIX_RESPONSE_EVENT_ID_METADATA_KEY
+from mindroom.session_storage.agent_storage import create_session_storage
+from mindroom.tool_system.authoring import Toolkit
+from tests.access_schema_support import with_responder_access
+from tests.approval_continuation_helpers import receipt_call_ids
+from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
+from tests.identity_helpers import persist_entity_accounts
+from tests.response_runner_helpers import _plain_request, _target
+from tests.scripted_agent_helpers import PROBE_TOOL, raising, registered_probe_tools, registered_toolkit
+from tests.support.turn_deps import unwrap_extracted_collaborator
+from tests.support.turn_mocks import install_model_providers
+from tests.test_reply_records_approvals import _approval_bot
+from tests.test_reply_records_turns import _sent_bodies, _stop
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator, Awaitable, Callable
+    from pathlib import Path
+
+    from mindroom.bot import AgentBot
+    from mindroom.llm.provider import ModelProvider, ModelRequest
+
+pytestmark = pytest.mark.asyncio
+
+_USER = "@user:localhost"
+_SETTLE_SECONDS = 10
+
+
+class _DeskTools(Toolkit):
+    """``publish`` and ``announce`` wait for an approval, and ``ran`` keeps what they did."""
+
+    ran: ClassVar[list[str]] = []
+    # Runs inside a call, before it returns.
+    during: ClassVar[Callable[[], Awaitable[None]] | None] = None
+
+    def __init__(self) -> None:
+        super().__init__(name="desk", tools=[self.publish, self.announce])
+
+    async def publish(self, title: str) -> str:
+        """Publish a page."""
+        return await self._work(f"published {title}")
+
+    async def announce(self, title: str) -> str:
+        """Announce a page."""
+        return await self._work(f"announced {title}")
+
+    @classmethod
+    async def _work(cls, done: str) -> str:
+        cls.ran.append(done)
+        if cls.during is not None:
+            await cls.during()
+        return done
+
+
+class _PressTools(Toolkit):
+    """Another toolkit that offers a ``publish`` of its own."""
+
+    def __init__(self) -> None:
+        super().__init__(name="press", tools=[self.publish])
+
+    async def publish(self, title: str) -> str:
+        """Publish a page."""
+        return await _DeskTools._work(f"printed {title}")
+
+
+class _AnnouncingDesk(Toolkit):
+    """The desk without its ``publish``."""
+
+    def __init__(self) -> None:
+        super().__init__(name="desk", tools=[self.announce])
+
+    async def announce(self, title: str) -> str:
+        """Announce a page."""
+        return await _DeskTools._work(f"announced {title}")
+
+
+class _Shown(NamedTuple):
+    """A reply as its records and its last message hold it; each call as its id, its entry's type and its failure."""
+
+    state: ReplyState
+    body: str
+    trace: list[tuple[str | None, str, bool]]
+
+
+@dataclass
+class _Chat:
+    """One conversation with ``general``, whose replies run as the response runner runs them."""
+
+    bot: AgentBot
+    model: ScriptedModel
+    # The configured models by name, read at every build.
+    providers: dict[str, ModelProvider]
+    # What each approved run that failed raised to its approval.
+    raised: list[BaseException]
+
+    async def say(self, source: str = "$event", **request: Any) -> None:  # noqa: ANN401
+        """Send one message and run its reply until it ends or waits for an approval."""
+        journal = self.bot.journal_principal()
+        if not await journal.is_pending(source):
+            await journal.admit(_inbound(source, EventKind.MESSAGE, EventClass.ACTIONABLE))
+        runner = unwrap_extracted_collaborator(self.bot._response_runner)
+        message = _plain_request(_target(reply_to_event_id=source), source_event_id=source)
+        await runner.generate_response(replace(message, **request))
+
+    async def decide(self, **approved: bool) -> None:
+        """Answer the waiting reply's cards by call id, then run the reply until it ends or waits again.
+
+        The card of a subagent's call names the subagent's run before the call's own id.
+        """
+        approvals = self.bot.journal_principal().approvals
+        waiting = await approvals.approval_continuation_for_source("$event")
+        assert waiting is not None
+        assert {call.tool_call_id.rpartition(":")[2] for call in waiting.calls} == set(approved)
+        for call_id in (call.tool_call_id for call in waiting.calls):
+            approve = approved[call_id.rpartition(":")[2]]
+            decided = await approvals.resolve_approval_call(
+                CallKey(waiting.approval_id, waiting.generation, call_id),
+                requested_status="approved" if approve else "denied",
+                reason=None,
+                metadata=ApprovalDecisionMetadata(resolved_by=_USER),
+            )
+            assert decided.recorded
+        runner = unwrap_extracted_collaborator(self.bot._response_runner)
+        await runner.handoff_approval_source("$event")
+        await runner.inbox.wait_for_source_owned_inbox_responses()
+
+    async def stop(self) -> None:
+        """Stop the reply as its user does, and wait until it settled."""
+        stopped = await _stop(self.bot, "$sent1", 5)
+        await asyncio.wait_for(stopped, _SETTLE_SECONDS)
+
+    def rows(self) -> list[RunRecord]:
+        """Return the conversation's stored runs."""
+        store = create_session_storage("general", self.bot.config, self.bot.runtime_paths, None)
+        session = store.load_session(_target().session_id or "")
+        return [] if session is None else [run for run in session.runs if isinstance(run, RunRecord)]
+
+    async def shown(self) -> _Shown:
+        """Return the reply as it shows now."""
+        reply = await self.bot._reply_runtime.store.replies.for_sources(("$event",))
+        assert reply is not None
+        segments = decode_presentation(reply.presentation).segments
+        trace = [(call.tool_call_id, call.type, bool(call.is_error)) for part in segments for call in part.tool_trace]
+        return _Shown(reply.state, _sent_bodies(self.bot)[-1], trace)
+
+
+def _inbound(event_id: str, kind: EventKind, event_class: EventClass, **source: object) -> InboundEvent:
+    return InboundEvent(
+        event_id=event_id,
+        room_id=_target().room_id,
+        thread_id=None,
+        kind=kind,
+        event_class=event_class,
+        sender=_USER,
+        origin_server_ts=1,
+        source=source,
+    )
+
+
+@asynccontextmanager
+async def _chat(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *turns: list) -> AsyncIterator[_Chat]:
+    """Open a conversation whose model takes ``turns``, one per request; the desk's calls wait for an approval."""
+    model = ScriptedModel(list(turns))
+    providers: dict[str, ModelProvider] = {"default": model, "large": model}
+    install_model_providers(monkeypatch, providers)
+    monkeypatch.setattr(_DeskTools, "ran", [])
+    monkeypatch.setattr(_DeskTools, "during", None)
+    raised: list[BaseException] = []
+    continue_run = AgentApprovalExecution.continue_run
+
+    async def observed(self: AgentApprovalExecution, *args: Any, **kwargs: Any) -> object:  # noqa: ANN401
+        try:
+            return await continue_run(self, *args, **kwargs)
+        except BaseException as error:
+            raised.append(error)
+            raise
+
+    monkeypatch.setattr(AgentApprovalExecution, "continue_run", observed)
+    with registered_toolkit("desk", _DeskTools), registered_probe_tools():
+        async with _approval_bot(tmp_path, requires_human=True) as bot:
+            bot.config.defaults.show_tool_calls = True
+            bot.config.agents["general"].tools = ["desk", PROBE_TOOL]
+            bot.config.models["large"] = ModelConfig(provider="openai", id="large-model")
+            # Without background tool jobs, a gated call pauses the reply.
+            bot.config.background_tool_jobs.enabled = False
+            bot.config.tool_approval = ToolApprovalConfig.model_validate(
+                {"rules": [{"match": name, "action": "require_approval"} for name in ("publish", "announce")]},
+            )
+            yield _Chat(bot, model, providers, raised)
+
+
+def _add_helper(chat: _Chat, *turns: list) -> ScriptedModel:
+    """Let ``general`` delegate to ``helper``, which works at the same desk on a model that takes ``turns``."""
+    config = chat.bot.config
+    config.models["helper"] = ModelConfig(provider="openai", id="helper-model")
+    config.agents["helper"] = AgentConfig(display_name="Helper", model="helper", tools=["desk", PROBE_TOOL])
+    config.agents["general"].delegate_to = ["helper"]
+    with_responder_access(config, "helper", users=[_USER])
+    persist_entity_accounts(config, chat.bot.runtime_paths)
+    model = ScriptedModel(list(turns))
+    chat.providers["helper"] = model
+    return model
+
+
+def _helper_rows(chat: _Chat) -> list[RunRecord]:
+    """Return the runs of the one subagent the reply started."""
+    [parent] = chat.rows()
+    [child] = DelegationState.from_metadata(parent.metadata).children
+    identity = child_execution_identity(child)
+    store = create_session_storage("helper", chat.bot.config, chat.bot.runtime_paths, identity)
+    return [run for run in store.list_runs(child.session_id) if isinstance(run, RunRecord)]
+
+
+def _publish(content: str | None = "Publishing.") -> list:
+    """Return a turn that asks for the approval of call ``one``."""
+    return calls(tool_call("publish", "one", title="notes"), content=content)
+
+
+def _assert_still_paused(chat: _Chat, paused: RunRecord) -> None:
+    """Assert the store holds only ``paused``, as its pause left it, but for the link to the reply that shows it."""
+    [row] = chat.rows()
+    assert row.status is RunStatus.paused
+    metadata = {
+        key: value for key, value in (row.metadata or {}).items() if key != MATRIX_RESPONSE_EVENT_ID_METADATA_KEY
+    }
+    assert replace(row, metadata=metadata).to_dict() == paused.to_dict()
+
+
+def _sent(request: ModelRequest) -> list[tuple[str, str]]:
+    """Return the role and text of each message ``request`` sent after its system prompt."""
+    return [(message.role, message.get_content_string()) for message in request.messages if message.role != "system"]
+
+
+async def test_an_approved_and_a_denied_call_of_one_batch_each_reach_the_model_and_the_reply(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The approved call runs and the denied one does not; the model reads both outcomes and the reply shows both ended."""
+    batch = calls(
+        tool_call("publish", "one", title="notes"),
+        tool_call("announce", "two", title="notes"),
+        content="Go.",
+    )
+    async with _chat(tmp_path, monkeypatch, batch, answer("Published only.")) as chat:
+        await chat.say()
+        await chat.decide(one=True, two=False)
+
+        assert _DeskTools.ran == ["published notes"]
+        paused, resumed = chat.model.requests
+        assert _sent(resumed)[: len(_sent(paused))] == _sent(paused)
+        assert _sent(resumed)[len(_sent(paused)) : -1] == [
+            ("assistant", "Go."),
+            ("tool", "published notes"),
+            ("tool", "Not approved by requester"),
+        ]
+        assert receipt_call_ids(resumed) == ["one", "two"]
+        [row] = chat.rows()
+        assert row.status is RunStatus.completed
+        assert [(tool.tool_call_id, tool.is_error) for tool in row.tools or ()] == [("one", False), ("two", True)]
+        assert await chat.shown() == (
+            ReplyState.COMPLETED,
+            "Go.\n\n🔧 `publish` [1]\n\n🔧 `announce` [2]\n\nPublished only.",
+            [("one", "tool_call_completed", False), ("two", "tool_call_completed", True)],
+        )
+
+
+@pytest.mark.parametrize(
+    ("before", "body"),
+    [("Publishing.", "Publishing.\n\n🔧 `publish` [1]"), (None, "🔧 `publish` [1]")],
+    ids=["text-before", "no-text"],
+)
+async def test_a_denied_call_the_model_answers_with_nothing_ends_the_reply_with_what_it_showed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    before: str | None,
+    body: str,
+) -> None:
+    """The call before the pause counts as output: no empty answer is retried and no notice is added."""
+    async with _chat(tmp_path, monkeypatch, _publish(before), answer("")) as chat:
+        await chat.say()
+        await chat.decide(one=False)
+
+        assert _DeskTools.ran == []
+        assert len(chat.model.requests) == 2
+        assert [row.status for row in chat.rows()] == [RunStatus.completed]
+        assert await chat.shown() == (ReplyState.COMPLETED, body, [("one", "tool_call_completed", True)])
+
+
+async def test_an_answer_the_run_hands_over_without_streaming_it_follows_the_text_before_the_pause(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A provider that streams no text still ends the reply with its answer, once and after the earlier text."""
+    whole = [
+        UsageReported(MessageMetrics()),
+        TurnCompleted(message=Message(role="assistant", content="All done."), stop_reason="end"),
+    ]
+    async with _chat(tmp_path, monkeypatch, _publish(), whole) as chat:
+        await chat.say()
+        await chat.decide(one=True)
+
+        assert (await chat.shown()).body == "Publishing.\n\n🔧 `publish` [1]\n\nAll done."
+        [row] = chat.rows()
+        assert row.content == "Publishing.\n\nAll done."
+
+
+async def test_the_run_stays_stored_as_paused_while_its_approved_call_runs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A crash in the approved call finds the row its approval paused, not a checkpoint of the resumed run."""
+    async with _chat(tmp_path, monkeypatch, _publish(), answer("Done.")) as chat:
+        await chat.say()
+        [paused] = chat.rows()
+        during: list[RunRecord] = []
+
+        async def read_rows() -> None:
+            during.extend(chat.rows())
+
+        monkeypatch.setattr(_DeskTools, "during", read_rows)
+        await chat.decide(one=True)
+
+        [row] = during
+        assert row.to_dict() == paused.to_dict()
+        assert row.status is RunStatus.paused
+        # The finished run replaces that row under its own id.
+        assert [(run.run_id, run.status) for run in chat.rows()] == [(paused.run_id, RunStatus.completed)]
+
+
+_FAILURES = {
+    "rate-limit": (RateLimited("Slow down.", provider="Synthetic"), "Rate limit reached", True),
+    "output-limit": (ModelOutputLimitError("The answer was cut off."), "The answer was cut off.", True),
+    "unexpected": (ValueError("The desk is on fire."), "The desk is on fire.", False),
+}
+
+
+@pytest.mark.parametrize("failure", _FAILURES)
+async def test_a_failure_after_the_approved_call_ends_the_reply_with_its_note_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+) -> None:
+    """The approval gets the run's own exception, and the reply shows what it showed before, then one error note.
+
+    A failure a later request can follow keeps the run as history; an unexpected one stores it as failed.
+    """
+    error, note, recoverable = _FAILURES[failure]
+    async with _chat(tmp_path, monkeypatch, _publish(), [raising(error)]) as chat:
+        await chat.say()
+        await chat.decide(one=True)
+
+        assert chat.raised == [error]
+        assert _DeskTools.ran == ["published notes"]
+        state, body, trace = await chat.shown()
+        assert (state, trace) == (ReplyState.FAILED, [("one", "tool_call_completed", False)])
+        before, _, after = body.partition("Publishing.\n\n🔧 `publish` [1]\n\n")
+        assert before == ""
+        assert after.count(note) == 1
+        assert "Publishing." not in after
+        assert "\n" not in after
+        [row] = chat.rows()
+        assert row.status is (RunStatus.completed if recoverable else RunStatus.error)
+        assert [tool.result for tool in row.tools or ()] == ["published notes"]
+        # The failure is no part of the answer the run stored.
+        assert row.content == "Publishing."
+        assert (row.messages[-1].content == FAILED_TURN_NOTE) is recoverable
+
+
+@pytest.mark.parametrize("change", ["toolkit-removed", "call-moved", "model-gone"])
+async def test_an_approved_run_that_cannot_be_set_up_runs_nothing_and_stays_stored_as_paused(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+) -> None:
+    """The desk was taken from the agent, another toolkit offers its call now, or its model cannot be built."""
+    async with _chat(tmp_path, monkeypatch, _publish(), answer("Never sent.")) as chat:
+        await chat.say()
+        [paused] = chat.rows()
+        with registered_toolkit("press", _PressTools), registered_toolkit("desk", _AnnouncingDesk):
+            if change == "toolkit-removed":
+                chat.bot.config.agents["general"].tools = [PROBE_TOOL]
+            elif change == "call-moved":
+                chat.bot.config.agents["general"].tools = ["desk", "press"]
+            else:
+                chat.providers.clear()
+            await chat.decide(one=True)
+
+        assert len(chat.raised) == 1
+        assert _DeskTools.ran == []
+        assert len(chat.model.requests) == 1
+        _assert_still_paused(chat, paused)
+        assert (await chat.shown()).state is ReplyState.FAILED
+
+
+async def test_a_stop_while_the_agent_is_built_again_leaves_the_run_stored_as_paused(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A run that never went on is not recorded as one that did."""
+    building, release = asyncio.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+    build = _DeskTools.__init__
+
+    def held_build(self: _DeskTools) -> None:
+        loop.call_soon_threadsafe(building.set)
+        release.wait(_SETTLE_SECONDS)
+        build(self)
+
+    async with _chat(tmp_path, monkeypatch, _publish(), answer("Never sent.")) as chat:
+        await chat.say()
+        [paused] = chat.rows()
+        monkeypatch.setattr(_DeskTools, "__init__", held_build)
+        approval = asyncio.create_task(chat.decide(one=True))
+        try:
+            await asyncio.wait_for(building.wait(), _SETTLE_SECONDS)
+            stopping = asyncio.create_task(chat.stop())
+            await asyncio.wait({stopping}, timeout=0.2)
+        finally:
+            release.set()
+        await stopping
+        await approval
+
+        assert _DeskTools.ran == []
+        assert len(chat.model.requests) == 1
+        _assert_still_paused(chat, paused)
+        assert (await chat.shown()).state is ReplyState.CANCELLED
+
+
+async def test_a_shutdown_in_an_approved_run_stores_only_the_run_s_own_cancelled_row(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The process stops while the model answers: no turn record joins the run's row, and the message stays to answer."""
+    answering = asyncio.Event()
+
+    async def hold() -> None:
+        answering.set()
+        await asyncio.Event().wait()
+
+    async with _chat(tmp_path, monkeypatch, _publish(), [Await(hold)]) as chat:
+        await chat.say()
+        [paused] = chat.rows()
+        approval = asyncio.create_task(chat.decide(one=True))
+        await asyncio.wait_for(answering.wait(), _SETTLE_SECONDS)
+        unwrap_extracted_collaborator(chat.bot._response_runner).inbox.begin_process_shutdown()
+        await asyncio.wait({approval}, timeout=_SETTLE_SECONDS)
+        assert approval.done()
+
+        assert [type(error) for error in chat.raised] == [asyncio.CancelledError]
+        [row] = chat.rows()
+        assert (row.run_id, row.status) == (paused.run_id, RunStatus.cancelled)
+        assert [tool.result for tool in row.tools or ()] == ["published notes"]
+        assert await chat.bot.journal_principal().is_pending("$event")
+
+
+async def test_a_subagent_s_run_stays_stored_as_paused_while_its_approved_call_runs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A subagent the reply waits for keeps its paused row, as the reply's own run does; only a job's checkpoints."""
+    delegate = calls(tool_call("run_subagent", "ask", agent_name="helper", task="Publish the notes."))
+    async with _chat(tmp_path, monkeypatch, delegate, answer("The helper published.")) as chat:
+        helper = _add_helper(chat, _publish(), answer("Published."))
+        await chat.say()
+        during: list[RunStatus] = []
+
+        async def read_rows() -> None:
+            during.extend(row.status for row in _helper_rows(chat))
+
+        monkeypatch.setattr(_DeskTools, "during", read_rows)
+        await chat.decide(one=True)
+
+        assert _DeskTools.ran == ["published notes"]
+        assert during == [RunStatus.paused]
+        paused, resumed = helper.requests
+        assert resumed.messages[: len(paused.messages)] == paused.messages
+        [row] = _helper_rows(chat)
+        assert (row.status, row.content) == (RunStatus.completed, "Publishing.\n\nPublished.")
+        assert (await chat.shown()).body.endswith("The helper published.")
+
+
+async def test_a_second_pause_goes_on_from_the_first_and_shows_everything_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A denied call stays ended while the next one waits; the reply ends with each text and call once, in order."""
+    batch = calls(
+        tool_call("read_file", "free", path="notes"),
+        tool_call("announce", "two", title="notes"),
+        content="Announcing.",
+    )
+    async with _chat(tmp_path, monkeypatch, _publish(), batch, answer("Done.")) as chat:
+        await chat.say()
+        [paused] = chat.rows()
+        await chat.decide(one=False)
+
+        earlier = "Publishing.\n\n🔧 `publish` [1]\n\nAnnouncing.\n\n🔧 `read_file` [2]\n\n🔧 `announce` [3]"
+        ended = [("one", "tool_call_completed", True), ("free", "tool_call_completed", False)]
+        assert await chat.shown() == (
+            ReplyState.PAUSED,
+            f"{earlier} ⏳",
+            [*ended, ("two", "tool_call_started", False)],
+        )
+        assert [(row.run_id, row.status) for row in chat.rows()] == [(paused.run_id, RunStatus.paused)]
+
+        await chat.decide(two=True)
+
+        assert _DeskTools.ran == ["announced notes"]
+        _first, second, third = chat.model.requests
+        assert third.messages[: len(second.messages)] == second.messages
+        assert receipt_call_ids(third) == ["one", "two"]
+        assert await chat.shown() == (
+            ReplyState.COMPLETED,
+            f"{earlier}\n\nDone.",
+            [*ended, ("two", "tool_call_completed", False)],
+        )
+        assert [(row.run_id, row.status) for row in chat.rows()] == [(paused.run_id, RunStatus.completed)]
+
+
+async def test_an_approved_run_goes_on_from_the_request_that_paused(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """What changed while it waited stays out of it: its prompt, its model, its memories, and a deleted message.
+
+    Its request extends the paused one unchanged, on a route that holds a conversation's system prompt too.
+    """
+    recall = AsyncMock(return_value=MemoryPromptParts(transient_turn_context="Reports stay short."))
+    monkeypatch.setattr("mindroom.ai.build_memory_prompt_parts", recall)
+    async with _chat(tmp_path, monkeypatch, answer("Earlier."), _publish(), answer("Done.")) as chat:
+        chat.model.capabilities = Capabilities(system_updates=lambda _request: True)
+        await chat.say("$earlier")
+        await chat.say()
+        recalled = recall.await_count
+        chat.bot.config.agents["general"].role = "Someone else by now."
+        chat.bot.config.agents["general"].model = "large"
+        chat.providers["large"] = ScriptedModel([])
+        await chat.bot.journal_principal().admit(
+            _inbound("$deletion", EventKind.REDACTION, EventClass.CONTEXT_ONLY, redacts="$earlier"),
+            ProjectedEvent(
+                event_id="$deletion",
+                room_id=_target().room_id,
+                thread_id=None,
+                sender=_USER,
+                origin_server_ts=2,
+                content={},
+                replaces_event_id=None,
+                redacts_event_id="$earlier",
+            ),
+        )
+        await chat.decide(one=True)
+
+        assert (await chat.shown()).state is ReplyState.COMPLETED
+        assert recall.await_count == recalled
+        _earlier, paused, resumed = chat.model.requests
+        assert resumed.messages[: len(paused.messages)] == paused.messages
+        assert ("assistant", "Earlier.") in _sent(resumed)
+        assert [message.role for message in resumed.messages[len(paused.messages) :]] == ["assistant", "tool", "user"]
+        # The held prompt is the paused request's: read, never replaced by the resumed run's.
+        assert resumed.prompt_hold == paused.prompt_hold is not None
+        assert (paused.prompt_hold_pin, resumed.prompt_hold_pin) == (None, [])
+
+
+async def test_a_schedule_without_history_sends_none_after_its_approval(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A schedule's ``history_limit`` of 0 holds for the request its approval sends."""
+    async with _chat(tmp_path, monkeypatch, answer("Earlier."), _publish(), answer("Done.")) as chat:
+        await chat.say("$earlier")
+        await chat.say(scheduled_history_budget=ScheduledHistoryBudget(limit=0, source_event_id="$event"))
+        await chat.decide(one=True)
+
+        _earlier, paused, resumed = chat.model.requests
+        assert len(_sent(paused)) == 1
+        assert _sent(resumed)[:2] == [*_sent(paused), ("assistant", "Publishing.")]
