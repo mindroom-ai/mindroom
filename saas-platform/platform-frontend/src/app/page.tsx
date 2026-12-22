@@ -3,6 +3,7 @@
 import Link from 'next/link'
 import { Fragment, type ReactNode, useEffect, useRef, useState } from 'react'
 import { DarkModeToggle } from '@/components/DarkModeToggle'
+import { PaintedHouse } from '@/components/landing/PaintedHouse'
 import { ProductFilm } from '@/components/landing/ProductFilm'
 import { ProductPreview } from '@/components/landing/ProductPreview'
 import { PlausibleAnalytics } from '@/components/PlausibleAnalytics'
@@ -14,10 +15,8 @@ import { loadInstance } from '@/lib/instance-resource'
 import { createClient } from '@/lib/supabase/client'
 import {
   ArrowRight,
-  BookOpen,
   Check,
   Copy,
-  GitBranch,
   Globe,
   Laptop,
   Menu,
@@ -35,7 +34,10 @@ type UseCase = { text: string; avatar: AvatarName }
 type Reason = {
   title: string
   body: string
-  avatar: AvatarName
+  image: string
+  wall: string
+  ink: 'dark' | 'light'
+  layout?: 'wide' | 'flip'
   href: string
 }
 
@@ -63,7 +65,7 @@ const installOptions: InstallOption[] = [
     note: (
       <>
         Needs{' '}
-        <a href="https://docs.astral.sh/uv/getting-started/installation/" className="underline decoration-gray-400 underline-offset-2 hover:text-gray-950 dark:hover:text-white">
+        <a href="https://docs.astral.sh/uv/getting-started/installation/" className="underline underline-offset-3 hover:text-white">
           uv
         </a>{' '}
         and a model: an API key, a subscription login, or a local model.
@@ -131,40 +133,54 @@ const workUses: UseCase[] = [
 
 const reasons: Reason[] = [
   {
-    title: 'Connected to your tools and documents',
-    body: 'Personal agents and shared team agents connect to 100+ tools, including email, calendar, Slack, Jira, GitHub, and any MCP server, and search your own documents. Even from a server across the world, they can use a computer you pair.',
-    avatar: 'code',
-    href: `${docsUrl}#agents-that-know-you-and-your-work`,
-  },
-  {
-    title: 'Private where it matters',
-    body: 'Pick a model per agent: a local one for your most personal data, a frontier one for coding. With local memory and your own server, nothing that agent sees leaves your home, and what you tell a private agent stays out of shared ones.',
-    avatar: 'security',
-    href: `${docsUrl}#private-where-it-matters`,
-  },
-  {
     title: 'Memory that keeps improving',
     body: 'Agents keep what matters from every conversation, get better as more people use them, and can turn work they repeat into reusable skills.',
-    avatar: 'mind',
+    image: '/house/attic.avif',
+    wall: '#43294d',
+    ink: 'light',
+    layout: 'wide',
     href: `${docsUrl}#they-remember-and-keep-improving`,
   },
   {
-    title: 'Safe to give real access',
-    body: 'One-tap approval for the actions you choose, sandboxed code execution (on by default in hosted MindRoom), and opt-in end-to-end encryption on Matrix, the open standard governments use for secure messaging.',
-    avatar: 'analyst',
-    href: `${docsUrl}#safe-to-give-real-access`,
-  },
-  {
-    title: 'A chat app built for agents',
-    body: 'MindRoom builds its own client for the web, Mac, iPhone, iPad, and Android, so agents can show live tool traces, ask for approval, open interactive canvases, join voice calls, and work in a real browser you can take over.',
-    avatar: 'computer',
-    href: `${docsUrl}#a-chat-app-built-for-agents`,
+    title: 'Connected to your tools and documents',
+    body: 'Personal agents and shared team agents connect to 100+ tools, including email, calendar, Slack, Jira, GitHub, and any MCP server, and search your own documents. Even from a server across the world, they can use a computer you pair.',
+    image: '/house/workshop.avif',
+    wall: '#2a5a90',
+    ink: 'light',
+    href: `${docsUrl}#agents-that-know-you-and-your-work`,
   },
   {
     title: 'Works where you already are',
     body: 'Bridges bring the same agents to Slack, Telegram, WhatsApp, and Discord, and an MCP gateway brings them to Claude Code and Codex.',
-    avatar: 'phone',
+    image: '/house/hall.avif',
+    wall: '#74b8ad',
+    ink: 'dark',
     href: `${docsUrl}#works-where-you-already-are`,
+  },
+  {
+    title: 'A chat app built for agents',
+    body: 'MindRoom builds its own client for the web, Mac, iPhone, iPad, and Android, so agents can show live tool traces, ask for approval, open interactive canvases, join voice calls, and work in a real browser you can take over.',
+    image: '/house/living-room.avif',
+    wall: '#8f3f4e',
+    ink: 'light',
+    href: `${docsUrl}#a-chat-app-built-for-agents`,
+  },
+  {
+    title: 'Safe to give real access',
+    body: 'One-tap approval for the actions you choose, sandboxed code execution (on by default in hosted MindRoom), and opt-in end-to-end encryption on Matrix, the open standard governments use for secure messaging.',
+    image: '/house/front-door.avif',
+    wall: '#e3a541',
+    ink: 'dark',
+    href: `${docsUrl}#safe-to-give-real-access`,
+  },
+  {
+    title: 'Private where it matters',
+    body: 'Pick a model per agent: a local one for your most personal data, a frontier one for coding. With local memory and your own server, nothing that agent sees leaves your home, and what you tell a private agent stays out of shared ones.',
+    image: '/house/bedroom.avif',
+    wall: '#1c4550',
+    ink: 'light',
+    layout: 'flip',
+    href: `${docsUrl}#private-where-it-matters`,
   },
 ]
 
@@ -177,27 +193,19 @@ const footerLinks = [
   { href: 'https://pypi.org/project/mindroom/', label: 'PyPI' },
 ]
 
-const primaryCtaClass = 'inline-flex items-center justify-center gap-2 rounded-lg bg-brand-600 px-5 py-3 text-sm font-semibold text-white shadow-sm shadow-brand-900/20 transition-colors hover:bg-brand-700 dark:bg-brand-400 dark:text-brand-950 dark:hover:bg-brand-300'
-const secondaryCtaClass = 'inline-flex items-center justify-center gap-2 rounded-lg border border-gray-300 bg-white/70 px-5 py-3 text-sm font-semibold text-gray-800 transition-colors hover:bg-gray-50 dark:border-white/14 dark:bg-white/5 dark:text-white/88 dark:hover:bg-white/10'
-const darkPrimaryCtaClass = 'inline-flex items-center justify-center gap-2 rounded-lg bg-white px-5 py-3 text-sm font-semibold text-brand-800 shadow-[0_8px_20px_-10px_rgba(17,24,39,0.5)] transition-colors hover:bg-brand-50'
-const darkSecondaryCtaClass = 'inline-flex items-center justify-center gap-2 rounded-lg border border-white/35 bg-transparent px-5 py-3 text-sm font-semibold text-white transition-colors hover:bg-white/10'
+const ctaClass = 'items-center justify-center gap-2 whitespace-nowrap font-[650] transition-colors'
+const primaryCtaClass = 'bg-brand-600 text-white hover:bg-brand-700 dark:bg-brand-400 dark:text-brand-950 dark:hover:bg-brand-300'
+const secondaryCtaClass = 'bg-white/55 hover:bg-white/75 dark:bg-white/10 dark:ring-1 dark:ring-white/20 dark:ring-inset dark:hover:bg-white/15'
+const heroCtaClass = `inline-flex ${ctaClass} h-[50px] rounded-[14px] px-[22px]`
+const navCtaClass = `${ctaClass} h-10 rounded-xl px-3 text-[15px] sm:px-4`
 const textLinkClass = 'inline-flex items-center gap-1 text-sm font-semibold text-brand-700 hover:text-brand-800 dark:text-brand-300 dark:hover:text-brand-200'
 
-// Emphasis is carried by MindRoom Chat's violet alone, in the heading's own face and weight.
-function Em({ children, onDark = false }: { children: ReactNode; onDark?: boolean }) {
-  return <em className={`not-italic ${onDark ? 'text-brand-300' : 'text-brand-600 dark:text-brand-300'}`}>{children}</em>
-}
-
-function SectionHeading({ title, body, onDark = false }: { title: ReactNode; body: string; onDark?: boolean }) {
+function SectionHeading({ title, body, className }: { title: string; body: string; className: string }) {
   return (
-    <div className="max-w-2xl">
-      <h2 className={`text-balance font-display text-3xl font-semibold leading-[1.08] tracking-[-0.025em] sm:text-[2.75rem] ${onDark ? 'text-white' : 'text-gray-950 dark:text-white'}`}>
-        {title}
-      </h2>
-      <p className={`mt-5 text-pretty text-base leading-7 sm:text-lg sm:leading-8 ${onDark ? 'text-brand-100/80' : 'text-gray-600 dark:text-gray-300'}`}>
-        {body}
-      </p>
-    </div>
+    <>
+      <h2 className={`landing-title text-[clamp(2.2rem,4vw,3.6rem)] ${className}`}>{title}</h2>
+      <p className="mt-5 max-w-[620px] text-[19px] leading-[1.55] text-brand-950/75 dark:text-brand-100/75">{body}</p>
+    </>
   )
 }
 
@@ -223,11 +231,9 @@ function CopyCommand({ command, large = false }: { command: string; large?: bool
 
   return (
     <div
-      className={`flex items-center justify-between gap-3 bg-gray-950 pr-2 dark:bg-black ${
-        large ? 'rounded-xl py-3 pl-5 shadow-[0_12px_28px_-14px_rgba(17,24,39,0.55)] dark:shadow-none dark:ring-1 dark:ring-white/12' : 'rounded-md py-2 pl-4'
-      }`}
+      className={`flex items-center justify-between gap-3 ${large ? '' : 'rounded-md bg-black py-2 pr-2 pl-4'}`}
     >
-      <pre className={`min-w-0 overflow-x-auto whitespace-pre-wrap font-mono text-gray-100 ${large ? 'text-base' : 'text-sm'}`}>
+      <pre className={`min-w-0 overflow-x-auto whitespace-pre-wrap font-mono text-gray-100 ${large ? 'text-[17px]' : 'text-sm'}`}>
         <code>
           <span className="select-none text-brand-300">$ </span>
           <span ref={commandRef}>
@@ -245,9 +251,9 @@ function CopyCommand({ command, large = false }: { command: string; large?: bool
         type="button"
         onClick={copy}
         aria-label={copied ? 'Copied' : 'Copy command'}
-        className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md px-2.5 text-xs font-semibold transition active:scale-95 ${
-          copied ? 'bg-emerald-400/15 text-emerald-300' : 'text-gray-300 hover:bg-white/10 hover:text-white'
-        }`}
+        className={`inline-flex shrink-0 cursor-pointer items-center gap-1.5 font-semibold transition active:scale-95 ${
+          large ? 'h-10 rounded-[11px] bg-white/10 px-3.5 text-sm' : 'h-8 rounded-md px-2.5 text-xs'
+        } ${copied ? 'bg-emerald-400/15 text-emerald-300' : 'text-white hover:bg-white/20'}`}
       >
         {copied ? <Check className="h-4 w-4" /> : <Copy className="h-4 w-4" />}
         <span aria-live="polite">{copied ? 'Copied' : 'Copy'}</span>
@@ -338,13 +344,13 @@ function RunItYourself() {
 
 function UseCaseList({ title, items }: { title: string; items: UseCase[] }) {
   return (
-    <div>
-      <h3 className="font-display text-xl font-semibold tracking-[-0.01em] text-gray-950 dark:text-white">{title}</h3>
-      <ul className="mt-4 divide-y divide-gray-950/8 border-t border-gray-950/8 dark:divide-white/8 dark:border-white/8">
+    <div className="mt-[72px]">
+      <h3 className="landing-title text-[26px] tracking-[-0.02em]">{title}</h3>
+      <ul className="mt-[22px] grid grid-cols-2 gap-x-[18px] gap-y-6 sm:grid-cols-3 sm:gap-[22px] lg:grid-cols-6">
         {items.map((item) => (
-          <li key={item.text} className="flex items-center gap-4 py-3.5">
-            <AgentAvatar name={item.avatar} size={40} />
-            <span className="text-[15px] leading-6 text-gray-700 dark:text-gray-300">{item.text}</span>
+          <li key={item.text}>
+            <AgentAvatar name={item.avatar} size={160} className="aspect-square h-auto! w-full! rounded-[22%]!" />
+            <p className="mt-3.5 text-[15.5px] leading-[1.45] text-brand-950/75 dark:text-brand-100/75">{item.text}</p>
           </li>
         ))}
       </ul>
@@ -352,24 +358,32 @@ function UseCaseList({ title, items }: { title: string; items: UseCase[] }) {
   )
 }
 
-function ReasonList({ items }: { items: Reason[] }) {
+function PaintedRoom({ reason }: { reason: Reason }) {
+  const { title, body, image, wall, ink, layout, href } = reason
+
   return (
-    <div className="divide-y divide-white/10 border-y border-white/10">
-      {items.map((item) => (
-        <article key={item.title} className="flex gap-5 py-7">
-          <AgentAvatar name={item.avatar} size={52} />
-          <div className="min-w-0">
-            <h3 className="font-display text-lg font-semibold tracking-[-0.01em] text-white">
-              <a href={item.href} className="group hover:text-brand-200">
-                {item.title}
-                <ArrowRight className="ml-1.5 inline h-4 w-4 align-[-2px] text-brand-300 transition-transform group-hover:translate-x-0.5 group-hover:text-current" />
-              </a>
-            </h3>
-            <p className="mt-2 max-w-[65ch] text-[15px] leading-7 text-brand-100/75">{item.body}</p>
-          </div>
-        </article>
-      ))}
-    </div>
+    <article className={`group relative flex flex-col ${layout ? 'lg:col-span-2 lg:grid' : ''} ${layout === 'wide' ? 'lg:grid-cols-[7fr_5fr]' : layout === 'flip' ? 'lg:grid-cols-[5fr_7fr]' : ''} ${ink === 'dark' ? 'text-brand-950 [--focus-ring:var(--color-brand-950)]' : 'text-cream [--focus-ring:var(--color-cream)]'}`}>
+      <div className={`overflow-hidden ${layout === 'flip' ? 'lg:order-2' : ''}`}>
+        <img
+          src={image}
+          alt=""
+          width={1280}
+          height={960}
+          loading="lazy"
+          decoding="async"
+          className={`w-full object-cover object-[50%_60%] motion-safe:transition-transform motion-safe:duration-700 motion-safe:group-hover:scale-[1.03] ${layout ? 'aspect-[16/10] lg:h-full' : 'aspect-[3/2]'}`}
+        />
+      </div>
+      <div style={{ backgroundColor: wall }} className={`paint flex flex-1 flex-col px-6 pt-7 pb-9 ${layout ? 'justify-center lg:px-14 lg:py-12' : 'lg:px-11 lg:pt-9 lg:pb-[46px]'}`}>
+        <h3 className={`landing-title text-[28px] leading-[1.06] ${layout ? 'lg:text-[42px]' : 'lg:text-[32px]'}`}>
+          <a href={href} className="after:absolute after:inset-0 focus-visible:after:outline-2 focus-visible:after:-outline-offset-4 focus-visible:after:outline-(--focus-ring)">
+            {title}
+            <ArrowRight aria-hidden="true" className="ml-[0.25em] inline size-[0.7em] align-baseline opacity-75 motion-safe:transition-transform motion-safe:group-hover:translate-x-1" />
+          </a>
+        </h3>
+        <p className={`mt-3 max-w-[56ch] text-[17px] leading-[1.58] ${layout ? 'lg:text-lg' : ''}`}>{body}</p>
+      </div>
+    </article>
   )
 }
 
@@ -420,7 +434,7 @@ function MobileMenu({ chatHref }: { chatHref: string }) {
     }
   }, [open])
 
-  const linkClass = 'block rounded-md px-3 py-2.5 text-base font-medium text-gray-700 hover:bg-gray-100 hover:text-gray-950 dark:text-gray-200 dark:hover:bg-white/8 dark:hover:text-white'
+  const linkClass = 'block rounded-md px-3 py-2.5 text-base font-medium hover:bg-brand-100 dark:hover:bg-white/8'
 
   return (
     <div ref={containerRef} className="xl:hidden">
@@ -431,12 +445,12 @@ function MobileMenu({ chatHref }: { chatHref: string }) {
         aria-expanded={open}
         aria-controls={open ? 'mobile-menu' : undefined}
         onClick={() => setOpen(!open)}
-        className="flex h-9 w-9 items-center justify-center rounded-md text-gray-600 transition-colors hover:bg-gray-100 hover:text-gray-950 dark:text-gray-300 dark:hover:bg-white/8 dark:hover:text-white"
+        className="flex size-9 items-center justify-center rounded-md transition-colors hover:bg-white/55 dark:hover:bg-white/10"
       >
         {open ? <X className="h-5 w-5" /> : <Menu className="h-5 w-5" />}
       </button>
       {open && (
-        <div id="mobile-menu" className="absolute inset-x-0 top-full max-h-[calc(100dvh-4rem)] overflow-y-auto overscroll-contain border-b border-gray-200 bg-white px-4 py-3 shadow-lg dark:border-gray-800 dark:bg-gray-950">
+        <div id="mobile-menu" className="absolute inset-x-0 top-full max-h-[calc(100dvh-4rem)] overflow-y-auto overscroll-contain border-b border-brand-950/12 bg-brand-50 px-4 py-3 shadow-lg dark:border-white/15 dark:bg-night">
           {menuLinks.map((link) =>
             link.external ? (
               <a
@@ -464,48 +478,48 @@ export default function LandingPage() {
   const chatHref = useChatUrl()
 
   return (
-    <main className="min-h-screen bg-white text-gray-950 dark:bg-gray-950 dark:text-white">
+    <main className="min-h-screen bg-brand-50 text-brand-950 dark:bg-night dark:text-brand-50">
       <PlausibleAnalytics />
-      <nav className="sticky top-0 z-50 border-b border-gray-950/8 bg-white/80 backdrop-blur-xl dark:border-white/8 dark:bg-gray-950/80">
-        <div className="mx-auto flex max-w-7xl items-center gap-6 px-4 py-3 sm:px-6 lg:px-8">
+      <nav className="landing-nav sticky top-0 z-50 flex h-[72px] items-center">
+        <div className="landing-wrap flex w-full items-center gap-2 sm:gap-6">
           <div className="flex flex-1 items-center">
-            <Link href="/" className="group flex items-center gap-3" aria-label="MindRoom home">
-              <MindRoomLogo className="transition-transform duration-200 group-hover:scale-105" size={32} />
-              <span className="text-lg font-semibold tracking-tight max-[359px]:sr-only">MindRoom</span>
+            <Link href="/" className="group flex items-center gap-2 sm:gap-3" aria-label="MindRoom home">
+              <MindRoomLogo className="transition-transform duration-200 group-hover:scale-105" size={38} />
+              <span className="font-display text-lg font-bold tracking-tight sm:text-xl max-[359px]:sr-only">MindRoom</span>
             </Link>
           </div>
           <div className="hidden items-center gap-6 xl:flex">
             {navLinks.map((link) => (
-              <Link key={link.href} href={link.href} className="text-sm font-medium text-gray-600 transition-colors hover:text-gray-950 dark:text-gray-300 dark:hover:text-white">
+              <Link key={link.href} href={link.href} className="text-[15px] font-[550] whitespace-nowrap hover:underline hover:underline-offset-4">
                 {link.label}
               </Link>
             ))}
-            <a href={showcaseUrl} className="text-sm font-medium text-gray-600 transition-colors hover:text-gray-950 dark:text-gray-300 dark:hover:text-white">
+            <a href={showcaseUrl} className="text-[15px] font-[550] whitespace-nowrap hover:underline hover:underline-offset-4">
               Showcase
             </a>
-            <a href={docsUrl} className="text-sm font-medium text-gray-600 transition-colors hover:text-gray-950 dark:text-gray-300 dark:hover:text-white">
+            <a href={docsUrl} className="text-[15px] font-[550] whitespace-nowrap hover:underline hover:underline-offset-4">
               Docs
             </a>
-            <a href={githubUrl} target="_blank" rel="noopener noreferrer" className="text-sm font-medium text-gray-600 transition-colors hover:text-gray-950 dark:text-gray-300 dark:hover:text-white">
+            <a href={githubUrl} target="_blank" rel="noopener noreferrer" className="text-[15px] font-[550] whitespace-nowrap hover:underline hover:underline-offset-4">
               GitHub
             </a>
           </div>
           <div className="flex flex-1 items-center justify-end gap-1 sm:gap-3">
-            <a href={docsUrl} className="hidden rounded-md px-3 py-2 text-sm font-medium text-gray-600 transition-colors hover:text-gray-950 dark:text-gray-300 dark:hover:text-white sm:inline-flex xl:hidden">
+            <a href={docsUrl} className="hidden rounded-md px-3 py-2 text-[15px] font-[550] whitespace-nowrap hover:underline hover:underline-offset-4 sm:inline-flex xl:hidden">
               Docs
             </a>
-            <a href={githubUrl} target="_blank" rel="noopener noreferrer" className="hidden rounded-md px-3 py-2 text-sm font-medium text-gray-600 transition-colors hover:text-gray-950 dark:text-gray-300 dark:hover:text-white lg:inline-flex xl:hidden">
+            <a href={githubUrl} target="_blank" rel="noopener noreferrer" className="hidden rounded-md px-3 py-2 text-[15px] font-[550] whitespace-nowrap hover:underline hover:underline-offset-4 lg:inline-flex xl:hidden">
               GitHub
             </a>
             <DarkModeToggle />
-            <Link href="/auth/login" className="hidden whitespace-nowrap rounded-md px-3 py-2 text-sm font-medium text-gray-600 transition-colors hover:bg-gray-100 hover:text-gray-950 dark:text-gray-300 dark:hover:bg-white/8 dark:hover:text-white md:inline-flex">
+            <Link href="/auth/login" className="hidden whitespace-nowrap rounded-md px-3 py-2 text-[15px] font-[550] hover:bg-white/55 dark:hover:bg-white/10 md:inline-flex">
               Sign in
             </Link>
-            <a href={chatHref} className="hidden items-center gap-2 whitespace-nowrap rounded-lg border border-gray-300 bg-white/70 px-3 py-2 text-sm font-semibold text-gray-800 transition-colors hover:bg-gray-50 dark:border-white/14 dark:bg-white/5 dark:text-white/88 dark:hover:bg-white/10 sm:inline-flex">
+            <a href={chatHref} className={`hidden sm:inline-flex ${navCtaClass} ${secondaryCtaClass}`}>
               <MessageSquare className="h-4 w-4" />
               Open Chat
             </a>
-            <a href={installGuideUrl} className="inline-flex items-center gap-2 whitespace-nowrap rounded-lg bg-brand-600 px-3 py-2 text-sm font-semibold text-white transition-colors hover:bg-brand-700 dark:bg-brand-400 dark:text-brand-950 dark:hover:bg-brand-300 sm:px-4">
+            <a href={installGuideUrl} className={`inline-flex ${navCtaClass} ${primaryCtaClass}`}>
               Get started
               <ArrowRight className="hidden h-4 w-4 sm:block" />
             </a>
@@ -514,108 +528,107 @@ export default function LandingPage() {
         </div>
       </nav>
 
-      <section className="relative overflow-hidden border-b border-gray-950/8 bg-white dark:border-white/8 dark:bg-gray-950">
-        <div className="relative z-10 mx-auto max-w-7xl px-4 pt-14 sm:px-6 sm:pt-20 lg:px-8 lg:pt-24">
-          <div className="mx-auto max-w-6xl text-center">
-            <h1 className="text-balance font-display text-[2.6rem] font-semibold leading-[1.04] tracking-[-0.03em] text-gray-950 dark:text-white sm:text-6xl lg:text-[4.1rem]">
-              <span className="lg:block">AI agents that know you and your work,</span>{' '}
-              <span className="lg:block">in a <Em>chat app anyone can use.</Em></span>
-            </h1>
-            <p className="mx-auto mt-6 max-w-xl text-pretty text-base leading-7 text-gray-600 dark:text-gray-300 sm:text-lg sm:leading-8">
-              A personal agent for your calendar, notes, trips, and homelab, and shared agents for your team&apos;s email, documents, and code.
-              Pick a local model for your private life or a frontier model for hard problems.
-            </p>
-            <div className="mx-auto mt-9 max-w-md text-left">
-              <CopyCommand command={installOptions[0].command} large />
-              <p className="mt-2.5 text-center text-xs leading-5 text-gray-600 dark:text-gray-400">{installOptions[0].note}</p>
+      <section className="paint relative -mt-[72px] overflow-hidden bg-[#b99ed4] dark:bg-[#10102e]">
+        <div className="relative flow-root lg:min-h-[max(49.5vw,min(100svh_-_62px,72vw))]">
+          <div className="landing-wrap pointer-events-none relative z-10">
+            <div className="pointer-events-auto pt-28 lg:w-[min(590px,42vw)]">
+              <h1 className="landing-title text-[clamp(2.6rem,4.45vw,4.35rem)]">
+                AI agents that know you and your work, in a chat app anyone can use.
+              </h1>
+              <p className="mt-5 max-w-[530px] text-lg leading-[1.55]">
+                A personal agent for your calendar, notes, trips, and homelab, and shared agents for your team&apos;s email, documents, and code.
+                Pick a local model for your private life or a frontier model for hard problems.
+              </p>
+              <div className="mt-[26px] max-w-[480px] rounded-[18px] bg-brand-950 pt-2 pr-2 pb-3.5 pl-5 text-white [--focus-ring:var(--color-brand-200)] dark:bg-[#0a0920] dark:ring-1 dark:ring-white/15 dark:ring-inset">
+                <CopyCommand command={installOptions[0].command} large />
+                <p className="mt-1 pr-3 text-sm leading-[1.45] text-brand-200/90">{installOptions[0].note}</p>
+              </div>
+              <div className="mt-4 flex flex-wrap gap-3">
+                <a href={installGuideUrl} className={`${heroCtaClass} ${primaryCtaClass}`}>
+                  Get started
+                  <ArrowRight className="h-4 w-4" />
+                </a>
+                <a href={githubUrl} target="_blank" rel="noopener noreferrer" className={`${heroCtaClass} ${secondaryCtaClass}`}>
+                  View on GitHub
+                </a>
+              </div>
             </div>
-            <div className="mt-7 flex flex-col justify-center gap-3 sm:flex-row">
-              <a href={installGuideUrl} className={primaryCtaClass}>
-                Get started
-                <ArrowRight className="h-4 w-4" />
-              </a>
-              <a href={githubUrl} target="_blank" rel="noopener noreferrer" className={secondaryCtaClass}>
-                <GitBranch className="h-4 w-4" />
-                View on GitHub
-              </a>
-            </div>
-            <p className="mt-6 text-sm text-gray-600 dark:text-gray-400">
+          </div>
+          <PaintedHouse />
+        </div>
+        <div className="paint bg-[#382c26] text-[15px] font-[550] text-cream [--focus-ring:var(--color-cream)] dark:bg-[#251e1c]">
+          <div className="landing-wrap flex flex-wrap items-center justify-between gap-x-7 gap-y-2 pt-[5.5rem] pb-[22px] sm:pt-[18px]">
+            <ul className="flex flex-wrap gap-x-7 gap-y-2">
+              {heroFacts.map((fact) => <li key={fact}>{fact}</li>)}
+            </ul>
+            <p>
               Already have agents?{' '}
-              <a href={chatHref} className="font-semibold text-brand-700 hover:text-brand-800 dark:text-brand-300 dark:hover:text-brand-200">
+              <a href={chatHref} className="font-[650] underline decoration-cream/40 underline-offset-4 hover:decoration-cream">
                 Open MindRoom Chat
               </a>
             </p>
           </div>
-          <div className="relative mx-auto mt-14 max-w-6xl sm:mt-16">
-            <ProductPreview />
-          </div>
-          <ul className="flex flex-wrap justify-center gap-x-7 gap-y-2 py-10 text-sm font-medium text-gray-600 dark:text-gray-400">
-            {heroFacts.map((fact) => (
-              <li key={fact} className="flex items-center gap-2">
-                <Check className="h-3.5 w-3.5 text-brand-600 dark:text-brand-300" />
-                {fact}
-              </li>
-            ))}
-          </ul>
         </div>
       </section>
 
-      <section id="use-cases" className="border-b border-gray-950/8 py-20 dark:border-white/8 sm:py-24">
-        <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8">
+      <section id="use-cases" className="scroll-mt-[72px] py-20 lg:pt-32 lg:pb-[136px]">
+        <div className="landing-wrap">
           <SectionHeading
-            title={<>Your assistant at <Em>home,</Em> your team&apos;s memory at <Em>work.</Em></>}
+            title="Your assistant at home, your team's memory at work."
             body="Personal agents for your own life and shared agents for your team, each with its own model, memory, and access."
+            className="max-w-[15ch]"
           />
-          <div className="mt-12">
+          <div className="mt-14">
             <ProductFilm cover={<ProductPreview />} />
           </div>
-          <div className="mt-16 grid gap-12 lg:grid-cols-2 lg:gap-16">
-            <UseCaseList title="Personal" items={personalUses} />
-            <UseCaseList title="Work" items={workUses} />
-          </div>
+          <UseCaseList title="Personal" items={personalUses} />
+          <UseCaseList title="Work" items={workUses} />
         </div>
       </section>
 
-      <section id="why" className="bg-brand-950 py-20 text-white [--focus-ring:var(--color-brand-200)] sm:py-24">
-        <div className="mx-auto grid max-w-7xl gap-12 px-4 sm:px-6 lg:grid-cols-[minmax(0,5fr)_minmax(0,7fr)] lg:gap-16 lg:px-8">
-          <div className="lg:sticky lg:top-28 lg:self-start">
-            <SectionHeading
-              onDark
-              title={<>Agents that remember and stay <Em onDark>yours.</Em></>}
-              body="MindRoom builds the whole stack, from the chat app to the server to the AI backend, so it can be private, extensible, and built for agents from end to end."
-            />
-          </div>
-          <ReasonList items={reasons} />
-        </div>
-      </section>
-
-      <section id="self-host" className="border-b border-gray-950/8 py-20 dark:border-white/8 sm:py-24">
-        <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8">
+      <section id="why" className="scroll-mt-[72px]">
+        <div className="landing-wrap pb-14">
           <SectionHeading
-            title={<>Start on your laptop, grow to your <Em>own servers.</Em></>}
-            body="MindRoom is open source under the Apache 2.0 license, and every option runs the same software."
+            title="Agents that remember and stay yours."
+            body="MindRoom builds the whole stack, from the chat app to the server to the AI backend, so it can be private, extensible, and built for agents from end to end."
+            className="max-w-[14ch]"
           />
-          <div className="mt-12 grid gap-10 lg:grid-cols-[minmax(0,7fr)_minmax(0,5fr)] lg:items-start">
+        </div>
+        <div className="grid gap-4 bg-[#0f3a4d] bg-[url('/house/beam.avif')] bg-size-[1512px_53px] bg-repeat pt-4 lg:grid-cols-2">
+          {reasons.map((reason) => <PaintedRoom key={reason.href} reason={reason} />)}
+        </div>
+      </section>
+
+      <section id="self-host" className="dark relative scroll-mt-[72px] overflow-hidden bg-[#0a1a2b] text-cream [--focus-ring:var(--color-cream)]">
+        <div className="landing-wrap relative z-10 pt-[104px]">
+          <h2 className="landing-title max-w-[21ch] text-[clamp(2.2rem,4vw,3.6rem)]">Start on your laptop, grow to your own servers.</h2>
+          <p className="mt-5 max-w-[620px] text-[19px] leading-[1.55] text-cream/80">
+            MindRoom is open source under the Apache 2.0 license, and every option runs the same software.
+          </p>
+        </div>
+        <img src="/house/cellar.avif" alt="" width={2560} height={989} loading="lazy" decoding="async" className="-mt-6 w-[max(100%,900px)] max-w-none [mask-image:linear-gradient(transparent,#000_34%,#000_82%,transparent)]" />
+        <div className="landing-wrap relative -mt-[76px] pb-32">
+          <div className="grid gap-7 lg:grid-cols-[minmax(0,7fr)_minmax(0,5fr)] lg:items-start lg:gap-14">
             <RunItYourself />
-            <div>
-              <article className="border-y border-gray-950/8 py-7 dark:border-white/8">
+            <div className="lg:pt-[104px]">
+              <article>
                 <div className="flex items-center gap-3">
-                  <Server className="h-5 w-5 shrink-0 text-brand-600 dark:text-brand-300" />
-                  <h3 className="text-lg font-semibold text-gray-950 dark:text-white">Everything on your servers</h3>
+                  <Server className="h-5 w-5 shrink-0 text-brand-300" />
+                  <h3 className="landing-title text-[26px] tracking-[-0.02em]">Everything on your servers</h3>
                 </div>
-                <p className="mt-2 text-sm leading-6 text-gray-600 dark:text-gray-300">
+                <p className="mt-3 text-[17px] leading-[1.58] text-cream/80">
                   Run the Matrix server, the chat app, and MindRoom yourself with Docker Compose, or on Kubernetes with the Helm charts.
                 </p>
                 <a href={`${docsUrl}deployment/`} className={`mt-4 ${textLinkClass}`}>
                   Deployment guide
                   <ArrowRight className="h-4 w-4" />
                 </a>
-                <p className="mt-6 text-sm text-gray-600 dark:text-gray-300">
+                <p className="mt-6 text-sm text-cream/80">
                   Need help with an on-premises deployment?{' '}
                   <a href="mailto:sales@mindroom.chat" className={textLinkClass}>Email sales@mindroom.chat</a>
                 </p>
               </article>
-              <p id="hosted" className="mt-7 scroll-mt-24 text-sm leading-6 text-gray-600 dark:text-gray-300">
+              <p id="hosted" className="mt-7 scroll-mt-24 text-sm leading-6 text-cream/80">
                 Hosted MindRoom isn’t accepting new customers.{' '}
                 <Link href="/auth/login" className={textLinkClass}>Sign in</Link> to your existing workspace.
               </p>
@@ -624,44 +637,41 @@ export default function LandingPage() {
         </div>
       </section>
 
-      <section className="bg-brand-600 py-20 text-white [--focus-ring:#ffffff] dark:bg-brand-800">
-        <div className="mx-auto flex max-w-7xl flex-col gap-8 px-4 sm:px-6 lg:flex-row lg:items-center lg:justify-between lg:px-8">
-          <div>
-            <h2 className="font-display text-4xl font-semibold tracking-[-0.025em] text-white sm:text-5xl">
-              Run MindRoom <em className="not-italic text-brand-200">today.</em>
+      <section className="relative bg-dusk-ground text-cream [--focus-ring:var(--color-cream)]">
+        <img src="/house/dusk.avif" alt="" width={2560} height={1097} loading="lazy" decoding="async" className="h-[680px] w-full object-cover object-[77%_100%] [mask-image:linear-gradient(#000_88%,transparent)] lg:aspect-[3024/1296] lg:h-auto" />
+        <div className="absolute inset-0">
+          <div className="landing-wrap pt-[clamp(56px,9vw,140px)]">
+            <h2 className="landing-title text-[clamp(2.6rem,5.4vw,5rem)]">
+              Run MindRoom<br />today.
             </h2>
-            <p className="mt-4 max-w-2xl text-base leading-7 text-white/85">
-              Install it on your computer with one command.
-            </p>
-          </div>
-          <div className="flex flex-col gap-3 sm:flex-row">
-            <a href={installGuideUrl} className={darkPrimaryCtaClass}>
-              <BookOpen className="h-4 w-4" />
-              Get started
-            </a>
-            <a href={githubUrl} target="_blank" rel="noopener noreferrer" className={darkSecondaryCtaClass}>
-              <GitBranch className="h-4 w-4" />
-              View on GitHub
-            </a>
+            <p className="mt-4 text-xl">Install it on your computer with one command.</p>
+            <div className="mt-[30px] flex flex-wrap gap-3">
+              <a href={installGuideUrl} className={`${heroCtaClass} bg-cream text-brand-950 hover:bg-white`}>
+                Get started
+              </a>
+              <a href={githubUrl} target="_blank" rel="noopener noreferrer" className={`${heroCtaClass} text-cream ring-[1.5px] ring-cream/50 ring-inset hover:bg-cream/10`}>
+                View on GitHub
+              </a>
+            </div>
           </div>
         </div>
       </section>
 
-      <footer className="py-10">
-        <div className="mx-auto flex max-w-7xl flex-col gap-6 px-4 text-sm text-gray-500 dark:text-gray-400 sm:px-6 md:flex-row md:items-center md:justify-between lg:px-8">
+      <footer className="paint bg-dusk-ground pt-7 pb-12 text-[15px] text-cream/75 [--focus-ring:var(--color-cream)]">
+        <div className="landing-wrap flex flex-wrap items-center justify-between gap-6">
           <div className="flex items-center gap-3">
             <MindRoomLogo size={24} />
             <span>MindRoom is open source under the Apache 2.0 license.</span>
           </div>
-          <div className="flex flex-wrap gap-4">
+          <div className="flex flex-wrap gap-x-6 gap-y-2">
             {footerLinks.map((link) => (
-              <a key={link.label} href={link.href} className="hover:text-gray-950 dark:hover:text-white">
+              <a key={link.label} href={link.href} className="hover:text-cream">
                 {link.label}
               </a>
             ))}
-            <Link href="/privacy" className="hover:text-gray-950 dark:hover:text-white">Privacy</Link>
-            <Link href="/terms" className="hover:text-gray-950 dark:hover:text-white">Terms</Link>
-            <Link href="/auth/login" className="hover:text-gray-950 dark:hover:text-white">Sign in</Link>
+            <Link href="/privacy" className="hover:text-cream">Privacy</Link>
+            <Link href="/terms" className="hover:text-cream">Terms</Link>
+            <Link href="/auth/login" className="hover:text-cream">Sign in</Link>
           </div>
         </div>
       </footer>

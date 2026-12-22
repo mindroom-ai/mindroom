@@ -34,14 +34,15 @@
   --color-brand-800: #462c93;
   --color-brand-900: #2f2161;
   --color-brand-950: #1e1b35;
-  --animate-rise: rise 1.1s cubic-bezier(0.16, 1, 0.3, 1) both;
+  --color-cream: #fdf1dc;
+  --color-night: #14122b;
+  --color-dusk-ground: #0b1a28;
+  --animate-rise: rise 0.35s cubic-bezier(0.16, 1, 0.3, 1) both;
 
-  /* Starts visible, so the picture never depends on the animation running. */
   @keyframes rise {
     from {
-      opacity: 0.55;
-      transform: translateY(28px) scale(0.985);
-      filter: blur(3px);
+      opacity: 0;
+      transform: translateY(8px);
     }
   }
 }
@@ -83,5 +84,148 @@ body {
 
   .dark :focus-visible {
     outline-color: var(--focus-ring, var(--color-brand-300));
+  }
+}
+
+@utility paint {
+  background-image: url('/house/paint.webp');
+  background-size: 512px;
+  background-blend-mode: soft-light;
+}
+
+@utility landing-wrap {
+  max-width: 1280px;
+  margin-inline: auto;
+  padding-inline: 20px;
+
+  @media (width >= 1024px) {
+    padding-inline: 32px;
+  }
+}
+
+@utility landing-title {
+  font-family: var(--font-display);
+  font-weight: 700;
+  letter-spacing: -0.035em;
+  line-height: 1.02;
+  text-wrap: balance;
+}
+
+.landing-nav {
+  --nav-paper: color-mix(in srgb, var(--color-brand-50) 84%, transparent);
+  --nav-border: color-mix(in srgb, var(--color-brand-950) 12%, transparent);
+  background-color: var(--nav-paper);
+  border-bottom: 1px solid var(--nav-border);
+  backdrop-filter: blur(16px);
+}
+
+.dark .landing-nav {
+  --nav-paper: color-mix(in srgb, var(--color-night) 84%, transparent);
+  --nav-border: #ffffff24;
+}
+
+.landing-nav button[aria-label='Toggle dark mode'] {
+  color: inherit;
+}
+
+@supports (animation-timeline: scroll()) {
+  .landing-nav {
+    animation: landing-nav-ground linear both;
+    animation-timeline: scroll(root);
+    animation-range: 0 8rem;
+  }
+
+  @keyframes landing-nav-ground {
+    from {
+      background-color: transparent;
+      border-color: transparent;
+      backdrop-filter: blur(0);
+    }
+  }
+}
+
+.house-scene {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 1284 / 1610;
+  margin-top: -40px;
+}
+
+.house-plan {
+  position: absolute;
+  left: 9.6%;
+  top: 15.2%;
+  width: 80.8%;
+  height: 81.7%;
+}
+
+@media (hover: hover) {
+  .house-plan:hover button:not([aria-pressed='true']) {
+    background-color: #0f0c2a80;
+  }
+
+  .dark .house-plan:hover button:not([aria-pressed='true']) {
+    background-color: #07061ab8;
+  }
+}
+
+.house-bubble {
+  position: absolute;
+  top: calc(100% - 28px);
+  inset-inline: 20px;
+}
+
+@media (width >= 640px) {
+  .house-scene {
+    float: right;
+    width: auto;
+    height: 600px;
+    aspect-ratio: 3260 / 1610;
+    margin-top: -24px;
+  }
+
+  .house-plan,
+  .house-bubble-plan {
+    inset: 15.2% auto auto 60.5%;
+    width: 31.83%;
+    height: 81.7%;
+  }
+
+  .house-bubble {
+    inset: var(--by) auto auto clamp(-8px, calc(var(--bx) - 143px), calc(100% - 262px));
+    width: 286px;
+    translate: 0 12px;
+  }
+
+  .house-bubble-above {
+    translate: 0 calc(-100% - 12px);
+  }
+
+  .house-tail {
+    position: absolute;
+    left: var(--bx);
+    top: var(--by);
+    translate: -50% 5px;
+  }
+
+  .house-tail-down {
+    translate: -50% -23px;
+  }
+}
+
+@media (width >= 1024px) {
+  .house-scene {
+    position: absolute;
+    float: none;
+    right: 0;
+    bottom: 0;
+    margin: 0;
+    height: min(100%, 64vw);
+  }
+}
+
+@media (width >= 1280px) {
+  .house-scene {
+    height: 100%;
   }
 }
