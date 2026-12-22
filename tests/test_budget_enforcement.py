@@ -7,7 +7,7 @@ import json
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import nio
@@ -25,6 +25,7 @@ from mindroom.config.models import ModelConfig, ModelPricing, RouterConfig
 from mindroom.constants import resolve_runtime_paths
 from mindroom.custom_tools.delegate import DelegateTools
 from mindroom.delegation.lifecycle import note_child_run_id, prepare_child_turn
+from mindroom.execution_preparation import PreparedExecutionContext
 from mindroom.final_delivery import Cancelled, Completed, Failed, FailureCause, FinalDeliveryOutcome, Owed, TurnEnding
 from mindroom.history.request_messages import TurnMessages
 from mindroom.history.types import PreparedHistoryState
@@ -36,7 +37,6 @@ from mindroom.post_response_effects import PostResponseEffectsDeps, ResponseOutc
 from mindroom.providers import registry as provider_registry
 from mindroom.providers.identity import model_identity
 from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
-from mindroom.teams.envelope import _PreparedTeamExecution
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, agent_workspace_root_path
 from mindroom.turn_model import TeamTurnModelSelection
@@ -465,16 +465,15 @@ def _memberless_team(leader: ScriptedModel | None = None) -> BuiltTeam:
     return built_team(team_spec("super-team", "Super Team", model, "You lead the team.", ()))
 
 
-def _prepared_team_turn() -> _PreparedTeamExecution:
+def _prepared_team_turn() -> tuple[PreparedExecutionContext, dict[str, Any]]:
     """Return a prepared team turn of one prompt, with no history to replay."""
-    return _PreparedTeamExecution(
+    prepared = PreparedExecutionContext(
         turn=TurnMessages(prompt=Message(role="user", content="Build it"), context=()),
-        history=(),
-        summary=None,
-        run_metadata=None,
+        unseen_event_ids=[],
         prepared_history=PreparedHistoryState(native_history=None),
         runtime_model_name="luna",
     )
+    return prepared, {}
 
 
 @pytest.mark.parametrize("stream", [False, True])

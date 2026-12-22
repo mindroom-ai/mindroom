@@ -76,7 +76,7 @@ from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, ModelPricing, RouterConfig, ToolConfigEntry
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import RuntimePaths, resolve_runtime_paths
-from mindroom.execution_preparation import _PreparedExecutionContext
+from mindroom.execution_preparation import PreparedExecutionContext
 from mindroom.helper_usage import HelperUsageOwner, get_helper_usage_owner
 from mindroom.history.conversation_text import utterances
 from mindroom.history.request_messages import TurnMessages
@@ -104,7 +104,6 @@ from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.response_turn import CompletedAttempt, detached_turn_context
 from mindroom.routing_judgment import ResponderSelection
 from mindroom.teams import envelope as team_envelope
-from mindroom.teams.envelope import _PreparedTeamExecution
 from mindroom.teams.runtime import MemberEvent, run_team
 from mindroom.teams.spec import TeamMode, TeamSpec
 from mindroom.tool_system.authoring import Toolkit
@@ -202,14 +201,14 @@ def _knowledge_indexes(knowledge: object) -> list[object]:
 def _prepared_team_execution_context(
     *,
     final_prompt: str,
-    run_metadata: dict[str, object] | None = None,
+    run_metadata: dict[str, Any] | None = None,
     replay_plan: ResolvedReplayPlan | None = None,
     replays_persisted_history: bool = False,
     messages: list[Message] | None = None,
     history: Sequence[Message] = (),
     prepared_context_tokens: int | None = None,
-) -> _PreparedTeamExecution:
-    """Return a prepared team turn as ``_prepare_materialized_team_execution`` builds one: its turn, replayed history, and run metadata."""
+) -> tuple[PreparedExecutionContext, dict[str, Any]]:
+    """Return a prepared team turn as ``_prepare_materialized_team_execution`` does: what its leader is sent, and the run metadata."""
     turn_messages = list(messages or [Message(role="user", content=final_prompt)])
     turn = TurnMessages(prompt=turn_messages[-1], context=tuple(turn_messages[:-1]))
     prepared_history = PreparedHistoryState(
@@ -218,15 +217,14 @@ def _prepared_team_execution_context(
         prepared_context_tokens=prepared_context_tokens,
         native_history=None,
     )
-    return _PreparedTeamExecution(
+    prepared = PreparedExecutionContext(
         turn=turn,
-        history=tuple(history),
-        summary=None,
-        run_metadata=cast("dict[str, Any] | None", run_metadata)
-        or build_prepared_history_metadata_content(prepared_history),
+        unseen_event_ids=[],
         prepared_history=prepared_history,
         runtime_model_name="default",
+        history=tuple(history),
     )
+    return prepared, run_metadata or build_prepared_history_metadata_content(prepared_history)
 
 
 @pytest.fixture(autouse=True)
@@ -3999,11 +3997,11 @@ class TestTeamCompletion:
         preparation_ctx = mock_prepare.await_args.args[0]
         assert preparation_kwargs["built"] is built
         assert preparation_kwargs["message"] == "Build it"
-        assert preparation_kwargs["thread_history"] == []
+        assert preparation_ctx.thread_history == []
         assert preparation_ctx.reply_to_event_id is None
         assert preparation_ctx.active_event_ids == frozenset()
         assert preparation_kwargs["response_sender_id"] is None
-        assert preparation_kwargs["current_sender_id"] is None
+        assert preparation_ctx.outside_matrix is True
         assert preparation_ctx.room_id is None
         assert preparation_ctx.thread_id is None
         assert preparation_ctx.requester_id is None
@@ -4277,7 +4275,10 @@ class TestTeamCompletion:
         request_log_contexts: list[dict[str, object]] = []
         run_metadata: list[dict[str, Any] | None] = []
 
-        async def mock_prepare_team_execution(ctx: ResponseTurnContext, **_kwargs: object) -> _PreparedTeamExecution:
+        async def mock_prepare_team_execution(
+            ctx: ResponseTurnContext,
+            **_kwargs: object,
+        ) -> tuple[PreparedExecutionContext, dict[str, Any]]:
             assert ctx.requester_id is None
             prepared_correlation_ids.append(ctx.correlation_id)
             return _prepared_team_execution_context(
@@ -4887,7 +4888,7 @@ class TestTeamCompletion:
         assert response.status_code == 200
         assert mock_prepare.await_args.kwargs["message"] == "Follow-up"
         assert mock_prepare.await_args.kwargs["built"] is team
-        assert [message.body for message in mock_prepare.await_args.kwargs["thread_history"]] == ["Start", "Ack"]
+        assert [message.body for message in mock_prepare.await_args.args[0].thread_history] == ["Start", "Ack"]
         [run] = runs
         assert [message.content for message in run.messages] == ["Start", "Ack", "Follow-up"]
 
@@ -5082,18 +5083,19 @@ class TestTeamCompletion:
         leader = ScriptedModel([[Await(observe_request), *answer("Done")]], model_params={"temperature": 0.7})
         built = _scripted_team(members=[("general", "GeneralAgent", ScriptedModel([]))])
         built = replace(built, spec=replace(built.spec, leader=replace(built.spec.leader, model=leader)))
-        prepared_execution = _PreparedExecutionContext(
+        prepared_execution = PreparedExecutionContext(
             turn=TurnMessages(
                 context=(Message(role="assistant", content="Previous team reply"),),
                 prompt=Message(role="user", content="Analyze this."),
             ),
             unseen_event_ids=[],
             prepared_history=PreparedHistoryState(native_history=None),
+            runtime_model_name="default",
         )
         with (
             patch("mindroom.teams.envelope._build_detached_team", return_value=built),
             patch(
-                "mindroom.teams.envelope.prepare_bound_team_run_context",
+                "mindroom.teams.envelope.prepare_execution_context",
                 new=AsyncMock(return_value=prepared_execution),
             ),
         ):

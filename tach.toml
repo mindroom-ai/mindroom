@@ -1002,7 +1002,6 @@ depends_on = [
     "mindroom.history.mid_turn_compaction",
     "mindroom.history.native",
     "mindroom.history.replay",
-    "mindroom.history.request_messages",
     "mindroom.history.runtime",
     "mindroom.history.session_context",
     "mindroom.history.types",
@@ -1038,6 +1037,9 @@ depends_on = [
     "mindroom.tool_system.context_scope",
     "mindroom.hooks.enrichment",
     "mindroom.usage.turn",
+    "mindroom.config.resolution",
+    "mindroom.entity_resolution",
+    "mindroom.tool_jobs.execution",
 ]
 
 [[modules]]
@@ -5690,7 +5692,6 @@ depends_on = [
 path = "mindroom.execution_preparation"
 depends_on = [
     "mindroom.tool_system.context_scope",
-    "mindroom.agent_loop",
     "mindroom.constants",
     "mindroom.matrix_content_keys",
     "mindroom.entity_resolution",
@@ -5706,16 +5707,13 @@ depends_on = [
     "mindroom.matrix.event_types",
     "mindroom.prompt_message_tags",
     "mindroom.timestamp_formatting",
-    "mindroom.tool_jobs.execution",
     "mindroom.tool_system.events",
-    "mindroom.config.resolution",
     "mindroom.token_counting.requests",
     "mindroom.attachments.storage",
     "mindroom.background_tasks",
     "mindroom.dispatch_source",
     "mindroom.media_inputs",
     "mindroom.timing",
-    "mindroom.history.tool_pruning",
     "mindroom.reply_presentation",
     "mindroom.memory.prompting",
 ]
@@ -5774,7 +5772,6 @@ visibility = [
     "mindroom.history.request_messages",
     "mindroom.history.runtime",
     "mindroom.history.storage",
-    "mindroom.execution_preparation",
     "mindroom.history.tool_output_lookup",
     "mindroom.history.types",
     "mindroom.loop_hooks",
@@ -7138,7 +7135,6 @@ depends_on = [
     "mindroom.history.mid_turn_compaction",
     "mindroom.history.native",
     "mindroom.history.replay",
-    "mindroom.history.request_messages",
     "mindroom.history.runtime",
     "mindroom.history.session_context",
     "mindroom.knowledge.utils",
@@ -7170,7 +7166,6 @@ depends_on = [
     "mindroom.background_tasks",
     "mindroom.error_handling",
     "mindroom.logging_config",
-    "mindroom.media_inputs",
     "mindroom.system_prompt",
     "mindroom.timing",
     "mindroom.history.tool_output_lookup",
@@ -16695,7 +16690,7 @@ visibility = [
     "mindroom.agents",
     "mindroom.loop_hooks",
     # Preparation sizes a reply's first request with the definitions the loop offers.
-    "mindroom.execution_preparation",
+    "mindroom.ai",
     # The CLI catalogs and a voice call's realtime tools run an agent's calls as its loop does.
     "mindroom.agent_cli.response_owner",
     "mindroom.matrix_rtc.call_tools",
