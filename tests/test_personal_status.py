@@ -441,6 +441,7 @@ def _tokyo(paths: RuntimePaths) -> str:
         ("on my way", "on my way", 2 * HOUR),
         ("on my way 45m", "on my way", timedelta(minutes=45)),
         ("focus mode 2H", "focus mode", 2 * HOUR),
+        ("in Berlin   2d", "in Berlin", timedelta(days=2)),
         ("gym 1h30m", "gym", timedelta(minutes=90)),
         ("travelling 1d", "travelling", timedelta(days=1)),
         ("in room 12", "in room 12", 2 * HOUR),

@@ -20,7 +20,7 @@ _USAGE = (
     "Use `/now on my way 45m` to set your status (`2h`, `1h30m` and `1d` work too, 2 hours when left out), "
     "`/now clear` to remove it, or `/now` to show it."
 )
-_LENGTH = re.compile(r"(?:^|\s+)(?=\d)(?:(\d{1,5})d)?(?:(\d{1,5})h)?(?:(\d{1,5})m)?$", re.IGNORECASE)
+_LENGTH = re.compile(r"(?:^|\s)(?=\d)(?:(\d{1,5})d)?(?:(\d{1,5})h)?(?:(\d{1,5})m)?$", re.IGNORECASE)
 
 
 def _split_length(text: str) -> tuple[str, timedelta]:
