@@ -252,10 +252,10 @@ The resumed reply can pause again.
 - Missing or unknown call IDs raise `ValueError`, and nothing runs.
 - While a call waits, `send()` raises `RuntimeError` for everyone and names the call.
 - A call expires after the `timeout_days` of its [approval rule](tool-approval.md) and then counts as denied, so a late approval does not run it and anyone can send the next message.
-- An approved call runs at most once, only with the stored arguments and from the same toolkit; if either changed, `resume()` raises `RuntimeError` and the call stays pending.
+- An approved call runs at most once, only with the stored arguments, from the same toolkit and in the same `workdir`; if any of them changed, `resume()` raises `RuntimeError` and the call stays pending.
 - If the process dies during `resume()`, the call may have run: it never runs again, `resume()` raises `RuntimeError`, and the next `send()` tells the agent that the outcome is unknown.
 - Do not call `send()` from another process while `resume()` is still running, because the conversation would then record the call's outcome as unknown.
-- The reply keeps the cost and model-call limits it started with, and everything spent before the pause counts; a lower `max_cost_usd` on the reopened session also applies.
+- The reply keeps the cost and model-call limits it started with, and everything it spent before the pause counts, subagents included; a `max_cost_usd` on the reopened session also applies and counts the same reply.
 - A `schema` passed to `send()` does not validate the resumed reply.
 
 Gated calls inside Code Mode, delegated subagents, and workflow jobs cannot pause and stay hidden or refused.
