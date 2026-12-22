@@ -71,7 +71,7 @@ A reply its user stops settles its run the same way at once, since no replay con
 A run stopped before it called a tool settles the same way once a response of it had begun, and so does an attempt that continues an approved run's turn.
 The note is MindRoom's, not the agent's words, so memory extraction, compaction hooks and the knowledge graph keep the text the stopped response showed and leave the note out.
 A run stopped before its first response began, a team's reply, and a turn that another cancellation ended, such as a failed delivery, keep the prose record of what the reply showed.
-An approved run stopped while it still works after its approval keeps the cancelled row it stored, which history skips.
+A reply stopped after its approved run has started keeps what the run did in history, just like any other stopped reply.
 A recovered run is history like any finished run, so the agent's limits, the request's budget and compaction apply to it unchanged; the replay's prompt therefore still lists the bounded previews of the recorded tool calls, after the cached prefix, so a request that history trimmed or folded still names the calls whose effects stand.
 The retry of an edit's regeneration recovers that edit's own attempts the same way, so the edit's commit, which every retry repeats, removes what answered the text before the edit and keeps the runs that read the edit itself; a newer edit's regeneration takes over no attempt and starts fresh.
 A turn restarts cut short more than twice stops continuing from its recovered runs and takes them out of history, in case continuing from them is what stops it, which leaves it the bounded previews of its recorded tool calls.

@@ -3337,7 +3337,7 @@ async def test_approval_collaborators_read_live_config_after_hot_reload(tmp_path
         raise RuntimeError(msg)
 
     with (
-        patch("mindroom.approval.execution.create_agent", side_effect=create_from_live_config),
+        patch("mindroom.ai.create_agent", side_effect=create_from_live_config),
         pytest.raises(RuntimeError, match="live config observed"),
     ):
         await runner.approvals._approval_execution.continue_run(

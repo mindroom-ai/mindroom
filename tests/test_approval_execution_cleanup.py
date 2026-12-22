@@ -8,25 +8,40 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from mindroom.approval.execution import _collect_agent_continuation
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.history.session_context import ScopeSessionContext
 from mindroom.history.types import HistoryScope
 from mindroom.llm.provider import TextDelta
 from mindroom.llm.runs import RunStatus, TeamRunRecord
+from mindroom.reply_lifecycle import ReplyState
+from mindroom.response_turn import PausedAnswer
 from mindroom.session_storage.types import ConversationSession
 from mindroom.teams.resume import continue_paused_team_run
 from mindroom.teams.spec import TeamMode
-from mindroom.tool_system.events import CollectedStreamPresentation, StructuredStreamChunk
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+from tests.delegation_helpers import turn_tool_context
+from tests.fakes.scripted_model import ScriptedModel, answer
 from tests.runtime_fixture_helpers import test_runtime_paths
+from tests.support.turn_mocks import install_model_providers
+from tests.test_approval_turn_continuation import (
+    _add,
+    _approval_execution,
+    _approved_add_continuation,
+    _paused_turn,
+    _usage_config,
+)
+from tests.test_approval_turn_continuation import (
+    _identity as _approval_identity,
+)
+from tests.test_approved_run_setup import _add_helper, _chat, _delegate, _DeskTools, _helper_rows, _publish
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
     from pathlib import Path
 
-    from mindroom.llm.events import RunEvent
+    from mindroom.llm.provider import ModelRequest, StreamEvent
+    from mindroom.tool_system.events import StructuredStreamChunk
 
 
 def _identity() -> ToolExecutionIdentity:
@@ -103,29 +118,73 @@ async def test_team_approval_finalizes_consumption_after_member_assembly_fails(t
 
 
 @pytest.mark.asyncio
-async def test_an_agent_continuation_whose_publication_fails_closes_its_run_stream() -> None:
-    """A stop that lands while the resumed reply publishes stops the resumed run then, not when it is collected."""
-    closed: list[bool] = []
+async def test_an_agent_continuation_whose_publication_fails_closes_its_run_stream(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The model request is closed before a failure in the approval's progress callback escapes."""
+    closed = asyncio.Event()
 
-    async def events() -> AsyncIterator[RunEvent]:
-        try:
-            yield TextDelta("Working.")
-            yield TextDelta(" More.")
-        finally:
-            closed.append(True)
+    class Model(ScriptedModel):
+        async def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:
+            if not self.requests:
+                async for event in super().stream(request):
+                    yield event
+                return
+            try:
+                yield TextDelta("Working.")
+                await asyncio.Event().wait()
+            finally:
+                closed.set()
 
-    published: list[StructuredStreamChunk] = []
+    paths, config = _usage_config(tmp_path)
+    identity = _approval_identity("publication-failure")
+    install_model_providers(monkeypatch, {"default": Model([_add("approved", 1, 1)])})
+    paused = await _paused_turn(config, paths, identity, "Add them.")
 
     async def progress(chunk: StructuredStreamChunk) -> None:
-        published.append(chunk)
-        if len(published) > 1:
+        if "Working." in chunk.content:
             raise asyncio.CancelledError
 
     with pytest.raises(asyncio.CancelledError):
-        await _collect_agent_continuation(
-            events(),
-            CollectedStreamPresentation(show_tool_calls=True),
-            run_id="run",
+        await _approval_execution(tmp_path, config, paths).continue_run(
+            _approved_add_continuation(paused, identity, "approval-publication"),
+            paused_answer=PausedAnswer(text=paused.response_text, tool_trace=paused.tool_trace),
+            tool_context=turn_tool_context(config, paths, identity),
             progress=progress,
+            quiet=False,
+            system_enrichment_items=(),
         )
-    assert closed == [True]
+    assert closed.is_set()
+
+
+@pytest.mark.asyncio
+async def test_stopping_a_reply_ends_its_approved_subagent(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Stop reaches the approved child before the parent has resumed its model loop."""
+    working, ended = asyncio.Event(), asyncio.Event()
+
+    async def hold() -> None:
+        working.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            ended.set()
+
+    async with _chat(tmp_path, monkeypatch, _delegate(), answer("Never sent.")) as chat:
+        helper = _add_helper(chat, _publish(), answer("Never sent."))
+        await chat.say()
+        monkeypatch.setattr(_DeskTools, "during", hold)
+        approval = asyncio.create_task(chat.decide(one=True))
+        await asyncio.wait_for(working.wait(), 10)
+        await chat.stop()
+        await asyncio.wait_for(approval, 10)
+
+        assert ended.is_set()
+        assert len(helper.requests) == 1
+        assert (await chat.shown()).state is ReplyState.CANCELLED
+        rows = _helper_rows(chat)
+        assert rows
+        assert all(row.status is not RunStatus.paused for row in rows)

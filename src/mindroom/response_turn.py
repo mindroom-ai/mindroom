@@ -36,7 +36,7 @@ from mindroom.approval.placement import worker_approval_digest
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.cancellation import current_task_is_process_shutdown
 from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost
-from mindroom.delegation.state import DelegationState
+from mindroom.delegation.state import DELEGATION_STATE_KEY, DelegationState
 from mindroom.error_handling import describe_reply_error, model_error_labels
 from mindroom.helper_usage import helper_usage_context
 from mindroom.history.interrupted_replay import NO_TURN_INPUT, TurnInput, persist_interrupted_replay_snapshot
@@ -52,6 +52,7 @@ from mindroom.logging_config import get_logger
 from mindroom.owner_run_options import owner_run_metadata
 from mindroom.run_metadata_keys import (
     AI_RUN_METADATA_KEY,
+    CONTINUED_RUNS_METADATA_KEY,
     MATRIX_EVENT_ID_METADATA_KEY,
     MATRIX_SEEN_EVENT_IDS_METADATA_KEY,
     MATRIX_SOURCE_EVENT_IDS_METADATA_KEY,
@@ -93,7 +94,7 @@ if TYPE_CHECKING:
     from mindroom.llm.live_vision import LiveVision
     from mindroom.llm.messages import Message
     from mindroom.llm.request_context import RequestAttribution
-    from mindroom.llm.runs import AnyRunRecord, ProviderCalls
+    from mindroom.llm.runs import AnyRunRecord, ProviderCalls, RunRecord
     from mindroom.llm.usage import Decoded, RunMetrics
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.media_inputs import MediaInputs
@@ -107,6 +108,7 @@ if TYPE_CHECKING:
     from mindroom.tool_system.tool_function import ToolFunction
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
     from mindroom.turn_continuation import AttemptContinuation
+    from mindroom.turn_model import TurnModel
     from mindroom.usage.storage import IndependentUsageKind
     from mindroom.workers.models import WorkerSandboxConfig
 
@@ -119,6 +121,7 @@ __all__ = [
     "HandledAttempt",
     "PausedAnswer",
     "PausedAttempt",
+    "PausedRun",
     "ResponsePausedForApproval",
     "ResponseTurnContext",
     "SkippedAttempt",
@@ -542,13 +545,13 @@ class TurnSinks:
 
 @dataclass(frozen=True)
 class TurnResume:
-    """Where a resumed turn starts: the restored attempt to settle first, if any, and the same-turn attempts spent.
+    """Where a resumed turn starts: its paused run, if any, and the attempts it has spent.
 
     ``predecessor`` is the saved run a fresh attempt replaces after a model switch or an external approval.
     ``model_calls`` restores the lead's count before another attempt can start.
     """
 
-    attempt: CompletedAttempt | None = None
+    paused: PausedRun | None = None
     continuation_count: int = 0
     predecessor: AnyRunRecord | None = None
     # Approval continuations must not read disk folds before pending redactions are applied.
@@ -611,7 +614,21 @@ class TurnRunState:
     # Input already seen by a request whose empty attempt is discarded. It belongs to the retry, not the mailbox.
     retry_messages: tuple[Message, ...] = ()
     attempt: _LiveAttempt | None = None
+    paused: PausedRun | None = None
+    continued_run_ids: tuple[str, ...] = ()
     prior_login_fallback: FallbackLoginNotice | None = None
+
+    def with_continued_runs(self, metadata: dict[str, Any] | None) -> dict[str, Any] | None:
+        """Link a goal consent even when its provider returned no usage."""
+        if not self.continued_run_ids:
+            return metadata
+        metadata = dict(metadata or {})
+        metadata[CONTINUED_RUNS_METADATA_KEY] = list(
+            dict.fromkeys(
+                (*metadata.get(CONTINUED_RUNS_METADATA_KEY, ()), *self.continued_run_ids),
+            ),
+        )
+        return metadata
 
     @property
     def _can_retry_empty_reply(self) -> bool:
@@ -673,6 +690,19 @@ class PausedAnswer:
     tool_trace: tuple[ToolTraceEntry, ...] = ()
     # A team's structured document, restored instead of re-parsing its rendered text.
     team_state: Mapping[str, object] | None = None
+
+
+@dataclass(frozen=True)
+class PausedRun:
+    """The saved run and decisions with which a reply's first attempt continues."""
+
+    record: RunRecord
+    model: TurnModel
+    calls: tuple[ApprovalCall, ...]
+    required_tool_names: tuple[str, ...]
+    answer: PausedAnswer
+    replay_history: bool
+    before_persist: Callable[[AnyRunRecord], Awaitable[None]] | None = None
 
 
 @dataclass(frozen=True)
@@ -904,7 +934,7 @@ def _raise_missing_stream_resolution(entity_label: str) -> NoReturn:
 def _interrupted_run_metadata(ctx: ResponseTurnContext, run: TurnRunState) -> dict[str, Any]:
     """Keep the best Matrix metadata available when an attempt is interrupted, rebuilt when prepare had not finished."""
     if run.run_metadata is not None:
-        return run.run_metadata
+        return run.with_continued_runs(run.run_metadata) or {}
     # Prepare had not finished, so the turn consumed no unseen events yet.
     return build_matrix_run_metadata(
         ctx.reply_to_event_id,
@@ -988,6 +1018,13 @@ def _persist_interrupted(
     try:
         scope_context = run.scope_context or adapter.load_scope()
         storage, session = scope_context.storage, scope_context.stored_or_first_session()
+        if run.paused is not None and record.run_id == run.paused.record.run_id:
+            stored = storage.get_run(record.run_id)
+            if stored is None or stored.status is RunStatus.paused:
+                # The loop never took over this row. It may still own a child the approval must stop.
+                return
+            if (delegations := (stored.metadata or {}).get(DELEGATION_STATE_KEY)) is not None:
+                record.run_metadata = {**(record.run_metadata or {}), DELEGATION_STATE_KEY: delegations}
         recover = recover_stopped_run if stopped_by_user else recover_failed_run if recover_failure else None
         if (
             recover is not None
@@ -1241,6 +1278,9 @@ def discard_empty_reply_messages(record: AnyRunRecord) -> None:
     record.messages = [message for message in record.messages if message.role != "assistant"]
 
 
+_GOAL_BUDGET_NOTICE = "Goal mode was approved, but this turn reached its model-call limit."
+
+
 def completed_attempt_followup(
     ctx: ResponseTurnContext,
     run: TurnRunState,
@@ -1254,7 +1294,11 @@ def completed_attempt_followup(
     """Use the same follow-up rules before persisting an attempt and when settling it."""
     budget = run.model_call_budget
     if reload_stop_text(control_calls) or (budget is not None and budget.stops_response):
-        return _CompletedAttemptFollowup()
+        return _CompletedAttemptFollowup(
+            limit_message=_GOAL_BUDGET_NOTICE
+            if goal_started and budget and budget.stop_reason == "max_model_calls"
+            else None,
+        )
     if is_empty:
         quiet = ctx.allow_no_report_response or ai_runtime.reply_ended_for_follow_up()
         retry = (
@@ -1271,14 +1315,12 @@ def completed_attempt_followup(
     )
     if decision.continuation is not None and budget is not None and budget.stop_if_exhausted(entity=ctx.entity_label):
         return _CompletedAttemptFollowup(
-            limit_message="Goal mode was approved, but this turn reached its model-call limit."
-            if goal_started
-            else None,
+            limit_message=_GOAL_BUDGET_NOTICE if goal_started else None,
         )
     return _CompletedAttemptFollowup(continuation=decision.continuation, limit_message=decision.limit_message)
 
 
-def _settle_completed_attempt(
+def _settle_completed_attempt(  # noqa: C901
     ctx: ResponseTurnContext,
     run: TurnRunState,
     resolution: CompletedAttempt,
@@ -1325,6 +1367,8 @@ def _settle_completed_attempt(
             response_text=ai_runtime.EMPTY_RESPONSE_NOTICE,
         )
     if (next_attempt := followup.continuation) is not None:
+        if resolution.goal_started and resolution.run_id is not None:
+            run.continued_run_ids = (*run.continued_run_ids, resolution.run_id)
         _drop_spent_attempt(ctx, run, resolution)
         return _CompletionSettle(
             keep_going=True,
@@ -1421,13 +1465,13 @@ async def _stream_response_turn[ChunkT](  # noqa: C901, PLR0912, PLR0915
         prior_provider_calls=prior_calls,
         model_call_budget=sinks.model_call_budget,
         turn_input=TurnInput(prompt_runtime_event=wake_prompt_event(ctx.prompt_meta)),
+        paused=resume.paused,
     )
     run.record.start(
         user_message=adapter.user_message,
         user_message_is_structured=ctx.current_prompt_is_structured,
         run_metadata=_interrupted_run_metadata(ctx, run),
     )
-    resumed_attempt = resume.attempt
     try:
         scope_context = await _load_scope_session(ctx, adapter, run)
         for continuation_count in range(resume.continuation_count, TURN_CONTINUATION_LIMIT + 1):
@@ -1435,22 +1479,18 @@ async def _stream_response_turn[ChunkT](  # noqa: C901, PLR0912, PLR0915
             resolution: StreamAttemptResolution | None = None
             keep_going = False
             try:
-                if resumed_attempt is not None:
-                    resolution = resumed_attempt
-                    resumed_attempt = None
-                else:
-                    active = continuation._after_wake_fold(prompt_folded=run.record.prompt_folded)
-                    attempt_stream = context_bound_async_stream(
-                        context_factory=lambda: helper_usage_context(scope_context),
-                        stream_factory=partial(adapter.run_attempt, run, active),
-                    )
-                    async with closing_async_stream(attempt_stream):
-                        async for item in attempt_stream:
-                            if isinstance(item, AttemptResolved):
-                                # Drain the producer to finish persistence and cleanup.
-                                resolution = item.resolution
-                                continue
-                            yield item
+                active = continuation._after_wake_fold(prompt_folded=run.record.prompt_folded)
+                attempt_stream = context_bound_async_stream(
+                    context_factory=lambda: helper_usage_context(scope_context),
+                    stream_factory=partial(adapter.run_attempt, run, active),
+                )
+                async with closing_async_stream(attempt_stream):
+                    async for item in attempt_stream:
+                        if isinstance(item, AttemptResolved):
+                            # Drain the producer to finish persistence and cleanup.
+                            resolution = item.resolution
+                            continue
+                        yield item
                 await finalize_consumption()
                 if resolution is None:
                     _raise_missing_stream_resolution(ctx.entity_label)
@@ -1481,6 +1521,7 @@ async def _stream_response_turn[ChunkT](  # noqa: C901, PLR0912, PLR0915
                     continuation,
                 )
                 continuation = settle.continuation
+                run.paused = None
                 keep_going = settle.keep_going
                 if not keep_going:
                     _settle_controls(sinks)

@@ -36,7 +36,7 @@ from mindroom.event_journal.approval_continuations import ApprovalFailure
 from mindroom.final_delivery import AwaitingApproval, Completed, FinalDeliveryOutcome, TurnProgress
 from mindroom.goal_mode import GOAL_CONTINUATION_NOTICE_TEXT
 from mindroom.history.conversation_text import is_draft_run
-from mindroom.history.run_checkpoint import link_response_event, recover_interrupted_turn
+from mindroom.history.run_checkpoint import is_recovered_run, link_response_event, recover_interrupted_turn
 from mindroom.history.storage import remove_history_of_redacted_events
 from mindroom.history.types import HistoryScope
 from mindroom.hooks.decorators import hook
@@ -94,14 +94,17 @@ from tests.test_agent_cli_authority import _turn_context
 from tests.test_cli_approval_recovery import _approval_execution, _helper_runtime
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import AsyncIterator, Callable, Iterator
     from pathlib import Path
 
+    from mindroom.ai import AIStreamChunk
     from mindroom.bot import AgentBot
     from mindroom.config.main import Config
+    from mindroom.constants import RuntimePaths
     from mindroom.event_journal.approval_continuations import ApprovalContinuation
     from mindroom.hooks.context import SystemEnrichContext, ToolAfterCallContext, ToolBeforeCallContext
     from mindroom.reply_turn.request import ResponseRequest
+    from mindroom.response_turn import TurnSinks
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
 
@@ -355,7 +358,8 @@ async def test_interruption_before_goal_tool_runs_never_activates_it(
                         await task
             row = store.get_run(claimed.run_id)
             assert isinstance(row, RunRecord)
-            assert row.status is RunStatus.cancelled
+            assert row.status is (RunStatus.completed if stopped else RunStatus.cancelled)
+            assert is_recovered_run(row) is stopped
             assert not row.requirements
         elif stopped:
             await stop_reply()
@@ -439,9 +443,7 @@ async def test_minimal_native_goal_resume_respects_tool_policy(
         assert ready.cli_call is None
         assert ready.origin.restrictions.no_tools
         prepare_cli = AsyncMock(side_effect=AssertionError("A tool-free recovery must not prepare a catalog"))
-        open_cli = Mock(side_effect=AssertionError("A tool-free recovery must not need a CLI owner"))
-        monkeypatch.setattr(approval_execution, "minimal_attempt", prepare_cli)
-        monkeypatch.setattr(approval_execution, "response_cli_lifetime", open_cli)
+        monkeypatch.setattr(ai, "minimal_attempt", prepare_cli)
         result = await _resume_claimed(bot, ready, runtime)
 
         assert isinstance(result.ending, Completed)
@@ -457,7 +459,6 @@ async def test_minimal_native_goal_resume_respects_tool_policy(
             message.get_content_string() for message in request.messages if message.role == "tool"
         ]
         prepare_cli.assert_not_called()
-        open_cli.assert_not_called()
         assert cards.empty()
         return
 
@@ -1074,13 +1075,30 @@ async def test_native_goal_proposal_resume(  # noqa: C901 - follow one reply acr
         with pytest.raises(RuntimeError, match="no longer matches"):
             await resume(replace(continuation, calls=(tampered,)))
         assert recover().owner_run is None
-        # Interrupt the handoff to the next attempt, after the native receipt and owner state have been saved.
-        with monkeypatch.context() as patches:
-            patches.setattr(
-                approval_execution,
-                "_stream_continuation_turn",
-                AsyncMock(side_effect=asyncio.CancelledError),
+
+        # Interrupt the next attempt before it can send a request, after the consent row was saved.
+        def interrupt_followup(
+            ctx: ResponseTurnContext,
+            runtime_paths: RuntimePaths,
+            config: Config,
+            *,
+            sinks: TurnSinks,
+            resume: TurnResume,
+        ) -> AsyncIterator[AIStreamChunk]:
+            async def interrupt(run_id: str, _model_name: str) -> None:
+                if run_id != paused.run_id:
+                    raise asyncio.CancelledError
+
+            return ai.stream_agent_response(
+                ctx,
+                runtime_paths,
+                config,
+                sinks=replace(sinks, on_attempt_start=interrupt),
+                resume=resume,
             )
+
+        with monkeypatch.context() as patches:
+            patches.setattr(approval_execution, "stream_agent_response", interrupt_followup)
             with pytest.raises(asyncio.CancelledError):
                 await resume(continuation)
         row = store.get_run(paused.run_id)

@@ -12,13 +12,14 @@ import pytest
 
 from mindroom.agent_loop.model_loop import EMPTY_REQUEST, NO_HOOKS
 from mindroom.agent_loop.run import resume_agent, run_agent
-from mindroom.approval.execution import _collect_agent_continuation
 from mindroom.event_journal.approval_calls import ApprovalCall, approval_arguments_digest
 from mindroom.history.request_messages import build_resume_request
 from mindroom.llm.errors import ProviderError
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import TextDelta
 from mindroom.llm.runs import RunRecord, RunStatus
+from mindroom.response_turn import collect_streamed_response_content
+from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.events import CollectedStreamPresentation
 from tests.agent_loop.helpers import collect, context, gated, spec
 from tests.fakes.scripted_model import Await, ScriptedModel, calls, tool_call
@@ -26,6 +27,7 @@ from tests.fakes.scripted_model import Await, ScriptedModel, calls, tool_call
 pytestmark = pytest.mark.asyncio
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
     from pathlib import Path
 
 
@@ -80,24 +82,26 @@ async def test_a_failed_resume_keeps_its_error_and_runs_the_approved_tool_once(t
     )
     presentation = CollectedStreamPresentation(show_tool_calls=True)
 
-    with pytest.raises(ProviderError, match="provider connection lost"):
-        await _collect_agent_continuation(
-            resume_agent(
-                agent,
-                paused,
-                build_resume_request(paused=paused.messages, summary=None, history=[]),
-                approved=[approved],
-                denied={},
-                external_results={},
-                context=lambda run_id: context(run_id=run_id),
-                hooks=NO_HOOKS,
-                persist=persist,
-                request_template=EMPTY_REQUEST,
-            ),
-            presentation,
-            run_id="run",
-            progress=None,
+    async def resumed_text() -> AsyncIterator[TextDelta]:
+        events = resume_agent(
+            agent,
+            paused,
+            build_resume_request(paused=paused.messages, summary=None, history=[]),
+            approved=[approved],
+            denied={},
+            external_results={},
+            context=lambda run_id: context(run_id=run_id),
+            hooks=NO_HOOKS,
+            persist=persist,
+            request_template=EMPTY_REQUEST,
         )
+        async with closing_async_stream(events):
+            async for event in events:
+                if isinstance(event, TextDelta):
+                    yield event
+
+    with pytest.raises(ProviderError, match="provider connection lost"):
+        await collect_streamed_response_content(resumed_text(), presentation=presentation)
 
     assert executed == [["echo", "hi"]]
     assert [record.status for record in stored] == [RunStatus.paused, RunStatus.error]

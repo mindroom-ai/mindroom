@@ -722,7 +722,7 @@ def _replayed_scope_history(
     return replayed_history(scope_context.session, scope_context.scope, history_settings, replay_plan)
 
 
-def _prepared_history_with_scheduled_limit(
+def prepared_history_with_scheduled_limit(
     prepared_history: PreparedHistoryState,
     max_persisted_messages: int,
 ) -> PreparedHistoryState:
@@ -1020,7 +1020,7 @@ async def prepare_execution_context(
         pipeline_timing=pipeline_timing,
     )
     if scheduled_history_budget is not None:
-        prepared_history = _prepared_history_with_scheduled_limit(
+        prepared_history = prepared_history_with_scheduled_limit(
             prepared_history,
             max(0, scheduled_history_budget.limit - len(final_messages.context)),
         )

@@ -403,7 +403,7 @@ async def test_a_failure_after_the_approved_call_ends_the_reply_with_its_note_on
 ) -> None:
     """The approval gets the run's own exception, and the reply shows what it showed before, then one error note.
 
-    A failure a later request can follow keeps the run as history; an unexpected one stores it as failed.
+    A recoverable failure keeps the run as history; an unexpected one keeps an interrupted replay.
     """
     error, note, recoverable = _FAILURES[failure]
     async with _chat(tmp_path, monkeypatch, _publish(), [raising(error)]) as chat:
@@ -420,11 +420,17 @@ async def test_a_failure_after_the_approved_call_ends_the_reply_with_its_note_on
         assert "Publishing." not in after
         assert "\n" not in after
         [row] = chat.rows()
-        assert row.status is (RunStatus.completed if recoverable else RunStatus.error)
-        assert [tool.result for tool in row.tools or ()] == ["published notes"]
-        # The failure is no part of the answer the run stored.
-        assert row.content == "Publishing."
-        assert (row.messages[-1].content == FAILED_TURN_NOTE) is recoverable
+        if failure == "unexpected":
+            assert row.status is RunStatus.completed
+            assert (row.content or "").count("Publishing.") == 1
+            assert "published notes" in (row.content or "")
+            assert str(error) not in (row.content or "")
+        else:
+            assert row.status is (RunStatus.completed if recoverable else RunStatus.error)
+            assert [tool.result for tool in row.tools or ()] == ["published notes"]
+            # The failure is no part of the answer the run stored.
+            assert row.content == "Publishing."
+            assert (row.messages[-1].content == FAILED_TURN_NOTE) is recoverable
 
 
 @pytest.mark.parametrize("change", ["toolkit-removed", "call-moved", "model-gone"])
@@ -668,9 +674,21 @@ def _tool_results(request: ModelRequest) -> dict[str | None, str]:
     return {m.tool_call_id: m.get_content_string() for m in request.messages if m.role == "tool"}
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="A resumed run binds no agent CLI for its shell.")
 @pytest.mark.usefixtures("agent_cli_api")
-@pytest.mark.parametrize("runs", ["reply", "subagent"])
+@pytest.mark.parametrize(
+    "runs",
+    [
+        "reply",
+        pytest.param(
+            "subagent",
+            marks=pytest.mark.xfail(
+                strict=True,
+                raises=AssertionError,
+                reason="A resumed subagent binds no agent CLI for its shell.",
+            ),
+        ),
+    ],
+)
 async def test_a_shell_command_after_an_approval_still_calls_mindroom_agent(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -692,11 +710,6 @@ async def test_a_shell_command_after_an_approval_still_calls_mindroom_agent(
         assert results["after"] == "completed"
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="A resumed run replays the configured history, not the schedule's.",
-)
 async def test_a_schedule_s_history_limit_holds_for_the_request_its_approval_sends(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -714,11 +727,6 @@ async def test_a_schedule_s_history_limit_holds_for_the_request_its_approval_sen
         assert _sent(resumed)[:3] == _sent(paused)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="History skips the cancelled row a stopped approved run leaves.",
-)
 async def test_the_reply_after_a_stopped_approved_run_knows_what_the_run_did(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -744,7 +752,6 @@ async def test_the_reply_after_a_stopped_approved_run_knows_what_the_run_did(
         assert "published notes" in "\n".join(text for _role, text in _sent(chat.model.requests[-1]))
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="History skips the failed row an approved run leaves.")
 async def test_the_reply_after_an_approved_run_failed_unexpectedly_knows_what_the_run_did(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
