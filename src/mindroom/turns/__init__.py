@@ -10,6 +10,7 @@ Inbound Matrix turn pipeline (paths relative to src/mindroom)::
       -> turns/ingress.py
            -> ingress_validation.py (classify provenance once)
            -> text: try personal-room commands, then approval replies
+              (a reply to a live approval card reserves its place first)
            -> ingress_validation.py (precheck self-echo, dedup, and access)
            -> coalescing/ingress_ticket.py (reserve receipt order and hold the claim and any queued notice)
            -> edits: update a queued prompt or hand off to edit_regenerator.py
