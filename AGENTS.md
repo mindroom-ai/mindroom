@@ -2,7 +2,7 @@
 
 This file provides guidance to coding agents (Claude Code, Codex, and others) when working with code in this repository.
 Keep this file under 32 KiB, because Codex reads only the first 32 KiB of project instructions and silently drops the rest; `tests/test_agents_md.py` enforces the limit.
-Put reference material that agents read on demand, such as the code map and live-run procedures, in the linked files instead.
+Keep reference material that agents read on demand, such as live-run procedures, in the linked files.
 
 ## Project Overview
 
@@ -35,7 +35,7 @@ MindRoom - AI agents that live in Matrix and work everywhere via bridges. The pr
 - The primary reader of `docs/` is an AI agent running inside MindRoom, which loads whole reference files (normally one per page) through the bundled `mindroom-docs` skill to explain, configure, operate, and troubleshoot MindRoom for its user.
   Every sentence in a reference costs context on every question that reference answers, so a sentence belongs only when that agent needs it.
 - **Default to no change in user docs**, meaning the `zensical.toml` nav pages outside `docs/architecture/`.
-  Bug fixes that restore documented behavior, refactors, and hardening or internal limits that normal use never reaches need none; contributor pages such as the code map, `security-posture.md`, and `migrations.md` follow their own update rules.
+  Bug fixes that restore documented behavior, refactors, and hardening or internal limits that normal use never reaches need none; contributor pages such as `security-posture.md` and `migrations.md` follow their own update rules.
   Change docs only when configuration, user-visible behavior, or an operator procedure changes, and then add only the sentences that change an answer to a user question.
 - **Name the question before writing a sentence**: keep it only when the agent would answer a realistic user question worse without it, such as how to set something up, what a setting does, or why something did or did not happen.
   If you cannot name that question, the sentence does not belong in user docs.
@@ -48,7 +48,7 @@ MindRoom - AI agents that live in Matrix and work everywhere via bridges. The pr
   Put an invariant contributors need in `docs/architecture/`, a code comment, or a test instead.
   User docs name implementation details only when a documented procedure needs them.
 - **Design and architecture documents** (`docs/architecture/` and the design records in `docs/dev/`) hold only what the code cannot show: reasons, decisions and rejected alternatives, assumptions, external constraints and wire contracts, refuted theories, evidence, limitations, invariant purposes, linked operator procedures, and open questions.
-  Do not describe what the code does there beyond the inventories this file requires, such as the code map, `security-posture.md`, and the plaintext inventory in `matrix-event-journal-security.md`.
+  Do not describe what the code does there beyond the inventories this file requires, such as `security-posture.md` and the plaintext inventory in `matrix-event-journal-security.md`.
   Name each dated record `docs/dev/YYYY-MM-DD-<title>.md` after its creation date.
 - Sentences like these fail the question test:
   - "An `index.json` larger than 8 MiB is rebuilt from the thread files on every pass that reaches its room." states a hardening limit normal use never reaches, with no effect a user sees.
@@ -255,9 +255,11 @@ Gemini API docs call `gemini-nano-banana-3` Nano Banana 3, while Vertex AI docs 
 - **Agents**: Single-specialty actors defined under `agents:` in `config.yaml`
 - **Teams**: Collaborative bundles of agents that coordinate or parallelize work
 
-**Code map**: `docs/architecture/code-map.md` holds the inbound turn pipeline, a one-line purpose for each key module under `src/mindroom/`, and where persistent state lives.
-Read it to locate code, and update its rows when you add, rename, or remove a key module.
-The reasons behind turn handling are in `docs/architecture/bot-runtime.md`, and minimal-mode ownership and recovery in `docs/architecture/agent-cli.md`.
+**Finding code**: Search `src/mindroom/`.
+Every module opens with a docstring that says what it is for.
+When you change what a module does, keep its docstring accurate.
+The docstring of `src/mindroom/turns/__init__.py` shows the order of an inbound turn; update it when a step moves.
+See `docs/architecture/bot-runtime.md` for the reasons behind turn handling and `docs/architecture/agent-cli.md` for the design of minimal-mode ownership and recovery.
 
 ### SaaS Platform (`saas-platform/`)
 - **Platform Backend**: Modular FastAPI app with routes in `saas-platform/platform-backend/src/backend/routes/`
