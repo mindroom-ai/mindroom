@@ -1045,11 +1045,11 @@ class _KubernetesWorkerBackend:
         """Return what idle cleanup does to one worker: scale it to zero, remove it, or leave it.
 
         A pinned worker is stopped like any idle worker once it expires, and removed on a later pass, when it runs no
-        pod: the removal then returns at once, and a failed one leaves the Deployment for the next pass. A subagent's
-        or thread's own worker expires with the idle timeout. A named worker expires once no call has run in it for its own,
-        shorter idle timeout, or once it reaches its maximum age whatever runs in it, and a stopped one is always
-        removed, because its next start replaces it anyway. One an earlier process created is removed at once, pod
-        and all: no reply can reach it, and until it is gone it counts against the limits of those that start.
+        pod: the removal then returns at once, and a failed one leaves the Deployment for the next pass. A thread's own
+        worker uses the general timeout; a non-sandboxed subagent's is capped at 30 minutes. Named and sandboxed
+        subagent workers use their own idle timeout and a maximum age. A stopped named worker is always removed,
+        because its next start replaces it anyway. A named worker an earlier process created is removed at once,
+        pod and all: no reply can reach it, and until it is gone it counts against the limits of those that start.
         """
         if handle.worker_key in self._setup_waits:
             # A tool caller that waits for this worker's setup is using it now, which leaves its age as it is.
