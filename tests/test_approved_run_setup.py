@@ -8,14 +8,19 @@ holds, what the reply shows and which tools ran, so it holds however the run is 
 from __future__ import annotations
 
 import asyncio
+import json
 import threading
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple
 from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import pytest
 
+from mindroom.agent_cli.cli_shell_window import STANDARD_CLI_NOTE
+from mindroom.agent_cli.protocol import ToolCallOperation
+from mindroom.agent_cli.shell_contract import current_agent_cli_shell_env
 from mindroom.approval.execution import AgentApprovalExecution
 from mindroom.config.agent import AgentConfig
 from mindroom.config.approval import ToolApprovalConfig
@@ -26,22 +31,31 @@ from mindroom.event_journal.approval_calls import CallKey
 from mindroom.event_journal.approval_cards import ApprovalDecisionMetadata
 from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.event_journal.projection import ProjectedEvent
+from mindroom.helper_usage import get_helper_usage_owner, record_helper_usage
 from mindroom.history.run_checkpoint import FAILED_TURN_NOTE
-from mindroom.llm.errors import ModelOutputLimitError, RateLimited
-from mindroom.llm.messages import Message
+from mindroom.llm.errors import ModelOutputLimitError, ProviderError, RateLimited
+from mindroom.llm.messages import Message, system_text
 from mindroom.llm.provider import Capabilities, TurnCompleted, UsageReported
 from mindroom.llm.runs import RunRecord, RunStatus
-from mindroom.llm.usage import MessageMetrics
+from mindroom.llm.usage import HelperUsage, MessageMetrics, RunMetrics, TokenCounts
 from mindroom.memory.functions import MemoryPromptParts
 from mindroom.reply_lifecycle import ReplyState
 from mindroom.reply_presentation import decode_presentation
 from mindroom.run_metadata_keys import MATRIX_RESPONSE_EVENT_ID_METADATA_KEY
 from mindroom.session_storage.agent_storage import create_session_storage
+from mindroom.session_storage.schema import quote_identifier
 from mindroom.tool_system.authoring import Toolkit
 from tests.access_schema_support import with_responder_access
 from tests.approval_continuation_helpers import receipt_call_ids
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import persist_entity_accounts
+from tests.minimal_agent_fixtures import (  # noqa: F401
+    agent_cli_api,
+    cli_window,
+    install_scripted_shell,
+    settled_receipt,
+    shell_cli_owner,
+)
 from tests.response_runner_helpers import _plain_request, _target
 from tests.scripted_agent_helpers import PROBE_TOOL, raising, registered_probe_tools, registered_toolkit
 from tests.support.turn_deps import unwrap_extracted_collaborator
@@ -55,6 +69,7 @@ if TYPE_CHECKING:
 
     from mindroom.bot import AgentBot
     from mindroom.llm.provider import ModelProvider, ModelRequest
+    from mindroom.session_storage.store import ConversationStore
 
 pytestmark = pytest.mark.asyncio
 
@@ -225,6 +240,11 @@ async def _chat(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *turns: list) -
             yield _Chat(bot, model, providers, raised)
 
 
+def _delegate() -> list:
+    """Return the turn in which ``general`` asks ``helper`` for the work."""
+    return calls(tool_call("run_subagent", "ask", agent_name="helper", task="Publish the notes."))
+
+
 def _add_helper(chat: _Chat, *turns: list) -> ScriptedModel:
     """Let ``general`` delegate to ``helper``, which works at the same desk on a model that takes ``turns``."""
     config = chat.bot.config
@@ -238,13 +258,18 @@ def _add_helper(chat: _Chat, *turns: list) -> ScriptedModel:
     return model
 
 
-def _helper_rows(chat: _Chat) -> list[RunRecord]:
-    """Return the runs of the one subagent the reply started."""
+def _helper_store(chat: _Chat) -> tuple[ConversationStore, str]:
+    """Return where the one subagent the reply started stores its runs, and its conversation."""
     [parent] = chat.rows()
     [child] = DelegationState.from_metadata(parent.metadata).children
     identity = child_execution_identity(child)
-    store = create_session_storage("helper", chat.bot.config, chat.bot.runtime_paths, identity)
-    return [run for run in store.list_runs(child.session_id) if isinstance(run, RunRecord)]
+    return create_session_storage("helper", chat.bot.config, chat.bot.runtime_paths, identity), child.session_id
+
+
+def _helper_rows(chat: _Chat) -> list[RunRecord]:
+    """Return the runs of the one subagent the reply started."""
+    store, session_id = _helper_store(chat)
+    return [run for run in store.list_runs(session_id) if isinstance(run, RunRecord)]
 
 
 def _publish(content: str | None = "Publishing.") -> list:
@@ -494,8 +519,7 @@ async def test_a_subagent_s_run_stays_stored_as_paused_while_its_approved_call_r
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A subagent the reply waits for keeps its paused row, as the reply's own run does; only a job's checkpoints."""
-    delegate = calls(tool_call("run_subagent", "ask", agent_name="helper", task="Publish the notes."))
-    async with _chat(tmp_path, monkeypatch, delegate, answer("The helper published.")) as chat:
+    async with _chat(tmp_path, monkeypatch, _delegate(), answer("The helper published.")) as chat:
         helper = _add_helper(chat, _publish(), answer("Published."))
         await chat.say()
         during: list[RunStatus] = []
@@ -610,3 +634,207 @@ async def test_a_schedule_without_history_sends_none_after_its_approval(
         _earlier, paused, resumed = chat.model.requests
         assert len(_sent(paused)) == 1
         assert _sent(resumed)[:2] == [*_sent(paused), ("assistant", "Publishing.")]
+
+
+def _shell(call_id: str) -> list:
+    """Return a turn whose shell command calls the calculator through `mindroom-agent`."""
+    return calls(tool_call("run_shell_command", call_id, args="mindroom-agent tools call calculator calculate"))
+
+
+def _script_shell(chat: _Chat, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Give both agents a calculator, and a shell whose command reaches it as `mindroom-agent` does, or says it cannot."""
+    registry = chat.bot.orchestrator.agent_cli_registry
+    for agent in chat.bot.config.agents.values():
+        agent.tools = ["desk", "shell", "calculator"]
+
+    async def shell(args: str, kill_after: int = 120, tail: int = 100) -> str:  # noqa: ARG001
+        if current_agent_cli_shell_env() is None:
+            return "mindroom-agent cannot reach this reply"
+        owner = shell_cli_owner(registry)
+        operation = ToolCallOperation(
+            operation="tools.call",
+            call_id=uuid4(),
+            toolkit="calculator",
+            function="calculate",
+            arguments={"action": "add", "a": 2, "b": 3},
+        )
+        queued = await owner.operation(window=cli_window(), operation=operation)
+        return str((await settled_receipt(owner, queued["call_id"]))["status"])
+
+    install_scripted_shell(monkeypatch, shell)
+
+
+def _tool_results(request: ModelRequest) -> dict[str | None, str]:
+    return {m.tool_call_id: m.get_content_string() for m in request.messages if m.role == "tool"}
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason="A resumed run binds no agent CLI for its shell.")
+@pytest.mark.usefixtures("agent_cli_api")
+@pytest.mark.parametrize("runs", ["reply", "subagent"])
+async def test_a_shell_command_after_an_approval_still_calls_mindroom_agent(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    runs: str,
+) -> None:
+    """The stored system prompt offers `mindroom-agent` in the shell, so it works before the pause and after it."""
+    turns = [_shell("before"), _publish(), _shell("after"), answer("Done.")]
+    reply = turns if runs == "reply" else [_delegate(), answer("The helper published.")]
+    async with _chat(tmp_path, monkeypatch, *reply) as chat:
+        helper = _add_helper(chat, *([] if runs == "reply" else turns))
+        _script_shell(chat, monkeypatch)
+        await chat.say()
+        await chat.decide(one=True)
+
+        *_, last = (chat.model if runs == "reply" else helper).requests
+        assert STANDARD_CLI_NOTE in system_text(last.messages)
+        results = _tool_results(last)
+        assert results["before"] == "completed"
+        assert results["after"] == "completed"
+
+
+@pytest.mark.xfail(
+    strict=True,
+    raises=AssertionError,
+    reason="A resumed run replays the configured history, not the schedule's.",
+)
+async def test_a_schedule_s_history_limit_holds_for_the_request_its_approval_sends(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With ``history_limit=2``, the request before the pause and the one after it hold the last two messages."""
+    earlier = [answer(f"Answer {number}.") for number in range(3)]
+    async with _chat(tmp_path, monkeypatch, *earlier, _publish(), answer("Done.")) as chat:
+        for number in range(3):
+            await chat.say(f"$earlier{number}")
+        await chat.say(scheduled_history_budget=ScheduledHistoryBudget(limit=2, source_event_id="$event"))
+        await chat.decide(one=True)
+
+        *_, paused, resumed = chat.model.requests
+        assert len(_sent(paused)) == 3
+        assert _sent(resumed)[:3] == _sent(paused)
+
+
+@pytest.mark.xfail(
+    strict=True,
+    raises=AssertionError,
+    reason="History skips the cancelled row a stopped approved run leaves.",
+)
+async def test_the_reply_after_a_stopped_approved_run_knows_what_the_run_did(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The user stops the reply while the model answers, after the approved call finished."""
+    answering = asyncio.Event()
+
+    async def hold() -> None:
+        answering.set()
+        await asyncio.Event().wait()
+
+    async with _chat(tmp_path, monkeypatch, _publish(), [Await(hold)], answer("Next.")) as chat:
+        await chat.say()
+        approval = asyncio.create_task(chat.decide(one=True))
+        await asyncio.wait_for(answering.wait(), _SETTLE_SECONDS)
+        await chat.stop()
+        await approval
+        assert _DeskTools.ran == ["published notes"]
+        assert (await chat.shown()).state is ReplyState.CANCELLED
+
+        await chat.say("$next")
+
+        assert "published notes" in "\n".join(text for _role, text in _sent(chat.model.requests[-1]))
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason="History skips the failed row an approved run leaves.")
+async def test_the_reply_after_an_approved_run_failed_unexpectedly_knows_what_the_run_did(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The approved call finished, then the run failed with an error no request can follow."""
+    failed = [raising(ValueError("The desk is on fire."))]
+    async with _chat(tmp_path, monkeypatch, _publish(), failed, answer("Next.")) as chat:
+        await chat.say()
+        await chat.decide(one=True)
+        assert _DeskTools.ran == ["published notes"]
+        assert (await chat.shown()).state is ReplyState.FAILED
+
+        await chat.say("$next")
+
+        assert "published notes" in "\n".join(text for _role, text in _sent(chat.model.requests[-1]))
+
+
+def _helper_usage(store: ConversationStore) -> list[str]:
+    """Return the conversation of each helper model's usage ``store`` holds."""
+    with store.transaction(write=False) as connection:
+        rows = connection.execute(
+            f"SELECT session_id, usage_data FROM {quote_identifier(store.names.usage)}",  # noqa: S608
+        ).fetchall()
+    return [session_id for session_id, usage in rows if json.loads(usage).get("kind") == "memory_extraction"]
+
+
+@pytest.mark.parametrize(
+    "gated",
+    [
+        pytest.param(
+            True,
+            marks=pytest.mark.xfail(
+                strict=True,
+                raises=AssertionError,
+                reason="A subagent an approval resumes keeps the usage owner of the reply that waits for it.",
+            ),
+            id="approved",
+        ),
+        pytest.param(False, id="without-approval"),
+    ],
+)
+async def test_a_subagent_s_helper_model_is_charged_to_its_own_conversation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    gated: bool,
+) -> None:
+    """A model the subagent's approved call uses, as a saved memory does, counts in the subagent's conversation."""
+
+    async def use_helper_model() -> None:
+        owner = get_helper_usage_owner()
+        assert owner is not None
+        metrics = RunMetrics(tokens=TokenCounts(input_tokens=20, output_tokens=2, total_tokens=22))
+        helper = HelperUsage(run_id="extraction", model="memory-model", provider="openai", metrics=metrics)
+        await record_helper_usage(helper, owner=owner, kind="memory_extraction", requester_id=_USER)
+
+    async with _chat(tmp_path, monkeypatch, _delegate(), answer("The helper published.")) as chat:
+        _add_helper(chat, _publish(), answer("Published."))
+        monkeypatch.setattr(_DeskTools, "during", use_helper_model)
+        if not gated:
+            chat.bot.config.tool_approval = ToolApprovalConfig()
+        await chat.say()
+        if gated:
+            await chat.decide(one=True)
+
+        assert _DeskTools.ran == ["published notes"]
+        store, child_session = _helper_store(chat)
+        reply_store = create_session_storage("general", chat.bot.config, chat.bot.runtime_paths, None)
+        assert (_helper_usage(store), _helper_usage(reply_store)) == ([child_session], [])
+
+
+@pytest.mark.xfail(
+    strict=True,
+    raises=AssertionError,
+    reason="The approval gets the whole reply as the error's text, and adds it to the reply again.",
+)
+async def test_a_failure_of_the_attempt_after_an_approved_run_ends_the_reply_with_its_note_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An attempt a model switch starts after the approved run fails the reply below everything it showed, once."""
+    error = ProviderError("The model is gone.", provider="Synthetic")
+    switch = tool_call("thread_model", "switch", action="switch", model_name="large", when="after-toolcall")
+    turns = [_publish(), calls(switch, content="Switching."), [raising(error)]]
+    async with _chat(tmp_path, monkeypatch, *turns) as chat:
+        await chat.say()
+        await chat.decide(one=True)
+
+        assert _DeskTools.ran == ["published notes"]
+        assert len(chat.model.requests) == 3
+        state, body, _trace = await chat.shown()
+        assert (state, body.count("The model is gone.")) == (ReplyState.FAILED, 1)
+        assert body.count("Publishing.") == 1
+        assert chat.raised == [error]
