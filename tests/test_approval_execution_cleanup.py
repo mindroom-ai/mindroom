@@ -10,6 +10,7 @@ import pytest
 
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
+from mindroom.delegation.state import DelegationState
 from mindroom.history.session_context import ScopeSessionContext
 from mindroom.history.types import HistoryScope
 from mindroom.llm.provider import TextDelta
@@ -185,6 +186,9 @@ async def test_stopping_a_reply_ends_its_approved_subagent(
         assert ended.is_set()
         assert len(helper.requests) == 1
         assert (await chat.shown()).state is ReplyState.CANCELLED
+        [parent] = chat.rows()
+        [child] = DelegationState.from_metadata(parent.metadata).children
+        assert child.status == "cancelled"
         rows = _helper_rows(chat)
         assert rows
         assert all(row.status is not RunStatus.paused for row in rows)

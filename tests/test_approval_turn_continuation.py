@@ -27,6 +27,7 @@ from mindroom.constants import resolve_runtime_paths
 from mindroom.custom_tools.calculator import CalculatorTools
 from mindroom.custom_tools.sleep import SleepTools
 from mindroom.delegation.cost import receive_subagent_cost
+from mindroom.delegation.execution import drive_delegation_stream
 from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision, approval_arguments_digest
 from mindroom.goal_mode import GOAL_CONTINUATION_NOTICE_TEXT, GOAL_INSTRUCTIONS
 from mindroom.history.interrupted_replay import is_interrupted_replay_run
@@ -43,6 +44,7 @@ from mindroom.history.turn_recorder import TurnRecorder
 from mindroom.history.types import HistoryScope, owner_scope
 from mindroom.hooks.types import EnrichmentItem
 from mindroom.llm.errors import QUOTA_EXHAUSTED, ProviderError, ProviderUnavailable
+from mindroom.llm.events import ToolStarted
 from mindroom.llm.message_meta import EMPTY_META, MessageMeta
 from mindroom.llm.messages import Message, is_context_gauge_message, is_continuation_notice, system_text
 from mindroom.llm.provider import TextDelta, ToolCallReady, TurnCompleted, UsageReported
@@ -81,6 +83,7 @@ from mindroom.run_telemetry import TurnTelemetry
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.summary_rows import Fold, StoredPrefixProof, append_summary
 from mindroom.tool_jobs.conversation_key import ConversationKey
+from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.events import (
     CollectedStreamPresentation,
     StructuredStreamChunk,
@@ -121,6 +124,7 @@ if TYPE_CHECKING:
     from mindroom.approval.execution import AgentApprovalExecution
     from mindroom.constants import RuntimePaths
     from mindroom.event_journal.approval_continuations import ApprovalContinuation
+    from mindroom.llm.events import RunEvent
     from mindroom.llm.provider import ModelRequest, StreamEvent
     from mindroom.response_lifecycle import QueuedHumanNoticeReservation
     from mindroom.response_turn import ResponseTurnContext
@@ -842,6 +846,8 @@ async def test_approval_settlement_preserves_tool_boundary(
     )
     install_model_providers(monkeypatch, {"default": _CheckedModel(steps)})
     paused = await _paused_turn(config, paths, identity, "Add them.", show_tool_calls=show_tool_calls)
+    if boundary == "restored" and show_tool_calls:
+        paused = replace(paused, response_text=f"{paused.response_text}\n\n")
     continuation = replace(
         _approved_add_continuation(paused, identity, "approval-test"),
         show_tool_calls=show_tool_calls,
@@ -957,7 +963,49 @@ async def test_an_empty_last_attempt_completes_an_approved_response_only_for_a_q
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("outcome", ["finish", "pause"])
+async def test_a_completed_call_from_before_the_pause_cannot_switch_the_resumed_reply(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stored receipt can name a switch without the resumed attempt having made it."""
+    paths, config = _usage_config(tmp_path)
+    config.agents["general"].tools.append(ToolConfigEntry(name="sleep"))
+    identity = _identity("earlier-switch")
+    model = _CheckedModel([_call("sleep", "earlier", seconds=0), _add("approved", 1, 1), answer("Five.")])
+    install_model_providers(monkeypatch, {"default": model})
+    paused = await _paused_turn(config, paths, identity, "Add them.", show_tool_calls=False)
+    store = create_session_storage("general", config, paths, identity)
+    session = store.load_session(identity.session_id)
+    row = store.get_run(paused.run_id)
+    assert session is not None
+    assert isinstance(row, RunRecord)
+    assert row.tools is not None
+    previous, waiting = row.tools
+    earlier_switch = replace(
+        previous,
+        tool_name="thread_model",
+        stop_after_call=True,
+        result=json.dumps(
+            {
+                "tool": "thread_model",
+                "action": "switch",
+                "status": "ok",
+                "model": "large",
+                "when": "after-toolcall",
+            },
+        ),
+    )
+    assert store.save_run(session, replace(row, tools=[earlier_switch, waiting]), record_usage=False) == "written"
+
+    result = await _approve_add(tmp_path, config, paths, identity, paused, "approved")
+    assert isinstance(result, CompletedApprovalRun)
+    assert result.response_text == "Five."
+    assert len(model.requests) == 3
+    assert [run.run_id for run in stored_runs(config, paths, identity.session_id)] == [paused.run_id]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["finish", "pause", "pause-without-start"])
 async def test_approved_run_streams_progress_from_its_saved_presentation(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -992,7 +1040,7 @@ async def test_approved_run_streams_progress_from_its_saved_presentation(
             _call("calculate", "approved", action="add", a=2, b=3),
             *(
                 [_call("calculate", "gated", action="multiply", a=5, b=2)]
-                if outcome == "pause"
+                if outcome != "finish"
                 else [_call("sleep", "second", seconds=0), answer("Both results are ready.")]
             ),
         ],
@@ -1029,6 +1077,17 @@ async def test_approved_run_streams_progress_from_its_saved_presentation(
     async def progress(chunk: StructuredStreamChunk) -> None:
         published.append(chunk)
 
+    if outcome == "pause-without-start":
+        # A pause may reach the reply only through the run's terminal record.
+        async def without_start(events: AsyncIterator[RunEvent], **options: Any) -> AsyncIterator[RunEvent]:  # noqa: ANN401
+            stream = drive_delegation_stream(events, **options)
+            async with closing_async_stream(stream):
+                async for event in stream:
+                    if not (isinstance(event, ToolStarted) and event.call.tool_call_id == "gated"):
+                        yield event
+
+        monkeypatch.setattr("mindroom.ai.drive_delegation_stream", without_start)
+
     result = await execution.continue_run(
         continuation,
         paused_answer=PausedAnswer(text=saved.response_text, tool_trace=tuple(saved.tool_trace)),
@@ -1043,7 +1102,7 @@ async def test_approved_run_streams_progress_from_its_saved_presentation(
     resumed = [content for content in contents if content != saved.response_text]
     assert resumed[0] == "Adding first.\n\n🔧 `calculate` [1]"
     assert all("🔧 `calculate` [1] ⏳" not in content for content in resumed)
-    if outcome == "pause":
+    if outcome != "finish":
         # The gated call is announced as it is planned, so the pending marker reaches the room before the pause.
         assert isinstance(result, PausedAttempt)
         assert "🔧 `calculate` [2] ⏳" in resumed[1]
