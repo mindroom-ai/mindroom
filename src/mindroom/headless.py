@@ -148,6 +148,7 @@ if TYPE_CHECKING:
 
     from pydantic import JsonValue
 
+    from mindroom._headless_approvals import PauseRecord
     from mindroom._headless_config import ValidatedConfig
     from mindroom._headless_resume import PausedReply
     from mindroom.agent_loop.build import InlineToolApproval
@@ -156,7 +157,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.hooks.types import HookCallback
     from mindroom.llm.provider import TurnCompleted
-    from mindroom.llm.runs import AnyRunRecord
+    from mindroom.llm.runs import AnyRunRecord, RunRecord
     from mindroom.mcp.manager import MCPServerManager
     from mindroom.session_storage.store import ConversationStore
     from mindroom.tool_jobs.runtime import BackgroundJob
@@ -681,24 +682,38 @@ class _TurnControl:
             )
         return self.budget_stopped
 
-    def spend_under_cap(self, record: AnyRunRecord) -> tuple[float | None, float]:
-        """Return the tightest dollar cap and the spend under it, without the subagent receipts a run stores itself."""
-        if (budget := self.cost_budget) is None:
-            return None, 0.0
-        self.record_spend(record)
-        meter = budget.meter_snapshot()
-        return meter.limit_usd, (meter.spent_usd or 0.0) - (self.subagent_cost.usd or 0.0)
+    def reply_caps(self, record: AnyRunRecord) -> tuple[float | None, float | None]:
+        """Return what this reply, and the subagents in it, may cost in all under the tightest caps that apply.
 
-    def restore_spend(self, paused: PausedReply, child_fraction: float) -> None:
-        """Continue under the paused reply's own cap, or a tighter one, counting once what was spent under it."""
-        budget, cap = self.cost_budget, paused.record.max_cost_usd
-        if cap is not None and (budget is None or cap < budget.max_cost_usd):
-            budget = RunCostBudget(cap, child_fraction) if budget is None else budget.for_send(cap, child_fraction)
+        A resume in another process charges the reply's own cost against these, so what earlier sends spent stays
+        with the session that spent it.
+        """
+        if (budget := self.cost_budget) is None:
+            return None, None
+        self.record_spend(record)
+        lead_usd = project_turn_usage(record, self.config, scope="turn").ledger_cost_usd or 0.0
+        subagents_usd = self.subagent_cost.usd or 0.0
+        return budget.remaining_run_usd + lead_usd + subagents_usd, budget.remaining_child_usd + subagents_usd
+
+    def restore_caps(self, paused: PauseRecord, child_fraction: float) -> None:
+        """Hold a reopened reply to its own caps and to this session's, without charging either yet."""
+        if (cap := paused.max_cost_usd) is None or (subagent_cap := paused.max_subagent_cost_usd) is None:
+            return
+        session = self.cost_budget
+        budget = RunCostBudget(cap, child_fraction) if session is None else session.for_send(cap, child_fraction)
+        budget.child_pool_usd = subagent_cap
         self.cost_budget = budget
-        if budget is not None:
-            self.record_spend(paused.run)
-            spent_usd = paused.record.spent_usd + sum(stored_receipts(paused.run.metadata).values())
-            budget.record_spend("before-pause", spent_usd - budget.total_spend_usd, is_child=False)
+
+    def charge_paused_turn(self, run: RunRecord) -> None:
+        """Charge what a reopened reply had cost before its pause, the lead and its subagents each as their own."""
+        if (budget := self.cost_budget) is None:
+            return
+        self.record_spend(run)
+        own_usd = project_turn_usage(run, self.config, scope="own_run").ledger_cost_usd or 0.0
+        turn_usd = project_turn_usage(run, self.config, scope="turn").ledger_cost_usd or 0.0
+        budget.record_spend(f"{run.run_id}:earlier-attempts", turn_usd - own_usd, is_child=False)
+        for delegation_id, usd in stored_receipts(run.metadata).items():
+            budget.record_spend(delegation_id, usd, is_child=True)
 
     @staticmethod
     def _stage(state: LoopState, message: Message) -> tuple[LoopState, str]:
@@ -1089,8 +1104,8 @@ class HeadlessSession:
         self._on_approval = on_approval
         self._approval_timeout = approval_timeout
         self._pause_for_approval = pause_for_approval
-        # The run this open session paused and its live ledger; a reopened session has only the stored spend.
-        self._paused_ledger: tuple[str, RunCostBudget | None] | None = None
+        # The pause this open session made and its live ledger; a reopened session has only what the run stores.
+        self._paused_ledger: tuple[PauseRecord, RunCostBudget | None] | None = None
         self._validate = partial(
             validated_config,
             config,
@@ -1400,11 +1415,16 @@ class HeadlessSession:
                     if decisions is not None:
                         raise
                     answer = partial(unreadable_reply, error)
+            charge = None
             if decisions is not None:
+                ledger = self._paused_ledger
+                if ledger is not None and paused is not None and ledger[0] == paused.record:
+                    # This session paused the reply, so its live ledger already holds everything spent.
+                    control.cost_budget = ledger[1]
+                elif paused is not None:
+                    control.restore_caps(paused.record, self._child_budget_fraction)
+                    charge = control.charge_paused_turn
                 paused = decided_reply(paused, decisions, identity.requester_id)
-                if self._paused_ledger is not None and self._paused_ledger[0] == paused.run.run_id:
-                    control.cost_budget = self._paused_ledger[1]
-                control.restore_spend(paused, self._child_budget_fraction)
                 cost_budget, budget = control.cost_budget, ModelCallBudget(paused.record.max_model_calls)
                 prompt, model_name = paused.record.prompt, paused.record.model_name
             elif paused is not None:
@@ -1412,11 +1432,11 @@ class HeadlessSession:
             scope = ModelScope(entity=agent, explicit=model_name)
             model = resolve_turn_model(config, paths, scope, TurnBudget(None, identity.requester_id))
             if decisions is not None and paused is not None:
-                answer = partial(continue_reply, paused, model)
+                answer = partial(continue_reply, paused, model, charge)
             approval_plan = opened.approval_plan(self._on_approval, self._approval_timeout, control.interrupted)
             if self._pause_for_approval:
-                spend = control.spend_under_cap
-                approval_plan = PausingApprovals(config, paths, opened.tools, None, prompt, spend).plan
+                caps = control.reply_caps
+                approval_plan = PausingApprovals(config, paths, opened.tools, None, prompt, caps).plan
             if cost_budget is not None:
                 _warn_if_unpriced(config, model.model_name, cost_budget)
             turn = detached_turn_context(
@@ -1486,7 +1506,7 @@ class HeadlessSession:
                             if paused is None:
                                 raise
                             pending = paused.pending_approvals
-                            self._paused_ledger = paused.run.run_id, cost_budget
+                            self._paused_ledger = paused.record, cost_budget
                             # Jobs that end with this send add their cost to the paused run, which its resume counts.
                             control.turn_recorder.run_id = paused.run.run_id
                             text = "" if pause.presentation is None else pause.presentation.response_text

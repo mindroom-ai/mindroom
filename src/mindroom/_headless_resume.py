@@ -232,11 +232,12 @@ async def _checked_resume(
 
 
 @owned_tool_execution(
-    enabled=lambda _paused, _model, _ctx, paths, config, **_: background_tool_jobs_enabled(config, paths),
+    enabled=lambda _paused, _model, _charge, _ctx, paths, config, **_: background_tool_jobs_enabled(config, paths),
 )
 async def continue_reply(
     paused: PausedReply,
     model: TurnModel,
+    charge: Callable[[RunRecord], None] | None,
     ctx: ResponseTurnContext,
     paths: RuntimePaths,
     config: Config,
@@ -246,7 +247,7 @@ async def continue_reply(
 ) -> TurnResult:
     """Run the decided calls, continue the paused run, and settle the reply through the turn driver as any other's.
 
-    A refusal raises before the claim. A failure after it is the reply's result, as the calls may have run.
+    A refusal raises before the claim, and before ``charge`` counts what the reply had cost. A failure after it is the reply's result, as the calls may have run.
     """
     run, scope = paused.run, paused.scope
     assert sinks.subagent_cost is not None
@@ -281,6 +282,8 @@ async def continue_reply(
     ):
         events = await _checked_resume(paused, model, ctx, paths, config, sinks)
         await paused.claim()
+        if charge is not None:
+            charge(run)
         await collect_streamed_response_content(stream(events), presentation=presentation, on_update=on_update)
     status, failure = RunStatus.completed, None
     if error is not None:

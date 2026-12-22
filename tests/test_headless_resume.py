@@ -21,6 +21,7 @@ from mindroom.headless import (
     HeadlessResult,
     HeadlessSession,
     HeadlessToolCompleted,
+    RunCostBudget,
 )
 from mindroom.history.run_checkpoint import INTERRUPTED_CALL_RESULT
 from mindroom.history.types import HistoryScope
@@ -516,7 +517,9 @@ async def test_reopening_does_not_raise_a_dollar_cap(tmp_path: Path, monkeypatch
     async with library.session(session.session_id, max_cost_usd=5) as reopened:
         result = await reopened.resume({"read": True})
         assert (result.stop_reason, result.model_calls) == ("max_cost_usd", 3)
-        assert _spent(result) == 1.0
+        # The first session had spent $0.10 of its $1 before this reply, and only that session counts it.
+        assert _spent(result) == 0.9
+        assert _spent(await reopened.send("Anything else?")) == 0.9
     assert library.effects == ["private", "ping", "ping"]
 
 
@@ -530,6 +533,64 @@ async def test_resuming_in_the_open_session_counts_spend_once(tmp_path: Path, mo
         result = await session.resume({"read": True})
         assert (result.stop_reason, result.model_calls, _spent(result)) == ("max_cost_usd", 3, 0.9)
         assert _spent(await session.send("Anything else?")) == 1.0
+
+
+@pytest.mark.asyncio
+async def test_an_open_sessions_tighter_cap_is_charged_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The session's cap leaves less than the send's own, and the resume must not charge the session again."""
+    priced = calls(_read(), metrics=usage(200_000, 0))
+    library = Library(tmp_path, monkeypatch, answer("Hello", usage(400_000, 0)), priced, answer("Done"))
+    async with library.session(max_cost_usd=1) as session:
+        await session.send("Hello")
+        await session.send("Read it", max_cost_usd=0.9)
+        result = await session.resume({"read": True})
+        assert (result.stop_reason, result.text) == ("completed", "Done")
+        library.model.turns.append(answer("More"))
+        assert _spent(await session.send("Anything else?")) == 0.6
+
+
+@pytest.mark.asyncio
+async def test_a_cap_on_reopening_counts_an_uncapped_reply(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """$0.30 of the lead and $0.20 of its subagent leave nothing under $0.40, so only the approved call runs."""
+    library = _spending_library(tmp_path, monkeypatch)
+    async with library.session() as session:
+        await session.send("Hello")
+        await session.send("Count, then read")
+    async with library.session(session.session_id, max_cost_usd=0.4) as reopened:
+        result = await reopened.resume({"read": True})
+    assert (result.stop_reason, result.model_calls, _spent(result)) == ("max_cost_usd", 1, 0.5)
+    assert library.effects == ["private"]
+
+
+@pytest.mark.asyncio
+async def test_reopening_does_not_refill_the_subagents_share(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A subagent that used up its share of the cap before the pause leaves none for another one."""
+    library = _spending_library(tmp_path, monkeypatch)
+    session_id = ""
+    async with library.session(max_cost_usd=2, child_budget_fraction=0.1) as session:
+        await session.send("Hello")
+        await session.send("Count, then read")
+        session_id = session.session_id
+    again = tool_call("run_subagent", "more", task="Count again", agent_name="helper", title="Again")
+    library.model.turns[:] = [calls(again), answer("Enough")]
+    async with library.session(session_id) as reopened:
+        assert (await reopened.resume({"read": True})).text == "Enough"
+    assert "budget_stopped" in _sent(library.model.requests[-1], "tool")
+
+
+@pytest.mark.asyncio
+async def test_a_refused_resume_charges_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A budget the caller owns is charged once the calls are certain to run, and not before."""
+    library = Library(tmp_path, monkeypatch, calls(_read(), metrics=usage(600_000, 0)), answer("Done"))
+    session_id = await library.pause()
+    budget = RunCostBudget(1)
+    async with library.session(session_id, cost_budget=budget, toolkits=[]) as without_tool:
+        with pytest.raises(RuntimeError, match="Saved approval"):
+            await without_tool.resume({"read": True})
+    assert budget.total_spend_usd == 0
+    async with library.session(session_id, cost_budget=budget) as session:
+        assert (await session.resume({"read": True})).text == "Done"
+    assert round(budget.total_spend_usd, 6) == 0.6
 
 
 @pytest.mark.asyncio

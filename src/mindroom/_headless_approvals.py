@@ -265,9 +265,9 @@ class PauseRecord:
     # Where the turn's tools resolve relative paths; None for the agent's own workspace.
     workdir: str | None
     max_model_calls: int | None
+    # What the whole reply, and the subagents in it, may cost; None without a cap. The run itself stores what they did.
     max_cost_usd: float | None
-    # Under that cap, without the subagent receipts the run stores: earlier sends count too.
-    spent_usd: float
+    max_subagent_cost_usd: float | None
 
     @classmethod
     def of(cls, run: AnyRunRecord) -> Self | None:
@@ -281,7 +281,7 @@ class PausingApprovals(_Approvals):
     """Leave a batch gated when a call of it needs a person, so the loop stores the run paused, as it does for a room."""
 
     prompt: str
-    spend_under_cap: Callable[[AnyRunRecord], tuple[float | None, float]]
+    reply_caps: Callable[[AnyRunRecord], tuple[float | None, float | None]]
 
     async def plan(self, agent: str, state: LoopState, batch: ToolBatch) -> ToolBatch:
         """Settle each stage that needs nobody, and record what a resume must check of the first one that does.
@@ -302,7 +302,7 @@ class PausingApprovals(_Approvals):
         return batch
 
     def _record(self, state: LoopState, calls: tuple[ApprovalCall, ...]) -> None:
-        max_cost_usd, spent_usd = self.spend_under_cap(state.record)
+        max_cost_usd, max_subagent_cost_usd = self.reply_caps(state.record)
         workdir = current_tool_workdir()
         record = PauseRecord(
             calls=calls,
@@ -311,7 +311,7 @@ class PausingApprovals(_Approvals):
             workdir=None if workdir is None else str(workdir),
             max_model_calls=None if state.model_call_budget is None else state.model_call_budget.limit,
             max_cost_usd=max_cost_usd,
-            spent_usd=spent_usd,
+            max_subagent_cost_usd=max_subagent_cost_usd,
         )
         state.record.metadata = {**(state.record.metadata or {}), PAUSE_RECORD_KEY: asdict(record)}
 
