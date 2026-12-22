@@ -1531,10 +1531,12 @@ depends_on = ["mindroom.session_storage.postgres_backend", "mindroom.session_sto
 [[modules]]
 path = "mindroom.session_storage.redaction"
 depends_on = [
+    "mindroom.run_metadata_keys",
     "mindroom.session_storage.codec",
     "mindroom.session_storage.dialect",
     "mindroom.session_storage.postgres_backend",
     "mindroom.session_storage.schema",
+    "mindroom.usage.turn",
 ]
 
 [[modules]]

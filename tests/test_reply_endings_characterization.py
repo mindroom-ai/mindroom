@@ -3271,6 +3271,86 @@ async def test_a_silent_schedule_whose_approved_run_hits_the_limit_at_a_model_sw
 
 
 @pytest.mark.usefixtures("echo_tool")
+@pytest.mark.parametrize("path", ["agent", "approved", "team"])
+@pytest.mark.parametrize(
+    ("deleted", "kept"),
+    [
+        ("$earlier", []),
+        (_SOURCE, ["Earlier answer."]),
+        ("$later", ["Earlier answer.", "Spent fact.", "Final answer."]),
+    ],
+    ids=["earlier-reply", "switched-reply", "later-reply"],
+)
+async def test_deleting_a_reply_removes_every_run_it_took_and_the_runs_after_it(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
+    deleted: str,
+    kept: list[str],
+) -> None:
+    """A model switch continues a reply in a second run; deleting the reply's message removes both, and nothing before."""
+    earlier, final, later = answer("Earlier answer."), answer("Final answer."), answer("Later answer.")
+    work = [
+        calls(tool_call("echo", "call-echo", text="Spent fact.")),
+        calls(tool_call("thread_model", "call-switch", action="switch", model_name="large", when="after-toolcall")),
+    ]
+    if path == "team":
+        delegate = calls(tool_call("delegate_task_to_members", "call-all", task="One fact"))
+        scripts = {
+            # The leader finishes its run before the turn continues on the new model.
+            "default": [earlier, delegate, answer("Spent consensus.")],
+            "writer-model": work,
+            "checker-model": [answer("Spent fact.")],
+        }
+    else:
+        scripts = {"default": [earlier, *work]}
+    # The switch moves the thread to the new model, which then answers its later messages too.
+    scripts["large"] = [final, later, answer("Next answer.")]
+    tools = [_ECHO_TOOL, "thread_model"]
+    turn = await _turn(tmp_path, monkeypatch, streaming=False, tools=tools, scripts=scripts)
+    turn.bot.config.models["large"] = ModelConfig(provider="openai", id="large-model")
+    turn.bot.config.agents["writer"].tools = tools
+
+    async def respond(source: str) -> str | None:
+        target = _target(thread_id="$thread", reply_to_event_id=source)
+        request = _plain_request(target, source_event_id=source)
+        if path == "approved" and source == _SOURCE:
+            await _respond_auto_approved(turn, request)
+        elif path == "team":
+            assert await _team_reply(turn, request) == Owned()
+        else:
+            assert await turn.runner.generate_response(request) == Owned()
+        reply = await turn.bot.journal_principal().replies.for_sources((source,))
+        assert reply is not None
+        assert reply.state is rl.ReplyState.COMPLETED
+        return reply.event_id
+
+    replies = {source: await respond(source) for source in ("$earlier", _SOURCE, "$later")}
+    redaction = {
+        "type": "m.room.redaction",
+        "sender": _REQUESTER,
+        "event_id": "$redaction",
+        "origin_server_ts": 2,
+        "redacts": replies[deleted],
+        "content": {},
+    }
+    await admit_dispatch_event(
+        turn.bot._journal_dispatcher,
+        nio.MatrixRoom(_ROOM, turn.bot.matrix_id.full_id),
+        nio.Event.parse_event(redaction),
+        EventKind.REDACTION,
+        EventClass.CONTEXT_ONLY,
+    )
+    await respond("$next")
+
+    request = turn.models["large"].requests[-1]
+    history = str([message for message in request.messages if message.role != "system"])
+    facts = ["Earlier answer.", "Spent fact.", "Final answer.", "Later answer."]
+    assert [fact for fact in facts if fact in history] == kept
+    assert ("call-switch" in history or "call-all" in history) is ("Spent fact." in kept)
+
+
+@pytest.mark.usefixtures("echo_tool")
 @pytest.mark.parametrize("ending", ["stop", "replay"])
 @pytest.mark.parametrize("scheduled", [False, True], ids=["message", "schedule"])
 async def test_a_nonstreaming_approval_keeps_its_completed_tool_when_interrupted(
