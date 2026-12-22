@@ -29,7 +29,6 @@ from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import DefaultsConfig, _LargeMessageStrategy
-from mindroom.config.plugin import PluginEntryConfig
 from mindroom.constants import ACTING_REQUESTER_KEY, TURN_RESTRICTIONS_KEY
 from mindroom.delivery_gateway import (
     DeliveryGateway,
@@ -106,6 +105,7 @@ from mindroom.turn_record import TurnRecord
 from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, GitHubPRScope, TurnRestrictions
 from mindroom.turns.interactive_answers import bind_interactive_answers
 from tests.access_schema_support import joined_members_response
+from tests.bot_helpers import _hook_plugin
 from tests.identity_helpers import entity_ids
 from tests.journal_helpers import admit_room_event
 from tests.journal_membership_helpers import admit_room_membership
@@ -404,17 +404,7 @@ async def _observe_after_response(
     async def observe(ctx: AfterResponseContext) -> None:
         results.append(ctx.result)
 
-    registry = HookRegistry.from_plugins(
-        [
-            SimpleNamespace(
-                name="observer",
-                plugin_order=0,
-                entry_config=PluginEntryConfig(path="observer"),
-                discovered_hooks=(observe,),
-                discovered_automations=(),
-            ),
-        ],
-    )
+    registry = HookRegistry.from_plugins([_hook_plugin("observer", [observe])])
     support = MagicMock(spec=HookContextSupport, registry=registry)
     support.base_kwargs.side_effect = lambda name, correlation: HookBindings(registry).context_kwargs(
         name,
@@ -499,7 +489,7 @@ async def test_the_hook_question_revision_round_trips_through_plugin_answers(
     assert current.interactive_prompt is not None
 
     gateway.deps.runtime.config.agents["agent"].access = ResponderAccessConfig(users=[requester])
-    poster = SimpleNamespace(client=client, running=True)
+    poster = SimpleNamespace(client=client, running=True, journal_principal=lambda: alice)
     runtime = SimpleNamespace(
         config=gateway.deps.runtime.config,
         runtime_paths=gateway.deps.runtime_paths,

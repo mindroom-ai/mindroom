@@ -9,16 +9,16 @@ from uuid import NAMESPACE_URL, uuid5
 
 from mindroom.constants import INTERACTIVE_ANSWER_TARGET_KEY, ORIGINAL_SENDER_KEY, ROUTER_AGENT_NAME, SOURCE_KIND_KEY
 from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND
-from mindroom.event_journal.identity import agent_of_principal, journal_principal_id, matrix_user_of_principal
+from mindroom.event_journal.identity import agent_of_principal, matrix_user_of_principal
 from mindroom.requester_identity import (
     equivalent_requester_ids,
     is_human_requester_id,
     resolve_human_requester_alias,
 )
-from mindroom.tool_system.context_scope import current_tool_call, get_tool_runtime_context
+from mindroom.tool_system.context_scope import require_outside_tool_call
 
 if TYPE_CHECKING:
-    import nio
+    from nio import AsyncClient, MatrixRoom
 
     from mindroom.event_journal.interactive_questions import AnswerableQuestion
     from mindroom.runtime_protocols import OrchestratorRuntime
@@ -69,9 +69,7 @@ async def answer_interactive_question(
     Raises ``InteractiveAnswerRefusedError`` when the answer is refused and ``RuntimeError`` when MindRoom cannot
     answer questions now or the call comes from inside a tool call.
     """
-    if get_tool_runtime_context() is not None or current_tool_call() is not None:
-        msg = "answer_interactive_question() cannot be called from a tool call"
-        raise RuntimeError(msg)
+    require_outside_tool_call("answer_interactive_question")
     if type(option) is not int:
         msg = "option must be an int"
         raise TypeError(msg)
@@ -84,7 +82,7 @@ async def answer_interactive_question(
         msg = "Interactive questions cannot be answered until MindRoom has started"
         raise RuntimeError(msg)
     principal_ids = tuple(
-        journal_principal_id(name, bot.client.user_id)
+        bot.journal_principal().principal_id
         for name, bot in runtime.agent_bots.items()
         if name != ROUTER_AGENT_NAME and bot.running and bot.client is not None
     )
@@ -122,23 +120,22 @@ async def answer_interactive_question(
             ),
         ),
     )
-    if not isinstance(outcome, DeliveredMatrixEvent):
-        msg = "The answer could not be sent"
-        raise RuntimeError(msg)  # noqa: TRY004 - a delivery failure, not a caller type error
-    return InteractiveAnswerResult("submitted")
+    if isinstance(outcome, DeliveredMatrixEvent):
+        return InteractiveAnswerResult("submitted")
+    msg = "The answer could not be sent"
+    raise RuntimeError(msg)
 
 
 async def _require_access(
     runtime: OrchestratorRuntime,
     question: AnswerableQuestion,
     requester_id: str,
-) -> tuple[nio.MatrixRoom, nio.AsyncClient]:
+) -> tuple[MatrixRoom, AsyncClient]:
     """Return the room and the client that posts the answer, once the requester may answer there."""
-    import nio  # noqa: PLC0415 - keeps the Matrix client off plugin_api import
-
+    # Keep nio off the plugin API import path.
     from mindroom.authorization import ReplyMembershipPendingError, is_sender_allowed_for_responder  # noqa: PLC0415
     from mindroom.contacts.store import is_contact_room  # noqa: PLC0415
-    from mindroom.matrix.joined_members import read_joined_members  # noqa: PLC0415
+    from mindroom.matrix.joined_members import require_joined_member_ids  # noqa: PLC0415
 
     config, runtime_paths = runtime.config, runtime.runtime_paths
     if not is_human_requester_id(requester_id, config, runtime_paths):
@@ -155,14 +152,8 @@ async def _require_access(
         msg = "No MindRoom account is running in the question's room"
         raise RuntimeError(msg)
     membership_unavailable = "Could not verify room membership for this question"
-    try:
-        members = await read_joined_members(client, question.room_id)
-    except Exception as exc:
-        raise RuntimeError(membership_unavailable) from exc
-    if not isinstance(members, nio.JoinedMembersResponse):
-        raise RuntimeError(membership_unavailable)  # noqa: TRY004 - homeserver lookup failed, not a caller type error
-    requester_ids = equivalent_requester_ids(requester_id, config, runtime_paths)
-    joined_ids = requester_ids.intersection(member.user_id for member in members.members)
+    members = await require_joined_member_ids(client, question.room_id, error_message=membership_unavailable)
+    joined_ids = equivalent_requester_ids(requester_id, config, runtime_paths) & members
     try:
         allowed = bool(joined_ids) and is_sender_allowed_for_responder(
             requester_id,

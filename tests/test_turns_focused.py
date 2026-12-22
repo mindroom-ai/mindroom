@@ -7791,15 +7791,20 @@ async def test_steward_does_not_route_another_bots_numeric_selection(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("sender_entity", [ROUTER_AGENT_NAME, "general"], ids=["owner-relay", "asker-relay"])
 @pytest.mark.parametrize("scenario", ["race", "edit-before-admission", "replay", "typed"])
 async def test_a_plugin_answer_answers_only_its_revision(  # noqa: PLR0915 - exercise each outcome at the same journal and ingress seam
     tmp_path: Path,
     journal_store: EventJournalStore,
     scenario: str,
+    sender_entity: str,
 ) -> None:
     """Only the winning relay starts a turn, and replay resumes its claimed selection instead of chatting."""
     config = _two_agent_config(tmp_path)
-    room = _room_with_members(config, "general", "research", ROUTER_AGENT_NAME)
+    entities = (
+        ("general", "research", ROUTER_AGENT_NAME) if sender_entity == ROUTER_AGENT_NAME else ("general", "research")
+    )
+    room = _room_with_members(config, *entities)
     asker_id = _entity_user_id(config, "general")
     principal_id = journal_principal_id("general", asker_id)
     principal = journal_store.principal(principal_id)
@@ -7824,7 +7829,7 @@ async def test_a_plugin_answer_answers_only_its_revision(  # noqa: PLR0915 - exe
             {
                 "content": content,
                 "event_id": event_id,
-                "sender": _entity_user_id(config, ROUTER_AGENT_NAME),
+                "sender": _entity_user_id(config, sender_entity),
                 "origin_server_ts": ts,
                 "room_id": _ROOM_ID,
                 "type": "m.room.message",

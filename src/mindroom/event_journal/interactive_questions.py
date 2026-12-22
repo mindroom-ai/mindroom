@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, NamedTuple, cast
 
 from mindroom.constants import INTERACTIVE_ANSWER_TARGET_KEY
 from mindroom.interactive_models import (
@@ -37,6 +37,14 @@ __all__ = [
     "snapshot_source_candidate",
     "source_candidate",
 ]
+
+
+class _SourceCandidate(NamedTuple):
+    """The question and revision a source names, if any, and its selection key."""
+
+    question: str | None
+    revision: str | None
+    key: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -289,7 +297,7 @@ def _snapshot_selection(
     )
 
 
-def source_candidate(event: InboundEvent) -> tuple[str | None, str | None, str] | None:
+def source_candidate(event: InboundEvent) -> _SourceCandidate | None:
     """Parse the prompt target and selection key; a text answer targets a question only when it names one."""
     if event.event_class is not EventClass.ACTIONABLE or event.kind not in {EventKind.MESSAGE, EventKind.REACTION}:
         return None
@@ -306,23 +314,23 @@ def source_candidate(event: InboundEvent) -> tuple[str | None, str | None, str] 
     target = storable_matrix_id(relation.get("event_id"))
     key = relation.get("key")
     if relation.get("rel_type") == "m.annotation" and target is not None and isinstance(key, str):
-        return target, None, key
+        return _SourceCandidate(target, None, key)
     return None
 
 
-def _text_source_candidate(content: Mapping[str, object]) -> tuple[str | None, str | None, str] | None:
+def _text_source_candidate(content: Mapping[str, object]) -> _SourceCandidate | None:
     body = content.get("body")
     digit = body.strip() if isinstance(body, str) else ""
     if len(digit) != 1 or not digit.isdigit():
         return None
     if INTERACTIVE_ANSWER_TARGET_KEY not in content:
-        return None, None, digit
+        return _SourceCandidate(None, None, digit)
     answer = content[INTERACTIVE_ANSWER_TARGET_KEY]
     if isinstance(answer, dict):
         question = storable_matrix_id(answer.get("question_event_id"))
         revision = storable_matrix_id(answer.get("revision_event_id"))
         if question is not None and revision is not None:
-            return question, revision, digit
+            return _SourceCandidate(question, revision, digit)
     return None
 
 
@@ -547,16 +555,22 @@ def snapshot_source_candidate(
     transaction: Transaction,
     principal_id: str,
     event: InboundEvent,
-    candidate: tuple[str | None, str | None, str],
+    candidate: _SourceCandidate,
     *,
     text_prompt: Row | None,
 ) -> None:
     """Freeze the visible prompt for an eligible source."""
-    target, revision, key = candidate
-    if target is None:
-        _snapshot_text_candidate(transaction, principal_id, event, key, text_prompt)
+    if candidate.question is None:
+        _snapshot_text_candidate(transaction, principal_id, event, candidate.key, text_prompt)
     else:
-        _snapshot_targeted_candidate(transaction, principal_id, event, target, key, revision)
+        _snapshot_targeted_candidate(
+            transaction,
+            principal_id,
+            event,
+            candidate.question,
+            candidate.key,
+            candidate.revision,
+        )
 
 
 def _source_row(transaction: Transaction, principal_id: str, source_event_id: str) -> Row | None:

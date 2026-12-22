@@ -771,6 +771,7 @@ depends_on = [
 path = "mindroom.interactive_models"
 depends_on = []
 visibility = [
+    "mindroom.hooks.context",
     "mindroom.response_lifecycle",
     "mindroom.event_journal",
     "mindroom.interactive",
@@ -10450,6 +10451,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.hooks.context"
 depends_on = [
+    "mindroom.interactive_models",
     "mindroom.constants",
     "mindroom.hooks.matrix_admin",
     "mindroom.hooks.registry",
@@ -13543,6 +13545,7 @@ expose = [
     "detached_requester_context",
     "get_detached_requester_context",
     "get_tool_runtime_context",
+    "require_outside_tool_call",
     "tool_runtime_context",
     "turn_disallows_tools",
 ]

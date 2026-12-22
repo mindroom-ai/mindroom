@@ -12,6 +12,7 @@ from pathlib import PurePath
 from typing import TYPE_CHECKING, Any, Literal
 
 from mindroom.constants import HOOK_MESSAGE_RECEIVED_DEPTH_KEY, ORIGINAL_SENDER_KEY, ROUTER_AGENT_NAME
+from mindroom.interactive_models import InteractivePrompt  # noqa: TC001 - resolve public hook annotations at runtime
 from mindroom.logging_config import get_logger
 from mindroom.matrix.identity import try_parse_historical_matrix_user_id
 from mindroom.requester_identity import (
@@ -68,7 +69,6 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.history.types import HistoryScope
     from mindroom.hooks.types import HookMessageSender
-    from mindroom.interactive_models import InteractivePrompt
     from mindroom.judgment.observation import JudgmentSummary
     from mindroom.llm.prompt_cache import PromptCacheStatus
     from mindroom.matrix.agent_message_snapshot import AgentMessageSnapshot

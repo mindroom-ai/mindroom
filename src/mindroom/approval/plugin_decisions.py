@@ -10,10 +10,12 @@ from typing import TYPE_CHECKING, Any, Literal
 from mindroom.logging_config import get_logger
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.tool_approval_grants import AUTO_APPROVE_OPTIONS
-from mindroom.tool_system.context_scope import current_tool_call, get_tool_runtime_context
+from mindroom.tool_system.context_scope import require_outside_tool_call
 
 if TYPE_CHECKING:
-    import nio
+    from collections.abc import Mapping
+
+    from nio import AsyncClient, MatrixRoom
 
     from mindroom.approval.manager import ApprovalManager
     from mindroom.event_journal.approval_cards import ApprovalCardView
@@ -75,6 +77,7 @@ async def decide_tool_approval(  # noqa: C901 - validate access, then classify t
     Raises ``ToolApprovalDecisionRefusedError`` when the decision is refused and ``RuntimeError`` when MindRoom cannot
     decide approvals now or the call comes from inside a tool call.
     """
+    require_outside_tool_call("decide_tool_approval")
     _check_request(approve=approve, auto_approve_minutes=auto_approve_minutes, reason=reason)
     from mindroom.approval.inbound import handle_tool_approval_action  # noqa: PLC0415
     from mindroom.approval.manager import get_approval_store  # noqa: PLC0415
@@ -156,11 +159,10 @@ async def _joined_approval_room(
     runtime: OrchestratorRuntime,
     card: ApprovalCardView,
     requester_id: str,
-) -> tuple[nio.MatrixRoom, nio.AsyncClient]:
+) -> tuple[MatrixRoom, AsyncClient]:
     """Verify that the requester's identity is still joined, using the account that posted the card."""
-    import nio  # noqa: PLC0415 - keeps the Matrix client off plugin_api import
-
-    from mindroom.matrix.joined_members import read_joined_members  # noqa: PLC0415
+    # Keep nio off the plugin API import path.
+    from mindroom.matrix.joined_members import require_joined_member_ids  # noqa: PLC0415
     from mindroom.requester_identity import equivalent_requester_ids  # noqa: PLC0415
 
     bot = manager.transport.sender_bot(card.sender_principal_id, card.room_id)
@@ -169,14 +171,9 @@ async def _joined_approval_room(
     if client is None or room is None:
         msg = "The agent that posted this approval is not running in its room"
         raise RuntimeError(msg)
-    try:
-        members = await read_joined_members(client, card.room_id)
-    except Exception as exc:
-        raise RuntimeError(_MEMBERSHIP_UNAVAILABLE) from exc
-    if not isinstance(members, nio.JoinedMembersResponse):
-        raise RuntimeError(_MEMBERSHIP_UNAVAILABLE)  # noqa: TRY004 - homeserver lookup failed, not a caller type error
+    joined_ids = await require_joined_member_ids(client, card.room_id, error_message=_MEMBERSHIP_UNAVAILABLE)
     requester_ids = equivalent_requester_ids(requester_id, runtime.config, runtime.runtime_paths)
-    if requester_ids.isdisjoint(member.user_id for member in members.members):
+    if requester_ids.isdisjoint(joined_ids):
         raise ToolApprovalDecisionRefusedError(_REQUESTER_CANNOT_DECIDE)
     return room, client
 
@@ -189,9 +186,7 @@ async def tool_approval_arguments(approval_id: str, *, acting_user_id: str) -> d
     ``LookupError`` for an unknown or finished approval, and ``RuntimeError`` when MindRoom cannot read the card now
     or the call comes from inside a tool call.
     """
-    if get_tool_runtime_context() is not None or current_tool_call() is not None:
-        msg = "tool_approval_arguments() cannot be called from a tool call"
-        raise RuntimeError(msg)
+    require_outside_tool_call("tool_approval_arguments")
     from mindroom.approval.manager import approval_action_authorized, get_approval_store  # noqa: PLC0415
     from mindroom.authorization import ReplyMembershipPendingError, is_sender_allowed_for_responder  # noqa: PLC0415
     from mindroom.requester_identity import resolve_human_requester_alias  # noqa: PLC0415
@@ -241,10 +236,10 @@ async def tool_approval_arguments(approval_id: str, *, acting_user_id: str) -> d
     if delivery is None or delivery.payload is None:
         msg = "The approval card could not be read"
         raise RuntimeError(msg)
-    return await _card_arguments(client, dict(delivery.payload))
+    return await _card_arguments(client, delivery.payload)
 
 
-async def _card_arguments(client: nio.AsyncClient, content: dict[str, Any]) -> dict[str, Any]:
+async def _card_arguments(client: AsyncClient, content: Mapping[str, Any]) -> dict[str, Any]:
     """The complete arguments a card carries: inline, in its encrypted file, or its untruncated preview."""
     unreadable = "The approval card's full arguments could not be read"
     full = content.get("full_arguments")
@@ -252,33 +247,30 @@ async def _card_arguments(client: nio.AsyncClient, content: dict[str, Any]) -> d
         return full
     file_info = content.get("full_arguments_file")
     if isinstance(file_info, dict) and isinstance(file_info.get("url"), str):
-        loaded = await _encrypted_json(client, file_info)
-        if not isinstance(loaded, dict):
-            raise RuntimeError(unreadable)  # noqa: TRY004 - a damaged card, not a caller type error
-        return loaded
-    arguments = content.get("arguments")
-    if not content.get("arguments_truncated") and isinstance(arguments, dict):
-        return arguments
-    raise RuntimeError(unreadable)
-
-
-async def _encrypted_json(client: nio.AsyncClient, file_info: dict[str, Any]) -> object:
-    """The JSON in one encrypted Matrix file, or None when it cannot be fetched, decrypted, or parsed."""
-    from mindroom.matrix.media import decrypt_media_bytes, download_mxc_bytes  # noqa: PLC0415 - keep plugin_api slim
-
-    try:
-        body = await download_mxc_bytes(client, file_info["url"], max_bytes=_MAX_CARD_ARGUMENTS_BYTES)
-        if body is None:
-            return None
-        plain = decrypt_media_bytes(
-            body,
-            key=file_info["key"]["k"],
-            sha256=file_info["hashes"]["sha256"],
-            iv=file_info["iv"],
+        from mindroom.matrix.media import (  # noqa: PLC0415 - keep plugin_api slim
+            decrypt_media_bytes,
+            download_mxc_bytes,
         )
-        return json.loads(plain)
-    except Exception:
-        return None
+
+        try:
+            body = await download_mxc_bytes(client, file_info["url"], max_bytes=_MAX_CARD_ARGUMENTS_BYTES)
+            if body is not None:
+                plain = decrypt_media_bytes(
+                    body,
+                    key=file_info["key"]["k"],
+                    sha256=file_info["hashes"]["sha256"],
+                    iv=file_info["iv"],
+                )
+                loaded = json.loads(plain)
+                if isinstance(loaded, dict):
+                    return loaded
+        except Exception as exc:
+            raise RuntimeError(unreadable) from exc
+    else:
+        arguments = content.get("arguments")
+        if not content.get("arguments_truncated") and isinstance(arguments, dict):
+            return arguments
+    raise RuntimeError(unreadable)
 
 
 def _card_is_done(card: ApprovalCardView) -> bool:
@@ -286,10 +278,7 @@ def _card_is_done(card: ApprovalCardView) -> bool:
 
 
 def _check_request(*, approve: bool, auto_approve_minutes: int | None, reason: str | None) -> None:
-    """Refuse a call from a tool, and a decision whose options contradict each other."""
-    if get_tool_runtime_context() is not None or current_tool_call() is not None:
-        msg = "decide_tool_approval() cannot be called from a tool call"
-        raise RuntimeError(msg)
+    """Refuse a decision whose options contradict each other."""
     if type(approve) is not bool:
         msg = "approve must be a bool"
         raise TypeError(msg)

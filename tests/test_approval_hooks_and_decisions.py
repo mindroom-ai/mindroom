@@ -397,10 +397,7 @@ async def test_the_requester_reads_an_encrypted_rooms_frozen_card(
     [requested] = heard.requested()
     assert requested.approval.arguments_truncated is truncated
     approval_client.rooms["!room:test"].encrypted = True
-    event = Mock(spec=nio.MegolmEvent, source={"content": {"ciphertext": "encrypted"}})
-    response = nio.RoomGetEventResponse()
-    response.event = event
-    approval_client.room_get_event = AsyncMock(return_value=response)
+    approval_client.room_get_event = AsyncMock()
 
     assert await tool_approval_arguments("card-arguments", acting_user_id=_REQUESTER) == {"command": command}
     approval_client.room_get_event.assert_not_awaited()
@@ -437,6 +434,8 @@ async def test_only_the_authorized_requester_can_read_a_pending_card(
     error = ToolApprovalDecisionRefusedError if refusal in {"someone-else", "left-room", "lost-access"} else LookupError
     with pytest.raises(error):
         await tool_approval_arguments(delivery_id, acting_user_id=who)
+    if refusal == "lost-access":
+        approval_client.joined_members.assert_awaited_once_with("!room:test")
 
 
 @pytest.mark.parametrize("download_status", ["ok", "damaged", "missing", "failed"])
@@ -474,8 +473,10 @@ async def test_the_requester_reads_the_frozen_encrypted_sidecar(
     if download_status == "ok":
         assert await tool_approval_arguments("card-sidecar", acting_user_id=_REQUESTER) == {"command": command}
     else:
-        with pytest.raises(RuntimeError, match="could not be read"):
+        with pytest.raises(RuntimeError, match="could not be read") as error:
             await tool_approval_arguments("card-sidecar", acting_user_id=_REQUESTER)
+        if download_status == "failed":
+            assert error.value.__cause__ is download.side_effect
     download.assert_awaited_once_with(client, "mxc://test/args", max_bytes=2 * 1024 * 1024)
 
 
@@ -602,8 +603,9 @@ async def test_a_failed_live_membership_lookup_refuses_to_decide(
     else:
         approval_client.joined_members.return_value = nio.JoinedMembersError("unavailable", room_id="!room:test")
 
-    with pytest.raises(RuntimeError, match="Could not verify room membership for this approval"):
+    with pytest.raises(RuntimeError, match="Could not verify room membership for this approval") as error:
         await decide_tool_approval("card-first", acting_user_id=_REQUESTER, approve=True)
+    assert isinstance(error.value.__cause__, TimeoutError if raises else nio.RemoteProtocolError)
 
 
 async def test_a_live_joined_alias_counts_as_the_requester(

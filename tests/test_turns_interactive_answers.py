@@ -71,16 +71,16 @@ async def code(
 ) -> AsyncIterator[PrincipalStore]:
     """Bind a runtime whose agent `code` may answer the requester, and return its journal."""
     config = Config.model_validate({"agents": {"code": {"display_name": "Code", "access": {"users": [_REQUESTER]}}}})
+    principal = journal_store.principal(journal_principal_id("code", _ASKER))
     runtime = SimpleNamespace(
         config=bind_runtime_paths(config, test_runtime_paths(tmp_path)),
         runtime_paths=test_runtime_paths(tmp_path),
         agent_reply_memberships=AgentReplyMembershipIndex(),
         event_journal_store=lambda: journal_store,
-        agent_bots={"code": SimpleNamespace(running=True, client=SimpleNamespace(user_id=_ASKER))},
+        agent_bots={"code": SimpleNamespace(running=True, client=room_client, journal_principal=lambda: principal)},
         room_poster=lambda _room_id: SimpleNamespace(client=room_client),
     )
     bind_interactive_answers(cast("OrchestratorRuntime", runtime))
-    principal = journal_store.principal(journal_principal_id("code", _ASKER))
     await admit(principal, "$turn")
     try:
         yield principal
@@ -113,16 +113,26 @@ async def _ask(
     await store.settle(question_event_id)
 
 
+async def _answer(
+    question_event_id: str = "$question",
+    *,
+    revision_event_id: str | None = None,
+    acting_user_id: str = _REQUESTER,
+    option: int = 1,
+) -> InteractiveAnswerResult:
+    return await answer_interactive_question(
+        question_event_id,
+        revision_event_id=question_event_id if revision_event_id is None else revision_event_id,
+        acting_user_id=acting_user_id,
+        option=option,
+    )
+
+
 async def test_an_answer_posts_the_option_number_for_the_person(code: PrincipalStore, sent: AsyncMock) -> None:
     """The answer is the bare digit in the question's thread, relayed for the person and mentioning the asker."""
     await _ask(code, "$question")
 
-    result = await answer_interactive_question(
-        "$question",
-        revision_event_id="$question",
-        acting_user_id=_REQUESTER,
-        option=2,
-    )
+    result = await _answer(option=2)
 
     assert result == InteractiveAnswerResult("submitted")
     sent.assert_awaited_once()
@@ -152,18 +162,8 @@ async def test_unknown_and_answered_questions_post_nothing(code: PrincipalStore,
     await admit(code, "$typed", thread_id=_THREAD, content=text("1"), ts=2_500)
     assert await code.claim_interactive_text(source_event_id="$typed") is not None
 
-    assert await answer_interactive_question(
-        "$unknown",
-        revision_event_id="$unknown",
-        acting_user_id=_REQUESTER,
-        option=1,
-    ) == (InteractiveAnswerResult("not_found"))
-    assert await answer_interactive_question(
-        "$question",
-        revision_event_id="$question",
-        acting_user_id=_REQUESTER,
-        option=1,
-    ) == (InteractiveAnswerResult("already_answered"))
+    assert await _answer("$unknown") == (InteractiveAnswerResult("not_found"))
+    assert await _answer() == (InteractiveAnswerResult("already_answered"))
     sent.assert_not_awaited()
 
 
@@ -173,12 +173,7 @@ async def test_an_option_the_question_lacks_is_refused(code: PrincipalStore, sen
     await _ask(code, "$question")
 
     with pytest.raises(InteractiveAnswerRefusedError, match=f"no option {option}"):
-        await answer_interactive_question(
-            "$question",
-            revision_event_id="$question",
-            acting_user_id=_REQUESTER,
-            option=option,
-        )
+        await _answer(option=option)
     sent.assert_not_awaited()
 
 
@@ -186,12 +181,7 @@ async def test_an_option_must_be_an_int() -> None:
     """A bool or a digit string is not coerced."""
     for option in (True, "1"):
         with pytest.raises(TypeError, match="option must be an int"):
-            await answer_interactive_question(
-                "$question",
-                revision_event_id="$question",
-                acting_user_id=_REQUESTER,
-                option=option,
-            )  # type: ignore[arg-type]
+            await _answer(option=option)  # type: ignore[arg-type]
 
 
 async def test_an_answer_selects_its_own_question_while_older_ones_are_open(
@@ -206,12 +196,7 @@ async def test_an_answer_selects_its_own_question_while_older_ones_are_open(
     await admit(other, "$turn")
     await _ask(other, "$research", agent="research", sender="@mindroom_research:localhost")
 
-    assert await answer_interactive_question(
-        "$newer",
-        revision_event_id="$newer",
-        acting_user_id=_REQUESTER,
-        option=2,
-    ) == (InteractiveAnswerResult("submitted"))
+    assert await _answer("$newer", option=2) == (InteractiveAnswerResult("submitted"))
     content = sent.await_args.args[2]
     assert content[INTERACTIVE_ANSWER_TARGET_KEY] == {"question_event_id": "$newer", "revision_event_id": "$newer"}
 
@@ -228,6 +213,7 @@ async def test_an_answer_selects_its_own_question_while_older_ones_are_open(
     assert typed.question_event_id == "$older"
 
 
+@pytest.mark.usefixtures("enforce_turn_authorization")
 @pytest.mark.parametrize(
     ("acting_user_id", "reason"),
     [("@mallory:test", "cannot answer the question in its room"), (_ASKER, "Only a person")],
@@ -235,20 +221,18 @@ async def test_an_answer_selects_its_own_question_while_older_ones_are_open(
 )
 async def test_someone_who_cannot_answer_in_the_room_is_refused(
     code: PrincipalStore,
+    room_client: SimpleNamespace,
     sent: AsyncMock,
     acting_user_id: str,
     reason: str,
 ) -> None:
     """A person the agent does not answer, or an agent, cannot answer the question."""
     await _ask(code, "$question")
+    room_client.rooms[ROOM].add_member(acting_user_id, None, None)
+    room_client.joined_members.return_value = joined_members_response(ROOM, _REQUESTER, acting_user_id)
 
     with pytest.raises(InteractiveAnswerRefusedError, match=reason):
-        await answer_interactive_question(
-            "$question",
-            revision_event_id="$question",
-            acting_user_id=acting_user_id,
-            option=1,
-        )
+        await _answer(acting_user_id=acting_user_id)
     sent.assert_not_awaited()
 
 
@@ -262,12 +246,7 @@ async def test_a_person_who_left_the_room_is_refused(
     room_client.joined_members.return_value = joined_members_response(ROOM, "@someone:test")
 
     with pytest.raises(InteractiveAnswerRefusedError, match="cannot answer the question in its room"):
-        await answer_interactive_question(
-            "$question",
-            revision_event_id="$question",
-            acting_user_id=_REQUESTER,
-            option=1,
-        )
+        await _answer()
     sent.assert_not_awaited()
 
 
@@ -280,33 +259,18 @@ async def test_a_failed_send_raises(code: PrincipalStore, sent: AsyncMock) -> No
     )
 
     with pytest.raises(RuntimeError, match="could not be sent"):
-        await answer_interactive_question(
-            "$question",
-            revision_event_id="$question",
-            acting_user_id=_REQUESTER,
-            option=1,
-        )
+        await _answer()
 
 
 async def test_answers_need_a_started_runtime_outside_tool_calls() -> None:
     """Before startup and from inside a tool call, nothing is answered."""
     with pytest.raises(RuntimeError, match="until MindRoom has started"):
-        await answer_interactive_question(
-            "$question",
-            revision_event_id="$question",
-            acting_user_id=_REQUESTER,
-            option=1,
-        )
+        await _answer()
     with (
         bind_current_tool_call(Mock(spec=ToolCall)),
         pytest.raises(RuntimeError, match="cannot be called from a tool call"),
     ):
-        await answer_interactive_question(
-            "$question",
-            revision_event_id="$question",
-            acting_user_id=_REQUESTER,
-            option=1,
-        )
+        await _answer()
 
 
 async def test_only_the_current_revision_is_answerable(code: PrincipalStore, sent: AsyncMock) -> None:
@@ -314,20 +278,10 @@ async def test_only_the_current_revision_is_answerable(code: PrincipalStore, sen
     await _ask(code, "$question")
     await _ask(code, "$revision", replaces="$question", ts=2_500)
 
-    stale = await answer_interactive_question(
-        "$question",
-        revision_event_id="$question",
-        acting_user_id=_REQUESTER,
-        option=1,
-    )
+    stale = await _answer()
     assert stale.status == "not_found"
     sent.assert_not_awaited()
-    current = await answer_interactive_question(
-        "$question",
-        revision_event_id="$revision",
-        acting_user_id=_REQUESTER,
-        option=1,
-    )
+    current = await _answer(revision_event_id="$revision")
     assert current.status == "submitted"
     assert sent.await_args.args[2][INTERACTIVE_ANSWER_TARGET_KEY]["revision_event_id"] == "$revision"
 
@@ -347,12 +301,7 @@ async def test_question_of_an_unavailable_asker_is_not_found(
     else:
         await _ask(code, "$question")
         await admit_room_membership(code, ROOM, "leave", source=DepartureSource.LOCAL)
-    result = await answer_interactive_question(
-        "$question",
-        revision_event_id="$question",
-        acting_user_id=_REQUESTER,
-        option=1,
-    )
+    result = await _answer()
     assert result.status == "not_found"
     sent.assert_not_awaited()
 
@@ -371,12 +320,7 @@ async def test_muted_requester_cannot_answer(
     room.encrypted = encrypted
     room.power_levels.events["m.room.encrypted" if encrypted else "m.room.message"] = 50
     with pytest.raises(InteractiveAnswerRefusedError, match="cannot send messages"):
-        await answer_interactive_question(
-            "$question",
-            revision_event_id="$question",
-            acting_user_id=_REQUESTER,
-            option=1,
-        )
+        await _answer()
     sent.assert_not_awaited()
 
 
@@ -397,24 +341,14 @@ async def test_contact_room_refuses_an_answer(code: PrincipalStore, sent: AsyncM
     )
     update_contacts(test_runtime_paths(tmp_path), lambda book: book.contacts.append(contact))
     with pytest.raises(InteractiveAnswerRefusedError, match="contact room"):
-        await answer_interactive_question(
-            "$question",
-            revision_event_id="$question",
-            acting_user_id=_REQUESTER,
-            option=1,
-        )
+        await _answer()
     sent.assert_not_awaited()
 
 
 async def test_room_mode_answer_stays_in_the_room(code: PrincipalStore, sent: AsyncMock) -> None:
     """A question with no thread receives a room message and can select its numbered option."""
     await _ask(code, "$question", thread_id=None)
-    result = await answer_interactive_question(
-        "$question",
-        revision_event_id="$question",
-        acting_user_id=_REQUESTER,
-        option=1,
-    )
+    result = await _answer()
     assert result.status == "submitted"
     content = sent.await_args.args[2]
     assert "m.relates_to" not in content

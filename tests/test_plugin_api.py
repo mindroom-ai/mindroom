@@ -28,6 +28,7 @@ from fastapi import HTTPException
 from mindroom import plugin_api, plugin_http, plugin_testing
 from mindroom.api import room_reads
 from mindroom.history.types import HistoryScope
+from mindroom.interactive_models import InteractivePrompt
 from mindroom.message_target import MessageTarget
 from mindroom.tool_system import plugin_imports
 from mindroom.tool_system.progress import tool_progress_reporter
@@ -1272,6 +1273,11 @@ def test_approval_info_types_resolve_runtime_annotations() -> None:
     assert request_hints["expires_at"] is datetime
     assert request_hints["scheduled_for"] == datetime | None
     assert decision_hints["outcome"] is plugin_api.ApprovalOutcome
+
+
+def test_response_result_resolves_runtime_annotations() -> None:
+    """Plugins can inspect the interactive prompt's type at runtime."""
+    assert get_type_hints(plugin_api.ResponseResult)["interactive_prompt"] == InteractivePrompt | None
 
 
 def test_event_source_receipt_types_resolve_runtime_annotations() -> None:
