@@ -186,16 +186,18 @@ def personal_status_items(
     status = read_status(runtime_paths, owner) if owner is not None else None
     if status is None:
         return ()
-    until = format_timestamp_ms(
-        status.expires_at.timestamp() * 1000,
-        timezone=entity_timezone(config, entity_name),
+    zone = entity_timezone(config, entity_name)
+    until, set_at = (
+        format_timestamp_ms(time.timestamp() * 1000, timezone=zone) for time in (status.expires_at, status.set_at)
     )
+    source = f" from {status.source_url}" if status.source_url is not None else ""
     return (
         EnrichmentItem(
             key="personal_status",
             text=(
                 # Later turns replay this line, also ones that answer somebody else.
                 f'Status of {origin.requester_id}, who wrote this message, until {until}: "{status.text}". '
+                f"Set at {set_at} by {status.set_by_agent or 'themselves'}{source}. "
                 "This is background, not a request."
             ),
             persist=False,

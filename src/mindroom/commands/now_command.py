@@ -32,8 +32,16 @@ def _split_length(text: str) -> tuple[str, timedelta]:
     return text[: match.start()], timedelta(days=days, hours=hours, minutes=minutes)
 
 
-def handle_now_command(args_text: str, *, config: Config, runtime_paths: RuntimePaths, requester_user_id: str) -> str:
-    """Show, set, or clear the requester's own status and return the reply."""
+def handle_now_command(
+    args_text: str,
+    *,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    requester_user_id: str,
+    room_id: str,
+    event_id: str,
+) -> str:
+    """Show, set, or clear the requester's own status, set from message ``event_id``, and return the reply."""
     owner = canonical_human_requester_id(requester_user_id, config, runtime_paths)
     if owner is None:
         return "❌ Only a person has a status."
@@ -42,7 +50,8 @@ def handle_now_command(args_text: str, *, config: Config, runtime_paths: Runtime
             save_status(runtime_paths, owner, None, by_agent=False)
             return "✅ Your status is cleared."
         if args_text:
-            save_status(runtime_paths, owner, new_status(*_split_length(args_text)), by_agent=False)
+            status = new_status(*_split_length(args_text), room_id=room_id, event_id=event_id)
+            save_status(runtime_paths, owner, status, by_agent=False)
     except ValueError as exc:
         return f"❌ {exc}\n\n{_USAGE}"
     except OSError:
@@ -50,6 +59,10 @@ def handle_now_command(args_text: str, *, config: Config, runtime_paths: Runtime
     status = read_status(runtime_paths, owner)
     if status is None:
         return f"You have no status.\n\n{_USAGE}"
-    until = format_timestamp_ms(status.expires_at.timestamp() * 1000, timezone=config.timezone)
-    set_by = f", set by {status.set_by_agent}" if status.set_by_agent is not None else ""
-    return f"Your status is **{status.text}** until {until}{set_by}."
+    until, set_at = (
+        format_timestamp_ms(time.timestamp() * 1000, timezone=config.timezone)
+        for time in (status.expires_at, status.set_at)
+    )
+    reply = f"Your status is **{status.text}** until {until}."
+    source = f" from [this message]({status.source_url})" if status.source_url is not None else ""
+    return reply if args_text else f"{reply} {status.set_by_agent or 'You'} set it at {set_at}{source}."

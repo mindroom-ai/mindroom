@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 from unittest.mock import AsyncMock, MagicMock, Mock
 
 import nio
@@ -191,7 +191,7 @@ async def test_an_agent_reads_the_status_of_the_person_it_answers(tmp_path: Path
     bot = await _streaming_bot(tmp_path)
     bot.config.agents[bot.agent_name].timezone = "Asia/Tokyo"
     paths = runtime_paths_for(bot.config)
-    _set(paths, USER, "Focus mode")
+    save_status(paths, USER, new_status("Focus mode", HOUR, room_id=ROOM, event_id="$said"), by_agent=False)
     status = read_status(paths, USER)
     assert status is not None
 
@@ -199,9 +199,10 @@ async def test_an_agent_reads_the_status_of_the_person_it_answers(tmp_path: Path
     assert await _answer(bot, _message_turn(), model) == Owned()
 
     [item] = [i for i in model.await_args.args[0].transient_enrichment_items if i.key == "personal_status"]
-    end = f"{status.expires_at + timedelta(hours=9):%Y-%m-%d %H:%M} JST"
+    end, start = (f"{t + timedelta(hours=9):%Y-%m-%d %H:%M} JST" for t in (status.expires_at, status.set_at))
     assert item.text == (
-        f'Status of {USER}, who wrote this message, until {end}: "Focus mode". This is background, not a request.'
+        f'Status of {USER}, who wrote this message, until {end}: "Focus mode". '
+        f"Set at {start} by themselves from https://matrix.to/#/{ROOM}/$said. This is background, not a request."
     )
     assert (item.persist, item.minimal_required) == (False, True)
 
@@ -325,6 +326,7 @@ async def test_the_tool_sets_and_clears_for_the_requester(tool_context: ToolRunt
     assert answer["status"] == "ok"
     assert answer["expires_at"] == status.expires_at.isoformat()
     assert status.set_by_agent == entity_ids(tool_context.config, paths)["helper"].full_id
+    assert status.source_url == f"https://matrix.to/#/{tool_context.room_id}/{tool_context.reply_to_event_id}"
     assert timedelta(minutes=119) < status.expires_at - datetime.now(UTC) <= 2 * HOUR
 
     await _call(tool_context, "set", text="Lunch", minutes=30)
@@ -416,22 +418,27 @@ async def test_now_shows_sets_and_clears(paths: RuntimePaths) -> None:
     """`/now` is the person's own hand: it also replaces what an agent set."""
     assert "no status" in await _now(paths, "/now")
     _set(paths, ALICE, "Lunch", agent=BOT)
-    assert f"Lunch** until {_tokyo(paths)}, set by {BOT}" in await _now(paths, "/now")
+    shown = await _now(paths, "/now")
+    assert f"Lunch** until {_tokyo(paths)}. {BOT} set it at {_tokyo(paths, 'set_at')}." in shown
 
     answer = await _now(paths, "!now on my way 45m", sender=ALIAS)
     status = read_status(paths, ALICE)
     assert status is not None
     assert (status.text, status.set_by_agent) == ("on my way", None)
-    assert f"on my way** until {_tokyo(paths)}" in answer
+    assert answer == f"Your status is **on my way** until {_tokyo(paths)}."
+    source = f"https://matrix.to/#/{ROOM}/$command"
+    assert status.source_url == source
+    assert f"You set it at {_tokyo(paths, 'set_at')} from [this message]({source})." in await _now(paths, "/now")
 
     assert "cleared" in await _now(paths, "/now Clear")
     assert read_status(paths, ALICE) is None
 
 
-def _tokyo(paths: RuntimePaths) -> str:
+def _tokyo(paths: RuntimePaths, moment: Literal["expires_at", "set_at"] = "expires_at") -> str:
     status = read_status(paths, ALICE)
     assert status is not None
-    return f"{status.expires_at + timedelta(hours=9):%Y-%m-%d %H:%M} JST"
+    time = status.set_at if moment == "set_at" else status.expires_at
+    return f"{time + timedelta(hours=9):%Y-%m-%d %H:%M} JST"
 
 
 @pytest.mark.asyncio
@@ -529,14 +536,23 @@ def test_the_api_reads_saves_and_clears_the_callers_own(
     assert alice.get(_PATH).json() == {"status": None}
     _set(paths, ALICE, "Lunch", agent=BOT)
     shown = alice.get(_PATH).json()["status"]
-    assert (shown["text"], shown["set_by_agent"]) == ("Lunch", BOT)
+    assert (shown["text"], shown["set_by_agent"], shown["source_url"]) == ("Lunch", BOT, None)
 
     until = _in(HOUR)
     saved = client_for(ALIAS).put(_PATH, json={"text": "Lunch", "expires_at": until})
     assert (saved.status_code, saved.json()) == (
         200,
-        {"status": {"text": "Lunch", "expires_at": until, "set_by_agent": None}},
+        {
+            "status": {
+                "text": "Lunch",
+                "expires_at": until,
+                "set_at": saved.json()["status"]["set_at"],
+                "set_by_agent": None,
+                "source_url": None,
+            },
+        },
     )
+    assert datetime.now(UTC) - datetime.fromisoformat(saved.json()["status"]["set_at"]) < timedelta(minutes=1)
     assert saved.headers["cache-control"] == "no-store"
     assert alice.get(_PATH).json() == saved.json()
     assert bob.get(_PATH).json() == {"status": None}

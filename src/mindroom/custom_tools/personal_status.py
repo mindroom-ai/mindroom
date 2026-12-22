@@ -62,7 +62,13 @@ class PersonalStatusTools(Toolkit):
             if text is not None:
                 length = DEFAULT_LENGTH if minutes is None else timedelta(minutes=minutes)
                 agent_id = entity_identity_registry(config, paths).current_id(context.agent_name).full_id
-                status = new_status(text, length, set_by_agent=agent_id)
+                status = new_status(
+                    text,
+                    length,
+                    set_by_agent=agent_id,
+                    room_id=context.room_id,
+                    event_id=context.reply_to_event_id,
+                )
             saved = save_status(paths, owner, status, by_agent=True)
         except (ValueError, OverflowError) as exc:
             return _payload("error", message=str(exc))

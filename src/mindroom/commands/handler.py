@@ -769,6 +769,8 @@ async def handle_command(  # noqa: C901, PLR0912, PLR0915
             config=context.config,
             runtime_paths=context.runtime_paths,
             requester_user_id=requester_user_id,
+            room_id=room.room_id,
+            event_id=event.event_id,
         )
 
     elif command.type == CommandType.ENCRYPT:
