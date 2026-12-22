@@ -1076,9 +1076,6 @@ class ApprovalContinuationRunner:
                     response_text=result.response_text,
                     identity=identity,
                     tool_trace=list(result.tool_trace) if claimed.show_tool_calls else None,
-                    hidden_tool_trace=(
-                        result.tool_trace if claimed.origin.silent and not claimed.show_tool_calls else ()
-                    ),
                     extra_content=merge_response_extra_content(result.metadata_content, claimed.attachment_ids),
                     progress=progress,
                     empty_reply_text=model_call_limit_notice(recorder, quiet=request.allows_no_report)
