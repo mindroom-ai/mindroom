@@ -146,7 +146,7 @@ def decided_reply(
     decisions: Mapping[str, bool | HeadlessApprovalDecision],
     requester_id: str | None,
 ) -> PausedReply:
-    """Record decisions that name exactly the calls waiting for this requester; a late one counts as a denial."""
+    """Record decisions that name exactly the approvals waiting for this requester; a late one counts as a denial."""
     if paused is None:
         msg = "No tool call of this conversation waits for approval"
         raise RuntimeError(msg)
@@ -156,13 +156,14 @@ def decided_reply(
     if paused.run.status is not RunStatus.paused:
         msg = "This approval was already decided. Its calls may have run, so they never run again; continue with send()"
         raise RuntimeError(msg)
-    waiting = {request.tool_call_id for request in paused.pending_approvals}
-    if waiting != set(decisions):
-        msg = f"Decide exactly the pending calls {sorted(waiting)}, not {sorted(decisions)}"
+    waiting = {request.approval_id: request.tool_call_id for request in paused.pending_approvals}
+    if set(waiting) != set(decisions):
+        msg = f"Decide exactly the pending approvals {list(waiting)} by approval_id, not {list(decisions)}"
         raise ValueError(msg)
     calls = {call.tool_call_id: call for call in paused.record.calls}
     now = time.time_ns()
-    for call_id, decision in decisions.items():
+    for approval_id, decision in decisions.items():
+        call_id = waiting[approval_id]
         late = now >= calls[call_id].expires_at_ns
         answer = TIMEOUT_REASON if late else normalized_decision(decision)
         calls[call_id] = replace(

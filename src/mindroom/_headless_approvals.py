@@ -70,6 +70,8 @@ class HeadlessApprovalRequest:
     requester: str
     approval_type: str
     reason: str | None = None
+    # Names this call in this pause for ``resume()``; None for ``on_approval``, whose return value is the decision.
+    approval_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -366,6 +368,9 @@ def waiting_requests(
                 requester=run.user_id,
                 approval_type=tool.approval_type or EXPLICIT_CONFIRMATION_APPROVAL_TYPE,
                 reason=_BY_POLICY if tool.approval_type == POLICY_CONFIRMATION_APPROVAL_TYPE else _BY_TOOL,
+                # A run that pauses again has made another request, so no later pause repeats this even if a provider
+                # reuses the call ID.
+                approval_id=f"{run.run_id}:{run.model_calls}:{tool.tool_call_id}",
             ),
         )
     return tuple(requests)

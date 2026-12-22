@@ -1354,7 +1354,7 @@ class HeadlessSession:
         on_event: EventHandler | None = None,
         include_reasoning: bool = False,
     ) -> HeadlessResult:
-        """Finish the reply that paused, with one decision per pending call ID, in this process or a later one.
+        """Finish the reply that paused, with one decision per pending ``approval_id``, in this process or a later one.
 
         Only the requester whose message paused may decide. An approved call runs at most once with its stored
         arguments, and the reply keeps its original cost and model-call limits. The result covers the whole reply.

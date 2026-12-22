@@ -236,16 +236,16 @@ async def ask(config):
 async def decide(config, session_id, approved: bool):
     async with HeadlessSession(config, session_id=session_id, **OPTIONS) as session:
         pending = await session.pending_approvals()
-        return await session.resume({request.tool_call_id: approved for request in pending})
+        return await session.resume({request.approval_id: approved for request in pending})
 ```
 
 When a call needs a person, `send()` returns `stop_reason="pending_approval"` with the text so far and one `HeadlessApprovalRequest` per waiting call.
 `await session.pending_approvals()` reads the same requests from storage.
-`await session.resume(decisions, *, on_event=None, include_reasoning=False)` takes `True`, `False`, or a `HeadlessApprovalDecision` for every pending `tool_call_id`, and its result covers the whole reply.
+`await session.resume(decisions, *, on_event=None, include_reasoning=False)` takes `True`, `False`, or a `HeadlessApprovalDecision` for every pending `approval_id`, and its result covers the whole reply.
 The resumed reply can pause again.
 
 - Only the requester whose message paused can decide; `resume()` from anyone else raises `PermissionError`.
-- Missing or unknown call IDs raise `ValueError`, and nothing runs.
+- Missing or unknown approval IDs raise `ValueError`, and nothing runs; an `approval_id` from an earlier pause of the reply is unknown too, so sending a decision twice never approves a later call.
 - While a call waits, `send()` raises `RuntimeError` for everyone and names the call.
 - A call expires after the `timeout_days` of its [approval rule](https://docs.mindroom.chat/tool-approval/) and then counts as denied, so a late approval does not run it and anyone can send the next message.
 - An approved call runs at most once, only with the stored arguments, from the same toolkit and in the same `workdir`; if any of them changed, `resume()` raises `RuntimeError` and the call stays pending.

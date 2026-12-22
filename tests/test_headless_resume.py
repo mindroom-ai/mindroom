@@ -105,6 +105,11 @@ def _read(shelf: str = "private", call_id: str = "read") -> dict[str, Any]:
     return tool_call("library_read", call_id, shelf=shelf)
 
 
+async def _approve(session: HeadlessSession, **options: Any) -> HeadlessResult:  # noqa: ANN401
+    """Approve every call that waits now."""
+    return await session.resume({request.approval_id: True for request in await session.pending_approvals()}, **options)
+
+
 def _store(storage: Path) -> ConversationStore:
     [path] = storage.rglob("coder.db")
     return create_state_storage("coder", path.parents[1], HistoryScope(kind="agent", scope_id="coder"))
@@ -148,6 +153,7 @@ async def test_a_paused_reply_waits_in_storage(tmp_path: Path, monkeypatch: pyte
         requester=ALICE,
         approval_type="mindroom_policy",
         reason="Tool approval policy requires confirmation.",
+        approval_id=request.approval_id,
     )
 
     for options in ({}, {"requester_id": BOB}, {"pause_for_approval": False}):
@@ -230,7 +236,7 @@ async def test_only_the_stage_that_stopped_waits(
         paused = await session.send("Look around")
         waiting = [request.tool_call_id for request in paused.pending_approvals]
         assert waiting == ["first" if gated_first == "private" else "second"]
-        assert (await session.resume(dict.fromkeys(waiting, True))).text == "Done"
+        assert (await _approve(session)).text == "Done"
     assert library.effects == (["private"] if gated_first == "private" else ["public", "private-diary"])
 
 
@@ -248,10 +254,10 @@ async def test_an_approved_write_stays_in_its_directory(tmp_path: Path, monkeypa
     for workdir, named in ((elsewhere, str(elsewhere)), (None, "workspace")):
         async with library.session(session_id, workdir=workdir) as session:
             with pytest.raises(RuntimeError, match=f"{here}.*{named}"):
-                await session.resume({"write": True})
+                await _approve(session)
     assert not list(elsewhere.iterdir())
     async with library.session(session_id, workdir=here) as session:
-        assert (await session.resume({"write": True})).text == "Written"
+        assert (await _approve(session)).text == "Written"
     assert (here / "settings.json").read_text() == "new"
 
 
@@ -269,7 +275,7 @@ async def test_an_agents_own_mcp_server_can_be_approved(tmp_path: Path, monkeypa
     library.config["agents"]["coder"]["tools"] = ["mcp_echo"]
     library.config["tool_approval"]["rules"] = [{"match": "echo_echo", "action": "require_approval"}]
     async with library.session(await library.pause()) as session:
-        assert (await session.resume({"echo": True})).text == "Echoed"
+        assert (await _approve(session)).text == "Echoed"
     assert "HELLO" in _sent(library.model.requests[-1], "tool")
 
 
@@ -281,7 +287,7 @@ async def test_a_foreground_workflow_read_can_be_approved(tmp_path: Path, monkey
     library.config["agents"]["coder"]["tools"] = ["workflow"]
     library.config["tool_approval"]["rules"] = [{"match": "workflow_read", "action": "require_approval"}]
     async with library.session(await library.pause()) as session:
-        assert (await session.resume({"list": True})).text == "None"
+        assert (await _approve(session)).text == "None"
 
 
 @pytest.mark.asyncio
@@ -294,12 +300,12 @@ async def test_an_approved_call_runs_once_and_the_reply_finishes(
     session_id = await library.pause()
     events: list[str] = []
     async with library.session(session_id) as session:
-        result = await session.resume({"read": True}, on_event=lambda event: events.append(type(event).__name__))
+        result = await _approve(session, on_event=lambda event: events.append(type(event).__name__))
         assert (result.text, result.stop_reason, result.completed) == ("Let me look.\n\nTwo books.", "completed", True)
         assert (result.model_calls, result.tool_calls, result.pending_approvals) == (2, 1, ())
         assert await session.pending_approvals() == ()
         with pytest.raises(RuntimeError, match="No tool call"):
-            await session.resume({"read": True})
+            await _approve(session)
     assert events[:3] == ["HeadlessToolStarted", "HeadlessToolCompleted", "HeadlessTextDelta"]
     async with library.session(session_id, requester_id=BOB) as colleague:
         assert (await colleague.send("What did you find?")).text == "Hi"
@@ -316,7 +322,8 @@ async def test_a_denied_call_never_runs_and_the_model_reads_why(
     batch = calls(_read("public", "a"), _read("private", "b"))
     library = Library(tmp_path, monkeypatch, batch, answer("Understood"))
     async with library.session(await library.pause()) as session:
-        result = await session.resume({"b": HeadlessApprovalDecision(False, "That shelf is closed.")})
+        [request] = await session.pending_approvals()
+        result = await session.resume({request.approval_id: HeadlessApprovalDecision(False, "That shelf is closed.")})
     assert (result.text, library.effects) == ("Understood", ["public"])
     assert "That shelf is closed." in _sent(library.model.requests[-1], "tool")
 
@@ -328,16 +335,17 @@ async def test_a_refused_resume_changes_nothing(tmp_path: Path, monkeypatch: pyt
     session_id = await library.pause()
     async with library.session(session_id, requester_id=BOB) as colleague:
         with pytest.raises(PermissionError, match="Only @alice:localhost"):
-            await colleague.resume({"read": True})
+            await _approve(colleague)
     async with library.session(session_id, pause_for_approval=False) as unable:
         with pytest.raises(RuntimeError, match="pause_for_approval"):
-            await unable.resume({"read": True})
+            await _approve(unable)
     async with library.session(session_id) as session:
-        for decisions in ({}, {"other": True}, {"read": True, "other": True}):
+        [request] = await session.pending_approvals()
+        for decisions in ({}, {"read": True}, {request.approval_id: True, "other": True}):
             with pytest.raises(ValueError, match="read"):
                 await session.resume(decisions)
         assert (len(library.model.requests), library.effects) == (1, [])
-        assert (await session.resume({"read": True})).text == "Done"
+        assert (await _approve(session)).text == "Done"
 
 
 @pytest.mark.asyncio
@@ -369,7 +377,7 @@ async def test_a_changed_call_is_refused_before_it_is_claimed(
         assert store.save_run(session, run, record_usage=False) == "written"
     async with library.session(session_id, **options) as reopened:
         with pytest.raises(RuntimeError, match="Saved approval"):
-            await reopened.resume({"read": True})
+            await _approve(reopened)
     async with library.session(session_id) as again:
         assert await again.pending_approvals()
     assert (len(library.model.requests), library.effects) == (1, [])
@@ -382,14 +390,33 @@ async def test_a_resumed_reply_can_pause_again(tmp_path: Path, monkeypatch: pyte
     library = Library(tmp_path, monkeypatch, calls(_read(), content="First."), second, answer("Done"))
     session_id = await library.pause()
     async with library.session(session_id) as session:
-        paused = await session.resume({"read": True})
+        paused = await _approve(session)
         assert (paused.stop_reason, paused.text) == ("pending_approval", "First.\n\nOne more.")
         assert [request.tool_call_id for request in await session.pending_approvals()] == ["again"]
-        with pytest.raises(ValueError, match="again"):
-            await session.resume({"read": True})
     async with library.session(session_id) as session:
-        result = await session.resume({"again": True})
+        result = await _approve(session)
     assert (result.text, result.model_calls) == ("First.\n\nOne more.\n\nDone", 3)
+    assert library.effects == ["private", "private-diary"]
+
+
+@pytest.mark.asyncio
+async def test_a_decision_covers_only_the_pause_it_was_read_from(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Sending a decision again does not approve a later call, even when the provider reused the call ID."""
+    library = Library(tmp_path, monkeypatch, calls(_read()), calls(_read("private-diary")), answer("Done"))
+    async with library.session() as session:
+        first = await session.send("Read the private shelf")
+        decisions = {request.approval_id: True for request in first.pending_approvals}
+        second = await session.resume(decisions)
+        assert [request.tool_call_id for request in (*first.pending_approvals, *second.pending_approvals)] == [
+            "read",
+        ] * 2
+        with pytest.raises(ValueError, match="pending approvals"):
+            await session.resume(decisions)
+        assert library.effects == ["private"]
+        assert (await _approve(session)).text == "Done"
     assert library.effects == ["private", "private-diary"]
 
 
@@ -406,12 +433,12 @@ async def test_a_provider_failure_after_the_call_fails_the_reply(
 
     library = Library(tmp_path, monkeypatch, calls(_read()), [Await(fail)], answer("Back"))
     async with library.session(await library.pause()) as session:
-        failed = await session.resume({"read": True})
+        failed = await _approve(session)
         assert (failed.failed, failed.completed, failed.stop_reason) == (True, False, "error")
         assert failed.error is not None
         assert failed.error.type == "provider_unavailable"
         with pytest.raises(RuntimeError, match="No tool call"):
-            await session.resume({"read": True})
+            await _approve(session)
         assert (await session.send("Try again")).text == "Back"
     assert library.effects == ["private"]
     assert "books on private" in _sent(library.model.requests[-1], "tool")
@@ -429,7 +456,7 @@ async def test_an_observer_error_stops_a_resume_and_propagates(tmp_path: Path, m
     library = Library(tmp_path, monkeypatch, calls(_read()), answer("Back"))
     async with library.session(await library.pause()) as session:
         with pytest.raises(LookupError, match="observer failed"):
-            await session.resume({"read": True}, on_event=observe)
+            await _approve(session, on_event=observe)
         assert (await session.send("Try again")).text == "Back"
     assert library.effects == ["private"]
     assert "books on private" in _sent(library.model.requests[-1], "tool")
@@ -443,7 +470,7 @@ async def test_an_expired_call_is_denied(tmp_path: Path, monkeypatch: pytest.Mon
     library.config["tool_approval"]["timeout_days"] = 1e-9
     session_id = await library.pause()
     async with library.session(session_id, requester_id=ALICE if late == "resume" else BOB) as session:
-        result = await (session.resume({"read": True}) if late == "resume" else session.send("Anyone here?"))
+        result = await (_approve(session) if late == "resume" else session.send("Anyone here?"))
         assert await session.pending_approvals() == ()
         assert (result.text, library.effects) == ("Too late", [])
         await session.send("Second")
@@ -515,7 +542,7 @@ async def test_reopening_does_not_raise_a_dollar_cap(tmp_path: Path, monkeypatch
         await session.send("Hello")
         assert _spent(await session.send("Count, then read")) == 0.6
     async with library.session(session.session_id, max_cost_usd=5) as reopened:
-        result = await reopened.resume({"read": True})
+        result = await _approve(reopened)
         assert (result.stop_reason, result.model_calls) == ("max_cost_usd", 3)
         # The first session had spent $0.10 of its $1 before this reply, and only that session counts it.
         assert _spent(result) == 0.9
@@ -530,7 +557,7 @@ async def test_resuming_in_the_open_session_counts_spend_once(tmp_path: Path, mo
     async with library.session(max_cost_usd=5) as session:
         await session.send("Hello")
         assert _spent(await session.send("Count, then read", max_cost_usd=0.9)) == 0.5
-        result = await session.resume({"read": True})
+        result = await _approve(session)
         assert (result.stop_reason, result.model_calls, _spent(result)) == ("max_cost_usd", 3, 0.9)
         assert _spent(await session.send("Anything else?")) == 1.0
 
@@ -543,7 +570,7 @@ async def test_an_open_sessions_tighter_cap_is_charged_once(tmp_path: Path, monk
     async with library.session(max_cost_usd=1) as session:
         await session.send("Hello")
         await session.send("Read it", max_cost_usd=0.9)
-        result = await session.resume({"read": True})
+        result = await _approve(session)
         assert (result.stop_reason, result.text) == ("completed", "Done")
         library.model.turns.append(answer("More"))
         assert _spent(await session.send("Anything else?")) == 0.6
@@ -557,7 +584,7 @@ async def test_a_cap_on_reopening_counts_an_uncapped_reply(tmp_path: Path, monke
         await session.send("Hello")
         await session.send("Count, then read")
     async with library.session(session.session_id, max_cost_usd=0.4) as reopened:
-        result = await reopened.resume({"read": True})
+        result = await _approve(reopened)
     assert (result.stop_reason, result.model_calls, _spent(result)) == ("max_cost_usd", 1, 0.5)
     assert library.effects == ["private"]
 
@@ -574,7 +601,7 @@ async def test_reopening_does_not_refill_the_subagents_share(tmp_path: Path, mon
     again = tool_call("run_subagent", "more", task="Count again", agent_name="helper", title="Again")
     library.model.turns[:] = [calls(again), answer("Enough")]
     async with library.session(session_id) as reopened:
-        assert (await reopened.resume({"read": True})).text == "Enough"
+        assert (await _approve(reopened)).text == "Enough"
     assert "budget_stopped" in _sent(library.model.requests[-1], "tool")
 
 
@@ -586,10 +613,10 @@ async def test_a_refused_resume_charges_nothing(tmp_path: Path, monkeypatch: pyt
     budget = RunCostBudget(1)
     async with library.session(session_id, cost_budget=budget, toolkits=[]) as without_tool:
         with pytest.raises(RuntimeError, match="Saved approval"):
-            await without_tool.resume({"read": True})
+            await _approve(without_tool)
     assert budget.total_spend_usd == 0
     async with library.session(session_id, cost_budget=budget) as session:
-        assert (await session.resume({"read": True})).text == "Done"
+        assert (await _approve(session)).text == "Done"
     assert round(budget.total_spend_usd, 6) == 0.6
 
 
@@ -600,7 +627,7 @@ async def test_a_resumed_reply_keeps_its_model_call_limit(tmp_path: Path, monkey
     library = Library(tmp_path, monkeypatch, calls(_read()), ping, answer("Never sent"))
     session_id = await library.pause(max_model_calls=2)
     async with library.session(session_id, max_model_calls=50) as session:
-        result = await session.resume({"read": True})
+        result = await _approve(session)
     assert (result.stop_reason, result.model_calls) == ("max_model_calls", 2)
     assert library.effects == ["private", "ping"]
 
@@ -612,7 +639,7 @@ async def test_a_resumed_goal_is_still_a_goal(tmp_path: Path, monkeypatch: pytes
     library = Library(tmp_path, monkeypatch, calls(_read()), answer("Halfway"), done, answer("All read"))
     session_id = await library.pause(goal=True)
     async with library.session(session_id) as session:
-        assert (await session.resume({"read": True})).text == "Halfway\n\nAll read"
+        assert (await _approve(session)).text == "Halfway\n\nAll read"
 
 
 async def _pausing_process(storage: Path, _session_id: str, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -624,7 +651,7 @@ async def _crashing_process(storage: Path, session_id: str, monkeypatch: pytest.
     library = Library(storage, monkeypatch)
     library.crash = True
     async with library.session(session_id) as session:
-        await session.resume({"read": True})
+        await _approve(session)
 
 
 async def _racing_process(storage: Path, session_id: str, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -643,7 +670,7 @@ async def _racing_process(storage: Path, session_id: str, monkeypatch: pytest.Mo
     library = Library(storage, monkeypatch, *ping)
     async with library.session(session_id) as session:
         try:
-            result = await session.resume({"read": True})
+            result = await _approve(session)
         except RuntimeError as refused:
             print(json.dumps(["refused", str(refused)]))
         else:
@@ -681,7 +708,7 @@ def test_two_processes_that_accept_together_run_the_call_once(tmp_path: Path) ->
 async def _pausing_again_process(storage: Path, session_id: str, monkeypatch: pytest.MonkeyPatch) -> None:
     library = Library(storage, monkeypatch, calls(_read("private-diary", os.environ["SECOND_CALL_ID"])))
     async with library.session(session_id) as session:
-        assert (await session.resume({"read": True})).stop_reason == "pending_approval"
+        assert (await _approve(session)).stop_reason == "pending_approval"
 
 
 @pytest.mark.asyncio
@@ -707,7 +734,7 @@ async def test_an_acceptor_overtaken_by_a_second_pause_runs_nothing(
         with monkeypatch.context() as patched:
             patched.setattr(ConversationStore, "claim_paused_run", overtaken)
             with pytest.raises(RuntimeError, match="another process"):
-                await session.resume({"read": True})
+                await _approve(session)
         [waiting] = await session.pending_approvals()
     assert (waiting.tool_call_id, waiting.arguments) == (second_id, {"shelf": "private-diary"})
     assert (len(library.model.requests), library.effects) == (1, ["private"])
@@ -725,7 +752,7 @@ def test_a_call_whose_process_died_never_runs_again(tmp_path: Path, monkeypatch:
         async with library.session(session_id) as session:
             assert await session.pending_approvals() == ()
             with pytest.raises(RuntimeError, match="may have run"):
-                await session.resume({"read": True})
+                await _approve(session)
         async with library.session(session_id, requester_id=BOB) as colleague:
             for prompt in ("What happened?", "Second", "Third"):
                 await colleague.send(prompt)
