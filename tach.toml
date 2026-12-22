@@ -679,6 +679,7 @@ visibility = [
     "mindroom.orchestration.workflow_runtime",
     "mindroom.approval.placement",
     "mindroom.approval.resume",
+    "mindroom.turns.interactive_answers",
     "mindroom.commands.goal_commands",
     "mindroom.orchestrator",
     "mindroom.agent_cli.delegation",
@@ -768,6 +769,9 @@ depends_on = [
 path = "mindroom.interactive_models"
 depends_on = []
 visibility = [
+    "mindroom.plugin_api",
+    "mindroom.hooks.context",
+    "mindroom.response_lifecycle",
     "mindroom.event_journal",
     "mindroom.interactive",
 ]
@@ -2080,12 +2084,35 @@ visibility = [
 [[modules]]
 path = "mindroom.approval.plugin_decisions"
 depends_on = [
+    "mindroom.authorization",
+    "mindroom.reply_lifecycle",
     "mindroom.approval.inbound",
     "mindroom.approval.manager",
     "mindroom.logging_config",
     "mindroom.matrix.joined_members",
+    "mindroom.matrix.media",
     "mindroom.requester_identity",
     "mindroom.tool_approval_grants",
+    "mindroom.tool_system.context_scope",
+]
+visibility = [
+    "mindroom.orchestrator",
+    "mindroom.plugin_api",
+]
+
+[[modules]]
+path = "mindroom.turns.interactive_answers"
+depends_on = [
+    "mindroom.authorization",
+    "mindroom.contacts.store",
+    "mindroom.constants",
+    "mindroom.dispatch_source",
+    "mindroom.event_journal",
+    "mindroom.matrix.client_delivery",
+    "mindroom.matrix.joined_members",
+    "mindroom.matrix.message_builder",
+    "mindroom.matrix.provenance",
+    "mindroom.requester_identity",
     "mindroom.tool_system.context_scope",
 ]
 visibility = [
@@ -6752,6 +6779,7 @@ depends_on = [
     "mindroom.config.runtime",
     "mindroom.approval.hook_events",
     "mindroom.approval.plugin_decisions",
+    "mindroom.turns.interactive_answers",
     "mindroom.api.config_lifecycle",
     "mindroom.hooks.context",
     "mindroom.hooks.execution",
@@ -7040,6 +7068,7 @@ visibility = [
 [[modules]]
 path = "mindroom.response_lifecycle"
 depends_on = [
+    "mindroom.interactive_models",
     "mindroom.bot_runtime_view",
     "mindroom.response_admission",
     "mindroom.cancellation",
@@ -8108,6 +8137,7 @@ depends_on = [
     "mindroom.timing",
 ]
 visibility = [
+    "mindroom.turns.interactive_answers",
     "mindroom.custom_tools.poll_write",
     "mindroom.orchestrator",
     "mindroom.reactive_triggers.notices",
@@ -10415,6 +10445,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.hooks.context"
 depends_on = [
+    "mindroom.interactive_models",
     "mindroom.constants",
     "mindroom.hooks.matrix_admin",
     "mindroom.hooks.registry",
@@ -10607,6 +10638,7 @@ depends_on = [
 path = "mindroom.tool_system.context_scope"
 depends_on = []
 visibility = [
+    "mindroom.turns.interactive_answers",
     "mindroom.memory.functions",
     "mindroom.execution_preparation",
     "mindroom.owner_run_options",
@@ -10803,6 +10835,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.plugin_api"
 depends_on = [
+    "mindroom.interactive_models",
     "mindroom.command_registry",
     "mindroom.agent_loop.helper",
     "mindroom.config.main",
@@ -10844,6 +10877,7 @@ depends_on = [
     "mindroom.redaction",
     "mindroom.requester_identity",
     "mindroom.approval.plugin_decisions",
+    "mindroom.turns.interactive_answers",
     "mindroom.oauth.discovery",
     "mindroom.automations.registry",
     "mindroom.automations.steps",
@@ -12182,6 +12216,7 @@ visibility = ["mindroom.bot"]
 [[modules]]
 path = "mindroom.turns.ingress"
 depends_on = [
+    "mindroom.constants",
     "mindroom.config.judgment_resolution",
     "mindroom.matrix_content_keys",
     "mindroom.approval.card_actions",
@@ -13516,6 +13551,7 @@ expose = [
     "detached_requester_context",
     "get_detached_requester_context",
     "get_tool_runtime_context",
+    "require_outside_tool_call",
     "tool_runtime_context",
     "turn_disallows_tools",
 ]

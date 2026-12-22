@@ -68,6 +68,8 @@ class DeliveredMatrixEvent:
 
     event_id: str
     content_sent: dict[str, Any]
+    # The acknowledgement of a journal-owned delivery, whose event_id can name the logical message.
+    revision_event_id: str | None = None
 
 
 class MatrixDeliveryFailureKind(enum.Enum):

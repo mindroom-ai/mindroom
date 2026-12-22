@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, NamedTuple, cast
 
+from mindroom.constants import INTERACTIVE_ANSWER_TARGET_KEY
 from mindroom.interactive_models import (
     InteractivePrompt,
     InteractiveSelection,
@@ -14,7 +15,7 @@ from mindroom.interactive_models import (
 from mindroom.matrix_identifiers import storable_matrix_id
 
 from .identity import decode_thread_id, encode_thread_id, journal_principal_id
-from .membership_state import claim_membership_epoch
+from .membership_state import claim_membership_epoch, current_active_membership_epoch
 from .models import EventClass, EventKind, SemanticConsumer
 from .schema import PENDING_STATE
 
@@ -25,6 +26,8 @@ if TYPE_CHECKING:
     from .models import InboundEvent
 
 __all__ = [
+    "AnswerableQuestion",
+    "answerable_question",
     "claim_reaction",
     "claim_text",
     "has_open_text_prompt",
@@ -34,6 +37,14 @@ __all__ = [
     "snapshot_source_candidate",
     "source_candidate",
 ]
+
+
+class _SourceCandidate(NamedTuple):
+    """The question and revision a source names, if any, and its selection key."""
+
+    question: str | None
+    revision: str | None
+    key: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -286,8 +297,8 @@ def _snapshot_selection(
     )
 
 
-def source_candidate(event: InboundEvent) -> tuple[str | None, str] | None:
-    """Parse the prompt target and selection key; a text answer has no specific target."""
+def source_candidate(event: InboundEvent) -> _SourceCandidate | None:
+    """Parse the prompt target and selection key; a text answer targets a question only when it names one."""
     if event.event_class is not EventClass.ACTIONABLE or event.kind not in {EventKind.MESSAGE, EventKind.REACTION}:
         return None
     content = event.source.get("content")
@@ -295,9 +306,7 @@ def source_candidate(event: InboundEvent) -> tuple[str | None, str] | None:
         return None
     content = cast("dict[str, object]", content)
     if event.kind is EventKind.MESSAGE:
-        body = content.get("body")
-        digit = body.strip() if isinstance(body, str) else ""
-        return (None, digit) if len(digit) == 1 and digit.isdigit() else None
+        return _text_source_candidate(content)
     relation = content.get("m.relates_to")
     if not isinstance(relation, dict):
         return None
@@ -305,18 +314,35 @@ def source_candidate(event: InboundEvent) -> tuple[str | None, str] | None:
     target = storable_matrix_id(relation.get("event_id"))
     key = relation.get("key")
     if relation.get("rel_type") == "m.annotation" and target is not None and isinstance(key, str):
-        return target, key
+        return _SourceCandidate(target, None, key)
     return None
 
 
-def _snapshot_reaction_candidate(
+def _text_source_candidate(content: Mapping[str, object]) -> _SourceCandidate | None:
+    body = content.get("body")
+    digit = body.strip() if isinstance(body, str) else ""
+    if len(digit) != 1 or not digit.isdigit():
+        return None
+    if INTERACTIVE_ANSWER_TARGET_KEY not in content:
+        return _SourceCandidate(None, None, digit)
+    answer = content[INTERACTIVE_ANSWER_TARGET_KEY]
+    if isinstance(answer, dict):
+        question = storable_matrix_id(answer.get("question_event_id"))
+        revision = storable_matrix_id(answer.get("revision_event_id"))
+        if question is not None and revision is not None:
+            return _SourceCandidate(question, revision, digit)
+    return None
+
+
+def _snapshot_targeted_candidate(
     transaction: Transaction,
     principal_id: str,
     event: InboundEvent,
     question_event_id: str,
     selection_key: str,
+    revision_event_id: str | None,
 ) -> None:
-    """Snapshot one reaction's visible prompt, if any."""
+    """Snapshot a reaction's visible prompt, or a relay's exact visible revision."""
     source = transaction.fetchone(
         """
         SELECT membership_epoch
@@ -337,6 +363,7 @@ def _snapshot_reaction_candidate(
     if (
         question_row is None
         or question_row["room_id"] != event.room_id
+        or (revision_event_id is not None and question_row["revision_event_id"] != revision_event_id)
         or int(question_row["membership_epoch"]) != membership_epoch
     ):
         return
@@ -436,6 +463,65 @@ def oldest_open_text_prompt(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class AnswerableQuestion:
+    """One question's visible revision, as a typed option number would meet it."""
+
+    principal_id: str
+    room_id: str
+    thread_id: str | None
+    # The label of each option a single typed digit selects, by that digit.
+    numbered_labels: dict[str, str]
+    answered: bool
+
+
+def answerable_question(
+    transaction: Transaction,
+    *,
+    question_event_id: str,
+    revision_event_id: str,
+    principal_ids: tuple[str, ...],
+) -> AnswerableQuestion | None:
+    """Load one question's visible revision in its owner's current membership, or None."""
+    if not principal_ids:
+        return None
+    placeholders = ", ".join("?" for _ in principal_ids)
+    row = transaction.fetchone(
+        f"""
+        SELECT iq.principal_id, iq.room_id, iq.question_json, iq.consumed_by_source_event_id,
+               vm.thread_id, vm.membership_epoch
+        FROM interactive_questions AS iq
+        JOIN visible_messages AS vm
+          ON vm.principal_id = iq.principal_id
+         AND vm.room_id = iq.room_id
+         AND vm.logical_event_id = iq.question_event_id
+         AND vm.revision_event_id = iq.revision_event_id
+        WHERE iq.principal_id IN ({placeholders}) AND iq.question_event_id = ? AND iq.revision_event_id = ?
+        LIMIT 1
+        """,  # noqa: S608 - only the placeholder count varies; IDs are bound
+        (*principal_ids, question_event_id, revision_event_id),
+    )
+    if row is None:
+        return None
+    principal_id, room_id = str(row["principal_id"]), str(row["room_id"])
+    membership_epoch = current_active_membership_epoch(transaction, principal_id, room_id)
+    if int(row["membership_epoch"]) != membership_epoch:
+        return None
+    thread_id = decode_thread_id(str(row["thread_id"]))
+    payload = cast("dict[str, object]", json.loads(str(row["question_json"])))
+    options = cast("dict[str, object]", payload["options"])
+    labels = cast("dict[str, object]", payload["option_labels"])
+    return AnswerableQuestion(
+        principal_id=principal_id,
+        room_id=room_id,
+        thread_id=thread_id,
+        numbered_labels={
+            key: str(labels.get(key, value)) for key, value in options.items() if len(key) == 1 and key.isdigit()
+        },
+        answered=row["consumed_by_source_event_id"] is not None,
+    )
+
+
 def _snapshot_text_candidate(
     transaction: Transaction,
     principal_id: str,
@@ -469,16 +555,22 @@ def snapshot_source_candidate(
     transaction: Transaction,
     principal_id: str,
     event: InboundEvent,
-    candidate: tuple[str | None, str],
+    candidate: _SourceCandidate,
     *,
     text_prompt: Row | None,
 ) -> None:
     """Freeze the visible prompt for an eligible source."""
-    target, key = candidate
-    if target is None:
-        _snapshot_text_candidate(transaction, principal_id, event, key, text_prompt)
+    if candidate.question is None:
+        _snapshot_text_candidate(transaction, principal_id, event, candidate.key, text_prompt)
     else:
-        _snapshot_reaction_candidate(transaction, principal_id, event, target, key)
+        _snapshot_targeted_candidate(
+            transaction,
+            principal_id,
+            event,
+            candidate.question,
+            candidate.key,
+            candidate.revision,
+        )
 
 
 def _source_row(transaction: Transaction, principal_id: str, source_event_id: str) -> Row | None:
