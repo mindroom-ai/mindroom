@@ -3429,6 +3429,38 @@ def _expire_docker_worker(tmp_path: Path, worker_key: str) -> None:
     metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
 
 
+def test_docker_cleanup_caps_only_subagent_worker_idle_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """With a 24-hour general timeout, only the subagent worker expires after 30 minutes."""
+    backend, fake_client, _sync_calls = _backend(monkeypatch, tmp_path, idle_timeout_seconds=24 * 60 * 60)
+    base_key = "v1:t:user_agent:alice:watcher"
+    subagent_key = subagent_worker_key(base_key, "d" * 32)
+    thread_key = thread_worker_key(base_key, "!room:example.test", "$thread")
+    handles = {
+        key: backend.ensure_worker(
+            _spec(
+                backend,
+                key,
+                private_agent_names=frozenset(),
+                state_scope_worker_key=None if key == base_key else base_key,
+            ),
+            now=0.0,
+        )
+        for key in (base_key, subagent_key, thread_key)
+    }
+
+    assert backend.cleanup_idle_workers(now=29 * 60) == []
+    assert [worker.worker_key for worker in backend.cleanup_idle_workers(now=31 * 60)] == [subagent_key]
+    subagent = fake_client.containers.by_name[handles[subagent_key].worker_id]
+    assert (subagent.stopped, subagent.removed) == (1, 0)
+    assert [worker.worker_key for worker in backend.cleanup_idle_workers(now=31 * 60 + 1)] == [subagent_key]
+    assert subagent.removed == 1
+    assert worker_root_path(tmp_path, subagent_key).exists() is False
+    assert all(fake_client.containers.by_name[handles[key].worker_id].stopped == 0 for key in (base_key, thread_key))
+
+
 @pytest.mark.parametrize("thread", [False, True], ids=["subagent", "thread"])
 def test_docker_cleanup_removes_an_expired_pinned_worker(
     monkeypatch: pytest.MonkeyPatch,

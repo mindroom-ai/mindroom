@@ -860,7 +860,7 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
                 if not running:
                     self._invalidate_ready_worker(metadata.worker_key)
                 if expired_pinned_worker and not running:
-                    # A subagent's own worker serves no one once it expires: it is stopped first, then removed.
+                    # An expired subagent or thread worker is stopped first, then removed with its state.
                     if retire_pinned_worker(self._retire_worker_locked, metadata.worker_key):
                         cleaned.append(handle)
                 elif running and (handle.status == "idle" or expired_pinned_worker):
