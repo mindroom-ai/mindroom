@@ -28,7 +28,6 @@ from fastapi import HTTPException
 from mindroom import plugin_api, plugin_http, plugin_testing
 from mindroom.api import room_reads
 from mindroom.history.types import HistoryScope
-from mindroom.interactive_models import InteractivePrompt
 from mindroom.message_target import MessageTarget
 from mindroom.tool_system import plugin_imports
 from mindroom.tool_system.progress import tool_progress_reporter
@@ -136,6 +135,7 @@ _EXPORTS = [
     "InteractiveAnswerRefusedError",
     "InteractiveAnswerResult",
     "InteractiveAnswerStatus",
+    "InteractivePrompt",
     "JudgmentCompletedContext",
     "JudgmentSummary",
     "ManagedEntity",
@@ -453,6 +453,7 @@ _SIGNATURES = {
         "error, blocked, duration_ms, message_received_depth, shown)"
     ),
     "InteractiveAnswerResult": "(status)",
+    "InteractivePrompt": "(creator_agent, question_text, options, option_labels, source_event_id, recommended_key)",
     "ToolApprovalDecisionResult": "(status)",
     "ToolBatchCall": "(*, tool_call_id, tool_name, index, arguments, paused)",
     "ToolBeforeBatchContext": (
@@ -944,7 +945,7 @@ _ELSEWHERE_SIGNATURES = {
 }
 
 # The plugin API version these pins describe, and their digest.
-_PINNED_VERSION = ((1, 72), "f0bdfef1dd2095214cd13e4bcf03d4b645b4dca2aa645c7c55aea784738eb99a")
+_PINNED_VERSION = ((1, 72), "53b1de6da4ef72a4b4e4b4130560d3e08c3062553c7aca70247e535573bb3851")
 
 
 def _is_enum(obj: object) -> bool:
@@ -1277,7 +1278,7 @@ def test_approval_info_types_resolve_runtime_annotations() -> None:
 
 def test_response_result_resolves_runtime_annotations() -> None:
     """Plugins can inspect the interactive prompt's type at runtime."""
-    assert get_type_hints(plugin_api.ResponseResult)["interactive_prompt"] == InteractivePrompt | None
+    assert get_type_hints(plugin_api.ResponseResult)["interactive_prompt"] == plugin_api.InteractivePrompt | None
 
 
 def test_event_source_receipt_types_resolve_runtime_annotations() -> None:

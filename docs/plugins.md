@@ -2634,7 +2634,7 @@ A timed approval also raises `ToolApprovalDecisionRefusedError` if the card does
 It raises `RuntimeError` if MindRoom is not running, if the agent that posted the card is not in its room, if the homeserver's current membership could not be verified, or if called during a tool call.
 MindRoom trusts the `acting_user_id` it is given, so the plugin must verify who answered, such as by mapping a Slack user to the Matrix ID they linked, before deciding for them.
 **Security for Matrix-based plugins:** Verify the sender is a real human and ignore messages marked `io.mindroom.agent_authored`, even when their Matrix sender looks like the requester. Otherwise an agent could trigger approvals on a user's behalf.
-A plugin that uses it declares `"mindroom_plugin_api": "1.47"` in its manifest.
+Declare `"mindroom_plugin_api": "1.47"` or higher to use `decide_tool_approval`, and `"mindroom_plugin_api": "1.72"` or higher to use `tool_approval_arguments`.
 
 ## Answering interactive questions from a plugin
 

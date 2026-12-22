@@ -32,6 +32,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator
     from pathlib import Path
 
+    from mindroom.contacts.store import ContactStatus
     from mindroom.event_journal.store import EventJournalStore, PrincipalStore
     from mindroom.runtime_protocols import OrchestratorRuntime
 
@@ -343,6 +344,33 @@ async def test_contact_room_refuses_an_answer(code: PrincipalStore, sent: AsyncM
     with pytest.raises(InteractiveAnswerRefusedError, match="contact room"):
         await _answer()
     sent.assert_not_awaited()
+
+
+@pytest.mark.parametrize("status", ["pending", "declined"])
+async def test_unaccepted_inbound_contact_does_not_block_an_answer(
+    code: PrincipalStore,
+    sent: AsyncMock,
+    tmp_path: Path,
+    status: ContactStatus,
+) -> None:
+    """An inbound request can name this shared room without making it a contact room."""
+    await _ask(code, "$question")
+    contact = ContactRecord(
+        id="inbound",
+        status=status,
+        room_id=ROOM,
+        reason="Discuss a project",
+        requester=ContactParty(kind="remote_agent", id="@remote:elsewhere.example", owner=None),
+        target=ContactParty(kind="person", id=_REQUESTER, owner=_REQUESTER),
+        origin_room_id=None,
+        origin_thread_id=None,
+        requester_side=ContactSide(),
+        target_side=ContactSide(),
+    )
+    update_contacts(test_runtime_paths(tmp_path), lambda book: book.contacts.append(contact))
+
+    assert await _answer() == InteractiveAnswerResult("submitted")
+    sent.assert_awaited_once()
 
 
 async def test_room_mode_answer_stays_in_the_room(code: PrincipalStore, sent: AsyncMock) -> None:

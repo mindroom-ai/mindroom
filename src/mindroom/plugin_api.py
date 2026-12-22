@@ -135,6 +135,7 @@ from mindroom.hooks.types import (
     TurnRerunStatus,
     WorkflowPlan,
 )
+from mindroom.interactive_models import InteractivePrompt
 from mindroom.judgment.observation import JudgmentSummary
 from mindroom.llm.media import Audio, File, Image, Video
 from mindroom.llm.provider import ModelProvider
@@ -329,6 +330,7 @@ __all__ = [
     "InteractiveAnswerRefusedError",
     "InteractiveAnswerResult",
     "InteractiveAnswerStatus",
+    "InteractivePrompt",
     "JudgmentCompletedContext",
     "JudgmentSummary",
     "ManagedEntity",

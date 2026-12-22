@@ -2380,6 +2380,7 @@ async def test_a_selection_coalesced_with_another_message_is_refused(config: Con
                 thread_id=None,
             ),
             response_target=target,
+            answer_source_kind=MESSAGE_SOURCE_KIND,
         ),
     )
     message = PendingEvent(
@@ -7708,17 +7709,17 @@ async def test_numeric_interactive_selection_defers_to_tool_approval_continuatio
     )
     event = _text_event("1", event_id="$selection:localhost", thread_id=selection.thread_id)
 
-    outcome = await harness.ingress.handle_text_event(
-        _room_with_members(config, "general"),
-        event,
-    )
+    room = _room_with_members(config, "general")
+    expected_origin = harness.ingress.deps.ingress.classify(event, room_id=room.room_id).origin
+    outcome = await harness.ingress.handle_text_event(room, event)
     # The queue and the runner-owned task own the answer, so a retry of its source is not refused as claimed.
     assert harness.turn_store.has_live_turn_claim(event.event_id) is False
     await harness.gate.drain_all()
     await harness.runner.settle_inbox_responses()
 
     assert outcome is TurnDispatchOutcome.DEFERRED
-    assert len(harness.runner.requests) == 1
+    [request] = harness.runner.requests
+    assert request.response_envelope.origin == expected_origin
     assert await harness.turn_store.is_handled(_ROOM_ID, event.event_id) is False
     assert harness.ignored_dispatch_sources == []
 
@@ -7879,7 +7880,12 @@ async def test_a_plugin_answer_answers_only_its_revision(  # noqa: PLR0915 - exe
     await harness.runner.settle_inbox_responses()
 
     [request] = harness.runner.requests
-    assert request.response_envelope.requester_id == _SENDER
+    origin = request.response_envelope.origin
+    assert origin.may_answer_interactive_prompt
+    assert origin.speaker_id is None
+    assert origin.requester_id == _SENDER
+    assert origin.source_kind == MESSAGE_SOURCE_KIND
+    assert origin == replace(facts.origin, source_kind=MESSAGE_SOURCE_KIND)
     assert request.response_envelope.target.reply_to_event_id == "$question"
     answered = await journal_store.answerable_interactive_question(
         "$question",

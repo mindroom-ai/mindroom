@@ -771,6 +771,7 @@ depends_on = [
 path = "mindroom.interactive_models"
 depends_on = []
 visibility = [
+    "mindroom.plugin_api",
     "mindroom.hooks.context",
     "mindroom.response_lifecycle",
     "mindroom.event_journal",
@@ -10841,6 +10842,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.plugin_api"
 depends_on = [
+    "mindroom.interactive_models",
     "mindroom.command_registry",
     "mindroom.agent_loop.helper",
     "mindroom.config.main",

@@ -141,7 +141,7 @@ async def _require_access(
     if not is_human_requester_id(requester_id, config, runtime_paths):
         msg = "Only a person can answer an interactive question"
         raise InteractiveAnswerRefusedError(msg)
-    if is_contact_room(runtime_paths, question.room_id):
+    if is_contact_room(runtime_paths, question.room_id, include_unaccepted_inbound=False):
         msg = "Interactive questions cannot be answered from plugins in a contact room"
         raise InteractiveAnswerRefusedError(msg)
     # The owner account where it is joined, so the answer reads as posted on the person's behalf.

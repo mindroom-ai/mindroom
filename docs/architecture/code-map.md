@@ -198,7 +198,7 @@ Matrix sync callback
 | `approval/continuation_runner.py` | `ApprovalContinuationRunner`: a reply's approval lifecycle that `ResponseRunner` hands paused turns to: pausing for approval, resuming the approved run in its reply, minimal-mode CLI waits, and running the steps `continuation_rules` decides, including failure settlement; it settles through `reply_turn/locked_turn.py` and knows nothing of the response runner |
 | `approval/manager.py` | Matrix-backed tool approval runtime state: card publication, clicks, deadlines, and recovery over typed card reads |
 | `approval/hook_events.py` | `approval:requested` and `approval:decided` emission from the card store's shown and decided signals, one at a time in commit order |
-| `approval/plugin_decisions.py` | `decide_tool_approval`: a plugin's decision for an approval's own requester, through the same path as their answer on the card |
+| `approval/plugin_decisions.py` | `decide_tool_approval`: a plugin's decision for an approval's own requester, through the same path as their answer on the card; `tool_approval_arguments`: read the arguments shown to that requester |
 | `approval/auto_approve_windows.py` | Durable per-conversation `!auto_approve` windows that approve one requester's gated calls without cards |
 | `oauth/credential_binding.py` | Canonical OAuth provider and worker-target bindings for browser workflows |
 | `oauth/credential_lifecycle.py` | Single transaction owner for scoped OAuth load, refresh, callback publication, invalidation, and reset state |
