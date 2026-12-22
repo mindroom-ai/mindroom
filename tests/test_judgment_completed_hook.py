@@ -52,6 +52,7 @@ from tests.runtime_fixture_helpers import (
     make_relation_lookup,
     test_runtime_paths,
 )
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.support.turn_mocks import install_model_providers
 
 if TYPE_CHECKING:
@@ -185,7 +186,7 @@ async def test_boolean_summary(
             summary_question_id="reactive_trigger",
         )
         result = await evaluate(request)
-    context = await asyncio.wait_for(events.get(), 1)
+    context = await asyncio.wait_for(events.get(), timeout=SETTLE_TIMEOUT_SECONDS)
     summary = context.summary
     assert summary.decision is result.decision is decision
     assert summary.outcome == ("abstained" if decision is None else "answered")
@@ -224,7 +225,7 @@ async def test_policy_blocked_probability_judgment_has_no_provider_attempt(
     request = build_judgment_request(_QUESTION, _MESSAGES, instructions="")
     with _observe(tmp_path, bindings):
         result = await evaluate(request)
-    summary = (await asyncio.wait_for(events.get(), 1)).summary
+    summary = (await asyncio.wait_for(events.get(), timeout=SETTLE_TIMEOUT_SECONDS)).summary
     assert summary.failure == result.failure == "policy_blocked"
     assert summary.state_bytes == result.state_bytes == request.state_bytes
     assert summary.decision is None
@@ -258,7 +259,7 @@ async def test_llm_judgment_hook_projects_attempt_price(
     with _observe(tmp_path, bindings):
         result = await evaluate(build_judgment_request(_QUESTION, _MESSAGES, instructions=""))
     assert result.decision is True
-    [call] = (await asyncio.wait_for(events.get(), 1)).summary.provider_calls
+    [call] = (await asyncio.wait_for(events.get(), timeout=SETTLE_TIMEOUT_SECONDS)).summary.provider_calls
     assert call.cost_usd == (pytest.approx(0.000014) if priced else None)
     assert call.cost_unknown is not priced
 
@@ -310,13 +311,13 @@ async def test_choice_and_cached_reranker(
     reranker = _JudgmentReranker(batch)
     with _observe(tmp_path, bindings):
         await choice(choice_request)
-    selected = (await asyncio.wait_for(events.get(), 1)).summary
+    selected = (await asyncio.wait_for(events.get(), timeout=SETTLE_TIMEOUT_SECONDS)).summary
     assert (selected.kind, selected.decision, selected.probability) == ("choice", "a", 0.9)
     tool_context = _tool_context(tmp_path, bindings)
     for turn in ("first", "second"):
         with tool_runtime_context(replace(tool_context, turn_id=turn)):
             assert await reranker.ascore("private query", ["private passage one", "private passage two"]) == [0.9, 0.0]
-        context = await asyncio.wait_for(events.get(), 1)
+        context = await asyncio.wait_for(events.get(), timeout=SETTLE_TIMEOUT_SECONDS)
         summary = context.summary
         assert context.turn_id == turn
         assert (summary.question_id, summary.kind, summary.decision) == ("knowledge_rerank", "batch", None)
@@ -352,7 +353,7 @@ async def test_failed_attempt(
     )
     with _observe(tmp_path, bindings):
         await _boolean_evaluator(client)(build_judgment_request(_QUESTION, _MESSAGES, instructions=""))
-    summary = (await asyncio.wait_for(events.get(), 1)).summary
+    summary = (await asyncio.wait_for(events.get(), timeout=SETTLE_TIMEOUT_SECONDS)).summary
     assert (summary.outcome, summary.failure) == ("failed", failure)
     [attempt] = summary.provider_calls
     assert attempt.outcome == attempt_outcome
@@ -386,13 +387,15 @@ async def test_capacity_and_cancellation(
         evaluate = _boolean_evaluator(client)
         task = asyncio.create_task(evaluate(request))
         try:
-            await asyncio.wait_for(sent.wait(), 1)
+            await asyncio.wait_for(sent.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
             assert (await evaluate(request)).failure == "capacity_exhausted"
         finally:
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task
-    refused, cancelled = [(await asyncio.wait_for(events.get(), 1)).summary for _ in range(2)]
+    refused, cancelled = [
+        (await asyncio.wait_for(events.get(), timeout=SETTLE_TIMEOUT_SECONDS)).summary for _ in range(2)
+    ]
     assert (refused.outcome, refused.failure, refused.provider_calls) == ("failed", "capacity_exhausted", ())
     assert (cancelled.outcome, cancelled.failure) == ("cancelled", None)
     [attempt] = cancelled.provider_calls
@@ -447,10 +450,10 @@ async def test_detached_scope_backpressure_and_recursion(tmp_path: Path, monkeyp
             limits.setattr(execution, "_MAX_PENDING_JUDGMENTS", 1)
             pending = (QueuedMessage("$queued", "new question"),)
             assert await asyncio.create_task(gate.decide(pending, current=lambda: True)) is MidTurnOutcome.WAIT
-            await asyncio.wait_for(entered.wait(), 1)
+            await asyncio.wait_for(entered.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
             await evaluate(request)  # Drop the newest observation while its predecessor waits.
         release.set()
-        await asyncio.wait_for(drain_tasks(execution._pending_judgments), 1)
+        await asyncio.wait_for(drain_tasks(execution._pending_judgments), timeout=SETTLE_TIMEOUT_SECONDS)
     assert sends == [None] * execution._MAX_EMIT_DEPTH
     assert sum(record["event"] == "matrix_send_refused_in_guarded_room" for record in logs) == len(sends)
     assert any(record.get("dropped") is not None for record in logs)
@@ -458,5 +461,5 @@ async def test_detached_scope_backpressure_and_recursion(tmp_path: Path, monkeyp
     for agent, room in [("wrong-agent", _ROOM), ("agent", "!other:localhost")]:
         with _observe(tmp_path, bindings, agent=agent, room=room):
             await evaluate(request)
-        await asyncio.wait_for(drain_tasks(execution._pending_judgments), 1)
+        await asyncio.wait_for(drain_tasks(execution._pending_judgments), timeout=SETTLE_TIMEOUT_SECONDS)
         assert len(sends) == execution._MAX_EMIT_DEPTH
