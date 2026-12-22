@@ -3246,6 +3246,31 @@ async def test_a_silent_schedule_that_reports_nothing_after_an_approval_ends_its
 
 
 @pytest.mark.usefixtures("echo_tool")
+@pytest.mark.parametrize("streaming", [True, False], ids=["streamed", "whole"])
+async def test_a_silent_schedule_whose_approved_run_hits_the_limit_at_a_model_switch_reports_nothing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    streaming: bool,
+) -> None:
+    """The run wrote no finding, so its waiting message ends with the nothing-to-show note, not a completion text."""
+    switch = tool_call("thread_model", "call-2", action="switch", model_name="default", when="after-toolcall")
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=streaming,
+        show_tool_calls=False,
+        tools=[_ECHO_TOOL, "thread_model"],
+        scripts={"default": [calls(tool_call("echo", "call-1", text="hi")), calls(switch)]},
+    )
+    turn.bot.config.defaults.max_model_calls_per_turn = 2
+    await _respond_auto_approved(turn, _auditable_schedule(_plain_request(_target(thread_id="$thread"))))
+
+    assert len(turn.models["default"].requests) == 2
+    assert (await turn.reply()).state is rl.ReplyState.COMPLETED
+    assert turn.homeserver.bodies[-1] == "Done."
+
+
+@pytest.mark.usefixtures("echo_tool")
 @pytest.mark.parametrize("ending", ["stop", "replay"])
 @pytest.mark.parametrize("scheduled", [False, True], ids=["message", "schedule"])
 async def test_a_nonstreaming_approval_keeps_its_completed_tool_when_interrupted(
