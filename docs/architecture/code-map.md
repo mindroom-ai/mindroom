@@ -159,7 +159,7 @@ Matrix sync callback
 | `response_attempt.py` | Runs one visible response attempt as its reply span's cancellable task |
 | `final_delivery.py` | `TurnEnding`, the one typed value of how a reply turn ended, the delivery outcome that carries it, and the views derived from it: an approval's failure, the `message:cancelled` reason, and the timing label |
 | `response_lifecycle.py` | Shared response lifecycle helpers, the response hooks and silent-schedule result record, queued-notice state, and the approval holds it follows from `ApprovalSignals` |
-| `execution_preparation.py` | Request-scoped execution preparation for prompts and persisted replay |
+| `execution_preparation.py` | What one attempt of an agent or team turn sends its model after the system messages: thread context, prompt, media, and replayed history, fitted to the request limit |
 | `response_payload_preparation.py` | Execution-side, under-lock assembly of one response's payload from immutable ingress inputs |
 | `delivery_gateway.py` | Visible Matrix delivery for already-generated responses (send, edit, finalize) |
 | `custom_tools/matrix_message_idempotency.py` | Bounded durable keyed Matrix sends: preparation, receipts, retention, replay, and current authorization checks |

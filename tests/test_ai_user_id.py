@@ -37,7 +37,7 @@ from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, ModelPricing
 from mindroom.constants import RuntimePaths, resolve_runtime_paths
 from mindroom.error_handling import _ReplyErrorInfo, describe_reply_error
-from mindroom.execution_preparation import _PreparedExecutionContext
+from mindroom.execution_preparation import PreparedExecutionContext
 from mindroom.history.interrupted_replay import is_interrupted_replay_run
 from mindroom.history.request_messages import TurnMessages
 from mindroom.history.turn_recorder import TurnRecorder
@@ -1031,9 +1031,9 @@ class TestUserIdPassthrough:
                 supports_native_tool_approval=True,
             )
 
-        prepared_history = prepared_run.prepared_history
-        assert prepared_run.prompt_text == "test"
-        assert prepared_run.unseen_event_ids == []
+        prepared_history = prepared_run.execution.prepared_history
+        assert prepared_run.execution.prompt_text == "test"
+        assert prepared_run.execution.unseen_event_ids == []
         assert prepared_history.compaction_reply_outcome == "none"
         assert prepared_history.replays_persisted_history is False
         assert prepared_history.replay_plan is not None
@@ -1053,13 +1053,14 @@ class TestUserIdPassthrough:
         sensitive_marker = "sensitive prompt marker"
         config, runtime_paths = _bound(tmp_path)
         _install(monkeypatch)
-        prepared_execution = _PreparedExecutionContext(
+        prepared_execution = PreparedExecutionContext(
             turn=TurnMessages(
                 prompt=Message(role="user", content="current request"),
                 context=(Message(role="user", content=sensitive_marker),),
             ),
             unseen_event_ids=["event-one", "event-two"],
             prepared_history=PreparedHistoryState(native_history=None),
+            runtime_model_name="default",
         )
 
         with (
@@ -1069,7 +1070,7 @@ class TestUserIdPassthrough:
                 return_value=MemoryPromptParts(),
             ),
             patch(
-                "mindroom.ai.prepare_agent_execution_context",
+                "mindroom.ai.prepare_execution_context",
                 new=AsyncMock(return_value=prepared_execution),
             ),
             capture_logs() as logs,
@@ -1132,9 +1133,9 @@ class TestUserIdPassthrough:
 
         assert mock_build_prompt_parts.await_args is not None
         assert mock_build_prompt_parts.await_args.args[0] == "raw prompt"
-        assert prepared_run.unseen_event_ids == []
-        assert prepared_run.prepared_history.compaction_reply_outcome == "none"
-        turn = prepared_run.turn
+        assert prepared_run.execution.unseen_event_ids == []
+        assert prepared_run.execution.prepared_history.compaction_reply_outcome == "none"
+        turn = prepared_run.execution.turn
         assert turn.prompt.content == "raw prompt\n\nmodel metadata"
         [transient] = turn.transient
         assert transient.role == "user"
@@ -1175,7 +1176,7 @@ class TestUserIdPassthrough:
                 ),
             )
 
-        prompt = str(prepared_run.turn.prompt.content)
+        prompt = str(prepared_run.execution.turn.prompt.content)
         assert ('from="@alice:example.com"' in prompt) is not outside_matrix
 
     @pytest.mark.asyncio
@@ -1200,7 +1201,7 @@ class TestUserIdPassthrough:
                 config=config,
             )
 
-        prompt = str(prepared_run.turn.prompt.content)
+        prompt = str(prepared_run.execution.turn.prompt.content)
         assert 'from="@mindroom_research:example.com"' in prompt
         assert "@alice:example.com" not in prompt
 

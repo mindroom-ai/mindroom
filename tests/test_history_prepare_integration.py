@@ -27,7 +27,7 @@ from mindroom.config.models import CompactionConfig, DefaultsConfig, ModelConfig
 from mindroom.constants import DEFAULT_TOOL_OUTPUT_AUTO_SAVE_THRESHOLD_BYTES
 from mindroom.dispatch_source import ScheduledHistoryBudget
 from mindroom.execution_preparation import (
-    _PreparedExecutionContext,
+    PreparedExecutionContext,
     render_prepared_messages_text,
 )
 from mindroom.goal_mode import GOAL_INSTRUCTIONS
@@ -316,7 +316,7 @@ async def test_prepare_agent_and_prompt_prefers_explicit_turn_model_over_room_mo
             config=config,
         )
 
-    assert prepared.runtime_model_name == "call_fast"
+    assert prepared.execution.runtime_model_name == "call_fast"
     assert provider.model_names == ["call_fast"]
     assert prepare.await_args is not None
     resolved_inputs = prepare.await_args.kwargs["resolved_inputs"]
@@ -353,7 +353,7 @@ async def test_prepare_agent_and_prompt_uses_thread_history_and_transient_memory
             thread_history=thread_history,
         )
 
-    assert prepared_run.prepared_history.replays_persisted_history is False
+    assert prepared_run.execution.prepared_history.replays_persisted_history is False
     # Turn context follows the prompt, after the thread context sent before it.
     expected = [
         render_msg_tag(sender="alice", body="Earlier context", event_id="$earlier"),
@@ -361,10 +361,10 @@ async def test_prepare_agent_and_prompt_uses_thread_history_and_transient_memory
         "Current prompt",
         render_transient_context(("Retrieved memory for this turn",)),
     ]
-    messages = prepared_run.turn.in_request_order()
+    messages = prepared_run.execution.turn.in_request_order()
     assert _contents(messages) == expected
     assert [message.is_turn_context for message in messages] == [False, False, False, True]
-    assert prepared_run.prompt_text == "\n\n".join(expected)
+    assert prepared_run.execution.prompt_text == "\n\n".join(expected)
 
 
 def _turn_text_tokens(_model: object, _frame: object, turn: TurnMessages) -> int:
@@ -398,17 +398,17 @@ async def test_prepare_agent_and_prompt_caps_thread_fallback_to_active_window(tm
             thread_history=thread_history,
         )
 
-    assert prepared_run.prompt_text == "\n\n".join(
+    assert prepared_run.execution.prompt_text == "\n\n".join(
         (
             config.render_prompt("THREAD_HISTORY_OMITTED_MARKER_TEMPLATE", omitted_count=1),
             render_msg_tag(sender="bob", body="Recent context", event_id="$recent"),
             "Current prompt",
         ),
     )
-    assert "Old context" not in prepared_run.prompt_text
-    assert quarter_tokens(prepared_run.prompt_text) <= 48
+    assert "Old context" not in prepared_run.execution.prompt_text
+    assert quarter_tokens(prepared_run.execution.prompt_text) <= 48
     # The omission note is MindRoom's, so readers of the stored turn never quote it as anyone's words.
-    assert [said.unredacted for said in utterances(stored_turn(prepared_run.turn, requester="carol"))] == [
+    assert [said.unredacted for said in utterances(stored_turn(prepared_run.execution.turn, requester="carol"))] == [
         "Recent context",
         "Current prompt",
         "Answered.",
@@ -443,8 +443,8 @@ async def test_prepare_agent_and_prompt_uses_full_thread_fallback_for_threaded_m
             current_event_id="$current",
         )
 
-    assert prepared_run.prepared_history.replays_persisted_history is False
-    assert prepared_run.prompt_text == "\n\n".join(
+    assert prepared_run.execution.prepared_history.replays_persisted_history is False
+    assert prepared_run.execution.prompt_text == "\n\n".join(
         (
             render_msg_tag(sender="@alice:localhost", body="Original question", event_id="$root"),
             # The agent's own earlier reply is a thread message marked as sent by it, not an assistant turn.
@@ -453,7 +453,7 @@ async def test_prepare_agent_and_prompt_uses_full_thread_fallback_for_threaded_m
             + render_msg_tag(sender="@alice:localhost", body="What was that?", event_id="$current"),
         ),
     )
-    assert "Later reaction" not in prepared_run.prompt_text
+    assert "Later reaction" not in prepared_run.execution.prompt_text
 
 
 @pytest.mark.asyncio
@@ -485,9 +485,9 @@ async def test_prepare_agent_and_prompt_trims_oversized_full_thread_fallback(
             thread_history=thread_history,
         )
 
-    assert prepared_run.prepared_history.replays_persisted_history is False
-    assert "Recent context to keep." in prepared_run.prompt_text
-    assert "obsolete context" not in prepared_run.prompt_text
+    assert prepared_run.execution.prepared_history.replays_persisted_history is False
+    assert "Recent context to keep." in prepared_run.execution.prompt_text
+    assert "obsolete context" not in prepared_run.execution.prompt_text
 
 
 @pytest.mark.asyncio
@@ -516,10 +516,10 @@ async def test_prepare_agent_and_prompt_skips_thread_fallback_for_summary_only_r
             thread_history=thread_history,
         )
 
-    assert prepared_run.prepared_history.replays_persisted_history is True
-    assert prepared_run.prompt_text == "Current prompt"
-    assert "Original context" not in prepared_run.prompt_text
-    assert "Prior answer" not in prepared_run.prompt_text
+    assert prepared_run.execution.prepared_history.replays_persisted_history is True
+    assert prepared_run.execution.prompt_text == "Current prompt"
+    assert "Original context" not in prepared_run.execution.prompt_text
+    assert "Prior answer" not in prepared_run.execution.prompt_text
 
 
 @pytest.mark.asyncio
@@ -537,8 +537,11 @@ async def test_prepare_agent_and_prompt_keeps_matrix_current_sender_when_persist
             config=config,
         )
 
-    assert prepared_run.prepared_history.replays_persisted_history is True
-    assert prepared_run.prompt_text == 'Current message:\n<msg from="@alice:localhost"><![CDATA[Current prompt]]></msg>'
+    assert prepared_run.execution.prepared_history.replays_persisted_history is True
+    assert (
+        prepared_run.execution.prompt_text
+        == 'Current message:\n<msg from="@alice:localhost"><![CDATA[Current prompt]]></msg>'
+    )
 
 
 @pytest.mark.asyncio
@@ -547,15 +550,16 @@ async def test_prepare_agent_and_prompt_reports_no_compaction_when_none_occurred
     tmp_path: Path,
 ) -> None:
     config, runtime_paths = _make_config(tmp_path)
-    prepared_execution = _PreparedExecutionContext(
+    prepared_execution = PreparedExecutionContext(
         turn=TurnMessages(prompt=Message(role="user", content="Current prompt")),
         unseen_event_ids=[],
         prepared_history=PreparedHistoryState(native_history=None),
+        runtime_model_name="default",
     )
 
     with (
         _no_memory(),
-        patch("mindroom.ai.prepare_agent_execution_context", new=AsyncMock(return_value=prepared_execution)),
+        patch("mindroom.ai.prepare_execution_context", new=AsyncMock(return_value=prepared_execution)),
     ):
         prepared_run = await prepare_agent_and_prompt_for_test(
             make_turn_context("test_agent"),
@@ -564,7 +568,7 @@ async def test_prepare_agent_and_prompt_reports_no_compaction_when_none_occurred
             config=config,
         )
 
-    assert prepared_run.prepared_history.compaction_reply_outcome == "none"
+    assert prepared_run.execution.prepared_history.compaction_reply_outcome == "none"
 
 
 @pytest.mark.asyncio
@@ -852,7 +856,7 @@ async def test_without_a_context_window_the_prepared_size_holds_the_attachments(
                     scope_context=_scope_context(config, runtime_paths),
                     media=MediaInputs(files=files),
                 )
-            ).prepared_history.prepared_context_tokens
+            ).execution.prepared_history.prepared_context_tokens
             for files in ((_ARCHIVE,), ())
         ]
 
@@ -1098,8 +1102,8 @@ async def test_auto_inline_file_budget_tracks_replay_window_headroom_and_enforce
             scope_context=_scope_context(config, runtime_paths),
             media=MediaInputs(files=(medium_40kb, small_20kb)),
         )
-    assert prepared.media.files == (small_20kb,)
-    assert "medium.txt (att_med," in prepared.prompt_text
+    assert prepared.execution.media.files == (small_20kb,)
+    assert "medium.txt (att_med," in prepared.execution.prompt_text
 
     # With context_window=None (limit=None), two 30 KiB text files exceed the 50 KiB text cap while a PDF still inlines.
     unbounded_config, unbounded_paths = _make_config(tmp_path / "unbounded", context_window=None)
@@ -1116,10 +1120,10 @@ async def test_auto_inline_file_budget_tracks_replay_window_headroom_and_enforce
             media=MediaInputs(files=(part1, part2, pdf)),
         )
     assert DEFAULT_TOOL_OUTPUT_AUTO_SAVE_THRESHOLD_BYTES == 50 * 1024
-    assert prepared_unbounded.media.files == (part1, pdf)
-    assert "part2.txt (att_p2," in prepared_unbounded.prompt_text
-    assert "part1.txt" not in prepared_unbounded.prompt_text
-    assert "report.pdf" not in prepared_unbounded.prompt_text
+    assert prepared_unbounded.execution.media.files == (part1, pdf)
+    assert "part2.txt (att_p2," in prepared_unbounded.execution.prompt_text
+    assert "part1.txt" not in prepared_unbounded.execution.prompt_text
+    assert "report.pdf" not in prepared_unbounded.execution.prompt_text
 
 
 @pytest.mark.asyncio
@@ -1228,9 +1232,9 @@ async def test_prepare_agent_and_prompt_uses_native_history_with_unseen_thread_c
             ],
         )
 
-    full_prompt = prepared_run.prompt_text
-    assert prepared_run.unseen_event_ids == ["event-2"]
-    assert prepared_run.prepared_history.replays_persisted_history is True
+    full_prompt = prepared_run.execution.prompt_text
+    assert prepared_run.execution.unseen_event_ids == ["event-2"]
+    assert prepared_run.execution.prepared_history.replays_persisted_history is True
     assert "Fresh follow-up" in full_prompt
     assert "Already seen" not in full_prompt
     assert "stored summary" not in full_prompt
@@ -1240,7 +1244,7 @@ async def test_prepare_agent_and_prompt_uses_native_history_with_unseen_thread_c
         event
         async for event in run_agent(
             prepared_run.spec,
-            prepared_run.run_input(),
+            prepared_run.execution.run_input(),
             ctx=RunContext(run_id="run-3", session=UnstoredSession("session-1")),
             persist=None,
             request_template=EMPTY_REQUEST,
