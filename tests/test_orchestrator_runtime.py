@@ -122,7 +122,8 @@ from mindroom.tool_jobs.runtime import BackgroundOutcome
 from mindroom.tool_system import plugins as plugins_module
 from mindroom.tool_system.dedicated_threads import JOB_CALL_EXECUTOR
 from mindroom.tool_system.plugins import PluginGeneration, config_plugins
-from mindroom.tool_system.tool_hooks import owned_sync_tool_completion, run_sync_tool_entrypoint
+from mindroom.tool_system.sync_entrypoint import run_sync_tool_entrypoint
+from mindroom.tool_system.tool_hooks import owned_sync_tool_completion
 from mindroom.tool_system.worker_routing import resolve_worker_key
 from mindroom.workers.backends import docker as docker_backend_module
 from mindroom.workers.models import ConfiguredWorkerBackend, WorkerSpec

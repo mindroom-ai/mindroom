@@ -13,10 +13,13 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
+from mindroom.config.main import Config
 from mindroom.failure_text import failure_text
+from mindroom.judgment.observation import bind_judgment_observer, current_judgment_observer
 from mindroom.llm.media import Audio, File, Image, Video
+from mindroom.message_target import MessageTarget
 from mindroom.tool_system.authoring import Toolkit
-from mindroom.tool_system.context_scope import current_call, current_tool_call
+from mindroom.tool_system.context_scope import current_call, current_tool_call, get_tool_runtime_context
 from mindroom.tool_system.invocation import (
     CallResult,
     ToolArgumentError,
@@ -28,22 +31,32 @@ from mindroom.tool_system.invocation import (
     parse_tool_arguments,
     run_tool_call,
 )
-from mindroom.tool_system.tool_function import ToolOutcome, ToolValue
-from mindroom.tool_system.tool_hooks import (
+from mindroom.tool_system.runtime_context import tool_runtime_context
+from mindroom.tool_system.sync_entrypoint import (
     SyncToolCompletionTracker,
-    owned_sync_tool_completion,
     run_sync_tool_entrypoint,
     track_sync_tool_completion,
 )
+from mindroom.tool_system.tool_function import ToolOutcome, ToolValue
+from mindroom.tool_system.tool_hooks import owned_sync_tool_completion
 from mindroom.tool_system.toolkits import adapt_toolkit
+from tests.authorization_helpers import make_test_tool_runtime_context
+from tests.runtime_fixture_helpers import (
+    make_conversation_reader_mock,
+    make_matrix_client_mock,
+    make_relation_lookup,
+    test_runtime_paths,
+)
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.tool_system import agno_parity_support as support
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from pathlib import Path
 
     import pytest_mock
 
+    from mindroom.judgment.observation import JudgmentSummary
     from mindroom.tool_system.tool_function import ToolFunction
 
 ARGUMENTS = json.loads(support.ARGUMENTS_PATH.read_text(encoding="utf-8"))
@@ -98,6 +111,52 @@ async def test_current_call_exposes_session_state_and_identity() -> None:
     assert outcome == ToolOutcome(content="ok")
     assert seen == [("session-1", "c1")]
     assert state == {"existing": 1, "note": "hi"}
+
+
+@pytest.mark.asyncio
+async def test_nested_tool_calls_restore_the_model_and_judgment_observer(tmp_path: Path) -> None:
+    """Rebinding a model also selects the runtime's judgment hooks, without leaking either scope."""
+    previous_model = "previous"
+    configured_model = "configured"
+    runtime = make_test_tool_runtime_context(
+        agent_name="agent",
+        target=MessageTarget.resolve(room_id="!room:test", thread_id="$thread", reply_to_event_id="$event"),
+        requester_id="@user:test",
+        client=make_matrix_client_mock(),
+        config=Config(),
+        runtime_paths=test_runtime_paths(tmp_path),
+        relations=make_relation_lookup(),
+        conversation_reader=make_conversation_reader_mock(),
+        active_model_name=previous_model,
+    )
+
+    def model() -> str | None:
+        context = get_tool_runtime_context()
+        assert context is not None
+        return context.active_model_name
+
+    [function] = _functions(model).values()
+
+    async def nested(call: ToolCall, call_next: ToolNext) -> object:
+        # This runtime has no judgment hooks, so it must not inherit an unrelated observer.
+        assert current_judgment_observer() is None
+        assert model() == configured_model
+        assert (await _run(function, "{}", model_name="nested")).content == "nested"
+        assert (await _run(function, "{}", model_name=None)).content == configured_model
+        assert current_tool_call() == call
+        return await call_next(call.arguments)
+
+    judgments: list[JudgmentSummary] = []
+    observer = judgments.append
+    with tool_runtime_context(runtime), bind_judgment_observer(observer):
+        result = await run_tool_call(function, {}, _context(model_name=configured_model), middleware=[nested])
+        assert result.error is None
+        observed_model = result.value
+        assert observed_model == configured_model
+        restored_model = model()
+        assert restored_model == previous_model
+        assert current_judgment_observer() is observer
+        assert current_tool_call() is None
 
 
 @pytest.mark.asyncio
@@ -693,6 +752,26 @@ def test_parse_tool_arguments_caps_decode_error_detail(
     assert error.reason == "decode"
     assert len(error.error_text) < 320
     assert f"{raw[:197]}...\n\n" in error.error_text
+
+
+@pytest.mark.asyncio
+async def test_cancelling_a_queued_leaf_prevents_it_starting_before_its_owner_settles() -> None:
+    """Cancellation fences the body immediately, even when the owner outlives the cancelled call."""
+    release, ran = threading.Event(), threading.Event()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        async with owned_sync_tool_completion(pool):
+            pool.submit(release.wait, SETTLE_TIMEOUT_SECONDS)
+            try:
+                pending = asyncio.create_task(run_sync_tool_entrypoint(ran.set))
+                await asyncio.sleep(0)  # Let the call queue its offload behind the occupied thread.
+                pending.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await pending
+            finally:
+                release.set()
+            # Drain the queue while the owner is still open.
+            await run_sync_tool_entrypoint(lambda: None)
+            assert not ran.is_set()
 
 
 @pytest.mark.asyncio

@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, Any
 
 from mindroom.background_tasks import create_background_task
 from mindroom.logging_config import get_logger
-from mindroom.tool_system.tool_hooks import SyncToolCompletionTracker, track_sync_tool_completion
+from mindroom.tool_system.sync_entrypoint import SyncToolCompletionTracker, track_sync_tool_completion
 from mindroom.tool_system.toolkits import requires_connect
 
 if TYPE_CHECKING:

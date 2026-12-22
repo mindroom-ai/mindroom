@@ -287,6 +287,84 @@ def test_slim_entry_point_import_contract(module: str) -> None:
     )
 
 
+def test_bare_loop_resumes_sync_tool_without_matrix() -> None:
+    """Neither loading the bare driver nor running a confirmed tool needs Matrix delivery."""
+    probe = """
+import asyncio
+import sys
+import threading
+from dataclasses import replace
+
+blocked_imports = []
+
+class BlockMatrix:
+    def find_spec(self, fullname, path, target=None):
+        if fullname in ("mindroom.matrix", "nio"):
+            blocked_imports.append(fullname)
+            raise AssertionError(f"Unexpected import: {fullname}")
+
+sys.meta_path.insert(0, BlockMatrix())
+from mindroom.agent_loop.run import resume_agent, run_agent
+from mindroom.agent_loop.model_loop import EMPTY_REQUEST, NO_HOOKS
+from mindroom.history.request_messages import build_resume_request
+from mindroom.llm.messages import Message
+from mindroom.llm.runs import RunStatus
+from mindroom.tool_system.context_scope import current_tool_call, get_tool_runtime_context
+from tests.agent_loop.helpers import collect, context, gated, spec
+from tests.fakes.scripted_model import ScriptedModel, answer, calls as request_tools, tool_call
+
+original_arguments = {"text": "hello"}
+
+class Approval:
+    tool_call_id = "c1"
+    tool_name = "echo"
+    human_approval_required = True
+    approved_worker_digest = None
+
+    def binds_arguments(self, arguments):
+        return arguments == original_arguments
+
+async def main():
+    calls = []
+    loop_thread = threading.get_ident()
+    tool_thread = None
+
+    def echo(text: str) -> str:
+        nonlocal tool_thread
+        tool_thread = threading.get_ident()
+        calls.append({"text": text})
+        assert current_tool_call().context.model_name == "configured"
+        assert get_tool_runtime_context() is None
+        return text.upper()
+
+    model = ScriptedModel([request_tools(tool_call("echo", "c1", **original_arguments)), answer("Done.")])
+    agent = spec(model, gated(echo))
+    ctx = replace(context(), model_name="configured")
+    prompt = [Message(role="user", content="Echo hello.")]
+    _, paused = await collect(run_agent(agent, prompt, ctx=ctx, persist=None, request_template=EMPTY_REQUEST))
+    assert paused.status is RunStatus.paused
+    assert paused.requirements[0].needs_confirmation
+    assert calls == []
+
+    _, finished = await collect(resume_agent(
+        agent, paused, build_resume_request(paused=paused.messages, summary=None, history=[]),
+        approved=[Approval()], denied={}, external_results={}, context=lambda run_id: replace(ctx, run_id=run_id),
+        hooks=NO_HOOKS, persist=None, request_template=EMPTY_REQUEST,
+    ))
+    assert blocked_imports == []
+    assert calls == [original_arguments]
+    assert tool_thread != loop_thread
+    result = model.requests[-1].messages[-1]
+    assert (result.role, result.tool_call_id, result.content) == ("tool", "c1", "HELLO")
+    assert finished.status is RunStatus.completed
+    assert finished.content == "Done."
+
+asyncio.run(main())
+"""
+    result = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, check=False, timeout=120)
+    assert result.returncode == 0, result.stderr
+
+
 def test_plugin_api_defers_memory_storage() -> None:
     """Importing public memory contracts must not import the concrete adapters."""
     _assert_probe_clean(
