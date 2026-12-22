@@ -348,11 +348,12 @@ async def main():
         approved=[Approval()], denied={}, external_results={}, context=lambda run_id: replace(ctx, run_id=run_id),
         hooks=NO_HOOKS, persist=None, request_template=EMPTY_REQUEST,
     ))
-    assert blocked_imports == []
+    assert blocked_imports == [], f"Unexpected imports: {blocked_imports!r}"
     assert calls == [original_arguments]
     assert tool_thread != loop_thread
     result = model.requests[-1].messages[-1]
-    assert (result.role, result.tool_call_id, result.content) == ("tool", "c1", "HELLO")
+    tool_result = (result.role, result.tool_call_id, result.content)
+    assert tool_result == ("tool", "c1", "HELLO"), f"Unexpected tool result: {tool_result!r}"
     assert finished.status is RunStatus.completed
     assert finished.content == "Done."
 

@@ -15,7 +15,7 @@ import pytest
 
 from mindroom.config.main import Config
 from mindroom.failure_text import failure_text
-from mindroom.judgment.observation import bind_judgment_observer, current_judgment_observer
+from mindroom.judgment.observation import JudgmentObserver, bind_judgment_observer, current_judgment_observer
 from mindroom.llm.media import Audio, File, Image, Video
 from mindroom.message_target import MessageTarget
 from mindroom.tool_system.authoring import Toolkit
@@ -130,19 +130,27 @@ async def test_nested_tool_calls_restore_the_model_and_judgment_observer(tmp_pat
         active_model_name=previous_model,
     )
 
-    def model() -> str | None:
+    def model_and_observer() -> tuple[str | None, JudgmentObserver | None]:
         context = get_tool_runtime_context()
         assert context is not None
-        return context.active_model_name
+        return context.active_model_name, current_judgment_observer()
 
-    [function] = _functions(model).values()
+    [function] = _functions(model_and_observer).values()
 
     async def nested(call: ToolCall, call_next: ToolNext) -> object:
-        # This runtime has no judgment hooks, so it must not inherit an unrelated observer.
-        assert current_judgment_observer() is None
-        assert model() == configured_model
-        assert (await _run(function, "{}", model_name="nested")).content == "nested"
-        assert (await _run(function, "{}", model_name=None)).content == configured_model
+        # This runtime has no judgment hooks, so a model override clears any unrelated observer.
+        observed_model, observed_observer = model_and_observer()
+        assert observed_model == configured_model
+        assert observed_observer is None
+        inner_judgments: list[JudgmentSummary] = []
+        inner_observer = inner_judgments.append
+        with bind_judgment_observer(inner_observer):
+            rebound = await run_tool_call(function, {}, _context(model_name="nested"), middleware=())
+            assert rebound.value == ("nested", None)
+            assert model_and_observer() == (configured_model, inner_observer)
+            inherited = await run_tool_call(function, {}, _context(model_name=None), middleware=())
+            assert inherited.value == (configured_model, inner_observer)
+            assert model_and_observer() == (configured_model, inner_observer)
         assert current_tool_call() == call
         return await call_next(call.arguments)
 
@@ -151,11 +159,10 @@ async def test_nested_tool_calls_restore_the_model_and_judgment_observer(tmp_pat
     with tool_runtime_context(runtime), bind_judgment_observer(observer):
         result = await run_tool_call(function, {}, _context(model_name=configured_model), middleware=[nested])
         assert result.error is None
-        observed_model = result.value
-        assert observed_model == configured_model
-        restored_model = model()
+        assert result.value == (configured_model, None)
+        restored_model, restored_observer = model_and_observer()
         assert restored_model == previous_model
-        assert current_judgment_observer() is observer
+        assert restored_observer is observer
         assert current_tool_call() is None
 
 
