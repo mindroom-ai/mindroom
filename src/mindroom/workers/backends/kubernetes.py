@@ -1329,7 +1329,7 @@ class _KubernetesWorkerBackend:
         incarnation: str | None = None,
         stop: bool = True,
     ) -> WorkerHandle:
-        """Persist failure state while holding the worker provisioning lock."""
+        """Invalidate cached readiness and stop the worker when required, under the provisioning lock."""
         worker_id = self._worker_id(worker_key)
         deployment = self._resources.read_deployment(worker_id)
         if deployment is None:

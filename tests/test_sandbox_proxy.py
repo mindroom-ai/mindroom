@@ -861,36 +861,36 @@ def test_worker_proxy_transport_timeout_keeps_ready_worker_alive(
 
 
 @pytest.mark.parametrize(
-    ("exception_factory", "failure_reason", "stop"),
+    ("exception_factory", "failure_reason"),
     [
         (
             lambda request: httpx.ConnectError("connection refused", request=request),
             "connection refused",
-            True,
+        ),
+        (
+            lambda request: httpx.RemoteProtocolError("malformed HTTP framing", request=request),
+            "malformed HTTP framing",
         ),
         (
             lambda request: httpx.ReadError("worker read failed", request=request),
             "worker read failed",
-            False,
         ),
         (
             lambda request: httpx.WriteError("worker write failed", request=request),
             "worker write failed",
-            True,
         ),
     ],
 )
 def test_worker_proxy_transport_errors_record_worker_failure(
     exception_factory: Callable[[httpx.Request], Exception],
     failure_reason: str,
-    stop: bool,
 ) -> None:
-    """A read error leaves the worker running; connection refusals and write errors do not."""
+    """A connection that is refused or breaks asks for a recheck without stopping the worker."""
     manager = _run_worker_proxy_request_with_exception(exception_factory)
 
     assert manager.touched == []
     assert manager.failures == [("agent:test", failure_reason)]
-    assert manager.failure_stops == [stop]
+    assert manager.failure_stops == [False]
 
 
 def test_proxy_wraps_tool_calls(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -7845,6 +7845,7 @@ def test_worker_routed_http_error_spares_the_worker_only_for_a_typed_tool_failur
     if worker_failure:
         assert manager.touched == []
         assert [worker_key for worker_key, _reason in manager.failures] == [worker_target.worker_key]
+        assert manager.failure_stops == [True]
     else:
         assert manager.touched == [worker_target.worker_key]
         assert manager.failures == []

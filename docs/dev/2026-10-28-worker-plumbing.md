@@ -35,8 +35,8 @@ From protocol 6 on, a worker or shared runner refuses a request naming another p
 The runner prepares every route in one step with one workspace rule, chosen after characterization tests showed that every request whose `base_dir` is the calling agent's workspace gets the same answer from all six former resolvers; the rule changes answers only where the former resolvers disagreed with one another.
 An explicit `base_dir` that fails confinement is refused, never replaced by a fallback.
 
-A worker counts a failure against itself only when its own typed answer says so, or when no typed answer arrived (for example, a refused connection, a missing route, a rejected token, or a malformed answer); the primary's own request timeouts never do, while a call the runner itself stops at its subprocess deadline answers as a worker failure, as before.
-A connection that breaks mid-answer does not tell the primary whether Kubernetes already started a replacement pod, so the next call rechecks the worker instead of stopping it; Kubernetes named workers still stop because only a new Deployment tells the reply it is starting with an empty worker.
+A typed answer that blames the worker (including when the runner hits its subprocess deadline), an untyped HTTP error, or an invalid or missing result counts as a worker failure; the primary's own timeouts only refresh last use.
+A connection that is refused or breaks does not identify the serving pod, so the next call rechecks the worker instead of stopping it; Kubernetes named workers still stop because only a new Deployment tells the reply it is starting with an empty worker.
 Before, the client guessed from HTTP status codes and response details.
 
 Rejected: sending the call's own environment as explicit values applied last on the worker.

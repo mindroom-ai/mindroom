@@ -7415,11 +7415,13 @@ def test_docker_backend_ready_cache_invalidates_on_launch_spec_mounts_and_ssh_ch
     assert len(user_client.containers.run_calls) == 2
 
 
+@pytest.mark.parametrize("container_status", ["running", "exited"])
 def test_docker_broken_answer_rechecks_worker_without_stopping_it(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    container_status: str,
 ) -> None:
-    """A lost response triggers another health check without restarting the running container."""
+    """Recheck health after a lost response, starting the container only if it exited."""
     backend, fake_client, _sync_calls = _backend(monkeypatch, tmp_path)
     _use_real_wait_for_ready(monkeypatch, backend)
     health_reads: list[str] = []
@@ -7432,6 +7434,8 @@ def test_docker_broken_answer_rechecks_worker_without_stopping_it(
     spec = _spec(backend, _TEST_UNSCOPED_WORKER_KEY)
     first = backend.ensure_worker(spec, now=10.0)
     container = fake_client.containers.by_name[first.worker_id]
+    container.status = container_status
+    container.reload()
     result = backend.record_failure(
         spec.worker_key,
         "answer broke off",
@@ -7440,13 +7444,15 @@ def test_docker_broken_answer_rechecks_worker_without_stopping_it(
         stop=False,
     )
 
-    assert result.status == "ready"
+    assert result.status == ("idle" if container_status == "exited" else "ready")
     assert container.stopped == 0
     assert len(health_reads) == 1
 
     verified = backend.ensure_worker(spec, now=12.0)
 
-    assert verified.startup_count == first.startup_count
+    restarts = int(container_status == "exited")
+    assert container.started == restarts
+    assert verified.startup_count == first.startup_count + restarts
     assert health_reads == [health_reads[0]] * 2
     assert container.stopped == 0
 
