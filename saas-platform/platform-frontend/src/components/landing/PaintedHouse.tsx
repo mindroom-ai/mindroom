@@ -109,7 +109,7 @@ export function PaintedHouse() {
             onFocus={() => setActive(room)}
             onClick={() => setActive(room)}
             style={roomBox(room)}
-            className={`absolute cursor-pointer rounded-xs focus-visible:bg-white/15 motion-safe:transition-colors motion-safe:duration-300 ${room === rooms.attic ? '[clip-path:polygon(49.4%_0,100%_100%,0_100%)]' : ''}`}
+            className={`absolute cursor-pointer rounded-xs [-webkit-tap-highlight-color:transparent] focus-visible:bg-white/15 motion-safe:transition-colors motion-safe:duration-300 ${room === rooms.attic ? '[clip-path:polygon(49.4%_0,100%_100%,0_100%)]' : ''}`}
           />
         ))}
         <svg

@@ -1,7 +1,7 @@
 'use client'
 
 import Link from 'next/link'
-import { Fragment, type ReactNode, useEffect, useRef, useState } from 'react'
+import { Fragment, type CSSProperties, type ReactNode, useEffect, useRef, useState } from 'react'
 import { DarkModeToggle } from '@/components/DarkModeToggle'
 import { PaintedHouse } from '@/components/landing/PaintedHouse'
 import { ProductFilm } from '@/components/landing/ProductFilm'
@@ -205,7 +205,7 @@ function SectionHeading({ title, body, className }: { title: string; body: strin
   return (
     <>
       <h2 className={`${titleClass} text-[clamp(2.2rem,4vw,3.6rem)] ${className}`}>{title}</h2>
-      <p className="mt-5 max-w-[620px] text-[19px] leading-[1.55] text-brand-950/75 dark:text-brand-100/75">{body}</p>
+      <p className="text-pretty mt-5 max-w-[620px] text-[19px] leading-[1.55] text-brand-950/75 dark:text-brand-100/75">{body}</p>
     </>
   )
 }
@@ -232,7 +232,7 @@ function CopyCommand({ command, large = false }: { command: string; large?: bool
 
   return (
     <div
-      className={`flex items-center justify-between gap-3 ${large ? '' : 'rounded-md bg-black py-2 pr-2 pl-4'}`}
+      className={`flex items-center justify-between gap-3 ${large ? '' : 'rounded-md bg-[#07111d] py-2 pr-2 pl-4'}`}
     >
       <pre className={`min-w-0 overflow-x-auto whitespace-pre-wrap font-mono text-gray-100 ${large ? 'text-[17px]' : 'text-sm'}`}>
         <code>
@@ -287,7 +287,7 @@ function RunItYourself() {
   const glass = useLiquidGlass<HTMLDivElement>()
 
   return (
-    <div ref={glass} className="liquid-glass relative overflow-hidden rounded-2xl">
+    <div ref={glass} className="liquid-glass relative overflow-hidden rounded-2xl" style={{ '--glass-container': '#1d2d45' } as CSSProperties}>
       <div className="border-b border-gray-950/8 px-5 py-5 dark:border-white/10 sm:px-6">
         <div className="flex items-center gap-3">
           <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-brand-100 text-brand-700 dark:bg-brand-400/15 dark:text-brand-300">
@@ -295,7 +295,7 @@ function RunItYourself() {
           </span>
           <h3 className="text-lg font-semibold text-gray-950 dark:text-white">Your computer + MindRoom Chat</h3>
         </div>
-        <p className="mt-3 text-sm leading-6 text-gray-600 dark:text-gray-300">Run the backend on your machine with one command and pair it with MindRoom Chat. Your agents, memory, and keys live on your machine, and there is no server to run.</p>
+        <p className="text-pretty mt-3 text-sm leading-6 text-gray-600 dark:text-gray-300">Run the backend on your machine with one command and pair it with MindRoom Chat. Your agents, memory, and keys live on your machine, and there is no server to run.</p>
       </div>
       <div className="p-5 sm:p-6">
         <div role="group" aria-label="Install with" className="mb-4 inline-flex rounded-lg bg-gray-950/5 p-1 dark:bg-white/8">
@@ -319,7 +319,7 @@ function RunItYourself() {
           })}
         </div>
         <CopyCommand key={option.label} command={option.command} />
-        <p className="mt-2 text-xs leading-5 text-gray-500 dark:text-gray-400">{option.note}</p>
+        <p className="text-pretty mt-2 text-xs leading-5 text-gray-500 dark:text-gray-400">{option.note}</p>
         <ol className="mt-6 space-y-5">
           {steps.map(([title, body], index) => (
             <li key={title} className="flex gap-4">
@@ -328,7 +328,7 @@ function RunItYourself() {
               </span>
               <div>
                 <div className="text-sm font-semibold text-gray-950 dark:text-white">{title}</div>
-                <p className="mt-1 text-sm leading-6 text-gray-600 dark:text-gray-300">{body}</p>
+                <p className="text-pretty mt-1 text-sm leading-6 text-gray-600 dark:text-gray-300">{body}</p>
                 {index === steps.length - 1 && <ChatAppLinks />}
               </div>
             </li>
@@ -347,11 +347,11 @@ function UseCaseList({ title, items }: { title: string; items: UseCase[] }) {
   return (
     <div className="mt-[72px]">
       <h3 className={`${titleClass} text-[26px]`}>{title}</h3>
-      <ul aria-label={title} className="mt-[22px] grid grid-cols-2 gap-x-[18px] gap-y-6 sm:grid-cols-3 sm:gap-[22px] lg:grid-cols-6">
+      <ul aria-label={title} className="mt-[22px] grid grid-cols-2 items-start gap-x-[18px] gap-y-6 sm:grid-cols-3 sm:gap-[22px] lg:grid-cols-6">
         {items.map((item) => (
           <li key={item.text}>
-            <AgentAvatar name={item.avatar} size={160} className="w-full" />
-            <p className="mt-3.5 text-[15.5px] leading-[1.45] text-brand-950/75 dark:text-brand-100/75">{item.text}</p>
+            <AgentAvatar name={item.avatar} size="100%" className="aspect-square" />
+            <p className="text-pretty mt-3.5 text-[15.5px] leading-[1.45] text-brand-950/75 dark:text-brand-100/75">{item.text}</p>
           </li>
         ))}
       </ul>
@@ -382,7 +382,7 @@ function PaintedRoom({ reason }: { reason: Reason }) {
             <ArrowRight aria-hidden="true" className="ml-[0.25em] inline size-[0.7em] align-baseline opacity-75 motion-safe:transition-transform motion-safe:group-hover:translate-x-1" />
           </a>
         </h3>
-        <p className={`mt-3 max-w-[56ch] text-[17px] leading-[1.58] ${layout ? 'lg:text-lg' : ''}`}>{body}</p>
+        <p className={`text-pretty mt-3 max-w-[56ch] text-[17px] leading-[1.58] ${layout ? 'lg:text-lg' : ''}`}>{body}</p>
       </div>
     </article>
   )
@@ -536,13 +536,13 @@ export default function LandingPage() {
               <h1 className={`${titleClass} text-[clamp(2.6rem,4.45vw,4.35rem)]`}>
                 AI agents that know you and your work, in a chat app anyone can use.
               </h1>
-              <p className="mt-5 max-w-[530px] text-lg leading-[1.55]">
+              <p className="text-pretty mt-5 max-w-[530px] text-lg leading-[1.55]">
                 A personal agent for your calendar, notes, trips, and homelab, and shared agents for your team&apos;s email, documents, and code.
                 Pick a local model for your private life or a frontier model for hard problems.
               </p>
               <div className="mt-[26px] max-w-[480px] rounded-[18px] bg-brand-950 pt-2 pr-2 pb-3.5 pl-5 text-white [--focus-ring:var(--color-brand-200)] dark:bg-[#0a0920] dark:ring-1 dark:ring-white/15 dark:ring-inset">
                 <CopyCommand command={installOptions[0].command} large />
-                <p className="mt-1 pr-3 text-sm leading-[1.45] text-brand-200/90">{installOptions[0].note}</p>
+                <p className="text-pretty mt-1 pr-3 text-sm leading-[1.45] text-brand-200/90">{installOptions[0].note}</p>
               </div>
               <div className="mt-4 flex flex-wrap gap-3">
                 <a href={installGuideUrl} className={`${heroCtaClass} ${primaryCtaClass}`}>
@@ -603,7 +603,7 @@ export default function LandingPage() {
       <section id="self-host" className="dark relative scroll-mt-[72px] overflow-hidden bg-[#0a1a2b] text-cream [--focus-ring:var(--color-cream)]">
         <div className="mx-auto max-w-7xl px-5 lg:px-8 relative z-10 pt-[104px]">
           <h2 className={`${titleClass} max-w-[21ch] text-[clamp(2.2rem,4vw,3.6rem)]`}>Start on your laptop, grow to your own servers.</h2>
-          <p className="mt-5 max-w-[620px] text-[19px] leading-[1.55] text-cream/80">
+          <p className="text-pretty mt-5 max-w-[620px] text-[19px] leading-[1.55] text-cream/80">
             MindRoom is open source under the Apache 2.0 license, and every option runs the same software.
           </p>
         </div>
@@ -617,19 +617,19 @@ export default function LandingPage() {
                   <Server className="h-5 w-5 shrink-0 text-brand-300" />
                   <h3 className={`${titleClass} text-[26px]`}>Everything on your servers</h3>
                 </div>
-                <p className="mt-3 text-[17px] leading-[1.58] text-cream/80">
+                <p className="text-pretty mt-3 text-[17px] leading-[1.58] text-cream/80">
                   Run the Matrix server, the chat app, and MindRoom yourself with Docker Compose, or on Kubernetes with the Helm charts.
                 </p>
                 <a href={`${docsUrl}deployment/`} className={`mt-4 ${textLinkClass}`}>
                   Deployment guide
                   <ArrowRight className="h-4 w-4" />
                 </a>
-                <p className="mt-6 text-sm text-cream/80">
+                <p className="text-pretty mt-6 text-sm text-cream/80">
                   Need help with an on-premises deployment?{' '}
                   <a href="mailto:sales@mindroom.chat" className={textLinkClass}>Email sales@mindroom.chat</a>
                 </p>
               </article>
-              <p id="hosted" className="mt-7 scroll-mt-24 text-sm leading-6 text-cream/80">
+              <p id="hosted" className="text-pretty mt-7 scroll-mt-24 text-sm leading-6 text-cream/80">
                 Hosted MindRoom isn’t accepting new customers.{' '}
                 <Link href="/auth/login" className={textLinkClass}>Sign in</Link> to your existing workspace.
               </p>
@@ -639,18 +639,18 @@ export default function LandingPage() {
       </section>
 
       <section className="grid overflow-hidden bg-dusk-ground text-cream [--focus-ring:var(--color-cream)]">
-        <img src="/house/dusk.avif" alt="" width={2560} height={1097} loading="lazy" decoding="async" className="col-start-1 row-start-1 h-[680px] w-full object-cover object-[77%_100%] [mask-image:linear-gradient(#000_88%,transparent)] lg:aspect-[3024/1296] lg:h-auto" />
+        <img src="/house/dusk.avif" alt="" width={2560} height={1097} loading="lazy" decoding="async" className="col-start-1 row-start-1 h-[680px] w-full object-cover object-[77%_100%] [mask-image:linear-gradient(transparent,#000_16%,#000_88%,transparent)] lg:aspect-[3024/1296] lg:h-auto" />
         <div className="relative col-start-1 row-start-1 self-start">
           <div className="mx-auto max-w-7xl px-5 lg:px-8 pt-14 lg:pt-[5.5vw]">
             <h2 className={`${titleClass} text-[clamp(2.6rem,5.4vw,5rem)]`}>
               Run MindRoom<br />today.
             </h2>
-            <p className="mt-4 text-xl">Install it on your computer with one command.</p>
+            <p className="text-pretty mt-4 text-xl">Install it on your computer with one command.</p>
             <div className="mt-[30px] flex flex-wrap gap-3">
               <a href={installGuideUrl} className={`${heroCtaClass} bg-cream text-brand-950 hover:bg-white`}>
                 Get started
               </a>
-              <a href={githubUrl} target="_blank" rel="noopener noreferrer" className={`${heroCtaClass} text-cream ring-[1.5px] ring-cream/50 ring-inset hover:bg-cream/10`}>
+              <a href={githubUrl} target="_blank" rel="noopener noreferrer" className={`${heroCtaClass} bg-brand-950/60 text-cream ring-1 ring-cream/30 ring-inset hover:bg-brand-950/75`}>
                 View on GitHub
               </a>
             </div>
