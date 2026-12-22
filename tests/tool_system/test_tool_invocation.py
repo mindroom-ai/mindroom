@@ -115,7 +115,7 @@ async def test_current_call_exposes_session_state_and_identity() -> None:
 
 @pytest.mark.asyncio
 async def test_nested_tool_calls_restore_the_model_and_judgment_observer(tmp_path: Path) -> None:
-    """Rebinding a model also selects the runtime's judgment hooks, without leaking either scope."""
+    """A model override clears an unrelated observer in a hookless runtime and restores both scopes on exit."""
     previous_model = "previous"
     configured_model = "configured"
     runtime = make_test_tool_runtime_context(
@@ -770,7 +770,7 @@ async def test_cancelling_a_queued_leaf_prevents_it_starting_before_its_owner_se
             pool.submit(release.wait, SETTLE_TIMEOUT_SECONDS)
             try:
                 pending = asyncio.create_task(run_sync_tool_entrypoint(ran.set))
-                await asyncio.sleep(0)  # Let the call queue its offload behind the occupied thread.
+                await asyncio.sleep(0)
                 pending.cancel()
                 with pytest.raises(asyncio.CancelledError):
                     await pending

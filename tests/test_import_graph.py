@@ -228,6 +228,19 @@ print(json.dumps({{"banned": banned, "third_party": third_party}}))
 """
 
 
+def _run_script(probe: str, *, cwd: Path | None = None) -> str:
+    result = subprocess.run(
+        [sys.executable, "-c", probe],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stderr
+    return result.stdout
+
+
 def _run_probe(probe: str) -> list[str]:
     result = subprocess.run(
         [sys.executable, "-c", probe],
@@ -330,8 +343,8 @@ async def main():
         nonlocal tool_thread
         tool_thread = threading.get_ident()
         calls.append({"text": text})
-        assert current_tool_call().context.model_name == "configured"
-        assert get_tool_runtime_context() is None
+        assert current_tool_call().context.model_name == "configured", "Wrong active model in echo"
+        assert get_tool_runtime_context() is None, "Unexpected ambient runtime in echo"
         return text.upper()
 
     model = ScriptedModel([request_tools(tool_call("echo", "c1", **original_arguments)), answer("Done.")])
@@ -349,25 +362,17 @@ async def main():
         hooks=NO_HOOKS, persist=None, request_template=EMPTY_REQUEST,
     ))
     assert blocked_imports == [], f"Unexpected imports: {blocked_imports!r}"
-    assert calls == [original_arguments]
-    assert tool_thread != loop_thread
     result = model.requests[-1].messages[-1]
     tool_result = (result.role, result.tool_call_id, result.content)
     assert tool_result == ("tool", "c1", "HELLO"), f"Unexpected tool result: {tool_result!r}"
+    assert calls == [original_arguments]
+    assert tool_thread != loop_thread
     assert finished.status is RunStatus.completed
     assert finished.content == "Done."
 
 asyncio.run(main())
 """
-    result = subprocess.run(
-        [sys.executable, "-c", probe],
-        cwd=Path(__file__).resolve().parents[1],
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=120,
-    )
-    assert result.returncode == 0, result.stderr
+    _run_script(probe, cwd=Path(__file__).resolve().parents[1])
 
 
 def test_plugin_api_defers_memory_storage() -> None:
@@ -406,8 +411,7 @@ class BlockDelivery:
 sys.meta_path.insert(0, BlockDelivery())
 {statement}
 """
-    result = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, check=False, timeout=120)
-    assert result.returncode == 0, result.stderr
+    _run_script(probe)
 
 
 @pytest.mark.parametrize(
@@ -479,10 +483,7 @@ def test_desktop_app_observation_imports_without_posix_only_modules() -> None:
     posix_only = ("mindroom.desktop.login_environment", "mindroom.desktop.shell_prompt")
     probe = _WINDOWS_DESKTOP_PROBE.format(commands=commands, modules=app_observation_modules, posix_only=posix_only)
 
-    result = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, check=False, timeout=120)
-
-    assert result.returncode == 0, result.stderr
-    payload = json.loads(result.stdout)
+    payload = json.loads(_run_script(probe))
     assert payload["help"] == {" ".join(command): 0 for command in commands}
     assert payload["posix_only"] == [], "screenshot-only Desktop loaded folder or shell modules"
 
@@ -537,16 +538,7 @@ module = importlib.import_module("mindroom.workers.worker_retirement")
 loaded = sorted(name for name in set(sys.modules) - baseline if name.startswith("mindroom"))
 print(json.dumps({"exports": module.__all__, "loaded": loaded}))
 """
-    result = subprocess.run(
-        [sys.executable, "-c", probe],
-        capture_output=True,
-        check=False,
-        text=True,
-        timeout=120,
-    )
-
-    assert result.returncode == 0, result.stderr
-    assert json.loads(result.stdout) == {
+    assert json.loads(_run_script(probe)) == {
         "exports": [
             "open_worker_state_root",
             "read_worker_identity",

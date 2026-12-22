@@ -55,7 +55,7 @@ class SyncToolCompletionTracker:
     The call's own synchronous entrypoint is a leaf, and so is each synchronous body or worker request that its code
     starts through other tools' callables, such as a plugin calling ``toolkit_functions``; they all share the call's
     executor and its owner.
-    ``executor`` runs the entrypoint; ``None`` uses the event loop's default executor.
+    The owner's ``executor`` takes precedence over the call's executor; without either, the loop's default runs it.
     An owner that supplies an executor also runs and retains the blocking call an async
     entrypoint offloads, such as a worker proxy request, so its capacity covers that thread.
     The owner makes it on its own event loop, the only one its leaves may start from.
