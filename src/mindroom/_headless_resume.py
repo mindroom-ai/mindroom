@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
 from mindroom._headless_approvals import PAUSE_RECORD_KEY, PauseRecord, normalized_decision
 from mindroom.agent_loop.build import tool_owners_by_agent
 from mindroom.agents import create_agent
-from mindroom.ai import ai_response, run_delegated_child_response
+from mindroom.ai import TurnResult, ai_response, run_delegated_child_response
 from mindroom.ai_policy import agent_ai_policy_scope
 from mindroom.ai_run_metadata import build_ai_run_metadata_content
 from mindroom.approval.resume import ResumeRunner, approval_decisions
@@ -31,6 +31,7 @@ from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.owner_run_options import restore_owner_run, resume_owner_run
 from mindroom.response_turn import (
     CompletedAttempt,
+    HandledAttempt,
     ResponsePausedForApproval,
     TurnResume,
     collect_streamed_response_content,
@@ -43,7 +44,7 @@ from mindroom.tool_jobs.consumption import set_consumption_storage
 from mindroom.tool_jobs.execution_scope import owned_tool_execution
 from mindroom.tool_jobs.settings import background_tool_jobs_enabled
 from mindroom.tool_system.context_bound_streams import closing_async_stream
-from mindroom.tool_system.events import CollectedStreamPresentation, append_stream_text
+from mindroom.tool_system.events import CollectedStreamPresentation, FailedReply, append_stream_text
 from mindroom.tool_system.runtime_context import current_plugins
 from mindroom.usage.turn_storage import prior_approval_provider_calls
 
@@ -51,7 +52,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 
     from mindroom._headless_approvals import HeadlessApprovalDecision, HeadlessApprovalRequest
-    from mindroom.ai import AIStreamChunk, TurnResult
+    from mindroom.ai import AIStreamChunk
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.history.session_context import ScopeSessionContext
@@ -60,7 +61,14 @@ if TYPE_CHECKING:
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
     from mindroom.turn_model import TurnModel
 
-__all__ = ["PausedReply", "continue_reply", "decided_reply", "load_paused_reply", "settle_undecided_reply"]
+__all__ = [
+    "PausedReply",
+    "continue_reply",
+    "decided_reply",
+    "load_paused_reply",
+    "settle_undecided_reply",
+    "unreadable_reply",
+]
 
 
 @dataclass(frozen=True)
@@ -99,6 +107,19 @@ def load_paused_reply(
             scope = load_scope_session_from_storage(owner, session_id, open_store, execution_identity=identity)
             return PausedReply(scope, run, record)
     return None
+
+
+async def unreadable_reply(
+    error: Exception,
+    ctx: ResponseTurnContext,
+    paths: RuntimePaths,
+    _config: Config,
+    **_options: object,
+) -> TurnResult:
+    """Answer a send whose conversation cannot be read as the turn driver would, since a call may wait in it."""
+    failure = log_reply_error(error, ctx.entity_label, runtime_paths=paths)
+    failed = HandledAttempt(FailedReply(failure.plain_text, error), error_info=failure.to_wire())
+    return TurnResult(failure.plain_text, failed=failed, stop_reason="error")
 
 
 async def settle_undecided_reply(paused: PausedReply) -> None:

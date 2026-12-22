@@ -38,7 +38,13 @@ from mindroom._headless_config import (
     validated_config,
 )
 from mindroom._headless_gateway import agent_cli_scope, take_turn_readiness, take_turn_result_callback
-from mindroom._headless_resume import continue_reply, decided_reply, load_paused_reply, settle_undecided_reply
+from mindroom._headless_resume import (
+    continue_reply,
+    decided_reply,
+    load_paused_reply,
+    settle_undecided_reply,
+    unreadable_reply,
+)
 from mindroom._headless_team import run_detached_team
 from mindroom._headless_workflow import (
     execute_tool_workflow,
@@ -1386,8 +1392,14 @@ class HeadlessSession:
         undelivered: tuple[str, ...] | None = None
         pending: tuple[HeadlessApprovalRequest, ...] = ()
         try:
-            paused = await self._paused_reply(opened) if self._storage is not None else None
-            answer, model_name = ai_response, None
+            paused, answer, model_name = None, ai_response, None
+            if self._storage is not None:
+                try:
+                    paused = await self._paused_reply(opened)
+                except Exception as error:
+                    if decisions is not None:
+                        raise
+                    answer = partial(unreadable_reply, error)
             if decisions is not None:
                 paused = decided_reply(paused, decisions, identity.requester_id)
                 if self._paused_ledger is not None and self._paused_ledger[0] == paused.run.run_id:

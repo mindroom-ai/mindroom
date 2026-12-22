@@ -360,6 +360,21 @@ async def test_an_expired_call_is_denied(tmp_path: Path, monkeypatch: pytest.Mon
 
 
 @pytest.mark.asyncio
+async def test_an_unreadable_conversation_still_fails_the_send(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Looking for a waiting call reports broken storage as the turn itself does, and sends nothing to the model."""
+    library = Library(tmp_path, monkeypatch, answer("Hello"))
+    async with library.session(pause_for_approval=False) as session:
+        await session.send("Hello")
+        [database] = tmp_path.rglob("coder.db")
+        for file in database.parent.glob("coder.db*"):
+            file.write_bytes(b"not a database" * 500)
+        result = await session.send("Still there?")
+    assert (result.stop_reason, result.failed, len(library.model.requests)) == ("error", True, 1)
+    assert result.error is not None
+    assert result.error.message == "file is not a database"
+
+
+@pytest.mark.asyncio
 async def test_a_private_agent_keeps_a_pause_to_its_requester(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The same session ID names another conversation for another person."""
     library = Library(tmp_path, monkeypatch, calls(_read()), answer("Hello Bob"))
