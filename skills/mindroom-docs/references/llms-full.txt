@@ -7348,6 +7348,7 @@ Users answer where the question was asked, in its thread or in the main room, in
 - **Reaction**: click one of the option emojis on the question.
 - **Text**: send just the option number, a single digit from `1` to `5`.
   When several questions there are unanswered, a number answers the oldest question from each agent that asked one; react to answer a specific question.
+  A plugin that answers for a person, such as a Slack button, answers its own question.
 
 Either way, the agent that asked receives the question text and the selected option's label and value, and continues the conversation there.
 Each question accepts one answer, and questions stay answerable across restarts.
@@ -22003,6 +22004,7 @@ It does not parse `SKILL.md` contents or evaluate skill eligibility, and it does
 
 `PLUGIN_API_VERSION` in `mindroom.plugin_api` is the version, as `(major, minor)`, of what this page and [Hooks](https://docs.mindroom.chat/hooks/) let plugins use: the manifest format, and the names they say to import from `mindroom.plugin_api` and the other modules they name.
 A change that only adds to the API bumps the minor version, so a plugin written for an earlier minor of the same major keeps working.
+Plugin API 1.72 adds [`tool_approval_arguments`](#deciding-approvals-from-a-plugin), [`answer_interactive_question`](#answering-interactive-questions-from-a-plugin), and [`ResponseResult.interactive_prompt` and `revision_event_id`](https://docs.mindroom.chat/hooks/#message-objects).
 Plugin API 1.71 adds optional `ProviderCall.codex_usage_scope`, an opaque key for retained personal Codex usage attribution.
 It does not contain requester IDs, connection names, or credentials.
 Plugins that create provider attempts can leave it unset.
@@ -23709,7 +23711,7 @@ For an entrypoint, record a reference to the entire reusable source on each turn
 A deferred `store_conversation` receives the completed reply's frozen tuple, including contributions after approval, and `ctx.expose()` has no effect there or on detached calls.
 Exposure records are provenance, not permission to publish.
 Plugin API 1.71 does not provide a send-time authorization hook that rechecks reply memory against the live audience.
-Use non-secret strings and see [Reply memory exposures](https://docs.mindroom.chat/hooks/#reply-memory-exposures) for the snapshots, approval retention, and delivered event ID.
+Use non-secret strings and see [Reply memory exposures](https://docs.mindroom.chat/hooks/#reply-memory-exposures) for the snapshots and approval retention.
 
 ## Event sources
 
@@ -24394,7 +24396,9 @@ async def on_button(approval_id: str, user_id: str, choice: str) -> None:
 ```
 
 Before offering an approve button, check `ctx.approval.approvable` and `ctx.approval.arguments_truncated`.
-If the preview is truncated but the card is approvable, direct the requester to the Matrix card to review the full arguments.
+If the preview is truncated but the card is approvable, show the requester the full arguments before they approve: `await tool_approval_arguments(approval_id, *, acting_user_id)` returns them as the card shows them, or you can link to the Matrix card.
+Reading uses the same access rules as deciding and raises `ToolApprovalDecisionRefusedError` if access is refused or the card is not approvable.
+It raises `LookupError` for an unknown or finished approval and `RuntimeError` when MindRoom is not running, the card cannot be read, or it is called during a tool call.
 If the card is not approvable, offer only a deny button: approving raises `ToolApprovalDecisionRefusedError` without deciding the card, while denying still works.
 
 `await decide_tool_approval(approval_id, *, acting_user_id, approve, auto_approve_minutes=None, reason=None)` records the requester's decision and edits the card.
@@ -24410,7 +24414,35 @@ A timed approval also raises `ToolApprovalDecisionRefusedError` if the card does
 It raises `RuntimeError` if MindRoom is not running, if the agent that posted the card is not in its room, if the homeserver's current membership could not be verified, or if called during a tool call.
 MindRoom trusts the `acting_user_id` it is given, so the plugin must verify who answered, such as by mapping a Slack user to the Matrix ID they linked, before deciding for them.
 **Security for Matrix-based plugins:** Verify the sender is a real human and ignore messages marked `io.mindroom.agent_authored`, even when their Matrix sender looks like the requester. Otherwise an agent could trigger approvals on a user's behalf.
-A plugin that uses it declares `"mindroom_plugin_api": "1.47"` in its manifest.
+Declare `"mindroom_plugin_api": "1.47"` or higher to use `decide_tool_approval`, and `"mindroom_plugin_api": "1.72"` or higher to use `tool_approval_arguments`.
+
+## Answering interactive questions from a plugin
+
+A plugin can offer the options of an agent's [interactive question](https://docs.mindroom.chat/interactive/) somewhere else, such as buttons in a chat app, by calling `answer_interactive_question` from `mindroom.plugin_api` when someone picks one:
+
+```python
+from mindroom.plugin_api import InteractiveAnswerRefusedError, answer_interactive_question
+
+
+async def on_button(question_event_id: str, revision_event_id: str, user_id: str, option: int) -> None:
+    # user_id is the Matrix ID of the person who pressed the button, as the plugin verified it.
+    try:
+        await answer_interactive_question(
+            question_event_id, revision_event_id=revision_event_id, option=option, acting_user_id=user_id,
+        )
+    except InteractiveAnswerRefusedError as error:
+        ...  # Show the person str(error).
+```
+
+Use the [after-response hook](https://docs.mindroom.chat/hooks/#message-objects) to build the buttons from `interactive_prompt`: keep `response_event_id` as `question_event_id` and `revision_event_id` with them.
+The numeric keys `"1"` through `"n"` of `options` and `option_labels` give the button order; pass the selected number as an `int`.
+MindRoom posts the answer on the person's behalf as "<name> chose <number>: <label>", targeting only that question revision even if older questions are still open.
+The result's `status` is `"submitted"` when Matrix accepted the message, not necessarily when it won the selection.
+It is `"already_answered"` if the revision was already answered or `"not_found"` if it is no longer visible, is unknown, or its agent is not running.
+It raises `InteractiveAnswerRefusedError` if the person cannot send messages or use the agent in that room, the room is a contact room, or the option does not exist.
+It raises `TypeError` if `option` is not an `int`, and `RuntimeError` if MindRoom is not running, no MindRoom account is in the room, the room's membership could not be verified, the answer could not be sent, or it is called during a tool call.
+MindRoom trusts the `acting_user_id` it is given, so the plugin must verify who answered before answering for them.
+A plugin that uses it declares `"mindroom_plugin_api": "1.72"` in its manifest.
 
 ## People, agents, and administrators
 
@@ -25325,7 +25357,6 @@ Direct workflow replies also report `shown=False` for their workflow start, sinc
 In plugin API `1.67`, `BeforeResponseContext`, `FinalResponseTransformContext`, and `AfterResponseContext` expose `ctx.memory_exposures`, an immutable `tuple[MemoryExposure, ...]` captured at each hook dispatch, or `()` if none were recorded.
 Each `MemoryExposure` has a `backend` selector and an opaque `token` recorded by a [memory provider](https://docs.mindroom.chat/plugins/#prompt-reuse-and-reply-references).
 These are the contributions recorded for this reply, in recording order with repetitions preserved, not a deduplicated log of provenance for the reply text or its history.
-In `message:after_response`, `ctx.result.response_event_id` identifies the delivered message; for an edit it is the original visible event's ID, not the Matrix edit receipt.
 A reply that pauses for tool approval retains these references when it resumes, and MindRoom can store them in the approval continuation in plaintext until the continuation is deleted.
 Tokens must therefore be non-secret references, never memory text, credentials, or permission to read a record.
 
@@ -25381,8 +25412,16 @@ ResponseResult(
     delivery_kind: str,  # "sent" or "edited"
     response_kind: str,
     envelope: MessageEnvelope,
+    *,
+    interactive_prompt: InteractivePrompt | None = None,
+    revision_event_id: str | None = None,
 )
 ```
+
+In `message:after_response`, `ctx.result.response_event_id` identifies the delivered message; for an edit it is the original visible event's ID, not the Matrix edit receipt.
+`ctx.result.revision_event_id` is the Matrix receipt ID for this delivery (the edit's own ID for an edit).
+If `ctx.result.interactive_prompt` is present, keep both IDs with the buttons and use the numeric keys `"1"` through `"n"` in `options` and `option_labels` for their order.
+Pass the selected number as an `int` to [`answer_interactive_question`](https://docs.mindroom.chat/plugins/#answering-interactive-questions-from-a-plugin).
 
 `TurnIntent` is one of `"user_message"`, `"managed_message"`, `"router_handoff"`, `"router_notice"`, `"scheduled_fire"`, `"external_trigger"`, `"hook_message"`, `"hook_dispatch"`, `"trusted_internal_relay"`, or `"job_follow_up"`.
 `origin.may_dispatch_without_mention` is true for `hook_dispatch`, `external_trigger`, `router_handoff`, and `scheduled_fire` turns.

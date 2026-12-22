@@ -132,6 +132,10 @@ _EXPORTS = [
     "HookRoomStateEventsQuerier",
     "HookRoomStateSnapshotQuerier",
     "Image",
+    "InteractiveAnswerRefusedError",
+    "InteractiveAnswerResult",
+    "InteractiveAnswerStatus",
+    "InteractivePrompt",
     "JudgmentCompletedContext",
     "JudgmentSummary",
     "ManagedEntity",
@@ -217,6 +221,7 @@ _EXPORTS = [
     "WorkerServiceError",
     "WorkerServiceState",
     "WorkflowPlan",
+    "answer_interactive_question",
     "atlassian_connection_oauth_provider",
     "automation",
     "automation_threads",
@@ -263,6 +268,7 @@ _EXPORTS = [
     "shared_room_ids",
     "stop_worker_service",
     "tool",
+    "tool_approval_arguments",
     "toolkit_functions",
     "write_agent_file",
     "write_file_within_root",
@@ -416,7 +422,9 @@ _SIGNATURES = {
         "placement)"
     ),
     "ResponseDraft": "(response_text, response_kind, tool_trace, extra_content, envelope, suppress)",
-    "ResponseResult": "(response_text, response_event_id, delivery_kind, response_kind, envelope)",
+    "ResponseResult": (
+        "(response_text, response_event_id, delivery_kind, response_kind, envelope, *, interactive_prompt, revision_event_id)"
+    ),
     "RoomMemberJoinedContext": (
         f"({_HOOK}, agent_name, room_id, event_id, user_id, sender_id, display_name, avatar_url, membership, "
         f"prev_membership, *, {_HOOK_HELPERS})"
@@ -444,6 +452,8 @@ _SIGNATURES = {
         f"({_TOOL_HOOK}, tool_name, arguments, agent_name, room_id, thread_id, requester_id, session_id, result, "
         "error, blocked, duration_ms, message_received_depth, shown)"
     ),
+    "InteractiveAnswerResult": "(status)",
+    "InteractivePrompt": "(creator_agent, question_text, options, option_labels, source_event_id, recommended_key)",
     "ToolApprovalDecisionResult": "(status)",
     "ToolBatchCall": "(*, tool_call_id, tool_name, index, arguments, paused)",
     "ToolBeforeBatchContext": (
@@ -503,6 +513,7 @@ _SIGNATURES = {
     "current_execution_identity": "()",
     "current_plugin_context": "(plugin_name)",
     "decide_tool_approval": "(approval_id, *, acting_user_id, approve, auto_approve_minutes, reason)",
+    "answer_interactive_question": "(question_event_id, *, revision_event_id, option, acting_user_id)",
     "dump_worker_target": "(target)",
     "emit_custom_event": "(plugin_name, event_name, payload)",
     "ensure_worker_service": "(context, service, target)",
@@ -553,6 +564,7 @@ _SIGNATURES = {
         "(function, /, *, name, description, returns, offer_background_after, offer_output_path, read_only, "
         "required_capability, capability_verifier, capability_error_formatter)"
     ),
+    "tool_approval_arguments": "(approval_id, *, acting_user_id)",
     "toolkit_functions": "(toolkit)",
     "write_agent_file": "(raw_path, payload, *, workspace_root, file_access)",
     "write_file_within_root": "(root, relative_path, payload, *, file_mode, dir_mode, exclusive)",
@@ -566,6 +578,7 @@ _ANNOTATION_TYPES = [
     "EventSourceReceiptReadError",
     "MemoryCallContext",
     "MemoryResult",
+    "InteractiveAnswerRefusedError",
     "OAuthConnectionRequired",
     "OAuthProviderError",
     "RuntimePaths",
@@ -932,7 +945,7 @@ _ELSEWHERE_SIGNATURES = {
 }
 
 # The plugin API version these pins describe, and their digest.
-_PINNED_VERSION = ((1, 71), "cf9d9a436dd88804ec9353132bc62ebc17f5679a3cc997751cfefb5088657bfc")
+_PINNED_VERSION = ((1, 72), "53b1de6da4ef72a4b4e4b4130560d3e08c3062553c7aca70247e535573bb3851")
 
 
 def _is_enum(obj: object) -> bool:
@@ -1261,6 +1274,11 @@ def test_approval_info_types_resolve_runtime_annotations() -> None:
     assert request_hints["expires_at"] is datetime
     assert request_hints["scheduled_for"] == datetime | None
     assert decision_hints["outcome"] is plugin_api.ApprovalOutcome
+
+
+def test_response_result_resolves_runtime_annotations() -> None:
+    """Plugins can inspect the interactive prompt's type at runtime."""
+    assert get_type_hints(plugin_api.ResponseResult)["interactive_prompt"] == plugin_api.InteractivePrompt | None
 
 
 def test_event_source_receipt_types_resolve_runtime_annotations() -> None:

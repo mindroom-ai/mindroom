@@ -20,6 +20,7 @@ from mindroom.coalescing.ingress_ticket import IngressTicket
 from mindroom.coalescing.policy import submission_marker_from_source
 from mindroom.commands.parsing import CommandType, command_input
 from mindroom.config.judgment_resolution import participation as agent_participation
+from mindroom.constants import INTERACTIVE_ANSWER_TARGET_KEY
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
 from mindroom.dispatch_handoff import (
     DispatchEvent,
@@ -353,6 +354,8 @@ class TurnIngress:
                     source_event_id=prepared_event.event_id,
                 )
                 return TurnDispatchOutcome.DEFERRED
+        if facts.trusted_user_relay and isinstance(content, dict) and INTERACTIVE_ANSWER_TARGET_KEY in content:
+            return TurnDispatchOutcome.INTENTIONALLY_IGNORED
         command_text = dispatch_prompt_for_event(prepared_event)
         is_command = command_for(facts, command_text) is not None
         if (

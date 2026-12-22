@@ -54,6 +54,7 @@ if TYPE_CHECKING:
 
     from .approval_continuations import ApprovalContinuation
     from .backend import Backend, Transaction, TransactionBackend
+    from .interactive_questions import AnswerableQuestion
     from .models import (
         AdmissionResult,
         InboundEvent,
@@ -260,6 +261,23 @@ class EventJournalStore:
                 selection_key=selection_key,
                 source_event_id=source_event_id,
                 eligible_principal_ids=eligible_principal_ids,
+            ),
+        )
+
+    async def answerable_interactive_question(
+        self,
+        question_event_id: str,
+        *,
+        revision_event_id: str,
+        principal_ids: tuple[str, ...],
+    ) -> AnswerableQuestion | None:
+        """Return the named revision if it is still visible to its owner."""
+        return await self.backend.read(
+            partial(
+                interactive_questions.answerable_question,
+                question_event_id=question_event_id,
+                revision_event_id=revision_event_id,
+                principal_ids=principal_ids,
             ),
         )
 
