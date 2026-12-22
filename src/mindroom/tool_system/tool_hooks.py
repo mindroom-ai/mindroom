@@ -56,11 +56,7 @@ from mindroom.hooks.types import (
 from mindroom.llm.request_context import current_llm_request_log_context
 from mindroom.llm.runs import denial_note_for
 from mindroom.logging_config import get_logger
-from mindroom.oauth.providers import (
-    OAuthConnectionRequired,
-    is_oauth_connection_required_result,
-    oauth_connection_required_payload,
-)
+from mindroom.oauth.providers import OAuthConnectionRequired, oauth_connection_required_payload
 from mindroom.redaction import REDACTED, redact_issued_tokens
 from mindroom.secret_requests import secret_holder, temporary_secrets
 from mindroom.timing import elapsed_ms_since, emit_timing_event
@@ -95,6 +91,7 @@ from mindroom.tool_system.tool_function import (
     ToolOutcome,
     ToolValue,
     check_turn_restrictions,
+    is_oauth_connection_required_result,
     is_output_error_receipt,
     observe_raw_tool_result,
     turn_restrictions_refusal,

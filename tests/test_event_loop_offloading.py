@@ -23,11 +23,10 @@ from mindroom.delegation.personas import _inline_persona
 from mindroom.execution_preparation import _PreparedExecutionContext
 from mindroom.history.request_messages import TurnMessages
 from mindroom.history.types import PreparedHistoryState
-from mindroom.hooks.enrichment import render_transient_context
 from mindroom.knowledge.availability import KnowledgeAvailability
 from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
 from mindroom.knowledge.registry import PublishedIndexResolution, get_published_index
-from mindroom.llm.messages import Message, system_text
+from mindroom.llm.messages import Message, render_transient_context, system_text
 from mindroom.llm.provider import ModelRequest
 from mindroom.memory.file_backend import FileMemoryBackend
 from mindroom.memory.functions import MemoryPromptParts

@@ -29,13 +29,12 @@ from mindroom.credentials.manager import get_runtime_shared_credentials_manager
 from mindroom.history.conversation_text import own_thread_message
 from mindroom.history.interrupted_replay import render_stopped_attempt
 from mindroom.history.summary_message import compaction_summary_message
-from mindroom.hooks.enrichment import render_transient_context
 from mindroom.judgment.observation import bind_judgment_observer
 from mindroom.judgment.state import JudgmentMessage
 from mindroom.judgment.typesafe import _PINNED_MODEL
 from mindroom.llm.media import File, Image
 from mindroom.llm.message_meta import MessageMeta
-from mindroom.llm.messages import MEDIA_FOLLOW_UP_TEXT, Message
+from mindroom.llm.messages import MEDIA_FOLLOW_UP_TEXT, Message, render_transient_context
 from mindroom.model_defaults import OPENAI_DECISIONS_MODEL
 from mindroom.participation import ParticipationDecision, ParticipationGate
 from mindroom.participation_hook import participation_hook

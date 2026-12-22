@@ -138,7 +138,6 @@ ALLOWED_UPWARD_LAYER_EDGES = frozenset(
         ("orchestration", "api"),
         ("private_storage", "tool_system"),
         ("private_storage", "workers"),
-        ("providers", "hooks"),
         ("providers", "tool_system"),
         ("room_tree", "custom_tools"),
         ("session_storage", "delegation"),

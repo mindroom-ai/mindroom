@@ -6,8 +6,8 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Literal
 
 from mindroom.commands.parsing import command_input, parse_goal_text
-from mindroom.event_journal.goals import objective_error
 from mindroom.final_delivery import Completed, Failed, FailureCause, Owed, Suppressed, Suppression
+from mindroom.goal_rules import objective_error
 from mindroom.llm.runs import RUN_LOOP_STOP_REASON
 from mindroom.owner_run_options import OwnerRun
 from mindroom.reply_lifecycle import SettleGoal

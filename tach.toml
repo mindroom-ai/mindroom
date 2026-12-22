@@ -652,6 +652,7 @@ depends_on = [
     "mindroom.constants",
     "mindroom.matrix_content_keys",
     "mindroom.run_metadata_keys",
+    "mindroom.goal_rules",
     "mindroom.event_journal.history_recovery",
     "mindroom.response_sources",
     "mindroom.history.types",
@@ -679,9 +680,6 @@ visibility = [
     "mindroom.approval.placement",
     "mindroom.approval.resume",
     "mindroom.commands.goal_commands",
-    "mindroom.owner_run_options",
-    "mindroom.goal_mode",
-    "mindroom.goal_admission",
     "mindroom.orchestrator",
     "mindroom.agent_cli.delegation",
     "mindroom.agent_reply_membership_sync",
@@ -2650,6 +2648,7 @@ depends_on = [
     "mindroom.server_fetch_httpx2",
     "mindroom.server_fetch_url",
     "mindroom.credentials.service_names",
+    "mindroom.tool_system.tool_function",
 ]
 visibility = [
     "mindroom.api.connections",
@@ -2689,7 +2688,6 @@ visibility = [
     "mindroom.reactive_triggers.github_pr",
     "mindroom.slack.oauth",
     "mindroom.tool_system.google_workspaces",
-    "mindroom.tool_system.invocation",
     "mindroom.tool_system.tool_hooks",
     "mindroom.mcp.oauth",
     "mindroom.oauth.registry",
@@ -2721,7 +2719,6 @@ expose = [
     "OAuthTokenResponseBodyError",
     "OAuthTokenResult",
     "OAuthUserFacingError",
-    "is_oauth_connection_required_result",
     "is_oauth_loopback_hostname",
     "is_terminal_oauth_refresh_error_code",
     "is_valid_hosted_oauth_callback_for_request",
@@ -5911,7 +5908,6 @@ depends_on = [
     "mindroom.history.request_messages",
     "mindroom.history.summary_message",
     "mindroom.history.types",
-    "mindroom.hooks.enrichment",
     "mindroom.llm",
     "mindroom.providers.names",
 ]
@@ -6076,7 +6072,7 @@ visibility = ["mindroom.providers.anthropic.messages", "mindroom.providers.claud
 
 [[modules]]
 path = "mindroom.providers.cache_ladder"
-depends_on = ["mindroom.hooks.enrichment", "mindroom.providers.claude_wire_blocks"]
+depends_on = ["mindroom.llm", "mindroom.providers.claude_wire_blocks"]
 visibility = ["mindroom.providers.anthropic.prompt_cache", "mindroom.providers.openai.openrouter_cache"]
 
 [[modules]]
@@ -10952,7 +10948,6 @@ depends_on = [
     "mindroom.tool_system.progress",
     "mindroom.tool_system.tool_function",
     "mindroom.logging_config",
-    "mindroom.workspaces",
 ]
 
 [[modules]]
@@ -11332,7 +11327,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.owner_run_options"
 depends_on = [
-    "mindroom.event_journal",
+    "mindroom.goal_rules",
     "mindroom.history.interrupted_replay",
     "mindroom.llm",
     "mindroom.reply_scope",
@@ -11366,9 +11361,20 @@ visibility = [
 ]
 
 [[modules]]
+path = "mindroom.goal_rules"
+depends_on = []
+visibility = [
+    "mindroom.agent_loop",
+    "mindroom.event_journal",
+    "mindroom.goal_admission",
+    "mindroom.goal_mode",
+    "mindroom.owner_run_options",
+]
+
+[[modules]]
 path = "mindroom.goal_mode"
 depends_on = [
-    "mindroom.event_journal",
+    "mindroom.goal_rules",
     "mindroom.run_metadata_keys",
     "mindroom.tool_system.owner_tools",
     "mindroom.tool_system.tool_function",
@@ -11433,7 +11439,6 @@ depends_on = [
     "mindroom.failure_text",
     "mindroom.tool_system.runtime_context",
     "mindroom.tool_system.sync_entrypoint",
-    "mindroom.oauth.providers",
 ]
 
 [[modules]]
@@ -12395,6 +12400,7 @@ path = "mindroom.agent_loop"
 depends_on = [
     "mindroom.native_compaction",
     "mindroom.goal_mode",
+    "mindroom.goal_rules",
     "mindroom.tool_system.tool_access",
     "mindroom.llm",
     "mindroom.tool_system.context_bound_streams",
@@ -15064,7 +15070,6 @@ depends_on = [
     "mindroom.agent_loop",
     "mindroom.history.message_content",
     "mindroom.history.summary_message",
-    "mindroom.hooks.enrichment",
     "mindroom.json_utils",
     "mindroom.judgment.state",
     "mindroom.llm",
@@ -23224,7 +23229,7 @@ depends_on = [
     "mindroom.llm",
     "mindroom.reply_lifecycle",
     "mindroom.commands.parsing",
-    "mindroom.event_journal",
+    "mindroom.goal_rules",
     "mindroom.owner_run_options",
     "mindroom.turn_origin",
     "mindroom.turn_record",
