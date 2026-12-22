@@ -70,7 +70,7 @@ if TYPE_CHECKING:
     from mindroom.llm.provider import ModelProvider
 
 
-def _model(error: ProviderError, *, turns: int = 1) -> WrappedProvider:
+def _model(error: ProviderError, *, turns: int = 1, connection: str | None = None) -> WrappedProvider:
     async def fail() -> None:
         raise error
 
@@ -82,6 +82,7 @@ def _model(error: ProviderError, *, turns: int = 1) -> WrappedProvider:
             model_name="codex-primary",
             chain=(ChainModel("backup", None, lambda: fallback, "login-test-backup"),),
             cooldown_key="login-test-primary",
+            connection=connection,
         ),
     )
 
@@ -90,10 +91,11 @@ def _model(error: ProviderError, *, turns: int = 1) -> WrappedProvider:
 @pytest.mark.parametrize("login_required", [True, False])
 async def test_pipeline_marks_login_failover_only(login_required: bool) -> None:
     error = login_required_error() if login_required else RateLimited("wait", provider="codex")
-    events = [event async for event in _model(error).stream(ModelRequest(messages=()))]
+    events = [event async for event in _model(error, connection="work").stream(ModelRequest(messages=()))]
     selected = [event for event in events if isinstance(event, ModelSelected)]
     assert [item.model_name for item in selected] == ["codex-primary", "backup"]
     assert selected[-1].login_required_provider == ("codex" if login_required else None)
+    assert selected[-1].login_required_connection == ("work" if login_required else None)
 
 
 def test_disconnected_episode_and_terminal_copy(tmp_path: Path) -> None:
@@ -134,7 +136,25 @@ def test_fallback_login_notice_names_provider(label: str, provider: str | None, 
         fallback_provider=provider,
         connections_url=None,
     )
-    assert f"I used {expected_label} for this reply." in notice
+    assert notice == (
+        f"Codex isn't connected for your account, so I used {expected_label} for this reply. "
+        "Open your MindRoom Connections page to connect Codex for future replies."
+    )
+
+
+def test_named_codex_fallback_notice_hides_disconnected_connection() -> None:
+    notice = format_fallback_login_notice(
+        FallbackLoginNotice("codex", "personal", connection="work"),
+        fallback_label="Sol (Personal)",
+        fallback_provider="codex",
+        connections_url="https://example.org/connections/#model-accounts",
+    )
+    assert notice == (
+        "The requested Codex sign-in isn't connected for your account, "
+        "so I used Sol (Personal) (OpenAI Codex) for this reply. "
+        "[Connect Codex](https://example.org/connections/#model-accounts) for future replies."
+    )
+    assert "work" not in notice.casefold()
 
 
 @pytest.mark.asyncio
@@ -210,7 +230,7 @@ async def test_visible_human_reply_posts_notice_once_until_reset(
                 )
                 assert origin.intent is TurnIntent.ROUTER_HANDOFF
                 assert origin.may_answer_interactive_prompt
-                assert not request.quiet
+                assert not request.allows_no_report
                 request = replace(request, response_envelope=replace(envelope, origin=origin))
             if index == 6:
                 reset_disconnected_notice(paths.storage_root, "@user:localhost", "codex")

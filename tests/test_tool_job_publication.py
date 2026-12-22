@@ -554,6 +554,54 @@ async def test_a_shutdown_after_jobs_were_turned_off_clears_a_kept_job_an_earlie
 
 
 @pytest.mark.asyncio
+async def test_shutdown_joins_timed_out_room_writes_without_retrying(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Durable settlement survives a hung homeserver; writes run in parallel, but only up to the room limit."""
+    monkeypatch.setattr(tool_job_runtime_module, "_SHUTDOWN_PUBLICATION_TIMEOUT_SECONDS", 0.5)
+    runtime = await tool_job_runtime(tmp_path)
+    owner = job_owner()
+    bot = _bot(owner.recipient)
+    rooms = [f"!room{index}:test" for index in range(6)]
+    bot.client.rooms = dict.fromkeys(rooms, MagicMock())
+    coordinator = job_coordinator(tmp_path, runtime, bot)
+    started, finished = set(), set()
+
+    async def hang(*, room_id: str, **_kwargs: object) -> None:
+        started.add(room_id)
+        try:
+            await asyncio.Event().wait()
+        finally:
+            finished.add(room_id)
+
+    async def wait_for_shutdown() -> BackgroundOutcome:
+        await asyncio.Event().wait()
+        raise AssertionError
+
+    bot.client.room_put_state.side_effect = hang
+    try:
+        for index, room_id in enumerate(rooms):
+            await start_job(
+                runtime,
+                f"job_{index}",
+                tool_name="run_tests",
+                owner=replace(owner, room_id=room_id),
+                depth=0,
+                adapter={},
+                operation=wait_for_shutdown,
+            )
+        await asyncio.wait_for(coordinator.quiesce(), timeout=4)
+        assert len(started) == 4
+        assert started == finished
+        assert {job.status for job in runtime.retained_jobs()} == {"interrupted"}
+        await coordinator.stop()
+        assert bot.client.room_put_state.await_count == 4
+    finally:
+        await runtime.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_a_room_the_bot_left_gets_no_write() -> None:
     """The bot writes no state into a room it is no longer in."""
     bots = _bots("agent_a")

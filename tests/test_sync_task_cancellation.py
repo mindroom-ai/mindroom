@@ -167,6 +167,7 @@ def _mock_startup_config(*, members_of_rooms: dict[str, list[str]] | None = None
         spec=Config,
         source_fingerprint=None,
         background_tool_jobs=BackgroundToolJobsConfig(enabled=False),
+        budgets=None,
         database=defaults.database,
         session_storage=defaults.session_storage,
         workflow_runs=defaults.workflow_runs,
@@ -195,12 +196,16 @@ class _FakeBot:
         self.first_call_cancelled = False
         self.first_call_cancel_args: tuple[object, ...] = ()
         self.prepare_for_sync_shutdown_calls = 0
+        self.call_shutdown_started = False
         self.prepare_for_sync_shutdown_cancel_messages: list[str | None] = []
         self.membership_invalidations: list[str] = []
         self.runtime_paths = _fake_runtime_paths(**env_overrides)
 
     def mark_sync_loop_started(self) -> None:
         """Accept work again for a fresh sync loop, as the real bot does unless ingestion is quiesced."""
+
+    def begin_call_shutdown(self) -> None:
+        self.call_shutdown_started = True
 
     def reset_watchdog_clock(self) -> None:
         self._last_sync_monotonic = None
@@ -437,6 +442,7 @@ async def test_poisoned_sync_stops_retrying(failure: str, monkeypatch: pytest.Mo
         await sync_forever_with_restart(bot, max_retries=2, on_session_poisoned=notified)
 
     notified.assert_called_once_with(bot)
+    assert bot.call_shutdown_started
     assert bot.sync_calls == 1
     assert bot.prepare_for_sync_shutdown_calls == 0
     assert bot.membership_invalidations == (["sync_failure"] if during_backoff else []) + ["session_poisoned"]
@@ -615,6 +621,7 @@ async def test_watchdog_restart_preserves_one_active_response(monkeypatch: pytes
         assert bot.in_flight_response_count == 1
         assert not bot.response_tasks[0].done()
         assert bot.response_cancel_sources == []
+        assert not bot.call_shutdown_started
 
         await _finish_responses_and_stop_transport(bot, final_sync_iteration=2, supervisor=supervisor)
 
@@ -2814,7 +2821,6 @@ async def test_update_config_replays_cancelled_startup_maintenance_and_runs_appr
 
     maintenance_started = asyncio.Event()
     maintenance_released = asyncio.Event()
-    replayed: list[tuple[list[object], object]] = []
 
     async def blocked_startup_maintenance() -> None:
         maintenance_started.set()
@@ -2825,9 +2831,6 @@ async def test_update_config_replays_cancelled_startup_maintenance_and_runs_appr
         orchestrator._startup_maintenance.task = old_maintenance_task
         await asyncio.wait_for(maintenance_started.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
 
-        def replay_startup_maintenance(bots: list[object], config: object) -> None:
-            replayed.append((bots, config))
-
         with (
             patch.object(orchestrator.config_reload, "load_config", return_value=published_config_load(new_config)),
             patch("mindroom.orchestration.config_lifecycle.build_config_update_plan", return_value=plan),
@@ -2835,7 +2838,7 @@ async def test_update_config_replays_cancelled_startup_maintenance_and_runs_appr
             patch.object(orchestrator, "_sync_runtime_support_services", new=AsyncMock()),
             patch.object(orchestrator, "_refresh_running_bots", new=AsyncMock()),
             patch.object(orchestrator, "_emit_config_reloaded", new=AsyncMock()),
-            patch.object(orchestrator._startup_maintenance, "start", side_effect=replay_startup_maintenance),
+            patch.object(orchestrator._startup_maintenance, "start") as replay_start,
             patch.object(
                 orchestrator._approval_recovery,
                 "mark_startup_runtime_support_ready",
@@ -2846,7 +2849,7 @@ async def test_update_config_replays_cancelled_startup_maintenance_and_runs_appr
 
         assert updated is False
         assert old_maintenance_task.cancelled()
-        assert replayed == [([router_bot], new_config)]
+        replay_start.assert_called_once_with([router_bot], new_config, first_sync_deadline=None)
         mark_startup_runtime_support_ready.assert_awaited_once()
     finally:
         maintenance_released.set()

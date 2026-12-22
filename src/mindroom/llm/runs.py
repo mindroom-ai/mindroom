@@ -125,8 +125,11 @@ class ToolExecution:
     pause_id: str | None = None
     # Whether an errored call counts toward the consecutive-tool-failure circuit breaker; transient (not persisted).
     counts_as_tool_failure: bool = field(default=True, compare=False, repr=False)
+    # Internal projection of omitted named-worker options, not part of the authored call.
+    worker_approval_options: dict[str, object] | None = field(default=None, repr=False)
     # Only the trusted approval decision on this dispatch sets this, never a stored run record.
     human_approved: bool = field(default=False, compare=False, repr=False)
+    approved_worker_digest: str | None = field(default=None, compare=False, repr=False)
 
     @property
     def is_paused(self) -> bool:
@@ -197,7 +200,9 @@ class ToolExecution:
 
 
 _STORED_TOOL_FIELDS = tuple(
-    item for item in fields(ToolExecution) if item.name not in {"counts_as_tool_failure", "human_approved"}
+    item
+    for item in fields(ToolExecution)
+    if item.name not in {"counts_as_tool_failure", "human_approved", "approved_worker_digest"}
 )
 # Each tool-execution field by its stored key.
 _TOOL_FIELDS = {_STORED_TOOL_KEYS.get(item.name, item.name): item.name for item in _STORED_TOOL_FIELDS}
@@ -254,13 +259,14 @@ class RunRequirement:
             raise ValueError(msg)
         return execution.confirmation_note
 
-    def confirm(self, *, human_approved: bool = False) -> None:
+    def confirm(self, *, human_approved: bool = False, approved_worker_digest: str | None = None) -> None:
         """Approve the call, distinguishing a person's grant from policy alone."""
         if not self.needs_confirmation:
             msg = "This requirement does not require confirmation"
             raise ValueError(msg)
         self.tool_execution.confirmed = True
         self.tool_execution.human_approved = human_approved
+        self.tool_execution.approved_worker_digest = approved_worker_digest
 
     def reject(self, note: str | None) -> None:
         """Deny the call; the model is told ``note``, or that the requester did not approve when it gave none."""
@@ -392,11 +398,15 @@ class _RunRecordCommon:
         The reply a resume continues already shows that text, so it adds only this: what the model wrote since the
         resume, or why the run failed or was stopped. A run that was not resumed hands over all of it.
         """
+        return self.handover_after(self.carried_content)
+
+    def handover_after(self, baseline: str | None) -> str | None:
+        """Return the handover beyond the text the caller has already accounted for."""
         handover = self.handover_content
-        carried = (self.carried_content or "").strip()
+        carried = (baseline or "").strip()
         if self.error is not None or not carried or handover is None:
             return handover
-        if handover == self.carried_content:
+        if handover == baseline:
             return None
         return handover.removeprefix(carried + _TEXT_SEPARATOR)
 
@@ -513,12 +523,24 @@ def provider_calls_from_dicts(value: object) -> ProviderCalls | None:
     return decode_provider_calls({"provider_calls": value}).value or None
 
 
+class ThreadWorkerPlacementChangedError(ValueError):
+    """A paused run cannot continue on a different automatic thread route."""
+
+
 @dataclass(kw_only=True)
 class RunRecord(_RunRecordCommon):
     """A persisted agent run; a team member run carries the team run as ``parent_run_id``."""
 
     agent_id: str | None = None
     agent_display_name: str | None = None
+    # Compare on resume only; never use a saved key to route calls.
+    thread_worker_key: str | None = field(default=None, repr=False)
+
+    def check_thread_worker_key(self, current_key: str | None) -> None:
+        """Refuse to continue a run on, off, or between automatic thread workers."""
+        if self.thread_worker_key != current_key:
+            msg = "The thread worker placement changed while this run was paused; retry the request."
+            raise ThreadWorkerPlacementChangedError(msg)
 
     @property
     def child_budget_stop(self) -> Literal["wrap_up", "stop"] | None:
@@ -594,6 +616,8 @@ class RunRecord(_RunRecordCommon):
             **self._metrics_dict(),
             **self._history_dict(),
             **self._tools_dict(),
+            # CLI approval recovery also reads interrupted run records.
+            **({"thread_worker_key": self.thread_worker_key} if self.thread_worker_key is not None else {}),
         }
 
     @classmethod
@@ -602,6 +626,7 @@ class RunRecord(_RunRecordCommon):
         return cls(
             agent_id=data.get("agent_id"),
             agent_display_name=data.get("agent_name"),
+            thread_worker_key=data.get("thread_worker_key"),
             **_common_from_dict(data, calls),
         )
 
@@ -698,6 +723,7 @@ __all__ = [
     "RunRequirement",
     "RunStatus",
     "TeamRunRecord",
+    "ThreadWorkerPlacementChangedError",
     "ToolExecution",
     "decode_provider_calls",
     "denial_note_for",

@@ -21,28 +21,30 @@ import ast
 import inspect
 import json
 from collections.abc import AsyncIterator, Iterator
+from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 from mindroom.failure_text import failure_text
-from mindroom.oauth.providers import is_oauth_connection_required_result
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.context_scope import bind_current_tool_call, get_tool_runtime_context
 from mindroom.tool_system.output_files import saved_output_envelope
-from mindroom.tool_system.runtime_context import tool_runtime_model_context
+from mindroom.tool_system.sync_entrypoint import run_sync_tool_entrypoint
 from mindroom.tool_system.tool_function import (
     OUTPUT_PATH_ARGUMENT,
     SERVICE_ARGUMENT,
     ToolOutcome,
+    ToolReceiptText,
     ToolValue,
+    is_oauth_connection_required_result,
+    is_output_error_receipt,
     media_reference,
     normalize_output_path_argument,
     read_service,
     read_tool_value,
     tool_outcome,
 )
-from mindroom.tool_system.tool_hooks import run_sync_tool_entrypoint
 from mindroom.tool_system.toolkits import StreamCollector, model_arguments
 
 if TYPE_CHECKING:
@@ -89,7 +91,7 @@ class ToolCallContext:
     context's ``active_model_name`` around the call's middleware; None leaves that as the surrounding context names it.
     A team member's call carries the leader's model; its innermost step (``teams.members``) shows the tool the member's.
     ``compaction_requests`` is the enclosing run's shared mapping of scopes to queued mid-turn compaction requests, or
-    None when the call runs outside a model loop. ``tool_output_reader`` recalls pruned or folded results.
+    None when the call runs outside a model loop. ``tool_output_reader`` recalls live, pruned, or folded inline results.
     """
 
     run_id: str
@@ -104,6 +106,11 @@ class ToolCallContext:
     tool_output_reader: ToolOutputReader | None = None
     # A person's grant to execute this call (including a matching timed grant), not approval by policy alone.
     human_approved: bool = False
+    # An exact worker approval binds the placement it showed, even if the name was still free.
+    approved_worker_digest: str | None = None
+    worker_approval_options: Mapping[str, object] | None = None
+    # A prepared dispatch can recheck its exact call on the owning loop after a blocking worker start.
+    reauthorize: Callable[[], None] | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -275,6 +282,13 @@ def _items(value: object) -> list[Any]:
     return value if isinstance(value, list) else []
 
 
+def _strict_boolean_error(function: ToolFunction, arguments: Mapping[str, object]) -> str | None:
+    for name in function.strict_boolean_arguments:
+        if (value := arguments.get(name)) is not None and not isinstance(value, bool):
+            return f"{name} must be a boolean or null."
+    return None
+
+
 def parse_tool_arguments(
     raw_arguments: str | None,
     function: ToolFunction,
@@ -295,11 +309,16 @@ def parse_tool_arguments(
         except Exception:
             decoded = ast.literal_eval(raw_arguments)
     except Exception as error:
-        return ToolArgumentError(_DECODE_ERROR_TEXT.format(error=error), "decode")
+        detail = str(error)
+        if len(detail) > 200:
+            detail = f"{detail[:197]}..."
+        return ToolArgumentError(_DECODE_ERROR_TEXT.format(error=detail), "decode")
     if isinstance(decoded, list) and not decoded:
         return None
     if not isinstance(decoded, dict):
         return ToolArgumentError(_NOT_AN_OBJECT_ERROR_TEXT, "not_object")
+    if error_text := _strict_boolean_error(function, decoded):
+        return ToolArgumentError(error_text, "decode")
     cleaned = {
         name: value
         if name in function.literal_arguments or (function.offer_service and name == SERVICE_ARGUMENT)
@@ -325,6 +344,8 @@ async def run_tool_call(
     running from its stored arguments is as clean as a freshly parsed one.
     """
     call = ToolCall(function=function, arguments=model_arguments(arguments or {}, function), context=context)
+    if error_text := _strict_boolean_error(function, call.arguments):
+        return CallResult("failed", error=ValueError(error_text))
     runtime = get_tool_runtime_context()
     output_path = normalize_output_path_argument(call.arguments.get(OUTPUT_PATH_ARGUMENT))
     if runtime is not None and not runtime.tool_output_paths and output_path is not None:
@@ -334,7 +355,13 @@ async def run_tool_call(
         # Identity wrappers can precede job admission. With no admission, refuse service intent before policy runs.
         has_job_admission = any(isinstance(step, JobAdmission) for step in middleware)
         read_service(function, call.arguments, allow=has_job_admission)
-        with bind_current_tool_call(call), tool_runtime_model_context(context.model_name):
+        if runtime is None or context.model_name is None:
+            model_scope = nullcontext()
+        else:
+            from mindroom.tool_system.runtime_context import tool_runtime_model_context  # noqa: PLC0415 - loads Matrix
+
+            model_scope = tool_runtime_model_context(context.model_name)
+        with bind_current_tool_call(call), model_scope:
             value = await _run_chain(call, middleware)
     except Exception as error:
         return CallResult("failed", error=error)
@@ -384,7 +411,12 @@ def model_tool_outcome(function: ToolFunction, result: CallResult) -> ToolOutcom
         return ToolOutcome(content=result.failure_text, stop_after_call=function.stop_after_call, is_error=True)
     if isinstance(result.value, ToolOutcome):
         return replace(result.value, stop_after_call=function.stop_after_call or result.value.stop_after_call)
-    value = result.value if isinstance(result.value, ToolValue) else ToolValue(content=str(result.value))
+    value = result.value
+    if not isinstance(value, ToolValue):
+        text = str(value)
+        if isinstance(value, ToolReceiptText) or is_output_error_receipt(value):
+            text = ToolReceiptText(text)
+        value = ToolValue(content=text)
     return tool_outcome(
         value,
         stop_after_call=function.stop_after_call,
@@ -394,13 +426,20 @@ def model_tool_outcome(function: ToolFunction, result: CallResult) -> ToolOutcom
 
 
 async def _run_chain(call: ToolCall, middleware: Sequence[ToolMiddleware]) -> object:
+    handed_off = False
+
     async def leaf(arguments: dict[str, Any]) -> object:
-        return await _run_entrypoint(call.function, arguments)
+        nonlocal handed_off
+        value = await _run_entrypoint(call.function, arguments)
+        handed_off |= isinstance(value, ToolReceiptText)
+        return value
 
     call_next: ToolNext = leaf
     for step in reversed((*middleware, *call.function.middleware)):
         call_next = _link(step, call, call_next)
-    return await call_next(call.arguments)
+    value = await call_next(call.arguments)
+    # Masking and hooks change the shown text, not whether the job handed off.
+    return ToolReceiptText(value) if handed_off and isinstance(value, str) else value
 
 
 def _link(step: ToolMiddleware, call: ToolCall, call_next: ToolNext) -> ToolNext:

@@ -13,7 +13,7 @@ a team leader's delegation does for a paused member.
 from __future__ import annotations
 
 import asyncio
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from itertools import chain
@@ -25,6 +25,7 @@ from mindroom.agent_loop.tools import (
     PreparedTools,
     RefusedCall,
     answered_tool_batch,
+    clear_tool_call_arguments,
     count_tool_failures,
     count_tool_refusals,
     decline_planned_call,
@@ -48,6 +49,7 @@ from mindroom.llm.errors import (
     incomplete_turn_error,
 )
 from mindroom.llm.events import ToolCompleted, ToolProgress, ToolStarted
+from mindroom.llm.live_vision import LiveVision, live_tool_scope
 from mindroom.llm.message_meta import MessageMeta, ModelProvenance
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import (
@@ -67,6 +69,7 @@ from mindroom.llm.provider import (
 from mindroom.llm.request_identity import request_prefixes
 from mindroom.llm.runs import RUN_LOOP_STOP_DETAIL, RUN_LOOP_STOP_REASON, RunRecord, RunRequirement, joined_texts
 from mindroom.logging_config import get_logger
+from mindroom.native_compaction import native_replay
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.context_scope import turn_disallows_tools
 from mindroom.turn_restrictions import NO_TOOLS_DENIAL_MESSAGE
@@ -347,6 +350,7 @@ class LoopHooks:
     on_run_start: RunStartHook | None = None
     before_request: tuple[BeforeRequestHook, ...] = ()
     optional_input: OptionalInputHook | None = None
+    live_vision: LiveVision | None = None
     stream_steer: Callable[[], StreamSteerHook | None] | None = None
     after_turn: tuple[AfterTurnHook, ...] = ()
     continue_after_text: tuple[ContinueAfterTextHook, ...] = ()
@@ -386,6 +390,16 @@ class _Progress:
     text_parts: list[str] = field(default_factory=list)
     paused: bool = False
     stopped: bool = False
+
+
+def _delivered_messages(request: ModelRequest, answer: Message, reset_scope: str | None) -> Iterator[Message]:
+    # Fallback and encrypted replay recovery send the full history instead of the checkpoint.
+    if (native := request.native_compaction) is not None and not (
+        request.strip_encrypted_replay or answer.meta.encrypted_replay_reset or answer.meta.fallback_model
+    ):
+        yield from native_replay(request.messages, native.route, reset_scope=reset_scope).messages
+    else:
+        yield from request.messages
 
 
 async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
@@ -431,6 +445,7 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
         no_tools=no_tools,
         request_template=replace(
             request_template,
+            rejected_inline_files={},
             provider_call_sink=ProviderCallSink(
                 record=record.provider_calls.append,
                 run_id=record.run_id,
@@ -462,6 +477,24 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
                     stop_reason = decision.reason
                     break
                 request = state.request()
+                # Only the lead request, never sizing, compaction, helpers or a resumed batch.
+                if (
+                    hooks.live_vision is not None
+                    and not state.request_index
+                    and resumed is None
+                    and model.capabilities.live_screen
+                    and not request.compact_on_demand
+                    # Never replace an already sized checkpoint with a longer canonical prefix.
+                    and (
+                        request.native_compaction is None
+                        or native_replay(
+                            request.messages,
+                            request.native_compaction.route,
+                        ).boundary
+                        == -1
+                    )
+                ):
+                    request = replace(request, live_vision=hooks.live_vision, native_compaction=None)
                 requires_input = continuation is not None and continuation.requires_optional_input
                 if hooks.optional_input is not None and (extra := await hooks.optional_input(state)) is not None:
                     request = replace(
@@ -524,6 +557,8 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
             assert turn is not None
             retry_notice = None
             continuation = None
+            if request.live_vision is not None and turn.live_image_received:
+                request.live_vision.received = True
             message = turn.message
             earlier_prose = earlier_prose or started_prose or bool(message.get_content_string().strip())
             if turn.omitted_optional_tail:
@@ -549,7 +584,15 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
                 continuation = next_step
                 continue
             # From here the batch is admitted and settles even if interrupted during its work.
-            batch_events = _run_tool_batch(turn, state, progress, hooks, request, nested_host)
+            batch_events = _run_tool_batch(
+                turn,
+                state,
+                progress,
+                hooks,
+                request,
+                nested_host,
+                reset_scope=(tracker.capabilities or model.capabilities).replay_reset_scope,
+            )
             # A batch yields while some of its calls still run, so a consumer that closes the run closes the batch too,
             # which stops those calls before the run stores its record.
             async with closing_async_stream(batch_events):
@@ -802,6 +845,8 @@ async def _run_tool_batch(
     hooks: LoopHooks,
     request: ModelRequest,
     nested_host: NestedToolHost | None,
+    *,
+    reset_scope: str | None,
 ) -> AsyncIterator[ToolStarted | ToolProgress | ToolCompleted | TextDelta]:
     """Answer one assistant message's tool calls with what ``answer_tool_calls`` gives, else plan and run them.
 
@@ -827,6 +872,12 @@ async def _run_tool_batch(
             failing_tools=record.failing_tools,
             definitions=request.tools,
         )
+        message.tool_calls = [
+            clear_tool_call_arguments(call)
+            if isinstance(planned_call, RefusedCall) and planned_call.malformed_arguments
+            else call
+            for call, planned_call in zip(message.tool_calls, batch.calls, strict=True)
+        ]
         if hooks.plan_tool_batch is not None and batch.planned:
             batch = await _plan_with_hook(hooks.plan_tool_batch, state, batch)
     _record_batch(record, batch)
@@ -841,10 +892,17 @@ async def _run_tool_batch(
         if isinstance(call, RefusedCall):
             yield ToolCompleted(call.execution.call)
     executed: list[Message] = []
+    reader = state.run.tool_output_reader
+    live = (
+        reader.expose_live(_delivered_messages(request, message, reset_scope))
+        if reader is not None and planned
+        else nullcontext()
+    )
     waves = _dispatch_waves(planned, state, hooks, executed)
-    async with closing_async_stream(waves):
-        async for event in waves:
-            yield event
+    with live, live_tool_scope(request.live_vision, received=turn.live_image_received):
+        async with closing_async_stream(waves):
+            async for event in waves:
+                yield event
     # Only calls that ran tell whether their tools work, in call order whatever order they finished in.
     _count_batch_failures(
         record,

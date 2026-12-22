@@ -4,6 +4,42 @@ Use this page when upgrading an existing deployment across a release that needs 
 Each section names the change, what to do before or after the upgrade, and what does not carry over.
 Always back up configuration and persistent storage before replacing the running version, and never run two backend versions against the same storage at once.
 
+## Scheduled named-shell commands
+
+After upgrading to [explicit named-worker commands](https://docs.mindroom.chat/tools/execution-and-coding/#named-workers), `run_shell_command` no longer accepts `worker`, `resource_profile`, `sandbox`, `mount_dir`, or `mount_read_only`, even with values such as `{"worker": null}` or `{"sandbox": false}`.
+For an ordinary shell task that included any of those arguments, cancel it and reschedule with `run_shell_command` without the removed arguments, obtaining fresh approval if required.
+For a task that selected a named worker, cancel it and reschedule with `run_worker_command`, then have the requester approve the new task.
+The old approval cannot transfer to either replacement task, even if it allowed any arguments.
+
+## Timed approvals for plugin worker commands
+
+If an existing plugin exposes a function named `run_worker_command`, timed approval grants and offers for that function do not carry across the upgrade, even if they were scoped to an action.
+Choose one-time approval on an otherwise-current pending card, or request fresh approval.
+
+## External call transcription
+
+Mixed Core versions within one deployment are unsupported: the old Core can interpret an external start as a native join.
+Before upgrading, close call transcript ingress over both direct HTTP and Matrix HTTP, stop all writers, and take a coordinated offline backup of configuration and persistent volumes, including `call_transcripts/` with its SQLite companion files.
+Reopen ingress only after all Core processes serving the deployment are on the new version.
+Do not downgrade in place or allow automatic rollback to an older Core against the upgraded transcript database, even with HTTP closed: the older background worker can settle external calls as native calls.
+To roll back, stop all writers and restore the coordinated pre-upgrade backup before starting the older Core.
+
+## Workflow reviewer skips
+
+Once a reviewer skip has been used, keep a skip-capable backend for that storage, even after the run ends.
+Do not downgrade in place or allow automatic rollback to a backend without skip support: ordinary resume can dispatch the same reviewer again, and recovery after interruption can lose a queued amendment.
+If rollback is required, stop all writers and restore the coordinated offline pre-upgrade backup of configuration and persistent storage before starting the older backend.
+Restoring storage does not undo external effects.
+
+## Workflow session forks
+
+New delegation snapshots include a fork policy field even when its value is `null`.
+Older backends cannot read those snapshots, even for ordinary jobs paused for approval, and cannot enforce fork policy pins.
+Do not mix backend versions, downgrade in place, or allow automatic rollback, even if no workflow has used a fork.
+Before upgrading, stop all writers and take a coordinated offline backup of configuration and persistent storage.
+If rollback is required, stop all writers and restore that backup before starting the older backend.
+Restoring storage does not undo external effects.
+
 ## Room Files, share queue, and standing sharing rules removal
 
 Before upgrading or recovering data, stop all writers and make offline copies of the full `tracking/room_files/` and `sharing/` directories from the storage root, including the index, blobs, and any SQLite companion files.
@@ -124,6 +160,13 @@ Upgrading from FalkorDB starts an empty RelateDB store for each scope under `kno
 The stores rebuild from conversations active within `knowledge_graph.ingest.backfill_days`, with repeated extraction charged to each conversation's requester.
 The upgrade leaves the old FalkorDB graph files and ingestion cursors untouched under `knowledge_graph/`.
 See [Knowledge Graph](https://docs.mindroom.chat/knowledge-graph/) for details.
+
+## Upgrading embedded RelateDB from 1.0.1 to 1.5.0
+
+Before upgrading, stop all MindRoom processes using the storage directory and back up `knowledge_graph/relate/` and `knowledge_graph/ingestion/` together.
+RelateDB upgrades the store format on the first writable open, even if no graph data is written.
+To roll back, stop those processes again and replace both directories with their state from the same pre-upgrade backup before restarting the older version.
+Downgrading the package alone will not reopen the upgraded stores, and restoring the backup discards graph changes made since the backup.
 
 ## Upgrading to the `filesystem` toolkit
 

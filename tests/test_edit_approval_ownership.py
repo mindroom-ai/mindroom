@@ -13,7 +13,7 @@ import pytest
 import pytest_asyncio
 
 from mindroom import reply_lifecycle as rl
-from mindroom.approval.tool_approval import shutdown_approval_runtime
+from mindroom.approval.card_actions import shutdown_approval_runtime
 from mindroom.conversation_resolver import MessageContext
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
 from mindroom.event_journal.approval_continuations import ApprovalFailure

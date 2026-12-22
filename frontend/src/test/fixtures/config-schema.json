@@ -802,9 +802,15 @@
           "title": "Tailnet Ssh",
           "type": "boolean"
         },
+        "thread_workers": {
+          "default": false,
+          "description": "Use separate compute per conversation thread and normal worker key on Docker or Kubernetes, without changing workspace or credential scope; requires idle worker cleanup",
+          "title": "Thread Workers",
+          "type": "boolean"
+        },
         "named_workers": {
           "default": 0,
-          "description": "How many named workers this agent's shell calls may have at once for one requester on the kubernetes worker backend, for an agent whose workers are per requester and agent; 0 turns them off",
+          "description": "Maximum named shell workers per requester (0 disables them). Primary Kubernetes requires user_agent worker scope; auxiliary scratch beside Docker keeps the existing scope.",
           "minimum": 0,
           "title": "Named Workers",
           "type": "integer"
@@ -1364,6 +1370,18 @@
           },
           "title": "Languages",
           "type": "array"
+        },
+        "ogg_opus_uploads": {
+          "default": false,
+          "description": "Accept mono Ogg/Opus call audio; enable only if the configured speech-to-text endpoint accepts it",
+          "title": "Ogg Opus Uploads",
+          "type": "boolean"
+        },
+        "participant_name_hints": {
+          "default": false,
+          "description": "Send verified active native-call participant display names as speech-to-text vocabulary hints",
+          "title": "Participant Name Hints",
+          "type": "boolean"
         }
       },
       "title": "CallTranscriptsConfig",
@@ -1436,7 +1454,9 @@
           "default": {
             "enabled": false,
             "notes_model": null,
-            "languages": []
+            "languages": [],
+            "ogg_opus_uploads": false,
+            "participant_name_hints": false
           },
           "description": "Transcripts of calls between people in rooms with a MindRoom account"
         }
@@ -4023,6 +4043,12 @@
           "description": "OpenAI Live speech-to-speech model",
           "title": "Model",
           "type": "string"
+        },
+        "native_video": {
+          "default": false,
+          "description": "Enable native screen and camera video on MatrixRTC with gpt-live-1.2; direct WebSocket calls stay voice-only",
+          "title": "Native Video",
+          "type": "boolean"
         },
         "credentials_service": {
           "description": "Named credential service containing the Live API key",
@@ -8155,7 +8181,9 @@
         "transcripts": {
           "enabled": false,
           "languages": [],
-          "notes_model": null
+          "notes_model": null,
+          "ogg_opus_uploads": false,
+          "participant_name_hints": false
         }
       },
       "description": "Voice call (MatrixRTC) configuration"

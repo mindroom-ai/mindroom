@@ -40,6 +40,7 @@ async def authorization_state_client(
     state: _Route,
     *,
     event: _Route | None = None,
+    send: _Route | None = None,
     user_id: str = "@bot:localhost",
     config: nio.AsyncClientConfig | None = None,
 ) -> AsyncIterator[MindRoomAsyncClient]:
@@ -49,6 +50,8 @@ async def authorization_state_client(
     app.router.add_get("/_matrix/client/v3/rooms/{room_id}/state", state)
     if event is not None:
         app.router.add_get("/_matrix/client/v3/rooms/{room_id}/event/{event_id}", event)
+    if send is not None:
+        app.router.add_put("/_matrix/client/v3/rooms/{room_id}/send/{event_type}/{tx_id}", send)
     async with TestServer(app) as server:
         client = MindRoomAsyncClient(str(server.make_url("")), user_id, config=config)
         client.user_id = user_id

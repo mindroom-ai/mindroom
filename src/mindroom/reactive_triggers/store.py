@@ -419,6 +419,23 @@ class ReactiveTriggerStore:
             rows = conn.execute(query, params).fetchall()
         return [record for row in rows if (record := _try_record_from_row(row)) is not None]
 
+    def watched_thread_tags(self, room_id: str, *, now: float) -> set[tuple[str, str]]:
+        """Read this room's enabled thread watches, raising if any candidate is unreadable."""
+        with self._read_connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM reactive_triggers WHERE source_type = 'thread_tag' AND source_room_id = ? "
+                "AND enabled = 1 AND (expires_at IS NULL OR expires_at > ?)",
+                (room_id, now),
+            ).fetchall()
+        pairs = set()
+        for row in rows:
+            source = _record_from_row(row).source
+            if not isinstance(source, ThreadTagSourceSpec) or source.room_id != room_id:
+                msg = "Thread watch does not match its stored room and source type."
+                raise ValueError(msg)
+            pairs.add((source.thread_id, source.tag.lower()))
+        return pairs
+
     def list_active_external_rules(
         self,
         source_id: str,
@@ -1442,6 +1459,7 @@ class ReactiveTriggerStore:
                 UPDATE trigger_firings
                 SET status = 'triaged_no',
                     triage_reason = ?,
+                    error_message = NULL,
                     next_retry_at = NULL,
                     updated_at = ?
                 WHERE id = ? AND status = 'pending'
@@ -1646,7 +1664,7 @@ class ReactiveTriggerStore:
         now: float | None = None,
         max_attempts: int = 5,
     ) -> RetryResult:
-        """Back off a pending firing on transient pre-triage unavailability without consuming once=True."""
+        """Back off a pending firing before claim without consuming once=True or rate limits."""
         return self._retry_firing(
             firing_id,
             error,

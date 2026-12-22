@@ -14,7 +14,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path  # noqa: TC003
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import ANY, AsyncMock, MagicMock
 from uuid import UUID
 
 import nio
@@ -445,19 +445,23 @@ async def test_invitation_list_uses_current_inviter_at_join_boundary(
     ) -> object:
         if add:
             fence_started.set()
-            assert release_fence.wait(timeout=2)
+            assert release_fence.wait(timeout=SETTLE_TIMEOUT_SECONDS)
         return update_join_fences(add=add, remove=remove, retain=retain)
 
     monkeypatch.setattr(bot._sync_continuity_store, "update_join_fences", block_fence_persistence)
     task = asyncio.create_task(_handle_invite(bot, room, event))
     try:
-        assert await asyncio.to_thread(fence_started.wait, 2)
+        assert await asyncio.to_thread(fence_started.wait, SETTLE_TIMEOUT_SECONDS)
         room.inviter = replacement_sender
         await bot._room_lifecycle._record_pending_room_invite(room.room_id, replacement_sender)
-    finally:
+    except BaseException:
         release_fence.set()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        raise
 
-    await task
+    release_fence.set()
+    await asyncio.wait_for(task, timeout=SETTLE_TIMEOUT_SECONDS)
 
     join_room.assert_not_awaited()
     assert _pending_room_invites(config, _INVITEE) == {
@@ -487,26 +491,29 @@ async def test_authoritative_departure_revokes_current_invite_before_join(
     ) -> object:
         if add:
             invite_fence_started.set()
-            assert release_invite_fence.wait(timeout=2)
+            assert release_invite_fence.wait(timeout=SETTLE_TIMEOUT_SECONDS)
         return update_join_fences(add=add, remove=remove, retain=retain)
 
     monkeypatch.setattr(bot._sync_continuity_store, "update_join_fences", block_invite_fence_persistence)
     invite_task = asyncio.create_task(_handle_invite(bot, room, event))
     try:
-        assert await asyncio.to_thread(invite_fence_started.wait, 2)
+        assert await asyncio.to_thread(invite_fence_started.wait, SETTLE_TIMEOUT_SECONDS)
         # Owned nio publishes authoritative room membership before notifying consumers.
         bot.client.invited_rooms.pop(room.room_id)
 
         release_invite_fence.set()
-        await invite_task
+        await asyncio.wait_for(invite_task, timeout=SETTLE_TIMEOUT_SECONDS)
 
         join_room.assert_not_awaited()
         client = bot.client
         assert client is not None
         assert room.room_id not in client.invited_rooms
         assert _pending_room_invites(config, _INVITEE) == {}
-    finally:
+    except BaseException:
         release_invite_fence.set()
+        invite_task.cancel()
+        await asyncio.gather(invite_task, return_exceptions=True)
+        raise
 
 
 @pytest.mark.asyncio
@@ -1238,7 +1245,7 @@ async def test_accepted_agent_invite_persists_and_rejoins_on_startup(
     await _handle_invite(bot, room, event)
 
     join_room.assert_awaited_once_with(bot.client, "!agent-invited:localhost")
-    restore_room.assert_awaited_once_with(bot, "!agent-invited:localhost")
+    restore_room.assert_awaited_once_with(bot, "!agent-invited:localhost", on_full_state=ANY)
     assert fenced_during_join == [True]
     welcome_message.assert_not_awaited()
     assert bot._room_lifecycle.decrypt_notice_is_fenced("!agent-invited:localhost")
@@ -1305,7 +1312,7 @@ async def test_unconfirmed_invite_join_failure_retains_retry_state(
 
     room = _cache_current_invite(bot, "!invalid-state:localhost", event.sender)
     await bot._room_lifecycle.on_invite(room, event)
-    assert await wait_for_background_tasks(timeout=1, owner=bot._runtime_view)
+    assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=bot._runtime_view)
 
     bot.client.join.assert_awaited_once_with("!invalid-state:localhost")
     assert await bot._journal_dispatcher.store.pending() == ()
@@ -1402,7 +1409,7 @@ async def test_only_authenticated_self_invites_start_invite_work(
     assert isinstance(event, nio.InviteEvent)
 
     await lifecycle.on_invite(room, event)
-    assert await wait_for_background_tasks(timeout=1, owner=lifecycle.deps.runtime)
+    assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=lifecycle.deps.runtime)
 
     assert _pending_room_invites(config, _INVITEE) == {}
     change_membership.assert_not_awaited()
@@ -1446,7 +1453,7 @@ async def test_invite_sync_callback_runs_durable_join_in_background(tmp_path: Pa
         bot._room_lifecycle.on_invite(room, event),
     )
     try:
-        await asyncio.wait_for(join_started.wait(), timeout=1)
+        await asyncio.wait_for(join_started.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
         await asyncio.sleep(0)
         assert callback_task.done()
         assert bot._room_lifecycle._pending_room_invites == {room.room_id: event.sender}
@@ -1456,9 +1463,12 @@ async def test_invite_sync_callback_runs_durable_join_in_background(tmp_path: Pa
         assert await bot._journal_dispatcher.store.pending() == ()
     finally:
         release_join.set()
-        await callback_task
+        callback_task.cancel()  # A no-op if it already returned while the join was blocked.
+        await asyncio.gather(callback_task, return_exceptions=True)
+        settled = await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=bot._runtime_view)
 
-    assert await wait_for_background_tasks(timeout=1, owner=bot._runtime_view)
+    callback_task.result()
+    assert settled
     assert await bot._journal_dispatcher.store.pending() == ()
 
 
@@ -1488,7 +1498,7 @@ async def test_invite_sync_callback_does_not_start_work_when_identity_save_fails
 
     with pytest.raises(OSError, match="Failed to persist pending room invite"):
         await lifecycle.on_invite(room, event)
-    assert await wait_for_background_tasks(timeout=1, owner=lifecycle.deps.runtime)
+    assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=lifecycle.deps.runtime)
 
     change_membership.assert_not_awaited()
 
@@ -1639,11 +1649,17 @@ async def test_concurrent_invite_callbacks_join_once(
     event = MagicMock(sender="@owner:localhost")
 
     first_invite = asyncio.create_task(_handle_invite(bot, room, event))
-    await join_started.wait()
+    try:
+        await asyncio.wait_for(join_started.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
+    except BaseException:
+        release_join.set()
+        first_invite.cancel()
+        await asyncio.gather(first_invite, return_exceptions=True)
+        raise
     second_invite = asyncio.create_task(_handle_invite(bot, room, event))
     release_join.set()
 
-    await asyncio.gather(first_invite, second_invite)
+    await asyncio.wait_for(asyncio.gather(first_invite, second_invite), timeout=SETTLE_TIMEOUT_SECONDS)
 
     join_room.assert_awaited_once_with(bot.client, "!agent-invited:localhost")
     # An invitation gets no welcome: the owner account welcomes only the rooms the config names.
@@ -2209,7 +2225,7 @@ async def test_router_welcome_lists_agents_that_join_after_it(
 
     for name, membership in [("code", "join"), ("docs", "join"), ("docs", "join"), ("docs", "leave")]:
         await welcomed.change(name, membership)
-        assert await wait_for_background_tasks(timeout=1, owner=welcomed.bot._runtime_view)
+        assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=welcomed.bot._runtime_view)
 
     calls = welcomed.edit.await_args_list
     texts = [await_call.args[4] for await_call in calls]
@@ -2232,7 +2248,7 @@ async def test_welcome_is_not_edited_in_a_room_the_config_dropped(
     welcomed = await _router_welcomed_an_empty_room(tmp_path, monkeypatch)
     welcomed.bot.rooms = []
     await welcomed.change("code", "join")
-    assert await wait_for_background_tasks(timeout=1, owner=welcomed.bot._runtime_view)
+    assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=welcomed.bot._runtime_view)
     welcomed.edit.assert_not_awaited()
 
 
@@ -2250,9 +2266,13 @@ async def test_router_membership_handling_does_not_wait_for_the_welcome_edit(
         return welcomed.edit.return_value
 
     welcomed.edit.side_effect = slow_edit
-    await asyncio.wait_for(welcomed.change("code", "join"), timeout=1)
-    answered.set()
-    assert await wait_for_background_tasks(timeout=1, owner=welcomed.bot._runtime_view)
+    try:
+        await asyncio.wait_for(welcomed.change("code", "join"), timeout=SETTLE_TIMEOUT_SECONDS)
+    finally:
+        answered.set()
+        settled = await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=welcomed.bot._runtime_view)
+
+    assert settled
     welcomed.edit.assert_awaited_once()
 
 
@@ -2345,7 +2365,7 @@ async def test_owner_stays_in_a_joined_room_nothing_tracks(monkeypatch: pytest.M
     )
     install_runtime_journal_support(bot)
     bot.client = AsyncMock(rooms={})
-    leave = AsyncMock(return_value=[])
+    leave = AsyncMock(return_value=set())
     monkeypatch.setattr("mindroom.bot_room_lifecycle.leave_non_dm_rooms", leave)
     monkeypatch.setattr(
         "mindroom.bot_room_lifecycle.get_joined_rooms",
@@ -2391,11 +2411,15 @@ async def test_owner_does_not_join_a_room_its_saved_invite_record_names(
         config_provider=lambda: config,
         bots=lambda: {ROUTER_AGENT_NAME: bot},
     )
+
+    async def restore_snoozes(room_id: str) -> None:
+        await snoozes.restore_room(bot, room_id)
+
     lifecycle = bot._room_lifecycle
     lifecycle.deps = replace(
         lifecycle.deps,
         change_membership=AsyncMock(return_value=True),
-        on_room_joined=lambda room_id: snoozes.restore_room(bot, room_id),
+        on_room_joined=restore_snoozes,
     )
     monkeypatch.setattr("mindroom.bot_room_lifecycle.get_joined_rooms", AsyncMock(return_value=joined))
 
@@ -3000,10 +3024,10 @@ async def test_leave_unconfigured_rooms_preserves_persisted_invited_room(
         room_ids: list[str],
         *,
         leave_room_action: Callable[[str], Awaitable[bool]] | None = None,
-    ) -> list[str]:
+    ) -> set[str]:
         left_room_ids.extend(room_ids)
         del leave_room_action
-        return room_ids
+        return set()
 
     monkeypatch.setattr(
         "mindroom.bot_room_lifecycle.get_joined_rooms",

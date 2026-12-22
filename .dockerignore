@@ -16,6 +16,10 @@ venv
 
 # Node
 node_modules
+frontend/node_modules
+frontend/dist
+.frontend-build
+dist
 npm-debug.log
 yarn-error.log
 .pnpm-store

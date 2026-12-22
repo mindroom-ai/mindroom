@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import TYPE_CHECKING, Literal, NamedTuple
@@ -33,6 +35,7 @@ from mindroom.history.types import COMPACTION_SUMMARY_MIN_INPUT_TOKENS
 from mindroom.llm.errors import (
     NOT_REROUTABLE_CODES,
     AuthenticationFailed,
+    CodexIncludedUsageExhausted,
     ContextWindowExceeded,
     ModelSafeguardRefusal,
     ProviderError,
@@ -60,6 +63,7 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 
+_FORK_ALTERNATE_ROUTE_ERRORS = (AuthenticationFailed, CodexIncludedUsageExhausted)
 _FORK_FALLBACK_REASONS: tuple[tuple[type[Exception], str], ...] = (
     (ModelSafeguardRefusal, "safeguard_refusal"),
     (CompactionForkToolCallError, "tool_call"),
@@ -138,14 +142,14 @@ class ChunkState:
     warm_failure: Exception | None = field(default=None, init=False)
 
     def _xml_models(self) -> Iterator[SummaryModel]:
-        """Try backups first after a failed warm fork, and never revisit a primary that rejected authentication."""
+        """Try backups first after a failed warm fork, skipping the primary if XML cannot fix the failure."""
         current = self.current_model
         if self.warm_failure is None:
             yield current
         while self.fallbacks:
             fallback, self.fallbacks = self.fallbacks[0], self.fallbacks[1:]
             yield fallback
-        if self.warm_failure is not None and not isinstance(self.warm_failure, AuthenticationFailed):
+        if self.warm_failure is not None and not isinstance(self.warm_failure, _FORK_ALTERNATE_ROUTE_ERRORS):
             yield current
 
 
@@ -199,6 +203,22 @@ def _warn_model_load_failure(session_id: str, scope: HistoryScope, primary: str,
     )
 
 
+_SUMMARY_CONFIG_GUARD: ContextVar[tuple[str, Callable[[Config], None]] | None] = ContextVar(
+    "summary_config_guard",
+    default=None,
+)
+
+
+@contextmanager
+def summary_config_guard(session_id: str, validate: Callable[[Config], None]) -> Iterator[None]:
+    """Validate the route snapshot before loading a summarizer for this session, including after reload."""
+    token = _SUMMARY_CONFIG_GUARD.set((session_id, validate))
+    try:
+        yield
+    finally:
+        _SUMMARY_CONFIG_GUARD.reset(token)
+
+
 def load_summarizer(  # noqa: C901 - Keep route planning and initial provider promotion together.
     execution_plan: ResolvedHistoryExecutionPlan,
     history_settings: ResolvedHistorySettings,
@@ -215,6 +235,8 @@ def load_summarizer(  # noqa: C901 - Keep route planning and initial provider pr
     execution_identity: ToolExecutionIdentity | None = None,
 ) -> Summarizer:
     """Load the first usable summary model on a worker thread and plan the remaining routes."""
+    if (guard := _SUMMARY_CONFIG_GUARD.get()) is not None and guard[0] == session_id:
+        guard[1](config)
     plan = execution_plan
     assert plan.summary_input_budget_tokens is not None
     steer = format_compaction_focus(focus)
@@ -437,8 +459,11 @@ async def _try_fork_summary(  # noqa: C901 - keep the fork outcome and downgrade
         if isinstance(exc, WarmCacheUnavailableError):
             log_outcome("Compaction fork skipped", info=True, compaction_strategy="skipped", fork_skip_reason=str(exc))
             return None
+        if isinstance(exc, CodexIncludedUsageExhausted):
+            # A separate compaction alias can list the provider that just ran the fork as a bound backup.
+            state.fallbacks = tuple(fb for fb in state.fallbacks if fb.model is not fork.sizer.model)
         if _terminal_summary_error(exc) or (
-            isinstance(exc, AuthenticationFailed)
+            isinstance(exc, _FORK_ALTERNATE_ROUTE_ERRORS)
             and (state.fork_only or not any(fb.eligible is None or fb.eligible() for fb in state.fallbacks))
         ):
             raise
@@ -504,7 +529,9 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
         return _BuiltInput("", [], original)
 
     first = st.current_model
-    last_error: Exception | None = st.warm_failure if isinstance(st.warm_failure, AuthenticationFailed) else None
+    last_error: Exception | None = (
+        st.warm_failure if isinstance(st.warm_failure, _FORK_ALTERNATE_ROUTE_ERRORS) else None
+    )
     for route in st._xml_models():
         if route is first and isinstance(st.warm_failure, ModelSafeguardRefusal) and last_error is not None:
             # A distinct route was actually tried; don't send the history back to the refusing route.
@@ -683,4 +710,5 @@ __all__ = [
     "load_summarizer",
     "summarize_chunk",
     "summarize_runs",
+    "summary_config_guard",
 ]

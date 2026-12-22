@@ -90,7 +90,6 @@ __all__ = [
     "ToolConfigEntry",
     "ToolDeferMode",
     "ToolTracePreviewConfig",
-    "allows_connection_fallback",
     "effective_model_reference",
     "fallback_references",
     "lazy_loading_prohibited_reason",
@@ -1400,9 +1399,6 @@ class ModelConfig(BaseModel):
         ):
             msg = "extra_kwargs.require_included_usage requires a named Codex connection on the official endpoint without codex_home"
             raise ValueError(msg)
-        if self.fallbacks:
-            msg = "A Codex model that requires included usage cannot configure fallbacks"
-            raise ValueError(msg)
         return self
 
     @property
@@ -1452,26 +1448,13 @@ def valid_codex_connection(value: object) -> bool:
     )
 
 
-def allows_connection_fallback(primary: ModelConfig, candidate: ModelConfig) -> bool:
-    """Keep named login routes scoped to their connection, with no substitution for guarded models."""
-    if primary.requires_included_usage:
-        return False
-    if provider_route(candidate.provider) != "codex":
-        return True
-    return primary.codex_connection == candidate.codex_connection
-
-
 def _fallback_order(models: Mapping[str, ModelConfig], name: str) -> list[str]:
     """Return the models ``name`` falls back to, in order: each fallback followed by its own chain, once each."""
     order: list[str] = []
 
     def visit(current: str) -> None:
         for fallback in models[current].fallbacks:
-            if (
-                fallback != name
-                and fallback not in order
-                and allows_connection_fallback(models[name], models[fallback])
-            ):
+            if fallback != name and fallback not in order:
                 order.append(fallback)
                 visit(fallback)
 

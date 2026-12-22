@@ -32,11 +32,13 @@ _SCHEMA_DIGESTS = {
     16: "18a6bb3dfd574d1222fe3d1e81103416965facdb02a97a253db3de840909375b",
     17: "af8a2991c26b160c6bf7918cf05b0bb11f1f2f9d1bebcf0522c2f993a81894c5",
     18: "9159cb3c973fb4893e1dfffca2b709a7a7df42586d52c626749dfe896f09a8c9",
+    19: "a42acf1c780d2335ee2aed7425c0830dc7734f7b628efedc4c19467ea03120d8",
+    20: "5334bbd5718c6c3242a6df875333897cdce52843bc75b118e5e12fff692e139b",
 }
 # The opt-in fields of each wire model, with the worker protocol that was current when each one was added.
 _OPT_IN_FIELDS = {
-    "ExecuteRequest": {"structured_result": 8},
-    "ExecuteResponse": {"metadata": 8},
+    "ExecuteRequest": {"structured_result": 8, "named_shell": None, "files": None},
+    "ExecuteResponse": {"metadata": 8, "files": None},
 }
 # What a call that asks for nothing new sends and gets back at protocol 14, as main renders them without any opt-in
 # field.
@@ -137,7 +139,7 @@ def test_an_execution_identity_field_this_release_does_not_know_is_refused() -> 
 
 def test_the_wire_models_change_only_with_the_protocol_version() -> None:
     """A wire model change without a protocol bump would make same-protocol workers refuse every call."""
-    assert protocol.WORKER_PROTOCOL_VERSION == 18
+    assert protocol.WORKER_PROTOCOL_VERSION == 20
     assert _wire_schema_digest() == _SCHEMA_DIGESTS.get(protocol.WORKER_PROTOCOL_VERSION)
 
 
@@ -189,3 +191,22 @@ def test_a_call_that_opts_in_carries_its_field_which_an_older_peer_refuses() -> 
     assert protocol.ExecuteResponse.model_validate_json(answer.model_dump_json()) == answer
     with pytest.raises(ValidationError, match="unknown_field"):
         protocol.CancelRequest.model_validate({"protocol": 14, "request_id": "r", "unknown_field": True})
+
+
+@pytest.mark.parametrize(
+    "paths",
+    [["../outside"], ["nested/.hidden"], ["/absolute"], ["same", "same"], ["dir", "dir/file"]],
+)
+def test_worker_file_selection_refuses_unconfined_or_conflicting_names(paths: list[str]) -> None:
+    """Both transfer directions accept only distinct workspace-relative filenames."""
+    with pytest.raises(ValidationError, match="Transfer paths"):
+        protocol.WorkerFileSelection(outputs=paths)
+
+
+def test_worker_file_batch_checks_wire_shape_and_bytes_before_use() -> None:
+    """Duplicate or invalid records do not reach file publication."""
+    with pytest.raises(ValidationError, match="Transfer paths"):
+        protocol.WorkerFileBatch(files=[protocol.WorkerFile(path="file", data="")] * 2)
+    bad_padding = protocol.WorkerFileBatch(files=[protocol.WorkerFile(path="file", data="Zh==")])
+    with pytest.raises(ValueError, match="Invalid or oversized"):
+        bad_padding.decode()

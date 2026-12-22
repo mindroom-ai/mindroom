@@ -528,7 +528,7 @@ async def test_a_replay_s_prompt_lists_the_recovered_calls_the_agent_s_history_l
     account = interrupted_attempt_model_prompt(
         "Do the work",
         span_kind=rl.SpanKind.REPLAY,
-        stopped_work=None,
+        stopped_work=(),
         recorded=(
             ToolTraceEntry(type="tool_call_completed", tool_name="read_file", result_preview="contents of a"),
             ToolTraceEntry(type="tool_call_started", tool_name="run_shell_command", args_preview="cmd=sleep 60"),
@@ -544,7 +544,8 @@ async def test_a_replay_s_prompt_lists_the_recovered_calls_the_agent_s_history_l
     prompt = html.unescape(str(request.messages[-1].content))
     assert 'The `read_file` tool finished with output preview "contents of a".' in prompt
     assert 'The `run_shell_command` tool was still running with input preview "cmd=sleep 60"' in prompt
-    assert "their effects stand: do not call a finished tool with side effects again" in prompt
+    assert "finished tool calls that succeeded stand: do not call a finished tool with side effects again" in prompt
+    assert "do not report it as succeeded unless verified" in prompt
 
 
 @pytest.mark.asyncio

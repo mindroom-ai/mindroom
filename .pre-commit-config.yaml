@@ -163,4 +163,5 @@ repos:
       - id: pretty-format-json
         args: ['--autofix', '--indent=2']
         files: ^frontend/.*\.json$
-        exclude: ^(frontend/package(-lock)?\.json|frontend/tsconfig.*\.json|frontend/src/test/fixtures/config-schema\.json|frontend/src/components/Usage/__fixtures__/providerUsageContract\.json)$
+        # Prettier already formats package manifests; sorting the Connections exports moves "types" after "import".
+        exclude: ^(frontend/package(-lock)?\.json|frontend/connections-package/package\.json|frontend/tsconfig.*\.json|frontend/src/test/fixtures/config-schema\.json|frontend/src/components/Usage/__fixtures__/providerUsageContract\.json)$

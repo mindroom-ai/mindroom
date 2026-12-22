@@ -68,10 +68,10 @@ class ToolSearchOperation(_Operation):
 
 
 class ToolDescribeOperation(_Operation):
-    """Describe a toolkit or one function; shorthand calls require a singleton."""
+    """Describe a toolkit or one function; shorthand calls require a single target."""
 
     operation: Literal["tools.describe"]
-    toolkit: _TOOLKIT
+    toolkit: _SELECTOR
     function: _SELECTOR | None = None
     require_single: bool = False
 
@@ -93,6 +93,9 @@ class ToolCallOperation(_Operation):
 
     @model_validator(mode="after")
     def _validate_result_mode(self) -> ToolCallOperation:
+        if self.stream and (self.toolkit, self.function) != ("shell", "run_worker_command"):
+            msg = "Streaming requires shell.run_worker_command"
+            raise ValueError(msg)
         if self.raw_result and self.stream:
             msg = "Raw results cannot be used with streaming"
             raise ValueError(msg)

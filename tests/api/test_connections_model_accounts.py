@@ -8,6 +8,7 @@ import base64
 import errno
 import time
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, Mock
@@ -17,6 +18,8 @@ import pytest
 from structlog.testing import capture_logs
 
 from mindroom.api import config_lifecycle, main
+from mindroom.api.app_state import app_state
+from mindroom.api.client_sessions import client_session_store
 from mindroom.config.main import Config
 from mindroom.constants import agent_session_namespace
 from mindroom.credentials.manager import get_runtime_credentials_manager
@@ -26,6 +29,7 @@ from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.llm.usage import ProviderCall, TokenCounts
 from mindroom.providers.login_notices import disconnected_notice_sent, mark_disconnected_notice_sent
 from mindroom.providers.openai.codex_auth import (
+    borrow_managed_codex_login,
     codex_login_owner,
     shared_codex_home,
     user_codex_home,
@@ -39,7 +43,8 @@ from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.session_storage.agent_storage import create_agent_state_storage
 from mindroom.session_storage.types import ConversationSession
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
-from mindroom.usage.limit_store import normalize_codex_scope_key, record_codex_headers
+from mindroom.usage import codex_connections, provider_probes
+from mindroom.usage.limit_store import format_utc_iso, normalize_codex_scope_key, record_codex_headers
 from tests.api.conftest import api_snapshot, publish_api_payload, trusted_upstream_env, trusted_upstream_headers
 from tests.api.test_oauth_api import _runtime_paths
 from tests.providers.openai_family_support import unsigned_jwt
@@ -57,6 +62,7 @@ if TYPE_CHECKING:
 _ORIGIN = "https://portal.example.org"
 _PATH = "/api/connections/model-accounts"
 _SHARED_PATH = "/api/model-accounts"
+_CLIENT_PATH = "/api/client/codex-usage"
 _ALICE = "@alice:example.org"
 _BOB = "@bob:example.org"
 _CAROL = "@carol:example.org"
@@ -88,6 +94,217 @@ def portal(tmp_path: Path) -> tuple[RuntimePaths, dict[str, dict[str, str]]]:
         for name in ("alice", "alicealias", "bob", "carol")
     }
     return paths, headers
+
+
+@pytest.mark.asyncio
+async def test_refresh_reuses_passive_and_live_readings_and_backs_off_failures(
+    portal: tuple[RuntimePaths, dict[str, dict[str, str]]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths, headers = portal
+    publish_api_payload(main.app, {"models": {"work": _named("work")}})
+    home = user_codex_home(paths.storage_root, _ALICE, "work")
+    manager = get_runtime_credentials_manager(paths)
+    login = {"auth_mode": "chatgpt", "tokens": {"access_token": unsigned_jwt({"exp": 4102444800})}}
+    write_codex_auth(home, login, credentials_manager=manager)
+    scope = normalize_codex_scope_key(home, codex_login_owner(codex_home=home, credentials_manager=manager))
+    start = datetime.now(UTC)
+    clock = 0.0
+    monkeypatch.setattr(codex_connections, "monotonic", lambda: clock)
+    monkeypatch.setattr(codex_connections, "datetime", Mock(now=lambda _tz: start + timedelta(seconds=clock)))
+    record_codex_headers(
+        scope,
+        {"x-codex-primary-used-percent": 20, "x-codex-primary-reset-after-seconds": 600},
+        now=start,
+    )
+    live = {
+        "plan_type": "pro",
+        "rate_limit": {
+            "primary_window": {"used_percent": 35, "limit_window_seconds": 18000, "reset_after_seconds": 600},
+        },
+    }
+    fetch = AsyncMock(side_effect=[live, {"plan_type": "pro"}, "probe_failed", "probe_failed", live, live])
+    monkeypatch.setattr(provider_probes, "fetch_codex_usage", fetch)
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url=_ORIGIN) as client:
+
+        async def refresh(at: float, *, force: bool = False) -> dict:
+            nonlocal clock
+            clock = at
+            response = await client.post(f"{_PATH}/codex/work/refresh", headers=headers["alice"], json={"force": force})
+            assert response.status_code == 200
+            return response.json()["allowance"]
+
+        passive = (await client.get(_PATH, headers=headers["alice"])).json()["accounts"][0]["allowance"]
+        assert passive["windows"][0]["remaining_percent"] == 80
+        assert await refresh(0) == passive
+        fetch.assert_not_awaited()
+        first = await refresh(0, force=True)
+        assert first["windows"][0]["remaining_percent"] == 65
+        assert await refresh(9, force=True) == first
+        assert fetch.await_count == 1
+        assert (await refresh(10, force=True))["windows"] == []
+        await refresh(69)
+        assert fetch.await_count == 2  # Successful active TTL, even with no passive windows.
+        await refresh(70)
+        await refresh(94)
+        assert fetch.await_count == 3
+        await refresh(95)
+        assert fetch.await_count == 4
+        assert (await refresh(95, force=True))["windows"][0]["remaining_percent"] == 65
+        write_codex_auth(home, login, credentials_manager=manager)
+        await refresh(95, force=True)
+        assert fetch.await_count == 6  # The replacement login has its own cooldown.
+
+
+@pytest.mark.asyncio
+async def test_get_does_not_borrow_an_expired_login_but_refresh_unlinks_on_definitive_oauth_rejection(
+    portal: tuple[RuntimePaths, dict[str, dict[str, str]]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths, headers = portal
+    publish_api_payload(main.app, {"models": {"default": _CODEX}})
+    home = user_codex_home(paths.storage_root, _ALICE)
+    write_codex_auth(
+        home,
+        {"auth_mode": "chatgpt", "tokens": {"access_token": unsigned_jwt({"exp": 1}), "refresh_token": "invented"}},
+        credentials_manager=get_runtime_credentials_manager(paths),
+    )
+    oauth = Mock(return_value=httpx.Response(400, json={"error": "invalid_grant"}))
+    fetch = AsyncMock()
+    monkeypatch.setattr(httpx, "post", oauth)
+    monkeypatch.setattr(provider_probes, "fetch_codex_usage", fetch)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url=_ORIGIN) as client:
+        status = await client.get(_PATH, headers=headers["alice"])
+        assert status.json()["accounts"][0]["connected"] is True
+        oauth.assert_not_called()
+        assert (home / "auth.json").exists()
+        response = await client.post(f"{_PATH}/codex/refresh", headers=headers["alice"], json={})
+        assert response.status_code == 200
+        assert response.json()["connected"] is False
+        assert response.json()["has_credentials"] is False
+        assert "allowance" not in response.json()
+    assert not (home / "auth.json").exists()
+    oauth.assert_called_once()
+    fetch.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ineligible", ["policy", "endpoint"])
+async def test_refresh_only_probes_policy_approved_official_models(
+    portal: tuple[RuntimePaths, dict[str, dict[str, str]]],
+    monkeypatch: pytest.MonkeyPatch,
+    ineligible: str,
+) -> None:
+    paths, headers = portal
+    config = (
+        {"models": {"personal": _CODEX}, "ai_policy": {"default": []}}
+        if ineligible == "policy"
+        else {"models": {"personal": {**_CODEX, "host": "https://codex.example.test/other"}}}
+    )
+    publish_api_payload(main.app, config)
+    home = user_codex_home(paths.storage_root, _ALICE)
+    write_codex_auth(
+        home,
+        {"auth_mode": "chatgpt", "tokens": {"access_token": unsigned_jwt({"exp": 4102444800})}},
+        credentials_manager=get_runtime_credentials_manager(paths),
+    )
+    borrow = Mock()
+    monkeypatch.setattr(provider_probes, "borrow_managed_codex_login", borrow)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url=_ORIGIN) as client:
+        response = await client.post(f"{_PATH}/codex/refresh", headers=headers["alice"], json={"force": True})
+        assert response.status_code == 200
+        assert response.json()["connected"] is True
+        assert response.json()["allowance"]["windows"] == []
+    borrow.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("revoked_by", ["slot_removal", "policy"])
+async def test_queued_refresh_does_not_borrow_after_config_reload(
+    portal: tuple[RuntimePaths, dict[str, dict[str, str]]],
+    monkeypatch: pytest.MonkeyPatch,
+    revoked_by: str,
+) -> None:
+    paths, headers = portal
+    active_slots = [f"slot-{i}" for i in range(4)]
+    models = {slot: _named(slot) for slot in [*active_slots, "work"]}
+    publish_api_payload(main.app, {"models": models})
+    manager = get_runtime_credentials_manager(paths)
+    for slot in models:
+        write_codex_auth(
+            user_codex_home(paths.storage_root, _ALICE, slot),
+            {"auth_mode": "chatgpt", "tokens": {"access_token": unsigned_jwt({"exp": 4102444800})}},
+            credentials_manager=manager,
+        )
+
+    reader = app_state(main.app).codex_usage
+    assert reader is not None
+    four_started, queued, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    acquire = reader._probe_slots.acquire
+
+    async def acquire_probe_slot() -> bool:
+        if reader._probe_slots.locked():
+            queued.set()
+        return await acquire()
+
+    async def fetch_usage(_token: str, _account_id: str | None) -> dict[str, str]:
+        if fetch.await_count == len(active_slots):
+            four_started.set()
+        await release.wait()
+        return {"plan_type": "pro"}
+
+    borrow = Mock(wraps=borrow_managed_codex_login)
+    fetch = AsyncMock(side_effect=fetch_usage)
+    monkeypatch.setattr(reader._probe_slots, "acquire", acquire_probe_slot)
+    monkeypatch.setattr(provider_probes, "borrow_managed_codex_login", borrow)
+    monkeypatch.setattr(provider_probes, "fetch_codex_usage", fetch)
+    try:
+        async with (
+            httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url=_ORIGIN) as client,
+            asyncio.timeout(5),
+            asyncio.TaskGroup() as requests,
+        ):
+
+            async def refresh(slot: str) -> httpx.Response:
+                return await client.post(f"{_PATH}/codex/{slot}/refresh", headers=headers["alice"], json={})
+
+            for slot in active_slots:
+                requests.create_task(refresh(slot))
+            await four_started.wait()
+            fifth = requests.create_task(refresh("work"))
+            await queued.wait()
+            if revoked_by == "slot_removal":
+                publish_api_payload(main.app, {"models": {slot: models[slot] for slot in active_slots}})
+            else:
+                publish_api_payload(main.app, {"models": models, "ai_policy": {"default": []}})
+            release.set()
+    finally:
+        await reader.close()
+
+    assert fifth.result().status_code == 409
+    assert borrow.call_count == fetch.await_count == len(active_slots)
+
+
+@pytest.mark.asyncio
+async def test_refresh_distinguishes_removed_slot_invalid_slug_and_invalid_body(
+    portal: tuple[RuntimePaths, dict[str, dict[str, str]]],
+) -> None:
+    _, headers = portal
+    publish_api_payload(main.app, {"models": {"work": _named("work")}})
+    publish_api_payload(main.app, {})
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=main.app),
+        base_url=_ORIGIN,
+        headers=headers["alice"],
+    ) as client:
+        removed = await client.post(f"{_PATH}/codex/work/refresh", json={})
+        assert removed.status_code == 204
+        assert not removed.content
+        assert (await client.post(f"{_PATH}/codex/Work!/refresh", json={})).status_code == 404
+        assert (await client.post(f"{_PATH}/codex/work/refresh?owner=bob", json={})).status_code == 400
+        assert (await client.post(f"{_PATH}/codex/work/refresh", json={"owner": "bob"})).status_code == 422
+        assert (await client.post(f"{_PATH}/codex/work/refresh", json={"force": "true"})).status_code == 422
 
 
 @pytest.mark.asyncio
@@ -240,6 +457,7 @@ async def test_real_portal_flow_keeps_challenges_and_credentials_on_the_canonica
                 "has_credentials": True,
                 "plan_type": "pro",
                 "challenge": None,
+                "allowance": {"windows": [], "limits_observed_at": None, "stale": False},
             }
             for action in ("connect", "cancel", "disconnect"):
                 assert (await mutate(action, "alice", Origin="https://other.example.org")).status_code == 403
@@ -264,6 +482,7 @@ async def test_real_portal_flow_keeps_challenges_and_credentials_on_the_canonica
             assert auth_file.read_bytes() == original
             assert (await mutate("disconnect", "alicealias")).status_code == 204
             assert not (home / "auth.json").exists()
+            assert "allowance" not in await read("alice")
             assert not disconnected_notice_sent(root, _ALICE, "codex")
         finally:
             await CODEX_LOGINS.close_all()
@@ -766,6 +985,7 @@ async def test_named_rows_and_removed_slots_are_isolated(
         stale = await rows("alice")
         assert stale["work"]["models"] == []
         assert stale["work"]["connected"]
+        assert "allowance" not in stale["work"]
         assert (await client.post(f"{_PATH}/codex/work/connect", headers=headers["alice"])).status_code == 404
         assert (await client.post(f"{_PATH}/codex/default/disconnect", headers=headers["alice"])).status_code == 404
         assert (await client.post(f"{_PATH}/codex/work/disconnect", headers=headers["alice"])).status_code == 204
@@ -835,26 +1055,30 @@ async def test_model_usage_marks_unreadable_sources_without_disclosing_them(
     )
     now = time.time()
     root = agent_session_namespace(paths) / "agents"
-    persist_runs(
-        create_agent_state_storage("ok", root / "ok"),
-        ConversationSession(kind="agent", session_id="usage", owner_id="ok"),
-        RunRecord(
-            run_id="reported",
-            status=RunStatus.completed,
-            provider_calls=(
-                ProviderCall(
-                    provider_attempt_id="attempt",
-                    provider="OpenAI Codex",
-                    model_id="gpt-6.2-sol",
-                    started_at=now,
-                    duration_ms=1,
-                    outcome="completed",
-                    tokens=TokenCounts(total_tokens=8),
-                    codex_usage_scope=user_codex_usage_scope(_ALICE, "work"),
+
+    def retain(agent: str, tokens: int) -> None:
+        persist_runs(
+            create_agent_state_storage(agent, root / agent),
+            ConversationSession(kind="agent", session_id="usage", owner_id=agent),
+            RunRecord(
+                run_id="reported",
+                status=RunStatus.completed,
+                provider_calls=(
+                    ProviderCall(
+                        provider_attempt_id=agent,
+                        provider="OpenAI Codex",
+                        model_id="gpt-6.2-sol",
+                        started_at=now,
+                        duration_ms=1,
+                        outcome="completed",
+                        tokens=TokenCounts(total_tokens=tokens),
+                        codex_usage_scope=user_codex_usage_scope(_ALICE, "work"),
+                    ),
                 ),
             ),
-        ),
-    )
+        )
+
+    retain("ok", 8)
     broken = root / "broken" / "sessions" / "broken.db"
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url=_ORIGIN) as client:
         endpoint = f"{_PATH}/codex/usage"
@@ -872,15 +1096,25 @@ async def test_model_usage_marks_unreadable_sources_without_disclosing_them(
             None: (None, True),
             "work": (8, True),
         }
+        # Repair the same admitted database, so source rediscovery alone cannot invalidate the result.
+        broken.write_bytes(b"")
+        retain("broken", 13)
+        recovered = await client.get(endpoint, headers=headers["alice"])
+        assert recovered.status_code == 200
+        assert {row["connection"]: (row["reported_tokens_7d"], row["incomplete"]) for row in recovered.json()} == {
+            None: (None, False),
+            "work": (21, False),
+        }
         override = await client.post(f"{_PATH}/codex/disconnect?connection=work", headers=headers["alice"])
         assert override.status_code == 400
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("secondary_reset", [None, -300], ids=["no-reset", "expired-reset"])
-async def test_usage_only_reads_owned_attempt_proofs_and_current_limits(
+async def test_usage_only_reads_owned_attempt_proofs_and_current_limits(  # noqa: PLR0915 - exercise both private reads
     portal: tuple[RuntimePaths, dict[str, dict[str, str]]],
     secondary_reset: int | None,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     paths, headers = portal
     payload = {
@@ -952,6 +1186,17 @@ async def test_usage_only_reads_owned_attempt_proofs_and_current_limits(
     home = user_codex_home(paths.storage_root, _ALICE, "work")
     login = {"auth_mode": "chatgpt", "tokens": {"access_token": unsigned_jwt({"exp": 4102444800})}}
     write_codex_auth(home, login, credentials_manager=manager)
+    default_home = user_codex_home(paths.storage_root, _ALICE)
+    write_codex_auth(default_home, login, credentials_manager=manager)
+    default_key = normalize_codex_scope_key(
+        default_home,
+        codex_login_owner(codex_home=default_home, credentials_manager=manager),
+    )
+    record_codex_headers(
+        default_key,
+        {"x-codex-primary-used-percent": "100", "x-codex-primary-reset-at": str(now + 300)},
+    )
+    observed = datetime.fromtimestamp(now - 3600, UTC)
     key = normalize_codex_scope_key(home, codex_login_owner(codex_home=home, credentials_manager=manager))
     record_codex_headers(
         key,
@@ -961,6 +1206,7 @@ async def test_usage_only_reads_owned_attempt_proofs_and_current_limits(
             "x-codex-secondary-used-percent": "80",
             **({"x-codex-secondary-reset-at": str(now + secondary_reset)} if secondary_reset is not None else {}),
         },
+        now=observed,
     )
     endpoint = f"{_PATH}/codex/usage"
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url=_ORIGIN) as client:
@@ -973,9 +1219,45 @@ async def test_usage_only_reads_owned_attempt_proofs_and_current_limits(
             assert usage_scope not in response.text
             return {entry["connection"]: entry for entry in response.json()}
 
+        async def status(who: str) -> dict[str | None, dict]:
+            response = await client.get(_PATH, headers=headers[who])
+            assert response.status_code == 200
+            assert response.headers["cache-control"] == "private, no-store"
+            return {entry.get("connection"): entry for entry in response.json()["accounts"]}
+
+        reader = app_state(main.app).codex_usage
+        assert reader is not None
+        with monkeypatch.context() as patches:
+            scan = AsyncMock(side_effect=AssertionError("Status must not scan usage"))
+            patches.setattr(reader, "read", scan)
+            alias, other = await status("alicealias"), await status("bob")
+            scan.assert_not_awaited()
+        assert alias["work"]["allowance"] == {
+            "windows": [
+                {
+                    "label": "5-hour window",
+                    "remaining_percent": 75,
+                    "resets_at": format_utc_iso(datetime.fromtimestamp(now + 300, UTC)),
+                },
+            ],
+            "limits_observed_at": format_utc_iso(observed),
+            "stale": True,
+        }
+        assert alias[None]["allowance"]["windows"][0]["remaining_percent"] == 0
+        assert not alias[None]["allowance"]["stale"]
+        assert "allowance" not in alias["personal"]
+        assert all("allowance" not in row for row in other.values())
+        assert not (home / "quota-history.json").exists()
+
         assert (await client.get(endpoint)).status_code == 401
         assert (await client.get(endpoint, params={"user_id": _BOB}, headers=headers["alice"])).status_code == 400
         alice, bob = await read("alicealias"), await read("bob")
+        for owner, expected in (("@alicealias:example.org", alice), (_BOB, bob)):
+            token = client_session_store(main.app).create(owner).token
+            report = await client.get(_CLIENT_PATH, headers={"Authorization": f"Bearer {token}"})
+            assert {row["connection"]: row["reported_tokens_7d"] for row in report.json()["accounts"]} == {
+                slot: row["reported_tokens_7d"] for slot, row in expected.items()
+            }
         assert {slot: row["reported_tokens_7d"] for slot, row in alice.items()} == {
             None: None,
             "work": 14,
@@ -988,10 +1270,13 @@ async def test_usage_only_reads_owned_attempt_proofs_and_current_limits(
         }
         [window] = alice["work"]["windows"]
         assert window["used_percent"] == 25
+        assert window["remaining_percent"] == 75
+        assert alice["work"]["stale"]
         assert bob["work"]["windows"] == []
         assert alice["personal"]["windows"] == []
         write_codex_auth(home, login, credentials_manager=manager)
         assert (await read("alice"))["work"]["windows"] == []
+        assert (await status("alice"))["work"]["allowance"]["windows"] == []
 
         # Removing an agent hides its reports without deleting any retained sessions or changing the login.
         publish_api_payload(main.app, payload | {"agents": {"code": payload["agents"]["code"]}})
@@ -1002,3 +1287,15 @@ async def test_usage_only_reads_owned_attempt_proofs_and_current_limits(
         publish_api_payload(main.app, payload)
         assert (await read("alicealias"))["work"]["reported_tokens_7d"] == 14
         assert (await read("bob"))["work"]["reported_tokens_7d"] == 55
+
+        # Show usage reads a new run in the same store, without waiting for Chat's snapshot to expire.
+        persist_runs(
+            storage,
+            ConversationSession(kind="agent", session_id="session-1", owner_id="code"),
+            RunRecord(
+                run_id="later",
+                provider_calls=(replace(work, provider_attempt_id="later-attempt"),),
+                status=RunStatus.completed,
+            ),
+        )
+        assert (await read("alicealias"))["work"]["reported_tokens_7d"] == 26

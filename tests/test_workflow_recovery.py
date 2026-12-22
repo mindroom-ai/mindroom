@@ -74,9 +74,11 @@ from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.support.postgres import postgres_schema_target
 from tests.tool_job_helpers import wait_for_status
 from tests.workflow_helpers import (
+    HeldWrite,
     NodeFailed,
     WorkflowStack,
     assert_workflow_store_off_loop,
+    maintenance_deadline,
     owner_context,
     set_run,
     tool_args,
@@ -396,7 +398,7 @@ async def test_progress_write_failure_does_not_change_the_workflow_outcome(
 async def test_restart_clears_progress_before_the_next_attempt_starts(stack: WorkflowStack) -> None:
     """Recovery retires the old attempt's progress even while the new attempt waits for its job."""
     await _started(stack)
-    await nodes_module.set_status(stack.engine, stack.attempt, "Checking samples")
+    await nodes_module.write_progress(stack.engine, stack.attempt, "Checking samples", status=True)
 
     await stack.restart(kill=True)
     assert await stack.recover() == []
@@ -874,6 +876,59 @@ async def test_recovery_quietly_defers_until_agent_runtime_is_ready(
 
     assert await stack.maintain() == [run.run_id]
     assert lookup_workflow_budget_binding(run.run_id) is not None
+
+
+@pytest.mark.asyncio
+async def test_recovery_pass_defers_a_busy_budget_restore(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A concurrent restore must not delay unrelated recovery or pruning, but a direct launch still waits."""
+    expired = stack.reserve(SCRIPT)
+    set_run(stack.store, expired.run_id, state=WorkflowRunState.CANCELLED, finished_at="2000-01-01T00:00:00Z")
+    uncapped = await stack.start(SCRIPT)
+    capped = await stack.start(SCRIPT, max_cost_usd=1.0)
+    stack.store.add_usage(capped.run_id, "@0", 1, 1, capped.attempt, {"cost_usd": 0.4})
+    await stack.restart()
+
+    script_runtime = _script_runtime(stack)
+    lifecycle = WorkflowRuntimeLifecycle(engine=stack.engine, script_runtime=script_runtime)  # type: ignore[arg-type]
+    holder = stack.reserve(SCRIPT, max_cost_usd=1.0)
+    read = HeldWrite(stack.store, "nodes", monkeypatch, lambda run_id, **_kwargs: run_id == holder.run_id)
+    admitting = asyncio.Event()
+
+    def owner_access(_run: WorkflowRun) -> ToolRuntimeContext:
+        admitting.set()
+        return stack.context
+
+    async with asyncio.TaskGroup() as tasks:
+        tasks.create_task(stack.engine.launch(holder.run_id, stack.context))
+        try:
+            await read.reached()
+            await lifecycle._maintain()
+            assert stack.store.get_run(uncapped.run_id).attempt == 2
+            waiting = stack.store.get_run(capped.run_id)
+            assert (waiting.state, waiting.attempt) == (WorkflowRunState.STARTING, 1)
+            assert lookup_workflow_budget_binding(capped.run_id) is None
+            with pytest.raises(WorkflowRunNotFoundError):
+                stack.store.get_run(expired.run_id)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(stack.engine, "owner_access", owner_access)
+                direct = tasks.create_task(stack.start(SCRIPT, max_cost_usd=1.0))
+                await asyncio.wait_for(admitting.wait(), SETTLE_TIMEOUT_SECONDS)
+                assert not direct.done()
+        finally:
+            await read.release()
+
+    started = direct.result()
+    assert started.state is WorkflowRunState.RUNNING
+    assert lookup_workflow_budget_binding(started.run_id) is not None
+    await lifecycle._maintain()
+    assert stack.store.get_run(capped.run_id).attempt == 2
+    binding = lookup_workflow_budget_binding(capped.run_id)
+    assert binding is not None
+    assert binding.budget.total_spend_usd == pytest.approx(0.4)
 
 
 @pytest.mark.asyncio
@@ -1633,6 +1688,7 @@ def _script_runtime(
         pass_timeout_seconds=30.0,
         retention_seconds=3600.0,
         after_reconcile=None,
+        workflow_control_changed=asyncio.Event(),
     )
 
 
@@ -1649,13 +1705,6 @@ async def test_maintenance_timeout_attributes_offload(
     loop = asyncio.get_running_loop()
     run_in_executor = loop.run_in_executor
     ready, release = asyncio.Event(), threading.Event()
-    deadline = asyncio.timeout(None)
-    # Expire the real asyncio timeout at the desired boundary rather than depending on host scheduling speed.
-    monkeypatch.setattr(
-        workflow_runtime,
-        "asyncio",
-        SimpleNamespace(timeout=lambda _seconds: deadline, to_thread=asyncio.to_thread),
-    )
     prune = stack.store.prune
 
     def slow_prune(cutoff: str, held: Collection[str] | None, *, keep_headless: bool) -> int:
@@ -1675,7 +1724,7 @@ async def test_maintenance_timeout_attributes_offload(
                 ready.set()
             return future
 
-        with monkeypatch.context() as submitting:
+        with monkeypatch.context() as submitting, maintenance_deadline(monkeypatch) as (deadline, _):
             submitting.setattr(loop, "run_in_executor", submit)
             passing = asyncio.create_task(lifecycle._maintain())
             try:
@@ -1685,6 +1734,8 @@ async def test_maintenance_timeout_attributes_offload(
                 assert not any(entry["event"] == late_event for entry in logs)
             finally:
                 release.set()
+                passing.cancel()
+                await asyncio.gather(passing, return_exceptions=True)
                 await run_in_executor(pool, lambda: None)  # Drain the worker before ending log capture.
 
     [failed] = [entry for entry in logs if entry["event"] == "workflow_maintenance_pass_failed"]

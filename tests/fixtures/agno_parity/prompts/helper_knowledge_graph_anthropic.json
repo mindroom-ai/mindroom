@@ -1,5 +1,5 @@
 {
-  "description": "Helper agent run by mindroom.knowledge_graph.clients.MindRoomLLMClient.generate_response on anthropic claude-sonnet-5-5.",
+  "description": "Helper agent run by mindroom.knowledge_graph.clients.MindRoomLLMClient.generate_response on anthropic claude-sonnet-5-6.",
   "input": {
     "config": {
       "agents": {
@@ -23,7 +23,7 @@
           "extra_kwargs": {
             "api_key": "test-key"
           },
-          "id": "claude-sonnet-5-5",
+          "id": "claude-sonnet-5-6",
           "provider": "anthropic"
         }
       },
@@ -47,7 +47,7 @@
   "requests": [
     {
       "model": {
-        "id": "claude-sonnet-5-5",
+        "id": "claude-sonnet-5-6",
         "provider": "Anthropic"
       },
       "messages": [

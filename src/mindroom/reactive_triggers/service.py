@@ -70,7 +70,9 @@ from mindroom.requester_identity import (
 )
 from mindroom.thread_tags import (
     RESOLVED_THREAD_TAG,
+    THREAD_TAG_ORIGINAL_TS,
     THREAD_TAGS_EVENT_TYPE,
+    is_valid_thread_tag_original_ts,
     parse_thread_tag_record,
     parse_thread_tag_state_key,
 )
@@ -89,7 +91,7 @@ if TYPE_CHECKING:
     from mindroom.hooks.context import HookBindings
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.reactive_triggers.models import TriggerHealthNoticeRecord
-    from mindroom.reactive_triggers.store import EventSourceNoticeKey
+    from mindroom.reactive_triggers.store import EventSourceNoticeKey, RetryResult
 
 __all__ = ["ReactiveTriggerService"]
 
@@ -110,6 +112,20 @@ _MAX_OBSERVED_STATE_EVENTS = 2048
 _STORE_PERSIST_ERRORS = (ReactiveTriggerStoreError, sqlite3.Error)
 
 _MessageDecision = Literal["allow", "skip", "hold"]
+
+
+def _signal_wake_event(event: asyncio.Event, running_loop: asyncio.AbstractEventLoop | None) -> None:
+    if running_loop is not None and not running_loop.is_closed():
+        try:
+            current_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            current_loop = None
+        if current_loop is running_loop:
+            event.set()
+        else:
+            running_loop.call_soon_threadsafe(event.set)
+        return
+    event.set()
 
 
 def _enqueue_matched_rules(
@@ -172,6 +188,7 @@ class _ThreadTagObservation:
     state_event_id: str | None = None
     actor: str | None = None
     claims_no_tools: bool = False
+    claims_import: bool = False
 
 
 def _extract_thread_tag_observation(source: Mapping[str, object]) -> _ThreadTagObservation | None:
@@ -194,7 +211,25 @@ def _extract_thread_tag_observation(source: Mapping[str, object]) -> _ThreadTagO
         and isinstance(content, Mapping)
         and extract_derived_turn_restrictions(content).no_tools
     )
-    return _ThreadTagObservation(thread_root_id, tag, tag_present, state_event_id, actor, claims_no_tools)
+    # LEGACY_COMPAT: Only bridge republications preserve the legacy server clock in flat tag content.
+    # Legacy format and last legacy release: see legacy_thread_tags.py.
+    # Handling: Sync and recovery checkpoint an authenticated republication without firing an addition.
+    # Coverage: tests/test_reactive_triggers_service.py::test_tag_import_checkpoints_without_replaying_and_rearms.
+    stamp = content.get(THREAD_TAG_ORIGINAL_TS) if isinstance(content, Mapping) else None
+    claims_import = (
+        tag_present
+        and state_event_id is not None
+        and is_valid_thread_tag_original_ts(stamp, source.get("origin_server_ts"))
+    )
+    return _ThreadTagObservation(
+        thread_root_id,
+        tag,
+        tag_present,
+        state_event_id,
+        actor,
+        claims_no_tools,
+        claims_import,
+    )
 
 
 def _snapshot_thread_tags(events: Sequence[object]) -> dict[tuple[str, str], _ThreadTagObservation]:
@@ -245,6 +280,9 @@ class ReactiveTriggerService:
         self._wake_event = asyncio.Event()
         self._running_loop: asyncio.AbstractEventLoop | None = None
         self._loop = SupervisedLoop(self.name, self._run)
+        self._script_check_wake_event = asyncio.Event()
+        self._script_check_running_loop: asyncio.AbstractEventLoop | None = None
+        self._script_check_loop = SupervisedLoop(f"{self.name}_script_checks", self._run_script_checks)
 
         self._restored_rooms: set[str] = set()
         self._restore_locks: dict[str, asyncio.Lock] = {}
@@ -252,7 +290,6 @@ class ReactiveTriggerService:
         self._reconcile_task: asyncio.Task[None] | None = None
         self._github_pr_poll_task: asyncio.Task[None] | None = None
         self._pr_poll_requested = False
-        self._script_check_poll_requested = False
         self._script_checks_stopped = False
         self._process_shutting_down = False
         self._github_pr_poller = (
@@ -274,7 +311,7 @@ class ReactiveTriggerService:
                 runtime_paths=self.runtime_paths,
                 tick_runner=script_check_runner,
                 on_enqueued=lambda: self.notify_work(poll_github_prs=False, poll_script_checks=False),
-                on_slot_freed=lambda: self.notify_work(poll_github_prs=False, poll_script_checks=True),
+                on_slot_freed=self._wake_script_checks,
             )
         )
         self._live_during_restore: dict[str, set[tuple[str, str]]] = {}
@@ -310,14 +347,23 @@ class ReactiveTriggerService:
         """Return the backing reactive trigger store when running in primary control state."""
         return self._store
 
+    async def watched_thread_tags(self, room_id: str) -> set[tuple[str, str]]:
+        """Return protected pairs for legacy conversion, regardless of delivery config."""
+        if self._store is None:
+            return set()
+        return await asyncio.to_thread(self._store.watched_thread_tags, room_id, now=time.time())
+
     async def sync(self, config: Config) -> None:
         """Start or stop the background loop to match the active reactive trigger policy."""
         if self._process_shutting_down:
             return
         if self._store is not None and config.triggers.is_reactive_active:
-            self.start()
+            await self.sync_script_checks(config)
+            if self._process_shutting_down:
+                return
+            self._loop.start()
             self._schedule_thread_tag_reconcile()
-            self.notify_work()
+            self.notify_work(poll_script_checks=False)
         else:
             await self.stop()
 
@@ -325,19 +371,26 @@ class ReactiveTriggerService:
         """Bind or clear the script_check tick runner callable."""
         if self._script_check_poller is not None:
             self._script_check_poller.set_tick_runner(runner)
-        if runner is not None and not self._process_shutting_down:
-            self._script_checks_stopped = False
-            if self._script_check_poller is not None:
-                self._script_check_poller.resume()
+        if runner is not None and not self._script_checks_stopped:
+            self._wake_script_checks()
 
-    def start(self) -> None:
-        """Start the supervised background loop unless it is already running."""
-        if self._process_shutting_down or self._store is None:
+    def start_script_checks(self) -> None:  # privata: ignore — paired lifecycle entrypoint with stop_script_checks().
+        """Start or wake script polling without starting reactive delivery."""
+        if self._process_shutting_down or self._script_check_poller is None:
             return
         self._script_checks_stopped = False
-        if self._script_check_poller is not None:
-            self._script_check_poller.resume()
-        self._loop.start()
+        self._script_check_poller.resume()
+        self._script_check_loop.start()
+        self._wake_script_checks()
+
+    async def sync_script_checks(self, config: Config) -> None:
+        """Match script polling to policy independently of reactive delivery."""
+        if self._process_shutting_down:
+            return
+        if self._store is not None and config.triggers.is_reactive_active and config.triggers.script_check_enabled:
+            self.start_script_checks()
+        else:
+            await self.stop_script_checks()
 
     def begin_shutdown(self) -> None:
         """Permanently close tick and diagnostic wake admission for process shutdown."""
@@ -346,15 +399,16 @@ class ReactiveTriggerService:
 
     def _close_script_check_admission(self) -> None:
         self._script_checks_stopped = True
-        self._script_check_poll_requested = False
         if self._script_check_poller is not None:
             self._script_check_poller.close_admission()
+        self._wake_script_checks()
 
-    async def stop_script_checks(self) -> None:
-        """Stop scheduling new script_check ticks, cancel active poller tasks, and drain runner cleanup."""
+    async def stop_script_checks(self, *, drain_cleanup: bool = True) -> None:
+        """Stop admitting ticks, join active polls, and drain or cancel runner cleanup."""
         self._close_script_check_admission()
+        await self._script_check_loop.stop()
         if self._script_check_poller is not None:
-            await self._script_check_poller.stop()
+            await self._script_check_poller.stop(drain_cleanup=drain_cleanup)
 
     async def stop(self) -> None:
         """Stop the background loop, cancel reconcile/restore/poll tasks, and reset transient wait/restore caches."""
@@ -368,9 +422,10 @@ class ReactiveTriggerService:
         for retry in retries:
             retry.cancel()
         tasks_to_await = [*retries, *([reconcile_task] if reconcile_task is not None else [])]
+        # Cancel the drainer before waiting on other tasks, including on config reload.
+        await self._loop.stop()
         if tasks_to_await:
             await asyncio.gather(*tasks_to_await, return_exceptions=True)
-        await self._loop.stop()
         await self.stop_script_checks()
         self._restored_rooms.clear()
         self._refetch_waits.clear()
@@ -379,23 +434,15 @@ class ReactiveTriggerService:
         self._observed_state_events.clear()
 
     def notify_work(self, *, poll_github_prs: bool = True, poll_script_checks: bool = True) -> None:
-        """Wake the delivery loop immediately when new reactive trigger work is enqueued."""
+        """Wake delivery, optionally requesting eager polling of GitHub PRs or script checks."""
         if poll_github_prs:
             self._pr_poll_requested = True
         if poll_script_checks and not self._script_checks_stopped:
-            self._script_check_poll_requested = True
-        running_loop = self._running_loop
-        if running_loop is not None and not running_loop.is_closed():
-            try:
-                current_loop = asyncio.get_running_loop()
-            except RuntimeError:
-                current_loop = None
-            if current_loop is running_loop:
-                self._wake_event.set()
-            else:
-                running_loop.call_soon_threadsafe(self._wake_event.set)
-            return
-        self._wake_event.set()
+            self._wake_script_checks()
+        _signal_wake_event(self._wake_event, self._running_loop)
+
+    def _wake_script_checks(self) -> None:
+        _signal_wake_event(self._script_check_wake_event, self._script_check_running_loop)
 
     async def _emit_event(
         self,
@@ -602,11 +649,26 @@ class ReactiveTriggerService:
         except Exception:
             logger.exception(error_message)
 
+    async def _run_script_checks(self) -> None:
+        self._script_check_running_loop = asyncio.get_running_loop()
+        try:
+            while True:
+                self._script_check_wake_event.clear()
+                if self._script_checks_stopped:
+                    # Admission can close before the supervisor is stopped. Do not return and restart.
+                    await self._script_check_wake_event.wait()
+                    continue
+                await self._schedule_script_check_poll()
+                with contextlib.suppress(TimeoutError):
+                    async with asyncio.timeout(self._script_check_poll_interval_seconds):
+                        await self._script_check_wake_event.wait()
+        finally:
+            self._script_check_running_loop = None
+
     async def _run(self) -> None:
         """Poll trigger sources, drain due firings and health notices on wakeup, and prune hourly."""
         next_poll_at = 0.0
         next_github_pr_poll_at = 0.0
-        next_script_check_poll_at = 0.0
         next_prune_at = time.monotonic() + _PRUNE_INTERVAL_SECONDS
         async with contextlib.AsyncExitStack() as stack:
             if self._github_pr_poller is not None:
@@ -630,13 +692,6 @@ class ReactiveTriggerService:
                     self._schedule_github_pr_poll()
                     next_github_pr_poll_at = time.monotonic() + self._github_pr_poll_interval_seconds
 
-                if not self._script_checks_stopped and (
-                    self._script_check_poll_requested or now_mono >= next_script_check_poll_at
-                ):
-                    self._script_check_poll_requested = False
-                    await self._schedule_script_check_poll()
-                    next_script_check_poll_at = time.monotonic() + self._script_check_poll_interval_seconds
-
                 await self._run_guarded(self._drain_due_firings_once, "Reactive trigger firing drain failed")
                 await self._run_guarded(
                     self._drain_due_health_notices_once,
@@ -648,14 +703,7 @@ class ReactiveTriggerService:
                     await self._run_guarded(self._prune_old_firings, "Reactive trigger firing prune failed")
                     next_prune_at = now_mono + _PRUNE_INTERVAL_SECONDS
 
-                deadlines = [
-                    self._poll_interval_seconds,
-                    next_poll_at - now_mono,
-                    next_github_pr_poll_at - now_mono,
-                ]
-                if not self._script_checks_stopped:
-                    deadlines.append(next_script_check_poll_at - now_mono)
-                due = min(deadlines)
+                due = min(self._poll_interval_seconds, next_poll_at - now_mono, next_github_pr_poll_at - now_mono)
                 wait_seconds = max(0.0, due)
                 with contextlib.suppress(TimeoutError):
                     async with asyncio.timeout(wait_seconds):
@@ -770,8 +818,15 @@ class ReactiveTriggerService:
         ):
             return False
 
+        actor = observed.actor
+        authenticated_import = (
+            observed.claims_import
+            and actor is not None
+            and is_historical_managed_entity_id(actor, config, self.runtime_paths)
+        )
         matches_transition = (
-            allow_enqueue
+            not authenticated_import
+            and allow_enqueue
             and checkpoint is not None
             and checkpoint.tag_present != tag_present
             and (
@@ -780,7 +835,7 @@ class ReactiveTriggerService:
             )
         )
         event: TriggerEvent | None = None
-        if matches_transition and (actor := observed.actor) is not None:
+        if matches_transition and actor is not None:
             thread_root_id, tag = observed.thread_root_id, observed.tag
             persisted_bot = is_historical_managed_entity_id(actor, config, self.runtime_paths)
             event = TriggerEvent(
@@ -1507,11 +1562,7 @@ class ReactiveTriggerService:
 
             triage_reason = firing.triage_reason
             if firing.status == "pending":
-                claimed_ok, triage_reason = await self._triage_and_claim_pending_firing(
-                    firing=firing,
-                    rule=rule,
-                    config=config,
-                )
+                claimed_ok, triage_reason = await self._triage_and_claim_pending_firing(firing=firing, rule=rule)
                 if not claimed_ok:
                     return
                 firing = firing.model_copy(update={"status": "claimed"})
@@ -1542,14 +1593,14 @@ class ReactiveTriggerService:
             )
             # Let the commit and its projection finish together if the drainer is stopped during settlement.
             await run_coroutine_until_complete(self._record_dispatch_result(firing, rule, config, result))
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
+        except Exception as exc:  # Cancellation propagates without settling.
             logger.exception(
                 "Reactive trigger firing processing failed",
                 firing_id=firing.id,
                 trigger_id=firing.trigger_id,
             )
+            if firing.status == "pending" and self._live_reactive_config() is None:
+                return
             reason = f"unexpected_error:{type(exc).__name__}"
             max_attempts = 1 if isinstance(exc, (ValidationError, json.JSONDecodeError)) else 5
             if rule is not None and firing.status in ("claimed", "pending"):
@@ -1599,8 +1650,8 @@ class ReactiveTriggerService:
         reason: str,
         *,
         max_attempts: int = 5,
-    ) -> None:
-        """Defer before claim and project only if the retry commits a terminal failure."""
+    ) -> RetryResult | None:
+        """Defer before claim, project terminal failure, and return the committed disposition."""
         assert self._store is not None
         retry = await self._run_store_update_safe(
             self._store.defer_pending_firing,
@@ -1610,8 +1661,16 @@ class ReactiveTriggerService:
         )
         if retry == "failed":
             self._project_firing_activity(firing, rule, config, "failed")
+        return retry
 
-    async def _check_pending_access(
+    def _live_reactive_config(self) -> Config | None:
+        """Return the live config while reactive triggers remain active and the process is not shutting down."""
+        if self._process_shutting_down:
+            return None
+        config = self.config_provider()
+        return config if config.triggers.is_reactive_active else None
+
+    async def _check_pending_access(  # noqa: PLR0911 - stop before mutating after each awaited access check
         self,
         *,
         firing: FiringRecord,
@@ -1622,8 +1681,7 @@ class ReactiveTriggerService:
         """Return True when policy, rule state, target/source access, and optional claim guards allow proceeding."""
         assert self._store is not None
         store = self._store
-        if not config.triggers.is_reactive_active:
-            await self._skip_firing(firing, rule, config, "reactive_triggers_disabled")
+        if self._live_reactive_config() is None:
             return False
         if not rule.enabled or _is_rule_expired(rule, time.time()):
             await self._skip_firing(firing, rule, config, "disabled_or_expired")
@@ -1639,6 +1697,8 @@ class ReactiveTriggerService:
             memberships=self.memberships,
             room_states=room_states,
         )
+        if self._live_reactive_config() is None:
+            return False
         if target_rejection is not None:
             await self._apply_pending_rejection(
                 firing,
@@ -1656,9 +1716,10 @@ class ReactiveTriggerService:
                 firing.id,
                 policy_max_fires_per_hour=config.triggers.max_fires_per_hour,
             )
+            if self._live_reactive_config() is None or guard_status == "missing":
+                return False
             if guard_status != "ok":
-                if guard_status != "missing":
-                    await self._skip_firing(firing, rule, config, guard_status)
+                await self._skip_firing(firing, rule, config, guard_status)
                 return False
 
         source_bot = target_bot if isinstance(rule.source, ExternalEventSourceSpec) else self._pick_bot_for_source(rule)
@@ -1672,6 +1733,8 @@ class ReactiveTriggerService:
             known_room_states=room_states,
             event_sources=self.event_sources,
         )
+        if self._live_reactive_config() is None:
+            return False
         if source_rejection is not None:
             await self._apply_pending_rejection(
                 firing,
@@ -1689,19 +1752,23 @@ class ReactiveTriggerService:
         *,
         firing: FiringRecord,
         rule: ReactiveTriggerRecord,
-        config: Config,
     ) -> tuple[bool, str | None]:
         """Validate policy/target/guards/source access, run optional triage, recheck config, and atomically claim."""
         assert self._store is not None
         store = self._store
-        if not await self._check_pending_access(firing=firing, rule=rule, config=config, check_claim_guards=True):
+        if (live_config := self._live_reactive_config()) is None or not await self._check_pending_access(
+            firing=firing,
+            rule=rule,
+            config=live_config,
+            check_claim_guards=True,
+        ):
             return False, None
 
         triage_reason: str | None = None
         if rule.triage is not None:
             with judgment_observation(
                 self._hook_bindings() if self._hook_bindings is not None else None,
-                config,
+                live_config,
                 self.runtime_paths,
                 owner=self,
                 agent_name=rule.target.agent,
@@ -1711,22 +1778,45 @@ class ReactiveTriggerService:
                 outcome = await evaluate_triage(
                     rule,
                     firing.event,
-                    config=config,
+                    config=live_config,
                     runtime_paths=self.runtime_paths,
                 )
+            if (live_config := self._live_reactive_config()) is None:
+                return False, None
             if not outcome.act:
-                await self._run_store_update_safe(store.mark_triaged_no, firing.id, outcome.failure or outcome.reason)
+                failure = outcome.failure
+                if outcome.retryable and failure is not None:
+                    retry = await run_coroutine_until_complete(
+                        self._record_pending_retry(firing, rule, live_config, failure),
+                    )
+                    if retry is not None:
+                        logger.info(
+                            "Reactive trigger triage deferred"
+                            if retry == "retrying"
+                            else "Reactive trigger triage exhausted",
+                            firing_id=firing.id,
+                            trigger_id=firing.trigger_id,
+                            failure=failure,
+                        )
+                else:
+                    await self._run_store_update_safe(store.mark_triaged_no, firing.id, failure or outcome.reason)
                 return False, None
             triage_reason = outcome.reason
-            config = self.config_provider()
-            if not await self._check_pending_access(firing=firing, rule=rule, config=config, check_claim_guards=False):
+            if not await self._check_pending_access(
+                firing=firing,
+                rule=rule,
+                config=live_config,
+                check_claim_guards=False,
+            ):
                 return False, None
 
+        if (live_config := self._live_reactive_config()) is None:
+            return False, None
         claim_status = await asyncio.to_thread(
             store.claim_firing,
             firing.id,
             triage_reason=triage_reason,
-            policy_max_fires_per_hour=config.triggers.max_fires_per_hour,
+            policy_max_fires_per_hour=live_config.triggers.max_fires_per_hour,
         )
         return claim_status == "claimed", triage_reason
 

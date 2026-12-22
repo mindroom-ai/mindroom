@@ -38,6 +38,7 @@ from mindroom.delegation.parent_updates import (
 )
 from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.event_journal.approval_calls import JOB_ENDED_REASON, REPLY_STOPPED_REASON
+from mindroom.event_journal.models import FOLLOW_UP_ID_PREFIX, WORKFLOW_CONTROL_FOLLOW_UP_ID_PREFIX
 from mindroom.event_journal.tool_jobs import (
     TERMINAL_STATUSES,
     ToolJobExistsError,
@@ -85,7 +86,6 @@ __all__ = [
     "CLOSED_DETACHED_ADMISSION",
     "DESKTOP_PAIRING_REF_KEY",
     "DETACHED_WORKFLOW_ADMISSION",
-    "FOLLOW_UP_ID_PREFIX",
     "JOB_ID_LENGTH",
     "JOB_TURN_RESTRICTIONS_KEY",
     "PRE_EXECUTION_APPROVAL_KEY",
@@ -165,7 +165,6 @@ DESKTOP_PAIRING_REF_KEY = "desktop_pairing_ref"
 SOURCE_TURN_KEY = "source_turn"
 # A distinct key makes the hook_source in a normalized source_turn provenance only.
 JOB_TURN_RESTRICTIONS_KEY = "job_turn_restrictions"
-FOLLOW_UP_ID_PREFIX = "job-follow-up:"
 _LEGACY_WATCH_HOOK_SOURCE_KEY = "watch_hook_source"
 _JOB_POLICY_KEYS = {JOB_TURN_RESTRICTIONS_KEY, _LEGACY_WATCH_HOOK_SOURCE_KEY}
 _SOURCE_TURN_TEXT = ("automation_origin", "hook_source", "correlation_id", "turn_id")
@@ -374,13 +373,15 @@ def _canonical_job_adapter(
 
 
 def job_visible_to_current_follow_up(job: BackgroundJob) -> bool:
-    """Leave newly discovered, stricter jobs unread until a turn includes their restrictions."""
+    """Leave jobs owed to other turns, or with stricter restrictions, unread."""
     context = get_tool_runtime_context()
-    return (
-        context is None
-        or context.membership_turn_id is None
-        or not context.membership_turn_id.startswith(FOLLOW_UP_ID_PREFIX)
-        or job_turn_restrictions(job).is_subsumed_by(context.turn_restrictions)
+    if context is None or (source := context.membership_turn_id) is None:
+        return True
+    # A control report is not the ordinary job wake and must not consume its results or child updates.
+    if source.startswith(WORKFLOW_CONTROL_FOLLOW_UP_ID_PREFIX) and job.source_event_id != source:
+        return False
+    return not source.startswith(FOLLOW_UP_ID_PREFIX) or job_turn_restrictions(job).is_subsumed_by(
+        context.turn_restrictions,
     )
 
 
@@ -701,11 +702,13 @@ class _Entry:
     revocation_epoch: object | None = None
     control: JobControl = field(init=False)
     task: asyncio.Task[None] | None = None
+    task_cancelled: bool = False
     changed: asyncio.Event = field(default_factory=asyncio.Event)
     claim: JobClaim | None = None
     # The claim of the call that started the job and returned its outcome inline, until its reply is saved.
     inline_claim: JobClaim | None = None
     cancel: _Cleanup | None = None
+    cancel_in_flight: bool = False
     # False only while memory retains an outcome of work that already ran but could not be saved.
     saved: bool = True
     # That unsaved outcome's payload, kept only until a retried save lands it.
@@ -729,6 +732,12 @@ class _Entry:
     def __post_init__(self) -> None:
         """Give the job's control its ID, which a call running in the job reads (`current_job_id`)."""
         self.control = JobControl(job_id=self.job.job_id)
+
+    def cancel_task(self) -> None:
+        """Cancel execution once, regardless of cancellation from a timeout inside the job."""
+        if not self.task_cancelled and (task := self.task) is not None and not task.done():
+            task.cancel()
+            self.task_cancelled = True
 
     @property
     def progress_revision(self) -> int:
@@ -1007,6 +1016,7 @@ class ToolJobRuntime:
         self._lock = asyncio.Lock()
         self._admissions: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         self._closed = False
+        self._shutting_down = False
         self._shutdown_task: asyncio.Task[None] | None = None
         self.changed = asyncio.Event()
         self._endings = asyncio.Event()
@@ -1022,7 +1032,7 @@ class ToolJobRuntime:
 
     def _ensure_open(self, *, accepting: bool = False) -> None:
         """Refuse calls once closed, and calls that start or cancel execution (`accepting`) once shutdown began."""
-        if self._closed or (accepting and self._shutdown_task is not None):
+        if self._closed or (accepting and self._shutting_down):
             msg = "Tool job runtime is closed." if self._closed else "Tool job runtime is shutting down."
             raise JobAccessError(msg)
 
@@ -1527,8 +1537,11 @@ class ToolJobRuntime:
             job if waited_for_approval(job) else replace(job, status="running"),
             adapter=_canonical_job_adapter(job, source, job_turn_restrictions(entry.job)),
         )
-        if self._grant(entry.job) == "allowed":
+        if self._shutting_down:
+            entry.control.cancel(shutdown=True)
+        elif self._grant(entry.job) == "allowed":
             entry.cancel = spec.cancel
+            entry.task_cancelled = False
             entry.task = asyncio.create_task(self._run(entry, spec.operation), name=f"tool-job:{entry.job.job_id}")
 
     def _job_delivered(self, job: BackgroundJob) -> bool:
@@ -1675,10 +1688,14 @@ class ToolJobRuntime:
         adapter = _canonical_job_adapter(job, source, inherited)
         await self._publish(entry, job, accepted=True, adapter=adapter)
         self._add_entry(entry)
+        if self._shutting_down:
+            entry.control.cancel(shutdown=True)
+            return
         if span_stopped is not None and span_stopped():
             await self._request_cancel(entry)
             return
         entry.pre_execution_approval_pending = pre_execution_approval
+        entry.task_cancelled = False
         entry.task = asyncio.create_task(self._run(entry, operation), name=f"tool-job:{entry.job.job_id}")
         if pre_execution_approval:
             # Also wake the waiter if the task is cancelled before its operation can signal.
@@ -1843,8 +1860,7 @@ class ToolJobRuntime:
             # Event-loop teardown also cancels the job task directly, without going through JobControl.
             if cancelled and (
                 entry.control.cancelled
-                or self._closed
-                or self._shutdown_task is not None
+                or self._shutting_down
                 or (entry.task is not None and entry.task.cancelling() > 0)
             ):
                 return
@@ -2312,18 +2328,20 @@ class ToolJobRuntime:
         owner: ToolExecutionIdentity,
         depth: int,
         drain: bool = False,
-        before_cancel: Callable[[BackgroundJob], None] | None = None,
+        before_cancel: Callable[[BackgroundJob], Awaitable[None]] | None = None,
+        adapter_patch: Mapping[str, Any] | None = None,
     ) -> BackgroundJob:
         """Request cancellation; optionally join its drain before returning the settled job."""
         async with self._lock:
             self._ensure_open(accepting=True)
             entry = await self._entry(job_id, owner, depth)
             if before_cancel is not None:
-                before_cancel(entry.job)
+                await before_cancel(entry.job)
+                self._ensure_open(accepting=True)
             pending = entry.drain
             # A durably terminal job no longer has execution to cancel.
             if entry.job.status not in TERMINAL_STATUSES or not entry.saved:
-                pending = await self._request_cancel(entry)
+                pending = await self._request_cancel(entry, adapter_patch=adapter_patch)
             if not drain or pending is None:
                 return await self._snapshot(entry)
         return await wait_for_future_until_complete(pending)
@@ -2411,7 +2429,7 @@ class ToolJobRuntime:
             entry.control.reply_stopped = True
         async with self._lock:
             for entry in stopped:
-                if entry.job.status == "awaiting_approval" and not self._closed and self._shutdown_task is None:
+                if entry.job.status == "awaiting_approval" and not self._shutting_down:
                     await self._request_cancel(entry)
 
     async def _request_cancel(
@@ -2424,7 +2442,15 @@ class ToolJobRuntime:
 
         async def request() -> asyncio.Task[BackgroundJob]:
             if entry.job.status in _RUNNING_STATUSES:
-                await self._publish(entry, _updated(entry.job, status="cancel_requested"), adapter_patch=adapter_patch)
+                entry.cancel_in_flight = True
+                try:
+                    await self._publish(
+                        entry,
+                        _updated(entry.job, status="cancel_requested"),
+                        adapter_patch=adapter_patch,
+                    )
+                finally:
+                    entry.cancel_in_flight = False
                 self._cancel_execution(entry)
             return self._cancel_drain(entry)
 
@@ -2434,8 +2460,7 @@ class ToolJobRuntime:
     @staticmethod
     def _cancel_execution(entry: _Entry) -> None:
         entry.control.cancel()
-        if entry.task is not None and not entry.task.done():
-            entry.task.cancel()
+        entry.cancel_task()
 
     def _cancel_drain(self, entry: _Entry) -> asyncio.Task[BackgroundJob]:
         if entry.drain is None:
@@ -2603,7 +2628,7 @@ class ToolJobRuntime:
         """
         deleted: list[BackgroundJob] = []
         async with self._lock:
-            if self._closed or self._shutdown_task is not None:
+            if self._shutting_down:
                 return deleted
             candidates = [
                 await self._snapshot(entry) for entry in self._entries.values() if self._expirable(entry, now)
@@ -2621,7 +2646,7 @@ class ToolJobRuntime:
                 if not await source_finished(job):
                     continue
                 async with self._lock:
-                    if self._closed or self._shutdown_task is not None:
+                    if self._shutting_down:
                         return deleted
                     if not await self._is_still_expirable(job, now):
                         continue
@@ -2654,7 +2679,7 @@ class ToolJobRuntime:
         """Refresh the cached cold ended-room index without masking an active exception or expiry result."""
         try:
             async with self._lock:
-                if not self._closed and self._shutdown_task is None:
+                if not self._shutting_down:
                     self._cold_ended_rooms = await self._store.load_ended_rooms()
         except Exception:
             logger.warning("Failed to refresh cold ended rooms after expiry", exc_info=True)
@@ -2667,9 +2692,16 @@ class ToolJobRuntime:
     def _expirable(self, entry: _Entry, now: datetime) -> bool:
         return entry.claim is None and entry.saved and self._job_expirable(entry.job, now)
 
+    def begin_shutdown(self) -> None:
+        """Fence admission and mark active jobs interrupted before unblocking their worker calls."""
+        self._shutting_down = True
+        self.changed.set()
+        self._cancel_active_entries()
+
     async def quiesce(self) -> None:
         """Drain owned execution while response finalizers can still acknowledge consumed results."""
         if self._shutdown_task is None:
+            self._shutting_down = True
             self.changed.set()
             self._shutdown_task = asyncio.create_task(self._shutdown())
         await wait_for_future_until_complete(self._shutdown_task)
@@ -2687,21 +2719,28 @@ class ToolJobRuntime:
             self._closed = True
             self.changed.set()
 
+    def _cancel_active_entries(self) -> list[asyncio.Task[Any]]:
+        tasks: list[asyncio.Task[Any]] = []
+        for entry in self._entries.values():
+            if entry.cancel_in_flight:
+                # Let the explicit request decide the stop reason; locked quiescence handles failed writes.
+                continue
+            if entry.job.status not in TERMINAL_STATUSES:
+                # A cancellation requested before shutdown remains a cancellation.
+                entry.control.cancel(shutdown=entry.job.status != "cancel_requested")
+            if entry.drain is not None:
+                # The cancellation request already cancelled execution; its drain settles it.
+                tasks.append(entry.drain)
+            elif entry.task is not None and not entry.task.done():
+                entry.cancel_task()
+                tasks.append(entry.task)
+        return tasks
+
     async def _shutdown(self) -> None:
         """Drain execution and retry unsaved outcomes before the runtime closes."""
-        tasks = []
         failures = []
         async with self._lock:
-            for entry in self._entries.values():
-                if entry.job.status not in TERMINAL_STATUSES:
-                    # A cancellation requested before shutdown remains a cancellation.
-                    entry.control.cancel(shutdown=entry.job.status != "cancel_requested")
-                if entry.drain is not None:
-                    # The cancellation request already cancelled execution; its drain settles it.
-                    tasks.append(entry.drain)
-                elif entry.task is not None and not entry.task.done():
-                    entry.task.cancel()
-                    tasks.append(entry.task)
+            tasks = self._cancel_active_entries()
         await asyncio.gather(*tasks, return_exceptions=True)
         for entry in tuple(self._entries.values()):
             if entry.saved and entry.job.status in TERMINAL_STATUSES:

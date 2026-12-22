@@ -363,7 +363,7 @@ async def test_restore_starts_overdue_and_recurring_runners_without_firing(
     )
     runtime, bot = _restoring_agent(client, tmp_path)
     content = {"workflow": workflow.model_dump_json(), "status": "pending", "owner": client.user_id}
-    serve_full_room_state(
+    serve_room_schedule_state(
         client,
         "!test:server",
         [
@@ -374,6 +374,7 @@ async def test_restore_starts_overdue_and_recurring_runners_without_firing(
         ],
     )
 
+    client.room_put_state.return_value = nio.RoomPutStateError("slot write refused", "M_FORBIDDEN")
     with (
         patch.object(runtime, "_start_runner", return_value=True) as start,
         patch("mindroom.scheduling.executor.execute_scheduled_workflow") as execute,
@@ -386,7 +387,9 @@ async def test_restore_starts_overdue_and_recurring_runners_without_firing(
         ("general", _NEW_TASK_ID, workflow),
     ]
     execute.assert_not_called()
-    client._send.assert_not_awaited()
+    client.room_put_state.assert_awaited_once()
+    assert client.room_put_state.await_args.kwargs["content"]["legacy_id"] == "task_overdue"
+    client.room_send.assert_not_awaited()
     client.room_messages.assert_not_awaited()
 
 
@@ -738,7 +741,7 @@ async def test_run_once_task_executes_latest_state_workflow_and_marks_it_complet
     record = _record("task_once_updated", updated_workflow)
 
     with (
-        patch("mindroom.scheduling.runtime.get_scheduled_task", new=AsyncMock(side_effect=[record, record])),
+        patch("mindroom.scheduling.runtime.get_scheduled_task", new=AsyncMock(return_value=record)),
         patch(
             "mindroom.scheduling.executor.execute_scheduled_workflow",
             new=AsyncMock(return_value=ScheduledWorkflowOutcome(status="delivered")),
@@ -833,7 +836,6 @@ async def test_run_once_task_retries_transient_state_read_failure(tmp_path: Path
         )
 
     sleep.assert_awaited_once()
-    assert sum(SCHEDULED_TASK_EVENT_TYPE in call.args[2] for call in client._send.await_args_list) == 3
     execute.assert_awaited_once()
     failure_notice.assert_not_awaited()
     assert client.room_put_state.await_args.kwargs["content"]["status"] == "completed"
@@ -860,7 +862,7 @@ async def test_run_once_task_marks_failed_after_execution_failure() -> None:
     with (
         patch(
             "mindroom.scheduling.runtime.get_scheduled_task",
-            new=AsyncMock(side_effect=[pending_record, pending_record]),
+            new=AsyncMock(return_value=pending_record),
         ),
         patch(
             "mindroom.scheduling.executor.execute_scheduled_workflow",
@@ -921,7 +923,7 @@ async def test_run_cron_task_executes_latest_state_workflow(tmp_path: Path) -> N
     record = _record("task_cron_updated", updated_workflow)
 
     with (
-        patch("mindroom.scheduling.runtime.get_scheduled_task", new=AsyncMock(side_effect=[record, record])),
+        patch("mindroom.scheduling.runtime.get_scheduled_task", new=AsyncMock(return_value=record)),
         patch(
             "mindroom.scheduling.executor.execute_scheduled_workflow",
             new=AsyncMock(return_value=ScheduledWorkflowOutcome(status="delivered")),
@@ -1083,7 +1085,7 @@ async def test_scheduled_task_cancellation_persists_through_the_room_steward(
         )
 
     assert result == expected
-    cancel_runner.assert_called_once_with("task1")
+    cancel_runner.assert_called_once_with("!test:server", "task1", None)
     client.room_put_state.assert_not_awaited()
     router.room_put_state.assert_awaited_once()
     assert room_state["task1"]["content"]["status"] == "cancelled"
@@ -2090,7 +2092,7 @@ async def test_steward_write_failure_that_is_not_about_power_gives_no_moderator_
     writers = scheduled_task_runtime(_runtime_paths(), scheduling_bot(writer, agent_name="general"), config=Config())
 
     with pytest.raises(SchedulingError, match="Failed to persist") as exc_info:
-        await scheduling._put_scheduled_task_state_content(
+        await scheduling.put_scheduled_task_state_content(
             client=client,
             room_id="!test:server",
             task_id="taskfail",

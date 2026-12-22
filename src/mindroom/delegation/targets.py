@@ -163,6 +163,7 @@ async def lookup_follow_up_target(
     config: Config,
     runtime_paths: RuntimePaths,
     depth: int,
+    workflow_run_id: str | None = None,
 ) -> _FollowUpLookup:
     """Resolve a follow-up child while distinguishing unavailable session files from permission/sandbox refusals."""
     subagent_id, task = args.get("subagent_id"), args.get("message")
@@ -187,6 +188,9 @@ async def lookup_follow_up_target(
             )
         except SubagentSessionError as error:
             return _FollowUpLookup(refusal=str(error), unavailable=error.unavailable)
+    if refusal := previous_child.fork_follow_up_refusal(workflow_run_id):
+        return _FollowUpLookup(refusal=refusal)
+    if retained is None:
         live_config = live_delegation_config(config)
         refusal = follow_up_refusal(
             previous_child.persona,

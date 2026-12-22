@@ -50,7 +50,6 @@ from mindroom.desktop.accessibility import (
     _MacAccessibilityBackend,
 )
 from mindroom.desktop.bridge import (
-    DesktopBridge,
     DesktopBridgePolicy,
     DesktopControllerPolicy,
     _DesktopBridgeStoppedError,
@@ -71,6 +70,7 @@ from mindroom.desktop.command_journal import (
     controller_journal_key,
     desktop_journal_path,
 )
+from mindroom.desktop.displays import DisplayGeometry, DisplayMappingError, macos_displays
 from mindroom.desktop.filesystem import DesktopFilesystem
 from mindroom.desktop.local_browser import _LocalPlaywrightDesktopBrowser
 from mindroom.desktop.local_browser_runtime import write_pdf_artifact
@@ -115,6 +115,7 @@ from tests.desktop_helpers import (
     STATE,
     WINDOW,
     FakeProvider,
+    _ArmedEscapeMonitor,
     _assert_upload_fallback,
     _command,
     _handle_command,
@@ -125,9 +126,12 @@ from tests.desktop_helpers import (
     _stall_output_uploads,
     virtual_ax_clock,
 )
+from tests.desktop_helpers import SyntheticDesktopBridge as DesktopBridge
 from tests.desktop_helpers import selected_root as selected_root  # noqa: PLC0414
+from tests.desktop_helpers import synthetic_macos_input as synthetic_macos_input  # noqa: PLC0414
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.test_desktop_accessibility import _fake_mac_backend
+from tests.test_desktop_displays import quartz as quartz  # noqa: PLC0414
 from tests.test_desktop_local_browser import (
     _FakeBrowser,
     _FakeContext,
@@ -217,6 +221,7 @@ def _stub_macos_console(monkeypatch: pytest.MonkeyPatch) -> None:
     """Fake-provider tests assume an unlocked desktop with all required permissions."""
     monkeypatch.setattr("mindroom.desktop.bridge.missing_macos_desktop_permissions", lambda: ())
     monkeypatch.setattr("mindroom.desktop.os_safety.is_macos_screen_locked", lambda: False)
+    monkeypatch.setattr("mindroom.desktop.os_safety.find_visible_protected_security_app", lambda **_: None)
 
 
 @pytest.fixture
@@ -232,12 +237,12 @@ def transport(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
     return send
 
 
-async def _execute(bridge: DesktopBridge) -> None:
+async def _execute(bridge: desktop_bridge_module.DesktopBridge) -> None:
     """Drain both executor lanes once, as the bridge's two worker loops would."""
     await asyncio.gather(bridge._execute_pending(shell_starts=False), bridge._execute_pending(shell_starts=True))
 
 
-async def _handle(bridge: DesktopBridge, event: AuthenticatedToDeviceEvent) -> None:
+async def _handle(bridge: desktop_bridge_module.DesktopBridge, event: AuthenticatedToDeviceEvent) -> None:
     """Drive stages with the preobserved state assumed by the fake OS provider."""
     command = DesktopCommand.from_content(event.source["content"])
     state_id = command.parameters.get("state_id")
@@ -1288,10 +1293,154 @@ async def test_local_shell_controls_require_enabled_running_shell() -> None:
     bridge.close()
 
 
+@pytest.fixture
+def macos_event_pump(monkeypatch: pytest.MonkeyPatch, quartz: SimpleNamespace) -> SimpleNamespace:
+    """Provide a fake CF turn and a windowless AppKit queue without consulting the host session."""
+    cf = Mock()
+    app = SimpleNamespace(
+        activationPolicy=Mock(return_value=0),
+        isRunning=lambda: False,
+        nextEventMatchingMask_untilDate_inMode_dequeue_=Mock(return_value=None),
+        sendEvent_=Mock(),
+    )
+
+    def set_policy(policy: int) -> bool:
+        app.activationPolicy.return_value = policy
+        return True
+
+    app.setActivationPolicy_ = Mock(side_effect=set_policy)
+    create_application = Mock(return_value=app)
+    appkit = SimpleNamespace(
+        NSApp=lambda: app if create_application.called else None,
+        NSApplication=SimpleNamespace(sharedApplication=create_application),
+        NSApplicationActivationPolicyProhibited=2,
+        NSScreen=SimpleNamespace(screens=Mock()),
+        NSEventMaskAppKitDefined=8192,
+        NSEventSubtypeScreenChanged=8,
+    )
+    quartz.CGSessionCopyCurrentDictionary = Mock(return_value={"session": True})
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setitem(sys.modules, "objc", SimpleNamespace(autorelease_pool=nullcontext))
+    monkeypatch.setitem(
+        sys.modules,
+        "CoreFoundation",
+        SimpleNamespace(CFRunLoopRunInMode=cf, kCFRunLoopDefaultMode="default"),
+    )
+    monkeypatch.setitem(sys.modules, "AppKit", appkit)
+    monkeypatch.setitem(
+        sys.modules,
+        "Foundation",
+        SimpleNamespace(NSDate=SimpleNamespace(distantPast=lambda: "past"), NSDefaultRunLoopMode="default"),
+    )
+    return SimpleNamespace(cf=cf, app=app, appkit=appkit)
+
+
+@pytest.mark.asyncio
+async def test_macos_event_pump_refreshes_a_stale_worker_display_mode(
+    macos_event_pump: SimpleNamespace,
+    quartz: SimpleNamespace,
+) -> None:
+    """Quartz still refuses missing modes until a bounded main-thread turn refreshes them."""
+    app = macos_event_pump.app
+    appkit = macos_event_pump.appkit
+    wait_for_turn = asyncio.Event()
+    polls: list[int] = []
+
+    def pump(*_args: object) -> None:
+        polls.append(0)
+        wait_for_turn.set()
+
+    screen_changed = SimpleNamespace(subtype=lambda: appkit.NSEventSubtypeScreenChanged)
+    unrelated = SimpleNamespace(subtype=lambda: -1)
+    events = iter([unrelated] * 8 + [screen_changed])
+
+    def next_event(mask: int, until: str, mode: str, dequeue: bool) -> object:
+        assert threading.current_thread() is threading.main_thread()
+        assert app.activationPolicy() == appkit.NSApplicationActivationPolicyProhibited
+        assert (mask, until, mode, dequeue) == (appkit.NSEventMaskAppKitDefined, "past", "default", True)
+        polls[-1] += 1
+        event = next(events, None)
+        if event is screen_changed:
+            quartz.CGDisplayCopyDisplayMode = lambda display: display
+        return event
+
+    macos_event_pump.cf.side_effect = pump
+    quartz.CGGetActiveDisplayList = lambda *_: (0, (1,), 1)
+    task = asyncio.create_task(_run_macos_application_events())
+    try:
+        await asyncio.wait_for(wait_for_turn.wait(), timeout=1)
+        baseline = await asyncio.to_thread(macos_displays)
+        quartz.CGGetActiveDisplayList = lambda *_: (0, (1, 2), 2)
+        quartz.CGDisplayCopyDisplayMode = lambda display: display if display == 1 else None
+        with pytest.raises(DisplayMappingError, match="mode is unavailable"):
+            await asyncio.to_thread(macos_displays)
+
+        app.nextEventMatchingMask_untilDate_inMode_dequeue_.side_effect = next_event
+        for _ in range(2):
+            wait_for_turn.clear()
+            await asyncio.wait_for(wait_for_turn.wait(), timeout=1)
+        primary, added = await asyncio.to_thread(macos_displays)
+        assert (primary, added.pixel_width, added.pixel_height) == (baseline[0], 3840, 2160)
+        assert max(polls) == 8
+        app.sendEvent_.assert_called_once_with(screen_changed)
+        app.setActivationPolicy_.assert_called_once_with(appkit.NSApplicationActivationPolicyProhibited)
+        appkit.NSScreen.screens.assert_called_once()
+    finally:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unavailable", ["headless", "host_owned", "init_failure"])
+async def test_macos_event_pump_keeps_shell_available_without_appkit_refresh(
+    transport: AsyncMock,
+    macos_event_pump: SimpleNamespace,
+    quartz: SimpleNamespace,
+    tmp_path: Path,
+    unavailable: str,
+) -> None:
+    """A GUI provider does not require taking over a host app or starting AppKit headless."""
+    app = macos_event_pump.app
+    appkit = macos_event_pump.appkit
+    if unavailable == "headless":
+        quartz.CGSessionCopyCurrentDictionary.return_value = None
+    elif unavailable == "host_owned":
+        appkit.NSApp = lambda: app  # An existing foreground host must stay as it is.
+    else:
+        appkit.NSApplication.sharedApplication.side_effect = RuntimeError("AppKit could not initialize")
+
+    bridge = DesktopBridge(
+        object(),
+        FakeProvider(),
+        replace(_policy(), shell_enabled=True),
+        shell=_local_shell(),
+        clock=lambda: NOW_SECONDS,
+    )
+    bridge.grant_local_shell(60)
+    responded = asyncio.Event()
+    transport.side_effect = lambda *_args, **_kwargs: responded.set()
+    worker = asyncio.create_task(bridge.run())
+    try:
+        await bridge.on_to_device_event(_event(_run_shell("printf ok", tmp_path)))
+        await asyncio.wait_for(responded.wait(), timeout=1)
+        assert _response(transport).result["output"] == "ok"
+        macos_event_pump.cf.assert_called()
+        app.nextEventMatchingMask_untilDate_inMode_dequeue_.assert_not_called()
+        app.setActivationPolicy_.assert_not_called()
+        if unavailable != "init_failure":
+            appkit.NSApplication.sharedApplication.assert_not_called()
+    finally:
+        await bridge.stop()
+        await asyncio.wait_for(worker, timeout=1)
+        bridge.close()
+
+
 @pytest.mark.asyncio
 async def test_bridge_refreshes_macos_apps_during_worker_launch(
     transport: AsyncMock,
     monkeypatch: pytest.MonkeyPatch,
+    macos_event_pump: SimpleNamespace,
 ) -> None:
     """A background-launched app becomes visible while native work waits without requesting activation."""
     launch_requested = threading.Event()
@@ -1328,18 +1477,9 @@ async def test_bridge_refreshes_macos_apps_during_worker_launch(
         if launch_requested.is_set():
             launch_published.set()
 
-    monkeypatch.setattr(sys, "platform", "darwin")
-    monkeypatch.setitem(sys.modules, "objc", SimpleNamespace(autorelease_pool=nullcontext))
-    monkeypatch.setitem(
-        sys.modules,
-        "CoreFoundation",
-        SimpleNamespace(CFRunLoopRunInMode=pump, kCFRunLoopDefaultMode="default"),
-    )
-    appkit = SimpleNamespace(
-        NSWorkspace=SimpleNamespace(sharedWorkspace=lambda: workspace),
-        NSWorkspaceOpenConfiguration=SimpleNamespace(configuration=lambda: open_config),
-    )
-    monkeypatch.setitem(sys.modules, "AppKit", appkit)
+    macos_event_pump.cf.side_effect = pump
+    macos_event_pump.appkit.NSWorkspace = SimpleNamespace(sharedWorkspace=lambda: workspace)
+    macos_event_pump.appkit.NSWorkspaceOpenConfiguration = SimpleNamespace(configuration=lambda: open_config)
     monkeypatch.setitem(sys.modules, "ApplicationServices", SimpleNamespace())
     monkeypatch.setattr("mindroom.desktop.accessibility._LAUNCH_ATTEMPTS", 6)
     backend = _MacAccessibilityBackend(frozenset({APP_ID}), lambda: (1920, 1080))
@@ -1368,29 +1508,18 @@ async def test_bridge_refreshes_macos_apps_during_worker_launch(
 @pytest.mark.parametrize("shutdown", ["stop", "cancel", "worker_failure"])
 async def test_bridge_stops_macos_event_pump_with_workers(
     monkeypatch: pytest.MonkeyPatch,
+    macos_event_pump: SimpleNamespace,
     shutdown: str,
 ) -> None:
     """No Cocoa callback continues after normal, cancelled, or failed bridge exit."""
     pumped = asyncio.Event()
-    ticks = 0
-
-    def pump(_mode: str, _seconds: float, _return_after_source: bool) -> None:
-        nonlocal ticks
-        ticks += 1
-        pumped.set()
 
     async def fail_worker(_bridge: DesktopBridge) -> None:
         await pumped.wait()
         msg = "worker failed"
         raise RuntimeError(msg)
 
-    monkeypatch.setattr(sys, "platform", "darwin")
-    monkeypatch.setitem(sys.modules, "objc", SimpleNamespace(autorelease_pool=nullcontext))
-    monkeypatch.setitem(
-        sys.modules,
-        "CoreFoundation",
-        SimpleNamespace(CFRunLoopRunInMode=pump, kCFRunLoopDefaultMode="default"),
-    )
+    macos_event_pump.cf.side_effect = lambda *_: pumped.set()
     if shutdown == "worker_failure":
         monkeypatch.setattr(DesktopBridge, "_deliver_loop", fail_worker)
     bridge = DesktopBridge(object(), FakeProvider(), _policy(), clock=lambda: NOW_SECONDS)
@@ -1408,9 +1537,23 @@ async def test_bridge_stops_macos_event_pump_with_workers(
             with pytest.raises(ExceptionGroup) as exc_info:
                 await worker
             assert [str(error) for error in exc_info.value.exceptions] == ["worker failed"]
-        final_ticks = ticks
+        appkit_poll = macos_event_pump.app.nextEventMatchingMask_untilDate_inMode_dequeue_
+        final_ticks = (macos_event_pump.cf.call_count, appkit_poll.call_count)
+        assert final_ticks[0] == final_ticks[1] > 0
         await asyncio.sleep(0.1)
-        assert ticks == final_ticks
+        assert (macos_event_pump.cf.call_count, appkit_poll.call_count) == final_ticks
+        if shutdown == "stop":
+            pumped.clear()
+            restart = asyncio.create_task(_run_macos_application_events())
+            try:
+                await asyncio.wait_for(pumped.wait(), timeout=1)
+                assert appkit_poll.call_count == final_ticks[1] + 1
+            finally:
+                restart.cancel()
+                with suppress(asyncio.CancelledError):
+                    await restart
+            macos_event_pump.appkit.NSApplication.sharedApplication.assert_called_once()
+            macos_event_pump.app.setActivationPolicy_.assert_called_once()
     finally:
         worker.cancel()
         await asyncio.gather(worker, return_exceptions=True)
@@ -1425,6 +1568,7 @@ async def test_bridge_runs_without_cocoa_on_other_platforms(
     """Portable desktop actions and shutdown do not require macOS frameworks."""
     monkeypatch.setattr(sys, "platform", "linux")
     monkeypatch.setitem(sys.modules, "CoreFoundation", None)
+    monkeypatch.setitem(sys.modules, "AppKit", None)
     bridge = DesktopBridge(object(), FakeProvider(), _policy(), clock=lambda: NOW_SECONDS)
     responded = asyncio.Event()
     transport.side_effect = lambda *_args, **_kwargs: responded.set()
@@ -1851,14 +1995,6 @@ def _browser_command(
         else {"targetId": target}
     )
     return _browser_action(action, sequence, **params)
-
-
-class _ArmedEscapeMonitor(EscapeInterruptMonitor):
-    def start(self) -> bool:
-        return True
-
-    def stop(self, *, wait: bool = False) -> None:
-        del wait
 
 
 def _make_browser_bridge(
@@ -2461,6 +2597,7 @@ async def test_stop_access_fences_input_while_bounded_browser_setup_drains(  # n
     expire: bool,
 ) -> None:
     """Stop fences input immediately and reaps the resources acquired before the setup deadline."""
+    monkeypatch.setattr(desktop_bridge_module, "_run_macos_application_events", AsyncMock())
     setup_timeout = SETTLE_TIMEOUT_SECONDS
     entered, release, expire_setup = asyncio.Event(), asyncio.Event(), asyncio.Event()
     real_within_seconds = page_snapshot.within_seconds
@@ -2808,8 +2945,10 @@ async def test_browser_workers_drain_or_leave_started_receipts_without_replay(
     transport: AsyncMock,
     tmp_path: Path,
     shutdown: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Stop records unknown receipts; cancelled workers leave started entries that recover as unknown."""
+    monkeypatch.setattr(desktop_bridge_module, "_run_macos_application_events", AsyncMock())
     started: asyncio.Queue[None] = asyncio.Queue()
     release = asyncio.Event()
 
@@ -5000,6 +5139,12 @@ async def test_app_read_rechecks_live_scope_after_collection(
     bridge.close()
 
 
+def _synthetic_ax_provider(backend: _MacAccessibilityBackend) -> LocalDesktopProvider:
+    provider = LocalDesktopProvider(allowed_app_ids=backend._allowed_app_ids, accessibility_backend=backend)
+    provider._display_geometry = lambda: (DisplayGeometry("1", DesktopRect(0, 0, 1920, 1080), 1920, 1080),)
+    return provider
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("action", ["get_app_state", "click"])
 @pytest.mark.parametrize("stop", [True, False], ids=["stop", "revoke"])
@@ -5034,7 +5179,7 @@ async def test_live_policy_between_mac_ax_walks(
         if action == "click":
             await _send(bridge, "get_app_state", 1, **params)
             params.update(CLICK)
-        monkeypatch.setattr(provider, "get_app_state", backend.get_app_state)
+        monkeypatch.setattr(provider, "get_app_state", _synthetic_ax_provider(backend).get_app_state)
         services.collection_hook = hold_first_walk
         async with asyncio.timeout(5), asyncio.TaskGroup() as group:
             group.create_task(_send(bridge, action, 2, **params))
@@ -7237,7 +7382,7 @@ async def test_wait_for_preserves_no_match_receipt_when_native_ax_poll_is_refuse
         bridge.revoke_local_control()
 
     services.collection_hook = interrupt_ax_poll
-    monkeypatch.setattr(provider, "get_app_state", backend.get_app_state)
+    monkeypatch.setattr(provider, "get_app_state", _synthetic_ax_provider(backend).get_app_state)
     try:
         bridge.grant_local_control(computer=True)
         await _send(bridge, "wait_for", 1, app=OTHER_APP_ID, text="Never", timeout_ms=500, observation="tree")
@@ -8579,10 +8724,8 @@ async def test_escape_wakes_batch_wait_without_counting_it_as_completed(
         await _send(bridge, "get_app_state", 3, app=APP_ID, observation="tree")
         refreshed = _response(transport).result["state"]
         assert isinstance(refreshed, dict)
-        if prior_click:
-            assert "diff" not in refreshed
-        else:
-            assert refreshed["diff"]["base_state_id"] == state_id
+        assert "diff" not in refreshed  # A delta cannot use the revoked pre-Esc input refs.
+        assert refreshed["elements"]
     finally:
         bridge.close()
 
@@ -9932,8 +10075,12 @@ async def test_wait_for_preserves_diff_base_isolates_pinned_windows_and_handles_
             wait_budget_ms: int = 0,
             deadline_monotonic: float | None = None,
             replace_state_id: str | None = None,
+            display_id: str | None = None,
+            primary_only: bool = False,
         ) -> AccessibilityState:
             del root_state_id, previous_fingerprint, wait_budget_ms, deadline_monotonic, replace_state_id
+            assert display_id is None
+            assert not primary_only
             self.calls.append(("get_app_state", (app_id, window_id)))
             self.window_id_calls.append(window_id)
             self.state_count += 1
@@ -10186,7 +10333,11 @@ def _mac_autowait_cross_pr_harness(
             wait_budget_ms: int = 0,
             deadline_monotonic: float | None = None,
             replace_state_id: str | None = None,
+            display_id: str | None = None,
+            primary_only: bool = False,
         ) -> AccessibilityState:
+            assert display_id is None
+            assert not primary_only
             return backend.get_app_state(
                 app_id,
                 include_elements=include_elements,
@@ -10492,48 +10643,11 @@ class _FakeStableBrowserProvider(FakeBrowserProvider):
         }
 
 
-class _PerAppStateProvider(FakeProvider):
-    def __init__(self) -> None:
-        super().__init__()
-        self._counter = 0
-
-    def get_app_state(
-        self,
-        app_id: str,
-        *,
-        include_elements: bool = True,
-        window_id: int | None = None,
-        interactive_only: bool = False,
-        query: str | None = None,
-        root_state_id: str | None = None,
-        root_element_index: int | None = None,
-        previous_fingerprint: str | None = None,
-        wait_budget_ms: int = 0,
-        deadline_monotonic: float | None = None,
-        replace_state_id: str | None = None,
-    ) -> AccessibilityState:
-        self._counter += 1
-        base = super().get_app_state(
-            app_id,
-            include_elements=include_elements,
-            window_id=window_id,
-            interactive_only=interactive_only,
-            query=query,
-            root_state_id=root_state_id,
-            root_element_index=root_element_index,
-            previous_fingerprint=previous_fingerprint,
-            wait_budget_ms=wait_budget_ms,
-            deadline_monotonic=deadline_monotonic,
-            replace_state_id=replace_state_id,
-        )
-        return replace(base, app_id=app_id, state_id=f"state-{self._counter}")
-
-
 @pytest.mark.asyncio
 async def test_status_advertises_stable_browser_capabilities_and_chromium_hint(transport: AsyncMock) -> None:
     """Bridge status exposes stable_targeting/mode/supported_control_actions and Chromium AX actions include a non-blocking hint."""
     chrome_id = "com.google.Chrome"
-    provider = _PerAppStateProvider()
+    provider = FakeProvider()
     browser = _FakeStableBrowserProvider(mode="profile")
     policy = DesktopBridgePolicy(
         controller=CONTROLLER,

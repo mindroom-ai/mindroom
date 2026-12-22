@@ -103,9 +103,10 @@ def format_fallback_login_notice(
     if fallback_provider_name and fallback_provider_name.casefold() not in fallback_label.casefold():
         fallback_label = f"{fallback_label} ({fallback_provider_name})"
     provider = notice.provider.title()
+    subject = f"The requested {provider} sign-in" if notice.connection is not None else provider
     connect = (
         f"[Connect {provider}]({connections_url}) for future replies."
         if connections_url
         else f"Open your MindRoom Connections page to connect {provider} for future replies."
     )
-    return f"{provider} isn't connected for your account, so I used {fallback_label} for this reply. {connect}"
+    return f"{subject} isn't connected for your account, so I used {fallback_label} for this reply. {connect}"

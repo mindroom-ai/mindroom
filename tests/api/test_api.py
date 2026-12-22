@@ -774,8 +774,12 @@ async def test_worker_cleanup_loop_uses_current_runtime_after_runtime_swap(
         runtime_paths: constants.RuntimePaths,
         *,
         touch_live_workers: Callable[[WorkerBackend], None],
-        held_worker_keys: frozenset[str] = frozenset(),
+        held_worker_keys: frozenset[str],
+        auxiliary_scratch: bool,
+        cancelled: threading.Event | None,
     ) -> int:
+        assert not auxiliary_scratch
+        assert cancelled is None
         assert touch_live_workers is touch_live_workers_of_the_runtime
         assert held_worker_keys == frozenset()
         cleanup_paths.append(runtime_paths.config_path)
@@ -785,11 +789,11 @@ async def test_worker_cleanup_loop_uses_current_runtime_after_runtime_swap(
             stop_event.set()
         return 0
 
-    async def _fake_to_thread(func: Callable[..., int], *args: object, **kwargs: object) -> int:
-        return func(*args, **kwargs)
+    async def _fake_to_thread(func: Callable[..., None], *args: object) -> None:
+        func(*args)
 
     main.initialize_api_app(main.app, first_runtime)
-    monkeypatch.setattr(main, "worker_cleanup_interval_seconds", lambda _runtime_paths: 0.01)
+    monkeypatch.setattr(main, "worker_cleanup_interval_seconds", lambda _runtime_paths, **_kwargs: 0.01)
     monkeypatch.setattr(main, "_cleanup_workers_once", _fake_cleanup)
     monkeypatch.setattr(asyncio, "to_thread", _fake_to_thread)
 
@@ -1142,6 +1146,30 @@ def test_worker_cleanup_once_skips_when_backend_unavailable(monkeypatch: pytest.
     monkeypatch.setattr(main, "lease_configured_primary_worker_manager", lambda *_args, **_kwargs: None)
 
     assert main._cleanup_workers_once(main._app_runtime_paths(main.app), touch_live_workers=lambda _backend: None) == 0
+
+
+def test_auxiliary_cleanup_cancelled_during_lease_does_not_start_maintenance(monkeypatch: pytest.MonkeyPatch) -> None:
+    """If scratch startup returns after shutdown, release its lease without another API operation."""
+    cancelled = threading.Event()
+    manager = MagicMock()
+
+    def lease(_paths: constants.RuntimePaths, *, auxiliary_scratch: bool) -> object:
+        assert auxiliary_scratch
+        cancelled.set()
+        return nullcontext(manager)
+
+    monkeypatch.setattr(main, "lease_configured_primary_worker_manager", lease)
+
+    assert (
+        main._cleanup_workers_once(
+            main._app_runtime_paths(main.app),
+            touch_live_workers=lambda _backend: None,
+            auxiliary_scratch=True,
+            cancelled=cancelled,
+        )
+        == 0
+    )
+    assert not manager.mock_calls
 
 
 def test_worker_cleanup_once_maintains_workers(monkeypatch: pytest.MonkeyPatch) -> None:

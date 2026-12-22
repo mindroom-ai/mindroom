@@ -21,9 +21,11 @@ from fastapi.testclient import TestClient
 
 from mindroom.api import sandbox_runner as sandbox_runner_module
 from mindroom.api.sandbox_runner_scripts import router as sandbox_runner_scripts_router
+from mindroom.cancellation import request_task_cancel
 from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.main import Config
 from mindroom.config.models import DefaultsConfig
+from mindroom.config.worker_backend import WorkerBackendError
 from mindroom.constants import RuntimePaths
 from mindroom.message_target import MessageTarget
 from mindroom.path_confinement import write_file_within_root
@@ -39,7 +41,7 @@ from mindroom.script_runs.manager import (
     ScriptRuntimeNotReadyError,
 )
 from mindroom.script_runs.models import TERMINAL_SCRIPT_RUN_STATES, ScriptRunRecord, ScriptRunState, ScriptToolGrant
-from mindroom.script_runs.reasons import PROCESS_EXIT_OBSERVED, SUPERVISOR_UNAVAILABLE
+from mindroom.script_runs.reasons import PROCESS_EXIT_OBSERVED, RUNTIME_SHUTDOWN, SUPERVISOR_UNAVAILABLE
 from mindroom.script_runs.recovery import script_recovery_signature
 from mindroom.script_runs.store import MAX_RUN_ERROR_BYTES, ScriptRunStore
 from mindroom.script_runs.wire import (
@@ -55,7 +57,7 @@ from mindroom.shell.supervisor import ShellSupervisorStartupError
 from mindroom.tool_system.runtime_context import ToolRuntimeContext
 from mindroom.tool_system.sandbox_proxy import runner_config_snapshot
 from mindroom.tool_system.worker_routing import agent_workspace_root_path, worker_root_path
-from mindroom.workers.backend import WorkerBackendError
+from mindroom.workers.backend import WorkerBackendShuttingDownError
 from mindroom.workers.backends.local import _LocalWorkerBackend
 from mindroom.workers.backends.static_runner import StaticSandboxRunnerBackend
 from mindroom.workers.models import (
@@ -1497,6 +1499,25 @@ async def test_worker_backend_failure_fails_the_start_request_with_the_manager_e
 
 
 @pytest.mark.asyncio
+async def test_worker_backend_shutdown_interrupts_a_script_launch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Worker shutdown is temporary runtime unavailability, not a failed script."""
+    manager, backend, client = _manager(tmp_path)
+    refusal = WorkerBackendShuttingDownError("Worker backend is shutting down.")
+    monkeypatch.setattr(backend, "ensure_worker", Mock(side_effect=refusal))
+
+    with pytest.raises(ScriptRuntimeNotReadyError, match="shutting down") as error:
+        await manager.run(_context(tmp_path), source="print('ok')\n")
+
+    assert error.value.__cause__ is refusal
+    [stored] = manager.store.list_runs()
+    assert (stored.state, stored.cancellation_reason) == (ScriptRunState.INTERRUPTED, RUNTIME_SHUTDOWN)
+    assert client.launched_run_ids == []
+
+
+@pytest.mark.asyncio
 async def test_local_supervisor_that_cannot_start_fails_the_request_with_the_manager_error(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2034,6 +2055,44 @@ async def test_local_cancel_waits_for_snapshot_write_and_removes_capability(
     assert cancelled.state is ScriptRunState.CANCELLED
     assert cancelled.snapshot_locator is None
     assert not (context.runtime_paths.storage_root / starting.snapshot_locator).exists()
+
+
+@pytest.mark.asyncio
+async def test_script_check_shutdown_during_local_snapshot_write(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Do not hand a local check off to reconciliation until its snapshot write has finished."""
+    manager, _, _ = _manager(tmp_path, mode="local")
+    context = _context(tmp_path, mode="local")
+    writing, release = threading.Event(), threading.Event()
+    write_snapshot = manager_module._write_snapshot
+
+    def held_write(*args: object, **kwargs: object) -> ScriptSnapshot:
+        writing.set()
+        assert release.wait(timeout=SETTLE_TIMEOUT_SECONDS)
+        return write_snapshot(*args, **kwargs)
+
+    monkeypatch.setattr(manager_module, "_write_snapshot", held_write)
+    _fake_local_supervisor(monkeypatch)
+    launch = asyncio.create_task(manager.run(context, source="print('ok')\n", script_check_rule_uid="test-check"))
+    try:
+        assert await asyncio.to_thread(writing.wait, SETTLE_TIMEOUT_SECONDS)
+        request_task_cancel(launch, process_shutdown=True)
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(asyncio.shield(launch), timeout=0.1)
+    finally:
+        release.set()
+        await asyncio.gather(launch, return_exceptions=True)
+
+    assert launch.cancelled()
+    [pending] = manager.store.list_runs(include_finished=False)
+    assert (pending.state, pending.cancellation_reason) == (ScriptRunState.STARTING, RUNTIME_SHUTDOWN)
+    assert pending.snapshot_locator is not None
+    snapshot = context.runtime_paths.storage_root / pending.snapshot_locator
+    assert (snapshot / "source.py").is_file()
+    assert (await manager.reconcile_durable(run_id=pending.run_id)).state is ScriptRunState.INTERRUPTED
+    assert not snapshot.exists()
 
 
 @pytest.mark.asyncio

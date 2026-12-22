@@ -97,6 +97,11 @@ class ApprovedCall(Protocol):
         """Whether this approved call required a person's grant; None when its provenance is unavailable."""
         ...
 
+    @property
+    def approved_worker_digest(self) -> str | None:
+        """The original exact placement binding, if admission must recheck it."""
+        ...
+
     def binds_arguments(self, tool_args: Mapping[str, object] | None) -> bool:
         """Return whether these are exactly the arguments the approval was granted for."""
         ...
@@ -126,6 +131,7 @@ def run_agent(
     record = RunRecord(
         **started_run_fields(ctx, spec.model, metadata=metadata),
         agent_id=spec.id,
+        thread_worker_key=spec.thread_worker_key,
         agent_display_name=spec.name,
         prior_provider_calls=prior_provider_calls,
     )
@@ -224,6 +230,7 @@ def plan_resume(
 
     A team resumes several members from one approval, so it plans every member before any of them runs.
     """
+    paused.check_thread_worker_key(spec.thread_worker_key)
     record = resumed_record(paused)
     record.model_calls = paused.model_calls_before_resume
     decided = decide_requirements(record, approved=approved, denied=denied, external_results=external_results)
@@ -316,7 +323,10 @@ def decide_requirements(
             msg = f"Approved call {call.tool_call_id!r} no longer matches the paused call; retry the request"
             raise ValueError(msg)
     for call in approved:
-        requirements[call.tool_call_id].confirm(human_approved=call.human_approval_required is True)
+        requirements[call.tool_call_id].confirm(
+            human_approved=call.human_approval_required is True,
+            approved_worker_digest=call.approved_worker_digest,
+        )
     for call_id, note in denied.items():
         requirements[call_id].reject(note)
     for call_id, result in external_results.items():

@@ -321,6 +321,34 @@ Use `user_agent` when you need per-agent filesystem isolation.
 Treat `user` as a shared workstation: it mounts every `worker_scope: user` agent's workspace and shared directories, including files other requesters leave there, but never agents on other scopes.
 A `user`-scope tool call whose `base_dir` points at an agent on another scope fails with HTTP 400 (`base_dir must stay inside a visible workspace or the worker root`).
 
+### Thread workers
+
+Set `thread_workers: true` on an agent to run concurrent conversations on separate Docker or Kubernetes workers so a failed worker cannot stop another thread.
+The first worker-tool call starts the thread's worker, and later turns use it while they resolve to the same thread and normal worker key.
+Thread workers use the same workspace mounts and shared credential scope as the normal worker under `worker_scope` or `private.per`; this is compute isolation, not a new permissions boundary.
+Worker-local state, including packages, processes, and credential overrides saved only inside one worker, is not shared with the others.
+Self-copies with the same normal key share the thread worker unless explicitly placed elsewhere, and other agents follow their own settings and scopes.
+
+Explicit dedicated or sandboxed subagent workers and named calls still take precedence.
+Calls outside a thread, background script gateway calls, persistent terminals, and SSH keep their existing workers.
+Agents that provide [Computer](../tools/worker-computer.md) cannot enable `thread_workers`: the browser, viewer, local preview services, and network grants must use the same worker.
+Other agents can use worker-routed browser tools in their thread workers.
+The setting has no effect on a static runner and does not carry over to agents created by `agent_manager`.
+If a configuration change would move a reply awaiting approval onto or off a thread worker, or to a different thread worker, the resume fails and asks the requester to retry.
+
+Run the primary with a positive `MINDROOM_WORKER_CLEANUP_INTERVAL_SECONDS` and make sure the cleanup loop is running before opting in: thread calls that need to start a worker fail while cleanup is disabled.
+As with ordinary dedicated subagent workers, idle cleanup stops and then retires thread workers without deleting the shared workspaces.
+Budget backend capacity for active threads: the named-worker quota does not limit them.
+Thread workers were introduced in worker protocol 19.
+Upgrade the primary and worker runners together so they use the same protocol version (20 in this release) before enabling this option.
+
+Before rolling back to a release without thread workers, stop accepting new work and stop plugins from starting workers from saved thread targets; disabling `thread_workers` alone does not stop those plugin starts.
+On the current release, finish or cancel affected paused replies and jobs, including pending approvals, because the older release can resume them on the normal worker even after the thread worker's container has drained.
+Invalidate affected relay links or reissue them for placements the older release supports, since it rejects saved thread targets.
+Disable or remove `thread_workers`, let idle cleanup retire the thread workers, then downgrade the primary and worker images together.
+
+For network access, see [approved egress](approved-egress.md#requesting-access).
+
 ### Filesystem isolation and agent data
 
 A non-private agent's workspace, including its context files and file-backed memory, lives in `agents/<name>/workspace/` whatever its `worker_scope`.
@@ -338,17 +366,30 @@ What a worker can see depends on the backend:
 
 `shell` and `filesystem` use the agent's workspace as their default working directory (`base_dir`); this is a convenience, not a boundary.
 
-A missing or linked workspace is not mounted.
+For a recorded requester with a dedicated `user` worker, the primary prepares missing authorized private workspaces before mounting them.
+That preparation does not initialize a private agent instance.
+A workspace that is still missing after preparation, or is reached through a link, is not mounted.
 Assigned knowledge that is missing, reached through a link, or inside another agent's workspace, a private instance, a shared directory the worker does not mount, or a worker root is not mounted either, and the worker sees an empty knowledge folder.
 Kubernetes knowledge mounts are described in [Knowledge Source Visibility](kubernetes.md#knowledge-source-visibility).
 Any change to a dedicated worker's launch configuration, mounts, environment, or tool and plugin config recreates the worker on its next use, which ends its tmux sessions, background shells, and computer sessions.
 Adding, removing, or re-scoping a `worker_scope: user` agent changes every user worker's mounts, so those workers are recreated too.
 
+If a sibling worker writes a file where first-use setup needs a template directory or a managed knowledge link, setup refuses the conflict and the reservation stays pending.
+Move the conflicting data to a safe location, then retry normal first-use setup.
+
+Before rolling back to a primary that predates mount reservations, drain primary and worker writes and take a consistent backup of the data, including `tracking/`.
+Do not serve with that older primary while `tracking/private_instances/<scope>/.workspace-reserved-<agent>` markers are pending: it treats mount-only roots as initialized.
+Complete pending setup with a compatible release before downgrading, or preserve later writes separately and restore a consistent pre-upgrade snapshot.
+If a pending entry belongs to an earlier `private.root`, temporarily restore that value on a compatible release, complete authorized first-use setup, then restore the intended configuration.
+Do not simply delete the reservation markers.
+
 ### Dashboard credentials and worker scopes
 
 The dashboard's generic credential forms work only for unscoped agents and agents with `worker_scope: shared`.
-OAuth connections are an exception: the dashboard can connect scoped `user` and `user_agent` credentials for any [OAuth framework](../oauth-framework.md) provider, including the Google Drive, Docs, Gmail, Calendar, Sheets, and Tasks providers, whose tools still execute in the primary runtime, except Spotify, which, like the Home Assistant integration, stays shared-only.
-GitHub and Atlassian managed OAuth credentials always use the requester's `user` scope, independently of the agent's `worker_scope`, except an Atlassian connection registered with `requester_scoped=False` ([Share One Account](../tools/atlassian.md#share-one-account)).
+For providers that support scoped OAuth connections, the dashboard can connect credentials for `user` and `user_agent` agents.
+Worker scope controls workspace isolation, not necessarily whose account a call uses.
+Providers that require per-requester OAuth use the requester's `user` connection regardless of worker scope, except an Atlassian connection explicitly configured to [share one account](../tools/atlassian.md#share-one-account).
+For scope precedence and where tokens stay, see [Where Connections Are Stored](../oauth-framework.md#where-connections-are-stored).
 Saved tool settings are stored by the primary per agent for `shared`, per requester across agents for `user`, and per requester-agent pair for `user_agent`, and reach worker-routed calls through [credential leases](#credential-leases).
 Tools without a scoped OAuth provider have no dashboard form for `user` and `user_agent` settings, so configure them in authored config (see [Per-Agent Tool Configuration](../tools/index.md#per-agent-tool-configuration)) or through shared settings granted with `defaults.worker_grantable_credentials`.
 Only unscoped and `shared` agents are available through the [OpenAI-compatible API](../openai-api.md#model-selection).

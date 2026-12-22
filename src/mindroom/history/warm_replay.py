@@ -154,6 +154,7 @@ def compaction_fork_request(base: ModelRequest, *, warm_only: bool) -> ModelRequ
         ),
         prompt_hold_pin=hold_pin,
         refused_routes=None,
+        rejected_inline_files=None,
         retry_budget=None,
     )
 
@@ -169,8 +170,10 @@ def pin_warm_answer_dispatch(
     """Recheck the proven cache's lifetime and routing at send time; refuse gateway model lists."""
     if answer.meta.fallback_model is not None or answering_identity(answer, model.identity) != model.identity:
         return None, "different_model"
-    context = answer.metrics.context
-    if context is not None and not (context.cache_read_tokens or context.cache_write_tokens):
+    # Aggregate counts cannot size the context, but zero cache activity still rules out a warm fork.
+    usage = answer.metrics
+    cache = usage.tokens if usage.context_unavailable else usage.context
+    if cache is not None and not (cache.cache_read_tokens or cache.cache_write_tokens):
         return None, "cache_not_populated"
     policy = model.capabilities.prompt_cache
     activity = warm_activity_window(

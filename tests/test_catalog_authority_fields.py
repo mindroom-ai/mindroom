@@ -298,6 +298,7 @@ _AUTHORITY_EDITS: dict[str, Callable[[Config], object]] = {
     "agent.skills": lambda c: setattr(c.agents["helper"], "skills", ["demo"]),
     "agent.tailnet_ssh": lambda c: setattr(c.agents["helper"], "tailnet_ssh", True),
     "agent.terminals": lambda c: setattr(c.agents["helper"], "terminals", "watch"),
+    "agent.thread_workers": lambda c: setattr(c.agents["helper"], "thread_workers", True),
     "agent.tools": lambda c: setattr(c.agents["helper"], "tools", ["calculator"]),
     "agent.worker_scope": lambda c: setattr(c.agents["helper"], "worker_scope", "user"),
     "agent.worker_tools": lambda c: setattr(c.agents["helper"], "worker_tools", ["shell"]),
@@ -323,7 +324,8 @@ def test_non_catalog_field_exclusions_match_model_schemas_and_fail_closed() -> N
     assert (tool_owners._PROVENANCE_PRIVATE_FIELDS | tool_owners._PER_AGENT_PRIVATE_FIELDS).issubset(private_fields)
 
     # Fail-closed guard: any field not explicitly excluded (including future fields) appears in `_catalog_authority`.
-    config = Config(agents={"helper": AgentConfig(display_name="Helper")})
+    # Enable thread workers here: serialization omits false to preserve existing timed grant hashes.
+    config = Config(agents={"helper": AgentConfig(display_name="Helper", thread_workers=True)})
     authority = tool_owners._catalog_authority(config, "helper")
     assert authority is not None
     expected_root = config_fields - tool_owners._SCOPED_CONFIG_FIELDS - tool_owners._NON_CATALOG_CONFIG_FIELDS
@@ -356,6 +358,11 @@ def test_security_and_tool_config_edits_invalidate_catalog_authority(tmp_path: P
     catalog = _catalog(replace(runtime, config_provider=lambda: current))
     with pytest.raises(PermissionError, match="no longer permits"):
         tool_owners.check_prepared_catalog_authority(catalog, key=ToolKey("calculator", "calculate"))
+
+    if edit_name == "agent.thread_workers":
+        catalog = _catalog(replace(runtime, config=current, config_provider=lambda: runtime.config))
+        with pytest.raises(PermissionError, match="no longer permits"):
+            tool_owners.check_prepared_catalog_authority(catalog, key=ToolKey("calculator", "calculate"))
 
 
 @pytest.mark.parametrize("use_override", [False, True], ids=["template", "user-override"])

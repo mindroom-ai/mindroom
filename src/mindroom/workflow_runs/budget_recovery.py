@@ -102,9 +102,13 @@ class BudgetRecovery:
         )
 
     def _stopped(self, run: WorkflowRun) -> bool:
-        return self.engine.closed or self.engine.is_stopping(run.run_id) or run.state in TERMINAL_RUN_STATES
+        return (
+            self.engine.closed
+            or self.engine.is_stopping(run.run_id, epoch=run.epoch)
+            or run.state in TERMINAL_RUN_STATES
+        )
 
-    async def ensure(self, run: WorkflowRun) -> None:
+    async def ensure(self, run: WorkflowRun, *, defer_busy: bool = False) -> None:
         """On the first admission, restore the outermost missing scope and its live descendants."""
         if run.run_id in self.bindings or (
             run.max_cost_usd is None
@@ -113,6 +117,9 @@ class BudgetRecovery:
             and current_run_cost_budget() is None
         ):
             return
+        if defer_busy and self._lock.locked():
+            msg = "Another workflow budget is being restored."
+            raise DelegationPendingError(msg)
         async with self._lock:
             if run.run_id in self.bindings:
                 return
@@ -244,13 +251,19 @@ class BudgetRecovery:
         target = partial(self._node_admission_target, branch, job_id, new_node)
         self._require_runtime(job_id)
         try:
-            run, node, lineage = await asyncio.to_thread(target, expected)
+            admission = await asyncio.to_thread(target, expected)
+            if isinstance(admission, NodeAdmissionRefusal):
+                return admission
+            run, node, lineage = admission
             self._require_runtime(job_id)
             if node is None:
                 return NodeAdmissionRefusal(RUN_ENDED)
             self._require_attended_reply(job_id, lineage[-1][1])
             await self.ensure(run)
-            latest, node, current_lineage = await asyncio.to_thread(target, run)
+            admission = await asyncio.to_thread(target, run)
+            if isinstance(admission, NodeAdmissionRefusal):
+                return admission
+            latest, node, current_lineage = admission
         except WorkflowRunNotFoundError:
             return NodeAdmissionRefusal(RUN_ENDED)
         self._require_runtime(job_id)
@@ -340,12 +353,15 @@ class BudgetRecovery:
         job_id: str | None,
         new_node: WorkflowNode | None,
         expected: WorkflowRun | None,
-    ) -> tuple[WorkflowRun, WorkflowNode | None, tuple[tuple[str, str | None], ...]]:
+    ) -> tuple[WorkflowRun, WorkflowNode | None, tuple[tuple[str, str | None], ...]] | NodeAdmissionRefusal:
         run_id, key, generation = branch
         run = self.store.get_run(run_id)
         node = self.store.get_node(run_id, key)
         chain = self.store.owner_chain(run)
         owners = (run, *(chain or ()))
+        for owner in owners:
+            if refusal := self.engine.scratch_mode_refusal(owner):
+                return NodeAdmissionRefusal(refusal)
         lineage = tuple((r.budget_scope_key, r.owner) for r in owners)
         runtime = self.engine.agents()
         if (

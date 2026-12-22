@@ -7,12 +7,16 @@ import contextlib
 import hashlib
 import time
 import uuid
-from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from sqlite3 import OperationalError
 from typing import TYPE_CHECKING, Any, cast
+
+import nio
+from aiohttp import ClientError
 
 from mindroom.authorization import ReplyMembershipPendingError, is_sender_allowed_for_agent_reply_in_room
 from mindroom.background_tasks import run_coroutine_until_complete
+from mindroom.cancellation import current_task_is_process_shutdown, request_task_cancel
 from mindroom.logging_config import get_logger
 from mindroom.reactive_triggers.models import ReactiveTriggerRecord, ScriptCheckCheckpoint, ScriptCheckSourceSpec
 from mindroom.reactive_triggers.monty_check import (
@@ -52,6 +56,7 @@ from mindroom.turn_restrictions import UNATTENDED_TURN_RESTRICTIONS
 from mindroom.workers.backend import WorkerStartTimeoutError, worker_startup_timeout_seconds
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Mapping
     from typing import Literal
 
     from mindroom.agent_reply_membership import AgentReplyMembershipIndex
@@ -90,21 +95,15 @@ def _is_clean_exit(final: ScriptRunRecord | None) -> bool:
     )
 
 
-async def _wait_for_launch_task(launch_task: asyncio.Task[ScriptRunRecord]) -> None:
-    try:
-        await asyncio.shield(launch_task)
-    except asyncio.CancelledError:
-        current = asyncio.current_task()
-        if (current is not None and current.cancelling() > 0) or not launch_task.cancelled():
-            raise
-    except Exception:
-        logger.debug("script_check launch failed during cleanup", exc_info=True)
+def _source_bot_ready(bot: AgentBot) -> bool:
+    return bot.running and bot.accepting_work and bot.first_sync_complete
 
 
 def _consume_detached_launch_exception(task: asyncio.Task[ScriptRunRecord]) -> None:
     if not task.cancelled() and (exc := task.exception()) is not None:
         run_id = task.get_name().removeprefix("script_check_launch_")
-        logger.warning("script_check detached launch failed", run_id=run_id, exc_info=exc)
+        log = logger.debug if isinstance(exc, (ScriptRunManagerError, ScriptRunStoreError)) else logger.warning
+        log("script_check detached launch failed", run_id=run_id, exc_info=exc)
 
 
 async def _retire_and_prune(
@@ -114,13 +113,9 @@ async def _retire_and_prune(
     reason: str | None,
     launch_task: asyncio.Task[ScriptRunRecord] | None = None,
 ) -> None:
-    launch_consumed = False
-
     async def _run() -> None:
-        nonlocal launch_consumed
         if launch_task is not None:
-            await _wait_for_launch_task(launch_task)
-            launch_consumed = True
+            await asyncio.wait({launch_task})
         try:
             if reason is not None:
                 with contextlib.suppress(ScriptRunNotFoundError):
@@ -143,13 +138,6 @@ async def _retire_and_prune(
         if launch_task is not None:
             launch_task.cancel()
         raise
-    finally:
-        # A cancelled cleanup wait can leave the shielded launch running.
-        if launch_task is not None and not launch_consumed:
-            if launch_task.done():
-                _consume_detached_launch_exception(launch_task)
-            else:
-                launch_task.add_done_callback(_consume_detached_launch_exception)
 
 
 def _failed_tick(
@@ -266,6 +254,14 @@ class _ScriptCheckRunner:
         reason: str,
         launch_task: asyncio.Task[ScriptRunRecord] | None = None,
     ) -> None:
+        # The launch can outlive the tick, even if its retirement task never starts.
+        if launch_task is not None:
+            launch_task.add_done_callback(_consume_detached_launch_exception)
+        if current_task_is_process_shutdown():
+            # Interrupt the launch request, but leave process and broker cleanup to ScriptRuntimeLifecycle.
+            if launch_task is not None:
+                request_task_cancel(launch_task, process_shutdown=True)
+            return
         with contextlib.suppress(ScriptRunNotFoundError, ScriptRunStoreError):
             await asyncio.to_thread(manager.request_revocation, run_id, reason=reason)
         with contextlib.suppress(Exception):
@@ -274,15 +270,15 @@ class _ScriptCheckRunner:
             launch_task.cancel()
         self._schedule_cleanup(manager, run_id, reason=reason, launch_task=launch_task)
 
-    async def stop(self) -> None:
-        """Drain tracked launch and worker-retirement cleanup tasks with a bounded shutdown timeout."""
-        if not (tasks := list(self._cleanup_tasks)):
+    async def stop(self, *, drain_cleanup: bool = True) -> None:
+        """Drain cleanup, or cancel it so process shutdown can reconcile the script runs itself."""
+        if not (tasks := set(self._cleanup_tasks)):
             return
-        _, pending = await asyncio.wait(tasks, timeout=_STOP_DRAIN_TIMEOUT_SECONDS)
-        for task in pending:
+        if drain_cleanup:
+            _, tasks = await asyncio.wait(tasks, timeout=_STOP_DRAIN_TIMEOUT_SECONDS)
+        for task in tasks:
             task.cancel()
-        if pending:
-            await asyncio.gather(*pending, return_exceptions=True)
+        await asyncio.gather(*tasks, return_exceptions=True)
 
     @staticmethod
     def _parse_identity(
@@ -325,6 +321,9 @@ class _ScriptCheckRunner:
             return ScriptCheckTickOutcome(status="unauthorized", error_code="identity_mismatch")
         return with_derived_turn_restrictions(context, UNATTENDED_TURN_RESTRICTIONS)
 
+    def _source_bot_current(self, bot: AgentBot, config: Config) -> bool:
+        return self.bots().get(bot.agent_name) is bot and bot.config is config and _source_bot_ready(bot)
+
     async def _check_room_access(
         self,
         rule: ReactiveTriggerRecord,
@@ -332,19 +331,41 @@ class _ScriptCheckRunner:
         agent_bot: AgentBot,
         config: Config,
     ) -> ScriptCheckTickOutcome | None:
+        room_id = source_spec.room_id
         client = agent_bot.client
-        rooms = getattr(client, "rooms", None) if client is not None else None
-        observed_room = rooms.get(source_spec.room_id) if isinstance(rooms, Mapping) else None
-        if observed_room is None or client is None:
+        sliding = config.matrix_sync.mode == "sliding"
+        # A restored Sliding room is not a current observation, even if nio reports it ready.
+        if (
+            client is None
+            or (observed_room := client.rooms.get(room_id)) is None
+            or (sliding and not await agent_bot.has_initial_room_state(room_id))
+        ):
+            if (
+                client is not None
+                and sliding
+                and await agent_bot.is_room_retained(room_id)
+                and room_id in (await agent_bot.current_joined_room_ids() or ())
+                and (room_id not in client.rooms or not await agent_bot.has_initial_room_state(room_id))
+                and self._source_bot_current(agent_bot, config)
+                and agent_bot.client is client
+            ):
+                await agent_bot.ensure_sliding_room_subscription(room_id)
             return ScriptCheckTickOutcome(status="deferred", error_code="source_room_state_unreadable")
+        if not await agent_bot.is_room_retained(room_id):
+            return ScriptCheckTickOutcome(status="deferred", error_code="source_room_retention_unconfirmed")
         joined = await read_owner_joined(
             client,
-            source_spec.room_id,
+            room_id,
             owner_user_id=rule.owner_user_id,
             config=config,
             runtime_paths=self.runtime_paths,
         )
-        if joined is None:
+        if (
+            joined is None
+            or (sliding and not await agent_bot.has_initial_room_state(room_id))
+            or agent_bot.client is not client
+            or client.rooms.get(room_id) is not observed_room
+        ):
             return ScriptCheckTickOutcome(status="deferred", error_code="source_room_state_unreadable")
         if not joined:
             return ScriptCheckTickOutcome(status="unauthorized", error_code="source_room_not_joined")
@@ -353,7 +374,7 @@ class _ScriptCheckRunner:
                 rule.owner_user_id,
                 source_spec.agent,
                 config,
-                source_spec.room_id,
+                room_id,
                 self.runtime_paths,
                 self.memberships,
                 require_resolved_membership=True,
@@ -385,9 +406,16 @@ class _ScriptCheckRunner:
         ):
             return _failed_tick(failure.code, failure.message, run_id=run_id, status="unauthorized")
         manager, agent_bot = self.manager_provider(), self.bots().get(source_spec.agent)
-        if manager is None or not (agent_bot and agent_bot.running and agent_bot.client):
+        if manager is None or agent_bot is None or agent_bot.client is None or not _source_bot_ready(agent_bot):
             return ScriptCheckTickOutcome(status="deferred", error_code="runtime_unavailable")
-        if room_err := await self._check_room_access(rule, source_spec, agent_bot, config):
+        try:
+            room_err = await self._check_room_access(rule, source_spec, agent_bot, config)
+        except (TimeoutError, ClientError, nio.LocalProtocolError, OperationalError):
+            # Transient room I/O before launch is not a script failure.
+            room_err = ScriptCheckTickOutcome(status="deferred", error_code="source_room_state_unreadable")
+        if not self._source_bot_current(agent_bot, config):
+            room_err = ScriptCheckTickOutcome(status="deferred", error_code="runtime_unavailable")
+        if room_err is not None:
             return room_err
         rebuilt = self._rebuild_context(rule, parsed, agent_bot, run_id)
         return rebuilt if isinstance(rebuilt, ScriptCheckTickOutcome) else (manager, rebuilt, source_spec)
@@ -402,7 +430,16 @@ class _ScriptCheckRunner:
         if hashlib.sha256(slot.source.encode("utf-8")).hexdigest() != run.source_digest:
             return _failed_tick("script_error", "script_check source digest mismatch.", run_id=run_id)
         try:
-            await run_coroutine_until_complete(asyncio.to_thread(manager.store.create_run, run))
+            await manager.create_in_process_run(run)
+        except ScriptRuntimeNotReadyError:
+            return ScriptCheckTickOutcome(status="deferred", run_id=run_id, error_code="runtime_unavailable")
+        except ScriptRunManagerError as exc:
+            return _failed_tick("launch_failed", str(exc), run_id=run_id)
+        except asyncio.CancelledError:
+            # The admitted write may have committed before propagating cancellation.
+            self._schedule_cleanup(manager, run_id, reason=OWNER_CANCELLATION)
+            raise
+        try:
             try:
                 output = await run_monty_script_check(run, slot.source, slot.initial_state, self.broker)
             except MontyScriptCheckUnavailableError as exc:
@@ -415,13 +452,16 @@ class _ScriptCheckRunner:
                 slot.state = cast("dict[str, object]", output["state"])
                 slot.state_changed = output["state_changed"] is True
             slot.submitted = True
-            final = await asyncio.to_thread(
-                manager.store.record_process_exit,
-                run_id,
-                exit_code=0 if slot.error is None else 1,
-                error=None,
-                output="",
-                cancellation_reason=PROCESS_EXIT_OBSERVED,
+            # Finish saving the observed exit before cancellation can schedule retirement.
+            final = await run_coroutine_until_complete(
+                asyncio.to_thread(
+                    manager.store.record_process_exit,
+                    run_id,
+                    exit_code=0 if slot.error is None else 1,
+                    error=None,
+                    output="",
+                    cancellation_reason=PROCESS_EXIT_OBSERVED,
+                ),
             )
             return _evaluate_outcome(run_id, slot, final, timed_out=False)
         except TimeoutError:

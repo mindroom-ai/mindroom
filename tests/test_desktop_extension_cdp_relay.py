@@ -1202,6 +1202,20 @@ async def test_extension_e2e_cdp_ax_snapshot_shadow_dom_and_oopif_targeting(
         await child_runner.cleanup()
 
 
+_RUN_EXTENSION_SCRIPT_JS = r"""
+async function runExtensionScript(file, sandbox, expose = "") {
+  const path = require("node:path");
+  const context = vm.createContext(sandbox);
+  const script = new vm.SourceTextModule(fs.readFileSync(file, "utf8") + "\n" + expose, { context, identifier: file });
+  await script.link((specifier, importer) => {
+    const filename = path.join(path.dirname(importer.identifier), specifier);
+    return new vm.SourceTextModule(fs.readFileSync(filename, "utf8"), { context, identifier: filename });
+  });
+  await script.evaluate();
+}
+"""
+
+
 @pytest.mark.asyncio
 async def test_extension_background_open_focus_emulation_no_focus_steal_and_explicit_focus(tmp_path: Path) -> None:
     """Extension tabs open in background with focus emulation, never steal focus implicitly, and activate only on focus."""
@@ -1218,9 +1232,7 @@ async def test_extension_background_open_focus_emulation_no_focus_steal_and_expl
     assert rpc_calls[-1] == ("tabs.activate", {"tabId": 7})
 
     # 2. Verify actual background.js behavior (focus emulation on attach, background tabs.create default, no focus steal on Page.bringToFront, explicit tabs.activate).
-    node_bin = shutil.which("node")
-    if node_bin is not None:
-        bg_js = Path(__file__).resolve().parents[1] / "src/mindroom/desktop/browser_extension/background.js"
+    if shutil.which("node") is not None:
         harness = r"""
 const fs = require("fs"), vm = require("vm");
 const calls = { create: [], updateTab: [], updateWin: [], sendCmd: [] };
@@ -1259,9 +1271,8 @@ const sandbox = {
     },
   },
 };
-const src = fs.readFileSync(process.argv[1], "utf8");
-vm.runInNewContext(src + "\n;globalThis.__handleRpc = handleRpc;", sandbox);
 (async () => {
+  await runExtensionScript(process.argv[1], sandbox, ";globalThis.__handleRpc = handleRpc;");
   const bg = await sandbox.__handleRpc("tabs.create", { url: "https://bg.example" });
   const fg = await sandbox.__handleRpc("tabs.create", { url: "https://fg.example", active: true });
   await sandbox.__handleRpc("debugger.sendCommand", { tabId: bg.tabId, method: "Page.bringToFront", params: {} });
@@ -1270,14 +1281,7 @@ vm.runInNewContext(src + "\n;globalThis.__handleRpc = handleRpc;", sandbox);
   console.log(JSON.stringify({ calls, afterBringToFront, bgTabId: bg.tabId, fgTabId: fg.tabId }));
 })();
 """
-        proc = await asyncio.to_thread(
-            subprocess.run,
-            [node_bin, "-e", harness, str(bg_js)],
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        out = json.loads(proc.stdout)
+        out = await _run_extension_js_harness(harness)
         assert out["calls"]["create"] == [
             {"url": "https://bg.example", "active": False},
             {"url": "https://fg.example", "active": True},
@@ -1342,7 +1346,7 @@ _BG_CREATE_ENV_JS = r"""
 const fs = require("fs"), vm = require("vm");
 const assert = require("node:assert/strict");
 
-function createEnv({ withTabGroups = true, existingGroups = [], windowTypes = {}, groupFailModes = [], sharedTabs, sharedGroups, sessionStore, localStore, onWindowsGet, failLocalRemove = false, installType = "development", readDiskManifest = () => null } = {}) {
+async function createEnv({ withTabGroups = true, existingGroups = [], windowTypes = {}, groupFailModes = [], sharedTabs, sharedGroups, sessionStore, localStore, onWindowsGet, failLocalRemove = false, installType = "development", readDiskManifest = () => null } = {}) {
   const tabs = sharedTabs || new Map([[1, { id: 1, windowId: 1, active: true, url: "https://user.example", title: "User Tab" }]]);
   let nextTabId = Math.max(9, ...tabs.keys()) + 1;
   const groups = sharedGroups || new Map(existingGroups.map((g) => [g.id, { ...g }]));
@@ -1390,6 +1394,7 @@ function createEnv({ withTabGroups = true, existingGroups = [], windowTypes = {}
     return store && {
       get: async (keys) => {
         if (record) calls.storageGet.push(keys);
+        if (typeof keys === "string") keys = [keys];
         return Object.fromEntries(keys.filter((key) => store.has(key)).map((key) => [key, JSON.parse(store.get(key))]));
       },
       set: async (items) => {
@@ -1447,21 +1452,65 @@ function createEnv({ withTabGroups = true, existingGroups = [], windowTypes = {}
     setTimeout: (fn) => { fn(); return 0; },
     setInterval: () => 0, clearInterval: noop, navigator: { userAgent: "Chrome/135" }, chrome,
   };
-  const src = fs.readFileSync(process.argv[1], "utf8");
-  vm.runInNewContext(
-    src + "\n;globalThis.__api = { handleRpc, handleIncomingMessage, agentCreatedTabs, userKeptTabs, agentTabGroupIds, windowGroupIds };",
-    sandbox,
-  );
+  await runExtensionScript(process.argv[1], sandbox,
+    ";globalThis.__api = { handleRpc, handleIncomingMessage, agentCreatedTabs, userKeptTabs, agentTabGroupIds, windowGroupIds };");
   const popupMsg = (msg) => new Promise((resolve) => listeners.msg[0](msg, {}, resolve));
   return { api: sandbox.__api, chrome, tabs, groups, listeners, calls, popupMsg, debugger: chrome.debugger };
 }
+
+async function openPopup(chrome, sendMessage) {
+  const makeEl = (tag = "div") => {
+    const classes = new Set();
+    const el = {
+      tag, textContent: "", title: "", type: "", disabled: false, children: [], listeners: {},
+      classList: {
+        add: (c) => classes.add(c), remove: (c) => classes.delete(c),
+        toggle: (c, force) => (force ? classes.add(c) : classes.delete(c)),
+        contains: (c) => classes.has(c),
+      },
+      set className(v) { classes.clear(); String(v).split(/\s+/).filter(Boolean).forEach((c) => classes.add(c)); },
+      get className() { return Array.from(classes).join(" "); },
+      append: (...nodes) => el.children.push(...nodes),
+      replaceChildren: (...nodes) => { el.children = [...nodes]; },
+      addEventListener: (ev, fn) => { (el.listeners[ev] ||= []).push(fn); },
+    };
+    return el;
+  };
+  const dom = {};
+  const html = fs.readFileSync(process.argv[2].replace(/\.js$/, ".html"), "utf8");
+  for (const [, id, classes] of html.matchAll(/ id="([^"]+)"(?: class="([^"]+)")?/g)) {
+    dom[id] = makeEl();
+    dom[id].className = classes || "";
+  }
+  let poll, notify;
+  const sent = [];
+  const sandbox = {
+    setInterval: (fn, ms) => { assert.equal(ms, 2000); poll = fn; },
+    document: { getElementById: (id) => dom[id], createElement: makeEl },
+    chrome: { ...chrome, runtime: { ...chrome.runtime,
+      onMessage: { addListener: (fn) => { notify = fn; } },
+      sendMessage: (msg) => { sent.push(msg); return sendMessage(msg); },
+    } },
+  };
+  await runExtensionScript(process.argv[2], sandbox);
+  return {
+    dom, sent, poll, notify,
+    visible: (id) => Boolean(dom[id] && !dom[id].classList.contains("hidden")),
+    click: (id) => dom[id].listeners.click[0](),
+  };
+}
+
+const flushMessages = () => new Promise((r) => setImmediate(r));
+const missingReceiverMessage = "Could not establish connection. Receiving end does not exist.";
+const missingReceiver = () => { throw new Error(missingReceiverMessage); };
+
 """
 
 _BG_ATTACHMENT_TEARDOWN_HARNESS = (
     _BG_CREATE_ENV_JS
     + r"""
 (async () => {
-  const env = createEnv();
+  const env = await createEnv();
   const { api, calls, debugger: driver } = env;
   const attach = () => api.handleRpc("tabs.attach", { tabId: 1 });
   let release, releaseDetach;
@@ -1495,7 +1544,7 @@ _BG_TAB_GROUPS_HARNESS = (
     _BG_CREATE_ENV_JS
     + r"""
 (async () => {
-  const e1 = createEnv({
+  const e1 = await createEnv({
     localStore: new Map(),
     readDiskManifest: () => ({ manifest_version: 3, version: "1.2.0", key: "unpacked-key" }),
     windowTypes: { 1: "normal", 2: "popup" },
@@ -1568,70 +1617,35 @@ _BG_TAB_GROUPS_HARNESS = (
   const safelyRetired = !e1.tabs.has(old.tabId) && [kept, reused, successor].every(t => e1.tabs.has(t.tabId)) &&
     !e1.calls.detach.includes(successor.tabId);
 
-  const e2 = createEnv({ existingGroups: [{ id: 77, windowId: 1, title: "MindRoom", color: "blue" }] });
+  const e2 = await createEnv({ existingGroups: [{ id: 77, windowId: 1, title: "MindRoom", color: "blue" }] });
   await e2.api.handleRpc("tabs.create", { url: "https://reused.example" });
 
-  const e3 = createEnv({ withTabGroups: false });
+  const e3 = await createEnv({ withTabGroups: false });
   const arcTab = await e3.api.handleRpc("tabs.create", { url: "https://arc.example" });
   await e3.api.handleRpc("tabs.keep", { tabId: arcTab.tabId });
   await e3.api.handleRpc("tabs.detachAll", { closeAgentTabs: true });
 
-  const makeEl = (tag = "div") => {
-    const classes = new Set();
-    const el = {
-      tag, textContent: "", title: "", type: "", disabled: false, children: [], listeners: {},
-      classList: {
-        add: (c) => classes.add(c), remove: (c) => classes.delete(c),
-        toggle: (c, force) => (force ? classes.add(c) : classes.delete(c)),
-        contains: (c) => classes.has(c),
-      },
-      set className(v) { classes.clear(); String(v).split(/\s+/).filter(Boolean).forEach((c) => classes.add(c)); },
-      get className() { return Array.from(classes).join(" "); },
-      append: (...nodes) => el.children.push(...nodes),
-      replaceChildren: (...nodes) => { el.children = [...nodes]; },
-      addEventListener: (ev, fn) => { (el.listeners[ev] ||= []).push(fn); },
-    };
-    return el;
-  };
-  const domIds = {};
-  for (const id of ["status-pill", "browser-label", "version-label", "error-banner", "update-banner", "update-text", "reload-btn", "attach-btn", "pause-btn", "activate-btn", "attached-count", "close-agent-tabs-btn", "detach-all-btn", "attached-list", "empty-tabs"]) {
-    domIds[id] = makeEl();
-  }
-  const popupSent = [];
-  let popupListener;
   let current = false;
   let attached = false;
   let refusedPopup = false;
   await e1.api.handleIncomingMessage({ t: "relay_status", connected: true });
-  const popupSandbox = {
-    setInterval: () => 0,
-    document: { getElementById: (id) => domIds[id], createElement: (tag) => makeEl(tag) },
-    chrome: {
-      runtime: {
-        getManifest: () => ({ version: "1.1" }),
-        onMessage: { addListener: (fn) => { popupListener = fn; } },
-        sendMessage: async (msg) => {
-          popupSent.push(msg);
-          if (msg.action === "togglePause") throw new Error("Connection lost.");
-          if (msg.action === "reloadExtension") await e1.popupMsg(msg);
-          return {
-            ok: true,
-            status: {
-              connected: true, relayConnected: true, paused: false, browserName: "Chrome",
-              reloadVersion: current ? null : "1.2.0", isActivePeer: !current,
-              agentCreatedCount: msg.action === "closeAgentTabs" ? 0 : 1,
-              attachedTabs: [
-                { tabId: 1, title: "User", url: "https://u.test", agentCreated: false, attachable: true, attached: true },
-                { tabId: 2, title: "Agent", url: "https://a.test", agentCreated: true, attachable: true, attached: true },
-              ],
-              activeTab: { attached, attachable: current, agentPopup: refusedPopup },
-            },
-          };
-        },
+  const { dom: domIds, sent: popupSent, notify: popupListener } = await openPopup(e1.chrome, async (msg) => {
+    if (msg.action === "togglePause") throw new Error("Connection lost.");
+    if (msg.action === "reloadExtension") await e1.popupMsg(msg);
+    return {
+      ok: true,
+      status: {
+        connected: true, relayConnected: true, paused: false, browserName: "Chrome",
+        reloadVersion: current ? null : "1.2.0", isActivePeer: !current,
+        agentCreatedCount: msg.action === "closeAgentTabs" ? 0 : 1,
+        attachedTabs: [
+          { tabId: 1, title: "User", url: "https://u.test", agentCreated: false, attachable: true, attached: true },
+          { tabId: 2, title: "Agent", url: "https://a.test", agentCreated: true, attachable: true, attached: true },
+        ],
+        activeTab: { attached, attachable: current, agentPopup: refusedPopup },
       },
-    },
-  };
-  vm.runInNewContext(fs.readFileSync(process.argv[2], "utf8"), popupSandbox);
+    };
+  });
   assert.equal(domIds["version-label"].textContent, "v1.1");
   await new Promise((r) => setImmediate(r));
   assert.equal(domIds["version-label"].textContent, "v1.1");
@@ -1700,7 +1714,7 @@ _BG_CROSS_WINDOW_AND_DETACH_HARNESS = (
     _BG_CREATE_ENV_JS
     + r"""
 (async () => {
-  const e = createEnv({ windowTypes: { 1: "normal", 2: "normal" } });
+  const e = await createEnv({ windowTypes: { 1: "normal", 2: "normal" } });
   const tDragUngrouped = await e.api.handleRpc("tabs.create", { url: "https://drag-ungrouped.example" });
   const tDragOtherGroup = await e.api.handleRpc("tabs.create", { url: "https://drag-other-group.example" });
   const tPopupDetach = await e.api.handleRpc("tabs.create", { url: "https://popup-detach.example" });
@@ -1785,7 +1799,7 @@ _BG_SW_RESTART_HARNESS = (
   const sharedGroups = new Map();
   const sessionStore = new Map();
 
-  const sw1 = createEnv({ sharedTabs, sharedGroups, sessionStore });
+  const sw1 = await createEnv({ sharedTabs, sharedGroups, sessionStore });
   const tAgent = await sw1.api.handleRpc("tabs.create", { url: "https://agent.example" });
   const tKept = await sw1.api.handleRpc("tabs.create", { url: "https://kept.example" });
   const tStale = await sw1.api.handleRpc("tabs.create", { url: "https://stale.example" });
@@ -1793,7 +1807,7 @@ _BG_SW_RESTART_HARNESS = (
   sharedTabs.delete(tStale.tabId);
   await sw1.popupMsg({ action: "togglePause" });
 
-  const sw2 = createEnv({ sharedTabs, sharedGroups, sessionStore });
+  const sw2 = await createEnv({ sharedTabs, sharedGroups, sessionStore });
   await sw2.api.handleIncomingMessage({ t: "relay_status", connected: true });
   const [listAfterRestart, statusAfterRestart] = await Promise.all([
     sw2.api.handleRpc("tabs.list", {}),
@@ -1817,7 +1831,7 @@ _BG_SW_RESTART_HARNESS = (
   const persistedAfterClose = JSON.parse(sessionStore.get("mindroomTabOwnership"));
 
   const tDrag = await sw2.api.handleRpc("tabs.create", { url: "https://drag-after-restart.example" });
-  const sw3 = createEnv({ sharedTabs, sharedGroups, sessionStore });
+  const sw3 = await createEnv({ sharedTabs, sharedGroups, sessionStore });
   sharedTabs.get(tDrag.tabId).groupId = -1;
   await Promise.all(sw3.listeners.updated.map((fn) => fn(tDrag.tabId, { groupId: -1 }, sharedTabs.get(tDrag.tabId))));
   const dragAfterRestartPromoted = !sw3.api.agentCreatedTabs.has(tDrag.tabId) && sw3.api.userKeptTabs.has(tDrag.tabId);
@@ -1825,7 +1839,7 @@ _BG_SW_RESTART_HARNESS = (
   const dragTabSurvivedClose = sharedTabs.has(tDrag.tabId);
 
   let raceEnv;
-  raceEnv = createEnv({
+  raceEnv = await createEnv({
     onWindowsGet: async () => {
       await raceEnv.popupMsg({ action: "keepTab", tabId: 10 });
     },
@@ -1858,12 +1872,20 @@ async def _run_extension_js_harness(script: str) -> dict[str, Any]:
     ext_dir = Path(__file__).resolve().parents[1] / "src/mindroom/desktop/browser_extension"
     proc = await asyncio.to_thread(
         subprocess.run,
-        [node_bin, "-e", script, str(ext_dir / "background.js"), str(ext_dir / "popup.js")],
+        [
+            node_bin,
+            "--experimental-vm-modules",
+            "-e",
+            _RUN_EXTENSION_SCRIPT_JS + script,
+            str(ext_dir / "background.js"),
+            str(ext_dir / "popup.js"),
+        ],
         capture_output=True,
         text=True,
-        check=True,
+        check=False,
         timeout=30,
     )
+    assert proc.returncode == 0, proc.stderr
     result: dict[str, Any] = json.loads(proc.stdout)
     return result
 
@@ -1956,7 +1978,7 @@ async def test_extension_service_worker_only_clears_ownership_for_confirmed_remo
         + r"""
 (async () => {
   const sessionStore = new Map();
-  const e = createEnv({ sessionStore });
+  const e = await createEnv({ sessionStore });
   const refused = (await e.api.handleRpc("tabs.create", { url: "https://refused.example" })).tabId;
   const removed = (await e.api.handleRpc("tabs.create", { url: "https://removed.example" })).tabId;
   const absent = (await e.api.handleRpc("tabs.create", { url: "https://absent.example" })).tabId;
@@ -1990,7 +2012,7 @@ async def test_extension_service_worker_scoped_detach_respects_current_ownership
         _BG_CREATE_ENV_JS
         + r"""
 (async () => {
-  const e = createEnv();
+  const e = await createEnv();
   const opener = (await e.api.handleRpc("tabs.create", { url: "https://opener.example" })).tabId;
   const [exclusive, kept, sibling] = [30, 31, 32];
   for (const id of [exclusive, kept, sibling]) {
@@ -2048,16 +2070,116 @@ async def test_extension_service_worker_restart_preserves_tab_ownership() -> Non
 
 
 @pytest.mark.asyncio
+async def test_popup_recovers_missing_receiver_without_replaying_actions() -> None:
+    """Only a missing receiver activates recovery; the timer and recovery click recheck status."""
+    await _run_extension_js_harness(
+        _BG_CREATE_ENV_JS
+        + r"""
+(async () => {
+  const e = await createEnv();
+  let reachable = false;
+  const { dom, sent, poll, visible, click } = await openPopup(e.chrome, async (msg) => {
+    if (!reachable) missingReceiver();
+    // Even a similarly worded application error is not a transport rejection.
+    if (msg.action === "attachActiveTab") return { ok: false, error: missingReceiverMessage };
+    return e.popupMsg(msg);
+  });
+  await flushMessages();
+  assert(!visible("error-banner"), "A missing receiver should not show a raw transport error");
+  assert(visible("recovery-banner"), "Reload must be available without a worker");
+  assert(!visible("actions") && !visible("tabs-section") && !visible("update-banner"));
+  assert.equal(e.calls.reload, 0);
+
+  reachable = true;
+  await poll();
+  assert.equal(sent.at(-1).action, "getStatus");
+  assert.equal(dom["status-pill"].textContent, "Waiting for MindRoom");
+  assert(visible("actions") && visible("tabs-section") && !visible("recovery-banner"));
+  await poll();
+  assert.equal(sent.at(-1).action, "checkReload");
+
+  await e.api.handleIncomingMessage({ t: "relay_status", connected: true });
+  await click("attach-btn");
+  assert(visible("error-banner") && !visible("recovery-banner"));
+  assert.equal(e.calls.badges.at(-1), "ON");
+  reachable = false;
+  await poll();
+  assert.equal(sent.at(-1).action, "checkReload");
+  assert(visible("recovery-banner") && !visible("actions") && !visible("error-banner"));
+  assert.equal(e.calls.badges.at(-1), "");
+  await poll();
+  assert.equal(sent.at(-1).action, "getStatus");
+  assert.equal(e.calls.reload, 0);
+
+  // This explicit click races a recovery: it must not reload a responding worker.
+  reachable = true;
+  await click("recover-btn");
+  assert.equal(sent.at(-1).action, "getStatus");
+  assert.equal(e.calls.reload, 0);
+  assert.equal(e.calls.badges.at(-1), "ON");
+  assert.equal(dom["status-pill"].textContent, "Connected");
+  assert(!visible("recovery-banner") && !visible("error-banner"));
+
+  reachable = false;
+  await click("pause-btn");
+  reachable = true;
+  await poll();
+  assert.equal(sent.filter((msg) => msg.action === "togglePause").length, 1);
+  assert.equal(dom["status-pill"].textContent, "Connected");
+  console.log("{}");
+})();
+""",
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("recover", [False, True], ids=["session-restart", "popup-reload"])
+async def test_extension_keeps_tab_moved_while_worker_unreachable(*, recover: bool) -> None:
+    """Keep a tab dragged out of the MindRoom group even if the worker misses onUpdated."""
+    await _run_extension_js_harness(
+        _BG_CREATE_ENV_JS
+        + f"const recover = {json.dumps(recover)};\n"
+        + r"""
+(async () => {
+  const stores = { sessionStore: new Map(), localStore: new Map() };
+  const first = await createEnv(stores);
+  const { tabId: moved } = await first.api.handleRpc("tabs.create");
+  const { tabId: peer } = await first.api.handleRpc("tabs.create");
+  const groupId = first.tabs.get(moved).groupId;
+  assert(groupId >= 0 && first.tabs.get(peer).groupId === groupId);
+  await first.chrome.tabs.ungroup(moved); // The unreachable worker misses tabs.onUpdated.
+  if (recover) {
+    const popup = await openPopup(first.chrome, async () => missingReceiver());
+    await flushMessages();
+    await popup.click("recover-btn");
+    assert.equal(first.calls.reload, 1);
+  }
+  const second = await createEnv({ ...stores, sharedTabs: first.tabs, sharedGroups: first.groups });
+  assert((await second.popupMsg({ action: "closeAgentTabs" })).ok);
+  assert(second.tabs.has(moved), "Close agent tabs must spare the tab moved out of the MindRoom group");
+  assert(!second.tabs.has(peer));
+  console.log("{}");
+})();
+""",
+    )
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("fail_local_remove", [False, True], ids=["handoff-removed", "handoff-remove-failed"])
-async def test_extension_reload_preserves_pause_instance_and_live_tab_ownership(*, fail_local_remove: bool) -> None:
+@pytest.mark.parametrize("worker_missing", [False, True], ids=["staged-update", "popup-recovery"])
+async def test_extension_reload_preserves_pause_instance_and_live_tab_ownership(
+    *,
+    fail_local_remove: bool,
+    worker_missing: bool,
+) -> None:
     """Reload restores the handoff, but a worker restart preserves subsequent ownership changes."""
     await _run_extension_js_harness(
         _BG_CREATE_ENV_JS
-        + f"const failLocalRemove = {json.dumps(fail_local_remove)};\n"
+        + f"const failLocalRemove = {json.dumps(fail_local_remove)}, workerMissing = {json.dumps(worker_missing)};\n"
         + r"""
 (async () => {
   const sessionStore = new Map(), localStore = new Map();
-  const first = createEnv({ sessionStore, localStore, readDiskManifest: () => ({ manifest_version: 3, version: "1.2.0", key: "unpacked-key" }) });
+  const first = await createEnv({ sessionStore, localStore, readDiskManifest: () => ({ manifest_version: 3, version: "1.2.0", key: "unpacked-key" }) });
   await first.api.handleIncomingMessage({ t: "relay_status", connected: true });
   const agent = await first.api.handleRpc("tabs.create", { url: "https://agent.example" });
   const kept = await first.api.handleRpc("tabs.create", { url: "https://kept.example" });
@@ -2072,12 +2194,28 @@ async def test_extension_reload_preserves_pause_instance_and_live_tab_ownership(
   await first.listeners.created[0](popup);
   assert.equal(first.calls.frames.find((m) => m.method === "chrome.tabs.onCreated").params[0].agentPopup, true);
   for (const calls of [first.calls.attach, first.calls.remove]) assert(!calls.includes(popup.id));
-  assert((await first.popupMsg({ action: "reloadExtension" })).ok);
+  if (workerMissing) {
+    const { click, visible, dom, sent } = await openPopup(first.chrome, async () => missingReceiver());
+    await flushMessages();
+    const save = first.chrome.storage.local.set;
+    first.chrome.storage.local.set = async () => { throw new Error("Storage write failed"); };
+    assert(visible("recovery-banner"), "Reload must be available without a worker");
+    await click("recover-btn");
+    assert.equal(first.calls.reload, 0);
+    assert(visible("error-banner"));
+    assert.match(dom["error-banner"].textContent, /restart your browser/i);
+    assert(!localStore.has("mindroomReloadHandoff"));
+    first.chrome.storage.local.set = save;
+    await click("recover-btn");
+    assert.deepEqual(sent.map(({ action }) => action), ["getStatus", "getStatus", "getStatus"]);
+  } else {
+    assert((await first.popupMsg({ action: "reloadExtension" })).ok);
+  }
   assert.equal(first.calls.reload, 1);
   assert.equal(sessionStore.size, 0);
   first.tabs.delete(stale.tabId);
 
-  const second = createEnv({ sessionStore, localStore, sharedTabs: first.tabs, sharedGroups: first.groups, failLocalRemove });
+  const second = await createEnv({ sessionStore, localStore, sharedTabs: first.tabs, sharedGroups: first.groups, failLocalRemove });
   await second.api.handleIncomingMessage({ t: "relay_status", connected: true });
   assert.equal(second.calls.frames.find((m) => m.t === "hello").instanceId, instanceId);
   assert.equal(JSON.parse(sessionStore.get("mindroomInstanceId")), instanceId);
@@ -2110,7 +2248,7 @@ async def test_extension_reload_preserves_pause_instance_and_live_tab_ownership(
   assert((await second.popupMsg({ action: "keepTab", tabId: keptAfterReload.tabId })).ok);
   assert.equal(localStore.has("mindroomReloadHandoff"), failLocalRemove);
 
-  const third = createEnv({ sessionStore, localStore, sharedTabs: second.tabs, sharedGroups: second.groups });
+  const third = await createEnv({ sessionStore, localStore, sharedTabs: second.tabs, sharedGroups: second.groups });
   assert((await third.popupMsg({ action: "closeAgentTabs" })).ok);
   assert(!third.tabs.has(agent.tabId));
   assert(!third.tabs.has(popup.id));
@@ -2131,7 +2269,7 @@ async def test_overlapping_detach_preserves_unpaused_close() -> None:
         + r"""
 (async () => {
   for (const method of ["tabs.detach", "tabs.detachAll"]) {
-    const { api, tabs, debugger: driver } = createEnv();
+    const { api, tabs, debugger: driver } = await createEnv();
     const { tabId } = await api.handleRpc("tabs.create");
     let enter, release;
     const entered = new Promise(resolve => { enter = resolve; });
@@ -2157,7 +2295,7 @@ async def test_extension_uses_hub_info_and_coalesces_debugger_attach() -> None:
         _BG_CREATE_ENV_JS
         + r"""
 (async () => {
-  const e = createEnv();
+  const e = await createEnv();
   for (const action of ["attachActiveTab", "activatePeer"]) {
     const failed = await e.popupMsg({ action });
     assert(!failed.ok);
@@ -2217,9 +2355,9 @@ async def test_reload_is_verified_against_each_extensions_own_manifest() -> None
 (async () => {
   const manifest = (version, key = "unpacked-key") => ({ manifest_version: 3, version, key });
   let staged = manifest("1.1.0");
-  const managed = createEnv({ localStore: new Map(), readDiskManifest: () => staged });
-  const store = createEnv({ localStore: new Map(), installType: "normal", readDiskManifest: () => staged });
-  const otherUnpacked = createEnv({ localStore: new Map(), readDiskManifest: () => manifest("1.1") });
+  const managed = await createEnv({ localStore: new Map(), readDiskManifest: () => staged });
+  const store = await createEnv({ localStore: new Map(), installType: "normal", readDiskManifest: () => staged });
+  const otherUnpacked = await createEnv({ localStore: new Map(), readDiskManifest: () => manifest("1.1") });
   const peers = [managed, store, otherUnpacked];
   for (const peer of peers) {
     await peer.api.handleIncomingMessage({ t: "relay_status", connected: true });

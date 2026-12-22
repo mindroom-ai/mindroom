@@ -2063,6 +2063,8 @@ async def test_personal_service_edit_requires_an_exact_job_approval(  # noqa: C9
 @pytest.mark.parametrize(
     ("case", "patch", "message"),
     [
+        ("disabled", _EDIT, "API-key"),
+        ("own", {"enabled": False}, "only"),
         ("own", {"rules": []}, "only"),
         ("own", {"preset": "openai"}, "only"),
         ("own", {"restrict_to_rules": "false"}, "boolean"),
@@ -2106,6 +2108,9 @@ async def test_refused_service_edits_never_ask_or_write(
     )
     manager = get_runtime_credentials_manager(context.runtime_paths)
     target = worker_target()
+    if case == "disabled":
+        _save_mine(manager, "github-acme", {**_GITHUB_ACME, "enabled": False}, {})
+        assert "github-acme" not in _statuses(_list(tool, context))
     if case in {"own", "inline", "shadowed"}:
         _save_mine(manager, "github-acme", _GITHUB_ACME, {})
     if case == "foreign":

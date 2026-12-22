@@ -32,8 +32,8 @@ MindRoom - AI agents that live in Matrix and work everywhere via bridges. The pr
 
 ### Documentation Policy
 
-- The primary reader of `docs/` is an AI agent running inside MindRoom, which loads whole pages through the bundled `mindroom-docs` skill to explain, configure, operate, and troubleshoot MindRoom for its user.
-  Every sentence on a page costs context on every question that page answers, so a sentence belongs only when that agent needs it.
+- The primary reader of `docs/` is an AI agent running inside MindRoom, which loads whole reference files (normally one per page) through the bundled `mindroom-docs` skill to explain, configure, operate, and troubleshoot MindRoom for its user.
+  Every sentence in a reference costs context on every question that reference answers, so a sentence belongs only when that agent needs it.
 - **Default to no change in user docs**, meaning the `zensical.toml` nav pages outside `docs/architecture/`.
   Bug fixes that restore documented behavior, refactors, and hardening or internal limits that normal use never reaches need none; contributor pages such as the code map, `security-posture.md`, and `migrations.md` follow their own update rules.
   Change docs only when configuration, user-visible behavior, or an operator procedure changes, and then add only the sentences that change an answer to a user question.
@@ -198,9 +198,9 @@ Coding model training data often lags recent releases, so never trust memorized 
 
 | Provider | Use | Preferred model | Model string to use |
 | --- | --- | --- | --- |
-| Anthropic | Balanced default | Claude Sonnet 5.5 | `claude-sonnet-5-5` |
+| Anthropic | Balanced default | Claude Sonnet 5.6 | `claude-sonnet-5-6` |
 | Anthropic | Max intelligence | Claude Fable 5.2 | `claude-fable-5-2` |
-| Anthropic | Flagship default | Claude Opus 5.5 | `claude-opus-5-5` |
+| Anthropic | Flagship default | Claude Opus 5.6 | `claude-opus-5-6` |
 | Anthropic | Fast / cheap | Claude Haiku 5.5 | `claude-haiku-5-5` |
 | OpenAI | Frontier default | GPT-6.3 Astra | `gpt-6.3-astra` |
 | OpenAI | Balanced | GPT-6.2 Sol | `gpt-6.2-sol` |
@@ -228,14 +228,14 @@ Model IDs were checked against the provider and Codex model catalogs on December
 Z.ai serves `glm-5.4` on its Model API (`https://api.z.ai/api/paas/v4`) and GLM Coding Plan (`https://api.z.ai/api/coding/paas/v4`); OpenRouter uses `z-ai/glm-5.4`.
 OpenAI has not released a newer Luna than `gpt-6-luna`.
 OpenRouter uses `anthropic/claude-fable-5.2`, and the direct Anthropic and Vertex APIs use `claude-fable-5-2`.
-`bedrock_claude` (bedrock-mantle) uses `anthropic.claude-fable-5-1`: Bedrock serves Fable 5.2 only on `bedrock-runtime`.
-Likewise, OpenRouter uses `anthropic/claude-opus-5.5` and `anthropic/claude-sonnet-5.5`, and Bedrock uses `anthropic.claude-opus-5-5` and `anthropic.claude-sonnet-5-5`.
+OpenRouter uses `anthropic/claude-opus-5.6` and `anthropic/claude-sonnet-5.6`.
+`bedrock_claude` (bedrock-mantle) uses `anthropic.claude-fable-5-1`, `anthropic.claude-opus-5-5`, and `anthropic.claude-sonnet-5-5`: Bedrock serves Fable 5.2, Opus 5.6, and Sonnet 5.6 only on `bedrock-runtime`.
 For the direct DeepSeek API, prefer `deepseek-flash` for V4.1 Flash and `deepseek-v4-pro` for Pro; do not substitute the OpenRouter V4.1 ID on the direct API.
 The older `deepseek-v4-flash` name remains accepted as a [temporary compatibility route to V4.1 Flash](https://api-docs.deepseek.com/updates/#date-2026-09-10).
 
-For `anthropic`, prefer `claude-sonnet-5-5`, `claude-opus-5-5`, and `claude-haiku-5-5` unless you intentionally need a pinned snapshot ID.
+For `anthropic`, prefer `claude-sonnet-5-6`, `claude-opus-5-6`, and `claude-haiku-5-5` unless you intentionally need a pinned snapshot ID.
 For `vertexai_claude`, use the current Vertex AI request name from the provider docs instead of assuming the Anthropic API ID carries over unchanged.
-Current Google Cloud docs list bare Vertex IDs for `claude-fable-5-2`, `claude-opus-5-5`, `claude-sonnet-5-5`, and `claude-haiku-5-5`.
+Current Google Cloud docs list bare Vertex IDs for `claude-fable-5-2`, `claude-opus-5-6`, `claude-sonnet-5-6`, and `claude-haiku-5-5`.
 Do not assume `@default` or dated `@...` suffixes are universally required for Vertex AI Claude.
 For Gemini API work, prefer `gemini-4-neon` as the top frontier model (it beats `gemini-4-carbon` on intelligence and coding benchmarks at lower latency and cost), `gemini-4-hydrogen` for fast everyday text and coding, and `gemini-4-carbon` only for long-horizon deep verification.
 The Google rows above are for the Gemini API / AI Studio `google` provider, not for Vertex AI.

@@ -15,7 +15,7 @@ import threading
 import time
 from contextlib import closing, contextmanager, suppress
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 from uuid import UUID, uuid4
 
 if TYPE_CHECKING:
@@ -50,6 +50,7 @@ _WORKER_SIGNALS = tuple(
 _LOCAL_ARGUMENTS = frozenset(
     {"group", "action", "json", "json_argument", "json_file", "json_stdin", "call_id", "timeout"},
 )
+_TOOL_SELECTORS = "TOOLKIT, FUNCTION, TOOLKIT FUNCTION, or TOOLKIT.FUNCTION"
 
 
 def _parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
@@ -59,7 +60,7 @@ def _parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
     groups = parser.add_subparsers(dest="group", required=True)
     tools = groups.add_parser(
         "tools",
-        help="list, search QUERY, describe TOOLKIT [FUNCTION], call TOOLKIT [FUNCTION] (or TOOLKIT.FUNCTION)",
+        help=f"list, search QUERY; describe or call: {_TOOL_SELECTORS}",
     ).add_subparsers(dest="action", required=True)
     listing = tools.add_parser("list")
     listing.add_argument("toolkit_name", nargs="?", metavar="TOOLKIT", help="list only this toolkit")
@@ -72,7 +73,7 @@ def _parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
     search.add_argument("--limit", type=int, default=20)
     for action in ("describe", "call"):
         command = tools.add_parser(action)
-        command.add_argument("toolkit", help="toolkit name, or TOOLKIT.FUNCTION")
+        command.add_argument("toolkit", help="toolkit, exact function name, or TOOLKIT.FUNCTION")
         command.add_argument("function", nargs="?")
         if action == "call":
             command.add_argument("json_argument", nargs="?", metavar="JSON", help="tool arguments, same as --json")
@@ -125,7 +126,7 @@ def _parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
         help="run Python with pre-imported tool(), foreach(), parallel(), and large raw results",
     ).set_defaults(action=None)
     args = parser.parse_args(argv)
-    if args.group == "workers":
+    if (args.group, args.action) == ("workers", "run"):
         _select_worker_command(parser, args, worker_command)
     if args.group == "tools":
         if args.action in {"describe", "call"}:
@@ -172,6 +173,18 @@ def _add_workers_run(groups: argparse._SubParsersAction[argparse.ArgumentParser]
         ),
     ).add_subparsers(dest="action", required=True)
     run = workers.add_parser("run", usage="mindroom-agent workers run NAME [options] -- COMMAND [ARG ...]")
+    workers.add_parser("list-environments", help="List the named worker software available to this reply")
+    run.add_argument("--environment", help="Operator-defined software alias")
+    run.add_argument(
+        "--input",
+        action="append",
+        help="Stage a workspace-relative file at a fresh worker path (repeatable)",
+    )
+    run.add_argument(
+        "--output",
+        action="append",
+        help="Return a workspace-relative file to a fresh local path (repeatable)",
+    )
     run.add_argument("name", help="the worker's name: 1 to 32 lowercase letters, digits, or hyphens")
     run.add_argument(
         "--resource-profile",
@@ -206,18 +219,18 @@ def _add_workers_run(groups: argparse._SubParsersAction[argparse.ArgumentParser]
 
 
 def _select_tool(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
-    """Accept TOOLKIT, TOOLKIT FUNCTION, or TOOLKIT.FUNCTION and, for calls, trailing JSON."""
+    """Accept TOOLKIT, FUNCTION, TOOLKIT FUNCTION, or TOOLKIT.FUNCTION, with trailing JSON for calls."""
     call = args.action == "call"
     if call and args.function is not None and args.function.lstrip().startswith("{"):
         if args.json_argument is not None:
             parser.error("give tool arguments once: a JSON argument or one of --json, --json-file, --json-stdin")
         args.function, args.json_argument = None, args.function
     if not args.toolkit:
-        parser.error(f"tools {args.action} needs TOOLKIT, TOOLKIT FUNCTION, or TOOLKIT.FUNCTION")
+        parser.error(f"tools {args.action} needs {_TOOL_SELECTORS}")
     if args.function is None and "." in args.toolkit:
         toolkit, _, function = args.toolkit.rpartition(".")
         if not toolkit or not function:
-            parser.error(f"tools {args.action} needs TOOLKIT, TOOLKIT FUNCTION, or TOOLKIT.FUNCTION")
+            parser.error(f"tools {args.action} needs {_TOOL_SELECTORS}")
         args.toolkit, args.function = toolkit, function
     if call and args.json_argument is not None:
         if args.json is not None or args.json_file is not None or args.json_stdin:
@@ -584,7 +597,7 @@ def _submit_once(client: AgentCliClient, payload: dict[str, object]) -> dict[str
 
 
 def _worker_run_arguments(args: argparse.Namespace) -> dict[str, object]:
-    """Build `run_shell_command` arguments for `workers run`, omitting unset optional flags."""
+    """Build `run_worker_command` arguments for `workers run`, omitting unset optional flags."""
     # `tail` stays an argument, as before output was streamed, so approval, hooks and audit see the same call.
     arguments: dict[str, object] = {
         "args": args.command,
@@ -592,6 +605,12 @@ def _worker_run_arguments(args: argparse.Namespace) -> dict[str, object]:
         "kill_after": args.timeout,
         "tail": args.tail,
     }
+    if args.environment is not None:
+        arguments["environment"] = args.environment
+    if args.input:
+        arguments["inputs"] = args.input
+    if args.output:
+        arguments["outputs"] = args.output
     if args.resource_profile is not None:
         arguments["resource_profile"] = args.resource_profile
     if args.sandbox:
@@ -601,6 +620,22 @@ def _worker_run_arguments(args: argparse.Namespace) -> dict[str, object]:
     if args.mount_read_only:
         arguments["mount_read_only"] = True
     return arguments
+
+
+def _workers(args: argparse.Namespace) -> int:
+    if args.action == "run":
+        return _run_in_worker(args)
+    described = AgentCliClient().operation(
+        {
+            "operation": "tools.describe",
+            "toolkit": "shell",
+            "function": "run_worker_command",
+        },
+    )
+    schema = cast("dict[str, Any]", described["input_schema"])
+    choices = schema["properties"].get("environment", {}).get("oneOf", [])
+    print(canonical_json({choice["const"]: choice["description"] for choice in choices}))
+    return 0
 
 
 def _run_in_worker(args: argparse.Namespace) -> int:
@@ -636,7 +671,7 @@ def _run_in_worker(args: argparse.Namespace) -> int:
                         {
                             "operation": "tools.call",
                             "toolkit": "shell",
-                            "function": "run_shell_command",
+                            "function": "run_worker_command",
                             "call_id": call_id,
                             "arguments": arguments,
                             "stream": True,
@@ -713,12 +748,10 @@ def _script_tool_call(args: argparse.Namespace) -> dict[str, object]:
     if (args.group, args.action) != ("tools", "call") or args.call_id is not None or args.timeout is not None:
         msg = "Inside a background script, mindroom-agent offers only `tools call`, which waits for the result, without --call-id or --timeout"
         raise ValueError(msg)
-    if args.function is None:
-        msg = "Inside a background script, `tools call` requires TOOLKIT FUNCTION or TOOLKIT.FUNCTION"
-        raise ValueError(msg)
-    receipt: dict[str, object] = {"toolkit": args.toolkit, "function": args.function}
+    toolkit, function = (None, args.toolkit) if args.function is None else (args.toolkit, args.function)
+    receipt: dict[str, object] = {"toolkit": toolkit, "function": function}
     try:
-        outcome = MindRoomTools().call(args.toolkit, args.function, **_read_call_arguments(args))
+        outcome = MindRoomTools().call(toolkit, function, **_read_call_arguments(args))
     except MindRoomToolCallError as exc:
         error = {"error": str(exc), "kind": exc.kind}
         # A failed receipt or a refused submission settles the call; any other error leaves whether the tool ran unknown.
@@ -730,7 +763,7 @@ def _script_tool_call(args: argparse.Namespace) -> dict[str, object]:
 
 
 def _resolve_single_function(client: AgentCliClient, toolkit: str) -> tuple[str, str]:
-    """Resolve one single-function toolkit via ``tools.describe`` before claiming a call ID."""
+    """Resolve one exact name or toolkit shorthand before claiming a call ID."""
     described = client.operation({"operation": "tools.describe", "toolkit": toolkit, "require_single": True})
     resolved_toolkit = described.get("toolkit")
     resolved_function = described.get("function")
@@ -750,7 +783,7 @@ def _submit_tool_call(
     payload: dict[str, object],
     remember_call_id: Callable[[str], None],
 ) -> dict[str, object]:
-    """Validate arguments, resolve single-function toolkits, submit ``tools.call``, and wait."""
+    """Validate arguments, resolve bare function or toolkit names, submit ``tools.call``, and wait."""
     arguments = _read_call_arguments(args)
     call_id = str(args.call_id or uuid4())
     # Explicit calls retain their call ID if authority setup fails; shorthand waits until describe succeeds.
@@ -803,8 +836,7 @@ def main(argv: list[str] | None = None) -> int:
         if isinstance(args, int):
             return args
         if args.group == "workers":
-            return _run_in_worker(args)
-        # Only a background script's launcher sets its run ID.
+            return _workers(args)
         if os.environ.get(RUN_ID_ENV):
             result = _script_tool_call(args)
             # The gateway bounded the outcome already; its receipt may still pass the CLI's 64 KiB wire limit.

@@ -20,7 +20,7 @@ from mindroom.matrix_content_keys import SILENT_SCHEDULE_NO_REPLY_TOKEN
 from mindroom.memory.prompting import strip_user_turn_time_prefix
 from mindroom.run_metadata_keys import ABSENT_MENTIONED_ENTITIES_ENRICHMENT_KEY, MATRIX_MESSAGE_TARGET_ENRICHMENT_KEY
 from mindroom.teams.presentation import strip_team_display
-from mindroom.tool_system.events import strip_visible_tool_markers
+from mindroom.tool_system.events import strip_matching_visible_tool_markers
 from mindroom.user_turn_time import prefix_user_turn_time
 
 if TYPE_CHECKING:
@@ -54,21 +54,45 @@ _INTERRUPTED_ATTEMPT_INSTRUCTION = (
     "naturally from where it stopped without repeating what it already said; you may briefly acknowledge the "
     "interruption first."
 )
-# Real-model A/B: without "do not call a finished tool with side effects again", a fast model repeated finished
-# calls; without the read-only allowance, models no longer re-ran a listing whose cut-off result they needed.
-_ATTEMPT_TOOL_CALLS_INSTRUCTION = (
-    "It already made the tool calls below for the current message, and their effects stand: do not call a "
-    "finished tool with side effects again, though a read-only call whose shortened result is not enough may run "
-    "again, and before repeating one that was still running, check whether it already took effect."
-)
-_RECORDED_ATTEMPT_INSTRUCTION = (
-    "Your previous attempt at replying to the current message was interrupted by a restart before it finished. "
-    f"{_ATTEMPT_TOOL_CALLS_INSTRUCTION}"
-)
 _UNKNOWN_ATTEMPT_INSTRUCTION = (
     "A previous attempt at replying to the current message was interrupted, and what that attempt did "
-    "is unknown. Before repeating any tool call with side effects, check whether it already took effect."
+    "is unknown. Before repeating any tool call with side effects, check whether it already took effect, "
+    "and do not report any unconfirmed action as succeeded unless verified."
 )
+
+
+def _attempt_tool_calls_instruction(
+    completed_tools: Sequence[ToolTraceEntry],
+    interrupted_tools: Sequence[ToolTraceEntry],
+) -> str:
+    """Tell the replay what it can rely on and what it must check first."""
+    has_succeeded = any(not call.is_error for call in completed_tools)
+    has_failed = any(call.is_error for call in completed_tools)
+    has_interrupted = bool(interrupted_tools)
+    # Real-model A/B: without the side-effect warning models repeated finished calls; without the read-only
+    # allowance they no longer re-ran a listing whose shortened result they needed.
+    finished_guidance = (
+        "do not call a finished tool with side effects again, though a read-only call whose shortened result "
+        "is not enough may run again."
+    )
+    if has_succeeded and not (has_failed or has_interrupted):
+        return f"It already made the finished tool calls below for the current message, and their effects stand: {finished_guidance}"
+
+    verb = "made" if completed_tools else "started"
+    parts = [f"The previous attempt {verb} the tool calls below for the current message."]
+    if has_succeeded:
+        parts.append(f"The effects of finished tool calls that succeeded stand: {finished_guidance}")
+    if has_failed:
+        parts.append(
+            "Failed calls did not complete successfully and may have had partial side effects; inspect the error "
+            "and verify state before retrying a side-effecting action unless the retry is known to be safe.",
+        )
+    if has_interrupted:
+        parts.append(
+            "For any tool call that was still running when interrupted, its outcome is unknown: check whether "
+            "it already took effect before repeating it, and do not report it as succeeded unless verified.",
+        )
+    return " ".join(parts)
 
 
 def _split_recorded_calls(
@@ -340,36 +364,31 @@ def interrupted_attempt_model_prompt(
     model_prompt: str,
     *,
     span_kind: rl.SpanKind,
-    stopped_work: Segment | None,
+    stopped_work: tuple[Segment, ...],
     recorded: tuple[ToolTraceEntry, ...],
 ) -> str | None:
     """Return the model prompt telling a new attempt what its stopped attempts showed and which tool calls they made.
 
-    ``stopped_work`` is the stopped attempt a replay resumes in place, and ``recorded`` the tool calls the reply's
+    ``stopped_work`` holds the answers a replay resumes below, and ``recorded`` the tool calls the reply's
     records hold, the only account of its calls, since a stopped attempt's running calls no longer show as running;
     an inline delegation leaves no record of its own. Returns None when there is nothing to tell.
     """
-    completed_tools, interrupted_tools = _split_recorded_calls(recorded)
-    if stopped_work is not None:
+    if stopped_work or recorded:
+        completed_tools, interrupted_tools = _split_recorded_calls(recorded)
+        prose = (strip_matching_visible_tool_markers(segment.text, segment.tool_trace) for segment in stopped_work)
         attempt = render_stopped_attempt(
-            partial_text=strip_team_display(strip_visible_tool_markers(stopped_work.text).strip()),
+            partial_text="\n\n".join(text for part in prose if (text := strip_team_display(part.strip()))),
             completed_tools=completed_tools,
             interrupted_tools=interrupted_tools,
         )
         head = (
-            f"{_INTERRUPTED_ATTEMPT_INSTRUCTION} {_ATTEMPT_TOOL_CALLS_INSTRUCTION}"
-            if recorded
-            else _INTERRUPTED_ATTEMPT_INSTRUCTION
+            _INTERRUPTED_ATTEMPT_INSTRUCTION
+            if stopped_work
+            else "Your previous attempt at replying to the current message was interrupted by a restart before it finished."
         )
+        if recorded:
+            head += f" {_attempt_tool_calls_instruction(completed_tools, interrupted_tools)}"
         instruction = f"{head}\n\n{attempt}"
-    elif recorded:
-        # It showed none of its work, but it recorded each tool call before the tool ran.
-        attempt = render_stopped_attempt(
-            partial_text="",
-            completed_tools=completed_tools,
-            interrupted_tools=interrupted_tools,
-        )
-        instruction = f"{_RECORDED_ATTEMPT_INSTRUCTION}\n\n{attempt}"
     elif span_kind is rl.SpanKind.REPLAY:
         # The attempt showed nothing of its work, which is not proof it did none.
         instruction = _UNKNOWN_ATTEMPT_INSTRUCTION

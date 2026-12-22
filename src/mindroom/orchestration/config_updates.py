@@ -84,6 +84,7 @@ _AGENT_LIVE_FIELDS = frozenset(
         "allowed_subagent_models",
         "delegate_to",
         "named_workers",
+        "thread_workers",
         "file_access",
         "include_default_tools",
         "instructions",
@@ -281,11 +282,12 @@ def _authored_outside_knowledge_graph(config: Config) -> tuple[dict[str, object]
     return authored, config.tool_approval
 
 
-def _call_manager_signature(config: Config, agent_name: str) -> str | None:
+def _call_manager_signature(config: Config, agent_name: str) -> tuple[str, bool] | None:
     """Return only construction-time fields; CallManager.update_config() picks up everything else for later calls."""
     if not config.calls.enabled or agent_name not in config.calls.agents:
         return None
-    return config.calls.resolve_agent_config(agent_name).backend
+    profile = config.calls.resolve_agent_config(agent_name)
+    return profile.backend, profile.backend == "live" and profile.native_video
 
 
 def _get_changed_agents(

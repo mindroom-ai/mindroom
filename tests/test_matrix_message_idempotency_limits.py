@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import threading
 import time
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
 import nio
 import pytest
 
+from mindroom.custom_tools import matrix_conversation_operations
 from mindroom.custom_tools import matrix_message_idempotency as durable
 from mindroom.custom_tools.matrix_message import MatrixMessageTools
 from mindroom.durable_write import write_json_file_durable
@@ -350,36 +353,44 @@ async def test_stalled_title_send_preserves_confirmed_root_and_recovers_deduplic
     thread_summary_baselines: _ThreadSummaryBaselines,
 ) -> None:
     """A stalled title send degrades to a warning without hiding the confirmed root or leaking the scope lock."""
-    monkeypatch.setattr(durable, "_CLAIM_TIMEOUT_SECONDS", 0.5, raising=False)
+    deadline = asyncio.timeout(None)
     title_accepted = asyncio.Event()
     never = asyncio.Event()
+
+    def title_timeout(seconds: float) -> asyncio.Timeout:
+        assert math.isfinite(seconds)
+        return deadline
 
     async def stall_title_only(**kwargs: Any) -> nio.RoomSendResponse:  # noqa: ANN401
         response = await transport.room_send(**kwargs)
         if kwargs["content"].get("msgtype") == "m.notice":
             title_accepted.set()
+            deadline.reschedule(asyncio.get_running_loop().time())
             await never.wait()
         return response
 
     cast("AsyncMock", context.client.room_send).side_effect = stall_title_only
     with tool_runtime_context(context):
-        first = json.loads(
-            await MatrixMessageTools().matrix_message(
-                action="send",
-                message="Ship release",
-                new_thread=True,
-                title="🚀 Ship",
-                idempotency_key="stalled-title",
-            ),
-        )
+        # Keep the root's deadline intact and expire only the title, after transport acceptance.
+        with monkeypatch.context() as first_attempt:
+            first_attempt.setattr(matrix_conversation_operations, "asyncio", SimpleNamespace(timeout=title_timeout))
+            first = json.loads(
+                await MatrixMessageTools().matrix_message(
+                    action="send",
+                    message="Ship release",
+                    new_thread=True,
+                    title="🚀 Ship",
+                    idempotency_key="stalled-title",
+                ),
+            )
         assert title_accepted.is_set()
+        assert deadline.expired()
         assert first["status"] == "ok"
         assert first["event_id"] == first["thread_id"]
         assert "title_event_id" not in first
         assert first["warning"] == "Message sent, but failed to set thread title: timed out"
         assert not file_lock_is_held(_state_path(context).with_suffix(".lock"))
 
-        monkeypatch.setattr(durable, "_CLAIM_TIMEOUT_SECONDS", 60, raising=False)
         cast("AsyncMock", context.client.room_send).side_effect = transport.room_send
         recovered = json.loads(
             await MatrixMessageTools().matrix_message(

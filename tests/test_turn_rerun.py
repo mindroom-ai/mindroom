@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, Mock, patch
 import nio
 import pytest
 
-from mindroom.approval.tool_approval import shutdown_approval_runtime
+from mindroom.approval.card_actions import shutdown_approval_runtime
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.config.agent import AgentConfig
 from mindroom.config.models import ModelConfig

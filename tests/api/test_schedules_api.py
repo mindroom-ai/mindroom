@@ -874,7 +874,9 @@ def test_edit_or_cancel_whose_task_cannot_be_read_is_a_server_error(
     """An edit or cancellation whose task read fails answers 500 with the scheduler's reason."""
     client = _matrix_client_storing(_stored())
     read_error = nio.RoomGetStateEventError(message="rate limited", status_code="M_LIMIT_EXCEEDED")
-    client.room_get_state_event = AsyncMock(return_value=read_error)
+    client.room_get_state_event = AsyncMock(
+        side_effect=[nio.RoomGetStateEventError("missing slot", "M_NOT_FOUND"), read_error],
+    )
 
     response = _send_with(test_client, client, method, **kwargs)
 

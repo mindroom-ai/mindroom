@@ -103,13 +103,16 @@ class ModelNotesWriter:
 
 def _prompt(transcript: CallTranscript) -> str:
     """Return the request: how long the call lasted, then each turn after its speaker's name, escaped in its tags."""
-    lines = "\n".join(
-        f"{_folded(transcript.names.get(turn.sender) or turn.sender)}: {_folded(turn.text)}"
-        for turn in transcript.turns
+    attribution = (
+        '"Others" is unidentified remote audio, not the recorder. "Speaker 1" through "Speaker 16" are anonymous '
+        "speaker estimates within this call, not identities or the recorder. Do not infer identities. Keep remote words "
+        "and commitments under their shown label, never the recorder's.\n"
+        if transcript.source_kind == "external"
+        else ""
     )
     return (
         f"Call length: {call_minutes(transcript.duration_seconds)} min.\n\n"
-        f"<transcript>\n{escape(lines, quote=False)}\n</transcript>\n\n"
+        f"{attribution}<transcript>\n{escape(transcript.speaker_lines(), quote=False)}\n</transcript>\n\n"
         "Write the notes for this call."
     )
 

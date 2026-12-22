@@ -21,6 +21,7 @@ if TYPE_CHECKING:
     from pydantic import BaseModel
 
     from mindroom.llm.errors import ProviderError
+    from mindroom.llm.live_vision import LiveVision
     from mindroom.llm.messages import Message
     from mindroom.llm.usage import MessageMetrics, ProviderCall, RunMetrics, TokenCounts
 
@@ -73,6 +74,7 @@ class Capabilities:
     structured_output: StructuredOutput = "json_mode"
     omitted_media: frozenset[MediaKind] = frozenset()
     url_media: frozenset[MediaKind] = frozenset()
+    live_screen: bool = False
     native_tool_search: bool = False
     native_compaction: bool = False
     native_compaction_on_demand: bool = False
@@ -226,6 +228,13 @@ class ProviderCallSink:
 type EntrypointSnapshot = tuple[Path, int]
 
 
+@dataclass(slots=True)
+class AttemptDeadlineError:
+    """An adapter's pending terminal error, read only when the attempt's owner times out."""
+
+    error: ProviderError | None = None
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ModelRequest:
     """One provider request.
@@ -238,6 +247,7 @@ class ModelRequest:
     ``strip_encrypted_replay`` replays the history without provider-encrypted state, which the pipeline sets on the
     resend after a sticky-upstream failure (``Capabilities.sticky_replay_recovery``), with the ``retry_budget``
     the retry stage has left for a request it already sent that way.
+    ``force_fresh_allowance`` bypasses a cached Codex grant on retries without changing the sent body.
     ``optional_tail_id`` marks the last input message as omittable when a fallback route cannot fit it, unless
     ``requires_optional_tail`` says the request was made solely to answer that input.
     The adapter awaits ``on_send`` with the body it hands its SDK just before sending it, without request options such
@@ -266,10 +276,21 @@ class ModelRequest:
     fallback_model: str | None = None
     # The retry stage's internal budget, typed ``object`` to keep ``providers.pipeline`` out of this module.
     retry_budget: object | None = None
+    live_vision: LiveVision | None = field(default=None, compare=False, repr=False)
     on_send: Callable[[Mapping[str, Any]], Awaitable[None]] = field(default=_unobserved, compare=False, repr=False)
     provider_call_sink: ProviderCallSink | None = field(default=None, compare=False, repr=False)
+    deadline_error: AttemptDeadlineError | None = field(default=None, compare=False, repr=False)
+    force_fresh_allowance: bool = field(default=False, compare=False, repr=False)
     entrypoint_snapshot: EntrypointSnapshot | None = None
     refused_routes: set[str] | None = field(default=None, compare=False, repr=False)
+    # Model-loop-local inline file omissions, keyed by dispatch route and fallback alias (None for the primary).
+    rejected_inline_files: dict[tuple[str, str | None], frozenset[str]] | None = field(
+        default=None,
+        compare=False,
+        repr=False,
+    )
+    # Only a targeted inline-file retry needs its unchanged dispatch route stamped on success.
+    stamp_inline_retry_route: bool = field(default=False, compare=False, repr=False)
     prompt_hold: Path | None = None
     prompt_hold_pin: list[dict[str, Any] | None] | None = None
     optional_tail_id: str | None = None
@@ -277,6 +298,13 @@ class ModelRequest:
 
     def __post_init__(self) -> None:
         """Guard against ephemeral input added after history planning by resumes or mid-turn notices."""
+        if self.live_vision is not None and (
+            self.fallback_model is not None
+            or self.overrides.warm_cache_only
+            or self.native_compaction is not None
+            or self.compact_on_demand
+        ):
+            object.__setattr__(self, "live_vision", None)
         if (self.native_compaction is not None or self.compact_on_demand) and self.has_ephemeral_messages:
             object.__setattr__(self, "native_compaction", None)
             object.__setattr__(self, "compact_on_demand", False)
@@ -414,6 +442,7 @@ class TurnCompleted:
     stop_reason: StopReason | None = None
     raw_stop_reason: str | None = None
     omitted_optional_tail: bool = False
+    live_image_received: bool = False
 
     @property
     def context_window_exceeded(self) -> bool:
@@ -678,6 +707,7 @@ def count_turn_usage(metrics: RunMetrics, turn: ModelTurn, default: ModelIdentit
 
 __all__ = [
     "STRUCTURED_OUTPUT_TOOL",
+    "AttemptDeadlineError",
     "CacheCredentialVersion",
     "Capabilities",
     "DeferredTools",

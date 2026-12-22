@@ -45,7 +45,6 @@ __all__ = [
     "subagent_liveness",
     "subagent_recovery_lock",
     "update_subagent_turn",
-    "update_subagent_turn_sync",
 ]
 
 _UNAVAILABLE = "Subagent ID is not available in this conversation."
@@ -303,6 +302,12 @@ async def reserve_subagent_turn(
         with advisory_file_lock(path.with_suffix(".lock")):
             if path.exists():
                 previous = _read(path, owner)
+                if (
+                    child.workflow_fork_policy != previous.workflow_fork_policy
+                    or previous.fork_follow_up_refusal(child.workflow_run_id) is not None
+                ):
+                    msg = "Workflow fork ownership or policy no longer matches its retained session"
+                    raise SubagentSessionError(msg, unavailable=False)
                 expected_worker = (
                     previous.dedicated_worker,
                     previous.worker_resource_profile,
@@ -341,10 +346,10 @@ async def update_subagent_turn(
     paused_tools: PausedChildTools | None = None,
 ) -> None:
     """Publish a turn snapshot before propagating cancellation."""
-    await run_blocking_until_complete(update_subagent_turn_sync, child, runtime_paths, paused_tools)
+    await run_blocking_until_complete(_update_subagent_turn_sync, child, runtime_paths, paused_tools)
 
 
-def update_subagent_turn_sync(
+def _update_subagent_turn_sync(
     child: DelegationChild,
     runtime_paths: RuntimePaths,
     paused_tools: PausedChildTools | None = None,

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -14,6 +14,7 @@ from uuid import uuid4
 from mindroom.agent_loop.build import tool_owners_by_agent
 from mindroom.agent_loop.model_loop import ModelCallBudget
 from mindroom.agents import create_agent
+from mindroom.approval.placement import approval_tool_digest
 from mindroom.approval.receipt_readers import add_approval_receipt_reader, approval_receipt_call_ids
 from mindroom.approval.resume import ResumeDecisions, ResumeRunner, approval_decisions, forward_resume
 from mindroom.approval.tool_approval import tool_may_require_approval
@@ -21,6 +22,7 @@ from mindroom.approval.tool_owners import required_approval_tool_names, validate
 from mindroom.delegation.audit import record_undelivered_child_steering
 from mindroom.delegation.background import DELEGATION_VETOED_KEY, child_snapshot, delegation_job, delegation_outcome
 from mindroom.delegation.cost import SubagentCost, receive_subagent_cost, subagent_cost_metadata
+from mindroom.delegation.fork_policy import FORK_POLICY, executed_fork_policy, validate_fork_policy
 from mindroom.delegation.hooks import after_delegation, before_delegation
 from mindroom.delegation.job_approvals import request_child_approvals
 from mindroom.delegation.lifecycle import (
@@ -64,9 +66,17 @@ from mindroom.delegation.storage import freeze_delegation_storage
 from mindroom.delegation.targets import DelegationTarget, resolve_delegation_target
 from mindroom.delegation.workers import validate_sandbox_target
 from mindroom.failure_text import failure_text
+from mindroom.history.summarizer import summary_config_guard
 from mindroom.knowledge.utils import resolve_agent_knowledge_access_async
 from mindroom.llm.events import RunFinished, ToolCompleted, ToolStarted
-from mindroom.llm.runs import RunRecord, RunRequirement, RunStatus, TeamRunRecord, ToolExecution
+from mindroom.llm.runs import (
+    RunRecord,
+    RunRequirement,
+    RunStatus,
+    TeamRunRecord,
+    ThreadWorkerPlacementChangedError,
+    ToolExecution,
+)
 from mindroom.logging_config import get_logger
 from mindroom.redaction import redact_sensitive_text
 from mindroom.response_turn import (
@@ -110,6 +120,7 @@ from mindroom.workers.placements import placement_for_session
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+    from contextlib import AbstractContextManager
 
     from mindroom.approval.resume import ContinueRun, ResumeEvents
     from mindroom.config.main import Config
@@ -135,6 +146,7 @@ __all__ = [
     "answered_delegation_calls",
     "delegation_call_job",
     "drive_delegation_stream",
+    "refuse_hidden_delegation_call",
     "resume_from_approval",
 ]
 
@@ -199,6 +211,7 @@ def resume_from_approval[R: AnyRunRecord](
     persisted: R,
     approval_calls: Sequence[ApprovalCall],
     continue_parent: ContinueRun[R],
+    runtime_paths: RuntimePaths,
 ) -> _ApprovalResume:
     """Return how the paused run ``persisted`` resumes with a saved approval's decided calls.
 
@@ -207,7 +220,8 @@ def resume_from_approval[R: AnyRunRecord](
     """
     if _has_delegation_state(persisted):
         return _ApprovalResume(_stored_run(persisted), approval_calls)
-    return _ApprovalResume(continue_parent.events(persisted, approval_decisions(approval_calls)), None)
+    decisions = approval_decisions(approval_calls, persisted.requirements, runtime_paths)
+    return _ApprovalResume(continue_parent.events(persisted, decisions), None)
 
 
 async def _stored_run(record: AnyRunRecord) -> AsyncIterator[RunEvent]:
@@ -276,6 +290,22 @@ async def _persist_delegation_state(
     await run_session_storage_operation(lambda: store, persist, session_id=session.session_id)
 
 
+async def _adopt_owned_retained_attempt(
+    child: DelegationChild,
+    runtime_paths: RuntimePaths,
+    owner: ToolExecutionIdentity,
+) -> bool:
+    """Verify the exact retained handle before acting on a child from parent metadata."""
+    try:
+        retained = await load_retained_subagent_turn(child, runtime_paths, owner=owner)
+    except SubagentSessionError:
+        return False
+    if retained is None:
+        return False
+    child.adopt_retained_attempt(retained)
+    return True
+
+
 async def _run_child(
     child: DelegationChild,
     *,
@@ -304,7 +334,17 @@ async def _run_child(
         resume=not fresh,
         steering=steering,
     ) as observation:
-        with approval_receipt_call_ids(partial(child_call_id, child.delegation_id)):
+        guard: AbstractContextManager[None] = nullcontext()
+        # Both new work and approved resumes cross this boundary; receipt-only recovery does not.
+        if child.workflow_fork_policy is not None:
+            check_config = partial(validate_fork_policy, child)
+            check_config(config)
+            live = live_delegation_config(config)
+            if live is not config:
+                check_config(live)
+            # Compaction can select a new config snapshot between provider requests in the same turn.
+            guard = summary_config_guard(child.session_id, check_config)
+        with guard, approval_receipt_call_ids(partial(child_call_id, child.delegation_id)):
             response = await _execute_child(
                 child,
                 observation=observation,
@@ -394,6 +434,8 @@ async def _execute_child(  # noqa: C901, PLR0911 - fresh and retained turns shar
         ):
             msg = "Sandboxed subagent placement does not match its retained child before approval resume"
             raise RuntimeError(msg)
+    child_context = child_tool_runtime_context(context, child, config=config)
+    persisted.check_thread_worker_key(child_context.worker_target().thread_worker_key)
     approved_calls = own_approved_calls(persisted, approval_calls)
     required_tool_names = await required_approval_tool_names(
         child.child_agent_name,
@@ -468,7 +510,12 @@ async def _execute_child(  # noqa: C901, PLR0911 - fresh and retained turns shar
         delegation_executor=DelegationExecutor(run_child=run_child, build_job=delegation_call_job),
     )
     toolkit_owners = tool_owners_by_agent(build)
-    validate_approval_tool_owners(toolkit_owners, approved_calls, pending_approval_requirements(persisted))
+    validate_approval_tool_owners(
+        toolkit_owners,
+        approved_calls,
+        pending_approval_requirements(persisted),
+        runtime_paths,
+    )
     earlier_calls = observation.earlier_calls
     persisted.prior_provider_calls = (
         earlier_calls if earlier_calls is not None else await prior_approval_provider_calls(persisted, store)
@@ -489,7 +536,7 @@ async def _execute_child(  # noqa: C901, PLR0911 - fresh and retained turns shar
     refused = await _stop_before_approved_tools(observation, persisted, config, runtime_paths, live_only=True)
     if refused is not None:
         return _ChildOutcome(refused, {})
-    with tool_runtime_context(child_tool_runtime_context(context, child, config=config)):
+    with tool_runtime_context(child_context):
         response = await _continue_child(
             runner,
             run_child,
@@ -510,7 +557,7 @@ async def _execute_child(  # noqa: C901, PLR0911 - fresh and retained turns shar
             budget = ModelCallBudget(build.spec.max_model_calls_per_turn, started=model_calls)
             if budget.stop_if_exhausted(entity=child.child_agent_name):
                 return _ChildOutcome(response, toolkit_owners)
-            note_child_run_id(
+            await note_child_run_id(
                 child,
                 uuid4().hex,
                 runtime_paths,
@@ -648,8 +695,28 @@ async def _continue_child(
     approval_calls: Sequence[ApprovalCall],
 ) -> RunRecord:
     """Apply child decisions and drive any further nested delegations under the config ``runner`` resumes with."""
+    if child.workflow_run_id is not None and child.workflow_fork_policy is None:
+        metadata = persisted.metadata or {}
+        if (saved := metadata.get(FORK_POLICY)) is not None and saved != executed_fork_policy(child, runner.config):
+            # Invalidate the paused row before a tool receipt can outlive a crash during this resume.
+            changes = {FORK_POLICY: None}
+            store, session = runner.storage.store, runner.storage.session
+            assert store is not None
+            if not await run_session_storage_operation(
+                lambda: store,
+                lambda opened: opened.patch_run_metadata(
+                    session.session_id,
+                    persisted.run_id,
+                    changes,
+                    session=session,
+                ),
+                session_id=session.session_id,
+            ):
+                msg = "Cannot verify the paused workflow child before approval resume."
+                raise RuntimeError(msg)
+            persisted.metadata = metadata | changes
     resume = _ObservedChildResume(runner)
-    events, driver_calls = resume_from_approval(persisted, approval_calls, resume)
+    events, driver_calls = resume_from_approval(persisted, approval_calls, resume, runner.runtime_paths)
     return await _drive_delegations(
         await forward_resume(events, None, paused=persisted),
         continue_parent=resume,
@@ -1227,15 +1294,8 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
             await after_delegation(state.hooks[pause_id], config=config, runtime_paths=runtime_paths, result=reason)
         return result
 
-    if retained is not None:
-        # Parent metadata is not authoritative for the identity or models of the paused attempt.
-        try:
-            stored = await load_retained_subagent_turn(retained, runtime_paths, owner=caller_identity)
-        except SubagentSessionError:
-            stored = None
-        if stored is None:
-            return await refuse("Subagent ID is not available in this conversation.", interrupt_retained=False)
-        retained.adopt_retained_attempt(stored)
+    if retained is not None and not await _adopt_owned_retained_attempt(retained, runtime_paths, caller_identity):
+        return await refuse("Subagent ID is not available in this conversation.", interrupt_retained=False)
 
     if (
         retained is None
@@ -1339,7 +1399,7 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
         return None
     if state.gates.get(requirement_key) is False:
         return resolve_result("Delegation denied by requester; child was not executed.", failed=True)
-    if card is not None and not card.binds_arguments(approval_args):
+    if card is not None and card.arguments_digest != approval_tool_digest(tool_name, approval_args, runtime_paths):
         # The approved gate card shows the projected call; the child starts from this separate requirement.
         msg = "Saved delegation approval no longer matches its pending arguments; retry the request"
         raise RuntimeError(msg)
@@ -1453,6 +1513,9 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
                     )
                     await persist(state)
                     return None
+            except ThreadWorkerPlacementChangedError:
+                # The response owner settles this refusal without dispatching the paused call.
+                raise
             except asyncio.CancelledError:
                 await interrupt_stopped_child(child, config=config, runtime_paths=runtime_paths)
                 await after_delegation(
@@ -1510,6 +1573,7 @@ def _prepare_delegation_state(
     agent_name: str,
     config: Config,
     approval_calls: Sequence[ApprovalCall] | None,
+    runtime_paths: RuntimePaths,
 ) -> tuple[DelegationState, DelegationState, ResumeDecisions]:
     """Consume exact approval decisions and return the parent's state, its pre-decision snapshot, and its own decisions.
 
@@ -1530,7 +1594,7 @@ def _prepare_delegation_state(
             ordinary = [item for item in response.requirements if item.needs_confirmation]
             ordinary_ids = {item.tool_execution.tool_call_id for item in ordinary}
             if {call.tool_call_id for call in approval_calls} == ordinary_ids:
-                own = approval_decisions(approval_calls)
+                own = approval_decisions(approval_calls, ordinary, runtime_paths)
             else:
                 state.gates.update({call.tool_call_id: call.approved for call in approval_calls})
     state.clear_pending()
@@ -1559,6 +1623,7 @@ async def advance_hidden_delegation_call(
         agent_name=agent_name,
         config=config,
         approval_calls=approval_calls,
+        runtime_paths=runtime_paths,
     )
     if approval_calls is None:
         # The CLI caller chooses call IDs; a new call never inherits a gate decided under the same bare ID.
@@ -1582,6 +1647,37 @@ async def advance_hidden_delegation_call(
     )
     await persist(state)
     return result
+
+
+async def refuse_hidden_delegation_call(
+    pause_id: str,
+    *,
+    response: RunRecord,
+    store: ConversationStore | None,
+    session: ConversationSession,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    execution_identity: ToolExecutionIdentity,
+    reason: str,
+    on_event: ResumeEvents,
+) -> bool:
+    """Settle the exact hidden child whose approval cannot redispatch, leaving other waits intact."""
+    state = DelegationState.from_metadata(response.metadata)
+    pending = (pause_id, state.pending_child_id)
+    child = next(
+        (child for child in state.children if (child.parent_requirement_id, child.delegation_id) == pending),
+        None,
+    )
+    if child is None:
+        return False
+    if await _adopt_owned_retained_attempt(child, runtime_paths, execution_identity):
+        await interrupt_child(child, config=config, runtime_paths=runtime_paths, reason=reason)
+    _settle_pending_child_tools(state.pending_tools, on_event, reason=reason)
+    if hook := state.hooks.get(pause_id):
+        await after_delegation(hook, config=config, runtime_paths=runtime_paths, result=reason)
+    state.clear_pending()
+    await _persist_delegation_state(store, session, response, state)
+    return True
 
 
 async def _drive_delegations[R: AnyRunRecord](
@@ -1616,6 +1712,7 @@ async def _drive_delegations[R: AnyRunRecord](
         agent_name=agent_name,
         config=config,
         approval_calls=approval_calls,
+        runtime_paths=runtime_paths,
     )
     while response.status is RunStatus.paused:
         external = _external_requirements(response)

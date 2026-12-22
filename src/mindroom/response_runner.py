@@ -37,7 +37,7 @@ from mindroom.delegation.background import carried_job_cost
 from mindroom.dispatch_source import is_automation_source_kind
 from mindroom.entity_resolution import entity_identity_registry, persisted_bot_user_ids
 from mindroom.error_handling import log_reply_error, model_error_labels
-from mindroom.event_journal.models import EventKind
+from mindroom.event_journal.models import WORKFLOW_CONTROL_FOLLOW_UP_ID_PREFIX, EventKind
 from mindroom.final_delivery import (
     AwaitingApproval,
     Cancelled,
@@ -70,6 +70,7 @@ from mindroom.matrix_content_keys import (
     RESOLVED_IN_TURN_KEY,
     STREAM_STATUS_KEY,
     STREAM_STATUS_PENDING,
+    collapsed_reply_content,
 )
 from mindroom.message_target import MessageTarget
 from mindroom.mid_turn_judgment import create_mid_turn_gate
@@ -79,7 +80,7 @@ from mindroom.participation import ParticipationGate
 from mindroom.participation_judgment import create_participation_decider, live_participation_settings
 from mindroom.post_response_effects import ResponseOutcome
 from mindroom.providers import registry as provider_registry
-from mindroom.reply_presentation import AGENT_PLACEHOLDER, TEAM_PLACEHOLDER, Presentation, Segment
+from mindroom.reply_presentation import AGENT_PLACEHOLDER, TEAM_PLACEHOLDER, Presentation
 from mindroom.reply_scope import (
     ClaimRefused,
     ReplyWriteRefusedError,
@@ -225,9 +226,13 @@ def _paused_with_committed_presentation(
     error: ResponsePausedForApproval,
     *,
     show_tool_calls: bool,
+    silent: bool = False,
 ) -> PausedAttempt:
-    """Attach only the response state acknowledged before the stream suspended."""
+    """Attach the canonical state of the last acknowledged update and the body that was shown."""
     if error.presentation is None:
+        return error.paused
+    if silent and not show_tool_calls and error.paused.response_presentation_state and not error.paused.response_text:
+        # The settled team pause is empty; an older stream acknowledgement must not fill it again.
         return error.paused
     if show_tool_calls:
         tool_trace = error.presentation.tool_trace
@@ -244,10 +249,10 @@ def _paused_with_committed_presentation(
     )
 
 
-def _stopped_work() -> Segment | None:
-    """Return what the stopped attempt at the current span's reply showed, which this attempt continues below."""
+def _has_stopped_work() -> bool:
+    """Whether this attempt continues below visible stopped work."""
     handle = current_span()
-    return None if handle is None else handle.stopped_work()
+    return handle is not None and bool(handle.stopped_work())
 
 
 def _thread_resolved_in_turn(tool_context: ToolRuntimeContext) -> bool:
@@ -667,6 +672,8 @@ class ResponseRunner:
             on_deferred=lambda: self.deps.logger.info("response_deferred_during_replacement", **log_context),
             on_refused=lambda: self.deps.logger.warning("response_refused_after_runtime_replacement", **log_context),
         ):
+            if request.follow_up_key is not None and not self.deps.runtime.accepting_work:
+                raise ResponseAdmissionRefusedError
             identity = ActiveResponseIdentity(
                 responder=(
                     f"team/{self.deps.agent_name}"
@@ -704,7 +711,7 @@ class ResponseRunner:
                                 else None
                             ),
                             locked_operation=lambda: self._run_locked_ending_span(request, locked_operation),
-                            signal_queued_message=signal_queued_message and not request.quiet,
+                            signal_queued_message=signal_queued_message and not request.allows_no_report,
                             notices=request.notices,
                             mid_turn_mode=request.mid_turn_mode,
                             # The journal sorts discovery aliases; only the prompt sources retain route order.
@@ -731,9 +738,8 @@ class ResponseRunner:
         """Show Working only while a visible human reply waits on a busy conversation lock."""
         if (
             self.active_runs is None
-            or request.quiet
             or request.participation is not None
-            or request.contact is not None
+            or request.allows_no_report
             or request.response_envelope.origin.active_human_requester_id is None
         ):
             return None
@@ -971,7 +977,9 @@ class ResponseRunner:
         )
 
     def runtime_source_parked(self, event: JournalEvent) -> bool:
-        """Keep new folds and reruns pending while this runtime is not accepting work."""
+        """Keep new runtime work pending while this generation is not accepting it."""
+        if event.kind is EventKind.JOB_FOLLOW_UP:
+            return not self.deps.runtime.accepting_work
         return (
             event.kind in {EventKind.COMPACTION, EventKind.TURN_RERUN}
             and self.deps.runtime.phase is not RunPhase.ACCEPTING
@@ -987,14 +995,23 @@ class ResponseRunner:
     async def _run_job_follow_up(self, event: JournalEvent) -> None:
         """Run the turn a follow-up asks for, then settle a follow-up no reply took."""
         key = follow_up_key(event, self.deps.agent_name)
+        # The journal offered the preparing Matrix replay first. Let it take its FIFO place without holding
+        # replacement admission. The normal locked due check still decides who reports the jobs.
+        await self.lifecycle_coordinator.wait_for_replay_preparation(key.room_id, key.thread_id, self.deps.runtime)
+        workflow_control = None
+        if event.event_id.startswith(WORKFLOW_CONTROL_FOLLOW_UP_ID_PREFIX):
+            workflow_control = event.source.get("workflow_control")
+            if not isinstance(workflow_control, str):
+                await self.deps.settle_ignored_sources((event.event_id,))
+                return
         runtime = get_background_runtime(self.deps.runtime_paths)
         blocker = event.source.get("subagent_update") is True
-        if runtime is not None:
+        if workflow_control is None and runtime is not None:
             active = follow_up_jobs(await runtime.active_blocker_jobs(key))
             ended = follow_up_jobs(await runtime.ended_jobs(key))
             # The child can finish before the queued turn runs; then the normal collect prompt applies.
             blocker = bool(active) and (blocker or not ended)
-        request = self._job_follow_up_request(key, event.event_id, blocker=blocker)
+        request = self._job_follow_up_request(key, event.event_id, blocker=blocker, workflow_control=workflow_control)
         fate = await self._generate_job_follow_up(request)
         if isinstance(fate, Unclaimed):
             await self.deps.settle_ignored_sources((event.event_id,))
@@ -1101,12 +1118,24 @@ class ResponseRunner:
         """
         key = request.follow_up_key
         assert key is not None
+        replies = self.deps.replies.store.replies
+        if request.workflow_control_follow_up:
+            # A user reply can collect ended jobs, but cannot report this independently journaled decision.
+            config = self.deps.runtime.config
+            if key.recipient not in config.agents or not room_turn_offers(
+                config,
+                key.recipient,
+                "workflow",
+                include_code_mode_only=False,
+            ):
+                return False
+            reply = await replies.for_sources((request.response_envelope.source_event_id,))
+            return reply is None or not reply.terminal
         waiting = not key.silent and self.lifecycle_coordinator.has_waiting_messages_from(
             request.response_envelope.target,
             key.requester_id,
         )
         runtime = get_background_runtime(self.deps.runtime_paths)
-        replies = self.deps.replies.store.replies
         if not waiting and runtime is not None:
             jobs = follow_up_jobs(await runtime.ended_jobs(key))
             if await unheld_jobs(jobs, replies):
@@ -1118,12 +1147,15 @@ class ResponseRunner:
         return reply is not None and not reply.terminal
 
     async def _tighten_follow_up_request(self, request: ResponseRequest) -> ResponseRequest:
-        """Persist the jobs' current denials before the locked turn can read or acknowledge them."""
+        """Persist the follow-up's restrictions before the locked turn can claim its reply."""
         key = request.follow_up_key
         assert key is not None
         envelope = request.response_envelope
         restrictions = envelope.origin.restrictions
-        if (runtime := get_background_runtime(self.deps.runtime_paths)) is not None:
+        if request.workflow_control_follow_up:
+            # A fixed decision needs no tools and must not pause for approval.
+            restrictions = TurnRestrictions.combine((restrictions, TurnRestrictions(no_tools=True)))
+        elif (runtime := get_background_runtime(self.deps.runtime_paths)) is not None:
             # Even jobs that cannot wake a follow-up may still be collected or send an update to it.
             updates = await runtime.active_parent_update_jobs(key)
             ended = await runtime.ended_jobs(key)
@@ -1143,12 +1175,19 @@ class ResponseRunner:
         follow_up_id: str,
         *,
         blocker: bool = False,
+        workflow_control: str | None = None,
     ) -> ResponseRequest:
         """Build the turn that reports a conversation's ended jobs in a new reply; its start note lists the jobs."""
         prompt_name = "BACKGROUND_JOBS_SILENT_FOLLOW_UP_PROMPT" if key.silent else "BACKGROUND_JOBS_FOLLOW_UP_PROMPT"
         if blocker:
             prompt_name = "SUBAGENT_UPDATE_FOLLOW_UP_PROMPT"
-        prompt = self.deps.runtime.config.get_prompt(prompt_name)
+        prompt = (
+            self.deps.runtime.config.get_prompt(prompt_name)
+            if workflow_control is None
+            else "[RUNTIME UPDATE, NOT A USER MESSAGE] " + workflow_control + " "
+            "Briefly report this decision in the conversation without treating it as a final workflow report. "
+            "Do not repeat the control or wait for the workflow. Leave other job results for their own follow-up."
+        )
         requester_entity_name = entity_identity_registry(
             self.deps.runtime.config,
             self.deps.runtime_paths,
@@ -1187,10 +1226,11 @@ class ResponseRunner:
         compactions: ReplyCompactions,
     ) -> ReplyCompactionLifecycle:
         """Record idle compactions on replies, and report foreground compaction only on turns that publish progress."""
-        if request.collect_reply or request.participation is not None:
+        if request.contact is not None or request.participation is not None:
             return ReplyCompactionLifecycle(compactions, None)
         event_id, shows_placeholder = existing_event(request)
-        reply_to_event_id = event_id if shows_placeholder else request.reply_to_event_id
+        # An automation can redact its placeholder when it has no report.
+        reply_to_event_id = event_id if shows_placeholder and not request.unattended else request.reply_to_event_id
         return ReplyCompactionLifecycle(
             compactions,
             MatrixCompactionLifecycle(
@@ -1208,8 +1248,7 @@ class ResponseRunner:
     ) -> bool:
         """Return whether this scope should compact before creating a reply placeholder.
 
-        Every turn pays for this before its placeholder is sent, so it reads
-        one session row, without its runs, on a thread.
+        Keep the pre-placeholder check cheap: read one session row without its runs, on a thread.
         """
         try:
             return await asyncio.to_thread(
@@ -1342,8 +1381,8 @@ class ResponseRunner:
                 ),
             ),
             system_enrichment_items=tuple(request.system_enrichment_items),
-            # A quiet turn may end without an answer: an empty run is neither retried nor answered with a notice.
-            allow_no_report_response=request.quiet,
+            # A no-report turn may end empty without retrying or posting an answer.
+            allow_no_report_response=request.allows_no_report,
             scheduled_history_budget=request.scheduled_history_budget,
             redacted_history_events=partial(self.deps.redacted_history_events, target),
             prompt=prompt,
@@ -1571,7 +1610,7 @@ class ResponseRunner:
         self.deps.logger.info(
             "interrupted_attempt_resumed",
             response_event_id=existing_event_id(request),
-            attempt_shown=stopped_work is not None,
+            attempt_shown=bool(stopped_work),
             recorded_tool_calls=len(recorded),
         )
         return replace(request, model_prompt=model_prompt)
@@ -1632,17 +1671,25 @@ class ResponseRunner:
         execution_identity: ToolExecutionIdentity,
         placeholder_message: str | None,
     ) -> str | None:
-        """Send a claimed reply's placeholder as its create, unless it shows something or compacts first; return it."""
+        """Create the eager placeholder; automations keep it so they can be stopped during compaction."""
         target = request.response_envelope.target
         if (
             placeholder_message is None
             or existing_event_id(request) is not None
-            or await self._has_queued_forced_compaction(target.session_id, history_scope, execution_identity)
+            or (
+                not request.unattended
+                and await self._has_queued_forced_compaction(target.session_id, history_scope, execution_identity)
+            )
         ):
             return None
         handle = current_span()
         assert handle is not None, "a placeholder is its reply's create"
-        extra_content: dict[str, Any] = {STREAM_STATUS_KEY: STREAM_STATUS_PENDING}
+        extra_content: dict[str, Any] = {
+            STREAM_STATUS_KEY: STREAM_STATUS_PENDING,
+            **collapsed_reply_content(request.response_envelope.origin.silent),
+        }
+        if request.unattended and "msgtype" not in extra_content:
+            extra_content["msgtype"] = "m.notice"
         if handle.reply_model is not None:
             extra_content.update(streaming_ai_run_content(handle.reply_model))
         try:
@@ -1876,7 +1923,7 @@ class ResponseRunner:
         request: ResponseRequest,
     ) -> AsyncIterator[Callable[[ParticipationGate | None], None]]:
         """Bind one turn-level active-run lease that activates idempotently once visible progress starts."""
-        if self.active_runs is None or request.quiet:
+        if self.active_runs is None or request.contact is not None:
             yield _noop_activate_run
             return
         async with (
@@ -1990,8 +2037,8 @@ class ResponseRunner:
     ) -> _LockedTurn | SourceFate:
         """Admit and prepare one turn: what its generation and settlement read, or what became of its sources.
 
-        Once its placeholder is in the room, a preparation failure is the reply's dispatch failure, which its records
-        show and settle; before that, the failure releases the reply for a retry.
+        With a placeholder or a direct visible automation, a terminal preparation failure is a dispatch failure the
+        reply records show and settle; otherwise a failure can release the reply for a retry.
         """
         target = request.response_envelope.target
         execution_identity = self.deps.tool_runtime.build_execution_identity(target=target, user_id=request.user_id)
@@ -2094,16 +2141,13 @@ class ResponseRunner:
             else None,
         )
         activate_run(participation)
+        may_show_placeholder = request.contact is None and request.participation is None
         new_placeholder_event_id = await self._send_placeholder(
             request,
             history_scope=history_scope,
             execution_identity=execution_identity,
             placeholder_message=(
-                None
-                if request.collect_reply or request.participation is not None
-                else AGENT_PLACEHOLDER
-                if team is None
-                else TEAM_PLACEHOLDER
+                None if not may_show_placeholder else AGENT_PLACEHOLDER if team is None else TEAM_PLACEHOLDER
             ),
         )
         self.locked.start_stop_button(request, new_placeholder_event_id or existing_event_id(request))
@@ -2156,8 +2200,7 @@ class ResponseRunner:
                     error,
                     retry_selection_history=request.selection_thread_id is not None,
                     show_on_reply=new_placeholder_event_id is not None
-                    # A visible automation holds speculative output, not preparation failures.
-                    or (request.silent_schedule is not None and not request.quiet and request.participation is None)
+                    or (request.unattended and may_show_placeholder)
                     or (
                         handle is not None
                         and request.interactive_span_id == handle.span_id
@@ -2281,12 +2324,7 @@ class ResponseRunner:
             active_model_name=team_models.team_model_name,
             budget_fallback_from=team_models.budget_fallback_from,
             show_tool_calls=show_tool_calls,
-            tool_context=replace(
-                tool_context,
-                tool_calls_shown=show_tool_calls and not request.quiet,
-                _memory_exposures=[],
-                _matrix_reply_available=not request.quiet,
-            ),
+            tool_context=self._reply_tool_context(tool_context, request, show_tool_calls=show_tool_calls),
         )
         self._set_span_reply_model(runtime.active_model_name)
         run_id = str(uuid4())
@@ -2385,13 +2423,33 @@ class ResponseRunner:
             team_mode=mode.value,
         )
 
+    def _reply_tool_context(
+        self,
+        tool_context: ToolRuntimeContext,
+        request: ResponseRequest,
+        *,
+        show_tool_calls: bool,
+    ) -> ToolRuntimeContext:
+        return replace(
+            tool_context,
+            tool_calls_shown=show_tool_calls
+            and self.deps.delivery_gateway.allows_live_answer(
+                request.response_envelope.origin,
+                contact_turn=request.contact is not None,
+            ),
+            _memory_exposures=[],
+            _matrix_reply_available=not request.allows_no_report,
+        )
+
     async def _generate_and_settle(self, turn: _LockedTurn) -> None:
         """Generate a prepared turn's reply, streamed or delivered whole, and settle its lifecycle once."""
         request = turn.request
-        # Collected turns cannot show speculative text. Other resumed replies stream below their stopped attempts.
-        if turn.collect_only or request.collect_reply:
+        if turn.collect_only or not self.deps.delivery_gateway.allows_live_answer(
+            request.response_envelope.origin,
+            contact_turn=request.contact is not None,
+        ):
             use_streaming = False
-        elif _stopped_work() is not None:
+        elif not request.unattended and _has_stopped_work():
             use_streaming = True
         else:
             streaming_decision = await self._run_cancellable_preparation(
@@ -2400,13 +2458,24 @@ class ResponseRunner:
                 coroutine=should_use_streaming(
                     self.locked.client(),
                     request.room_id,
-                    requester_user_id=request.user_id,
+                    requester_user_id=request.progress_requester_id,
                     enable_streaming=self.deps.runtime.config.defaults.enable_streaming,
                 ),
             )
             if isinstance(streaming_decision, Owned):
                 return
             use_streaming = streaming_decision
+        if (
+            use_streaming
+            and request.unattended
+            and (handle := current_span()) is not None
+            and handle.reply.placeholder_only
+            and handle.reply.event_id is None
+        ):
+            # The outbox owns the frozen create. Collect unless recovery bound it during preparation.
+            if (reply := await handle.runtime.store.replies.load(handle.reply_id)) is not None:
+                handle.note_reply(reply)
+            use_streaming = handle.reply.event_id is not None
         if request.pipeline_timing is not None:
             request.pipeline_timing.note(
                 response_kind="agent" if turn.response_kind == "ai" else "team",
@@ -2478,7 +2547,11 @@ class ResponseRunner:
                 build_post_response_outcome=build_post_response_outcome,
                 post_response_deps=dispatched.post_response_deps,
                 approval_suspension_handler=lambda pause: self.approvals.suspend_for_approval(
-                    _paused_with_committed_presentation(pause, show_tool_calls=dispatched.runtime.show_tool_calls),
+                    _paused_with_committed_presentation(
+                        pause,
+                        show_tool_calls=dispatched.runtime.show_tool_calls,
+                        silent=request.response_envelope.origin.silent,
+                    ),
                     request=request,
                     target=dispatched.runtime.tool_context.target,
                     execution_identity=dispatched.execution_identity,
@@ -2515,7 +2588,7 @@ class ResponseRunner:
         ) as runtime:
             yield replace(turn, runtime=runtime)
 
-    async def _deliver_turn(
+    async def _deliver_turn(  # noqa: C901
         self,
         turn: _LockedTurn,
         *,
@@ -2545,6 +2618,12 @@ class ResponseRunner:
                 recorder.telemetry.model_name = model_name
             handle.set_reply_model(model_payload(self.deps.runtime.config, model_name))
 
+        def response_event_for_snapshot() -> str | None:
+            # An interrupted attempt may be stored before we know that its provisional reply will be retired.
+            if request.unattended and handle.can_retire_progress() and not current_span_stopped():
+                return None
+            return current_reply_event_id()
+
         completed: list[CompletedAttempt] = []
         sinks = TurnSinks(
             on_completed=completed.append,
@@ -2552,7 +2631,7 @@ class ResponseRunner:
             run_metadata_collector=run_metadata_content,
             on_model_resolved=note_resolved_model,
             active_model=lambda: handle.reply_model,
-            response_event_id=current_reply_event_id,
+            response_event_id=response_event_for_snapshot,
             stopped_by_user=current_span_stopped,
             live_ai_run=handle.ai_run_progress,
             prior_provider_calls=await prior_provider_calls(
@@ -2714,7 +2793,7 @@ class ResponseRunner:
                         stream_completion=completion,
                         identity=response_identity,
                         extra_content=final_extra_content(),
-                        empty_reply_text=model_call_limit_notice(recorder, quiet=request.quiet),
+                        empty_reply_text=model_call_limit_notice(recorder, quiet=request.allows_no_report),
                         run_succeeded=recorder.outcome == "completed",
                         existing_event_id=shown_event_id,
                         allow_new_terminal_message=None if participation is None else lambda: participation.approved,
@@ -2810,7 +2889,7 @@ class ResponseRunner:
                     tuple(tool_trace) if request.response_envelope.origin.silent and not runtime.show_tool_calls else ()
                 ),
                 extra_content=final_extra_content(),
-                empty_reply_text=model_call_limit_notice(recorder, quiet=request.quiet),
+                empty_reply_text=model_call_limit_notice(recorder, quiet=request.allows_no_report),
                 run_succeeded=recorder.outcome == "completed",
             ),
             progress,
@@ -2861,15 +2940,7 @@ class ResponseRunner:
             model_prompt=resolved_model_prompt,
             active_model_name=active_model_name,
             show_tool_calls=show_tool_calls,
-            # A quiet turn shows none of its calls, and a contact turn's or a silent schedule's answer may never be shown,
-            # so its tool hooks read its calls as hidden.
-            tool_context=replace(
-                tool_context,
-                tool_calls_shown=show_tool_calls and not request.quiet,
-                _memory_exposures=[],
-                # Contacts and silent schedules can send through tools without a final reply.
-                _matrix_reply_available=request.contact is None and not request.quiet,
-            ),
+            tool_context=self._reply_tool_context(tool_context, request, show_tool_calls=show_tool_calls),
             participation=participation,
             budget_fallback_from=turn_model.budget_fallback_from,
         )
@@ -2935,7 +3006,7 @@ class ResponseRunner:
             or thread_id is None
             # A regenerated or resumed answer follows one the agent model just gave.
             or request.edit_regeneration
-            or _stopped_work() is not None
+            or _has_stopped_work()
             # The judge cannot see media, and the cheap model may not read it.
             or request.has_media
         ):

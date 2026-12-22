@@ -14,14 +14,13 @@ from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from mindroom import reply_lifecycle as rl
-from mindroom.ai_policy import entity_ai_policy_scope, is_mem0_extraction_allowed
+from mindroom.ai_policy import entity_ai_policy_scope
 from mindroom.ai_run_metadata import model_payload
 from mindroom.ai_runtime import bind_mid_turn_conversation_context, reply_ended_for_follow_up
 from mindroom.automations.steps import is_automation_hook_source
 from mindroom.background_tasks import create_background_task
 from mindroom.cancellation import classify_cancel_source, current_task_is_process_shutdown
 from mindroom.config.judgment_resolution import mid_turn
-from mindroom.config.resolution import memory_backend, team_memory_backend
 from mindroom.contacts.turns import contact_room
 from mindroom.conversation_resolver import read_fresh_thread_history
 from mindroom.conversation_state_writer import session_started_on_creation
@@ -46,7 +45,13 @@ from mindroom.judgment.conversation import conversation_context_before_sources
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.matrix.thread_forks import has_deferred_cross_room_fork
 from mindroom.memory.contracts import MemoryBackendUnavailableError, MemoryPolicyError
-from mindroom.memory.functions import MemorySource, memory_capabilities, store_conversation_memory
+from mindroom.memory.functions import (
+    MemorySource,
+    allows_completed_conversation_write,
+    completed_conversation_destination,
+    memory_capabilities,
+    store_conversation_memory,
+)
 from mindroom.providers.login_notices import (
     connections_model_accounts_url,
     disconnected_notice_sent,
@@ -279,20 +284,12 @@ class LockedTurns:
         agent_name: str | list[str],
         team_name: str | None,
     ) -> str | None:
-        if isinstance(agent_name, str):
-            selector = memory_backend(config, agent_name)
-        else:
-            # A paused turn keeps its original members, not the roster validated on reload.
-            try:
-                config.assert_team_agents_supported(agent_name, team_name=team_name)
-                selector = team_memory_backend(config, agent_name, team_name=team_name)
-            except ValueError:
-                self.deps.logger.warning("Skipping memory write for incompatible team roster", team_name=team_name)
-                return None
-        # Solo file memory uses auto-flush; teams write to their shared memory here.
-        if selector == "none" or (selector == "file" and isinstance(agent_name, str)):
+        # A paused turn keeps its original members, not the roster validated on reload.
+        try:
+            return completed_conversation_destination(config, agent_name, team_name=team_name)
+        except ValueError:
+            self.deps.logger.warning("Skipping memory write for incompatible team roster", team_name=team_name)
             return None
-        return selector
 
     def _report_memory_failure(self, selector: str) -> None:
         self.deps.logger.warning("memory_persistence_failed", selector=selector, operation="store_conversation")
@@ -371,7 +368,7 @@ class LockedTurns:
             # Pin the turn's destination, not permission to send data to it.
             live = self.deps.runtime.config
             with entity_ai_policy_scope(live, agent_name):
-                if selector == "mem0" and not is_mem0_extraction_allowed(config, live):
+                if not allows_completed_conversation_write(selector, config, live):
                     return
                 try:
                     await store_conversation_memory(
@@ -574,8 +571,8 @@ class LockedTurns:
                 target=target,
                 response_function=response_function,
                 existing_event_id=existing_event_id(request),
-                user_id=request.user_id,
-                show_stop_button=not request.quiet,
+                user_id=request.progress_requester_id,
+                show_stop_button=request.contact is None,
             )
         except ResponsePausedForApproval as error:
             if approval_suspension_handler is None:
@@ -709,7 +706,7 @@ class LockedTurns:
         if (
             notice is None
             or not outcome.delivered_substantive_content
-            or request.quiet
+            or request.allows_no_report
             or request.participation is not None
             or not origin.may_answer_interactive_prompt
             or origin.effective_automation_origin is not None
@@ -881,7 +878,7 @@ class LockedTurns:
             or handle.stop_button_in_flight
             or handle.reply.stop_button_event_id is not None
             or not handle.reply.running
-            or request.quiet
+            or request.contact is not None
             or not self.deps.runtime.config.defaults.show_stop_button
         ):
             return
@@ -894,7 +891,7 @@ class LockedTurns:
                     client=client,
                     logger=self.deps.logger,
                     show_stop_button=True,
-                    user_id=request.user_id,
+                    user_id=request.progress_requester_id,
                     message_id=message_id,
                     add_stop_button=partial(self.deps.delivery_gateway.add_reply_stop_button, handle),
                 )

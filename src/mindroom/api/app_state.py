@@ -42,6 +42,7 @@ if TYPE_CHECKING:
     from mindroom.script_runs.broker import ScriptToolBroker
     from mindroom.tailnet_ssh.links import GatewayStatus
     from mindroom.thread_export.workspace_sync import WorkspaceThreadExportRunner
+    from mindroom.usage.codex_connections import CodexUsageReader
     from mindroom.worker_computer.sessions import ComputerSessionStore
     from mindroom.workers.backend import WorkerBackend
     from mindroom.workflow_runs.engine import WorkflowEngine
@@ -133,6 +134,7 @@ class _MindroomAppState:
     # The tailnet SSH gateway's last report, held while its listener serves; None while tailnet SSH is off.
     tailnet_ssh_status: GatewayStatus | None = None
     client_sessions: ClientSessionStore | None = None
+    connections_sessions: ClientSessionStore | None = None
     # Bound while `mindroom run` serves this app; plugin routes read live room membership through it, each joined
     # user with their display name in the room, and read a room's state, whether it is a direct message, and where a
     # member's view of its history begins, None once that member is not joined.
@@ -144,6 +146,7 @@ class _MindroomAppState:
     # The runtime's live bots, among which plugin routes pick a room's steward and poster.
     room_bots: Mapping[str, AgentBot] | None = None
     usage_export_runner: UsageExportRunner | None = None
+    codex_usage: CodexUsageReader | None = None
     dictation_http_client: httpx.AsyncClient | None = None
     dictation_limiter: DictationLimiter | None = None
     composer_limiter: ComposerLimiter | None = None

@@ -147,9 +147,11 @@ INTERACTIVE_QUESTION_PROMPT = """For user choices, emit one Markdown block in yo
 ```interactive
 {"question": "How to proceed?", "options": [
   {"emoji": "🚀", "label": "Fast and automated", "value": "fast"},
-  {"emoji": "🐢", "label": "Careful and manual", "value": "slow"}
+  {"emoji": "🐢", "label": "Careful and manual", "value": "slow", "recommended": true}
 ]}
-```"""
+```
+Only when you recommend a choice, add the literal JSON field `"recommended": true` to that one option.
+Otherwise omit it. Do not append recommendation text to the option label."""
 
 SKILLS_TOOL_USAGE_PROMPT = (
     "Load skills via `skill(name=...)` if available (skill names are not callable tools); "
@@ -652,7 +654,9 @@ Max 3 nested subagent levels (follow-ups do not add depth)."""
 # What a subagent is sent when the runtime continues the turn a restart cut short, after that turn's own messages.
 SUBAGENT_RESTART_CONTINUATION_PROMPT = (
     "[RUNTIME NOTE, NOT A USER MESSAGE] A restart interrupted your previous turn. Continue the task from where it "
-    "stopped. Do not repeat tool calls with side effects that already finished."
+    "stopped. Do not repeat tool calls with side effects that already finished. For any tool call that was still "
+    "running or whose result is missing or interrupted, check whether it already took effect before repeating it, "
+    "and do not report it as succeeded unless verified."
 )
 DELEGATE_BACKGROUND_JOB_INSTRUCTIONS = (
     "Background subagent jobs: child tool approval pauses only the child's job (waiting neither restarts it nor "

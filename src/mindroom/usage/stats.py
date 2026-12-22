@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Literal
 from mindroom.budgets.pricing import model_prices
 from mindroom.llm.usage import TokenCounts
 from mindroom.requester_identity import resolve_human_requester_alias
-from mindroom.usage.evidence import UNKNOWN_MODEL, BillableEvidence, stored_token_counts
+from mindroom.usage.evidence import UNKNOWN_MODEL, BillableEvidence, ModelKey, stored_token_counts
 from mindroom.usage.settlement import revalue_piece
 from mindroom.usage.stats_storage import (
     UsageRunNode,
@@ -35,10 +35,10 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
-    from mindroom.usage.evidence import ModelKey
     from mindroom.usage.storage import UsageKind
 
 __all__ = [
+    "DailyUsageScan",
     "UsageBreakdownRow",
     "UsageCoverage",
     "UsageCumulativeModelBreakdownRow",
@@ -58,6 +58,7 @@ __all__ = [
 
 type _Scope = Literal["self", "admin"]
 type _ModelUsageEntry = tuple[UsageRunNode, BillableEvidence]
+type DailyUsageScan = tuple[tuple[UsageDailyBreakdownRow, ...], dict[str, tuple[UsageDailyBreakdownRow, ...]]]
 
 _COVERAGE_NOTE = (
     "Shared self totals use requester-attributed retained agent runs. "
@@ -813,21 +814,20 @@ def collect_admin_usage(
 
 def collect_admin_daily_usage_with_entities(
     *,
-    config: Config,
-    runtime_paths: RuntimePaths,
+    prices: Mapping[ModelKey, PricedModel],
+    sources: Iterable[UsageStorageSource | UsageStorageDiagnostic],
     since: float | None = None,
-) -> tuple[tuple[UsageDailyBreakdownRow, ...], dict[str, tuple[UsageDailyBreakdownRow, ...]]]:
-    """Collect admin daily usage overall and per entity in one scan.
+) -> DailyUsageScan:
+    """Collect daily usage overall and per entity in one scan of the discovered admin sources.
 
     The overall daily rows equal ``collect_admin_usage(include_daily=True, since=since).daily_breakdown``,
     and per-entity daily rows partition the same admitted runs by admin entity ID.
     Overall rows also carry internal evidence of ambiguous Codex ownership for account attribution.
     """
-    prices = model_prices(config)
     daily_usage = _DailyUsageAccumulator(prices)
     entity_days: dict[str, _DailyUsageAccumulator] = {}
     personal_codex_keys: defaultdict[str, set[ModelKey]] = defaultdict(set)
-    for row, entries in _dated_admin_rows(config, runtime_paths, since, set(), set()):
+    for row, entries in _dated_admin_rows(sources, since, set(), set()):
         entity_id = _admin_entity_id(row)
         assert entity_id is not None
         entity_daily = entity_days.setdefault(entity_id, _DailyUsageAccumulator(prices))
@@ -869,8 +869,7 @@ def collect_requester_daily_usage(
     requester_days: dict[str | None, _DailyUsageAccumulator] = {}
     prices = model_prices(config) if prices is None else prices
     for row, entries in _dated_admin_rows(
-        config,
-        runtime_paths,
+        discover_admin_usage_sources(config=config, runtime_paths=runtime_paths),
         since,
         scanned_sources,
         unavailable_sources,
@@ -891,17 +890,16 @@ def collect_requester_daily_usage(
 
 
 def _dated_admin_rows(
-    config: Config,
-    runtime_paths: RuntimePaths,
+    sources: Iterable[UsageStorageSource | UsageStorageDiagnostic],
     since: float | None,
     scanned: set[str],
     unavailable: set[str],
     *,
     canonical_requester: Callable[[str], str] | None = None,
 ) -> Iterator[tuple[UsageSessionRow, list[_ModelUsageEntry]]]:
-    """Share discovery, admission, and dated evidence across retained spend scans."""
+    """Share admission and dated evidence across retained spend scans."""
     seen_runs: set[tuple[str, str, str]] = set()
-    for source in discover_admin_usage_sources(config=config, runtime_paths=runtime_paths):
+    for source in sources:
         if isinstance(source, UsageStorageDiagnostic):
             unavailable.add(source.path_label)
             continue

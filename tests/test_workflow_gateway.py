@@ -27,6 +27,7 @@ from mindroom.constants import RuntimePaths
 from mindroom.custom_tools.workflow import _serialize_full_node_detail
 from mindroom.postgres_utils import PostgresPoolSettings
 from mindroom.script_runs.broker import ScriptRuntimeUnavailableError
+from mindroom.script_runs.launch_contract import WORKFLOW_INITIAL_CONTINUATION
 from mindroom.script_runs.models import ScriptRunState
 from mindroom.workflow_runs import nodes as nodes_module
 from mindroom.workflow_runs import store as store_module
@@ -315,6 +316,111 @@ async def test_poll_returns_when_the_node_changes_and_after_wait_otherwise(
     assert (unchanged.json()["state"], waited >= 0.2) == ("waiting", True)
     assert (changed.json()["state"], changed.json()["result"]) == ("completed", "appended")
     assert loop.time() - started < SETTLE_TIMEOUT_SECONDS
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["log", "status"])
+async def test_current_progress_can_finish_during_shutdown(
+    tmp_path: Path,
+    workflow_database: ResolvedStoreDatabase,
+    route: str,
+) -> None:
+    """An authenticated progress request can drain without offering a queued edit or opening new work."""
+    reading, release = asyncio.Event(), asyncio.Event()
+
+    async def body() -> AsyncIterator[bytes]:
+        # The authenticated route has started reading its body but has not called write_progress yet.
+        reading.set()
+        await release.wait()
+        yield b'{"text": "last progress"}'
+
+    with workflow_stack(tmp_path, database=workflow_database, extra_tools=("workflow",)) as stack:
+        run = await stack.start('def main(args):\n    return "original"\n')
+        try:
+            proposal = json.loads(
+                await stack.call(
+                    "workflow_write",
+                    action="amend",
+                    run_id=run.run_id,
+                    source='def main(args):\n    return "edited"\n',
+                    reason="review",
+                ),
+            )
+            assert proposal["status"] == "queued"
+            before = stack.store.log(run.run_id)
+            async with stack.http() as client:
+                client.headers["X-Workflow-Continuation"] = WORKFLOW_INITIAL_CONTINUATION
+                async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS), asyncio.TaskGroup() as requests:
+                    progress = requests.create_task(client.post(route, content=body()))
+                    await reading.wait()
+                    stack.engine.begin_shutdown()
+                    release.set()
+
+                assert progress.result().status_code == 200
+                stale = await client.post(route, json={"text": "stale"}, headers={"X-Workflow-Continuation": "stale"})
+                assert (stale.status_code, stale.json()) == (409, {"detail": "superseded"})
+                assert (await client.post("nodes", json=_NODE)).status_code == 503
+                assert stack.store.nodes(run.run_id) == []
+                assert stack.store.log(run.run_id) == ([*before, "last progress"] if route == "log" else before)
+                assert stack.store.get_run(run.run_id).status_text == ("last progress" if route == "status" else None)
+                [queued] = stack.store.amendments(run.run_id)
+                assert (queued.id, queued.status) == (proposal["id"], "queued")
+                assert (await client.post("finish", json={"result": "original"})).status_code == 200
+
+            await stack.end_attempt(ScriptRunState.EXITED)
+            done = stack.store.get_run(run.run_id)
+            [decision] = stack.store.amendments(run.run_id)
+            assert (done.state, done.result, done.revision) == (WorkflowRunState.COMPLETED, "original", None)
+            assert (decision.id, decision.status) == (proposal["id"], "overtaken")
+        finally:
+            await stack.engine.close()
+
+
+@pytest.mark.asyncio
+async def test_shutdown_wakes_pending_receipts_but_keeps_terminal_reads(
+    stack: WorkflowStack,
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A shutdown wake is a retryable 503, not a cancellation of the durable workflow."""
+    terminal = (await client.post("nodes", json=_NODE)).json()["id"]
+    await stack.until(lambda: stack.status(stack.run_id)[1][0].state is WorkflowNodeState.COMPLETED)
+    stack.resolver.hold_approvals = asyncio.Event()
+    pending = (await client.post("nodes", json={**_NODE, "key": "@1"})).json()["id"]
+    await stack.until(lambda: stack.status(stack.run_id)[1][-1].state is WorkflowNodeState.WAITING)
+    monkeypatch.setattr(nodes_module, "RECHECK_SECONDS", 20)
+
+    async with asyncio.TaskGroup() as requests:
+        poll = requests.create_task(client.get(f"nodes/{pending}", params={"wait": 20}))
+        await stack.until(lambda: (stack.run_id, pending) in stack.engine._node_events)
+        stack.engine.begin_shutdown()
+        response = await asyncio.wait_for(poll, timeout=3)
+    assert response.status_code == 503
+    assert "process is shutting down" in response.json()["detail"]
+    assert (await client.get(f"nodes/{terminal}", params={"wait": 20})).json()["state"] == "completed"
+    saved = stack.store.node_by_id(stack.run_id, pending)
+    assert saved is not None
+    assert saved.state is WorkflowNodeState.WAITING
+
+
+@pytest.mark.asyncio
+async def test_shutdown_allows_nonblocking_receipt_without_waking_sleep(
+    stack: WorkflowStack,
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A draining listener can read a live timer but cannot wait on it or settle it."""
+    submitted = await client.post("nodes", json={"key": "@0", "kind": "sleep", "args": {"seconds": 3600}})
+    submitted.raise_for_status()
+    assert submitted.json()["state"] == "waiting"
+    path = f"nodes/{submitted.json()['id']}"
+    stack.engine.begin_shutdown()
+    monkeypatch.setattr(nodes_module, "sleep_remaining", lambda _node: 0)
+
+    immediate = await client.get(path, params={"wait": 0})
+    assert immediate.status_code == 200
+    assert immediate.json() == submitted.json()
+    assert (await client.get(path, params={"wait": 20})).status_code == 503
 
 
 @pytest.mark.asyncio

@@ -40,9 +40,11 @@ from mindroom.matrix.client_room_admin import (
 from mindroom.matrix.client_session import single_attempt_transport
 from mindroom.matrix.message_builder import build_message_content
 from mindroom.matrix.personal_room_store import (
+    PERSONAL_ROOM_OWNERSHIP_EVENT,
     PersonalRoomRecord,
     personal_room_create_lock,
     personal_room_digest,
+    personal_room_ownership,
     personal_room_record_path,
     read_personal_room,
     write_personal_room,
@@ -79,7 +81,6 @@ __all__ = [
 
 logger = get_logger(__name__)
 
-_OWNERSHIP_EVENT = "org.mindroom.personal_room"
 _GUEST_REMOVAL_REASON = "Personal rooms are private to their owner"
 _GUEST_REMOVAL_NOTICE = (
     "This room is private to {owner}, so I removed {guests}. To work with other people, use a shared room."
@@ -497,9 +498,6 @@ class PersonalRoomService:
         except TimeoutError:
             return False
 
-    def _ownership(self, user_id: str) -> dict[str, str]:
-        return {"user_id": user_id, "agent_user_id": self._client().user_id}
-
     async def _resolve_or_create(self, record: PersonalRoomRecord, source_room_id: str) -> str:
         client = self._client()
         response = await client.room_resolve_alias(record.alias)
@@ -516,7 +514,11 @@ class PersonalRoomService:
             alias=record.alias[1:].split(":", 1)[0],
             topic=settings.topic.format(**values),
             initial_state=[
-                {"type": _OWNERSHIP_EVENT, "state_key": "", "content": self._ownership(record.user_id)},
+                {
+                    "type": PERSONAL_ROOM_OWNERSHIP_EVENT,
+                    "state_key": "",
+                    "content": personal_room_ownership(record.user_id, client.user_id),
+                },
                 {"type": "m.room.join_rules", "state_key": "", "content": {"join_rule": "invite"}},
                 {"type": "m.room.history_visibility", "state_key": "", "content": {"history_visibility": "invited"}},
             ],
@@ -549,7 +551,7 @@ class PersonalRoomService:
             record.room_id,
             (
                 "m.room.create",
-                _OWNERSHIP_EVENT,
+                PERSONAL_ROOM_OWNERSHIP_EVENT,
                 "m.room.member",
                 "m.room.power_levels",
                 "m.room.join_rules",
@@ -569,7 +571,7 @@ class PersonalRoomService:
             raise (PersonalRoomValidationError if public else RuntimeError)(msg)
         state = {(event["type"], event.get("state_key", "")): event for event in response.events}
         creator = state.get(("m.room.create", ""), {}).get("sender")
-        marker = state.get((_OWNERSHIP_EVENT, ""), {})
+        marker = state.get((PERSONAL_ROOM_OWNERSHIP_EVENT, ""), {})
         roster = {
             key: event.get("content", {}).get("membership", "")
             for (kind, key), event in state.items()
@@ -607,7 +609,7 @@ class PersonalRoomService:
         if (
             creator != expected_creator
             or marker.get("sender") != self._client().user_id
-            or marker.get("content") != self._ownership(record.user_id)
+            or marker.get("content") != personal_room_ownership(record.user_id, agent_id)
             or roster.get(self._client().user_id) != "join"
             or agent_power < max(100, power.get("state_default", 50), power.get("invite", 0))
             or state.get(("m.room.join_rules", ""), {}).get("content", {}).get("join_rule") != "invite"

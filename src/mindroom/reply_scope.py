@@ -49,6 +49,7 @@ from mindroom.reply_presentation import (
     encode_presentation,
     format_error_note,
     note_segment,
+    pending_span_ids,
     render_body,
     with_answer,
 )
@@ -66,13 +67,13 @@ from mindroom.tool_system.tool_function import ToolOutcome, ToolValue
 from mindroom.turn_restrictions import UNRESTRICTED
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping
+    from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 
     from mindroom.cancellation import CancelSource
     from mindroom.constants import ToolTracePreviewLimits
     from mindroom.event_journal.approval_continuations import ApprovalContinuation
     from mindroom.event_journal.matrix_delivery import ReplyRowEnqueuer
-    from mindroom.event_journal.replies import PostCommitEffect
+    from mindroom.event_journal.replies import PostCommitEffect, ReplyStore
     from mindroom.event_journal.store import PrincipalStore
     from mindroom.final_delivery import TurnEnding
     from mindroom.message_target import ResponseLifecycleKey
@@ -95,6 +96,7 @@ __all__ = [
     "owed_note_write",
     "pause_decision",
     "pause_write",
+    "recorded_pending_tool_calls",
     "release_decision",
     "replaced_for_config_change",
     "suppress_decision",
@@ -129,6 +131,7 @@ class SpanHandle:
 
     silent_schedule: dict[str, str] | None = None
     goal_effect: Callable[[TurnEnding], rl.SettleGoal | None] | None = None
+    replayed_approval: bool = False
 
     def __post_init__(self) -> None:
         """Know from the start whether the claimed reply already shows an event."""
@@ -195,9 +198,26 @@ class SpanHandle:
             # A durable write recorded the last progress edit's confirmation.
             self.unconfirmed_progress = None
 
-    def stopped_work(self) -> Segment | None:
-        """Return the visible stopped work a replay continues below."""
-        return self.base.segments[0] if self.span.kind is rl.SpanKind.REPLAY and self.base.segments else None
+    def can_retire_progress(self, reply: rl.Reply | None = None) -> bool:
+        """Whether this span can retire the recorded display without removing an answer or approval."""
+        reply = self.reply if reply is None else reply
+        if (
+            self.replayed_approval
+            or reply.approval_id is not None
+            or self.span.kind not in {rl.SpanKind.TURN, rl.SpanKind.REPLAY}
+        ):
+            return False
+        canonical = decode_presentation(reply.presentation)
+        shown = decode_presentation(reply.possibly_shown) if reply.possibly_shown is not None else canonical
+        if canonical.trailing_note is not None or shown.trailing_note is not None:
+            return False
+        return all(segment.kind == "progress" or segment.note is rl.NoteKind.RESTART for segment in shown.segments)
+
+    def stopped_work(self) -> tuple[Segment, ...]:
+        """Return the retained answers a replay continues below, not its restart notes."""
+        if self.span.kind is not rl.SpanKind.REPLAY:
+            return ()
+        return tuple(segment for segment in self.base.segments if segment.kind != "note")
 
     def presentation(
         self,
@@ -265,6 +285,38 @@ def _entry_json(entry: ToolTraceEntry) -> str:
         entry = replace(entry, tool_call_id=call.context.call_id)
     (encoded,) = serialize_tool_trace((entry,), include_internal=True)
     return json.dumps(encoded)
+
+
+async def recorded_pending_tool_calls(
+    store: ReplyStore,
+    reply_id: str,
+    shown: Presentation,
+    *,
+    spans: Sequence[rl.Span] | None = None,
+) -> dict[str, tuple[ToolTraceEntry, ...]]:
+    """Read pending cards' outcomes across the spans that share each shown segment."""
+    span_ids = pending_span_ids(shown)
+    if not span_ids:
+        return {}
+    reply_spans = tuple(spans) if spans is not None else await store.spans(reply_id)
+    # An approval resume takes over the preceding span's segment, but a replay or edit starts a new one.
+    groups: dict[str, list[str]] = {}
+    group: list[str] = []
+    for span in reply_spans:
+        if span.kind is not rl.SpanKind.APPROVAL_RESUME:
+            group = []
+        group.append(span.span_id)
+        groups[span.span_id] = group
+    pending_groups = {span_id: tuple(groups[span_id]) if span_id in groups else (span_id,) for span_id in span_ids}
+    query_span_ids = tuple(dict.fromkeys(member for group_ids in pending_groups.values() for member in group_ids))
+    recorded = {
+        span_id: deserialize_tool_trace([json.loads(entry) for entry in entries])
+        for span_id, entries in (await store.tool_calls_by_span(query_span_ids)).items()
+    }
+    return {
+        span_id: tuple(entry for member in group_ids for entry in recorded.get(member, ()))
+        for span_id, group_ids in pending_groups.items()
+    }
 
 
 @dataclass(frozen=True)
@@ -676,7 +728,12 @@ class ReplyRuntime:
         spans = await self.store.replies.spans(claimed.reply_id) if claimed.kind is rl.SpanKind.REPLAY else ()
         stopped = [span.bot_generation for span in spans if span.span_id != claimed.span_id]
         config_change = bool(stopped) and replaced_for_config_change(stopped[-1])
-        return _handle_for(self, transition.reply, claimed, empty, config_change=config_change)
+        handle = await _handle_for(self, transition.reply, claimed, empty, spans=spans, config_change=config_change)
+        # Approval history outlives the continuation that held this reply, including in-place resumes.
+        handle.replayed_approval = any(
+            span.outcome is rl.SpanOutcome.PAUSED or span.approval_id is not None for span in spans
+        )
+        return handle
 
     async def _new_request(
         self,
@@ -818,12 +875,13 @@ def _new_id() -> str:
     return uuid4().hex
 
 
-def _handle_for(
+async def _handle_for(
     runtime: ReplyRuntime,
     reply: rl.Reply,
     span: rl.Span,
     empty: Presentation,
     *,
+    spans: Sequence[rl.Span],
     config_change: bool = False,
 ) -> SpanHandle:
     """Build the handle a claimed span runs with, from the records alone."""
@@ -837,7 +895,8 @@ def _handle_for(
         base = continued_by(canonical, span.span_id).with_turn_restrictions(empty.turn_restrictions)
         return SpanHandle(runtime=runtime, span=span, reply=reply, base=base)
     # A replay continues below what the stopped attempt may have shown: its work, then the restart note.
-    restarted = after_restart(shown, config_change=config_change)
+    recorded = await recorded_pending_tool_calls(runtime.store.replies, reply.reply_id, shown, spans=spans)
+    restarted = after_restart(shown, config_change=config_change, recorded_by_span=recorded)
     base = replace(empty, segments=restarted.segments, ai_run=restarted.ai_run)
     return SpanHandle(runtime=runtime, span=span, reply=reply, base=base)
 
@@ -941,10 +1000,22 @@ def terminal_source_decision(*, source_deleted: bool) -> Decide:
     return lambda reply, span: rl.sources_settled_without_reply(reply, span, now_ns=time.time_ns())
 
 
-def suppress_decision(handle: SpanHandle, *, reason: Literal["suppressed", "hook_failed"] = "suppressed") -> Decide:
+def suppress_decision(
+    handle: SpanHandle,
+    *,
+    reason: Literal["suppressed", "hook_failed"] = "suppressed",
+    retire_progress: bool = False,
+) -> Decide:
     """Return the rule that ends a span whose answer must not be shown."""
     confirms = handle.unconfirmed_progress
-    return lambda reply, span: rl.suppress(reply, span, reason=reason, confirms=confirms, now_ns=time.time_ns())
+    return lambda reply, span: rl.suppress(
+        reply,
+        span,
+        reason=reason,
+        confirms=confirms,
+        now_ns=time.time_ns(),
+        retire_progress=retire_progress and handle.can_retire_progress(reply),
+    )
 
 
 def pause_write(

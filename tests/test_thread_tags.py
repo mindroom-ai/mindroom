@@ -44,6 +44,7 @@ from mindroom.thread_tags import (
     set_thread_tags_if_empty,
     snooze_until,
 )
+from mindroom.turn_restrictions import draft_reopen_tombstone
 from tests.trigger_store_helpers import refuse_resolved_tag_write
 
 if TYPE_CHECKING:
@@ -1317,6 +1318,35 @@ async def test_get_thread_tags_parses_valid_state() -> None:
     assert set(state.tags) == {"resolved", "blocked"}
     assert state.tags["resolved"].note == "done"
     assert state.tags["blocked"].data == {"blocked_by": ["$other:localhost"]}
+
+
+@pytest.mark.asyncio
+async def test_get_thread_tags_hydrates_only_the_selected_decoded_root() -> None:
+    """Single-root reads preserve aliases and removals without validating unrelated payloads."""
+    client = AsyncMock()
+    other = _thread_tag_state_event("$other", "review")
+    alias = r' [" \u0024root ", "review"] '
+    draft = _thread_tag_state_event("$root", "resolved", content=draft_reopen_tombstone())
+    client.room_get_state.return_value = _thread_tags_room_state_response(
+        other,
+        {**_thread_tag_state_event("$root", "review"), "state_key": alias, "origin_server_ts": 42},
+        {**_thread_tag_state_event("$root", "blocked", content={}), "state_key": '[" $root ", "blocked"]'},
+        {**draft, "state_key": '["$root", "resolved"]'},
+        _thread_tag_state_event("$root", "blocked"),
+        _thread_tag_state_event("$root", "resolved"),
+    )
+
+    with patch.object(ThreadTagRecord, "model_validate", wraps=ThreadTagRecord.model_validate) as hydrate:
+        selected = await get_thread_tags(client, "!room:localhost", " $root ")
+    assert selected is not None
+    assert list(selected.tags) == ["review"]
+    assert selected.event_timestamps["review"] == 42
+    assert all(call.args[0] is not other["content"] for call in hydrate.call_args_list)
+
+    room_wide = await list_tagged_threads(client, "!room:localhost")
+    assert list(room_wide.tag_state) == ["$other", "$root"]
+    assert room_wide.tag_state["$root"] == selected
+    assert list(room_wide.tag_state["$other"].tags) == ["review"]
 
 
 @pytest.mark.asyncio

@@ -79,7 +79,7 @@ _ISOLATION_ENV = {
 # The SDK reads these in the parent during connect, with no options override.
 _SDK_PARENT_ENV = {"CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK", "CLAUDE_CODE_STREAM_CLOSE_TIMEOUT"}
 # How Claude Code names the plans of a Claude subscription; an account without one is "Claude API".
-_PLAN = re.compile(r"Claude (Pro|Team|Enterprise|Max( \d+x)?)")
+_PLAN = re.compile(r"Claude (Pro|Team|Enterprise|(?:Max|Ultra)( \d+x)?)")
 _SIGN_IN_HINT = "Run `claude auth login` as the user that runs MindRoom."
 NOT_SIGNED_IN = f"Claude Code is not signed in. {_SIGN_IN_HINT}"
 _NOT_FOUND = (

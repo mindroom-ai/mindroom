@@ -9,38 +9,48 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { breakAfterUnderscores } from "./breakAfterUnderscores";
-import { serviceHosts } from "./egressRowText";
+import { canEdit, type ServiceEditing, serviceHosts } from "./egressRowText";
 import { BROKERED_PLACEHOLDER } from "./egressServiceForm";
 import { STACKED, STACKED_CELL, STACKED_LABEL } from "./stackedTable";
 import type { EgressCredentialService } from "./types";
 
+// The named container follows the workspace pane rather than the viewport.
+const SERVICE_STACK = "@max-3xl/agent-keys:block";
+const LABELED_CELL = `px-4 py-3 ${STACKED_CELL} ${STACKED_LABEL} max-sm:py-1 ${SERVICE_STACK} @max-3xl/agent-keys:py-1 @max-3xl/agent-keys:before:mb-0.5 @max-3xl/agent-keys:before:block @max-3xl/agent-keys:before:text-xs @max-3xl/agent-keys:before:font-medium @max-3xl/agent-keys:before:text-muted-foreground @max-3xl/agent-keys:before:content-[attr(data-label)]`;
+
 /** The cells of one service row, in the table's column order. */
 export const SERVICE_CELL = {
-  name: `px-5 py-3 text-left font-normal ${STACKED_CELL} max-sm:px-4 max-sm:py-1`,
-  hosts: `px-4 py-3 ${STACKED_CELL} ${STACKED_LABEL} max-sm:py-1`,
-  status: `px-4 py-3 ${STACKED_CELL} ${STACKED_LABEL} max-sm:py-1`,
-  actions: `px-5 py-3 text-right ${STACKED_CELL} max-sm:px-4 max-sm:py-2 max-sm:text-left`,
+  name: `px-5 py-3 text-left font-normal ${STACKED_CELL} max-sm:px-4 max-sm:py-1 ${SERVICE_STACK} @max-3xl/agent-keys:px-4 @max-3xl/agent-keys:py-1 @max-3xl/agent-keys:text-start`,
+  hosts: LABELED_CELL,
+  status: LABELED_CELL,
+  actions: `px-5 py-3 text-right ${STACKED_CELL} max-sm:px-4 max-sm:py-2 max-sm:text-left ${SERVICE_STACK} @max-3xl/agent-keys:px-4 @max-3xl/agent-keys:py-2 @max-3xl/agent-keys:text-start @max-3xl/agent-keys:[&>div.flex]:flex-wrap @max-3xl/agent-keys:[&>div.flex]:justify-start`,
 } as const;
 
-export const SERVICE_ROW = `border-t border-border/60 ${STACKED.row} max-sm:py-2`;
+export const SERVICE_ROW = `border-t border-border/60 ${STACKED.row} max-sm:py-2 ${SERVICE_STACK} @max-3xl/agent-keys:py-2`;
 
 /** A table of an agent's services; its children are the row groups, such as `EgressServiceRows`. */
 export function EgressServiceTable({
   label,
   children,
+  dashboard = false,
 }: {
   label: string;
   children: ReactNode;
+  dashboard?: boolean;
 }) {
   return (
-    <div className="@container overflow-x-auto">
+    <div
+      className={
+        !dashboard ? "@container/agent-keys" : "@container overflow-x-auto"
+      }
+    >
       <table
         aria-label={label}
         // Fixed widths, so a long description or button cannot starve the status column.
-        className={`w-full text-sm sm:min-w-[720px] sm:table-fixed ${STACKED.table}`}
+        className={`w-full text-sm sm:table-fixed ${STACKED.table} ${!dashboard ? `${SERVICE_STACK} @max-3xl/agent-keys:[&>tbody]:block @max-3xl/agent-keys:[&>tbody>tr>td:empty]:hidden` : "sm:min-w-[720px]"}`}
       >
         <thead
-          className={`text-left text-xs text-muted-foreground ${STACKED.head}`}
+          className={`text-left text-xs text-muted-foreground ${STACKED.head} @max-3xl/agent-keys:sr-only`}
         >
           <tr>
             <th scope="col" className="px-5 py-3 font-medium">
@@ -55,7 +65,7 @@ export function EgressServiceTable({
             {/* Narrower in a narrow table, such as the dashboard's panel, so Service keeps room. */}
             <th
               scope="col"
-              className="w-48 px-5 py-3 text-right font-medium @3xl:w-56"
+              className={`px-5 py-3 text-right font-medium ${!dashboard ? "w-64" : "w-48 @3xl:w-56"}`}
             >
               Actions
             </th>
@@ -70,11 +80,11 @@ export function EgressServiceTable({
 /** The heading row that opens a group of service rows. */
 export function ServiceGroupHeading({ label }: { label: string }) {
   return (
-    <tr className={STACKED.row}>
+    <tr className={`${STACKED.row} ${SERVICE_STACK}`}>
       <th
         colSpan={4}
         scope="rowgroup"
-        className={`px-5 pb-2 pt-5 text-left font-normal ${STACKED_CELL} max-sm:px-4`}
+        className={`px-5 pb-2 pt-5 text-left font-normal ${STACKED_CELL} max-sm:px-4 ${SERVICE_STACK} @max-3xl/agent-keys:px-4 @max-3xl/agent-keys:text-start`}
       >
         <h3 className="text-xs font-semibold text-muted-foreground">{label}</h3>
       </th>
@@ -234,6 +244,24 @@ export interface RowAction {
   disabled?: boolean;
   /** Removes something; these come last, apart from the rest. */
   destructive?: boolean;
+}
+
+/** Disable belongs to the service's own row, not the administrator's row a limit also appears on. */
+export function disableServiceAction(
+  service: EgressCredentialService,
+  editing: ServiceEditing,
+  editingKey = false,
+): RowAction[] {
+  const { onDisable } = editing;
+  if (!onDisable || !canEdit(editing, service)) return [];
+  return [
+    {
+      label: "Disable service",
+      ariaLabel: `Disable service for ${service.display_name}`,
+      disabled: editing.disabled || editing.limitDisabled || editingKey,
+      onSelect: () => onDisable(service),
+    },
+  ];
 }
 
 /** A row's actions besides its main one, behind a ⋯ button; nothing without any. */

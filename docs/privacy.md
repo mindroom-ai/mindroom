@@ -66,10 +66,10 @@ MindRoom is built on Matrix.
 Mobile clients use MindRoom's open-source push gateway at `https://push.mindroom.chat/_matrix/push/v1/notify` unless push is disabled or configured to use a self-hosted gateway.
 
 - **Data in transit**: The gateway is a stateless relay with no database; it forwards delivery payloads and device push tokens to Apple Push Notification service (APNs) or Google Firebase Cloud Messaging (FCM), which process notifications under Apple's and Google's respective privacy policies.
-  To render notifications with the default `full` format, the gateway can receive unencrypted event content and details such as room and event IDs, unread counts, and sender or room information; it does not receive plaintext for encrypted messages.
+  To render notifications in `full` format, the gateway can receive unencrypted event content and details such as room and event IDs, unread counts, and sender or room information; it does not receive plaintext for encrypted messages.
   The `event_id_only` format omits message content, sender display names, and room names.
-  Moving a homeserver behind Cloudflare Access does not by itself update existing push registrations.
-  If the client has a saved Access policy that allows push, it requests `event_id_only` when registering or updating a registration.
+  Moving a homeserver behind Cloudflare Access does not update existing push registrations, so `full` registrations can still send content.
+  See [Cloudflare Access & Tunnel](deployment/cloudflare-access.md) for migration precautions.
 - **Logging and retention**: Starting with the 2026-12-01 logging cutover, HTTP access and per-push delivery logging are disabled, and push payloads are not stored.
   Unexpected service or upstream dispatch errors may still be logged at `ERROR` level, with best-effort scrubbing of recognized tokens, Matrix identifiers, and IP addresses.
   Pre-cutover logs age out under existing log and backup retention schedules, but manually retained backups persist until removed.
@@ -89,13 +89,15 @@ MindRoom is open source.
 
 The iOS app may request access to:
 
-- **Microphone**: to record voice messages
-- **Camera**: to capture photos/videos for chat attachments
-- **Photo Library**: to select media to send
-- **Photo Library Add Access**: to save media to your device
-- **Local Network**: to connect to a local/self-hosted Matrix homeserver on your network
+- **Microphone**: to record voice messages and speak in calls.
+- **Camera**: to capture photos or videos for chat attachments and share live video in calls on supported clients.
+- **Photo Library**: to select media to send.
+- **Photo Library Add Access**: to save media to your device.
+- **Local Network**: to connect to a local/self-hosted Matrix homeserver on your network.
 
 These permissions are only used to provide the corresponding app features.
+In a supported private agent call, live camera video is sent to OpenAI only after you explicitly confirm in-call sharing.
+See [native viewing in voice calls](voice-calls.md#native-viewing-with-gpt-live-12) for requirements and what happens after you stop sharing.
 
 ## Browser Extension
 

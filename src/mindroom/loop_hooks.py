@@ -28,6 +28,7 @@ from mindroom.agent_loop.model_loop import LoopHooks, SendRequest, StreamSteerHo
 from mindroom.agent_loop.output_limit import OutputLimitPolicy
 from mindroom.agent_loop.tools import PlannedCall, decline_planned_call, failed_answer
 from mindroom.ai_policy import refresh_active_ai_policy_scope, restricted_ai_policy_scope
+from mindroom.approval.placement import freeze_worker_approval_options
 from mindroom.approval.receipt import approval_receipt_hook
 from mindroom.budgets.run_budget import current_run_cost_budget
 from mindroom.config.models import ModelTable, resolve_prompt_cache_keep_warm
@@ -47,6 +48,7 @@ from mindroom.history.native_compaction_hook import native_compaction_after_turn
 from mindroom.history.run_checkpoint import checkpoint_hooks
 from mindroom.history.tool_pruning import PRUNED_TOOL_OUTPUT_VERSION
 from mindroom.history.types import HistoryScope
+from mindroom.history.unread_tool_results import unread_tool_result_hooks
 from mindroom.history.warm_frames import remember_answer_frame, warm_frame_key
 from mindroom.hooks.context import ToolBatchCall, ToolBeforeBatchContext
 from mindroom.hooks.execution import emit_tool_before_batch
@@ -63,12 +65,12 @@ from mindroom.tool_jobs.notices import clear_turn_start_job_notes, job_notice_ho
 from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import current_plugins, live_runtime_config
-from mindroom.tool_system.tool_hooks import resolve_tool_batch_hooks
+from mindroom.tool_system.tool_hooks import resolve_tool_batch_hooks, tool_hook_name
 from mindroom.usage.storage import carry_request_usage
 from mindroom.workflow_runs.peer_delivery import peer_mail_hooks
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Mapping, Sequence
     from pathlib import Path
 
     from mindroom.agent_loop.build import AgentBuild
@@ -79,11 +81,12 @@ if TYPE_CHECKING:
         ContinueAfterTextHook,
         LoopState,
         ModelCallBudget,
+        OptionalInputHook,
         PlanToolBatchHook,
         TurnLoopControl,
         TurnProgressHook,
     )
-    from mindroom.agent_loop.spec import AgentSpec
+    from mindroom.agent_loop.spec import AgentSpec, RunContext
     from mindroom.agent_loop.tools import RefusedCall, ToolBatch
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
@@ -103,6 +106,7 @@ if TYPE_CHECKING:
     from mindroom.teams.members import BuiltTeam
     from mindroom.tool_jobs.execution import JobActor
     from mindroom.tool_system.invocation import ToolMiddleware
+    from mindroom.tool_system.tool_function import ToolFunction
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 
@@ -168,21 +172,6 @@ def agent_loop_hooks(
     """
     jobs = build.tool_jobs
     agent_name = build.spec.id
-    optional_input = None
-    after_turn: tuple[AfterTurnHook, ...] = ()
-    continue_after_text = (child_steering_continue_hook(),)
-    if mail_hooks := peer_mail_hooks(
-        build,
-        config=turn.config,
-        runtime_paths=turn.runtime_paths,
-        model_name=turn.model_name,
-        history_inputs=turn.history_inputs,
-        execution_identity=turn.execution_identity,
-        storage=turn.storage,
-    ):
-        optional_input, acknowledge, continue_for_mail = mail_hooks
-        after_turn = (acknowledge,)
-        continue_after_text = (*continue_after_text, continue_for_mail)
     hooks = _loop_hooks(
         turn,
         model=build.spec.model,
@@ -193,6 +182,7 @@ def agent_loop_hooks(
         show_tool_limit=build.surface.mode != "minimal",
         tool_middleware=agent_tool_middleware(build),
         tool_hook_registry=build.tool_hook_registry,
+        functions=build.spec.functions,
         participation=participation,
         job_definitions=jobs,
         # A delegated child cannot collect jobs; its caller hears when they end. A team member hears of its
@@ -201,14 +191,21 @@ def agent_loop_hooks(
         queued_notices=queued_notices,
         steering=steering,
         before_compaction=(child_steering_before_request_hook(),),
-        continue_after_text=continue_after_text,
+        continue_after_text=(child_steering_continue_hook(),),
+        mail_hooks=peer_mail_hooks(
+            build,
+            config=turn.config,
+            runtime_paths=turn.runtime_paths,
+            model_name=turn.model_name,
+            history_inputs=turn.history_inputs,
+            execution_identity=turn.execution_identity,
+            storage=turn.storage,
+        ),
     )
     # First, so a delegated child's usage shows before a compaction the request may wait for.
     hooks = replace(
         hooks,
         before_request=(child_usage_hook(turn.config), *hooks.before_request),
-        optional_input=optional_input,
-        after_turn=(*after_turn, *hooks.after_turn),
     )
     if (resolve := build.inline_tool_approval) is not None:
         plugin_plan = hooks.plan_tool_batch
@@ -253,6 +250,7 @@ def leader_loop_hooks(built: BuiltTeam, turn: HookTurn) -> LoopHooks:
         deferred_tools=DeferredTools(),
         tool_middleware=built.leader_middleware,
         tool_hook_registry=built.tool_hook_registry,
+        functions=built.spec.leader.functions,
         # Hook filters name the configured team, not the channel-specific routing identity.
         batch_hook_agent_name=built.configured_team_name,
         participation=None,
@@ -299,7 +297,7 @@ def _child_meter_limits(record: AnyRunRecord) -> ChildMeterLimits | None:
     )
 
 
-def _loop_hooks(  # noqa: C901 - hook ordering is significant
+def _loop_hooks(  # noqa: C901, PLR0915 - composes independent optional hooks
     turn: HookTurn,
     *,
     model: ModelProvider,
@@ -314,9 +312,11 @@ def _loop_hooks(  # noqa: C901 - hook ordering is significant
     queued_notices: bool,
     steering: bool,
     tool_hook_registry: HookRegistry | None = None,
+    functions: Mapping[str, ToolFunction] | None = None,
     batch_hook_agent_name: str | None = None,
     before_compaction: tuple[BeforeRequestHook, ...] = (),
     continue_after_text: tuple[ContinueAfterTextHook, ...] = (),
+    mail_hooks: tuple[OptionalInputHook, AfterTurnHook, ContinueAfterTextHook] | None = None,
 ) -> LoopHooks:
     """Return the hooks of one run or resume, in the order the loop applies them before each request.
 
@@ -360,6 +360,13 @@ def _loop_hooks(  # noqa: C901 - hook ordering is significant
     control = turn.loop_control
     if control is not None:
         before_request.append(control.before_compaction)
+    # The peer hook owns the slot even when its inbox is empty; an omitted handoff must not stop a mail continuation.
+    if mail_hooks is None:
+        offer_results, optional_input, settle_optional_input = unread_tool_result_hooks()
+    else:
+        offer_results = None
+        optional_input, settle_optional_input, continue_for_mail = mail_hooks
+        continue_after_text = (*continue_after_text, continue_for_mail)
     before_request.append(
         mid_turn_compaction_hook(
             config=turn.config,
@@ -378,6 +385,7 @@ def _loop_hooks(  # noqa: C901 - hook ordering is significant
             allow_tool_output_pruning=turn.allow_tool_output_pruning,
             pruned_tool_output_version=turn.pruned_tool_output_version,
             on_handoff_folded=clear_turn_start_job_notes,
+            offer_unread_results=offer_results,
             show_tool_limit=show_tool_limit,
             child_limits=_child_meter_limits,
         ),
@@ -399,6 +407,31 @@ def _loop_hooks(  # noqa: C901 - hook ordering is significant
     def retry_empty_output(messages: Sequence[Message]) -> Message | None:
         """Do not retry a cut-off wrap-up while a newer message waits."""
         return None if ai_runtime.told_to_pause(messages) else output_limit.retry_empty_output(messages)
+
+    def settle_loop_end(
+        messages: list[Message],
+        record: AnyRunRecord,
+        run: RunContext,
+        *,
+        paused: bool,
+        interrupted: bool,
+        results_unsent: bool,
+    ) -> None:
+        if paused:
+            freeze_worker_approval_options(
+                record.requirements,
+                turn.runtime_paths,
+                batch_hook_agent_name or scope.scope_id,
+                functions or {},
+            )
+        settle_compaction_at_loop_end(
+            messages,
+            record,
+            run,
+            paused=paused,
+            interrupted=interrupted,
+            results_unsent=results_unsent,
+        )
 
     runtime = get_tool_runtime_context()
     owner = runtime.hooks.registry_state if runtime is not None else None
@@ -435,7 +468,9 @@ def _loop_hooks(  # noqa: C901 - hook ordering is significant
         continue_after_text=text_hooks,
         model_call_budget=turn.model_call_budget,
         turn_control=control,
+        optional_input=optional_input,
         after_turn=(
+            settle_optional_input,
             native_compaction_after_turn_hook(
                 config=turn.config,
                 scope=scope,
@@ -460,7 +495,7 @@ def _loop_hooks(  # noqa: C901 - hook ordering is significant
         ),
         on_usage_updated=turn.on_usage_updated,
         on_login_fallback=turn.on_login_fallback,
-        on_loop_end=settle_compaction_at_loop_end,
+        on_loop_end=settle_loop_end,
     )
 
 
@@ -483,7 +518,7 @@ def _tool_batch_planner(
         calls = tuple(
             ToolBatchCall(
                 tool_call_id=call.execution.tool_call_id,
-                tool_name=call.execution.tool_name,
+                tool_name=tool_hook_name(call.function),
                 index=call.index,
                 arguments=call.execution.tool_args or {},
                 paused=call.execution.is_paused,

@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any
 from mindroom.active_runs import pause_current_active_run
 from mindroom.agent_loop.model_loop import SendRequest
 from mindroom.background_tasks import run_coroutine_until_complete, wait_for_future_until_complete
+from mindroom.config.worker_backend import scratch_workers_enabled
 from mindroom.custom_tools.job import JobTools
 from mindroom.custom_tools.subagent_parent import SubagentParentTools
 from mindroom.custom_tools.workflow_peers import WorkflowPeerTools
@@ -59,6 +60,7 @@ from mindroom.tool_jobs.settings import background_tool_jobs_enabled, toolkit_is
 from mindroom.tool_system.agent_tool_calls import cli_dispatch_active
 from mindroom.tool_system.call_record import record_call
 from mindroom.tool_system.context_scope import get_detached_requester_context, get_tool_runtime_context
+from mindroom.tool_system.declarations import SupportsPrimaryCallPlacement
 from mindroom.tool_system.dedicated_threads import JOB_CALL_EXECUTOR
 from mindroom.tool_system.dynamic_toolkits import search_definition_projection
 from mindroom.tool_system.invocation import JobAdmission, run_tool_call
@@ -73,6 +75,7 @@ from mindroom.tool_system.tool_function import (
     SERVICE_REQUIRES_MANAGED_CALL,
     ToolGate,
     ToolOutcome,
+    ToolReceiptText,
     ToolValue,
     check_turn_restrictions,
     read_service,
@@ -83,6 +86,7 @@ from mindroom.tool_system.toolkits import requires_connect
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterable, Mapping, Sequence
+    from contextlib import AbstractContextManager
 
     from mindroom.agent_loop.build import AgentBuild
     from mindroom.agent_loop.model_loop import BeforeRequestHook, LoopState
@@ -368,7 +372,7 @@ def _default_wait(function: ToolFunction, *, job_kind: str | None = None, servic
 
 
 def bind_inline_call_authority(tools: Mapping[str, JobTool]) -> ToolMiddleware:
-    """Bind a sandboxed call for the pre-body grant check without applying job admission or arguments."""
+    """Bind the call's exact grant without applying job admission or rewriting arguments."""
 
     async def bind(call: ToolCall, call_next: ToolNext) -> object:
         if (tool := tools.get(call.function.name)) is None:
@@ -412,6 +416,20 @@ def agent_tool_middleware(build: AgentBuild) -> tuple[ToolMiddleware, ...]:
     return with_job_admission(build.tool_jobs, build.tool_policy)
 
 
+def _inline_workflow_control(call: ToolCall, *, depth: int) -> bool:
+    if (call.function.registered_toolkit, call.function.name) != ("workflow", "workflow_write") or (
+        call.arguments.get("action") not in ("steer", "amend", "skip")
+    ):
+        return False
+    if depth > 0:
+        msg = "Live workflow controls require the direct owner in the same conversation."
+        raise ValueError(msg)
+    if call.arguments.get(BACKGROUND_AFTER) is not None:
+        msg = f"Omit {BACKGROUND_AFTER} for inline workflow controls."
+        raise ValueError(msg)
+    return True
+
+
 async def _admit(actor: JobActor, inner: Sequence[ToolMiddleware], call: ToolCall, call_next: ToolNext) -> object:
     """Admit one call: run it here, as a managed job, or not at all when a job-gated call cannot become one."""
     scope = _job_scope()
@@ -419,6 +437,7 @@ async def _admit(actor: JobActor, inner: Sequence[ToolMiddleware], call: ToolCal
     job_call = (
         None if tool is None else JobCall(tool=tool, arguments=call.arguments, context=call.context, team=actor.team)
     )
+    live_control = _inline_workflow_control(call, depth=actor.depth)
     service = read_service(call.function, call.arguments)
     # A call that asks for its approval as its job never runs without becoming one.
     job_approval = call.function.gate is ToolGate.JOB
@@ -431,11 +450,31 @@ async def _admit(actor: JobActor, inner: Sequence[ToolMiddleware], call: ToolCal
         if scope is None and authority is not None and authority.job_host is not None:
             return await _admit_detached(actor, authority, inner, call, call_next, job_call)
         job_checkpoint()
-        check_current_execution_authority()
-        return await _run_here(call_next, call.arguments, unassembled=job_call is None)
-    mode = wait_mode(job_call.tool, depth=actor.depth, context=scope.context, inline_only=actor.inline_only)
-    if service and mode != "managed":
-        raise ValueError(SERVICE_REQUIRES_MANAGED_CALL)
+        with _inline_worker_authority(call, job_call):
+            check_current_execution_authority()
+            return await _run_here(call_next, call.arguments, unassembled=job_call is None)
+    mode = (
+        "inline"
+        if live_control
+        else wait_mode(
+            job_call.tool,
+            depth=actor.depth,
+            context=scope.context,
+            inline_only=actor.inline_only,
+        )
+    )
+    if service:
+        if mode != "managed":
+            raise ValueError(SERVICE_REQUIRES_MANAGED_CALL)
+        toolkit = job_call.tool.toolkit
+        if (
+            (call.function.registered_toolkit, call.function.name) == ("shell", "run_shell_command")
+            and scratch_workers_enabled(scope.context.runtime_paths)
+            and isinstance(toolkit, SupportsPrimaryCallPlacement)
+            and not toolkit.runs_on_primary(call.function.name, call.arguments)
+        ):
+            msg = "service=True is only supported for local shell calls in off-cluster scratch mode."
+            raise ValueError(msg)
     if job_approval and mode != "managed":
         raise ValueError(_UNASKABLE)
     background_after = _wait_budget(call, mode=mode, depth=actor.depth, inline_only=actor.inline_only)
@@ -462,6 +501,18 @@ async def _admit(actor: JobActor, inner: Sequence[ToolMiddleware], call: ToolCal
         background_after=background_after,
         service=service,
     )
+
+
+def _inline_worker_authority(call: ToolCall, exact: JobCall | None) -> AbstractContextManager[None]:
+    """Keep the native worker call's exact grant even when jobs are disabled."""
+    context = get_tool_runtime_context()
+    if (
+        exact is not None
+        and context is not None
+        and (call.function.registered_toolkit, call.function.name) == ("shell", "run_worker_command")
+    ):
+        return authorized_tool_call(context.execution_identity, exact)
+    return nullcontext()
 
 
 async def _admit_detached(
@@ -630,6 +681,17 @@ async def _call_job(
             runtime_paths=context.runtime_paths,
             response_event_id=response_event_id,
         )
+        # The function was built under the reply's placement, not the config that accepted this approval.
+        if (
+            decision.approved
+            and decision.human_approved
+            and (live := context.current_config) is not context.config
+            and context.agent_name in live.agents
+            and context.worker_target().thread_worker_key
+            != replace(context, config=live).worker_target().thread_worker_key
+        ):
+            msg = "The thread worker placement changed while this tool job was awaiting approval; retry the request."
+            raise PermissionError(msg)
         if decision.approved:
             runtime.finish_pre_execution_approval(job_id)
         return decision
@@ -788,7 +850,7 @@ async def _run_managed_call(  # noqa: C901, PLR0912, PLR0915 - Keep admission, i
             # Omitted/zero hands off any bound run, even if it finished during admission. A deadline
             # or steering before binding hands off only the job ID; no run is promised yet.
             assert job.handle is not None
-            result = job.handle(binding)
+            result = ToolReceiptText(job.handle(binding))
         else:
             waited = await runtime.wait(
                 job_id,
@@ -808,7 +870,7 @@ async def _run_managed_call(  # noqa: C901, PLR0912, PLR0915 - Keep admission, i
                     # A simultaneous redelivery already owns this failure's claim.
                     result = ToolOutcome(content=binding.result or "Workflow admission failed.", is_error=True)
                 else:
-                    result = waited.handle(job.handle)
+                    result = ToolReceiptText(waited.handle(job.handle))
             else:
                 output = None
                 if turn is not None and (policy := function.output_file_policy) is not None:
@@ -927,8 +989,16 @@ async def _run_operation(
         decision = await approval()
         if not decision.approved:
             return BackgroundOutcome("denied", denial_note_for(decision.reason))
-        if decision.human_approved:
-            call = replace(call, context=replace(call.context, human_approved=True))
+        if decision.human_approved or decision.approved_worker_digest is not None:
+            call = replace(
+                call,
+                context=replace(
+                    call.context,
+                    human_approved=decision.human_approved,
+                    approved_worker_digest=decision.approved_worker_digest,
+                    worker_approval_options=decision.worker_approval_options,
+                ),
+            )
     with authorized_tool_call(owner, call):
         job_checkpoint()
         check_current_execution_authority()

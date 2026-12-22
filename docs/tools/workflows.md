@@ -76,6 +76,9 @@ workflow_read(action="get", run_id=..., nodes="active", messages=False, include_
 workflow_read(action="node", run_id=..., node_id="n4")
 workflow_write(action="start", source=None, path=None, name=None, args=None, title=None, description=None, max_concurrent=16, resource_profile=None, max_cost_usd=None)
 workflow_write(action="cancel", run_id=...)
+workflow_write(action="steer", run_id=..., message=...)
+workflow_write(action="amend", run_id=..., source=None, path=None, reason=...)
+workflow_write(action="skip", run_id=..., node_id="n10", reason=..., attempt=None)
 workflow_write(action="resume", run_id=..., source=None, path=None, rerun=None, max_cost_usd=None)
 workflow_write(action="save", run_id=..., name=..., description=None)
 ```
@@ -91,6 +94,7 @@ workflow_write(action="save", run_id=..., name=..., description=None)
   Each returned node includes its phase, attempt, generation and cache status, plus a short result preview when available.
   Pass `include_source=True` to see the run's current script.
   Pass `messages=True` to include the full, uncapped peer message history (`messages`) and shared state (`shared_state`).
+  The `amendments` field, when present, gives recent proposal receipts with their author, reason, source digests, and decision, without returning the proposed source.
   For a run that has ended it also returns `result`: the report, or why the run has none.
   See [Cost](#cost) for `usage`.
 - `action="node"` inspects a single call by its display ID and returns its state, request, result or error, and links.
@@ -117,6 +121,80 @@ Where a call cannot become a background job, such as inside a subagent or a mini
 Cancelling that call cancels its run, unless another call still waits for the same run.
 The same call delivered again finds its own run: it waits for it, or returns the report the run ended with, and runs nothing a second time.
 A run that another call resumed since belongs to that call: the earlier one neither cancels it nor returns its report, and ends with `Run <id> was resumed by another call.`
+
+## Steer Or Amend A Live Run
+
+The original requester can intervene in a root run through the owning agent's own Matrix bot in the exact room and thread, with current direct workflow tool access and the usual approval and hook policy.
+Calls through a team, including an ad hoc team, cannot use live controls, and a direct turn cannot control a run started through a team's bot or another agent's bot.
+An interactive approval card for a live control can expose the submitted arguments to the room, even though the workflow progress card does not.
+These calls return inline; omit `background_after`.
+Headless sessions, unattended or indirect calls, delegated children, and restricted turns cannot use them.
+
+- `steer` delivers `message` to the script's ordinary `inbox()` with `origin="owner"` without interrupting the script or changing earlier reads.
+  Only the script inbox receives this owner mail, including saved code called inline with `run()`, not an agent or session named `script`.
+  The delivery receipt does not mean that the script read or acted on the instruction.
+- `amend` queues a complete replacement script (`source` or workspace `path`) and a short `reason`, without editing the original file.
+  There can be one pending proposal per run, and `queued` is not acceptance.
+  An automatic follow-up tells the original owning agent in the original thread when the proposal settles, provided the agent and requester still have access there.
+  To verify an outcome if no feedback arrives, use `workflow_read(action="get", run_id=...)` and match the proposal ID in `amendments` for `applied`, `rejected`, or `overtaken`.
+  This list shows only the ten most recent proposals.
+
+For example, queue a replacement that inserts a benchmark before review while the existing tests run.
+Keep the code that leads to the test and all other completed calls the same.
+No checkpoint is needed: validation starts before the next new top-level durable call or a successful return from `main`, never partway through a call, parallel group, or nested workflow.
+An outstanding peer or human wait can delay that boundary indefinitely.
+
+The same worker runs the replacement against the saved outcomes, including failures and uncached calls, without dispatching those calls again.
+An omitted or changed call, extra work inside a finished group, or unavailable evidence rejects the proposal and leaves the original script running.
+On acceptance only the replacement can issue new workflow calls or report, under the same run, attempt, limits, and job.
+An automatic restart does not repeat settled calls while an amendment is pending or in its accepted prefix.
+On restart, the original script must also reproduce its protected SDK calls, even if an amendment is only queued.
+Unlike ordinary replay, a moving deadline such as `sleep_until(datetime.now(UTC) + timedelta(minutes=5))` can stop protected recovery instead of rearming the timer.
+That is a failure to recover the original, not a validation rejection that leaves the original running.
+Prefer `sleep(300)`, a fixed timestamp, or `sleep_until()` with a deadline derived from the recorded workflow `now()`.
+A restarted script that reaches a still-waiting `inbox()` resumes the wait for its configured interval, and a pending amendment cannot be offered until that protected call joins.
+If MindRoom restarts during validation, it rejects the interrupted proposal and asks you to resubmit.
+The replacement cannot take over if past calls cannot be verified, for example on older runs or with opaque Python inputs.
+The replacement runs on a separate thread, so avoid Python features that require the main thread, such as installing signal handlers.
+An explicit [resume](#resume-a-run) remains the way to rerun past calls deliberately.
+These guarantees cover recorded workflow SDK calls, not file writes, subprocesses, or other side effects done directly in Python.
+
+
+### Skip a running reviewer
+
+Find the running standalone `agent()` call with `workflow_read(action="get", run_id=...)`, then use `action="node"` to read its `branch.group_id` and zero-based `branch.index` in `parallel()` or `foreach()`.
+This also works when a fan-out item calls the reviewer through an inline saved `run()`.
+If the current script handles the intended skip, request it directly; otherwise **first** queue a complete `amend` that wraps the identical group or its enclosing saved `run()` with a handler like this, using the reported index:
+
+```python
+from mindroom.workflow import AgentError, PartialFailure
+
+try:
+    results = run_reviews()  # Keep the same parallel() or foreach() calls.
+except PartialFailure as exc:
+    error = exc.errors.get(9)
+    if set(exc.errors) != {9} or not isinstance(error, AgentError) or error.kind != "skipped":
+        raise
+    results = exc.results
+```
+
+For nested fan-outs, follow the recorded branch indexes through each enclosing `PartialFailure` before accepting the innermost skip.
+**Then** call `workflow_write(action="skip", run_id=..., node_id="n10", reason="Nine reviews suffice")` without waiting for the amendment to apply, supplying the observed `attempt` if it is not the first attempt.
+This targets one currently running reviewer, not sessions, proxy calls, or a structured answer's correction turn.
+Older workflow workers refuse the skip without stopping the reviewer.
+A `requested` receipt is not proof of a skip.
+The original owning agent gets an automatic follow-up on the reviewer's outcome, subject to the same access checks as amendment feedback.
+If no feedback arrives, inspect `workflow_read(action="node", run_id=..., node_id=...)` and confirm the current retained node is from the requested attempt.
+These reads are not a complete audit log.
+An answer that won the race is kept, and the pending amendment can still apply at an ordinary cut.
+A stop with unknown effects is not a clean skip or an undo.
+If a reviewer may need to be skipped, give it the review material upfront or use known read-only tools.
+Even `git diff` through a general shell tool can count as a possible write and prevent a clean skip.
+The skip-specific cut opens only after the group has settled and the original would fail from the skip alone.
+An uncaught failure without an accepted replacement still fails the run, with the other results retained at their original positions.
+Ordinary resume of the same call reuses a clean skip; use explicit `rerun` to retry it deliberately.
+Keep a skip-capable backend when recovering or resuming workflows with recorded skips, including runs that have already ended.
+An older backend can dispatch the same reviewer again on ordinary resume or lose a queued amendment during recovery after interruption.
 
 ## What The Script Can Call
 
@@ -161,7 +239,9 @@ def main(args):
   Redirect stderr in the command (`2>/tmp/err.log` or `2>/dev/null`) when you need clean stdout on success.
   Pass `workdir` to change the command's starting directory without changing the workspace.
   The default inline limit is 50 KiB per stream (stdout and stderr separately); redirect to a file and read it for more.
-- `tool("kit.fn", **arguments)` calls another tool of the agent and returns its result; `tool("kit", "fn", **arguments)` is equivalent.
+- `tool("fn", **arguments)` calls an unambiguous exact function of the agent and returns its result; qualify it as `tool("kit.fn", **arguments)` or `tool("kit", "fn", **arguments)` when needed.
+  Bare names use static tool declarations and published MCP catalogs.
+  Qualify calls to Apify, Composio, uncached MCP servers, and plugins without declared function names; these can also make an unrelated bare name ambiguous.
   Name the toolkit as it is registered: another name of it, such as `file` for `filesystem`, is refused as a tool the run does not have.
   `tool("delegate", "run_subagent", ...)` and `tool("workflow", "workflow_write", action="start", ...)` start an agent and a run; see [Runs Inside Runs](#runs-inside-runs).
 - `foreach(items, fn)`, `parallel(fn1, fn2)`, and `parallel([fn1, fn2])` run calls in parallel; see [Fan-Out](#fan-out).
@@ -234,16 +314,17 @@ Every call of a run takes the same check before it is saved or sent: the run's s
 That holds for `tool()`, for an agent behind `tool("delegate", ...)`, for `agent()`, and for each attempt.
 A call made while that access cannot be answered yet, for example while the bot is restarting, waits and is asked again.
 
-A turn that fails raises `AgentError`, whose `kind` says how: `failed`, `cancelled`, `timeout`, `schema`, `refused`, `interrupted`, or `indeterminate`.
+A turn that fails raises `AgentError`, whose `kind` says how: `failed`, `cancelled`, `skipped`, `timeout`, `schema`, `refused`, `interrupted`, or `indeterminate`.
 A turn that may not start, for example because the model name is unknown or the agent may not reply to the requester, is `refused` with the sentence `run_subagent` gives.
 `tools`, `skills` or `knowledge` without `system_prompt` is refused with `tools, skills and knowledge narrow a copy only together with system_prompt=.`
 If `name="reviewer"` is a configured agent but `agent_name` is omitted, the run logs `name="reviewer" only labels or addresses the node; it does not select an agent. Use agent_name="reviewer" to run that agent.`
 Stopping one agent from the Sub-agents panel fails only that call with kind `cancelled`; the run goes on.
-An agent that had started a tool call ends `indeterminate` instead, however its turn ended: it failed, it ran out of its `timeout`, or it was stopped, alone or with its run.
+A [reviewer skip](#skip-a-running-reviewer) that proves a clean stop raises `AgentError(kind="skipped")`, even if the reviewer had completed a read-only call.
+A failed, timed-out, or stopped turn that may have written ends `indeterminate` instead; this also applies to a requested skip when the outcome or effects are unknown.
 On an indeterminate agent call, `exc.cause == "timeout"` explains that the turn ran out of time; `exc.cause` is otherwise `None`.
 `exc.kind` still governs replay safety: `indeterminate` means check for side effects before retrying, regardless of `exc.cause`.
 No resume runs it again without `rerun`.
-A turn whose record shows that it started no tool call keeps its kind and runs again on resume.
+A turn proved not to have written keeps its failure kind; a clean skip stays skipped instead of running again on ordinary resume.
 A Stop while background jobs are off cannot read an agent's turn, so an agent that was given a job ends `indeterminate` then too.
 A Stop of the run asks all its agents to end at once and waits up to 30 seconds for them together, then reads what each agent did.
 
@@ -282,7 +363,8 @@ It needs no special tool, so it works with every model, in standard and in minim
 - An answer without a JSON value, or with one that does not match, is corrected by the same agent in a further turn: `Your answer did not match the schema: <error>. Reply with only the corrected fenced json block.`
   The agent keeps its conversation, each turn is a job and a [cost](#cost) entry of its own, and the turns share the call's `timeout`.
 - After 5 turns the call raises `AgentError` with kind `schema`: `Agent '<name>' did not return JSON matching the schema after 5 attempts. Last error: <error>.`
-  A resume runs it again, unless one of its turns started a tool call: then the call is `indeterminate`, as any call that may have written.
+  A resume runs it again unless a tool call in any turn may have written, in which case it is `indeterminate` and must be named in `rerun` to run again.
+  A recorded read-only tool call does not by itself prevent replay.
   The same holds when a further turn fails, is cancelled, times out or is cut off by a restart: what an earlier turn did still counts.
 - `schema` and `output_path` cannot be used together, since the file would hold an answer before it is checked.
   Such a call fails with kind `schema` before any agent starts.
@@ -338,8 +420,44 @@ def review_loop(task, test_command):
 - Each turn is its own background job and usage entry, and the graph shows turn nodes linked to their session node with a turn count.
 - A session handles one turn at a time: calling `s.ask(...)` while `s` is already in a turn fails with `Session '<name>' is already in a turn. Wait for it or spawn another agent.`.
 - Different sessions can run concurrently, for example `parallel([lambda: a.ask(x), lambda: b.ask(y)])`.
-- On resume, a turn whose message and earlier session history match its saved turn is reused from cache. A new turn after the last saved turn continues the saved child. If an earlier turn changed or reran as a new generation (in any lane), later turns of that session miss too; the first changed turn after saved turns starts a fresh child with an `Earlier conversation:` transcript of the saved turns before it, and later turns continue that fresh child.
+- On resume, a turn whose message and earlier session history match its saved turn is reused from cache.
+  A new turn after the last saved turn continues the saved child.
+  If an earlier turn changed or reran as a new generation (in any lane), later turns of that session miss too.
+  The first changed turn after saved turns starts a fresh child with an `Earlier conversation:` transcript for ordinary sessions or the verified message history for forks.
 - Peer messages queued for a session between turns are placed in front of its next `s.ask(...)` message under `Messages received since your last turn:`.
+
+### Branch a conversation
+
+```python
+from mindroom.workflow import parallel, spawn
+
+
+def main(args):
+    researcher = spawn("researcher")
+    researcher.ask("Investigate the cause of the slow build.")
+    a = researcher.fork("quick-fix")
+    b = researcher.fork("long-term-fix")
+    researcher.ask("Write a short status update for the team.")
+    return parallel([lambda: a.ask("Propose a quick fix."), lambda: b.ask("Propose a long-term fix.")])
+```
+
+`fork(name=None)` branches the conversation through the source's latest `ask()`, including stored tool calls and results, without calling the model or running those tools again.
+Every `ask()` through that point must have succeeded; a fork cannot skip a failed ask.
+An ordinary session can finish a turn after resuming under a different policy or switching to a newly granted, already configured model mid-turn, but that turn cannot be included in a fork.
+A pinned branch instead fails to resume after approval if its policy changed and refuses mid-turn switches to newly granted models.
+You can fork before the first `ask()` or fork an existing branch.
+The branch registers under its own peer name, but regular named `spawn()` and `agent()` calls can still share a name and receive the same peer messages.
+The branch retains the source's agent options except `output_path` and does not see later turns in the source or other branches.
+Normal history limits still apply.
+Wait for a busy session to finish before forking: a fork needs a settled history that can still be replayed, and refuses rather than substituting a transcript if history was lost or compacted.
+The source rows must still be available until the branch's first successful `ask()`.
+Once a branch `ask()` succeeds, even rerunning its first `ask()` uses the branch's own inherited rows instead of rereading the source.
+A rerun cannot restore inherited history that was pruned or compacted in the branch.
+Continue a branch with its workflow's `ask()`, not `continue_subagent`.
+A branch needs a compatible agent, model, persona, tool, and worker policy to do new work.
+The model check covers settings authored in config, such as a saved Ollama `host`, not the primary operator's routing, credentials, network, or environment settings such as `OPENAI_BASE_URL`.
+For MCP, fork policy compatibility covers function filters, not endpoints or credentials.
+For files in scratch space, the branch can replay a stored receipt but does not copy the file bytes.
 
 ## Questions
 
@@ -516,7 +634,7 @@ Set a run's cost limit with `workflow_write(action="start", ..., max_cost_usd=5)
 - A nested run is under its ancestors' limits too: before starting new work, it checks every ancestor run that has a `max_cost_usd`.
   At an ancestor's limit, a nested run whose calls all settled successfully can still return its report to the parent, but neither can start more work under that limit.
 - To continue a run stopped at its cost limit, call `workflow_write(action="resume", run_id=..., max_cost_usd=...)` with a limit above what the run has spent, or click Resume on the run's card.
-  Resume replays from stored results as any resume does; saved answers cost nothing, while calls that run again add to `cost_usd`, and an interrupted nested child continues under the parent's raised limit.
+  [Resume replays from stored results](#resume-a-run); saved answers cost nothing, while calls that run again add to `cost_usd`, and an interrupted nested child continues under the parent's raised limit.
   Calling `workflow_write(action="resume", ...)` on a run that has reached its limit without a higher `max_cost_usd` is refused with `Run <id> has already spent $<spent> (limit $<limit>). Pass max_cost_usd above $<spent> to resume it.`
   A card Resume control (`io.mindroom.workflow_control`) without `max_cost_usd` on a run stopped at its limit raises `max_cost_usd` to `spent + max_cost_usd` (one more allowance of the same size).
 - A turn on a model without a price adds nothing to `cost_usd`, so a limit cannot stop a run of unpriced models.
@@ -595,7 +713,7 @@ def main(args):
 - There is no limit on the number of items.
   The run's `max_concurrent`, 16 unless `workflow_write(action="start", ...)` was given another number, is how many agent and tool calls of the run work at the same time; the others wait `queued` and start in the order they were made.
   A call that waits for an approval keeps its concurrency place until it finishes, so queued calls wait for a free place.
-  A queued call has started nothing: when the run is cancelled it never starts, and after a restart the next attempt runs it.
+  Cancelling a run does not dispatch its queued calls.
   An agent that kept working over a restart goes on at once, so for that time the run may work on more calls than its limit.
   `foreach(items, fn, max_concurrent=4)` and `parallel(fns, max_concurrent=4)` hold one fan-out to fewer.
   The script itself works on at most 256 items of one fan-out at a time, whatever the limit.
@@ -639,22 +757,24 @@ def main(args):
 
 `workflow_write(action="resume", run_id=...)` works on a run that ended in any state: `failed`, `cancelled`, `interrupted`, or `completed`.
 A run that has not ended is refused with `Run <id> is still running. Cancel it first.`
+Switching into or out of [off-cluster scratch mode](../deployment/kubernetes.md#off-cluster-scratch-workers) requires starting a new run instead of resuming an existing one, even with `rerun`.
 The next attempt runs the script from the top, and each call gets its saved result instead of running again.
-Resume retries only calls proven not to have started.
-A call that may have written (a tool that raised, an agent that made tool calls) is `indeterminate`: check its effect, then name it in `rerun`.
+Resume retries failed or cancelled calls whose records rule out writes, except intentional skips.
+A call that may have written is `indeterminate`: check its effect, then name it in `rerun`.
 
 - A call that completed with the same arguments returns its saved result at once.
-- A call that failed or was cancelled before its tool was started, or an agent before it started a tool call, runs again.
-  Any other call that did not complete is `indeterminate`: no write is made twice unless `rerun` names its call.
-- In each sequence of calls, the first call that runs again makes every call after it run again too, because it may have changed what they see.
+- A failed or cancelled call ordinarily runs again when its record rules out writes.
+- An intentionally skipped reviewer with the same call identity raises the recorded `AgentError(kind="skipped")` again, even when an earlier result changes.
+  An explicit `rerun` or changing the review prompt allows a new review.
+- In each sequence of calls, the first call that runs again makes later calls run again too, apart from retained skips and indeterminate calls.
   Each item of a `foreach` and each function of a `parallel` is a sequence of its own, so one item that runs again leaves the other items alone; the calls after that fan-out run again.
-- A `cached=False` call always runs again; the calls after it are reused when it returns the same result as before, compared whole and as JSON, so `1` and `1.0` differ.
+- A `tool()` or `shell()` call with `cached=False` always runs again; the calls after it are reused when it returns the same result as before, compared whole and as JSON, so `1` and `1.0` differ.
   That also holds when the call's arguments were edited, as long as no call before it ran again and `rerun` does not name it.
 - A call that ended `indeterminate` raises a `WorkflowError` with `kind="indeterminate"` on every attempt, whatever its arguments are now (`AgentError` for agent turns, `ToolError` for tools).
   Check its effect, then name it in `rerun`, for example `workflow_write(action="resume", run_id=..., rerun=["n4"])`, to run it again; `workflow_read(action="get", run_id=..., nodes="failed")` lists the IDs.
   Only an ID exactly as listed names a call; any other is refused with `Run <id> has no call x1.` and nothing changes.
 - `source` or `path` replaces the script before the attempt starts; give at most one.
-- `max_cost_usd` sets the run's cost limit for the next attempt; when the run stopped at its cost limit, it must exceed what the run has spent.
+- `max_cost_usd` sets the run's cost limit for the next attempt; when the run stopped at its [cost limit](#cost-limit), it must exceed what the run has spent.
 - A call named in `rerun`, and the calls after one that ran again, stay marked until they have run, also when an interruption ends the attempt first.
 - Every attempt runs in the room and thread the run was started in, also when `workflow_write(action="resume", ...)` is called from another one by the same requester; the report goes to where it was called.
 
@@ -679,6 +799,10 @@ A restart of MindRoom, a plugin reload, a worker configuration change, or a lost
 The run's job stays `running`, and within about a minute of the interruption, or of MindRoom's start, the run gets its next attempt, which replays the script as a resume does.
 A write that finished before the interruption is not made again, and neither is a write whose end is unknown: that call is `indeterminate`, as described above.
 A run whose script had already returned its report ends with that report and gets no new attempt.
+
+The rules below describe ordinary recovery, which can retry queued calls.
+When a live amendment protects earlier calls, the next attempt retries a queued call only if it can prove the work did not start and queueing the call had no effect.
+If queueing drained session mail, withdrew unread mail from the call it replaced, or may have had an effect, the next attempt keeps the `interrupted` outcome instead of rerunning the call.
 
 - The next attempt starts once the requester's access to the agent in the run's room is confirmed; while MindRoom cannot check it yet, for example because the agent's bot has not synced or room membership is still loading after a start, the run waits `starting`.
   Every attempt is checked in this way when it starts, the first one of a run and one that `workflow_write(action="resume", ...)` asked for included.
@@ -721,8 +845,7 @@ A run whose script had already returned its report ends with that report and get
 - The report of a run stays saved until its job has delivered it, however long ago the run ended.
 - Removing the `workflow` tool or the agent, or revoking the requester's access, ends the run `interrupted`; it is not resumed on its own.
   That holds when MindRoom was stopped at the time: the next start finds the tool or the agent gone and ends the run with `The requester no longer has access.`
-- A script process that MindRoom did not start itself, such as one that survived a restart in a worker, is stopped, and each of its requests is refused with status 409, before and after its capability is revoked, so the process exits at once.
-  The same answer goes to a process whose run has ended or has moved on to another attempt: nothing it sends late, its report included, changes the run.
+- MindRoom stops a leftover script process; late results cannot change a finished run or a newer attempt.
 
 ## Working Time
 
@@ -747,14 +870,18 @@ A saved workflow is a Python file at `workflows/<name>.py` in the agent's worksp
 Its description is the first non-empty line of its module docstring, and an optional top-level literal `ARGS = {"base": "Branch to compare against"}` documents its arguments.
 Listing a saved workflow does not run it.
 
-- `workflow_write(action="save", run_id=..., name=..., description=None)` writes an owned run's script to `workflows/<name>.py` through a confined, atomic, no-clobber write.
+- `workflow_write(action="save", run_id=..., name=..., description=None)` writes an owned run's script to `workflows/<name>.py`.
   If the script has no module docstring, MindRoom adds one from the explicit `description` or, when omitted, the run's description.
   Saving the exact same content again succeeds; if the file already exists with different content, it refuses with `workflows/<name>.py already exists with different content. Pick another name or edit the file.`
-- `workflow_write(action="start", name=...)` reads `workflows/<name>.py` through the same confined, no-follow path check as `path=` and snapshots the bytes at start, so later edits do not affect a running attempt.
+- Store scripts as regular files inside the workspace, with no symlinks in the path, including the `workflows/` directory.
+  `workflow_write(action="start", name=...)` snapshots `workflows/<name>.py` at start, so later edits do not affect a running attempt.
 - Inside a script, `run(name, args=None)` executes a saved workflow inside a child lane under a `group` node that records the source's SHA-256.
-  MindRoom snapshots the file on first use. Resume and restart replay use the group's recorded snapshot, even if the file was edited or deleted.
+  MindRoom snapshots the file on first use.
+  Resume and restart replay use the group's recorded snapshot, even if the file was edited or deleted.
   To pick up an edit, name the `run(name)` group's node ID in `workflow_write(action="resume", ..., rerun=["n4"])`.
-  This refreshes the targeted group's source without changing the source pinned by other groups that call the same workflow. Rerunning an upstream or inner call does not refresh the group's source.
+  This refreshes the targeted group's source without changing the source pinned by other groups that call the same workflow.
+  Before resuming, check what can repeat: plain Python side effects inside the refreshed workflow and [calls after the group](#resume-a-run), even if those calls already succeeded.
+  Rerunning an upstream or inner call does not refresh the group's source.
   `run(name, args)` is an inline call inside the current run and adds no delegation depth.
 - `!workflows` (or `/workflows`) lists your recent runs in this conversation and saved workflows from workflow-enabled agents you can address in the room.
   If the runtime cannot run workflows, it replies `Workflows are not running here.`

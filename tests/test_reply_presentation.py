@@ -7,6 +7,7 @@ import json
 import pytest
 
 from mindroom.delivery_gateway import _with_note
+from mindroom.llm.events import ReportedCall
 from mindroom.matrix_content_keys import STREAM_STATUS_CANCELLED, STREAM_STATUS_COMPLETED, STREAM_STATUS_ERROR
 from mindroom.reply_lifecycle import NoteKind
 from mindroom.reply_presentation import (
@@ -24,12 +25,22 @@ from mindroom.reply_presentation import (
     encode_presentation,
     format_error_note,
     note_segment,
+    pending_span_ids,
+    project_answer,
     render,
     render_body,
     with_answer,
+    with_display_body,
     with_trailing_note,
 )
-from mindroom.tool_system.events import ToolTraceEntry
+from mindroom.tool_system.events import (
+    ToolTraceEntry,
+    deserialize_tool_trace,
+    format_tool_combined,
+    format_tool_completed_event,
+    format_tool_started_event,
+    serialize_tool_trace,
+)
 from mindroom.turn_restrictions import (
     _MALFORMED_TURN_RESTRICTIONS,
     AUTOMATION_WRITE_CAPABILITY,
@@ -72,11 +83,36 @@ def test_codec_round_trips_every_field() -> None:
         show_tool_calls=False,
     )
 
-    restored = decode_presentation(encode_presentation(presentation))
+    wire = json.loads(encode_presentation(presentation))
+    assert wire["version"] == 1
+    assert [(part["kind"], "subtype" in part) for part in wire["segments"]] == [
+        ("answer", False),
+        ("note", False),
+        ("answer", False),
+    ]
+    assert "subtype" not in wire["trailing_note"]
+    restored = decode_presentation(json.dumps(wire))
 
     assert restored == presentation
     assert restored.segments[0].tool_trace[0].tool_call_id == "call-1"
     assert restored.segments[0].tool_trace[0].member_id == "member"
+
+
+def test_progress_kind_survives_checkpoint_and_restart() -> None:
+    """Keep the v1 wire readable on rollback while the subtype distinguishes progress on replay."""
+    marker = "🔧 `search` [1]"
+    held = project_answer(_answer(f"No\n\n{marker}", _trace("search")), hold_no_reply="prefix")
+    assert (held.kind, held.text) == ("progress", marker)
+    assert project_answer(_answer(marker), hold_no_reply="prefix").kind == "answer"
+    current = encode_presentation(Presentation(segments=(held,)))
+    wire = json.loads(current)
+    assert wire["version"] == 1
+    [part] = wire["segments"]
+    assert (part["kind"], part.pop("subtype"), part["text"]) == ("answer", "progress", marker)
+    assert decode_presentation(json.dumps(wire)).segments == (_answer(marker, _trace("search")),)
+    replay = after_restart(decode_presentation(current))
+    assert replay.segments[0] == held
+    assert replay.segments[1].note is NoteKind.RESTART
 
 
 def test_codec_rejects_unknown_versions_and_malformed_segments() -> None:
@@ -161,6 +197,13 @@ def test_restart_of_a_placeholder_replaces_it() -> None:
     assert after_restart(Presentation(segments=(_answer(AGENT_PLACEHOLDER),))).segments == ()
 
 
+def test_restart_retains_an_emoji_only_finding() -> None:
+    """A shown finding survives the checkpoint even when it contains no letters or digits."""
+    shown = Presentation(segments=(project_answer(_answer("✅")),))
+    recovered = after_restart(decode_presentation(encode_presentation(shown)))
+    assert render_body(recovered)[0] == f"✅\n\n{_RESTART_INTERRUPTED_RESPONSE_NOTE}"
+
+
 def test_approval_wait_note_shows_only_without_an_answer() -> None:
     """A paused reply keeps its answer visible; the wait text replaces only the placeholder."""
     wait = note_segment(NoteKind.APPROVAL_WAIT, "Waiting for approval: `shell`")
@@ -235,6 +278,37 @@ def test_restart_after_a_noted_interruption_carries_one_note() -> None:
 _RUNNING = ToolTraceEntry(type="tool_call_started", tool_name="counter", tool_call_id="call-1")
 
 
+def test_codec_round_trips_frozen_card_provenance_only_while_pending() -> None:
+    """Freezing display text keeps per-card provenance without claiming the segment belongs to one span."""
+    earlier = Segment(kind="answer", text="Earlier work", tool_trace=(_trace("search"),))
+    paused = Presentation(segments=(earlier, _answer("🔧 `counter` [1] ⏳", _RUNNING)))
+    body = "Earlier work\n\nFormatted question\n\n🔧 `counter` [2] ⏳"
+    frozen = with_display_body(paused, body, render_body(paused)[1])
+
+    stored = json.loads(encode_presentation(frozen))
+    [part] = stored["segments"]
+    assert "span_id" not in part
+    assert part["trace_span_ids"] == [None, "span-1"]
+    restored = decode_presentation(json.dumps(stored))
+    assert restored == frozen
+    assert pending_span_ids(restored) == ("span-1",)
+
+    completed = _trace("counter", call_id="call-1")
+    unrelated = after_restart(restored, recorded_by_span={"another-span": (completed,)})
+    assert unrelated.segments[0].tool_trace[-1].is_error
+    ended = after_restart(restored, recorded_by_span={"span-1": (completed,)})
+    assert ended.segments[0].tool_trace[-1].result_preview == "ok"
+    assert ended.segments[0].trace_span_ids == ()
+    assert "trace_span_ids" not in json.loads(encode_presentation(ended))["segments"][0]
+
+    # A formatted display with only completed cards never needs the field.
+    finished = Presentation(segments=(_answer("Done", completed),))
+    formatted = with_display_body(finished, "Formatted answer", (completed,))
+    encoded = encode_presentation(formatted)
+    assert "trace_span_ids" not in json.loads(encoded)["segments"][0]
+    assert decode_presentation(encoded).segments[0].trace_span_ids == ()
+
+
 def test_a_restart_no_longer_shows_the_stopped_attempts_running_call_as_running() -> None:
     """Nothing completes a stopped attempt's running call, so the work a replay continues below drops its hourglass."""
     stopped = _answer("before\n\n🔧 `search` [1]\n\n🔧 `counter` [2] ⏳", _trace("search"), _RUNNING)
@@ -261,6 +335,121 @@ def test_an_ending_note_no_longer_shows_a_running_call_as_running(kind: NoteKind
     assert [entry.type for entry in ended.tool_trace] == ["tool_call_completed"]
     assert waiting[0] == "🔧 `counter` [1] ⏳"
     assert [entry.type for entry in waiting[1]] == ["tool_call_started"]
+
+
+@pytest.mark.parametrize("kind", [NoteKind.RESTART, NoteKind.CANCELLED, NoteKind.INTERRUPTED])
+def test_a_cut_short_reply_marks_only_unconfirmed_calls_as_errors(kind: NoteKind) -> None:
+    """A stopped card says its outcome is unknown, without rewriting finished results or exposing private previews."""
+    success = ToolTraceEntry(type="tool_call_completed", tool_name="noop")
+    failure = ToolTraceEntry(type="tool_call_completed", tool_name="fetch", result_preview="Not found", is_error=True)
+    confidential = ToolTraceEntry(
+        type="tool_call_started",
+        tool_name="sharing_write",
+        args_preview="action=stage_item",
+        result_preview="Unconfirmed",
+    )
+    shown = Presentation(segments=(_answer("🔧 `counter` [3] ⏳", success, failure, _RUNNING, confidential),))
+
+    def end(presentation: Presentation) -> Presentation:
+        if kind is NoteKind.RESTART:
+            return after_restart(presentation)
+        return with_trailing_note(presentation, note_segment(kind))
+
+    ended = end(shown)
+    body, trace = render_body(ended)
+    assert "⏳" not in body
+    assert all(entry.type == "tool_call_completed" for entry in trace)
+    succeeded, failed, interrupted, hidden = trace
+    assert succeeded.is_error is False
+    assert succeeded.result_preview is None
+    assert failed.is_error is True
+    assert failed.result_preview == "Not found"
+    assert interrupted.is_error is True
+    assert interrupted.result_preview == "Interrupted before returning a result; outcome unknown."
+    assert hidden.is_error is True
+    assert hidden.result_preview == "Unconfirmed"
+    assert hidden.public_previews() == (None, None)
+    assert _RUNNING.type == "tool_call_started"
+    assert _RUNNING.is_error is False
+
+    wire = serialize_tool_trace(trace)
+    assert wire[2]["is_error"] is True
+    assert wire[2]["result_preview"] == interrupted.result_preview
+    assert wire[3] == {"type": "tool_call_completed", "tool_name": "sharing_write", "is_error": True}
+    restored = deserialize_tool_trace(wire)
+    assert restored[2].is_error is True
+    assert restored[2].result_preview == interrupted.result_preview
+    repeated_body, repeated_trace = render_body(end(ended))
+    assert repeated_body == body
+    internal_wire = serialize_tool_trace(trace, include_internal=True)
+    assert serialize_tool_trace(repeated_trace, include_internal=True) == internal_wire
+
+
+def test_a_stopped_segment_recovers_tool_results_from_its_own_span() -> None:
+    """A stale display marker is not evidence that a matching recorded completion was interrupted."""
+    pending = tuple(
+        ToolTraceEntry(
+            type="tool_call_started",
+            tool_name=name,
+            tool_call_id=call_id,
+            args_preview="shown",
+            started_at=1,
+        )
+        for name, call_id in (("write", "1"), ("fetch", "2"), ("counter", "3"))
+    )
+    shown = Presentation(segments=(_answer("Partial", *pending),))
+    recorded = {
+        "span-1": (
+            ToolTraceEntry(type="tool_call_completed", tool_name="write", tool_call_id="1", args_preview="recorded"),
+            ToolTraceEntry(
+                type="tool_call_completed",
+                tool_name="fetch",
+                tool_call_id="2",
+                result_preview="Offline",
+                truncated=True,
+                is_error=True,
+            ),
+            ToolTraceEntry(type="tool_call_completed", tool_name="other", tool_call_id="3"),
+        ),
+        "another-span": (ToolTraceEntry(type="tool_call_completed", tool_name="counter", tool_call_id="3"),),
+    }
+
+    _, (succeeded, failed, interrupted) = render_body(after_restart(shown, recorded_by_span=recorded))
+
+    assert [entry.type for entry in (succeeded, failed, interrupted)] == ["tool_call_completed"] * 3
+    assert all(entry.started_at is None for entry in (succeeded, failed, interrupted))
+    assert succeeded.is_error is False
+    assert succeeded.result_preview is None
+    assert succeeded.args_preview == "shown"
+    assert failed.is_error is True
+    assert failed.result_preview == "Offline"
+    assert failed.truncated
+    assert interrupted.is_error is True
+    assert interrupted.result_preview == "Interrupted before returning a result; outcome unknown."
+
+
+@pytest.mark.parametrize("duplicate_in", ["recorded", "displayed", "both"])
+def test_a_reused_call_id_does_not_apply_an_earlier_result_to_a_pending_card(duplicate_in: str) -> None:
+    """A repeated ID in either trace makes it unsafe to match the pending card to the recorded success."""
+    completed = _trace("counter", call_id="call-1")
+    recorded = (completed, _RUNNING) if duplicate_in != "displayed" else (completed,)
+    shown = (
+        _answer("🔧 `counter` [1]\n\n🔧 `counter` [2] ⏳", completed, _RUNNING)
+        if duplicate_in != "recorded"
+        else _answer("🔧 `counter` [1] ⏳", _RUNNING)
+    )
+
+    body, (*earlier, interrupted) = render_body(
+        after_restart(Presentation(segments=(shown,)), recorded_by_span={"span-1": recorded}),
+    )
+
+    assert "⏳" not in body
+    assert [(card.is_error, card.result_preview) for card in earlier] == (
+        [(False, "ok")] if duplicate_in != "recorded" else []
+    )
+    assert interrupted.type == "tool_call_completed"
+    assert interrupted.is_error is True
+    assert interrupted.result_preview == "Interrupted before returning a result; outcome unknown."
 
 
 @pytest.mark.parametrize("kind", [NoteKind.DELIVERY_FAILED, NoteKind.CANCELLED])
@@ -313,3 +502,40 @@ def test_codec_round_trips_ai_run_and_decodes_legacy_json_without_ai_run() -> No
     assert continued_by(presentation, "span-2").ai_run == provisional
     assert after_restart(presentation).ai_run == provisional
     assert after_restart(Presentation(ai_run=provisional)).ai_run is None
+
+
+@pytest.mark.parametrize(
+    ("tool", "arguments"),
+    [
+        ("workflow_write", {"action": "amend", "source": "opaque-text", "reason": "opaque-text"}),
+        ("workflow_write", {"action": "steer", "message": "opaque-text"}),
+        ("workflow_write", {"action": "skip", "node_id": "n10", "reason": "opaque-text"}),
+        ("workflow_read", {"action": "get", "messages": True}),
+        ("call_tool", {"name": "workflow.workflow_write", "arguments": {"action": "steer", "message": "opaque-text"}}),
+    ],
+)
+def test_live_workflow_control_survives_trace_restore_without_private_previews(
+    tool: str,
+    arguments: dict[str, object],
+) -> None:
+    """Both fresh and restored presentation entries omit private workflow arguments and receipts."""
+    _, entry = format_tool_combined(tool, arguments, "opaque-text")
+    live = format_tool_completed_event(ReportedCall("private-call", tool, arguments, result="opaque-text"))
+    assert live.public_previews() == (None, None)
+    persisted = serialize_tool_trace([entry], include_internal=True)
+    assert "opaque-text" not in json.dumps(persisted)
+    assert deserialize_tool_trace(persisted)[0].public_previews() == (None, None)
+
+
+def test_public_workflow_cancel_previews_survive_trace_restore() -> None:
+    """A safe workflow action keeps its run ID and result both live and after decoding."""
+    args = {"action": "cancel", "run_id": "wf-example"}
+    result = json.dumps({"run_id": "wf-example", "status": "cancelled"})
+    call = ReportedCall("cancel-call", "workflow_write", args, result=result)
+    _, started = format_tool_started_event(call)
+    completed = format_tool_completed_event(call)
+    stored = serialize_tool_trace([started, completed], include_internal=True)
+    fresh = serialize_tool_trace([started, completed])
+    assert fresh == serialize_tool_trace(deserialize_tool_trace(stored))
+    assert fresh[0]["args_preview"] == fresh[1]["args_preview"] == "action=cancel, run_id=wf-example"
+    assert fresh[1]["result_preview"] == result

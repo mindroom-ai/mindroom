@@ -6,7 +6,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, EmailStr
 
-from backend.pricing import BillingCycle, Discounts, Product, Trial
+from backend.pricing import BillingCycle, Discounts, Product
 
 
 class InstanceOut(BaseModel):
@@ -251,6 +251,15 @@ class PublicPlan(BaseModel):
     max_members: int | None = 1
     stripe_price_id_monthly: str | None = None
     stripe_price_id_yearly: str | None = None
+
+
+# Keep the public OpenAPI component name `Trial` separate from the internal pricing model.
+class Trial(BaseModel):
+    """Trial configuration."""
+
+    enabled: bool
+    days: int
+    applicable_plans: list[str]
 
 
 class PricingConfigResponse(BaseModel):

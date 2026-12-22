@@ -70,6 +70,7 @@ __all__ = [
     "folds_chat_tool_context_gauge",
     "function_definition",
     "is_empty_keepalive_chunk",
+    "preload_sdk_endpoint",
     "sdk_call_kwargs",
     "wraps_openrouter_gemini_tool_results",
 ]
@@ -276,6 +277,7 @@ def _chat_message(
     *,
     wrap_gemini_tool_results: bool = False,
     fallback_model: str | None = None,
+    inline_file_ids: dict[int, str] | None = None,
 ) -> dict[str, Any]:
     if message.meta.prompt_update:
         # Only a request to a route that takes one where it stands holds one (``pipeline.prompt_hold``).
@@ -292,7 +294,11 @@ def _chat_message(
     images = [part for image in message.images or () if (part := chat_image_part(image, provider=provider)) is not None]
     audio = [part for clip in message.audio or () if (part := chat_audio_part(clip, provider=provider)) is not None]
     videos = [part for video in message.videos or () if (part := chat_video_part(video, provider=provider)) is not None]
-    files = [part for file in message.files or () if (part := chat_file_part(file, provider=provider)) is not None]
+    files = [
+        part
+        for file in message.files or ()
+        if (part := chat_file_part(file, provider=provider, inline_file_ids=inline_file_ids)) is not None
+    ]
     if images or audio or videos or files:
         content = formatted.get("content")
         text = [{"type": "text", "text": content}] if isinstance(content, str) else list(content or [])
@@ -356,6 +362,7 @@ def _chat_messages(
     fold_tool_context_gauge: bool,
     wrap_gemini_tool_results: bool = False,
     fallback_model: str | None = None,
+    inline_file_ids: dict[int, str] | None = None,
 ) -> list[dict[str, Any]]:
     """Return the request's messages: the system prompt joined, in the wire's ``system_role``, and foreign ids fitted."""
     canonical = reformat_tool_call_ids(with_joined_system(messages), "chat")
@@ -386,6 +393,7 @@ def _chat_messages(
                 provider,
                 wrap_gemini_tool_results=wrap_gemini_tool_results,
                 fallback_model=fallback_model,
+                inline_file_ids=inline_file_ids,
             ),
         )
     return sent
@@ -540,6 +548,15 @@ def _sdk_body_fields(endpoint: _SDKEndpoint) -> frozenset[str]:
     return frozenset(inspect.signature(create).parameters) - {"self", *SDK_OPTION_KEYS}
 
 
+def preload_sdk_endpoint(endpoint: _SDKEndpoint) -> None:
+    """Load the SDK resource and cache its request fields before the first request."""
+    if endpoint == "chat":
+        # The Chat resource wraps completions and is loaded separately by the SDK client.
+        import openai.resources.chat.chat  # noqa: F401, PLC0415 - keep the SDK out of module import time
+
+    _sdk_body_fields(endpoint)
+
+
 def sdk_call_kwargs(params: Mapping[str, Any], endpoint: _SDKEndpoint) -> dict[str, Any]:
     """Return the SDK ``create`` arguments for one request's body fields and SDK options.
 
@@ -570,6 +587,7 @@ def chat_request_kwargs(
     provider: str,
     fallback_model: str | None = None,
     plain_text: bool = False,
+    inline_file_ids: dict[int, str] | None = None,
 ) -> dict[str, Any]:
     """Return the ``chat.completions.create`` keyword arguments for one streamed request.
 
@@ -607,6 +625,7 @@ def chat_request_kwargs(
             fold_tool_context_gauge=folds_chat_tool_context_gauge(wire, body, model_id),
             wrap_gemini_tool_results=wraps_openrouter_gemini_tool_results(wire, body, model_id),
             fallback_model=fallback_model,
+            inline_file_ids=inline_file_ids,
         ),
         **disable_tool_selection(params, tool_choice),
     }

@@ -95,6 +95,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.delegation.state import ChildResponseRunner
     from mindroom.event_journal.tool_jobs import ToolJobSnapshotUpdate
+    from mindroom.history.tool_output_lookup import ToolOutputReader
     from mindroom.llm.provider import ModelProvider
     from mindroom.llm.runs import RunRecord
     from mindroom.participation import ParticipationGate
@@ -250,6 +251,7 @@ class JobApprovalCards:
 async def tool_job_runtime(
     storage_root: Path,
     *,
+    journal: EventJournalStore | None = None,
     grant: Callable[[BackgroundJob], JobGrant] = _grant_all,
     authorize_execution: Callable[[ToolExecutionIdentity, JobTool, Mapping[str, Any]], None] = _allow_execution,
     cancel: Callable[[BackgroundJob], Awaitable[BackgroundOutcome | None]] = _no_cleanup,
@@ -265,7 +267,7 @@ async def tool_job_runtime(
     `continue_stopped_jobs`; without, every job a restart stops ends.
     """
     runtime = ProcessRuntime(
-        tool_job_journal(storage_root),
+        journal if journal is not None else tool_job_journal(storage_root),
         grant=grant,
         authorize_execution=authorize_execution,
         cancel=cancel,
@@ -533,6 +535,7 @@ async def run_job_turn(
     session_state: dict[str, Any] | None = None,
     store: ConversationStore | None = None,
     generated: tuple[ToolFunction, ...] = (),
+    tool_output_reader: ToolOutputReader | None = None,
     middleware: tuple[ToolMiddleware, ...] = (),
     participation: ParticipationGate | None = None,
     queued_notice: str | None = None,
@@ -556,7 +559,7 @@ async def run_job_turn(
         participation=participation,
         queued_notice=queued_notice,
     )
-    run = RunContext(run_id=run_id, session=session)
+    run = RunContext(run_id=run_id, session=session, tool_output_reader=tool_output_reader)
     events = run_agent(
         spec,
         [Message(role="user", content=prompt)],

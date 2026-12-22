@@ -75,6 +75,7 @@ from mindroom.matrix.room_history_reads import UnresolvedOpaqueRoomHistoryError
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.matrix_content_keys import (
     DURABLE_DELIVERY_ID_KEY,
+    REPLY_ID_CONTENT_KEY,
     ROUTE_EVENT_TYPE,
     SILENT_SCHEDULE_EVENT_TYPE,
     SILENT_SCHEDULE_NO_REPLY_TOKEN,
@@ -90,7 +91,7 @@ from mindroom.reply_scope import current_span, initial_write, terminal_write
 from mindroom.reply_turn.inbox import InboxResponses
 from mindroom.response_sources import ResponseSources
 from mindroom.runtime_shutdown import ORDERLY_SHUTDOWN
-from mindroom.streaming import StreamCompletion
+from mindroom.streaming import StreamCompletion, TerminalStreamAnswer
 from mindroom.tool_system.events import ToolTraceEntry, tool_markers_out_of_text
 from mindroom.turn_record import TurnRecord
 from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, GitHubPRScope, TurnRestrictions
@@ -726,7 +727,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         text: str,
         shown: str,
     ) -> None:
-        """A turn whose reply shows a message, such as one approved in place, ends it without the token, unsuppressed."""
+        """An exposed approval keeps the same reply when its silent run reports nothing."""
         gateway = _gateway(tmp_path, alice)
         send = AsyncMock(return_value=DeliveredMatrixEvent("$edit", {"body": shown}))
         request = replace(
@@ -735,12 +736,15 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         )
 
         with patch("mindroom.delivery_gateway.send_frozen_outcome", send):
-            outcome = await final_in_span(gateway, alice, request)
+            outcome = await final_in_resume_span(gateway, alice, request)
 
         assert outcome.ending == Completed()
         assert outcome.final_visible_event_id == "$waiting"
         send.assert_awaited_once()
-        assert send.await_args.args[2]["m.new_content"]["body"] == shown
+        terminal = send.await_args.args[2]
+        assert terminal["m.relates_to"] == {"rel_type": "m.replace", "event_id": "$waiting"}
+        assert terminal["m.new_content"]["body"] == shown
+        gateway.deps.runtime.client.room_redact.assert_not_awaited()
 
     @pytest.mark.parametrize(
         ("text", "source_kind"),
@@ -1032,7 +1036,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
                                 event_id=None,
                                 acknowledged_body=None,
                                 acknowledged_visible_state="none",
-                                canonical_final_body_candidate="the answer",
+                                terminal=TerminalStreamAnswer("the answer"),
                             ),
                             identity=request.identity,
                             tool_trace=None,
@@ -1462,7 +1466,8 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         gateway = _gateway(tmp_path, alice)
         delivered = DeliveredMatrixEvent("$sent", {"msgtype": "m.text", "body": "Choose"})
         response = """```interactive
-{"question":"Pick","options":[{"emoji":"✅","label":"Yes","value":"yes"}]}
+{"question":"Pick","options":[{"emoji":"📄","label":"PDF","value":"pdf"},
+{"emoji":"📊","label":"Spreadsheet","value":"xlsx","recommended":true}]}
 ```"""
 
         with patch("mindroom.delivery_gateway.send_frozen_outcome", AsyncMock(return_value=delivered)):
@@ -1471,9 +1476,10 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         assert outcome.event_id == "$sent"
         assert (await _turn_row(alice, DeliveryStage.FINAL)).payload["io.mindroom.interactive"] == {
             "creator_agent": "agent",
-            "option_labels": {"1": "Yes", "✅": "Yes"},
-            "options": {"1": "yes", "✅": "yes"},
+            "option_labels": {"1": "PDF", "2": "Spreadsheet", "📄": "PDF", "📊": "Spreadsheet"},
+            "options": {"1": "pdf", "2": "xlsx", "📄": "pdf", "📊": "xlsx"},
             "question_text": "Pick",
+            "recommended_key": "📊",
             "source_event_id": "$cause",
         }
 
@@ -1908,7 +1914,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         edited = DeliveredMatrixEvent("$placeholder", {"msgtype": "m.text", "body": "Choose"})
         interactive_text = (
             'Choose one.\n```interactive\n{"question":"Pick",'
-            '"options":[{"emoji":"✅","label":"Yes","value":"yes"}]}\n```'
+            '"options":[{"emoji":"✅","label":"Yes","value":"yes","recommended":true}]}\n```'
         )
 
         with patch("mindroom.delivery_gateway.send_frozen_outcome", AsyncMock(return_value=edited)):
@@ -1927,18 +1933,22 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         prompt = new_content["io.mindroom.interactive"]
         assert prompt["question_text"] == "Pick"
         assert prompt["options"] == {"1": "yes", "✅": "yes"}
+        assert prompt["recommended_key"] == "✅"
         # The reply's records hold the body and its success; the result keeps only the question's registration facts.
         assert delivery.result is not None
         assert set(delivery.result) == {"interactive"}
         assert delivery.result["interactive"]["question_text"] == "Pick"
         assert delivery.result["interactive"]["option_map"] == {"1": "yes", "✅": "yes"}
+        assert delivery.result["interactive"]["recommended_key"] == "✅"
 
-    async def test_large_final_edit_freezes_a_sendable_payload(
+    @pytest.mark.parametrize("existing_event_id", [None, "$placeholder"], ids=["create", "edit"])
+    async def test_large_final_reply_freezes_sendable_payloads(
         self,
         tmp_path: Path,
         alice: PrincipalStore,
+        existing_event_id: str | None,
     ) -> None:
-        """A recoverable final edit must not leave an impossible outbox retry."""
+        """Only the primary create carries the reply ID in a split delivery."""
         gateway = _gateway(tmp_path, alice, large_message_strategy="split")
         client = AsyncMock(spec=nio.AsyncClient)
         client.user_id = _AGENT_USER_ID
@@ -1954,14 +1964,15 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         )
         client.room_send.return_value = nio.RoomSendResponse(event_id="$edit", room_id=_ROOM_ID)
         gateway.deps.runtime.client = client
-        answer = "final answer " + ("x" * 100_000)
+        href = "https://matrix.to/#/%21room%3Alocalhost/%24canvas"
+        answer = f"Summary paragraph.\n\n[Canvas: Water use]({href})\n\n" + "x" * 100_000
 
         outcome = await final_in_span(
             gateway,
             alice,
             replace(
                 self._final_request(answer),
-                existing_event_id="$placeholder",
+                existing_event_id=existing_event_id,
             ),
         )
 
@@ -1973,7 +1984,15 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         continuations = delivery.result[_SEGMENT_PAYLOADS_RESULT_KEY]
         assert isinstance(continuations, list)
         assert continuations
-        parts = [frozen["m.new_content"], *continuations]
+        primary = frozen if existing_event_id is None else frozen["m.new_content"]
+        parts = [primary, *continuations]
+        if existing_event_id is None:
+            assert primary[REPLY_ID_CONTENT_KEY] == delivery.reply_id
+        else:
+            assert REPLY_ID_CONTENT_KEY not in frozen
+            assert REPLY_ID_CONTENT_KEY not in primary
+        assert all(REPLY_ID_CONTENT_KEY not in part for part in continuations)
+        assert primary["formatted_body"].splitlines()[1] == f'<p><a href="{href}">Canvas: Water use</a></p>'
         assert "".join(part["body"] for part in parts) == answer
         assert all(part["format"] == "org.matrix.custom.html" for part in parts)
         assert all("formatted_body" in part for part in parts)
@@ -2013,6 +2032,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         delivery = await _turn_row(alice, DeliveryStage.FINAL)
         frozen = delivery.payload
         assert frozen["msgtype"] == "m.file"
+        assert frozen[REPLY_ID_CONTENT_KEY] == delivery.reply_id
         assert calculate_event_size(frozen) <= _MATRIX_EVENT_HARD_LIMIT
         assert client.upload.await_count == 1
         assert client.room_send.await_count == 1
@@ -2078,7 +2098,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
             alice.principal_id,
             frozen.delivery_id,
             frozen.stage,
-            original,
+            original | ({REPLY_ID_CONTENT_KEY: reply.reply_id} if existing_event_id is None else {}),
         )
         assert not await alice.materialize_matrix_delivery(
             delivery_id=frozen.delivery_id,
@@ -2348,6 +2368,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         assert await gateway.recover_deliveries() == RecoveryOutcome(recovered=1)
         sent = [send.kwargs["content"] for send in client.room_send.await_args_list]
         assert len(sent) > 1
+        assert all(REPLY_ID_CONTENT_KEY not in content for content in sent)
         for continuation in sent[1:]:
             relation = continuation["m.relates_to"]
             assert relation["event_id"] == "$thread"
@@ -2436,7 +2457,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
             alice.principal_id,
             pending.delivery_id,
             pending.stage,
-            pending.response_intent["content"],
+            pending.response_intent["content"] | {REPLY_ID_CONTENT_KEY: pending.reply_id},
         )
 
     async def test_recovery_skips_a_reply_with_a_live_upload_lock(self, tmp_path: Path, alice: PrincipalStore) -> None:
@@ -2763,12 +2784,18 @@ class TestTurnDeliveryGoesThroughTheOutbox:
             )
             assert (await gateway.deliver_final(request)).ending == Owed()
 
+        initial = await _turn_row(alice, DeliveryStage.INITIAL)
+        assert initial.acknowledged_event_id is None
+        assert initial.reply_id == handle.reply_id
+        assert initial.payload[REPLY_ID_CONTENT_KEY] == handle.reply_id
+        assert client.room_send.await_args.kwargs["content"] == initial.payload
         pending = await _turn_row(alice, DeliveryStage.FINAL)
         assert pending.edit_target_pending
         assert not pending.attempted
         assert pending.result is None
         assert pending.payload is None
         assert pending.response_intent is not None
+        assert REPLY_ID_CONTENT_KEY not in pending.response_intent["content"]
         client.upload.assert_not_awaited()
         assert client.room_send.await_count == 2  # The initial reply and its immediate retry.
         client.upload.return_value = (nio.UploadResponse("mxc://localhost/late-edit"), None)
@@ -2781,6 +2808,8 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         assert frozen.response_intent is None
         assert frozen.payload["m.relates_to"] == {"rel_type": "m.replace", "event_id": "$placeholder"}
         assert frozen.payload["m.new_content"]["file"]["url"] == "mxc://localhost/late-edit"
+        assert REPLY_ID_CONTENT_KEY not in frozen.payload
+        assert REPLY_ID_CONTENT_KEY not in frozen.payload["m.new_content"]
         assert client.room_send.await_args.kwargs["content"] == frozen.payload
         assert (
             _calculate_delivery_event_size(
@@ -3092,6 +3121,68 @@ class TestTurnDeliveryGoesThroughTheOutbox:
             _segment_transaction_id(row.transaction_id, index + 1) for index in missing_indices
         ]
         assert (await _turn_row(alice, DeliveryStage.FINAL)).acknowledged_event_id == "$primary"
+
+    @pytest.mark.parametrize(
+        ("recovery_device", "leave_during_copy_scan"),
+        [
+            pytest.param("CURRENT-DEVICE", False, id="same-device"),
+            pytest.param("NEW-DEVICE", False, id="new-device"),
+            pytest.param("NEW-DEVICE", True, id="departure-during-copy-scan"),
+        ],
+    )
+    async def test_stale_split_reply_adopts_only_the_primary(
+        self,
+        tmp_path: Path,
+        alice: PrincipalStore,
+        recovery_device: str,
+        *,
+        leave_during_copy_scan: bool,
+    ) -> None:
+        """Recovery records the primary that landed but cannot repair tails after departure."""
+        await admit_room_membership(alice, _ROOM_ID, "join")
+        live = _gateway(tmp_path, alice, large_message_strategy="split")
+        first_attempt = AsyncMock(side_effect=[DeliveredMatrixEvent("$primary", {}), _failed_delivery()])
+        with patch("mindroom.delivery_gateway.send_frozen_outcome", first_attempt):
+            outcome = await final_in_span(live, alice, self._final_request("x" * 70_000))
+        assert outcome.ending == Owed()
+        primary, _interrupted_tail = first_attempt.await_args_list
+        assert (await _turn_row(alice, DeliveryStage.FINAL)).acknowledged_event_id is None
+
+        prior = nio.Event.parse_event(
+            {
+                "event_id": "$primary",
+                "sender": _AGENT_USER_ID,
+                "origin_server_ts": 1_000,
+                "type": "m.room.message",
+                "content": dict(primary.args[2]),
+            },
+        )
+        assert isinstance(prior, nio.Event)
+
+        async def rejoin() -> None:
+            await admit_room_membership(alice, _ROOM_ID, "leave", source=DepartureSource.LOCAL)
+            await admit_room_membership(alice, _ROOM_ID, "join")
+
+        async def read_history(*_args: object, **_kwargs: object) -> nio.RoomMessagesResponse:
+            if leave_during_copy_scan and history.await_count == 2:
+                await rejoin()
+            return nio.RoomMessagesResponse(room_id=_ROOM_ID, chunk=[prior], start="start", end=None)
+
+        recovery = _gateway(tmp_path, alice, sending_device_id=recovery_device, large_message_strategy="split")
+        history = AsyncMock(side_effect=read_history)
+        recovery.deps.runtime.client.room_messages = history
+        if not leave_during_copy_scan:
+            await rejoin()
+        sent = AsyncMock(return_value=DeliveredMatrixEvent("$unwanted-tail", {}))
+        with patch("mindroom.delivery_gateway.send_frozen_outcome", sent):
+            recovered = await recovery.recover_deliveries()
+
+        assert recovered == RecoveryOutcome(recovered=1)
+        adopted = await _turn_row(alice, DeliveryStage.FINAL)
+        assert adopted.acknowledged_event_id == "$primary"
+        assert not adopted.retired
+        sent.assert_not_awaited()
+        assert history.await_count == (2 if leave_during_copy_scan else 1)
 
     async def test_delivery_identity_is_included_in_the_validated_event_size(
         self,

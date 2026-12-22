@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, ClassVar
 
 from mindroom.llm.usage import MessageMetrics
@@ -25,9 +26,11 @@ CONNECTION_ERROR = "connection_error"
 SAFEGUARD_REFUSAL = "refusal"
 # An enterprise data loss prevention block must not be sent to another route.
 DLP_BLOCKED = "dlp_blocked"
-# A Codex send was not permitted under the named connection's included-usage policy.
+# A Codex send was not permitted and the guard did not verify ordinary included-usage exhaustion.
 CODEX_INCLUDED_USAGE_BLOCKED = "codex_included_usage_blocked"
 NOT_REROUTABLE_CODES = frozenset({DLP_BLOCKED, CODEX_INCLUDED_USAGE_BLOCKED})
+# The guard verified ordinary included-usage exhaustion before sending to Codex.
+CODEX_INCLUDED_USAGE_EXHAUSTED = "codex_included_usage_exhausted"
 # The marker of a request whose route has no credential at all, so the reply can say how to add one.
 MISSING_API_KEY = "missing_api_key"
 # This requester must connect their own account in Connections.
@@ -59,7 +62,7 @@ class ProviderError(Exception):
     ``provider`` is the provider name of the adapter that raised. ``code`` is a marker MindRoom sets for a failure
     its type alone does not tell apart, one of those above, and ``provider_code`` is the code the provider sent, such
     as ``context_length_exceeded``, kept apart so it never reads as a marker.
-    ``retry_after_seconds`` is how long the provider's ``Retry-After`` header asked to wait before a retry.
+    ``retry_after_seconds`` is how long the provider indicates to wait before trying the route again.
     ``rejected_media`` holds the ids of the request's media items the failure points to: an attachment MindRoom could
     not read or download, or the attachments a provider's rejection names. For an ``InvalidRequest`` the media fallback
     leaves out only those, when the rest of the request's media can still go. ``replay_stripped`` marks the failure
@@ -97,6 +100,18 @@ class ProviderError(Exception):
         self.retry_budget: object | None = None
 
 
+class CodexIncludedUsageExhausted(ProviderError):  # noqa: N818
+    """A fresh pre-send guard check verified exhaustion of the selected Codex subscription."""
+
+    def __init__(self, message: str, *, provider: str, retry_after_seconds: float | None = None) -> None:
+        super().__init__(
+            message,
+            provider=provider,
+            code=CODEX_INCLUDED_USAGE_EXHAUSTED,
+            retry_after_seconds=retry_after_seconds,
+        )
+
+
 class AuthenticationFailed(ProviderError):  # noqa: N818
     """The provider rejected the request's credentials, or the route has none; a retry cannot succeed."""
 
@@ -108,8 +123,18 @@ class ContextWindowExceeded(ProviderError):  # noqa: N818
     """
 
 
+@dataclass(frozen=True, slots=True)
+class InlineFileRejection:
+    """A recognized file-only rejection: nonempty IDs are exact, empty IDs have no learnable route."""
+
+    ids: frozenset[str]
+    route: str | None
+
+
 class InvalidRequest(ProviderError):  # noqa: N818
     """The provider rejected the request body; retrying the same body cannot succeed."""
+
+    inline_file_rejection: InlineFileRejection | None = None  # None means no recognized inline file rejection.
 
 
 class ToolFreeRequestUnsupported(ProviderError):  # noqa: N818
@@ -222,6 +247,7 @@ def fails_over(error: BaseException) -> bool:
         return False
     if isinstance(error, ModelSafeguardRefusal) or error.code in {
         SAFEGUARD_REFUSAL,
+        CODEX_INCLUDED_USAGE_EXHAUSTED,
         QUOTA_EXHAUSTED,
         TOKENS_PER_MINUTE,
         TLS_CERTIFICATE_ERROR,
@@ -242,6 +268,7 @@ def fails_over(error: BaseException) -> bool:
 
 __all__ = [
     "CODEX_INCLUDED_USAGE_BLOCKED",
+    "CODEX_INCLUDED_USAGE_EXHAUSTED",
     "CONNECTION_ERROR",
     "DLP_BLOCKED",
     "ENCRYPTED_REPLAY_REJECTED",
@@ -257,7 +284,9 @@ __all__ = [
     "TOKENS_PER_MINUTE",
     "TRANSPORT_TIMEOUT",
     "AuthenticationFailed",
+    "CodexIncludedUsageExhausted",
     "ContextWindowExceeded",
+    "InlineFileRejection",
     "InvalidRequest",
     "ModelOutputLimitError",
     "ModelSafeguardRefusal",

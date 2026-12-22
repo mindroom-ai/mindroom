@@ -19,6 +19,7 @@ from mindroom.agent_cli.main import _parse_arguments, _read_call_arguments, main
 from mindroom.script_runs.launch_contract import RUN_ID_ENV, digest_arguments
 from mindroom.script_runs.transport import ScriptGatewayTransport
 from mindroom.shell.output import format_shell_completion
+from mindroom.tool_system.tool_access import ToolKey
 from tests.workers_run_frames import FakeHTTPResponse, command_frames
 
 
@@ -91,10 +92,7 @@ def test_call_arguments_are_given_once(capsys: pytest.CaptureFixture[str]) -> No
     assert "give tool arguments once" in capsys.readouterr().err
 
 
-def test_omitted_function_and_malformed_selectors(capsys: pytest.CaptureFixture[str]) -> None:
-    described = _parse_arguments(["tools", "describe", "pull_requests"])
-    assert (described.toolkit, described.function) == ("pull_requests", None)
-
+def test_omitted_function(capsys: pytest.CaptureFixture[str]) -> None:
     for argv, expected_fn, expected_args in [
         (["tools", "call", "pull_requests", '{"a":1}'], None, {"a": 1}),
         (["tools", "call", "pull_requests", "--json", '{"a":1}'], None, {"a": 1}),
@@ -105,12 +103,6 @@ def test_omitted_function_and_malformed_selectors(capsys: pytest.CaptureFixture[
         assert (parsed.toolkit, parsed.function) == ("pull_requests", expected_fn)
         assert _read_call_arguments(parsed) == expected_args
 
-    for action in ("describe", "call"):
-        for bad in ("", ".", "a.", ".b"):
-            with pytest.raises(SystemExit):
-                _parse_arguments(["tools", action, bad])
-            assert "needs TOOLKIT, TOOLKIT FUNCTION, or TOOLKIT.FUNCTION" in capsys.readouterr().err
-
     for argv in (
         ["tools", "call", "pull_requests", '{"a":1}', '{"b":2}'],
         ["tools", "call", "pull_requests", '{"a":1}', "--json", '{"b":2}'],
@@ -118,6 +110,13 @@ def test_omitted_function_and_malformed_selectors(capsys: pytest.CaptureFixture[
         with pytest.raises(SystemExit):
             _parse_arguments(argv)
         assert "give tool arguments once" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("action", ["describe", "call"])
+@pytest.mark.parametrize("selector", ["", ".", "a.", ".b"])
+def test_malformed_tool_selector_suggests_exact_names(action, selector, capsys) -> None:
+    assert main(["tools", action, selector]) == 2
+    assert "needs TOOLKIT, FUNCTION, TOOLKIT FUNCTION, or TOOLKIT.FUNCTION" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(
@@ -258,9 +257,19 @@ def test_help_and_imports_need_no_runtime() -> None:
         check=False,
     )
     assert result.returncode == 0, result.stderr
-    assert "tools" in result.stdout
     output = " ".join(result.stdout.split())
+    assert "describe or call: TOOLKIT, FUNCTION, TOOLKIT FUNCTION, or TOOLKIT.FUNCTION" in output
     assert "run Python with pre-imported tool(), foreach(), parallel(), and large raw results" in output
+
+
+@pytest.mark.parametrize("helper", ["tool", "describe_tool"])
+def test_python_malformed_tool_selector_suggests_exact_names(helper, capsys, monkeypatch) -> None:
+    monkeypatch.delenv(RUN_ID_ENV, raising=False)
+    monkeypatch.setenv("MINDROOM_AGENT_CLI_URL", "http://127.0.0.1:9")
+    monkeypatch.setenv("MINDROOM_AGENT_CLI_TOKEN", "test-grant")
+    assert main(["python", "-c", f"{helper}('calculator.')"]) == 1
+    advice = f"{helper}() requires TOOLKIT, FUNCTION, TOOLKIT and FUNCTION, or TOOLKIT.FUNCTION"
+    assert advice in capsys.readouterr().err
 
 
 def test_help_says_what_workers_run_needs(capsys: pytest.CaptureFixture[str]) -> None:
@@ -483,7 +492,7 @@ def _script_gateway(
         receipt = {
             "run_id": "run-1",
             "call_id": "call-1",
-            "toolkit_name": payload["toolkit_name"],
+            "toolkit_name": payload.get("toolkit_name", ""),
             "function_name": payload["function_name"],
             "arguments_digest": digest_arguments(payload["arguments"]),
             "state": state,
@@ -498,23 +507,25 @@ def _script_gateway(
     return submitted
 
 
-def test_a_background_script_calls_tools_with_its_own_capability(capsys, monkeypatch, tmp_path) -> None:
-
+@pytest.mark.parametrize("toolkit", ["math_notebook", None], ids=["dotted", "bare"])
+def test_background_cli_calls_with_script_capability(toolkit, capsys, monkeypatch, tmp_path) -> None:
     _in_background_script(monkeypatch, tmp_path)
-    submitted = _script_gateway(monkeypatch, "completed", result={"messages": 3})
-    # Arguments may share a name with the SDK's own parameters.
-    arguments = {"query": "launch", "function_name": "kept"}
+    outcome = '{"operation": "addition", "result": 3}'
+    submitted = _script_gateway(monkeypatch, "completed", result=outcome)
+    arguments = {"function_name": "add", "a": 1, "b": 2}
+    selector = f"{toolkit}.evaluate_function" if toolkit else "evaluate_function"
 
-    assert main(["tools", "call", "slack.slack_read", json.dumps(arguments)]) == 0
+    assert main(["tools", "call", selector, json.dumps(arguments)]) == 0
     assert json.loads(capsys.readouterr().out) == {
-        "toolkit": "slack",
-        "function": "slack_read",
+        "toolkit": toolkit,
+        "function": "evaluate_function",
         "status": "completed",
-        "outcome": {"messages": 3},
+        "outcome": outcome,
     }
-    assert [(call["toolkit_name"], call["function_name"], call["arguments"]) for call in submitted] == [
-        ("slack", "slack_read", arguments),
-    ]
+    expected = {"run_id": "run-1", "call_id": "call-1", "function_name": "evaluate_function", "arguments": arguments}
+    if toolkit is not None:
+        expected["toolkit_name"] = toolkit
+    assert submitted == [expected]
 
 
 @pytest.mark.parametrize(
@@ -558,22 +569,6 @@ def test_a_background_script_is_offered_only_tool_calls(argv, capsys, monkeypatc
     _in_background_script(monkeypatch, tmp_path)
     assert main(argv) == 2
     assert "background script" in json.loads(capsys.readouterr().out)["error"]
-
-
-def test_a_background_script_refuses_omitted_function_without_calling_sdk(
-    capsys: pytest.CaptureFixture[str],
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path,
-) -> None:
-    _in_background_script(monkeypatch, tmp_path)
-
-    def fail_sdk() -> object:
-        pytest.fail("background script must refuse omitted function before instantiating MindRoomTools")
-
-    monkeypatch.setattr("mindroom.agent_cli.main.MindRoomTools", fail_sdk)
-    assert main(["tools", "call", "pull_requests", '{"action":"list"}']) == 2
-    error = json.loads(capsys.readouterr().out)["error"]
-    assert "TOOLKIT FUNCTION or TOOLKIT.FUNCTION" in error
 
 
 def test_a_background_script_prints_a_result_at_the_gateway_limit(capsys, monkeypatch, tmp_path) -> None:
@@ -652,7 +647,7 @@ def _completed(outcome: object) -> dict[str, object]:
     return {"status": "completed", "outcome": outcome}
 
 
-def test_workers_run_sends_one_shell_call_that_names_the_worker(capsys, monkeypatch) -> None:
+def test_workers_run_sends_one_explicit_worker_call(capsys, monkeypatch) -> None:
     """Everything after ``--`` is the command, and the call is read however long it takes."""
     sent = _worker_client(
         monkeypatch,
@@ -665,7 +660,7 @@ def test_workers_run_sends_one_shell_call_that_names_the_worker(capsys, monkeypa
     assert main([*argv, "--", "bash", "e2e/shard.sh", "--timeout", "3"]) == 0
 
     [call] = sent
-    assert (call["operation"], call["toolkit"], call["function"]) == ("tools.call", "shell", "run_shell_command")
+    assert (call["operation"], call["toolkit"], call["function"]) == ("tools.call", "shell", "run_worker_command")
     # `--tail` stays an argument of the call, so approval, hooks and audit see the call they saw before streaming.
     assert call["arguments"] == {
         "args": ["bash", "e2e/shard.sh", "--timeout", "3"],
@@ -966,7 +961,7 @@ def test_workers_run_prints_the_error_when_output_auto_save_fails(capsys, monkey
 
     result = format_shell_completion("finished", None, return_code=0)
     policy = ToolOutputFilePolicy(tmp_path, max_bytes=1, auto_save_threshold_bytes=1)
-    outcome = project_cli_result(f"[worker: w]\n{result}", policy, "run_shell_command")
+    outcome = project_cli_result(f"[worker: w]\n{result}", policy, ToolKey("shell", "run_worker_command"))
     _worker_client(monkeypatch, _completed(outcome))
 
     assert main(["workers", "run", "w", "--", "true"]) == 255

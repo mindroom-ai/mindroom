@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import importlib
 import json
+import math
 import os
 import re
 from dataclasses import dataclass, field
@@ -15,6 +16,7 @@ from typing import TYPE_CHECKING, Literal, TypedDict, Union, cast, get_args, get
 import pydantic
 
 from mindroom import yaml_io
+from mindroom.config.worker_backend import WorkerBackendError
 from mindroom.constants import kubernetes_worker_storage_subpath_prefix, runtime_env_values
 from mindroom.matrix.identity import try_parse_historical_matrix_user_id
 from mindroom.private_storage.private_instance_identity_store import (
@@ -24,13 +26,13 @@ from mindroom.private_storage.private_instance_identity_store import (
 from mindroom.runtime_env_policy import (
     CREDENTIALS_ENCRYPTION_KEY_ENV,
     KUBERNETES_WORKER_BACKEND_CONFIG_ENV_BY_KEY,
+    SANDBOX_RUNTIME_ENV_BY_KEY,
     TAILNET_SSH_SECRET_ENV_NAMES,
     WORKER_BACKEND_ENV,
     WORKER_COMPUTER_ENABLED_ENV,
     credentials_encryption_key_value,
 )
 from mindroom.tool_system.worker_routing import resolved_worker_key_scope
-from mindroom.workers.backend import WorkerBackendError
 from mindroom.workers.backends._config_helpers import (
     read_bool_env,
     read_env,
@@ -51,6 +53,7 @@ from mindroom.workers.models import (
     LABEL_WORKER_SANDBOX,
     SCRIPT_RESOURCE_PROFILE_NAMES,
     WORKER_SSH_PORT,
+    WorkerEnvironment,
 )
 
 if TYPE_CHECKING:
@@ -62,9 +65,12 @@ if TYPE_CHECKING:
 
 __all__ = [
     "NAMED_WORKERS_MAX_ENV",
+    "SCRATCH_WORKER_LABEL",
     "KubernetesWorkerBackendConfig",
     "configured_named_workers_max",
     "configured_sandbox_mount_blocking_runtime_class",
+    "configured_worker_environments",
+    "configured_worker_image",
     "kubernetes_backend_cleanup_signature",
     "kubernetes_backend_config_signature",
     "resolve_kubeconfig_paths",
@@ -127,7 +133,51 @@ _MEMORY_LIMIT_ENV = KUBERNETES_WORKER_BACKEND_CONFIG_ENV_BY_KEY["memory_limit"]
 _CPU_REQUEST_ENV = KUBERNETES_WORKER_BACKEND_CONFIG_ENV_BY_KEY["cpu_request"]
 _CPU_LIMIT_ENV = KUBERNETES_WORKER_BACKEND_CONFIG_ENV_BY_KEY["cpu_limit"]
 _TMP_SIZE_LIMIT_ENV = KUBERNETES_WORKER_BACKEND_CONFIG_ENV_BY_KEY["tmp_size_limit"]
+_EPHEMERAL_STORAGE_REQUEST_ENV = KUBERNETES_WORKER_BACKEND_CONFIG_ENV_BY_KEY["ephemeral_storage_request"]
 _USER_RESOURCES_JSON_ENV = KUBERNETES_WORKER_BACKEND_CONFIG_ENV_BY_KEY["user_resources_json"]
+_WORKER_ENVIRONMENTS_ENV = KUBERNETES_WORKER_BACKEND_CONFIG_ENV_BY_KEY["worker_environments_json"]
+_ENVIRONMENT_ALIAS = re.compile(r"[a-z][a-z0-9-]{0,31}")
+_PINNED_IMAGE = re.compile(r"[a-z0-9][a-z0-9./:_-]{0,254}@sha256:[a-f0-9]{64}")
+
+
+def _worker_environments(raw: str) -> dict[str, WorkerEnvironment]:
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        parsed = None
+    msg = f"{_WORKER_ENVIRONMENTS_ENV} must map simple aliases to digest-pinned images and short public descriptions."
+    if not isinstance(parsed, dict) or len(parsed) > 32:
+        raise WorkerBackendError(msg)
+    result = {}
+    for alias, entry in sorted(parsed.items()):
+        if (
+            not _ENVIRONMENT_ALIAS.fullmatch(alias)
+            or not isinstance(entry, dict)
+            or entry.keys() != {"image", "description"}
+        ):
+            raise WorkerBackendError(msg)
+        image, description = entry["image"], entry["description"]
+        if (
+            not isinstance(image, str)
+            or not _PINNED_IMAGE.fullmatch(image)
+            or not isinstance(description, str)
+            or not 1 <= len(description.strip()) <= 120
+            or not description.isprintable()
+        ):
+            raise WorkerBackendError(msg)
+        result[alias] = WorkerEnvironment(alias, image, description.strip())
+    return result
+
+
+def configured_worker_environments(runtime_paths: RuntimePaths) -> dict[str, WorkerEnvironment]:
+    """Read the primary-only environment catalog without building a Kubernetes client."""
+    if runtime_paths.env_flag(SANDBOX_RUNTIME_ENV_BY_KEY["runner_mode"]):
+        return {}
+    return _worker_environments(runtime_paths.env_value(_WORKER_ENVIRONMENTS_ENV, default=""))
+
+
 _SCRIPT_RESOURCE_PROFILES_JSON_ENV = KUBERNETES_WORKER_BACKEND_CONFIG_ENV_BY_KEY["script_resource_profiles_json"]
 _DEFAULT_SCRIPT_RESOURCE_PROFILE_ENV = KUBERNETES_WORKER_BACKEND_CONFIG_ENV_BY_KEY["default_script_resource_profile"]
 _ENABLE_SERVICE_LINKS_ENV = KUBERNETES_WORKER_BACKEND_CONFIG_ENV_BY_KEY["enable_service_links"]
@@ -172,6 +222,11 @@ _EXTRA_VOLUME_QUANTITY_PATHS = (
         "resourceFieldRef|resource_field_ref",
         "divisor",
     ),
+)
+SCRATCH_WORKER_LABEL = "mindroom.ai/off-cluster-scratch"
+_SCRATCH_URL_ENV = KUBERNETES_WORKER_BACKEND_CONFIG_ENV_BY_KEY["scratch_url_template"]
+_SCRATCH_URL_RE = re.compile(
+    r"https://(?P<host>[a-z0-9.{}-]+)(?::(?P<port>[0-9]{1,5}))?(?P<path>(?:/[a-zA-Z0-9._~{}-]+)*)/?",
 )
 _DNS_SUBDOMAIN_RE = re.compile(
     r"[a-z0-9](?:[-a-z0-9]*[a-z0-9])?(?:\.[a-z0-9](?:[-a-z0-9]*[a-z0-9])?)*",
@@ -473,6 +528,37 @@ def _read_extra_volumes_env(env: Mapping[str, str]) -> tuple[dict[str, object], 
     return _canonical_manifests(volumes, _EXTRA_VOLUME_QUANTITY_PATHS, "V1Volume", _EXTRA_VOLUMES_JSON_ENV)
 
 
+def _validate_scratch_config(config: KubernetesWorkerBackendConfig) -> None:
+    """Validate scratch settings before any backend provisioning or routing."""
+    template = config.scratch_url_template
+    if template is None:
+        return
+    if config.auth_secret_name is not None or config.enable_service_links:
+        msg = "Off-cluster scratch workers require per-worker auth and no Kubernetes service links."
+        raise WorkerBackendError(msg)
+    if not math.isfinite(config.named_worker_max_age_seconds) or config.named_worker_max_age_seconds < 1:
+        msg = "Off-cluster scratch workers require a positive, finite maximum age."
+        raise WorkerBackendError(msg)
+    match = _SCRATCH_URL_RE.fullmatch(template)
+    if match is not None and template.count("{worker}") == 1:
+        labels = match["host"].split(".")
+        segments = match["path"].split("/")[1:]
+        dns_host = match["host"].replace("{worker}", "worker")
+        if (
+            ("{worker}" in labels or "{worker}" in segments)
+            and _DNS_SUBDOMAIN_RE.fullmatch(dns_host) is not None
+            and len(match["host"].replace("{worker}", "w" * 63)) <= 253
+            and all(len(label) <= 63 for label in labels)
+            and all(
+                part == "{worker}" or (not ({"{", "}"} & set(part)) and part not in {".", ".."}) for part in segments
+            )
+            and (match["port"] is None or 0 < int(match["port"]) <= 65535)
+        ):
+            return
+    msg = f"{_SCRATCH_URL_ENV} must be an HTTPS URL with one literal {{worker}} DNS label or path segment."
+    raise WorkerBackendError(msg)
+
+
 @dataclass(frozen=True, slots=True)
 class KubernetesWorkerBackendConfig:
     """Resolved environment-backed configuration for the Kubernetes provider."""
@@ -509,6 +595,7 @@ class KubernetesWorkerBackendConfig:
     runtime_class_name: str | None = None
     runtime_class_preserves_inodes: bool = False
     tmp_size_limit: str | None = None
+    ephemeral_storage_request: str | None = None
     user_resources: dict[str, dict[str, dict[str, str]]] = field(default_factory=dict)
     image_pull_secrets: tuple[str, ...] = ()
     # A named worker is removed once no call has run in it for the idle timeout, or once it reaches the maximum age.
@@ -519,9 +606,16 @@ class KubernetesWorkerBackendConfig:
     # How long a call waits for a ready worker to finish preparing itself before it runs in the worker as it is.
     setup_timeout_seconds: float = _DEFAULT_SETUP_TIMEOUT_SECONDS
     tailnet_ssh_release_id: str | None = None
+    scratch_url_template: str | None = None
+
+    @property
+    def scratch_only(self) -> bool:
+        """Whether the backend provisions only isolated off-cluster scratch workers."""
+        return self.scratch_url_template is not None
 
     def __post_init__(self) -> None:
         """Validate and normalize Kubernetes configuration."""
+        _validate_scratch_config(self)
         if self.named_workers_max < 0:
             msg = f"{NAMED_WORKERS_MAX_ENV} must be non-negative."
             raise WorkerBackendError(msg)
@@ -531,7 +625,7 @@ class KubernetesWorkerBackendConfig:
         if self.worker_port == WORKER_SSH_PORT:
             msg = f"{_PORT_ENV} cannot be {WORKER_SSH_PORT}; that port is reserved for SSH."
             raise WorkerBackendError(msg)
-        for label in (LABEL_TAILNET_SSH, LABEL_TAILNET_SSH_RELEASE, LABEL_WORKER_SANDBOX):
+        for label in (LABEL_TAILNET_SSH, LABEL_TAILNET_SSH_RELEASE, LABEL_WORKER_SANDBOX, SCRATCH_WORKER_LABEL):
             if label in self.extra_labels:
                 msg = f"{_EXTRA_LABELS_JSON_ENV} must not set {label}; MindRoom sets it on eligible workers."
                 raise WorkerBackendError(msg)
@@ -602,13 +696,15 @@ class KubernetesWorkerBackendConfig:
         """Build Kubernetes worker configuration from one explicit runtime context."""
         env = runtime_env_values(runtime_paths)
         namespace = read_env(env, _NAMESPACE_ENV) or read_env(env, _POD_NAMESPACE_ENV) or "default"
-        image = read_env(env, _IMAGE_ENV)
+        image = configured_worker_image(runtime_paths)
         if not image:
             msg = f"{_IMAGE_ENV} must be set when {WORKER_BACKEND_ENV}=kubernetes."
             raise WorkerBackendError(msg)
 
-        storage_pvc_name = read_env(env, _STORAGE_PVC_ENV)
-        if not storage_pvc_name:
+        _worker_environments(read_env(env, _WORKER_ENVIRONMENTS_ENV))
+        scratch_url_template = read_env(env, _SCRATCH_URL_ENV) or None
+        storage_pvc_name = read_env(env, _STORAGE_PVC_ENV) or ""
+        if not storage_pvc_name and scratch_url_template is None:
             msg = f"{_STORAGE_PVC_ENV} must be set when {WORKER_BACKEND_ENV}=kubernetes."
             raise WorkerBackendError(msg)
 
@@ -633,6 +729,7 @@ class KubernetesWorkerBackendConfig:
             runtime_class_name=runtime_class_name,
             runtime_class_preserves_inodes=runtime_class_preserves_inodes,
             storage_pvc_name=storage_pvc_name,
+            scratch_url_template=scratch_url_template,
             storage_mount_path=read_env(env, _STORAGE_MOUNT_PATH_ENV, _DEFAULT_STORAGE_MOUNT_PATH)
             or _DEFAULT_STORAGE_MOUNT_PATH,
             storage_subpath_prefix=read_env(env, _STORAGE_SUBPATH_PREFIX_ENV),
@@ -664,6 +761,7 @@ class KubernetesWorkerBackendConfig:
             ),
             reconcile_pod_templates=read_bool_env(env, _RECONCILE_POD_TEMPLATES_ENV, default=True),
             tmp_size_limit=read_env(env, _TMP_SIZE_LIMIT_ENV) or None,
+            ephemeral_storage_request=read_env(env, _EPHEMERAL_STORAGE_REQUEST_ENV) or None,
             user_resources=_read_user_resources_env(env),
             named_worker_idle_timeout_seconds=read_float_env(
                 env,
@@ -678,6 +776,11 @@ class KubernetesWorkerBackendConfig:
             named_workers_max=configured_named_workers_max(runtime_paths),
             setup_timeout_seconds=read_float_env(env, _SETUP_TIMEOUT_ENV, _DEFAULT_SETUP_TIMEOUT_SECONDS),
         )
+
+
+def configured_worker_image(runtime_paths: RuntimePaths) -> str | None:
+    """Read the default Kubernetes runner image without loading unrelated backend settings."""
+    return (runtime_paths.env_value(_IMAGE_ENV) or "").strip() or None
 
 
 def configured_named_workers_max(runtime_paths: RuntimePaths) -> int:
@@ -756,14 +859,22 @@ def kubernetes_backend_config_signature(
         auth_token or "",
         str(storage_root),
     )
+    if config.scratch_url_template is not None:
+        signature = (*signature, f"scratch:{config.scratch_url_template}")
     if config.runtime_class_name is not None:
         signature = (*signature, f"runtime-class:{config.runtime_class_name}")
     if config.runtime_class_preserves_inodes:
         signature = (*signature, "runtime-class-preserves-inodes")
     if config.tailnet_ssh_release_id is not None:
         signature = (*signature, f"tailnet-ssh-release:{config.tailnet_ssh_release_id}")
-    if config.tmp_size_limit is not None:
-        signature = (*signature, f"tmp-size-limit:{config.tmp_size_limit}")
+    signature += tuple(
+        f"{key}:{value}"
+        for key, value in (
+            ("tmp-size-limit", config.tmp_size_limit),
+            ("ephemeral-storage-request", config.ephemeral_storage_request),
+        )
+        if value is not None
+    )
     if config.user_resources:
         signature = (*signature, f"user-resources:{stable_signature_json(config.user_resources)}")
     if config.image_pull_secrets:
@@ -800,6 +911,7 @@ def kubernetes_backend_cleanup_signature(
         config.auth_secret_name or "",
         _kubernetes_cleanup_client_identity(runtime_paths),
         str(storage_root),
+        *(("scratch",) if config.scratch_url_template is not None else ()),
     )
 
 

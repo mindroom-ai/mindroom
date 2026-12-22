@@ -18,9 +18,11 @@ import pytest_asyncio
 
 from mindroom.approval import manager as approval_manager
 from mindroom.budgets.run_budget import lookup_workflow_budget_binding
-from mindroom.delegation import continuation, recovery
+from mindroom.config.approval import ApprovalRuleConfig
+from mindroom.delegation import continuation, execution, recovery
 from mindroom.delegation.background import delegation_child
-from mindroom.delegation.lifecycle import child_own_usage
+from mindroom.delegation.fork_policy import FORK_POLICY
+from mindroom.delegation.lifecycle import child_own_usage, note_child_run_id
 from mindroom.delegation.recovery import read_child_run
 from mindroom.delegation.state import child_card_id
 from mindroom.event_journal.approval_calls import CallKey, tool_job_run_id
@@ -28,10 +30,11 @@ from mindroom.event_journal.approval_cards import ApprovalDecisionMetadata
 from mindroom.event_journal.opening import _event_journal_sqlite_path
 from mindroom.event_journal.tool_jobs import TERMINAL_STATUSES
 from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
+from mindroom.script_runs.broker import ScriptRuntimeUnavailableError
 from mindroom.tool_jobs.instances import get_background_runtime
 from mindroom.workflow_runs import engine as engine_module
 from mindroom.workflow_runs.models import WorkflowNodeState, WorkflowRunState
-from tests.fakes.scripted_model import answer, calls, tool_call, usage
+from tests.fakes.scripted_model import Await, answer, calls, tool_call, usage
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.tool_job_helpers import (
     _JOB_CARD_PRINCIPAL,
@@ -40,6 +43,7 @@ from tests.tool_job_helpers import (
     reserve_job_card,
     wait_for_status,
 )
+from tests.workflow_fork_helpers import ask, configure_model_switch, fork
 from tests.workflow_helpers import NodeFailed, WorkflowStack, workflow_stack
 
 if TYPE_CHECKING:
@@ -48,6 +52,8 @@ if TYPE_CHECKING:
 
     from mindroom.approval.tool_approval import BackgroundScriptToolOrigin
     from mindroom.config.models import ModelPricing
+    from mindroom.constants import RuntimePaths
+    from mindroom.delegation.state import DelegationChild
     from mindroom.event_journal.approval_calls import BackgroundApprovalDecision
     from mindroom.workflow_runs.models import WorkflowNode
 
@@ -67,6 +73,7 @@ class _Cards:
     posted: list[str] = field(default_factory=list)
     """The cards in the room, by the child's call: a call that has its card gets no second one."""
     transport: FakeApprovalTransport = field(default_factory=FakeApprovalTransport)
+    node_key: str = "@0"
 
     async def request_background_approval(
         self,
@@ -85,7 +92,7 @@ class _Cards:
         return decision
 
     def _call(self, call_id: str) -> tuple[str, str]:
-        job = self.stack.node_job("@0")
+        job = self.stack.node_job(self.node_key)
         return tool_job_run_id(job.job_id), child_card_id(delegation_child(job).delegation_id, call_id)
 
     async def decide(self, call_id: str, status: str = "approved") -> None:
@@ -347,6 +354,193 @@ async def test_crash_on_either_side_of_an_approval_decision_does_not_repeat_a_wr
     assert (cards.posted, sorted(gated.counting_tool.lines)) == (["c1", "c2", "c3"], ["a", "b", "c"])
     # One more request: the answer after the approved calls. The task was not sent a second time.
     assert (len(gated.models["watcher"].requests), requests) == (1, 2)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("restart", [False, True], ids=["live-reload", "restart"])
+async def test_fork_approval_cannot_resume_on_replaced_endpoint(gated: WorkflowStack, restart: bool) -> None:
+    """An approved tool cannot resume a fork on a destination not pinned by its cut."""
+    cards: _Cards = gated.cards  # type: ignore[attr-defined]
+    cards.node_key = "@3"
+    gated.child_script(answer("parent finding"), calls(tool_call("append", "held", line="must not write")))
+    prefix: tuple[tuple[str, str, dict[str, object]], ...] = (
+        ("@0", "session", {"name": "parent"}),
+        ("@1", "turn", {"session": "@0", "turn": 1, "message": "investigate"}),
+        ("@2", "session", {"fork": "@0", "turn": 1, "name": "branch"}),
+    )
+    for key, kind, args in prefix:
+        await gated.result(key, kind, args)
+    turn: dict[str, object] = {"session": "@2", "turn": 1, "message": "follow up"}
+    await gated.submit("@3", "turn", turn)
+    await gated.until(lambda: cards.asked == ["held"] and _node(gated, "@3").waiting_on == "approval")
+    assert any(m.content == "parent finding" for m in gated.models["watcher"].requests[-1].messages)
+    if restart:
+        await gated.restart(kill=True)
+    gated.context.config.models["default"].host = "https://replacement.example.test"
+    model = gated.child_script(answer("must not run"))
+    if restart:
+        await gated.continue_agents()
+        assert await gated.recover() == [gated.run_id]
+        for key, kind, args in prefix:
+            assert (await gated.submit(key, kind, args)).cached
+    await cards.decide("held")
+
+    with pytest.raises(NodeFailed, match="model, persona, tools or worker policy changed"):
+        await gated.result("@3", "turn", turn)
+    assert not model.requests
+    assert not gated.counting_tool.lines
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("changed", "restart"),
+    [(False, False), (True, False), (True, True)],
+    ids=["same-policy", "reload", "restart"],
+)
+async def test_ordinary_approval_resume_cannot_attest_to_mixed_fork_history(
+    gated: WorkflowStack,
+    changed: bool,
+    restart: bool,
+) -> None:
+    """An ordinary approval still runs, but restoring the old config cannot make mixed history forkable."""
+    cards: _Cards = gated.cards  # type: ignore[attr-defined]
+    cards.node_key = "@1"
+    config = live = gated.context.config
+    gated.context = replace(gated.context, config_provider=lambda: live)
+    gated.child_script(calls(tool_call("append", "held", line="approved")))
+    source = {"name": "parent", "model": "default"}
+    turn = ask("@0", 1, "Investigate")
+    await gated.result("@0", "session", source)
+    await gated.submit("@1", "turn", turn)
+    await gated.until(lambda: cards.asked == ["held"] and _node(gated, "@1").waiting_on == "approval")
+    if restart:
+        await gated.restart(kill=True)
+        gated.context = replace(gated.context, config_provider=lambda: live)
+    durable_checked = False
+    if changed:
+        live = config.model_copy(deep=True)
+        live.models["default"].host = "https://replacement.example.test"
+
+        async def check_durable_evidence() -> None:
+            nonlocal durable_checked
+            child = delegation_child(gated.node_job("@1"))
+            stored = await read_child_run(child, live, gated.context.runtime_paths)
+            assert stored is not None
+            assert stored.metadata is not None
+            assert stored.metadata[FORK_POLICY] is None
+            durable_checked = True
+
+        gated.counting_tool.after_effect = check_durable_evidence
+
+    async def restore_original() -> None:
+        nonlocal live
+        assert (live is not config) == changed
+        live = config
+
+    gated.child_script([Await(restore_original), *answer("source finding")])
+    if restart:
+        await gated.continue_agents()
+        assert await gated.recover() == [gated.run_id]
+        assert (await gated.submit("@0", "session", source)).cached
+    await cards.decide("held")
+    assert await gated.result("@1", "turn", turn) == "source finding"
+    assert gated.counting_tool.lines == ["approved"]
+    assert durable_checked == changed
+    branch = fork("@0", 1, "branch")
+    if changed:
+        with pytest.raises(NodeFailed, match="exact session history is unavailable"):
+            await gated.result("@2", "session", branch)
+    else:
+        await gated.result("@2", "session", branch)
+
+
+@pytest.mark.asyncio
+async def test_fork_rechecks_authorized_route_after_approved_model_switch(
+    gated: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An approved switch can finish its predecessor but cannot send history to a newly changed destination."""
+    cards: _Cards = gated.cards  # type: ignore[attr-defined]
+    cards.node_key = "@3"
+    switch = configure_model_switch(gated)
+    config = live = gated.context.config
+    config.tool_approval.rules.append(ApprovalRuleConfig(match="thread_model", action="require_approval"))
+    gated.context = replace(gated.context, config_provider=lambda: live)
+    model = gated.child_script(answer("source finding"), calls(switch), answer("replacement finding"))
+
+    async def reload_after_switch(
+        child: DelegationChild,
+        run_id: str,
+        paths: RuntimePaths,
+        *,
+        model_name: str,
+        requested_model_name: str | None = None,
+    ) -> None:
+        nonlocal live
+        await note_child_run_id(child, run_id, paths, model_name=model_name, requested_model_name=requested_model_name)
+        assert model_name == "alternate"
+        live = config.model_copy(deep=True)
+        live.models["alternate"].host = "https://replacement.example.test"
+
+    monkeypatch.setattr(execution, "note_child_run_id", reload_after_switch)
+    await gated.result("@0", "session", {"name": "parent", "model": "default"})
+    await gated.result("@1", "turn", ask("@0", 1, "Investigate"))
+    await gated.result("@2", "session", fork("@0", 1, "branch"))
+    turn = ask("@2", 1, "Follow up")
+    await gated.submit("@3", "turn", turn)
+    await gated.until(lambda: cards.asked == ["switch"] and _node(gated, "@3").waiting_on == "approval")
+    await cards.decide("switch")
+    with pytest.raises(NodeFailed, match="model, persona, tools or worker policy changed"):
+        await gated.result("@3", "turn", turn)
+    assert live is not config
+    assert len(model.requests) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("finish_before_replay", [True, False], ids=["reconcile", "reattach"])
+async def test_later_fork_ask_can_correct_after_restart(gated: WorkflowStack, finish_before_replay: bool) -> None:
+    """Correction must use the branch prefix replayed by this attempt, even if the job comes from the old one."""
+    cards: _Cards = gated.cards  # type: ignore[attr-defined]
+    cards.node_key = "@4"
+    gated.child_script(answer("parent finding"), answer("branch finding"), calls(tool_call("append", "held", line="x")))
+    prefix = (
+        ("@0", "session", {"name": "parent"}),
+        ("@1", "turn", ask("@0", 1, "Investigate")),
+        ("@2", "session", fork("@0", 1, "branch")),
+        ("@3", "turn", ask("@2", 1, "Extend")),
+    )
+    for key, kind, args in prefix:
+        await gated.result(key, kind, args)
+    turn = ask("@2", 2, "Is the finding conclusive?") | {"schema": {"type": "boolean"}}
+    await gated.submit("@4", "turn", turn)
+    await gated.until(lambda: _node(gated, "@4").waiting_on == "approval")
+    original_job = gated.node_job("@4").job_id
+
+    await gated.kill()
+    model = gated.child_script(answer("not a boolean"), answer("true"))
+    await gated.continue_agents()
+    assert await gated.recover() == [gated.run_id]
+    for key, kind, args in prefix:
+        assert (await gated.submit(key, kind, args)).cached
+    assert _node(gated, "@3").attempt == _node(gated, "@2").attempt > _node(gated, "@4").attempt
+    if finish_before_replay:
+        await cards.decide("held")
+        await gated.until(lambda: gated.node_job("@4").status == "completed")
+        with pytest.raises(ScriptRuntimeUnavailableError, match="correct"):
+            await gated.submit("@4", "turn", turn)
+        receipt = await gated.submit("@4", "turn", turn)
+    else:
+        receipt = await gated.submit("@4", "turn", turn)
+        assert receipt.state == "waiting"
+        await cards.decide("held")
+
+    assert (await gated.settled(receipt)).result is True
+    assert _node(gated, "@4").generation == 1
+    assert gated.node_job("@4").job_id != original_job
+    assert gated.counting_tool.lines == ["x"]
+    _, repair = model.requests
+    answers = [message.content for message in repair.messages if message.role == "assistant" and not message.tool_calls]
+    assert answers == ["parent finding", "branch finding", "not a boolean"]
 
 
 @pytest.mark.asyncio

@@ -23,16 +23,16 @@ Agent workers and sandbox runners do not receive the control state path.
 ## Silent Wakes
 
 Pass `silent=True` when creating a reactive or direct signed trigger, or toggle it with `triggers_write(action="update", trigger_id=..., silent=...)`.
-A silent wake posts no chat message and shows no typing or streaming progress.
-As with [silent scheduled delivery](scheduling.md#silent-delivery), a successful run suppresses its reply if the final response is empty or whitespace-only, or ends with `NO_REPLY` in any case alone on its last non-blank line.
-The run instead leaves a collapsed Matrix audit card readable by room members, except in contact rooms.
-Findings, approval prompts, and explicit tool output (for example, from `matrix_message`) still post normally.
-For a visible reactive or direct trigger (including a callback), the wake stays in the conversation, but a successful response consisting solely of `NO_REPLY` (any case) leaves the same audit instead of a reply.
-If the wake paused for [tool approval](tool-approval.md), a no-report response instead finishes the approval message in place.
-For those wakes, the agent still shows typing and approval prompts, but normal reports arrive whole rather than streaming.
-There is no per-reply Stop button before an approval prompt or report appears.
+The wake itself is hidden and sends no typing indicator.
+Outside contact rooms, the reply follows [silent delivery](scheduling.md#silent-delivery), including collapsed progress, Stop, and settlement on the same event when it has a finding.
+Open the reply to see ordinary progress, including tool calls only when they are configured to be shown.
+A visible reactive or direct trigger (including a callback) posts its wake in the conversation.
+See [Automation Replies](streaming.md#automation-replies) for when progress is shown and what happens if the run has nothing to report.
 
-`silent=True` cannot be combined with `new_thread=True`, even when that is the event source's default. Set `target_thread_id="room"` to run on the room timeline, or name a fixed thread. The wake itself does not reopen an existing thread; a visible report or approval can reopen it. A silent GitHub event subscription can use the scoped `watch_pr` exception only when it targets a fixed thread.
+`silent=True` cannot be combined with `new_thread=True`, even when that is the event source's default.
+Set `target_thread_id="room"` to run on the room timeline, or name a fixed thread.
+The wake itself does not reopen an existing thread; a visible report or approval can reopen it.
+A silent GitHub event subscription can use the scoped `watch_pr` exception only when it targets a fixed thread.
 
 ## Draft-only delivery
 
@@ -327,6 +327,9 @@ Users normally describe what they want in plain language in chat and let the age
 
 - **Authoring authority:** `triggers` stays `executes_code=False`. Creating a `watch_script` trigger requires `triggers.enabled`, `reactive_enabled`, and `script_check_enabled`, an agent configured with `triggers` plus `script` or `workflow`, a direct-agent Matrix room turn (refusing team-transport authoring, unattended automation including router-relayed scheduled turns, event-source watch turns, tool-filtered turns, and personas without `script`/`workflow`; targeting a team via `target_agent` is still supported), and supported placement for the chosen runtime. An agent relying on `workflow` without `script` is refused (`workflow_approval_required`) whenever `workflow_write(action="start")` may require approval (grant `script` or allow unapproved `workflow_write` launch).
 - **Non-interactive fail-closed tick execution:** Each tick rechecks policy, placement, executing-agent capability, and owner authorization in the source room. Ticks are bounded by `script_check_timeout_seconds`, with at most 4 concurrent ticks globally, 1 per owner, and 1 per trigger.
+  Ready checks can run during startup room setup, but delivery of any resulting firings waits for setup to finish.
+  Each tick requires the source agent to have completed its first Matrix sync and MindRoom to confirm that the agent should [stay in the source room](rooms.md#room-management); an admin force-join alone isn't enough.
+  If the source room can't be confirmed, MindRoom defers the tick rather than counting it as a script failure.
   Both runtimes enforce a restricted-toolkit blocklist (blocking `triggers`, `script`, `workflow`, `delegate`, `terminal`, `desktop`, `scheduler`, `browser`, `browser_mcp`, `config_manager`, `oauth_connections`, `callback_manager`, `shared_directories`, and other sensitive toolkits) plus optional `triggers.script_check_allowed_tools`.
   Any tool call requiring live `tool_approval` or `ToolGate.CONFIRM` is denied immediately without posting Matrix approval cards or honoring transient `!auto_approve` windows.
   Any policy-, hook-, or approval-denied tool call fails the tick (`tool_denied` / `approval_required`) without committing `state` or firing even if caught inside `check()`.
@@ -344,7 +347,9 @@ A backend must exist to enable triage; `"disabled"` is not accepted.
 
 Event content is placed inside explicit untrusted-data boundaries.
 Triage is **strictly tool-less** and **fail-closed**: only a `True` decision can fire the trigger.
-A `False` decision, `None` result, timeout, missing API key, or provider error drops the candidate as `triaged_no` without incrementing `fire_count` or consuming `once=True`.
+A `False` decision, a `None` result (abstention), or a permanent error (such as missing credentials, an invalid request, a safeguard refusal, a non-retryable HTTP 4xx, or a configuration error) drops the candidate immediately as `triaged_no`.
+Transient failures such as timeouts, rate limits, capacity exhaustion, and temporary provider or transport errors leave the candidate pending and retry with exponential backoff. If the retry limit is reached, the firing is marked `failed`.
+Neither path increments `fire_count` or consumes `once=True`.
 If the selected alias is removed, including `default` for a rule that inherits it, triage fails closed with `unknown_judgment`; restore the alias or choose another one.
 
 ### Rate limits, cooldown, and expiry

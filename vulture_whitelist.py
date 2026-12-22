@@ -58,6 +58,7 @@ _.fetch_response  # Trafilatura spider download binding replaced by the server-f
 _.fetch_images  # Newspaper4k Article.parse step overridden to skip image downloads (src/mindroom/tools/newspaper4k.py)
 _._search_ops  # Search operations read by Graphiti's RelateDriver (src/mindroom/knowledge_graph/clients.py)
 _.edge_fulltext_search  # Fact search dispatched by Graphiti (src/mindroom/knowledge_graph/clients.py)
+_.node_fulltext_search  # Entity search dispatched by Graphiti (src/mindroom/knowledge_graph/clients.py)
 dashboard_credentials_supported  # unused variable (src/mindroom/agent_policy.py)
 can_use  # JSON response field consumed by connections portal (src/mindroom/api/connections.py)
 owned_agents  # Pydantic API response field for Desktop agent discovery (src/mindroom/api/desktop_ownership.py)
@@ -134,7 +135,6 @@ _._refresh_token  # google-auth stores refresh token in a read-only-property bac
 _.__package__  # unused attribute (src/mindroom/tool_system/plugin_imports.py)
 _.__path__  # unused attribute (src/mindroom/tool_system/plugin_imports.py)
 sys_path  # unused variable (src/mindroom/tool_system/plugins.py)
-label_selector  # unused variable (src/mindroom/workers/backends/kubernetes_resources.py)
 send_file_message  # Public Matrix file-delivery helper exercised by tests/test_send_file_message.py (src/mindroom/matrix/client_delivery.py)
 _.invite_user  # hook plugins call this public Matrix admin method (src/mindroom/hooks/types.py, src/mindroom/hooks/matrix_admin.py)
 _.force_join_user  # hook plugins call this public Matrix admin method (src/mindroom/hooks/types.py, src/mindroom/hooks/matrix_admin.py)
@@ -398,8 +398,6 @@ _.is_conditional  # LEGACY_COMPAT Pydantic field preserving byte-identical workf
 _._validate_codex_connection  # Pydantic model validator (src/mindroom/config/models.py)
 _._validate_included_usage_guard  # Pydantic model validator (src/mindroom/config/models.py)
 _.reported_tokens_7d  # FastAPI response field (src/mindroom/usage/codex_connections.py)
-_.limits_observed_at  # FastAPI response field (src/mindroom/usage/codex_connections.py)
-_.remaining_percent  # PassiveWindow dataclass field serialized via fields(self) (src/mindroom/usage/limit_store.py)
 _._get_firing  # Store inspection method exercised by tests (src/mindroom/reactive_triggers/store.py)
 _._pending_responses  # Internal journal inspection method exercised by tests (src/mindroom/desktop/command_journal.py)
 _.validate_tool_spellings_across_layers  # Pydantic model validator (src/mindroom/config/main.py)
@@ -466,6 +464,7 @@ _clear_fork_frames  # Reset the compaction fork cache between tests.
 _wait_for_request_log_maintenance  # Wait for request log cleanup in tests.
 _stored_usage  # Read projected session usage in storage tests.
 _clear_cache  # Reset the provider limits cache between tests.
+_clear_allowance_cache  # Reset the Codex allowance cache between tests.
 _._log_path  # BackgroundProcess property used by shell lifecycle tests (src/mindroom/shell/registry.py).
 
 _.tool_search  # Exposed via toolkit schema registration (src/mindroom/custom_tools/dynamic_tools.py)
@@ -486,3 +485,16 @@ _._only_one_body  # Pydantic model validator.
 _._validate_error  # Pydantic model validator.
 _._validate_response  # Pydantic model validator.
 _.polls  # Toolkit method discovered via @tool (src/mindroom/custom_tools/polls.py)
+
+_._validate_native_video_model  # Pydantic model validator (src/mindroom/config/calls.py)
+
+# The pinned DuplexModel and DuplexSession invoke these through LiveKit (src/mindroom/matrix_rtc/live_webrtc.py).
+_.audio_gate
+_.audio_stream
+_._append_items
+_._generate_reply
+_._update_instructions
+_._update_options
+_._update_tools
+_.pts  # aiortc's encoder reads the PyAV media clock.
+_.time_base  # aiortc's encoder reads the PyAV media clock.

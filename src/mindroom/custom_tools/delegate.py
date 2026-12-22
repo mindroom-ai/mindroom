@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 
 from mindroom.agent_cli.minimal_mode_preflight import minimal_subagent_candidates
 from mindroom.agent_descriptions import describe_agent
+from mindroom.config.worker_backend import scratch_workers_enabled
 from mindroom.custom_tools._model_catalog import format_model_catalog
 from mindroom.delegation.cost import receive_subagent_cost
 from mindroom.delegation.direct import run_direct_child_turn
@@ -37,6 +38,7 @@ from mindroom.delegation.storage import freeze_delegation_storage
 from mindroom.delegation.targets import minimal_mode_refusal, resolve_follow_up_target, resolve_fresh_target
 from mindroom.delegation.workers import (
     dedicated_worker_refusal,
+    parse_delegation_sandbox,
     resource_profiles_available,
     sandbox_workers_available,
     validate_sandbox_target,
@@ -53,6 +55,7 @@ from mindroom.tool_system.output_files import (
 from mindroom.tool_system.runtime_context import current_execution_identity, live_plugins
 from mindroom.tool_system.tool_function import ToolOutcome
 from mindroom.tool_system.tool_schema import closed_parameters
+from mindroom.workers.backend_kinds import project_scratch_sandbox
 from mindroom.workers.models import ScriptResourceProfileName  # noqa: TC001 - the tool schema reads it at runtime.
 
 if TYPE_CHECKING:
@@ -114,6 +117,7 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
             dedicated_worker_refusal(agent_name, config, runtime_paths, resource_profile=None) is None
         )
         self._resource_profiles = self._dedicated_workers and resource_profiles_available(runtime_paths)
+        self._scratch_workers = scratch_workers_enabled(runtime_paths)
         self._sandbox_workers = sandbox_workers_available(agent_name, config, runtime_paths)
         self._minimal_sandbox = (
             self._sandbox_workers and execution_identity is not None and execution_identity.channel == "matrix"
@@ -138,15 +142,22 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
             return replace(function, offer_background_after=False, offer_output_path=False)
         if function.name != RUN_SUBAGENT:
             return function
+        sandbox_flags = ("sandbox", "mount_read_only")
         hidden = {
             *(() if self._offers_minimal() else ("minimal",)),
             *(() if self._authoring else ("system_prompt", "tools", "skills", "knowledge", "profile")),
             *(() if self._dedicated_workers else ("dedicated_worker",)),
             *(() if self._resource_profiles else ("resource_profile",)),
-            *(() if self._sandbox_workers else ("sandbox", "mount_dir", "mount_read_only")),
+            *(() if self._sandbox_workers and not self._scratch_workers else (*sandbox_flags, "mount_dir")),
         }
         description = self._build_run_subagent_description()
         properties = {name: value for name, value in function.parameters["properties"].items() if name not in hidden}
+        if self._scratch_workers and "dedicated_worker" in properties:
+            properties["dedicated_worker"] = {
+                **properties["dedicated_worker"],
+                "description": "Run the child in its own empty Kubernetes scratch. Supply inputs explicitly. "
+                "Mounts are unavailable. Waits for startup; follow-ups reuse it until idle timeout.",
+            }
         default = self._config.get_agent(self._agent_name).default_subagent_model
         catalog = format_model_catalog(
             self._config,
@@ -164,6 +175,7 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
             model = properties["model"]
             properties["model"] = {**model, "description": f"{model['description']} {additions}"}
         if "minimal" in properties:
+            sandbox_option = "dedicated_worker=true" if self._scratch_workers else "sandbox=true"
             if self._minimal_targets:
                 targets = (
                     "All targets"
@@ -175,9 +187,9 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
                     "Use standard mode for approvals or full role/docs."
                 )
                 if self._minimal_sandbox:
-                    minimal_description += " sandbox=true: Bash-only sandbox."
+                    minimal_description += f" {sandbox_option}: Bash-only sandbox."
             else:
-                minimal_description = "With sandbox=true: Bash-only sandbox."
+                minimal_description = f"With {sandbox_option}: Bash-only sandbox."
             properties["minimal"] = {**properties["minimal"], "description": minimal_description}
         if self._authoring:
             profile = properties["profile"]
@@ -190,7 +202,24 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
         properties["title"] = {"type": "string", "description": properties["title"]["description"]}
         parameters = closed_parameters(self.run_subagent, {**function.parameters, "properties": properties})
         parameters["required"] = [*parameters["required"], "title"]
-        return replace(function, description=description, parameters=parameters)
+        literal = {"resource_profile", "mount_dir"} if self._scratch_workers else set()
+        flags = ("dedicated_worker", *sandbox_flags) if self._scratch_workers else ()
+        return replace(
+            function,
+            description=description,
+            parameters=parameters,
+            literal_arguments=function.literal_arguments | literal,
+            strict_boolean_arguments=function.strict_boolean_arguments + flags,
+            project_delegation_arguments=self._plan_scratch_placement if self._scratch_workers else None,
+        )
+
+    def _plan_scratch_placement(self, arguments: dict[str, Any]) -> dict[str, Any] | str:
+        """Require the empty sandbox in the checkpoint even if a sibling pauses before this call starts."""
+        placement = parse_delegation_sandbox(arguments, runtime_paths=self._runtime_paths)
+        if isinstance(placement, str):
+            return placement
+        _, _, sandbox = placement
+        return project_scratch_sandbox(arguments, scratch_placement=sandbox is not None)
 
     def _build_instructions(self) -> str:
         """Build toolkit instructions listing available delegation targets."""
@@ -226,8 +255,10 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
         mode = "" if self._background_jobs_available() else "Waits inline. "
         if matrix:
             mode = "No new Matrix thread. " if not mode else "Waits inline; no new Matrix thread. "
+        workspace = " except in dedicated scratch" if self._scratch_workers and self._dedicated_workers else ""
         return (
-            f"Fresh child; allowed: {available_targets}. Keeps configured tools/workspace/memory, not this conversation. "
+            f"Fresh child; allowed: {available_targets}. "
+            f"Keeps configured tools/workspace/memory{workspace}, not this conversation. "
             f"{mode}Returns answer, stable subagent ID and audit ref. Continue with continue_subagent; "
             "model/mode/prompt persist." + (" Matrix approvals pause the child." if matrix else "")
         )

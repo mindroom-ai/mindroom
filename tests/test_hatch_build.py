@@ -284,7 +284,7 @@ def test_dashboard_shell_uses_canonical_logo_exports() -> None:
 
 
 def test_wheel_bundles_skills_without_duplicate_docs_or_avatar_assets() -> None:
-    """Hatchling ships per-page docs but not the repo-only corpus or avatars."""
+    """Hatchling ships page references, task maps and pieces, but not the repo-only corpus or avatars."""
     repo_root = Path(__file__).resolve().parents[1]
     builder = WheelBuilder(str(repo_root))
     included = {Path(file.distribution_path).as_posix() for file in builder.recurse_included_files()}
@@ -302,12 +302,19 @@ def test_wheel_bundles_skills_without_duplicate_docs_or_avatar_assets() -> None:
         f"{docs}/SKILL.md",
         f"{docs}/references/llms.txt",
         f"{docs}/references/reference-index.md",
+        f"{docs}/references/page__cli__index.md",
+        f"{docs}/references/page__cli__config.md",
+        f"{docs}/references/page__plugins__install-configure-update.md",
         *(f"{docs}/references/{page.name}" for page in pages),
     } <= included
 
 
 def test_runtime_dependency_requires_released_durable_nio() -> None:
-    """The wheel pins the NIO release that skips unchanged key-query saves but persists deletions."""
+    """The wheel pins NIO 1.4.13.
+
+    This release observes local membership changes omitted by Sliding Sync
+    or filtered Classic Sync and clears stale checkpoints.
+    """
     pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
     dependencies = tomllib.loads(pyproject.read_text())["project"]["dependencies"]
     requirement = Requirement(
@@ -323,8 +330,8 @@ def test_runtime_dependency_requires_released_durable_nio() -> None:
         "1.1.0", "1.1.1", "1.1.2", "1.1.3", "1.1.4", "1.1.5", "1.1.6",
         "1.2.0", "1.2.1",
         "1.3.0",
-        "1.4.0", "1.4.1", "1.4.2", "1.4.3", "1.4.4", "1.4.5", "1.4.6", "1.4.7", "1.4.8", "1.4.9", "1.4.10", "1.4.11",
+        "1.4.0", "1.4.1", "1.4.2", "1.4.3", "1.4.4", "1.4.5", "1.4.6", "1.4.7", "1.4.8", "1.4.9", "1.4.10", "1.4.11", "1.4.12",
     ):  # fmt: skip
         assert Version(older) not in requirement.specifier
-    assert str(requirement.specifier) == "==1.4.12"
+    assert str(requirement.specifier) == "==1.4.13"
     assert Version("2.0.0") not in requirement.specifier

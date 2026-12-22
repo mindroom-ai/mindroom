@@ -9,7 +9,6 @@ from typing import TYPE_CHECKING
 from mindroom import interactive
 from mindroom.background_tasks import create_background_task
 from mindroom.final_delivery import FinalDeliveryOutcome, Owed
-from mindroom.interactive_models import InteractivePrompt
 from mindroom.matrix.conversation_reads import DeliveredResponse
 from mindroom.runtime_protocols import SupportsClientConfigMemberships  # noqa: TC001
 from mindroom.thread_summary import schedule
@@ -180,11 +179,8 @@ class PostResponseEffectsSupport:
             event_id: str,
             interactive_metadata: interactive.InteractiveMetadata,
         ) -> None:
-            expected = InteractivePrompt(
+            expected = interactive_metadata.to_prompt(
                 creator_agent=self.agent_name,
-                question_text=interactive_metadata.question_text,
-                options=interactive_metadata.option_map,
-                option_labels=interactive_metadata.option_labels,
                 source_event_id=membership_turn_id,
             )
             if not await self.membership.interactive_prompt_is_current(

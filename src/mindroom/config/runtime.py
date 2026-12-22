@@ -40,6 +40,7 @@ from mindroom.config.personal_agents import (
 )
 from mindroom.config.resolution import agent_policy, agent_tool_facts, memory_plugin_selectors
 from mindroom.config.retired_tool_renames import RETIRED_CONSOLIDATED_FUNCTIONS
+from mindroom.config.worker_backend import scratch_workers_enabled
 from mindroom.config.yaml_includes import (
     attach_partial_source_files,
     load_yaml_config_source_with_digests,
@@ -49,6 +50,10 @@ from mindroom.logging_config import get_logger
 from mindroom.runtime_env_policy import SANDBOX_RUNTIME_ENV_BY_KEY
 from mindroom.tool_system import plugins
 from mindroom.tool_system.agent_tools import resolve_agent_tools
+from mindroom.tool_system.computer_provider import (
+    resolve_computer_browser_provider,
+    worker_computer_enabled_for_agent,
+)
 from mindroom.tool_system.plugin_imports import PluginValidationError
 from mindroom.tool_system.registry import ToolMetadataValidationError
 from mindroom.tool_system.settings import (
@@ -218,7 +223,8 @@ def _validate_runtime_data(
     )
     config.record_reserved_created_agent_names(created_agent_names)
     # A sandbox runner runs tool calls, never a model, and its config snapshot carries no models.
-    if not runtime_paths.env_flag(SANDBOX_RUNTIME_ENV_BY_KEY["runner_mode"]):
+    runner_mode = runtime_paths.env_flag(SANDBOX_RUNTIME_ENV_BY_KEY["runner_mode"])
+    if not runner_mode:
         _validate_model_references(config)
     _validate_model_extra_kwargs(config, runtime_paths)
     # A deployment switch, never authored: it gives agents the approved_egress tool and its approval rule.
@@ -233,6 +239,22 @@ def _validate_runtime_data(
         _validate_tool_registry(config, tools)
     except (PluginValidationError, ToolConfigOverrideError, ToolMetadataValidationError) as exc:
         raise ConfigRuntimeValidationError(str(exc)) from exc
+    if not runner_mode:
+        for name, agent in config.agents.items():
+            if not agent.thread_workers:
+                continue
+            if scratch_workers_enabled(runtime_paths):
+                msg = f"agents.{name}.thread_workers is incompatible with the scratch-only Kubernetes backend."
+                raise ConfigRuntimeValidationError(msg)
+            if worker_computer_enabled_for_agent(name, config, runtime_paths) and isinstance(
+                resolve_computer_browser_provider(name, config, runtime_paths, tools=tools),
+                str,
+            ):
+                msg = (
+                    f"agents.{name}.thread_workers is incompatible with Computer; disable thread_workers "
+                    "for this agent to keep its browser, preview services, and network grants on one worker."
+                )
+                raise ConfigRuntimeValidationError(msg)
     return config, tools, skipped
 
 

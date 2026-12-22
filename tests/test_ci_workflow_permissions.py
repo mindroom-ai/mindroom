@@ -85,12 +85,14 @@ def test_chat_contract_e2e_triggers_on_shared_fixtures(event: str) -> None:
     assert {
         "tests/authorization_helpers.py",
         "tests/chat_ui_contract_fixture.py",
+        "tests/fixtures/inline-canvas-placement-v1.json",
         "tests/fixtures/provider_usage_contract.json",
         "tests/fixtures/thread-workflow-cases.json",
         "tests/fixtures/tool-positions-v1.json",
         "tests/identity_helpers.py",
         "tests/live_frames/fixtures/**",
         "tests/runtime_fixture_helpers.py",
+        "tests/test_inline_canvas_placement_contract.py",
     }.issubset(paths)
 
 
@@ -187,10 +189,13 @@ def test_smoke_stacks_builds_images_locally() -> None:
 def test_smoke_stacks_imports_registry_cache_with_read_only_token() -> None:
     """Smoke imports the release cache without a GHCR write token."""
     workflow = _load_workflow("smoke-stacks.yml")
-    build = next(step for step in workflow["jobs"]["smoke"]["steps"] if step.get("name") == "Build and load images")
+    steps = workflow["jobs"]["smoke"]["steps"]
+    build = next(step for step in steps if "build_load_images.sh" in step.get("run", ""))
 
     assert _job_permissions(workflow, "smoke") == {"contents": "read", "packages": "read"}
     assert build["env"]["DOCKER_BUILD_CACHE_REGISTRY_TAG"] == "buildcache-amd64"
+    assert '--smoke "${GITHUB_WORKSPACE}/mindroom-stack"' in build["run"]
+    assert steps[-1]["if"] == "always()"
 
 
 @pytest.mark.parametrize(("workflow_name", "job"), _CODE_RUNNING_JOBS)
@@ -239,6 +244,76 @@ def test_workflows_pin_actions_to_commits(name: str) -> None:
 
     assert actions
     assert all(re.fullmatch(r"[\w.-]+/[\w.-]+@[0-9a-f]{40}", action) for action in actions), actions
+
+
+@pytest.mark.parametrize("chart", ["runtime", "tuwunel", "client", "matrixrtc"])
+@pytest.mark.parametrize(
+    ("failures", "delays", "returncode"),
+    [
+        pytest.param(0, [], 0, id="immediate-success"),
+        pytest.param(2, [2, 4], 0, id="transient-failure"),
+        pytest.param(5, [2, 4, 8, 16], 1, id="exhausted"),
+    ],
+)
+def test_helm_chart_push_retries(chart: str, failures: int, delays: list[int], returncode: int, tmp_path: Path) -> None:
+    """Publishing retries transient registry failures without changing the chart, destination, or release gate."""
+    steps = _load_workflow("publish-helm-charts.yml")["jobs"][f"{chart}-chart"]["steps"]
+    push = next(step for step in steps if step.get("name") == f"Push {chart} chart")
+    assert push["env"]["CHART_VERSION"] == "${{ steps.vars.outputs.chart_version }}"
+    assert push["if"] == "steps.vars.outputs.publish == 'true'"
+
+    bash = shutil.which("bash")
+    assert bash is not None
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    helm_error = 'Error: failed to perform "Tag" on destination: sha256:digest: not found'
+    (bin_dir / "helm").write_text(
+        f"""#!/bin/sh
+printf 'helm arg: %s\\n' "$@"
+echo attempt >> helm-attempts
+if [ "$(wc -l < helm-attempts)" -le "$HELM_FAILURES" ]; then
+    echo '{helm_error}' >&2
+    exit 1
+fi
+exit 0
+""",
+        encoding="utf-8",
+    )
+    (bin_dir / "sleep").write_text('#!/bin/sh\nprintf "sleep %s\\n" "$@"\n', encoding="utf-8")
+    (bin_dir / "helm").chmod(0o755)
+    (bin_dir / "sleep").chmod(0o755)
+
+    chart_version = "2026.12.16"
+    result = subprocess.run(
+        [bash, "-c", push["run"]],
+        cwd=tmp_path,
+        env={
+            **os.environ,
+            "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+            "CHART_VERSION": chart_version,
+            "REGISTRY": "ghcr.io",
+            "OWNER": "mindroom-ai",
+            "HELM_FAILURES": str(failures),
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=10,
+    )
+
+    helm_args = [
+        "helm arg: push",
+        f"helm arg: dist/mindroom-{chart}-{chart_version}.tgz",
+        "helm arg: oci://ghcr.io/mindroom-ai/charts",
+    ]
+    expected = helm_args.copy()
+    for delay in delays:
+        expected.extend(["::warning::", f"sleep {delay}", *helm_args])
+    if returncode:
+        expected.append("::error::")
+    assert result.returncode == returncode, (result.stdout, result.stderr)
+    assert [re.sub(r"^(::\w+::).*", r"\1", line) for line in result.stdout.splitlines()] == expected
+    assert result.stderr.splitlines() == [helm_error] * failures
 
 
 def test_security_scan_pins_the_tools_it_installs() -> None:

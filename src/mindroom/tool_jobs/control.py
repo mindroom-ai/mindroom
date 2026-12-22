@@ -80,9 +80,11 @@ class JobControl:
         return self.human_wait_seconds + max(0.0, current - self._human_wait_started)
 
     def cancel(self, *, shutdown: bool = False) -> None:
-        """Prevent tool entry even when the operation catches task cancellation; the first cause stands."""
+        """Prevent tool entry after task cancellation; an explicit cancel takes precedence over shutdown."""
         if not self.cancelled:
             self.cancelled, self.shutdown = True, shutdown
+        elif not shutdown:
+            self.shutdown = False
 
     def checkpoint(self, *, approval: bool = False) -> None:
         """Fail on cancellation, or on an approval step after the reply's Stop, without event-loop waiters."""

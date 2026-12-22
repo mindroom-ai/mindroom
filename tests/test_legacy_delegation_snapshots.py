@@ -22,7 +22,7 @@ from mindroom.config.main import Config
 from mindroom.constants import RuntimePaths, resolve_runtime_paths, subagent_sessions_dir, tracking_dir
 from mindroom.delegation import legacy_snapshots
 from mindroom.delegation.legacy_snapshots import migrate_subagent_sessions
-from mindroom.delegation.sessions import update_subagent_turn_sync
+from mindroom.delegation.sessions import update_subagent_turn
 from mindroom.delegation.state import DELEGATION_STATE_KEY, DelegationChild, DelegationState, SubagentPersona
 from mindroom.history.types import HistoryScope
 from mindroom.orchestration import storage_preparation
@@ -64,6 +64,7 @@ _MODEL_DEFAULTED_CHILD_FIELDS: dict[str, object] = {
     "workflow_run_id": None,
     "workflow_node_key": None,
     "workflow_generation": None,
+    "workflow_fork_policy": None,
     "max_cost_usd": None,
     "budget_stopped": False,
     "node_timeout_seconds": None,
@@ -222,7 +223,7 @@ async def test_a_snapshot_in_the_current_shape_is_left_as_stored(tmp_path: Path)
     paths = _restore("v2026.10.683", tmp_path)
     await _start(paths)
     for child in _session_children(paths).values():
-        update_subagent_turn_sync(DelegationChild.from_dict(child), paths)
+        await update_subagent_turn(DelegationChild.from_dict(child), paths)
     state = DelegationState.from_metadata({DELEGATION_STATE_KEY: _run_state(paths)})
     store = create_session_storage("leader", _CONFIG, paths, _OWNER)
     assert store.patch_run_metadata("parent-session", "parent-run", {DELEGATION_STATE_KEY: state.to_dict()})

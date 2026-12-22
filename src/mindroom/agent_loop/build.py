@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from mindroom.agent_loop.prompt import render_system_messages
 
@@ -44,7 +44,7 @@ class AgentSurface:
 
     Minimal mode's bootstrap message names the agent by ``identity`` when an authored persona replaces it, lists
     ``toolkit_names`` as its roster, points at its file memory under ``memory_root``, names the CLI command that runs
-    in a named worker when ``named_workers`` says its shell offers them, and ends with the Mind agent's
+    in a named worker when ``named_worker_mode`` says its shell offers them, and ends with the Mind agent's
     ``runtime_context`` and the ``minimal_instructions``; ``interactive_prompt`` and ``skill_toolkit`` provide context documents
     beside the role and instructions. ``output_file_policy`` saves large CLI results and their media in the agent's
     workspace.
@@ -61,7 +61,7 @@ class AgentSurface:
     toolkit_names: tuple[str, ...] = ()
     memory_root: Path | None = None
     runtime_context: str = ""
-    named_workers: bool = False
+    named_worker_mode: Literal["workspace", "scratch"] | None = None
     minimal_instructions: tuple[str, ...] = ()
     interactive_prompt: str = ""
     skill_toolkit: SkillsToolkit | None = None

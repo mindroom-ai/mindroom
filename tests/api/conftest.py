@@ -33,7 +33,9 @@ if TYPE_CHECKING:
 
 @pytest.fixture(autouse=True)
 def _single_line_execute_responses(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Keep a quick /execute call to its one result line, however slowly a loaded machine runs it."""
+    """Suppress /execute keep-alives so slow test machines do not add frames to quick calls."""
+    # Shell progress (including from the separate shell_supervisor process) can still produce multi-line
+    # NDJSON. Tests calling tools that emit progress must use tests.api.sandbox_runner_support.execute_response_json.
     monkeypatch.setattr("mindroom.api.sandbox_runner.EXECUTE_KEEPALIVE_SECONDS", 3600.0)
 
 

@@ -370,6 +370,7 @@ def _timing_probe_labels(
         f"""
         import asyncio
         import json
+        from contextlib import suppress
         from unittest.mock import Mock, patch
 
         import mindroom.timing as timing_module
@@ -419,19 +420,18 @@ def test_load_compaction_model_preserves_history_prepare_subspan() -> None:
     assert labels == ["system_prompt_assembly.history_prepare.compaction_model_init"]
 
 
-def test_team_history_preparation_logs_the_history_prepare_label() -> None:
-    """A team turn's history preparation counts toward the same parent label as an agent turn's."""
+def test_history_preparation_logs_the_history_prepare_label() -> None:
+    """The history preparation of agent and team turns counts toward one parent label, however it ends."""
     labels = _timing_probe_labels(
         module_name="mindroom.execution_preparation",
         call_expression=(
-            "with patch('mindroom.execution_preparation.resolve_history_preparation_inputs'): "
-            "asyncio.run(target_module.prepare_bound_team_run_context(Mock(), scope_context=Mock(), "
-            "leader_system_messages=(), leader_tools=(), model=Mock(), prompt='', thread_history=None, "
-            "runtime_paths=Mock(), config=Mock(), timezone='UTC', "
-            "history_settings=Mock(compaction_config=Mock(replay_window_tokens=None)), "
-            "active_model_name='team-model', active_context_window=None))"
+            "with suppress(LookupError), patch.object(target_module, 'request_sizer', side_effect=LookupError): "
+            "asyncio.run(target_module.prepare_execution_context(Mock(), scope_context=None, model=Mock(), "
+            "runtime_model=Mock(), request_template=Mock(), system_messages=(), history_settings=Mock(), prompt='', "
+            "transient_context_messages=(), response_sender_id=None, current_event_id=None, config=Mock(), "
+            "runtime_paths=Mock(), timezone='UTC', pruned_tool_output_version=1))"
         ),
-        patch_target="mindroom.execution_preparation._prepare_execution_context_common",
+        patch_target="mindroom.execution_preparation.turn_disallows_tools",
     )
     assert labels == ["system_prompt_assembly.history_prepare"]
 

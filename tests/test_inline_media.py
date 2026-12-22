@@ -16,7 +16,7 @@ from mindroom.config.main import Config
 from mindroom.constants import resolve_runtime_paths
 from mindroom.custom_tools.attachments import AttachmentTools
 from mindroom.custom_tools.matrix_api import MatrixApiTools
-from mindroom.custom_tools.matrix_conversation_operations import _message_payload
+from mindroom.custom_tools.matrix_message import MatrixMessageTools
 from mindroom.delivery_gateway import DeliveryGateway, DeliveryGatewayDeps, _reply_row_wire_content
 from mindroom.event_journal.models import MatrixDelivery, ReplyRowFacts
 from mindroom.matrix.client_delivery import (
@@ -52,6 +52,7 @@ from mindroom.tool_system.runtime_context import (
 from tests.access_schema_support import with_current_room_member_access
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.runtime_fixture_helpers import bind_runtime_paths, make_relation_lookup
+from tests.support.delivery import serve_conversation_reader
 from tests.test_media_delivery import image_bytes
 
 if TYPE_CHECKING:
@@ -552,7 +553,7 @@ def test_late_bound_edit_drops_inline_media_from_outer_envelope() -> None:
 
 @pytest.mark.asyncio
 async def test_model_read_boundaries_strip_inline_media_keys(tmp_path: Path) -> None:
-    """matrix_message read and matrix_api get_event strip io.mindroom.inline_media from top-level and m.new_content."""
+    """The compact read and the separate raw edit both keep inline media keys out of tool results."""
     room_id = "!enc:localhost"
     file1 = _encrypted_file("mxc://hs/read1")
     register_inline_media(room_id, "mxc://hs/read1", file1)
@@ -574,9 +575,14 @@ async def test_model_read_boundaries_strip_inline_media_keys(tmp_path: Path) -> 
         event_id="$e1",
         content=sent,
     )
-    read_payload = _message_payload(msg)
-    assert INLINE_MEDIA_CONTENT_KEY not in read_payload["content"]
-    assert "k-secret-value" not in json.dumps(read_payload)
+    serve_conversation_reader(ctx.conversation_reader, [msg])
+    with tool_runtime_context(ctx):
+        read_payload = await MatrixMessageTools().matrix_message(action="read")
+    [row] = json.loads(read_payload)["messages"]
+    assert row["body"] == "![a](mxc://hs/read1)"
+    assert "content" not in row
+    assert INLINE_MEDIA_CONTENT_KEY not in read_payload
+    assert "k-secret-value" not in read_payload
 
     # matrix_api(action="get_event") boundary (both top-level and m.new_content)
     edit_with_keys = {
@@ -607,6 +613,7 @@ async def test_model_read_boundaries_strip_inline_media_keys(tmp_path: Path) -> 
     with tool_runtime_context(ctx):
         api_payload = json.loads(await MatrixApiTools().matrix_api_read(action="get_event", event_id="$e2"))
     assert api_payload["status"] == "ok"
+    assert api_payload["event"]["content"]["m.new_content"]["body"] == row["body"]
     assert INLINE_MEDIA_CONTENT_KEY not in api_payload["event"]["content"]
     assert INLINE_MEDIA_CONTENT_KEY not in api_payload["event"]["content"]["m.new_content"]
     assert "k-secret-value" not in json.dumps(api_payload)

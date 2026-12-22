@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, Any, Self, cast
 from unittest.mock import MagicMock, patch
 from uuid import uuid4
 
+import httpx
 import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
@@ -84,6 +85,7 @@ from mindroom.tool_system.media_transport import decode_media_result
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.placement import primary_owns_tool_settings
 from mindroom.tool_system.plugins import config_plugins
+from mindroom.tool_system.progress import LatestProgress
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.settings import serialize_tool_validation_snapshot
 from mindroom.tool_system.tool_function import OUTPUT_PATH_ARGUMENT, ToolValue
@@ -96,6 +98,7 @@ from mindroom.tool_system.worker_routing import (
     resolve_worker_key,
     resolve_worker_target,
     subagent_worker_key,
+    thread_worker_key,
     visible_workspace_roots,
     worker_dir_name,
     worker_log_id,
@@ -112,7 +115,7 @@ from mindroom.workers.protocol import (
     WorkerRoute,
 )
 from tests.api.conftest import fake_local_worker_venv_create
-from tests.api.sandbox_runner_support import execute_call
+from tests.api.sandbox_runner_support import execute_call, execute_response_json
 from tests.process_helpers import assert_linux_pid_not_running
 from tests.support.common import requires_linux
 from tests.support.plugins import preserved_builtin_tools
@@ -120,14 +123,50 @@ from tests.support.plugins import preserved_builtin_tools
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
-    import httpx
-
     from mindroom.constants import RuntimePaths
 
 SANDBOX_TOKEN = "secret-token"  # noqa: S105
 SANDBOX_HEADERS = {"x-mindroom-sandbox-token": SANDBOX_TOKEN}
 LINUX_LOCAL_WORKER_REASON = "local worker venv bootstrap is validated on Linux"
 LINUX_LOCAL_WORKER_TIMEOUT_SECONDS = 180
+
+
+def test_execute_response_json_preserves_result_after_stream_frames() -> None:
+    """Progress, keep-alives, and command stream frames precede a result delimited only by LF."""
+    result = {"ok": True, "result": "a\u2028b\u2029c\u0085d"}
+    frames = ({"progress": "working"}, {"keepalive": True}, {"t": "out", "b": "YWJj"}, result)
+    response = httpx.Response(
+        200,
+        headers={"content-type": "Application/X-NDJSON; charset=utf-8"},
+        content="\n".join(json.dumps(frame, ensure_ascii=False) for frame in frames).encode() + b"\n",
+    )
+
+    assert execute_response_json(response) == result
+
+
+@pytest.mark.parametrize(
+    ("content", "message"),
+    [
+        (b'{"ok":true}\n{"ok":true}\n', "Unexpected intermediate execute frame"),
+        (b'[]\n{"ok":true}\n', "Expected an intermediate execute object"),
+        (b'{"progress":"working"}\n', "Expected a final execute result frame"),
+        (b"[]\n", "Expected an execute result object"),
+        (b"", "got an empty stream"),
+    ],
+)
+def test_execute_response_json_rejects_invalid_streams(content: bytes, message: str) -> None:
+    """An execute stream must end with one result object, with only intermediate frames before it."""
+    response = httpx.Response(200, headers={"content-type": "application/x-ndjson"}, content=content)
+
+    with pytest.raises(AssertionError, match=message):
+        execute_response_json(response)
+
+
+def test_execute_response_json_accepts_plain_json_error() -> None:
+    """Validation errors need not be streamed."""
+    response = httpx.Response(422, json={"detail": "bad request"})
+
+    assert execute_response_json(response) == {"detail": "bad request"}
 
 
 @pytest.fixture(autouse=True)
@@ -2923,7 +2962,7 @@ def test_cancelling_a_running_request_stops_it_without_blaming_the_worker(
                 os.kill(pid, signal.SIGKILL)
 
     assert cancel.json() == {"cancelled": True}
-    assert response.json() == {
+    assert execute_response_json(response) == {
         "ok": False,
         "result": None,
         "error": "Tool call was cancelled.",
@@ -3234,7 +3273,8 @@ def test_sandbox_runner_runs_agent_known_only_to_primary_config_snapshot(
         "base_dir": str(workspace),
     }
 
-    unknown = runner_client.post("/api/sandbox-runner/execute", headers=SANDBOX_HEADERS, json=request).json()
+    unknown_response = runner_client.post("/api/sandbox-runner/execute", headers=SANDBOX_HEADERS, json=request)
+    unknown = execute_response_json(unknown_response)
     assert unknown["ok"] is False
     assert "Unknown agent: mind" in unknown["error"]
     response = runner_client.post(
@@ -3244,7 +3284,7 @@ def test_sandbox_runner_runs_agent_known_only_to_primary_config_snapshot(
     )
 
     assert response.status_code == 200
-    data = response.json()
+    data = execute_response_json(response)
     assert data["ok"] is True, data
     assert _shell_command_output(data["result"]) == "from-mind-workspace"
 
@@ -3515,7 +3555,7 @@ def test_static_runner_relies_on_primary_private_template_from_snapshot(
     )
 
     assert response.status_code == 200
-    data = response.json()
+    data = execute_response_json(response)
     assert data["ok"] is True, data
     assert _shell_command_output(data["result"]) == str(
         (runtime_paths.storage_root / private_workspace_relative).resolve(),
@@ -3581,7 +3621,7 @@ def test_sandbox_runner_applies_shell_path_prepend_override(
     )
 
     assert response.status_code == 200
-    data = response.json()
+    data = execute_response_json(response)
     assert data["ok"] is True
     *path_entries, launcher_bin = data["result"].split(os.pathsep)
     assert path_entries == ["/opt/custom/bin", "/opt/worker/bin", "/usr/local/bin", "/usr/bin", "/bin"]
@@ -3951,8 +3991,7 @@ def test_sandbox_runner_stops_a_shell_command_past_its_timeout_in_subprocess_mod
     )
 
     assert response.status_code == 200
-    # The response streams the command's progress lines before its result line.
-    assert json.loads(response.text.splitlines()[-1]) == {
+    assert execute_response_json(response) == {
         "ok": True,
         "result": "Stopped after 1s.\nOutput:\nstarted",
         "error": None,
@@ -4228,7 +4267,7 @@ def test_sandbox_runner_rejects_unknown_authored_override_field(
     )
 
     assert response.status_code == 400
-    assert "request.tool_config_overrides.shell.missing_field" in response.json()["error"]
+    assert "request.tool_config_overrides.shell.missing_field" in execute_response_json(response)["error"]
 
 
 def test_sandbox_runner_execute_refreshes_plugin_metadata_before_override_validation(
@@ -5501,15 +5540,18 @@ def test_dedicated_worker_reports_an_agent_workspace_its_pod_does_not_mount(
         unmounted_parent.chmod(0o755)
 
     assert response.status_code == 200
-    assert response.json()["ok"] is False
-    assert response.json()["failure_kind"] == "tool"
-    assert "not mounted" in response.json()["error"]
+    result = execute_response_json(response)
+    assert result["ok"] is False
+    assert result["failure_kind"] == "tool"
+    assert "not mounted" in result["error"]
 
 
+@pytest.mark.parametrize("thread", [False, True], ids=["normal", "thread"])
 def test_dedicated_user_agent_worker_shell_uses_private_base_dir(
     runner_client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    thread: bool,
 ) -> None:
     """Dedicated user-agent workers should preserve private requester base_dir for shell tools."""
     _set_sandbox_token(monkeypatch)
@@ -5523,12 +5565,13 @@ def test_dedicated_user_agent_worker_shell_uses_private_base_dir(
         session_id="session-1",
         tenant_id="tenant-123",
     )
-    worker_key = resolve_worker_key("user_agent", identity, agent_name="alpha")
-    assert worker_key is not None
+    normal_key = resolve_worker_key("user_agent", identity, agent_name="alpha")
+    assert normal_key is not None
+    worker_key = thread_worker_key(normal_key, "!room:example.org", "$thread") if thread else normal_key
 
     shared_root = tmp_path / "shared-storage"
     worker_root = shared_root / "workers" / worker_dir_name(worker_key)
-    private_workspace = shared_root / "private_instances" / worker_dir_name(worker_key) / "alpha" / "alpha_data"
+    private_workspace = shared_root / "private_instances" / worker_dir_name(normal_key) / "alpha" / "alpha_data"
     private_workspace.mkdir(parents=True, exist_ok=True)
     (private_workspace / "OWNER.txt").write_text("alice\n", encoding="utf-8")
 
@@ -5562,13 +5605,12 @@ def test_dedicated_user_agent_worker_shell_uses_private_base_dir(
             "routing_agent_name": "alpha",
             "execution_identity": asdict(identity),
             "private_agent_names": ["alpha"],
-            "base_dir": f"private_instances/{worker_dir_name(worker_key)}/alpha/alpha_data",
+            "base_dir": private_workspace.relative_to(shared_root).as_posix(),
         },
     )
 
     assert response.status_code == 200
-    # The stream can send progress lines before the final result.
-    data = json.loads(response.text.splitlines()[-1])
+    data = execute_response_json(response)
     assert data["ok"] is True
     assert json.loads(_shell_command_output(data["result"])) == {
         "cwd": str(private_workspace),
@@ -5651,7 +5693,7 @@ def test_dedicated_worker_shell_receives_the_minimal_cli_environment(
     )
 
     assert response.status_code == 200
-    data = response.json()
+    data = execute_response_json(response)
     assert data["ok"] is True, data
     assert data["result"].endswith("http://host.docker.internal:8765|response-grant")
 
@@ -5681,7 +5723,7 @@ def test_sandbox_runner_worker_shell_uses_workspace_home_and_worker_venv(
         },
     )
     assert response.status_code == 200
-    data = response.json()
+    data = execute_response_json(response)
     assert data["ok"] is True
 
     worker_root = storage_root / "workers" / worker_dir_name("worker-a")
@@ -5721,7 +5763,7 @@ def test_local_worker_shell_does_not_inherit_host_omp_num_threads(
             },
         )
     assert response.status_code == 200
-    data = response.json()
+    data = execute_response_json(response)
     assert data["ok"] is True, data
     assert _shell_command_output(data["result"]) == "<|>"
 
@@ -5777,14 +5819,14 @@ def test_sandbox_runner_worker_shell_receives_resource_limit_env_and_allows_hook
     with patch("mindroom.workers.backends.local._create_local_worker_venv", new=fake_local_worker_venv_create):
         response = runner_client.post("/api/sandbox-runner/execute", headers=SANDBOX_HEADERS, json=payload)
         assert response.status_code == 200
-        data = response.json()
+        data = execute_response_json(response)
         assert data["ok"] is True, data
         assert _shell_command_output(data["result"]) == "4|8589934592|4|4|4"
 
         monkeypatch.setenv("OMP_NUM_THREADS", "2")
         op_response = runner_client.post("/api/sandbox-runner/execute", headers=SANDBOX_HEADERS, json=payload)
         assert op_response.status_code == 200
-        op_data = op_response.json()
+        op_data = execute_response_json(op_response)
         assert op_data["ok"] is True, op_data
         assert _shell_command_output(op_data["result"]) == "4|8589934592|2|4|4"
 
@@ -5793,7 +5835,7 @@ def test_sandbox_runner_worker_shell_receives_resource_limit_env_and_allows_hook
 
         override_response = runner_client.post("/api/sandbox-runner/execute", headers=SANDBOX_HEADERS, json=payload)
         assert override_response.status_code == 200
-        override_data = override_response.json()
+        override_data = execute_response_json(override_response)
         assert override_data["ok"] is True, override_data
         assert _shell_command_output(override_data["result"]) == "4|8589934592|1|4|4"
 
@@ -5865,7 +5907,7 @@ def test_per_call_shell_environment_omp_num_threads_wins_over_worker_and_hook(
             },
         )
     assert response.status_code == 200
-    data = response.json()
+    data = execute_response_json(response)
     assert data["ok"] is True, data
     assert _shell_command_output(data["result"]) == "4|16"
 
@@ -5913,7 +5955,7 @@ def test_local_runner_drops_per_call_kubernetes_pod_limit_marker_assignment(
             },
         )
     assert response.status_code == 200
-    data = response.json()
+    data = execute_response_json(response)
     assert data["ok"] is True, data
     assert _shell_command_output(data["result"]) == "unset|unset|unset"
 
@@ -7020,7 +7062,7 @@ def test_a_runner_runs_shell_commands_with_the_setting_off(
         )
 
     assert response.status_code == 200
-    payload = response.json()
+    payload = execute_response_json(response)
     assert payload["ok"] is True, payload
     assert payload["result"] == "ran-in-runner"
 
@@ -7070,7 +7112,7 @@ def test_worker_routed_shell_uses_agent_workspace_as_home(
         )
 
     assert response.status_code == 200
-    payload = response.json()
+    payload = execute_response_json(response)
     assert payload["ok"] is True, payload
     shell_output = _shell_command_output(payload["result"])
     pwd, home, agent_workspace, xdg_config, xdg_cache, virtual_env = shell_output.split("|", 5)
@@ -7138,7 +7180,7 @@ def test_worker_routed_shell_ignores_dotenv_for_workspace_home_contract(
         )
 
     assert response.status_code == 200
-    payload = response.json()
+    payload = execute_response_json(response)
     assert payload["ok"] is True, payload
     shell_output = _shell_command_output(payload["result"])
     home, agent_workspace, xdg_config, xdg_cache, pip_cache, uv_cache, pycache, virtual_env = shell_output.split(
@@ -7208,7 +7250,7 @@ def test_worker_attachment_save_can_be_read_through_shell_home(
     assert save_response.json()["ok"] is True
     assert (workspace / "incoming" / "sample.txt").read_bytes() == payload_bytes
     assert read_response.status_code == 200
-    read_payload = read_response.json()
+    read_payload = execute_response_json(read_response)
     assert read_payload["ok"] is True, read_payload
     assert _shell_command_output(read_payload["result"]) == payload_bytes.decode()
 
@@ -7603,7 +7645,7 @@ def test_workspace_env_hook_overlays_shell_execution(
         )
 
     assert response.status_code == 200
-    payload = response.json()
+    payload = execute_response_json(response)
     assert payload["ok"] is True, payload
     token, path_value = _shell_command_output(payload["result"]).split("|", 1)
     assert token == "hello-from-hook"  # noqa: S105
@@ -7641,8 +7683,9 @@ def test_workspace_env_hook_edits_take_effect_on_next_call(
         )
 
         assert first.status_code == 200
-        assert first.json()["ok"] is True
-        assert _shell_command_output(first.json()["result"]) == "first"
+        first_result = execute_response_json(first)
+        assert first_result["ok"] is True
+        assert _shell_command_output(first_result["result"]) == "first"
 
         _write_workspace_env_hook(workspace, "export WORKSPACE_HOOK_TOKEN=second\n")
 
@@ -7661,8 +7704,9 @@ def test_workspace_env_hook_edits_take_effect_on_next_call(
         )
 
     assert second.status_code == 200
-    assert second.json()["ok"] is True
-    assert _shell_command_output(second.json()["result"]) == "second"
+    second_result = execute_response_json(second)
+    assert second_result["ok"] is True
+    assert _shell_command_output(second_result["result"]) == "second"
 
 
 @requires_linux(reason=LINUX_LOCAL_WORKER_REASON, timeout=LINUX_LOCAL_WORKER_TIMEOUT_SECONDS)
@@ -7717,7 +7761,7 @@ def test_workspace_env_hook_keeps_user_credentials_and_filters_runner_control(
         )
 
     assert response.status_code == 200
-    payload = response.json()
+    payload = execute_response_json(response)
     assert payload["ok"] is True, payload
     shell_output = _shell_command_output(payload["result"])
     api_key, stripe_secret, token, proxy_token, sandbox_value = shell_output.split("|", 4)
@@ -7759,7 +7803,7 @@ def test_workspace_env_hook_failure_returns_tool_failure(
         )
 
     assert response.status_code == 200
-    payload = response.json()
+    payload = execute_response_json(response)
     assert payload["ok"] is False, payload
     assert payload["failure_kind"] == "tool"
     assert ".mindroom/worker-env.sh" in payload["error"]
@@ -7870,7 +7914,7 @@ def test_workspace_env_hook_unkeyed_proxy_uses_init_override_base_dir(
     )
 
     assert response.status_code == 200
-    payload = response.json()
+    payload = execute_response_json(response)
     assert payload["ok"] is True, payload
     assert _shell_command_output(payload["result"]) == "visible"
 
@@ -7912,7 +7956,7 @@ def test_workspace_env_hook_rejects_symlink_escape(
         )
 
     assert response.status_code == 200
-    payload = response.json()
+    payload = execute_response_json(response)
     assert payload["ok"] is False
     assert payload["failure_kind"] == "tool"
     assert "resolves outside" in payload["error"]
@@ -8443,7 +8487,7 @@ def test_execute_shell_scope_auto_backgrounds_and_kills_process_group(
                 },
             )
             assert http_response.status_code == 200, http_response.text
-            exec_response = ExecuteResponse.model_validate(http_response.json())
+            exec_response = ExecuteResponse.model_validate(execute_response_json(http_response))
         else:
             manager = shell_supervisor_module._ShellSupervisorManager()
             monkeypatch.setattr(shell_supervisor_module, "_manager", manager)
@@ -8532,7 +8576,7 @@ def test_inprocess_shell_scope_kill_gracefully_stops_only_target_namespace(
             },
         )
         assert http_response.status_code == 200, http_response.text
-        exec_response = ExecuteResponse.model_validate(http_response.json())
+        exec_response = ExecuteResponse.model_validate(execute_response_json(http_response))
         assert exec_response.ok is True, exec_response
         assert exec_response.shell_backgrounded is True
         text = str(exec_response.result)
@@ -8645,12 +8689,49 @@ def _direct_shell_env(
             "kwargs": {},
             **extra,
         }
-        return runner_client.post("/api/sandbox-runner/execute", headers=SANDBOX_HEADERS, json=body).json()
+        response = runner_client.post("/api/sandbox-runner/execute", headers=SANDBOX_HEADERS, json=body)
+        return execute_response_json(response)
 
     try:
         yield post_shell
     finally:
         manager.shutdown()
+
+
+def test_shell_direct_supervised_dispatch_decodes_result_after_progress(
+    runner_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Direct supervised shell dispatch reads the final result even when progress arrives first."""
+    release = tmp_path / "progress-consumed"
+    take = LatestProgress.take
+
+    def take_and_release(progress: LatestProgress) -> str | None:
+        text = take(progress)
+        if text == "started":
+            release.touch()
+        return text
+
+    responses: list[httpx.Response] = []
+    with monkeypatch.context() as scoped:
+        scoped.setattr(LatestProgress, "take", take_and_release)
+        # Keep the unrelated keep-alive timer outside the shell's release window.
+        scoped.setattr(sandbox_runner_module, "EXECUTE_KEEPALIVE_SECONDS", 30)
+        hooks = runner_client.event_hooks
+        scoped.setitem(hooks, "response", [*hooks["response"], responses.append])
+        with _direct_shell_env(runner_client, scoped, "subprocess") as post_shell:
+            result = post_shell(
+                "SECONDS=0; printf started; "
+                f"while [[ ! -f {release.name} ]]; do "
+                "(( SECONDS < 10 )) || { echo 'timed out waiting for progress' >&2; exit 1; }; "
+                "sleep 0.05; done; printf done",
+                base_dir=str(tmp_path),
+            )
+
+    assert json.loads(responses[0].content.partition(b"\n")[0]) == {"progress": "started"}
+    assert result["ok"] is True
+    assert result["result"] == "starteddone"
 
 
 @pytest.mark.parametrize("execution_mode", ["subprocess", "forkserver"])

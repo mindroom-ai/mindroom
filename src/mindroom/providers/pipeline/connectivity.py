@@ -230,6 +230,11 @@ async def _connectivity_retry_stream(
                 raise
             reconnect_attempts += 1
             strip_replay = request.strip_encrypted_replay or (error.replay_stripped and attempt.selected_count <= 1)
-            request = replace(request, retry_budget=None, strip_encrypted_replay=strip_replay)
+            request = replace(
+                request,
+                retry_budget=None,
+                strip_encrypted_replay=strip_replay,
+                force_fresh_allowance=True,
+            )
         else:
             return

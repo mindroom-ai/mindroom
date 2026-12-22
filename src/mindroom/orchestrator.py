@@ -7,7 +7,6 @@ import signal
 import time
 from collections.abc import Awaitable, Callable
 from contextlib import (
-    AbstractAsyncContextManager,
     AsyncExitStack,
     ExitStack,
     asynccontextmanager,
@@ -32,11 +31,11 @@ from mindroom.agents import ensure_default_agent_workspaces
 from mindroom.api.api_socket_holder import borrow_listening_sockets
 from mindroom.api.app_state import EmbeddedRuntime, ensure_app_state
 from mindroom.api.startup_probes import serve_startup_probes
+from mindroom.approval.card_actions import shutdown_approval_runtime
 from mindroom.approval.hook_events import ApprovalHookEvents
 from mindroom.approval.manager import approval_card_store, initialize_approval_store
 from mindroom.approval.plugin_decisions import bind_tool_approval_decisions
 from mindroom.approval.recovery import ApprovalRecovery
-from mindroom.approval.tool_approval import shutdown_approval_runtime
 from mindroom.approval.transport import ApprovalMatrixTransport
 from mindroom.attachments.storage import wait_for_attachment_cleanup_tasks
 from mindroom.automations.builtins import resolve_automation_definition
@@ -131,6 +130,7 @@ from mindroom.tool_system.skills import clear_skill_cache, default_skill_roots, 
 from mindroom.tool_system.tool_calls import aclose_tool_call_logs
 from mindroom.turn_restrictions import DENY_ALL
 from mindroom.workers.runtime import (
+    begin_primary_worker_manager_shutdown,
     bind_worker_launch_config_source,
     lease_configured_primary_worker_manager,
     reset_primary_worker_manager,
@@ -159,7 +159,7 @@ from .orchestration.entity_fleet import EntityFleet, EntityFleetHooks, EntitySta
 from .orchestration.external_trigger_runtime import ExternalTriggerRuntimeCoordinator
 from .orchestration.idle_compaction_runtime import IdleCompactionService
 from .orchestration.plugin_http_runtime import bind_room_members, unbind_room_members
-from .orchestration.plugin_watch import PluginWatchState, watch_plugins_task
+from .orchestration.plugin_watch import PluginReloadDeferredError, PluginWatchState, watch_plugins_task
 from .orchestration.rooms import RoomSetup
 from .orchestration.runtime import (
     is_permanent_startup_error,
@@ -171,7 +171,12 @@ from .orchestration.runtime import (
     wait_for_matrix_homeserver,
 )
 from .orchestration.script_checks import build_script_check_tick_runner
-from .orchestration.script_runtime import ScriptRuntimeLifecycle, build_script_runtime, optional_script_gateway_url
+from .orchestration.script_runtime import (
+    ScriptReloadBlockedError,
+    ScriptRuntimeLifecycle,
+    build_script_runtime,
+    optional_script_gateway_url,
+)
 from .orchestration.storage_preparation import prepare_configured_storage, prepare_runtime_storage
 from .orchestration.thread_auto_reopen_runtime import ThreadAutoReopenCoordinator
 from .orchestration.thread_snooze_runtime import ThreadSnoozeRuntimeCoordinator
@@ -189,6 +194,7 @@ from .thread_export.workspace_sync import WorkspaceThreadExportDeps, WorkspaceTh
 if TYPE_CHECKING:
     import socket
     from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterable, Iterator, Mapping, Sequence
+    from contextlib import AbstractAsyncContextManager
     from pathlib import Path
     from types import FrameType
 
@@ -361,6 +367,7 @@ class _MultiAgentOrchestrator:
     api_enabled: bool = True
     matrix_http_target: MatrixHttpTarget | None = field(default=None, init=False, repr=False)
     on_session_poisoned: Callable[[str], None] | None = None
+    shutdown_requested: asyncio.Event | None = field(default=None, repr=False)
     fleet: EntityFleet = field(init=False)
     scheduled_tasks: ScheduledTaskRuntime = field(init=False)
     thread_snooze: ThreadSnoozeRuntimeCoordinator = field(init=False)
@@ -510,6 +517,7 @@ class _MultiAgentOrchestrator:
             runtime_paths=self.runtime_paths,
             config_provider=lambda: self.config,
             bots=lambda: self.agent_bots,
+            entity_is_disabled=self.fleet.is_disabled,
         )
         self._runtime_binders = (
             self._external_trigger_runtime,
@@ -613,7 +621,11 @@ class _MultiAgentOrchestrator:
                 broker=self._script_runtime.broker,
             ),
         )
-        self._workflow_runtime = build_workflow_runtime(self._script_runtime, reply_open=self._reply_delivery_open)
+        self._workflow_runtime = build_workflow_runtime(
+            self._script_runtime,
+            journal_provider=self.event_journal_store,
+            reply_open=self._reply_delivery_open,
+        )
         self._rooms = RoomSetup(
             runtime_paths=self.runtime_paths,
             config_provider=lambda: self.config,
@@ -629,7 +641,13 @@ class _MultiAgentOrchestrator:
             is_running=lambda: self.running,
             current_config=lambda: self.config,
             agent_bots=lambda: self.agent_bots,
-            load_config=partial(load_published_config, self.runtime_paths, api_enabled=self.api_enabled),
+            load_config=partial(
+                load_published_config,
+                self.runtime_paths,
+                api_enabled=self.api_enabled,
+                shutdown_pending=lambda: self.config_reload.shutting_down,
+            ),
+            shutdown_pending=self._shutdown_pending,
             apply_update_plan=self._apply_config_update_plan,
             response_admission_gate=self.response_admission_gate,
             before_runtime_replacement=self._thread_export_runner.prepare_runtime_replacement,
@@ -662,8 +680,10 @@ class _MultiAgentOrchestrator:
             setup_rooms_and_memberships=self._setup_startup_rooms_and_memberships,
             sync_runtime_support=lambda config: self._sync_runtime_support_services(config),
             mark_runtime_support_ready=lambda: self._approval_recovery.mark_startup_runtime_support_ready(),
+            new_first_sync_deadline=self._first_sync_deadline,
             cleanup_orphaned_bots=self._cleanup_orphaned_bots,
             wait_for_first_syncs=self._wait_for_bots_first_sync,
+            sync_script_checks=lambda config: self.reactive_triggers.sync_script_checks(config),
         )
 
     @property
@@ -904,6 +924,15 @@ class _MultiAgentOrchestrator:
         await asyncio.to_thread(ensure_default_agent_workspaces, config, self.runtime_paths)
         self._configure_approval_store_transport()
         for service in self._services:
+            if service is self.reactive_triggers:
+                if not self._runtime_ready_event.is_set():
+                    # A reload during the initial first-sync wait must not start reactive work before publication.
+                    continue
+                if self._startup_maintenance.replay_pending and config.triggers.is_reactive_active:
+                    # Replay starts polling after the first-sync wait, and delivery after room setup.
+                    if not config.triggers.script_check_enabled:
+                        await self.reactive_triggers.stop_script_checks()
+                    continue
             await service.sync(config)
         await self._tool_job_runtime.sync()
 
@@ -958,12 +987,15 @@ class _MultiAgentOrchestrator:
         validate_entity_accounts(self.config, self.runtime_paths)
 
     def _create_managed_bot(self, entity_name: str, user: AgentMatrixUser) -> AgentBot:
-        return create_bot_for_entity(
+        bot = create_bot_for_entity(
             entity_name,
             user,
             self,
             on_response_finished=partial(self._idle_compaction.note_turn_finished, entity_name),
         )
+        if self._shutdown_pending():
+            bot.begin_call_shutdown()
+        return bot
 
     async def _create_bots(self, entity_names: set[str]) -> dict[str, AgentBot]:
         """Prepare Matrix accounts, then build bots for entities the published config configures."""
@@ -1026,6 +1058,14 @@ class _MultiAgentOrchestrator:
 
     async def _setup_rooms_after_retry(self, entity_name: str) -> None:
         """Reconcile rooms after a background retry started one entity, and every bot's rooms after the owner started."""
+        if self._startup_maintenance.replay_pending:
+            # A replacement can cancel this retry while it waits for the apply lock.
+            async with self._config_update_lock:
+                if self._startup_maintenance.resume_pending(
+                    self._startup_maintenance_config(),
+                    lambda: self._running_bots_for_entities(self.agent_bots),
+                ):
+                    return
         if entity_name == ROUTER_AGENT_NAME:
             await self._cleanup_orphaned_bots(self.config)
         bots_to_setup = self._running_bots_for_entities(
@@ -1046,6 +1086,20 @@ class _MultiAgentOrchestrator:
     async def _end_entity_replies(self, entity_names: set[str]) -> None:
         """End the journal replies of removed entities; no bot remains to finish them."""
         await self.event_journal_store().end_entity_replies(entity_names.__contains__, now_ns=time.time_ns())
+
+    def _shutdown_pending(self) -> bool:
+        return self._stopping or (self.shutdown_requested is not None and self.shutdown_requested.is_set())
+
+    def _plugin_reload_available(self, *, watcher: bool) -> bool:
+        if self._shutdown_pending():
+            if watcher:
+                return False
+            msg = "Plugin reload unavailable during shutdown."
+            raise RuntimeError(msg)
+        if not self.running:
+            msg = "Plugin reload unavailable until startup finishes."
+            raise RuntimeError(msg)
+        return True
 
     def _commit_plugins(self, staged: _StagedPlugins, config: Config) -> PluginReloadResult:
         """Publish the staged plugins, hooks and watcher baselines together."""
@@ -1079,6 +1133,7 @@ class _MultiAgentOrchestrator:
         source: str,
         changed_paths: tuple[Path, ...] = (),
         expected_revision: int,
+        only_if_idle: bool = False,
     ) -> PluginReloadResult | None: ...
 
     async def reload_plugins_now(
@@ -1087,12 +1142,15 @@ class _MultiAgentOrchestrator:
         source: str,
         changed_paths: tuple[Path, ...] = (),
         expected_revision: int | None = None,
+        only_if_idle: bool = False,
     ) -> PluginReloadResult | None:
         """Rebuild and atomically swap the live plugin registry snapshot."""
-        if not self.running:
-            msg = "Plugin reload unavailable until startup finishes."
-            raise RuntimeError(msg)
+        watcher = expected_revision is not None
+        if not self._plugin_reload_available(watcher=watcher):
+            return None
         async with self._config_update_lock:
+            if not self._plugin_reload_available(watcher=watcher):
+                return None
             if expected_revision is not None and self.plugin_watch.revision != expected_revision:
                 logger.info(
                     "Skipping stale watcher plugin reload",
@@ -1101,14 +1159,19 @@ class _MultiAgentOrchestrator:
                 )
                 return None
             config = self.config
-            await self._script_runtime.interrupt_for_plugin_reload()
-            logger.info(
-                "Reloading plugins",
-                source=source,
-                changed_paths=[str(path) for path in changed_paths],
-            )
-            watch = self.plugin_watch.capture(config)
             try:
+                await self._script_runtime.interrupt_for_plugin_reload(only_if_idle=only_if_idle)
+            except ScriptReloadBlockedError as exc:
+                raise PluginReloadDeferredError(str(exc)) from exc
+            try:
+                if not self._plugin_reload_available(watcher=watcher):
+                    return None
+                logger.info(
+                    "Reloading plugins",
+                    source=source,
+                    changed_paths=[str(path) for path in changed_paths],
+                )
+                watch = self.plugin_watch.capture(config)
                 try:
                     staged = await self._prepare_serving_plugins(config, watch)
                 except Exception as exc:
@@ -1119,6 +1182,8 @@ class _MultiAgentOrchestrator:
                     )
                     raise
                 async with self._plugin_publication(staged):
+                    if not self._plugin_reload_available(watcher=watcher):
+                        return None
                     result = self._commit_plugins(staged, config)
                 await self._plugin_lifespans.apply_published()
                 logger.info(
@@ -1147,6 +1212,9 @@ class _MultiAgentOrchestrator:
 
     def _publish_config(self, plan: ConfigUpdatePlan, staged: _StagedPlugins | None) -> None:
         """Make the new config, its plugins, and its hook registry live in one step, with what running bots derive."""
+        if self.config_reload.shutting_down:
+            msg = "Cannot publish configuration during shutdown."
+            raise RuntimeError(msg)
         new_config = plan.new_config
         if staged is None:
             self._idle_compaction.on_config_published(self.config, new_config, plugins_changed=False)
@@ -1342,6 +1410,7 @@ class _MultiAgentOrchestrator:
             for observer in self.agent_bots.values():
                 observer.personal_room_target_ready()
         self.turn_recovery.schedule()
+        self._workflow_runtime.wake_control_feedback()
 
     def _personal_room_root_space_ready(self) -> None:
         if self._stopping:
@@ -1356,6 +1425,7 @@ class _MultiAgentOrchestrator:
         outcome = await self.agent_reply_memberships.refresh(config, self.runtime_paths, observers)
         if outcome != "voided":
             self.turn_recovery.schedule()
+            self._workflow_runtime.wake_control_feedback()
         await self.agent_reply_membership_sync.apply_grant_change(refresh_outcome=outcome)
         return outcome
 
@@ -1475,8 +1545,8 @@ class _MultiAgentOrchestrator:
                 self.config_reload.startup_published(config)
                 if not self._stopping:
                     bind_tool_approval_decisions(self)
-                    # Room reconciliation may retry indefinitely; delivery only needs the live fleet.
                     await self._reminders.sync(self.config)
+                    await self._budgets.sync(self.config)
                 maintenance_bots = self._running_bots_for_entities(self.agent_bots)
                 self._startup_maintenance.start(
                     maintenance_bots,
@@ -1551,10 +1621,8 @@ class _MultiAgentOrchestrator:
     def _first_sync_deadline(self) -> float:
         return time.monotonic() + matrix_sync_startup_timeout_seconds(self.runtime_paths)
 
-    async def _wait_for_bots_first_sync(self, bots: list[AgentBot], deadline: float | None = None) -> None:
+    async def _wait_for_bots_first_sync(self, bots: list[AgentBot], deadline: float) -> None:
         """Wait until every running bot in *bots* synced once, stopped, or reached the first-sync deadline."""
-        if deadline is None:
-            deadline = self._first_sync_deadline()
         # Polled, because a bot's stop has no event to await.
         while time.monotonic() < deadline and any(  # noqa: ASYNC110
             bot.running and not bot.first_sync_complete for bot in bots
@@ -1566,7 +1634,7 @@ class _MultiAgentOrchestrator:
         runtime_shutdown_event: asyncio.Event,
         started_bots: list[AgentBot],
         *,
-        deadline: float | None = None,
+        deadline: float,
     ) -> bool:
         """Wait for first sync and a bounded room-backed grant refresh; return False if shutdown interrupts either.
 
@@ -1689,10 +1757,13 @@ class _MultiAgentOrchestrator:
                         entities=start_results.permanently_failed_entities,
                     )
 
+    def _startup_maintenance_config(self) -> Config | None:
+        return self.config if self.running and not self.config_reload.shutting_down else None
+
     def _paused_startup_maintenance(self) -> AbstractAsyncContextManager[bool]:
-        """Pause startup maintenance across a runtime replacement, then replay it with the bots running after it."""
+        """Pause maintenance under the apply lock, then replay it with the live fleet."""
         return self._startup_maintenance.paused(
-            config_provider=lambda: self.config if self.running else None,
+            config_provider=self._startup_maintenance_config,
             running_bots=lambda: self._running_bots_for_entities(self.agent_bots),
         )
 
@@ -1737,7 +1808,7 @@ class _MultiAgentOrchestrator:
             )
         await self._script_runtime.apply_update_plan(plan)
         try:
-            async with self._paused_startup_maintenance() as will_replay_startup_maintenance:
+            async with self._paused_startup_maintenance() as startup_maintenance_pending:
                 staged = await self._stage_plugins(plan)
                 async with self._plugin_publication(staged):
                     with self._use_incoming_reload_config(plan.new_config):
@@ -1776,16 +1847,17 @@ class _MultiAgentOrchestrator:
                 changed_entities = set(plan.restart | plan.start | catalog_restarts)
                 await self.fleet.create(changed_entities)
                 start_results = await self.fleet.start(changed_entities)
-                if not will_replay_startup_maintenance and any(
+                if not startup_maintenance_pending and any(
                     bot.agent_name == ROUTER_AGENT_NAME for bot in start_results.started_bots
                 ):
                     await self._cleanup_orphaned_bots(plan.new_config)
+                updated_entities = changed_entities | plan.live_updated
                 try:
                     await self._reconcile_post_update_rooms(plan, changed_entities)
                 except Exception:
                     # The new config is published, so what serves it still binds when its rooms could not be settled.
                     try:
-                        await self._finalize_config_reload(current_config, plan, changed_entities | plan.live_updated)
+                        await self._finalize_config_reload(current_config, plan, updated_entities)
                     except Exception:
                         logger.exception("config_reload_finalize_failed_after_room_setup_failed")
                     raise
@@ -1795,7 +1867,7 @@ class _MultiAgentOrchestrator:
                         agent_names=start_results.permanently_failed_entities,
                     )
 
-                await self._finalize_config_reload(current_config, plan, changed_entities | plan.live_updated)
+                await self._finalize_config_reload(current_config, plan, updated_entities)
                 logger.info("configuration_update_complete", affected_bot_count=len(changed_entities))
                 return bool(changed_entities)
         finally:
@@ -1970,20 +2042,32 @@ class _MultiAgentOrchestrator:
                 release_plugins(self._plugin_generation)
                 self._plugin_generation = None
 
+    def begin_shutdown(self) -> None:
+        """Fence reloads and wake API waiters before waiting for listeners to drain."""
+        self._stopping = True
+        for bot in self.agent_bots.values():
+            bot.begin_call_shutdown()
+        self.reactive_triggers.begin_shutdown()
+        self.config_reload.begin_shutdown()
+        self.workflow_engine.begin_shutdown()
+        self.agent_cli_registry.begin_shutdown()
+
     async def stop(self) -> None:  # noqa: C901, PLR0912, PLR0915 - one ordered shutdown sequence
         """Stop all agent bots."""
         self.running = False
-        self._stopping = True
         if self._plugin_generation is not None and self._plugin_generation.memory is not None:
             self._plugin_generation.memory.stopping = True
         self._runtime_ready_event.clear()
         # First, so integration events that arrive from now on are refused instead of reaching stopping bots.
         integration_runtimes = self._unbind_integrations()
         bind_tool_approval_decisions(None)
-        self.reactive_triggers.begin_shutdown()
+        self.begin_shutdown()
         self.fleet.begin_process_shutdown()
+        self._tool_job_runtime.begin_shutdown()
         self._skill_reviews.begin_shutdown()
         self.agent_cli_registry.close()
+        # Fence or cancel worker-using owners, then wake blocked readiness waits before draining them.
+        begin_primary_worker_manager_shutdown()
         # The runtime's own hooks end now; each bot's end with its stop, after its agent:stopped hooks ran.
         self._hook_lifetime.end()
         if self._runtime_shutdown_event is not None:
@@ -1997,8 +2081,13 @@ class _MultiAgentOrchestrator:
         # Runners borrow bots' clients, so they end before any bot stops.
         await run_shutdown_step("scheduled_tasks", self.scheduled_tasks.stop())
         await run_shutdown_step("call_transcripts", self._call_transcripts_runtime.stop())
+        # Join the maintenance producer before workflow close snapshots its tasks, even without an API to unbind.
+        await run_shutdown_step("script_runtime_maintenance", self._script_runtime.cancel_maintenance())
         await run_shutdown_step("workflow_runtime", self._workflow_runtime.shutdown())
-        await run_shutdown_step("reactive_triggers_script_checks", self.reactive_triggers.stop_script_checks())
+        await run_shutdown_step(
+            "reactive_triggers_script_checks",
+            self.reactive_triggers.stop_script_checks(drain_cleanup=False),
+        )
         try:
             await run_shutdown_step("script_runtime", self._script_runtime.shutdown())
         except Exception:
@@ -2007,8 +2096,11 @@ class _MultiAgentOrchestrator:
             await run_shutdown_step("tool_job_execution", self._tool_job_runtime.quiesce())
         except Exception:
             logger.exception("Background tool job runtime shutdown failed")
-        else:
-            await run_shutdown_step("workflow_store", self._workflow_runtime.close_store())
+        finally:
+            try:
+                await run_shutdown_step("workflow_store", self._workflow_runtime.close_store())
+            except Exception:
+                logger.exception("Workflow store shutdown failed")
         await run_shutdown_step("approval_runtime", shutdown_approval_runtime())
         await run_shutdown_step("config_reload", self.config_reload.cancel())
         owner = self._mcp_catalog_change_task_owner
@@ -2120,6 +2212,7 @@ async def _run_api_server(  # noqa: PLR0915
     """Serve the bundled dashboard/API, lending it the runtime's shared state for exactly as long as it serves."""
     from mindroom.api import main as api_main  # noqa: PLC0415
     from mindroom.api.config_lifecycle import read_app_committed_runtime_config  # noqa: PLC0415
+    from mindroom.api.listener import LISTENER_SHUTDOWN_GRACE_SECONDS  # noqa: PLC0415
     from mindroom.api.plugin_origins import serve_plugin_origins  # noqa: PLC0415
     from mindroom.api.script_gateway import serve_script_gateway_listener  # noqa: PLC0415
     from mindroom.api.tailnet_ssh_gateway import serve_tailnet_ssh_gateway_listener  # noqa: PLC0415
@@ -2138,9 +2231,13 @@ async def _run_api_server(  # noqa: PLR0915
         port=port,
         log_level=log_level.lower(),
         ws="websockets-sansio",
+        timeout_graceful_shutdown=LISTENER_SHUTDOWN_GRACE_SECONDS,
     )
 
-    target = MatrixHttpTarget(api_main.client_api_app, ensure_app_state(api_main.app).boot_epoch)
+    state = ensure_app_state(api_main.app)
+    codex_usage = state.codex_usage
+    assert codex_usage is not None
+    target = MatrixHttpTarget(api_main.client_api_app, state.boot_epoch)
     holder_watcher: asyncio.Task[None] | None = None
 
     async def on_started(bound_host: str, bound_port: int) -> None:
@@ -2187,6 +2284,7 @@ async def _run_api_server(  # noqa: PLR0915
                     log_level=log_level,
                     agent_cli_registry=orchestrator.agent_cli_registry,
                     workflow_engine=embedded_runtime.workflow_engine,
+                    stop_event=shutdown_requested,
                 ),
                 serve_plugin_origins(
                     runtime_paths,
@@ -2194,6 +2292,7 @@ async def _run_api_server(  # noqa: PLR0915
                     api_port=port,
                     api_app=api_main.app,
                     log_level=log_level,
+                    stop_event=shutdown_requested,
                 ),
                 serve_tailnet_ssh_gateway_listener(
                     runtime_paths,
@@ -2201,6 +2300,7 @@ async def _run_api_server(  # noqa: PLR0915
                     api_port=port,
                     api_app=api_main.app,
                     log_level=log_level,
+                    stop_event=shutdown_requested,
                 ),
             ):
                 try:
@@ -2215,16 +2315,22 @@ async def _run_api_server(  # noqa: PLR0915
             _raise_embedded_api_server_exit(api_server, reason="server.serve() raised SystemExit", cause=exc)
     finally:
         try:
-            if holder_watcher is not None:
-                holder_watcher.cancel()
-                await asyncio.gather(holder_watcher, return_exceptions=True)
+            try:
+                if holder_watcher is not None:
+                    holder_watcher.cancel()
+                    await asyncio.gather(holder_watcher, return_exceptions=True)
+            finally:
+                stack.close()
         finally:
-            stack.close()
-        # The script gateway's address first, so no script call reaches a broker the API no longer exposes.
-        await script_runtime.unbind_api()
-        unbind_room_members(api_main.app)
-        api_main.unbind_embedded_runtime(api_main.app)
-        clear_api_server_address()
+            try:
+                # Both carriers have stopped accepting requests. Join storage work before unpinning.
+                await run_coroutine_until_complete(codex_usage.close())
+            finally:
+                # The grace deadline can cancel the drain's waiter. Still withdraw all borrowed bindings.
+                await script_runtime.unbind_api()
+                unbind_room_members(api_main.app)
+                api_main.unbind_embedded_runtime(api_main.app)
+                clear_api_server_address()
     shutdown_expected = shutdown_requested.is_set()
     logger.info(
         "embedded_api_server_serve_returned",
@@ -2400,7 +2506,7 @@ async def _finish_runtime_shutdown(
 ) -> None:
     """Finish one runtime cleanup sequence without duplicating partial teardown."""
     if orchestrator is not None:
-        orchestrator.reactive_triggers.begin_shutdown()
+        orchestrator.begin_shutdown()
     await _cancel_task_if_pending(shutdown_wait_task)
     if api_task is not None:
         # Every exit has set shutdown_requested, which stops the server, so a failed run's API gets a signal's window.
@@ -2422,7 +2528,7 @@ async def _finish_runtime_shutdown(
             stall_detector.stop()
         reset_matrix_sync_health()
         reset_runtime_state()
-        shutdown_primary_worker_manager()
+        await run_blocking_until_complete(shutdown_primary_worker_manager)
         await run_process_shutdown_closers()
         await aclose_model_http_client()
 
@@ -2489,7 +2595,11 @@ def _start_auxiliary_tasks(
             lambda: _watch_config_task(orchestrator.runtime_paths.config_path, orchestrator),
             "config_watcher_supervisor",
         ),
-        ("plugins watcher", lambda: watch_plugins_task(orchestrator), "plugins_watcher_supervisor"),
+        (
+            "plugins watcher",
+            lambda: watch_plugins_task(orchestrator, shutdown_requested=shutdown_requested),
+            "plugins_watcher_supervisor",
+        ),
         ("skills watcher", lambda: _watch_skills_task(orchestrator), "skills_watcher_supervisor"),
     ]
     tasks = [
@@ -2580,10 +2690,10 @@ async def _run_runtime(  # noqa: C901, PLR0915
             poisoned_session_agent = agent_name
             shutdown_requested.set()
 
-    async def wait_for_shutdown_request(reactive_triggers: ReactiveTriggerService) -> bool:
+    async def wait_for_shutdown_request(orchestrator: _MultiAgentOrchestrator) -> bool:
         requested = await shutdown_requested.wait()
         # Close admission before the runtime monitor can wait for the embedded API to drain.
-        reactive_triggers.begin_shutdown()
+        orchestrator.begin_shutdown()
         return requested
 
     try:
@@ -2640,6 +2750,7 @@ async def _run_runtime(  # noqa: C901, PLR0915
                 config=startup_config,
                 api_enabled=api,
                 on_session_poisoned=request_poisoned_session_shutdown,
+                shutdown_requested=shutdown_requested,
             )
             # Hold the journal and finish its legacy imports before serving API requests or starting bots.
             blockers = [*pre_blockers, *post_blockers]
@@ -2684,7 +2795,7 @@ async def _run_runtime(  # noqa: C901, PLR0915
 
         orchestrator_task = asyncio.create_task(orchestrator.start(), name="orchestrator")
         shutdown_wait_task = asyncio.create_task(
-            wait_for_shutdown_request(orchestrator.reactive_triggers),
+            wait_for_shutdown_request(orchestrator),
             name="application_shutdown_wait",
         )
         await _wait_for_runtime_completion(

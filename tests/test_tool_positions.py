@@ -67,6 +67,7 @@ from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.matrix_content_keys import (
     DURABLE_DELIVERY_ID_KEY,
     INLINE_MEDIA_CONTENT_KEY,
+    REPLY_ID_CONTENT_KEY,
     STREAM_STATUS_COMPLETED,
     STREAM_STATUS_KEY,
     STREAM_STATUS_PENDING,
@@ -160,7 +161,7 @@ def _readers(message: ResolvedVisibleMessage) -> list[object]:
         _context_body_from_visible_message(message, response_sender_id=None),
         message_judgment_text(message),
         body_without_tool_markers(message.body, message.content),
-        json.dumps({key: _message_payload(message)[key] for key in ("body", "content")}, sort_keys=True),
+        json.dumps(_message_payload(message, trusted_sender_ids=frozenset()), sort_keys=True),
     ]
 
 
@@ -570,8 +571,13 @@ async def test_a_stream_that_opens_with_a_call_creates_its_reply_as_it_was_built
     row = await outbox.load_matrix_delivery(delivery_id="$cause", stage=DeliveryStage.INITIAL)
     assert row is not None
     assert row.acknowledged_event_id == "$reply"
+    expected = {
+        **built,
+        DURABLE_DELIVERY_ID_KEY: row.payload[DURABLE_DELIVERY_ID_KEY],
+        REPLY_ID_CONTENT_KEY: handle.reply_id,
+    }
     (wire,) = _sent_events(room_send)
-    assert wire == row.payload == {**built, DURABLE_DELIVERY_ID_KEY: row.payload[DURABLE_DELIVERY_ID_KEY]}
+    assert wire == row.payload == expected
 
 
 @pytest.mark.asyncio

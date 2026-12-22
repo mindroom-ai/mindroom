@@ -1,12 +1,19 @@
-import { type FormEvent, useEffect, useRef, useState } from "react";
+import {
+  type FormEvent,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { Loader2 } from "lucide-react";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import {
+  accountAudience,
   accountReuseDescription,
-  egressDisconnectDescription,
+  accountSignInAudience,
 } from "./accountCopy";
 import { ConfirmDialog } from "./ConfirmDialog";
 import {
@@ -21,7 +28,7 @@ import {
   removeWarning,
   type RowAgent,
   type ServiceEditing,
-  servicesUsingAccount,
+  egressDisconnectDescription,
   sharesAccount,
   unsetNote,
 } from "./egressRowText";
@@ -29,6 +36,7 @@ import { BusyNote, useLimitActions } from "./EgressLimitRows";
 import { ServiceStatus } from "./EgressServiceStatus";
 import {
   AgentSees,
+  disableServiceAction,
   Code,
   type RowAction,
   RowActionsMenu,
@@ -37,12 +45,9 @@ import {
   ServiceHosts,
 } from "./EgressServiceTable";
 import { coversGithub } from "./githubLimits";
-import { connectWithPopup, type OAuthAuthorization } from "./oauthPopup";
-import {
-  errorText,
-  type RequestErrorMessages,
-  requestConnection,
-} from "./request";
+import { useConnectionsHost } from "./connectionsHost";
+import type { OAuthAuthorization } from "./oauthPopup";
+import { errorText, type RequestErrorMessages } from "./request";
 import { SharedAccountDialog } from "./SharedAccountDialog";
 import { ItemName } from "./ToolRow";
 import type { EgressAccess, EgressCredentialService } from "./types";
@@ -56,6 +61,8 @@ export interface ServicePaths {
   reuse: string;
   /** Whether the service's account is connected now, read again from the listing the row came from. */
   accountConnected: (signal: AbortSignal) => Promise<boolean>;
+  /** Compare-only OAuth precondition from the personal listing, never the dashboard. */
+  accountExpectation?: object;
 }
 
 // What the server needs before Agent Keys may use an account: the user saw that commands skip the tools' approvals.
@@ -139,6 +146,12 @@ export function EgressServiceItem({
   agent: RowAgent;
   hideKeyActions: boolean;
 }) {
+  const {
+    request: requestConnection,
+    connect: authorizeConnect,
+    authFlow,
+  } = useConnectionsHost();
+  const pendingScope = serviceEditing.signInScope;
   const [editing, setEditing] = useState(false);
   const [secret, setSecret] = useState("");
   const [busy, setBusy] = useState<
@@ -149,10 +162,9 @@ export function EgressServiceItem({
     "key" | "account" | "service" | "shared" | "reuse" | null
   >(null);
   const operation = useRef<AbortController | null>(null);
+  const focusOwner = useRef<HTMLButtonElement>(null);
   const keyLabel = `${service.display_name} API key`;
-  const oauth = service.oauth;
-  // Rows with an account keep the key behind a toggle until a key is set.
-  const showKeyControls = !oauth || service.key_configured || editing;
+  const { oauth, account_scope: scope } = service;
   // A service with its own account or a GitHub App uses only that, so it takes no key.
   const canManageKey =
     service.can_manage &&
@@ -182,10 +194,11 @@ export function EgressServiceItem({
   // account's level sends it, and anything else sends no level.
   const readOnlyOffered = service.read_only_supported;
   const [access, setAccess] = useState<EgressAccess>("read");
-  const reuseBody = (level: EgressAccess) =>
-    readOnlyOffered || reuseEnabled
-      ? { ...REUSE_BODY, access: level }
-      : REUSE_BODY;
+  const reuseBody = (level: EgressAccess) => ({
+    ...REUSE_BODY,
+    ...(readOnlyOffered || reuseEnabled ? { access: level } : {}),
+    ...paths.accountExpectation,
+  });
   const askReuse = (level: EgressAccess) => {
     setAccess(level);
     setConfirm("reuse");
@@ -200,15 +213,15 @@ export function EgressServiceItem({
       limit.rules.map((rule) => rule.host),
       agent.services,
     );
-  // A service that already has a limit changes or removes it instead of getting another.
-  const canLimit =
-    limit === null &&
-    serviceEditing.onLimitToRepositories !== undefined &&
-    service.source === "config" &&
-    service.can_manage &&
-    coversGithub(service.rules);
-  // Everyone using a shared agent acts as the account connected there.
-  const asksAboutSharedAccount = sharesAccount(agent, oauth);
+  const audience = accountAudience(scope, agent.displayName);
+  const consentAudience = accountSignInAudience(
+    audience,
+    scope === "user",
+    oauth?.shared_worker_opt_in,
+  );
+  const asksAboutSharedAccount = scope
+    ? scope === "shared" || scope === "unscoped"
+    : sharesAccount(agent, oauth);
   const limitedText = limitedNote(service);
   const unsetText = unsetNote(service);
   const adminKeyText = adminKeyNote(service);
@@ -222,6 +235,12 @@ export function EgressServiceItem({
   );
 
   useEffect(() => () => operation.current?.abort(), []);
+  useLayoutEffect(() => {
+    if (!pendingScope) return;
+    const dismiss = () => setConfirm(null);
+    pendingScope.addEventListener("abort", dismiss, { once: true });
+    return () => pendingScope.removeEventListener("abort", dismiss);
+  }, [pendingScope]);
 
   const openKeyForm = () => {
     setError(null);
@@ -234,13 +253,13 @@ export function EgressServiceItem({
 
   /**
    * Runs one key or account action: the row is busy and shows its error, a
-   * saved key closes the key form, and the page reloads the row after it. An
-   * action abandoned by leaving the page changes nothing.
+   * saved key closes the key form, and the page reloads the row after it.
+   * An aborted action does not apply its result to the row.
    */
   const run = async (
     kind: "save" | "remove" | "connect" | "disconnect" | "reuse",
     failure: string,
-    action: (signal: AbortSignal) => Promise<unknown>,
+    action: (signal: AbortSignal) => Promise<void | false>,
   ) => {
     setConfirm(null);
     operation.current?.abort();
@@ -249,8 +268,8 @@ export function EgressServiceItem({
     setBusy(kind);
     setError(null);
     try {
-      await action(controller.signal);
-      if (controller.signal.aborted) return;
+      const completed = await action(controller.signal);
+      if (controller.signal.aborted || completed === false) return;
       if (kind === "save") closeEditor();
       onChanged();
     } catch (cause) {
@@ -286,38 +305,73 @@ export function EgressServiceItem({
     }
   };
 
-  const connect = () => {
-    // A second click on Continue, while the first connect is under way, starts nothing.
+  const connect = (allowAccess?: EgressAccess) => {
     if (!oauth || busy !== null) return;
-    void run("connect", "Could not connect. Try again.", (signal) =>
-      connectWithPopup(
-        oauth.provider,
-        async () => {
-          // Connecting here is for Agent Keys, so it allows the account first; the popup is already open.
-          if (!oauth.reuse_enabled)
-            await requestConnection<void>(
-              paths.reuse,
-              signal,
-              "PUT",
-              reuseBody(access),
-              errorMessages,
-            );
-          return requestConnection<OAuthAuthorization>(
-            paths.connect,
+    const { provider } = oauth;
+    if (pendingScope?.aborted) return;
+    const allowReuse = allowAccess
+      ? write(paths.reuse, "PUT", reuseBody(allowAccess))
+      : null;
+    void run("connect", "Could not connect. Try again.", async (signal) => {
+      const start = () =>
+        requestConnection<OAuthAuthorization>(
+          paths.connect,
+          signal,
+          "POST",
+          paths.accountExpectation,
+          errorMessages,
+        );
+      // A popup that closed after connecting is a connection, not a cancel.
+      const accountConnected = () => paths.accountConnected(signal);
+      if (authFlow === "return-code" || !allowReuse) {
+        try {
+          await authorizeConnect(
+            provider,
+            start,
             signal,
-            "POST",
-            {},
-            errorMessages,
+            accountConnected,
+            {
+              agentName: agent.displayName,
+              serviceName: service.display_name,
+              focusOwner: focusOwner.current,
+              ...(consentAudience ? { audience: consentAudience } : {}),
+            },
+            pendingScope,
+            allowReuse
+              ? async () => {
+                  await allowReuse(signal);
+                  if (!signal.aborted) onChanged();
+                }
+              : undefined,
           );
-        },
-        signal,
-        // A popup that closed after connecting is a connection, not a cancel.
-        () => paths.accountConnected(signal),
-      ),
-    );
+        } catch (cause) {
+          if (!pendingScope?.aborted) throw cause;
+          return false;
+        }
+        return;
+      }
+      // Standalone opens the popup synchronously before it invokes this once.
+      let waiting = true;
+      try {
+        await authorizeConnect(
+          provider,
+          async () => {
+            await allowReuse(signal);
+            if (!waiting || signal.aborted)
+              throw new Error("Authorization was cancelled.");
+            return start();
+          },
+          signal,
+          accountConnected,
+        );
+      } finally {
+        waiting = false;
+      }
+    });
   };
 
   const name = service.display_name;
+  const returning = authFlow === "return-code" && busy === "connect";
   // Connecting reads the saved connection first, so an unreadable one needs a reset before.
   const canConnect =
     oauth !== null &&
@@ -333,11 +387,10 @@ export function EgressServiceItem({
     !oauth.reset_required &&
     !service.key_configured;
   const keyActions = canManageKey && service.key_configured && !editing;
+  const canStartKey = canManageKey && !service.key_configured && !editing;
   // A key is the main action when there is no account to connect instead.
   const setKeyFirst =
-    canManageKey &&
-    !service.key_configured &&
-    !editing &&
+    canStartKey &&
     (!oauth || (!canConnect && !oauth.connected && !oauth.reset_required));
   const editable = canEdit(serviceEditing, service);
   const addAccount = serviceEditing.addAccount?.(service);
@@ -353,11 +406,24 @@ export function EgressServiceItem({
     )
       return;
     onSignInOpened?.();
-    if (canConnect) askReuse("read");
+    if (canConnect && !signInNext.scope?.aborted) askReuse("read");
   });
+  const { onLimitToRepositories } = serviceEditing;
+  // A service that already has a limit changes or removes it instead of getting another.
+  const canLimit =
+    limit === null && service.source === "config" && service.can_manage;
+  const moreAccess = oauth?.reuse_access === "read";
+  const accessLabel = `Change to ${moreAccess ? "read and write" : "read only"}`;
+  // A disconnected account keeps its level. One allowed only to read, where
+  // that level is no longer offered, cannot be used until access is changed.
+  const canChangeAccess =
+    oauth?.connected &&
+    reuseEnabled &&
+    canChangeReuse &&
+    (readOnlyOffered || moreAccess);
   // Everything but the action that makes the service work, which is a button of its own.
   const actions: RowAction[] = [
-    ...(oauth && canManageKey && !showKeyControls && !setKeyFirst
+    ...(oauth && canStartKey && !setKeyFirst
       ? [
           {
             label: keyInsteadLabel,
@@ -375,13 +441,13 @@ export function EgressServiceItem({
           },
         ]
       : []),
-    ...(canLimit && serviceEditing.onLimitToRepositories
+    ...(canLimit && onLimitToRepositories && coversGithub(service.rules)
       ? [
           {
             label: "Limit to repositories",
             ariaLabel: `Limit to repositories for ${name}`,
             disabled: serviceEditing.disabled || serviceEditing.limitDisabled,
-            onSelect: () => serviceEditing.onLimitToRepositories?.(service),
+            onSelect: () => onLimitToRepositories(service),
           },
         ]
       : []),
@@ -398,6 +464,7 @@ export function EgressServiceItem({
           },
         ]
       : []),
+    ...disableServiceAction(service, serviceEditing, editing),
     ...(keyActions
       ? [
           {
@@ -408,31 +475,21 @@ export function EgressServiceItem({
           },
         ]
       : []),
-    // Only a connected account: connecting one already allowed keeps its level.
-    // One allowed only to read, where the service no longer offers read only,
-    // is refused everything until it changes to read and write.
-    ...(oauth?.connected &&
-    reuseEnabled &&
-    canChangeReuse &&
-    (readOnlyOffered || oauth.reuse_access === "read")
+    ...(canChangeAccess
       ? [
-          oauth.reuse_access === "read"
-            ? {
-                label: "Change to read and write",
-                ariaLabel: `Change to read and write for ${name}`,
-                // More access skips the tools' approvals for writes too, so it is confirmed.
-                onSelect: () => askReuse("read_write"),
-              }
-            : {
-                label: "Change to read only",
-                ariaLabel: `Change to read only for ${name}`,
-                onSelect: () =>
+          {
+            label: accessLabel,
+            ariaLabel: `${accessLabel} for ${name}`,
+            // More access skips the tools' approvals for writes too, so it is confirmed.
+            onSelect: moreAccess
+              ? () => askReuse("read_write")
+              : () =>
                   void run(
                     "reuse",
                     "Could not change the access. Try again.",
                     write(paths.reuse, "PUT", reuseBody("read")),
                   ),
-              },
+          },
         ]
       : []),
     ...(oauth && reuseEnabled && canChangeReuse
@@ -557,21 +614,24 @@ export function EgressServiceItem({
           ) : canConnect ? (
             <>
               <Button
+                ref={focusOwner}
                 size="sm"
                 variant="outline"
-                disabled={busy !== null}
+                className="aria-disabled:opacity-50"
+                disabled={busy !== null && !returning}
+                aria-disabled={returning}
                 aria-label={`Connect ${oauth.display_name} for Agent Keys for ${name}`}
-                onClick={() =>
-                  !reuseEnabled
-                    ? askReuse("read")
-                    : asksAboutSharedAccount
-                      ? setConfirm("shared")
-                      : connect()
-                }
+                onClick={() => {
+                  if (busy !== null) return;
+                  if (!reuseEnabled) askReuse("read");
+                  else if (asksAboutSharedAccount || scope === "user")
+                    setConfirm("shared");
+                  else connect();
+                }}
               >
                 {busy === "connect" ? "Connecting…" : "Connect"}
               </Button>
-              {busy === "connect" && (
+              {busy === "connect" && authFlow === "popup" && (
                 <Button
                   size="sm"
                   variant="ghost"
@@ -702,6 +762,8 @@ export function EgressServiceItem({
             open={confirm === "shared"}
             agent={agent.displayName}
             provider={oauth.display_name}
+            audience={consentAudience}
+            shared={asksAboutSharedAccount}
             onCancel={() => setConfirm(null)}
             onContinue={() => {
               setConfirm(null);
@@ -728,6 +790,10 @@ export function EgressServiceItem({
                   `the connected ${oauth.display_name} account`)
                 : `the ${oauth.display_name} account you connect`,
               service: name,
+              audience,
+              scope,
+              sharedWorkerOptIn: oauth.shared_worker_opt_in,
+              signingIn: !oauth.connected,
               sharedAgent: asksAboutSharedAccount ? agent.displayName : null,
               unscoped: agent.scope === "unscoped",
               readOnly: readOnlyOffered && access === "read",
@@ -753,7 +819,7 @@ export function EgressServiceItem({
                     "Could not allow the account. Try again.",
                     write(paths.reuse, "PUT", reuseBody(access)),
                   )
-                : connect()
+                : connect(reuseEnabled ? undefined : access)
             }
           />
         )}
@@ -761,19 +827,14 @@ export function EgressServiceItem({
           <ConfirmDialog
             open={confirm === "account"}
             title={`${oauth.connected ? "Disconnect" : "Reset"} ${oauth.display_name}?`}
-            description={egressDisconnectDescription(
-              oauth.display_name,
-              agent.displayName,
-              servicesUsingAccount(agent.services, oauth.provider),
-              reuseEnabled,
-            )}
+            description={egressDisconnectDescription(service, agent, oauth)}
             confirmLabel={oauth.connected ? "Disconnect" : "Reset connection"}
             onCancel={() => setConfirm(null)}
             onConfirm={() =>
               void run(
                 "disconnect",
                 "Could not disconnect. Try again.",
-                write(paths.disconnect, "POST"),
+                write(paths.disconnect, "POST", paths.accountExpectation),
               )
             }
           />

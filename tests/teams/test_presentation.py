@@ -11,9 +11,9 @@ from typing import TYPE_CHECKING
 import pytest
 
 from mindroom.approval.response import require_ordered_pause_presentation
-from mindroom.llm.events import ReportedCall, ToolCompleted, ToolStarted
+from mindroom.llm.events import ReportedCall, RunFinished, ToolCompleted, ToolStarted
 from mindroom.llm.provider import TextDelta
-from mindroom.llm.runs import RunRecord, RunRequirement, RunStatus, TeamRunRecord, ToolExecution
+from mindroom.llm.runs import RunRecord, RunRequirement, RunStatus, ToolExecution
 from mindroom.matrix.message_builder import markdown_to_html
 from mindroom.redaction import redact_sensitive_text
 from mindroom.response_turn import PausedAttempt
@@ -161,11 +161,8 @@ def test_a_failed_member_shows_its_redacted_reason_in_the_team_document(source: 
     )
     apply_team_event(presentation, TextDelta("Unchecked."))
 
-    attempt.reconcile_handovers(
-        TeamRunRecord(run_id="team-run", content="Unchecked.", ended_member_runs=[checker], team_id=None),
-        failures_only=True,
-    )
-    document = presentation.text_without_tool_markers(finished=True)
+    attempt.apply(MemberEvent("checker", "Checker", checker.run_id, RunFinished(checker)))
+    document = presentation.document(progress=False).text_without_tool_markers(finished=True)
     assert document == f"**Checker**: {reason}\n\n\n**Team Consensus**:\n\nUnchecked."
     assert "example-secret" not in document
 
@@ -406,42 +403,7 @@ def test_a_pause_on_a_call_of_a_member_the_document_has_no_slot_for_is_refused()
     presentation = TeamStreamPresentation.new(["first"], ["First"], show_tool_calls=True)
 
     with pytest.raises(RuntimeError, match="no frozen member slot for 'Stranger'"):
-        continued_team_pause(presentation, _paused_on_inspect("stranger", "Stranger"), quiet=False)
-
-
-@pytest.mark.parametrize(
-    ("quiet", "show_tool_calls", "waiting"),
-    [
-        pytest.param(True, True, "**Checker**:\n\n🔧 `inspect` [1] ⏳", id="quiet-calls-shown"),
-        pytest.param(True, False, None, id="quiet-calls-hidden"),
-        pytest.param(False, True, "**Checker**: NO_REPLY\n\n🔧 `inspect` [1] ⏳", id="message-calls-shown"),
-        pytest.param(False, False, "**Checker**: NO_REPLY", id="message-calls-hidden"),
-    ],
-)
-def test_only_a_quiet_turn_s_waiting_document_drops_the_no_report_line_its_frozen_document_keeps(
-    quiet: bool,
-    show_tool_calls: bool,
-    waiting: str | None,
-) -> None:
-    """A quiet turn's waiting document hides a slot's no-report line, which its frozen document keeps for the resume.
-
-    The member's call after that line waits in its slot. With calls hidden the frozen document separates the member's
-    next text from that line, so a waiting document that drops the line must not drop it from the frozen one.
-    """
-    presentation = TeamStreamPresentation.new(["checker"], ["Checker"], show_tool_calls=show_tool_calls)
-    presentation.append_member("checker", "NO_REPLY")
-
-    shown = continued_team_pause(presentation, _paused_on_inspect("checker", "Checker"), quiet=quiet)
-
-    assert shown.response_text == ("" if waiting is None else f"{format_team_header(['Checker'])}{waiting}")
-    assert presentation.per_member["checker"].startswith("NO_REPLY")
-    restored = TeamStreamPresentation.restore(
-        config_names=["checker"],
-        show_tool_calls=show_tool_calls,
-        state=shown.response_presentation_state,
-        tool_trace=shown.tool_trace,
-    )
-    assert restored.per_member == presentation.per_member
+        continued_team_pause(presentation, _paused_on_inspect("stranger", "Stranger"))
 
 
 def test_a_hidden_snapshot_keeps_the_call_identity_without_markers() -> None:

@@ -4,8 +4,8 @@ The chain wraps the full request pipeline of each model, so every model keeps it
 idle limit, and request log. A failure after the caller received output or a hosted tool committed is final, as is
 any failure another model would repeat (invalid request, context-window overflow, enterprise DLP, cancellation).
 A failure that names when its limit resets moves that route to the end of the chain until then; an uncommitted
-``ProviderUnavailable`` failure without a reset hint cools that route down for a short default window unless the
-model's output was caught repeating; that failure need not affect the next request.
+failure without a reset hint cools that route down for a short default window if the provider was unavailable or
+Codex's included usage was verified exhausted. Repeating model output does not need to affect the next request.
 A safeguard refusal never starts a cooldown. Within the same model loop, later requests prefer routes that have
 not refused, while keeping routes that have refused available as a last resort within their cooldown tier.
 """
@@ -23,6 +23,7 @@ from mindroom.llm.errors import (
     SAFEGUARD_REFUSAL,
     STREAM_DEGENERATE,
     AuthenticationFailed,
+    CodexIncludedUsageExhausted,
     ContextWindowExceeded,
     ModelSafeguardRefusal,
     ProviderError,
@@ -55,7 +56,9 @@ if TYPE_CHECKING:
 
     from mindroom.llm.provider import ModelProvider, ModelRequest, StreamEvent
 
-__all__ = ["ChainModel", "clear_cooldowns_for_scope", "fallback_stream"]
+__all__ = ["ChainModel", "FallbackEligibility", "clear_cooldowns_for_scope", "fallback_stream"]
+
+type FallbackEligibility = Callable[[str], bool]
 
 logger = get_logger(__name__)
 
@@ -72,6 +75,7 @@ class ChainModel:
     context_window: int | None
     build: Callable[[], ModelProvider]
     cooldown_key: str
+    connection: str | None = None
 
 
 def _follows_fallback(messages: Sequence[Message]) -> bool:
@@ -95,6 +99,13 @@ def _primary_request(request: ModelRequest) -> ModelRequest:
 
 def _fallback_request(request: ModelRequest, *, model_name: str) -> ModelRequest:
     """Return ``request`` without the state only the first model's route can replay."""
+    # A lazy fallback may require strict continuation. Durable peer input still follows the normal fit rules.
+    if (
+        request.optional_tail_id is not None
+        and not request.requires_optional_tail
+        and any(message.id == request.optional_tail_id and message.ephemeral for message in reversed(request.messages))
+    ):
+        request = request.without_optional_tail()
     return replace(
         request,
         native_compaction=None,
@@ -139,7 +150,10 @@ def _remember_reset(key: str, error: ProviderError, *, committed: bool = False) 
         return
     if (hint := error.retry_after_seconds) is not None and hint > 0:
         cooldown_seconds = hint
-    elif not committed and isinstance(error, ProviderUnavailable) and error.code != STREAM_DEGENERATE:
+    elif not committed and (
+        isinstance(error, CodexIncludedUsageExhausted)
+        or (isinstance(error, ProviderUnavailable) and error.code != STREAM_DEGENERATE)
+    ):
         cooldown_seconds = _UNAVAILABLE_COOLDOWN_SECONDS
     else:
         return
@@ -272,9 +286,9 @@ async def fallback_stream(  # noqa: C901, PLR0912, PLR0915 - one linear loop ove
     chain: Sequence[ChainModel],
     cooldown_key: str,
     connection: str | None = None,
-    allow_fallback: Callable[[str], bool] | None = None,
+    allow_fallback: FallbackEligibility | None = None,
 ) -> AsyncIterator[StreamEvent]:
-    """Stream ``request`` on ``inner`` (``model_name``), then on eligible ``chain`` members while models fail over.
+    """Stream ``request`` on ``inner`` for ``model_name``, then on eligible ``chain`` members while models fail over.
 
     With ``transient_retries="caller"`` (such as compaction summaries), retryable errors defer to the caller's retry
     loop. Prewarm and explicitly primary-only requests bypass cooldowns and refusal memory entirely. Warm-cache-only
@@ -290,13 +304,14 @@ async def fallback_stream(  # noqa: C901, PLR0912, PLR0915 - one linear loop ove
                 yield event
         return
 
-    primary = ChainModel(model_name, None, lambda: inner, cooldown_key)
+    primary = ChainModel(model_name, None, lambda: inner, cooldown_key, connection)
     pinned = request.overrides.warm_cache_only or request.compact_on_demand
     members = [primary] if pinned else _in_turn(primary, chain, request.refused_routes)
     # A success clears only the cooldown this request saw, not one a concurrent request set since.
     seen = {member.cooldown_key: _COOLDOWN_UNTIL.get(member.cooldown_key) for member in members}
     failure: tuple[str, ProviderError] | None = None
     login_required_provider = None
+    login_required_connection = None
     excluded_by_size = False
     saw_reasoning = False
     for member in members:
@@ -317,7 +332,7 @@ async def fallback_stream(  # noqa: C901, PLR0912, PLR0915 - one linear loop ove
             model_name=member.name,
             capabilities=provider.capabilities,
             login_required_provider=login_required_provider if is_fallback else None,
-            login_required_connection=connection if is_fallback and login_required_provider is not None else None,
+            login_required_connection=login_required_connection if is_fallback else None,
         )
         selection: tuple[StreamEvent, ...] = (ReasoningReset(), selected) if saw_reasoning else (selected,)
         committed_output = committed_tool = False
@@ -389,6 +404,7 @@ async def fallback_stream(  # noqa: C901, PLR0912, PLR0915 - one linear loop ove
                 and error.code == PROVIDER_LOGIN_REQUIRED
             ):
                 login_required_provider = error.provider
+                login_required_connection = member.connection
         else:
             _clear_cooldown(member.cooldown_key, seen[member.cooldown_key])
             if not pinned and request.refused_routes is not None:

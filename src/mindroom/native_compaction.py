@@ -33,6 +33,7 @@ __all__ = [
     "native_checkpoint_id",
     "native_checkpoint_state",
     "native_compaction_route",
+    "native_history_is_copyable",
     "native_replay",
     "native_replay_route_matches",
     "on_demand_checkpoint_item",
@@ -114,6 +115,25 @@ def recorded_native_settings(message: Message) -> NativeCompactionReplay | None:
         return None
     basis = state.get("basis")
     return NativeCompactionReplay(route=route, threshold=threshold, basis=basis if isinstance(basis, str) else None)
+
+
+def native_history_is_copyable(message: Message) -> bool:
+    """Prove a message has no native checkpoint or checkpoint-dependent prefix to copy."""
+    if AFTER_CHECKPOINT_KEY in (message.provider_data or {}):
+        return False
+    state = message.meta.native_compaction
+    if state is UNSET or state is None:
+        return True
+    if (
+        not isinstance(state, dict)
+        or state.get("checkpoint_prefix") is not False
+        or state.keys() - {"route", "threshold", "basis", "checkpoint_prefix"}
+    ):
+        return False
+    settings = recorded_native_settings(message)
+    if settings is None or not settings.route.strip():
+        return False
+    return "basis" not in state or bool(settings.basis and settings.basis.strip())
 
 
 def native_replay_route_matches(message: Message, route: str | None) -> bool | None:

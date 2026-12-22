@@ -2,7 +2,7 @@
 
 A member's ``switch_thread_model`` call (the real ``thread_model`` tool) for the current response ends its run; the turn
 then runs again with a continuation prompt, rebuilding the leader and members on the new model. A switch from the next
-turn is answered in the member's run. Providers are scripted at the team runtime seam (``tests/team_turn_helpers.py``).
+turn, or in a reply resumed after an approval, is answered in the member's run. Providers are scripted at the team runtime seam (``tests/team_turn_helpers.py``).
 """
 # ruff: noqa: D103
 
@@ -22,19 +22,32 @@ from mindroom.hooks.types import EnrichmentItem
 from mindroom.llm.provider import TextDelta
 from mindroom.llm.request_context import current_llm_request_log_context
 from mindroom.llm.runs import RunRecord, TeamRunRecord
+from mindroom.response_turn import CompletedApprovalRun, PausedAnswer, ResponsePausedForApproval
 from mindroom.teams.members import resolve_exact_team_members
+from mindroom.thread_models import resolve_thread_model_override
 from mindroom.turn_continuation import TURN_CONTINUATION_LIMIT
+from tests.approval_continuation_helpers import (
+    admit_approval_source,
+    approval_continuation,
+    decided_calls,
+    resumed_approval,
+)
 from tests.fakes.scripted_model import Await, ScriptStep, answer, calls, tool_call
+from tests.reply_span_helpers import paused_for_approval
+from tests.response_runner_helpers import _bot, _noop_typing, _plain_request
 from tests.room_settings_helpers import set_room_model_override
+from tests.support.turn_deps import unwrap_extracted_collaborator
 from tests.team_turn_helpers import (
     PROBE_TOOL,
     ROOM_ID,
     SESSION_ID,
+    THREAD_ID,
     ProbeToolkit,
     TeamTurn,
     authored_team_config,
     build_team_turn,
     delegate,
+    member_approval,
     registered_probe,
 )
 from tests.turn_model_helpers import turn_model
@@ -250,6 +263,86 @@ async def test_an_after_call_switch_rebuilds_the_leader_and_members_on_the_new_m
     # A member's tools run under the member's own model: its configured one first, the switched one after the rebuild.
     assert probe.active_models == ["general-model", "large"]
     assert len(team.models["large"].requests) == 4
+
+
+@pytest.mark.asyncio
+async def test_a_switch_after_an_approval_applies_from_the_next_message_and_says_so(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    probe: type[ProbeToolkit],
+) -> None:
+    """A resumed team reply cannot continue on another model, so the switch must neither stop it nor promise that."""
+    bot = _bot(tmp_path)
+    runner = unwrap_extracted_collaborator(bot._response_runner)
+    team = _team(
+        tmp_path,
+        monkeypatch,
+        default=[delegate("call-team", "general", "Touch it"), answer("Finished the task.")],
+        general=[
+            calls(tool_call("touch", "call-touch", label="approved")),
+            calls(_switch("after-toolcall")),
+            answer("Member finished."),
+        ],
+    )
+    team.config.background_tool_jobs.enabled = False
+    team.config.tool_approval = ToolApprovalConfig(
+        rules=[ApprovalRuleConfig(match="touch", action="require_approval")],
+    )
+    with pytest.raises(ResponsePausedForApproval) as raised:
+        await team.stream(message=PROMPT)
+    paused = raised.value.paused
+    assert probe.calls == []
+
+    runner.deps.runtime.orchestrator.config = team.config
+    store = runner.deps.replies.store
+    await admit_approval_source(store)
+    continuation = approval_continuation(
+        run_id=paused.run_id,
+        session_id=SESSION_ID,
+        entity_kind="team",
+        room_id=ROOM_ID,
+        requester_id=team.runtime.requester_id,
+        execution_identity=team.identity,
+        runtime_model_name=paused.runtime_model_name,
+        history_scope=team.scope,
+        team_member_names=team.member_names,
+        team_member_model_names=paused.team_member_model_names,
+        team_mode="coordinate",
+        calls=decided_calls([member_approval("call-touch", "approved", agent="general")], {"call-touch": True}),
+    )
+    assert await paused_for_approval(store, continuation) is not None
+    paused_answer = PausedAnswer(paused.response_text, paused.tool_trace, paused.response_presentation_state)
+    with (
+        patch.object(runner.deps.tool_runtime, "build_turn_context", return_value=team.runtime),
+        patch("mindroom.approval.continuation_runner._paused_answer", return_value=paused_answer),
+        patch("mindroom.reply_turn.request.typing_indicator", _noop_typing),
+    ):
+        async with resumed_approval(bot, continuation) as claimed:
+            result = await runner.approvals._continue_entity_call(
+                claimed,
+                request=_plain_request(team.runtime.target, source_event_id="$source"),
+                target=team.runtime.target,
+                tool_trace_collector=[],
+                progress=None,
+            )
+
+    assert isinstance(result, CompletedApprovalRun)
+    assert result.response_text.endswith("Finished the task.")
+    assert "Member finished." in result.response_text
+    assert probe.calls == ["approved"]
+    assert team.models["large"].requests == []
+    [switched] = [
+        message
+        for message in team.models["general-model"].requests[-1].messages
+        if message.tool_call_id == "call-switch"
+    ]
+    payload = json.loads(str(switched.content))
+    assert (payload["status"], payload["model"], payload["when"]) == ("ok", "large", "next-turn")
+    assert payload["note"] == (
+        "This reply can't change models now. The new model applies from the next message in this thread."
+    )
+    override = resolve_thread_model_override(team.runtime_paths, THREAD_ID, config=team.config)
+    assert override.active["general"] == "large"
 
 
 @pytest.mark.asyncio

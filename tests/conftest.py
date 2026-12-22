@@ -215,11 +215,20 @@ def pytest_sessionfinish(session: pytest.Session) -> None:
 
 
 @pytest.fixture(scope="session")
-def postgres_journal_url(worker_id: str, testrun_uid: str) -> Iterator[str]:
+def postgres_journal_server_url(worker_id: str, testrun_uid: str) -> Iterator[str]:
     """Start or reuse one glibc Postgres server for event-journal parity tests."""
     from tests.support import postgres  # noqa: PLC0415
 
     yield from postgres.postgres_journal_server(worker_id, testrun_uid)
+
+
+@pytest.fixture
+def postgres_journal_url(postgres_journal_server_url: str) -> Iterator[str]:
+    """Borrow the worker's server for one test; reclaim its schemas after dependent fixtures close."""
+    from tests.support import postgres  # noqa: PLC0415
+
+    yield postgres_journal_server_url
+    postgres.cleanup_test_postgres_schemas(postgres_journal_server_url)
 
 
 @pytest.fixture(autouse=True)

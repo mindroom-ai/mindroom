@@ -1901,3 +1901,42 @@ def test_strict_audits_reactive_trigger_triage_under_target_scope(
     }
     assert primary["reactive_triggers.watch_open.triage"]["verdict"] == "ALLOW"
     assert primary["reactive_triggers.watch_local_ok.triage"]["verdict"] == "ALLOW"
+
+
+def test_audit_guarded_codex_uses_the_standard_fallback_policy() -> None:
+    """Show all authored candidates in order, including those reachable after an excluded model."""
+    config = Config.model_validate(
+        {
+            "ai_policy": {"default": ["allowed"]},
+            "models": {
+                "default": {
+                    "provider": "codex",
+                    "id": "gpt-5.6-sol",
+                    "tags": ["allowed"],
+                    "fallbacks": ["broker", "direct", "personal"],
+                    "extra_kwargs": {
+                        "connection": "work",
+                        "auth_scope": "user",
+                        "require_included_usage": True,
+                    },
+                },
+                "direct": {"provider": "openai", "id": "gpt-5.6-sol"},
+                "broker": {"provider": "openrouter", "id": "openai/gpt-5.6-sol", "tags": ["allowed"]},
+                "personal": {
+                    "provider": "codex",
+                    "id": "gpt-5.6-sol",
+                    "tags": ["allowed"],
+                    "extra_kwargs": {"connection": "personal", "auth_scope": "user"},
+                },
+            },
+            "agents": {"mind": {"display_name": "Mind", "model": "default", "skill_learning": {"model": "default"}}},
+        },
+    )
+    rows = audit_ai_policy(config)["entries"]
+    for site in ("agents.mind", "defaults.composer_edit_model", "defaults.thread_summary_model"):
+        assert [(row["destination"], row["verdict"]) for row in rows if row["site"] == site] == [
+            ("models.default", "ALLOW"),
+            ("models.broker", "ALLOW"),
+            ("models.direct", "EXCLUDED"),
+            ("models.personal", "ALLOW"),
+        ]

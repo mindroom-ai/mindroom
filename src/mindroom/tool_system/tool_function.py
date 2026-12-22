@@ -2,19 +2,21 @@
 
 from __future__ import annotations
 
+import json
+from collections.abc import Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from mindroom.llm.media import File, named_by_resource
 from mindroom.llm.provider import ToolSpec
 from mindroom.turn_restrictions import NO_TOOLS_DENIAL_MESSAGE, default_capability_denial_message
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
+    from collections.abc import Awaitable, Callable, Iterable, Iterator
 
     from mindroom.agent_loop.tools import NestedToolHost
     from mindroom.llm.media import Audio, Image, Video
@@ -31,6 +33,7 @@ __all__ = [
     "EXPLICIT_CONFIRMATION_APPROVAL_TYPE",
     "NATIVE_TOOL_FAILURE",
     "NATIVE_TOOL_FAILURE_METADATA",
+    "OAUTH_CONNECTION_REQUIRED_KEY",
     "OUTPUT_PATH_ARGUMENT",
     "POLICY_CONFIRMATION_APPROVAL_TYPE",
     "SERVICE_ARGUMENT",
@@ -40,6 +43,7 @@ __all__ = [
     "ToolFunction",
     "ToolGate",
     "ToolOutcome",
+    "ToolReceiptText",
     "ToolRunBind",
     "ToolValue",
     "ToolkitClose",
@@ -47,6 +51,7 @@ __all__ = [
     "check_turn_restrictions",
     "close_toolkits",
     "connect_toolkits",
+    "is_oauth_connection_required_result",
     "is_output_error_receipt",
     "media_reference",
     "normalize_output_path_argument",
@@ -63,6 +68,7 @@ type ToolkitClose = Callable[[], Awaitable[None]]
 type ToolkitConnect = Callable[[], Awaitable[ToolkitClose | None]]
 type ToolRunBind = Callable[[NestedToolHost], BoundToolRun]
 
+OAUTH_CONNECTION_REQUIRED_KEY = "oauth_connection_required"
 OUTPUT_PATH_ARGUMENT = "mindroom_output_path"
 SERVICE_ARGUMENT = "service"
 SERVICE_REQUIRES_MANAGED_CALL = "service=True requires a managed top-level run_shell_command call"
@@ -92,6 +98,21 @@ def note_native_tool_failure() -> None:
         observe(NATIVE_TOOL_FAILURE)
 
 
+def is_oauth_connection_required_result(result: object) -> bool:
+    """Return whether a tool answered with an OAuth connection prompt: the payload, or its JSON as a tool returns it."""
+    if isinstance(result, str):
+        # Most tool text is not a prompt; parse only text that could be one.
+        if OAUTH_CONNECTION_REQUIRED_KEY not in result:
+            return False
+        try:
+            result = json.loads(result)
+        except ValueError:
+            return False
+    return (
+        isinstance(result, Mapping) and cast("Mapping[str, object]", result).get(OAUTH_CONNECTION_REQUIRED_KEY) is True
+    )
+
+
 def is_output_error_receipt(result: object) -> bool:
     """Recognize the output-file error envelope, including receipts that carry publication metadata."""
     if not isinstance(result, dict) or result.keys() != {"mindroom_tool_output"}:
@@ -116,11 +137,12 @@ def read_service(function: ToolFunction, arguments: Mapping[str, Any] | None, *,
     if function.offer_service:
         return read_shell_service(arguments, allow=allow)
     if (
-        (function.registered_toolkit, function.name) == ("shell", "run_unsandboxed_shell_command")
+        function.registered_toolkit == "shell"
+        and function.name in {"run_unsandboxed_shell_command", "run_worker_command"}
         and arguments is not None
         and SERVICE_ARGUMENT in arguments
     ):
-        msg = "service is not supported for run_unsandboxed_shell_command"
+        msg = f"service is not supported for {function.name}"
         raise ValueError(msg)
     return False
 
@@ -168,6 +190,7 @@ class ToolFunction:
     ``nullable_optional_parameters`` names derived parameters whose ``None`` branch ``parameters`` omitted because
     their default is ``None``, so execution-side validation still accepts explicit JSON ``null`` for them.
     ``literal_arguments`` names arguments that bypass model-string coercion (for example, a selector named "null").
+    ``strict_boolean_arguments`` must be booleans or null before approval or dispatch, even if not advertised.
     ``compat_parameters`` names entrypoint parameters intentionally omitted from an open ``parameters`` schema for
     compactness or capability gating, so scheduled-call validation still accepts and type-checks them against the
     entrypoint without reopening parameters hidden because an action was disabled.
@@ -210,9 +233,11 @@ class ToolFunction:
     managed_description: str | None = None
     nullable_optional_parameters: frozenset[str] = frozenset()
     literal_arguments: frozenset[str] = frozenset()
+    strict_boolean_arguments: tuple[str, ...] = ()
     compat_parameters: frozenset[str] = frozenset()
     strict: bool | None = None
     gate: ToolGate | None = None
+    project_delegation_arguments: Callable[[dict[str, Any]], dict[str, Any] | str] | None = None
     require_explicit_approval: bool = False
     stop_after_call: bool = False
     may_stop_run: bool = False
@@ -260,7 +285,7 @@ class ToolFunction:
         return self.read_only and normalize_output_path_argument((arguments or {}).get(OUTPUT_PATH_ARGUMENT)) is None
 
     def planned_execution(self, call_id: str, arguments: dict[str, Any] | None) -> ToolExecution:
-        """Return the execution a call of this function starts as, before it runs.
+        """Return the initial execution, with a result only if planning refuses the call.
 
         A call whose gate pauses its run starts paused. A confirmation an approval rule asks for stores
         ``POLICY_CONFIRMATION_APPROVAL_TYPE``, which decides how it is approved.
@@ -273,6 +298,11 @@ class ToolFunction:
         if self.gate in CONFIRMATION_GATES:
             execution.requires_confirmation = True
         if self.gate is ToolGate.DELEGATION:
+            if self.project_delegation_arguments is not None:
+                projected = self.project_delegation_arguments(arguments or {})
+                if isinstance(projected, str):
+                    return replace(execution, is_error=True, result=projected)
+                execution.tool_args = projected
             execution.external_execution_required = True
         if self.gate is ToolGate.POLICY:
             execution.approval_type = POLICY_CONFIRMATION_APPROVAL_TYPE
@@ -320,6 +350,12 @@ async def close_toolkits(closes: list[ToolkitClose]) -> None:
     """Close what ``connect_toolkits`` connected, the last one first, emptying ``closes``."""
     while closes:
         await closes.pop()()
+
+
+class ToolReceiptText(str):
+    """A job or output-file receipt with ordinary string behavior on the wire."""
+
+    __slots__ = ()
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

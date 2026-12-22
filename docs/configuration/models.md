@@ -54,7 +54,7 @@ Composer edits count toward the signed-in user's [budget](../budgets.md); at the
 | `api_key` | No | `null` | Model-specific API key used instead of the provider's shared key; equivalent to `extra_kwargs.api_key` |
 | `extra_kwargs` | No | `null` | Additional provider-specific parameters (see [Extra Kwargs](#extra-kwargs)) |
 | `context_window` | No | `null` | Provider context window in tokens, at least 1; budgets history replay and compaction (see [Context Window](history.md#context-window)); a `compaction.model` needs its own value |
-| `pricing` | No | `null` | Prices in USD per million tokens for [Budgets](../budgets.md) and [reply costs](../usage.md#reply-cost): `input` and `output` (both required), plus `cache_read` and `cache_write`, which default to the `input` price; set `cache_write` for Claude models, whose cache writes cost more than input; optional [`tiers`](#long-context-pricing) set long-context rates |
+| `pricing` | No | `null` | Finite nonnegative prices in USD per million tokens for [Budgets](../budgets.md) and [reply costs](../usage.md#reply-cost): `input` and `output` (both required), plus `cache_read` and `cache_write`, which default to the `input` price; set `cache_write` for Claude models, whose cache writes cost more than input; optional [`tiers`](#long-context-pricing) set long-context rates |
 | `stream_idle_timeout_seconds` | No | `null` | Seconds a streamed request may go without a provider event before it counts as stalled, at least 0; `0` disables the limit (see [Stalled Streams](#stalled-streams)) |
 | `reasoning` | No | `null` | Reasoning levels the model offers: `levels` (non-empty, no repeats) and `default` (one of `levels`), each one of `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` (see [Reasoning Levels](#reasoning-levels)) |
 | `fallbacks` | No | `[]` | Other model names under `models:`, in order, to answer with when this model's provider cannot serve a request; no repeats, no self-reference, no cycles (see [Fallback Models](#fallback-models)) |
@@ -106,7 +106,7 @@ models:
   # Anthropic Claude
   sonnet:
     provider: anthropic
-    id: claude-sonnet-5-5
+    id: claude-sonnet-5-6
     context_window: 1000000
 
   haiku:
@@ -129,7 +129,7 @@ models:
   # Anthropic Claude on Vertex AI
   vertex_claude:
     provider: vertexai_claude
-    id: claude-sonnet-5-5
+    id: claude-sonnet-5-6
     extra_kwargs:
       project_id: your-gcp-project
       region: global
@@ -147,7 +147,7 @@ models:
   # OpenRouter (access to many model providers)
   openrouter:
     provider: openrouter
-    id: anthropic/claude-sonnet-5.5
+    id: anthropic/claude-sonnet-5.6
 
   # Groq (fast inference; Qwen3.8 is a preview model)
   groq:
@@ -193,19 +193,20 @@ MindRoom checks each destination before passing its hostname to the proxy, but t
 
 Azure, Bedrock, Codex, and Kimi examples are in their own sections below.
 Claude Fable 5.2 uses `claude-fable-5-2` on Anthropic and Vertex AI and `anthropic/claude-fable-5.2` on `provider: openrouter`.
-`bedrock_claude` calls Claude in Amazon Bedrock (the bedrock-mantle endpoint), which does not serve Fable 5.2, so it uses Fable 5.1 as `anthropic.claude-fable-5-1`.
-Claude Opus 5.5 and Sonnet 5.5 use `claude-opus-5-5` and `claude-sonnet-5-5` on Anthropic and Vertex AI, `anthropic.claude-opus-5-5` and `anthropic.claude-sonnet-5-5` on Bedrock, and `anthropic/claude-opus-5.5` and `anthropic/claude-sonnet-5.5` on `provider: openrouter`; [Claude through OpenRouter's Messages endpoint](#claude-through-openrouter) uses the Anthropic ids.
+Claude Opus 5.6 and Sonnet 5.6 use `claude-opus-5-6` and `claude-sonnet-5-6` on Anthropic and Vertex AI and `anthropic/claude-opus-5.6` and `anthropic/claude-sonnet-5.6` on `provider: openrouter`; [Claude through OpenRouter's Messages endpoint](#claude-through-openrouter) uses the Anthropic IDs.
+[Amazon Bedrock Claude](#amazon-bedrock-claude) uses `anthropic.claude-fable-5-1`, `anthropic.claude-opus-5-5`, and `anthropic.claude-sonnet-5-5`.
 For the direct DeepSeek API, use `deepseek-flash` for V4.1 Flash or `deepseek-v4-pro` for Pro; the older `deepseek-v4-flash` name is a [temporary compatibility route to V4.1 Flash](https://api-docs.deepseek.com/updates/#date-2026-09-10).
 OpenRouter serves the current V4.1 Flash release as `deepseek/deepseek-v4.1-flash-1017`.
 [GLM 5.4](https://docs.z.ai/guides/llm/glm-5.4) is available through the GLM Coding Plan endpoint shown above.
 The [Qwen3.8-27B model card](https://huggingface.co/Qwen/Qwen3.8-27B) and each hosting provider document their own context limits.
 
-### Claude 5.5, Fable, and Mythos Limits
+### Claude 5.6, Fable, and Mythos Limits
 
-Fable 5.1 and 5.2, Mythos 5.1 and 5.2, Opus 5.5, and Sonnet 5.5 follow the same [tool-choice rules](https://platform.claude.com/docs/en/models/opus-5-5/migration-guide): `auto` and `none` are allowed, while forcing `any` or a named tool returns an error.
-They reject `thinking: {type: disabled}` and manual `budget_tokens`; lower effort with `extra_kwargs.output_config: {effort: low}` instead, or use `extra_kwargs.thinking: {type: between_tools}` on [Sonnet 5.5](https://platform.claude.com/docs/en/models/sonnet-5-5/whats-new-sonnet-5-5#turn-off-up-front-thinking).
+Opus and Sonnet (5.5 and 5.6) and Fable and Mythos (5.1 and 5.2) follow the same [tool-choice rules](https://platform.claude.com/docs/en/models/sonnet-5-6/migration-guide): `auto` and `none` are allowed, while forcing `any` or a named tool returns an error.
+They reject `thinking: {type: disabled}` and manual `budget_tokens`; lower effort with `extra_kwargs.output_config: {effort: low}` instead.
+Opus 5.6 and Sonnet 5.6 always use adaptive thinking, so remove `extra_kwargs.thinking: {type: between_tools}` when switching from Sonnet 5.5.
 With adaptive thinking, the notes these models write between tool calls are hidden, so responses show tool traces without that narration; Sonnet 5.5's `between_tools` setting returns those notes as text.
-Fable 5.1 and 5.2, Mythos 5.1 and 5.2, Opus 5.5, Sonnet 5.5, and Haiku 5.5 reuse their reasoning from an earlier turn only while everything sent before it is unchanged, so after a change they answer without it instead of failing, most often because the date or other content of the system prompt has changed, or a compaction or replay limit rewrote earlier turns.
+These models and Haiku 5.5 reuse their reasoning from an earlier turn only while everything sent before it is unchanged, so after a change they answer without it instead of failing, most often because the date or other content of the system prompt has changed, or a compaction or replay limit rewrote earlier turns.
 With Sonnet 5.5's `between_tools`, or on `bedrock_claude` with any of these models but Mythos 5.1, earlier turns' reasoning is never sent, while the current turn's reasoning between tool calls always is; Haiku 5.5 with `thinking: {type: disabled}` writes no reasoning to send.
 A reply that resumes after a tool approval or a delegation keeps its reasoning, unless its history was trimmed to fit the context window or another reply or a compaction ran in the conversation while it waited; then it answers without that reasoning, and with `between_tools` or on `bedrock_claude`, an account created on or after August 31, 2026 can get a 400 error ``Invalid `signature` in `thinking` block`` on that resume.
 
@@ -271,7 +272,7 @@ CLOUD_ML_REGION=global
 # ANTHROPIC_VERTEX_BASE_URL=https://...
 ```
 
-For `claude-sonnet-5-5`, use the [global endpoint or a supported multi-region endpoint](https://platform.claude.com/docs/en/build-with-claude/claude-on-vertex-ai#global-multi-region-and-regional-endpoints), with `region` / `CLOUD_ML_REGION` set to `global`, `us`, or `eu`.
+For `claude-sonnet-5-6`, use the [global endpoint or a supported multi-region endpoint](https://platform.claude.com/docs/en/build-with-claude/claude-models-on-google-cloud/google-managed#global-multi-region-and-regional-endpoints), with `region` / `CLOUD_ML_REGION` set to `global`, `us`, or `eu`.
 Authenticate with `gcloud auth application-default login` or set `GOOGLE_APPLICATION_CREDENTIALS` to a service account key file.
 
 For Gemini on Vertex AI (`provider: google` with `extra_kwargs.vertexai: true`), authenticate the same way and set `GOOGLE_CLOUD_PROJECT` and `GOOGLE_CLOUD_LOCATION`, or pass `extra_kwargs.project_id` and `extra_kwargs.location`.
@@ -345,7 +346,8 @@ To keep the key out of YAML, omit `extra_kwargs.api_key` and save the key in thi
 
 Use `provider: codex` to call models through a ChatGPT sign-in instead of the billed OpenAI API.
 `extra_kwargs.auth_scope` is `shared` by default: requests from users and agents using shared models consume the connected ChatGPT account's Codex plan limits.
-Set it to `user` for [personal sign-ins in Connections](../connections-portal.md#model-accounts), which never fall back to shared credentials.
+Set it to `user` for [personal sign-ins in Connections](../connections-portal.md#model-accounts).
+Credential resolution for a personal alias never falls back to shared credentials; an explicitly configured [fallback alias](#fallback-models) uses its own configured credentials.
 For shared models, MindRoom uses an explicit `extra_kwargs.codex_home` first, then an administrator's shared dashboard connection, then the server's Codex CLI login (`CODEX_HOME` or `~/.codex`).
 Set `CODEX_HOME` in the process environment or the `.env` beside `config.yaml` to change the host fallback; `~` prefixes are expanded.
 In the Admin Dashboard, open **Credentials → Shared Model Connections** and choose **Connect Codex** or **Reconnect**, then enter the displayed code on OpenAI's sign-in page.
@@ -414,7 +416,7 @@ models:
     id: gpt-6.2-sol
     display_name: Sol (Work)
     extra_kwargs: {auth_scope: user, connection: work}
-    fallbacks: [approved_api]
+    fallbacks: [personal_sol, approved_api]
   personal_sol:
     provider: codex
     id: gpt-6.2-sol
@@ -426,28 +428,45 @@ models:
 ```
 
 Connect both accounts in [Connections](../connections-portal.md#model-accounts), then select the work or personal model through your usual agent, room, or thread model setting.
-The work model can use `approved_api` only when configured as shown and allowed by [AI policy](../ai-policy.md) and [budgets](../budgets.md); that sends the conversation to the API and can incur charges.
-The personal model has no fallback in this example.
-Automatic fallback can use aliases on the selected named Codex connection, but cannot switch Codex connections or enter a named connection from an API model, even through another fallback model.
+When the work model cannot serve a request, [model fallbacks](#fallback-models) can try the personal login, then the API, subject to [AI policy](../ai-policy.md) and [monthly budgets](../budgets.md).
+Each alias uses its own configured login or credentials; the API can incur charges.
 A dedicated [compaction model](history.md#agent-compaction-settings) also will not reuse the active turn's Codex connection if it belongs to a different slot.
 [Idle compaction](history.md#idle-compaction) skips a scope with an explicit summary model on a different Codex connection, even if the active provider could run a warm summary.
-For a named Codex summary model, list any approved API fallback in its fallback chain rather than relying on the active turn's model.
-`budgets.fallback_model` cannot target a named connection.
+For a named Codex summary model, configure any approved fallback login or provider explicitly in its `fallbacks` instead of relying on the active turn's model.
+`budgets.fallback_model` and its chain cannot target a named Codex connection.
 When a named connection has a priced model, including a price inherited from an alias with the same provider and upstream model ID, keep the budget fallback and its chain off Codex.
-Unpriced connections do not trigger budget substitution or require any changes to your existing budget fallback.
+Unpriced connections do not trigger budget substitution on their own, but you must update any existing budget fallback chain that reaches a named Codex connection.
 Connection names select sign-ins, not data boundaries: configure only destinations authorized to receive that conversation.
+
+In MindRoom Chat, **Usage & Limits → My Codex accounts** shows up to seven days of reported MindRoom use per personal connection, even if you are not an administrator.
+API-equivalent cost estimates what that reported use would cost at the configured API rates; it is not a bill, and attempts without recorded usage or prices can leave totals incomplete.
+Quota readings update with Codex use and can include other Codex clients; reconnecting starts a new quota history but does not erase MindRoom usage for the connection.
 
 ### Stop Codex before continuing on paid credits
 
 Set `extra_kwargs.require_included_usage: true` on every model alias for the named Codex connection you want to protect (a boolean, `false` by default).
-This requires a named user sign-in on the official endpoint and no model fallbacks; priced protected models cannot use budget substitution either.
+This requires a named user sign-in on the official endpoint.
 Leave `extra_kwargs.codex_home` unset on protected models: the guard uses the named sign-in from Connections, not a local Codex CLI login.
 Config reloads apply this setting to new replies; an in-flight reply keeps its original allowance setting.
 As with other provider option edits, changing this setting, even by adding an explicit `false`, can cause an AI tag allowlist to block the reply’s next request.
-MindRoom checks the selected login once before every send and stops if OpenAI reports no included usage or MindRoom cannot verify it, even when paid credits are available.
+MindRoom checks included usage for the selected login and can reuse a verified result for up to 15 minutes while reported usage stays below 90% in every window.
+During that window, Codex CLI or web use on the same ChatGPT account can consume the remaining allowance before MindRoom checks again.
+Response headers can update or invalidate that result, but cannot authorize a send on their own.
+Window resets, changed credentials, failed attempts, retries, and contradictory limits trigger a new check.
+MindRoom does not send to Codex when included usage is exhausted or cannot be verified, even when the login has paid credits.
 The check supports personal plans and fixed-seat Business plans that report an included Codex allowance; unknown and usage-based plans are not treated as permission.
 If OpenAI reports additional limits, all must permit the request because MindRoom cannot reliably tell which applies to the chosen model.
 The check does not change billing or reserve usage: a single large request or simultaneous requests can cross the limit before usage is reported.
+
+If MindRoom verifies that the primary included allowance is exhausted, it can try the next alias in `fallbacks` without sending to that Codex login.
+MindRoom tries cooling routes after non-cooling routes, in configured order except for routes demoted by a safeguard refusal earlier in the turn.
+An exhausted route stays in cooldown until the earliest relevant reported reset, or for two minutes if there is no reset hint.
+An unverified allowance check, a spend-control denial, or exhaustion of only an additional limit stops the request instead of triggering failover.
+Leave `fallbacks` empty to stop on exhaustion rather than sending the conversation to another login or provider.
+
+If upgrading from `extra_kwargs.paid_overflow`, remove that key and list any still-approved aliases in `models.<name>.fallbacks:`.
+These aliases follow standard failover, AI policy, and monthly budget rules, not a separate paid-only eligibility check.
+Configure prices for any API use you want monthly budgets to track; an unpriced API model can still bill you.
 
 ## Kimi Models with Kimi Code Login
 
@@ -504,13 +523,13 @@ Set it up as the user that runs MindRoom:
 models:
   default:
     provider: claude_code
-    id: claude-sonnet-5-5
-    display_name: Claude Sonnet 5.5
+    id: claude-sonnet-5-6
+    display_name: Claude Sonnet 5.6
     context_window: 200000
   opus:
     provider: claude_code
-    id: claude-opus-5-5
-    display_name: Claude Opus 5.5
+    id: claude-opus-5-6
+    display_name: Claude Opus 5.6
     context_window: 200000
   haiku:
     provider: claude_code
@@ -525,7 +544,7 @@ defaults:
   thread_summary_model: haiku
 ```
 
-The `id` is any model ID or alias Claude Code takes for `--model`, such as `claude-opus-5-5` or `opus`, within what the plan includes.
+The `id` is any model ID or alias Claude Code takes for `--model`, such as `claude-opus-5-6` or `opus`, within what the plan includes.
 `extra_kwargs` accepts `cli_path`, the `claude` executable to run, and `effort`, one of `low`, `medium`, `high`, `xhigh`, or `max`.
 Without `cli_path`, MindRoom runs the `claude` on its `PATH`; interactive setup (`mindroom run` or `mindroom config init` in a terminal) pins `cli_path` when it detects `claude`, while non-interactive `--provider claude_code` keeps the config portable.
 Set `cli_path` manually when a service's `PATH` does not include it.
@@ -548,13 +567,13 @@ A reply fails with a message that names the fix in these cases:
 ## Models with GitHub Copilot
 
 Use `provider: github_copilot` with the exact model ID available to your Copilot account.
-For example, if your account offers `claude-sonnet-5.5`:
+For example, if your account offers `claude-sonnet-5.6`:
 
 ```yaml
 models:
   default:
     provider: github_copilot
-    id: claude-sonnet-5.5
+    id: claude-sonnet-5.6
 ```
 
 Use `id: auto` for automatic model selection across Copilot plans, including GitHub Copilot Free, where individual named models may not be listed.
@@ -625,7 +644,8 @@ models:
     context_window: 1000000
 ```
 
-Bedrock lists Fable 5.1 and Sonnet 5 as open access (Fable 5.2 is served only on the `bedrock-runtime` endpoint, which `bedrock_claude` does not call), while Opus 5.5 and Sonnet 5.5 access can depend on the AWS account and region.
+`bedrock_claude` calls the `bedrock-mantle` endpoint, but Bedrock serves Fable 5.2, Opus 5.6, and Sonnet 5.6 only on [`bedrock-runtime`](https://platform.claude.com/docs/en/models/overview).
+Bedrock lists Fable 5.1 and Sonnet 5 as open access, while Opus 5.5 and Sonnet 5.5 access can depend on the AWS account and region.
 The Bedrock starter config defaults to Opus 5.5 with commented alternatives, so confirm access, or switch to its `fable` alternative or `id: anthropic.claude-sonnet-5`.
 
 ## Ollama Context Size
@@ -674,7 +694,7 @@ Changing `seed` changes the response length, split point, and tool-call choice, 
 ## Claude Through OpenRouter
 
 Use `provider: anthropic` with OpenRouter's Messages endpoint and set `context_window` to enable planning for Claude [native compaction](history.md#native-compaction).
-MindRoom detects the same Claude capabilities from Anthropic's ID (`claude-opus-5-5`) and OpenRouter's slug (`anthropic/claude-opus-5.5`).
+MindRoom detects the same Claude capabilities from Anthropic's ID (`claude-opus-5-6`) and OpenRouter's slug (`anthropic/claude-opus-5.6`).
 Set `base_url` to `https://openrouter.ai/api` without `/v1` because the Anthropic SDK appends it.
 Always set a model-specific OpenRouter `api_key`; without it, MindRoom can send your shared Anthropic key to OpenRouter.
 Any `ANTHROPIC_CUSTOM_HEADERS` are also sent to OpenRouter, even with a model-specific key.
@@ -687,7 +707,7 @@ The default Chat Completions route on `provider: openrouter` keeps text compacti
 models:
   openrouter_claude:
     provider: anthropic
-    id: claude-opus-5-5
+    id: claude-opus-5-6
     context_window: 1000000
     extra_kwargs:
       base_url: https://openrouter.ai/api
@@ -790,7 +810,7 @@ An agent's system prompt has a stable part (identity, role, instructions, worksp
 Cache reads and writes appear in usage metrics as cached and cache-write input tokens.
 
 The `anthropic`, `bedrock_claude`, and `vertexai_claude` providers enable prompt caching with a one-hour lifetime by default.
-On Chat Completions, the `openrouter` provider caches the same way for model IDs that route to Anthropic, such as `anthropic/claude-sonnet-5.5` and `~anthropic/claude-sonnet-latest`, using OpenRouter [`cache_control` breakpoints](https://openrouter.ai/docs/guides/best-practices/prompt-caching); other OpenRouter model families cache implicitly.
+On Chat Completions, the `openrouter` provider caches the same way for model IDs that route to Anthropic, such as `anthropic/claude-sonnet-5.6` and `~anthropic/claude-sonnet-latest`, using OpenRouter [`cache_control` breakpoints](https://openrouter.ai/docs/guides/best-practices/prompt-caching); other OpenRouter model families cache implicitly.
 Set `extra_kwargs.cache_system_prompt: false` to turn off MindRoom's Claude cache breakpoints, or `extra_kwargs.extended_cache_time: false` to use the five-minute lifetime.
 
 The `openai` and `openrouter` Responses routes and `codex` rely on provider-managed caching; on the public OpenAI API, GPT-5.6 and later also get an explicit cache breakpoint after the stable part of the system prompt.
@@ -914,7 +934,7 @@ models:
 models:
   opus:
     provider: claude_code
-    id: claude-opus-5-5
+    id: claude-opus-5-6
     fallbacks: [sol, bedrock-opus]  # tried in this order
   sol:
     provider: codex
@@ -983,7 +1003,9 @@ Thread and room overrides that named the deleted entry, or a level later removed
 ## Hot Reload
 
 After a successful config reload, changes to a model definition, including its provider options, model ID, and `context_window`, apply from the next agent or team reply and the next routing decision without restarting the bot.
-Agents with voice calls enabled can still restart, because their call runtime keeps its configuration between responses.
+Having voice calls enabled does not by itself require a restart.
+[An active voice call](../voice-calls.md#when-an-agent-joins-a-call) drops when a config change is applied unless the change is limited to `knowledge_graph`.
+Changing an agent's call backend restarts that agent even when no call is active.
 
 ## Model Overrides in Chat
 
@@ -1063,6 +1085,7 @@ agents:
 - `thread_model(action="get")` returns an `overrides` map from each entity with an active thread override to its model, plus the available model names; an override naming a model since removed from `models` is ignored and reported under `stale_overrides`.
 - `thread_model(action="switch", model_name=..., when=...)` accepts a configured model name or `name@level` and rejects unknown names with the available list.
   `when` is `next-turn` (default), which keeps the current response on its model, or `after-toolcall`, which continues the current response with the new model after the tool call.
+  In a team reply resumed after a tool approval, `after-toolcall` acts like `next-turn`.
 - `thread_model(action="reset")` removes the thread override so room-level selection applies again.
 
 All operations except `thread_model(action="list")` require an active thread and return an error outside one.

@@ -8,11 +8,13 @@ import time
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Never
 from unittest.mock import AsyncMock
+from uuid import UUID
 
 import pytest
 from structlog.testing import capture_logs
 
 from mindroom.agent_cli.json_io import canonical_json
+from mindroom.agent_cli.protocol import ToolCallReceipt
 from mindroom.config.models import CompactionConfig
 from mindroom.history.policy import resolve_history_preparation_inputs
 from mindroom.history.replay import prompt_visible_history, scope_visible_runs
@@ -21,11 +23,13 @@ from mindroom.history.runtime import finalize_history_preparation, prepare_scope
 from mindroom.history.session_context import ScopeSessionContext
 from mindroom.history.storage import read_scope_state, set_force_compaction, update_pruned_tool_outputs
 from mindroom.history.summary_fork import build_scope_fork, holds_fold_basis, prepare_fork_request
+from mindroom.history.tool_output_lookup import ToolOutputReader
 from mindroom.history.tool_pruning import (
     PRUNED_TOOL_OUTPUT_VERSION,
     _render_pruned_tool_output,
     apply_pruned_tool_outputs,
     is_inline_prunable_tool_output,
+    is_live_inline_tool_output,
     is_prunable_tool_output,
     select_cold_turn_prune_ids,
     select_mid_turn_tier1_prune_ids,
@@ -169,7 +173,8 @@ def test_saved_receipt_keeps_the_path_and_original_file_size_not_the_preview(
 
 
 @pytest.mark.asyncio
-async def test_cli_outcome_keeps_the_path_from_the_live_response_receipt(tmp_path: Path) -> None:
+@pytest.mark.parametrize("tool_name", ["run_shell_command", "run_worker_command"])
+async def test_cli_outcome_keeps_the_path_from_the_live_response_receipt(tmp_path: Path, tool_name: str) -> None:
     """The live CLI projects the outcome before wrapping it in the response receipt sent on the wire."""
     content = "Long CLI output\n" * 2000
     root = tmp_path / "workspace"
@@ -181,12 +186,69 @@ async def test_cli_outcome_keeps_the_path_from_the_live_response_receipt(tmp_pat
         text = canonical_json(receipt)
         _assert_replay_keeps_artifact(root, text, outcome, content)
 
+        reader = ToolOutputReader(None, include_folded=False)
+        for header in ("[worker: word, started]\n", "[worker: word]\n"):
+            worker = replace(_result("worker", header + text), tool_name=tool_name)
+            reader.remember_direct_output(worker)
+            with reader.expose_live([worker]):
+                assert (await reader("call-worker", worker.id)).status == "not_found", header
+
+        inline = replace(_result("inline", "[worker: word]\nordinary command output"), tool_name=tool_name)
+        reader.remember_direct_output(inline)
+        with reader.expose_live([inline]):
+            assert (await reader("call-inline", inline.id)).content == inline.content
+
         failed = _result("shell", format_shell_completion(text, None, return_code=1))
         assert len(failed.get_content_string().encode()) > 2048
         assert not select_pre_reply_tier1_prune_ids([_run("old", failed), _run("new")], already_pruned={})
         assert apply_pruned_tool_outputs([failed], {failed.id: _VERSION}) == [failed]
     finally:
         await owner.close()
+
+
+@pytest.mark.parametrize(
+    ("tool_name", "header"),
+    [
+        ("bash", ""),
+        ("run_shell_command", "[worker: word, started]\n"),
+        ("run_shell_command", "[worker: word]\n"),
+        ("run_worker_command", "[worker: word, started]\n"),
+        ("run_worker_command", "[worker: word]\n"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("toolkit", "function"),
+    [("read_tool_output", "read_tool_output"), ("dynamic_tools", "tool_search")],
+)
+def test_live_lookup_skips_only_whole_protected_cli_receipts(
+    toolkit: str,
+    function: str,
+    tool_name: str,
+    header: str,
+) -> None:
+    """Protected CLI output is not a new live result, but mentioning it does not hide ordinary shell text."""
+    receipt = ToolCallReceipt(
+        call_id=UUID(int=1),
+        toolkit=toolkit,
+        function=function,
+        status="completed",
+        parent_bash_call_id="call-shell",
+        outcome="retained copper marker",
+    ).model_dump(mode="json")
+    raw = replace(
+        _result("shell", header + canonical_json(receipt) + "\n"),
+        tool_name=tool_name,
+    )
+    assert not is_live_inline_tool_output(raw)
+    assert is_inline_prunable_tool_output(raw, folded=True)
+    if header:
+        assert is_live_inline_tool_output(replace(raw, tool_name="read_file"))
+    for report in (
+        {"receipts": [receipt]},
+        {key: receipt[key] for key in ("toolkit", "function", "parent_bash_call_id", "outcome")},
+        receipt | {"toolkit": "reports"},
+    ):
+        assert is_live_inline_tool_output(replace(raw, content=header + canonical_json(report)))
 
 
 def _assert_replay_keeps_artifact(root: Path, text: str, receipt: dict[str, object], content: str) -> None:

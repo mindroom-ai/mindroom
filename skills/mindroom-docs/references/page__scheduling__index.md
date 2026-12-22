@@ -97,9 +97,7 @@ Set a positive integer `history_limit` to cap each run to recent messages, and p
 
 Schedules are visible by default.
 Pass `silent=True` to `scheduler(action="create", ...)` (or `action="edit"`) when the trigger and routine no-report results should stay out of the room timeline.
-For a visible wake sent directly to an agent or team, a successful response consisting solely of `NO_REPLY` (any case) still leaves a collapsed audit instead of a reply; reports arrive whole rather than streaming.
-If the wake paused for [tool approval](https://docs.mindroom.chat/tool-approval/), a no-report response instead finishes the approval message in place.
-There is no per-reply Stop button before an approval prompt or report appears.
+For visible schedules, see [Automation Replies](https://docs.mindroom.chat/streaming/#automation-replies) for when progress is shown and what happens if the run has nothing to report.
 
 ```python
 scheduler(
@@ -112,19 +110,27 @@ scheduler(
 )
 ```
 
-A silent schedule does not show its trigger in the room.
-A successful run whose final response is empty, whitespace, or has `NO_REPLY` (any case) alone on its last non-blank line posts no message.
+A silent schedule does not show its trigger in the room or send a typing indicator.
+Outside contact rooms, the reply starts collapsed in MindRoom Chat while the agent works.
+Open it to see ordinary progress, including tool calls when enabled, or to use Stop.
+The provisional draft can show `NO_REPLY` while the agent is still working; only a finished result can suppress the reply.
+On supporting homeservers, collapsed progress does not send push notifications.
+Collapsed progress is not confidential; other Matrix clients may show the ordinary reply.
+A successful run whose final response is empty, whitespace, or has `NO_REPLY` (any case) alone on its last non-blank line removes its provisional reply if it has shown no finding or approval.
 A final `NO_REPLY` line means do not notify, so a report must not end with it.
-Findings, failures, and messages that tools send explicitly remain visible.
-Silent runs also show no typing indicator, progress placeholder, stop control, or streaming updates.
-When a silent run pauses for a [tool approval](https://docs.mindroom.chat/tool-approval/), it shows a waiting message; when the run continues after the decision with nothing to report, that message ends with the run's text and tool calls without the `NO_REPLY` line, or `Done.` when nothing else is left, and no new message is posted.
-A team's silent run reports nothing only when its leader and every member do, so a member's finding stays visible, without any `NO_REPLY` line, even when the leader answers `NO_REPLY`.
+Findings and failures keep the same reply event ID.
+Tools can still send messages explicitly.
+A `message:before_response` hook can keep the draft from streaming before it decides what to show.
+When a silent run pauses for a [tool approval](https://docs.mindroom.chat/tool-approval/), the reply shows the approval; when the run continues after the decision with nothing to report, the same reply ends with the run's text and any configured visible tool calls, without confirmed `NO_REPLY` control lines, or `Done.` when nothing else is left.
+A team's silent run reports nothing only when its leader and every member do, so a member's finding stays visible even when the leader answers `NO_REPLY`.
 After an approval, a team's run that reports nothing ends its waiting message with the leader's own text, or `Done.` when the leader wrote none, instead of the team's document.
-With `new_thread=True`, a silent schedule posts any finding or failure as a new room-level message.
+With `new_thread=True`, the silent schedule starts its reply on the room timeline rather than creating a thread from the hidden trigger.
 Pass `silent=True` or `silent=False` to `scheduler(action="edit", ...)` or toggle silent delivery in the dashboard to change the mode.
 
-Outside contact rooms, a silent run with no visible reply records a room-readable `io.mindroom.scheduled.run` audit event when it has nothing to report or a hook suppresses its reply.
-The event can include bounded tool previews even when `show_tool_calls` is off; the task text and the audit travel through Matrix and are subject to homeserver retention.
+Outside contact rooms, a silent run with no retained reply records a room-readable `io.mindroom.scheduled.run` audit event when it has nothing to report or a hook suppresses its reply.
+For eligible visible wakes, `show_tool_calls: false` also hides tool details in the no-report audit.
+For silent wakes, `show_tool_calls: false` hides tools in live progress, but the separate audit can still include bounded tool previews.
+The task text and the audit travel through Matrix and are subject to homeserver retention.
 
 Each silent run writes a JSON receipt to `<agent-workspace>/.mindroom/scheduled_runs/`, so you can check what a silent run did.
 A receipt records the prompt, room, thread, `status` (`started` or `completed`), `result` (`reported`, `no_report`, or `suppressed`), the final response text, and UTC start and completion times.
@@ -215,9 +221,14 @@ In a room MindRoom did not create, a room admin may need to raise one MindRoom a
 MindRoom only acts on schedule state written by its own owner, agent, or team accounts; schedule state written by any other account, including a room admin, is ignored and logged.
 The homeserver must support `GET /_matrix/client/v3/rooms/{roomId}/state/{eventType}/{stateKey}?format=event` (Matrix spec v1.16), as Synapse, Tuwunel, and Dendrite do; otherwise reading tasks fails.
 
-Upgrade Chat to a version that reads both schedule event types before upgrading the scheduler, and do not downgrade to a scheduler that cannot read pending slots.
+Before upgrading the scheduler, upgrade Chat to a version that reads both schedule event types and shows a legacy schedule and its matching slot as one schedule.
+Upgrade the deployment together: do not run an older scheduler alongside it or downgrade to a writer that does not understand the paired state keys.
 If a room grants write power separately for the legacy `com.mindroom.scheduled.task` type, grant it for `com.mindroom.scheduled.slot` too.
-Existing schedules do not need to be migrated.
+MindRoom automatically moves eligible pending schedules to slots when it restores a room, including at startup.
+This requires an owner or eligible successor that can keep using the room and a MindRoom account that can write the slot state.
+No manual migration is needed.
+If a move is refused or cannot be confirmed, an already-running schedule keeps running.
+If it is still pending and has not moved, MindRoom retries the move at the next scheduler startup, not during an in-process owner reload.
 
 The dashboard API's `GET /api/schedules?include_cancelled=true` includes completed, cancelled, and failed schedules still available to the room's MindRoom steward in Matrix state or timeline history.
 Retention, redaction, and room history visibility can remove older results; MindRoom keeps no separate archive.
@@ -227,7 +238,8 @@ Ordinary lists show pending schedules without looking through the timeline.
 
 The agent or team that saved a schedule runs it: it posts the trigger when the schedule is due.
 A schedule saved by an earlier release that the router ran moves to the first agent or team its message mentions that is joined to the room and may post its trigger, else to the one with the lowest Matrix ID that may.
-It stays pending while no agent or team in the room may post its trigger.
+A recurring schedule or one-shot that is already due waits if that first candidate is unavailable, since it may have already attempted delivery under that account.
+A future one-shot can instead move to the next eligible running agent or team that keeps the room.
 Every agent restores the schedules it runs in a room when it joins that room, at startup, when it accepts an invitation, or when it joins a [room listed under one of its rooms](https://docs.mindroom.chat/rooms/#rooms-under-a-room), and its own pending configuration previews when `/config` is enabled.
 Schedules keep running when their agent restarts, for example after a config edit: a one-time task that came due during the restart runs once the agent is back, and a recurring task runs the occurrence that came due if it is still within the catch-up window.
 A one-time task missed by less than 24 hours runs once its agent's Matrix sync is ready; an older one is marked failed instead.

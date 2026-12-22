@@ -7,6 +7,7 @@ something it can express. Cross-principal reads belong to the shared store.
 
 from __future__ import annotations
 
+import json
 import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -409,6 +410,24 @@ class EventJournalStore:
         ownership is the only one whose saves land.
         """
         return ToolJobStore(_backend=self.backend, _runtime_generation=runtime_generation)
+
+    async def load_tool_job_adapter_field(self, job_id: str, key: str) -> object:
+        """Read one job's committed adapter field without owning its runtime or loading its result payload."""
+
+        def read(transaction: Transaction) -> object:
+            saved = tool_jobs.load_by_id(transaction, job_id=job_id)
+            if saved is None:
+                return None
+            try:
+                snapshot = json.loads(saved.job_json)
+            except ValueError:
+                return None
+            if not isinstance(snapshot, dict) or snapshot.get("job_id") != job_id:
+                return None
+            adapter = snapshot.get("adapter")
+            return adapter.get(key) if isinstance(adapter, dict) else None
+
+        return await self.backend.read(read)
 
     async def close(self) -> None:
         """Release every connection the backend owns."""

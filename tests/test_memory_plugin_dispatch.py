@@ -10,6 +10,8 @@ from unittest.mock import AsyncMock, MagicMock, call, patch
 import nio
 import pytest
 
+from mindroom.background_tasks import wait_for_background_tasks
+from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.delegation.lifecycle import ChildRunObservation, bind_child_run, child_tool_runtime_context
 from mindroom.hooks.state import chain_hook_room_state_events_queriers
 from mindroom.memory import functions as memory
@@ -22,7 +24,7 @@ from mindroom.tool_system.context_scope import detached_requester_context
 from mindroom.tool_system.plugins import ConfigPlugins, prepare_plugins, publish_plugins
 from mindroom.tool_system.runtime_context import DetachedRequesterContext, detached_tool_scope, tool_runtime_context
 from tests.authorization_helpers import isolated_membership_index
-from tests.memory_plugin_support import bound_memory_plugins, memory_provider, memory_turn, note_state
+from tests.memory_plugin_support import SYNTHETIC_PLUGIN, bound_memory_plugins, memory_provider, memory_turn, note_state
 from tests.runtime_fixture_helpers import test_runtime_paths
 from tests.support.turn_inputs import message_origin
 from tests.tool_job_helpers import job_child
@@ -381,7 +383,7 @@ async def test_no_rebind_on_removal_shutdown_other_paths_or_detached_views(tmp_p
             await retire_memory(fresh.generation)
 
 
-def _plugin_handoff(locked: LockedTurns, turn: ToolRuntimeContext, *, team: bool) -> Callable[[], None] | None:
+def _completed_handoff(locked: LockedTurns, turn: ToolRuntimeContext, *, team: bool) -> Callable[[], None] | None:
     return locked.memory_persistence(
         agent_name=["helper", "general"] if team else "general",
         team_name="research" if team else None,
@@ -407,7 +409,7 @@ async def test_deferred_save_freezes_at_completion_not_preparation_or_execution(
         locked = LockedTurns(MagicMock(runtime_paths=turn.runtime_paths))
         locked.deps.runtime.config = turn.config
         ledger: list[MemoryExposure] = []
-        queue = _plugin_handoff(locked, replace(turn, _memory_exposures=ledger), team=False)
+        queue = _completed_handoff(locked, replace(turn, _memory_exposures=ledger), team=False)
         assert queue is not None
         expected = (MemoryExposure("plugin:notes", "get"),) * 2
         ledger.extend(expected)
@@ -426,25 +428,64 @@ async def test_deferred_save_freezes_at_completion_not_preparation_or_execution(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("backend", ["file", "mem0"])
+async def test_completed_turn_routes_builtin_writes_by_scope_and_live_policy(tmp_path: Path, backend: str) -> None:
+    """File writes only shared team memory here and a queued Mem0 write still needs live extraction permission."""
+    async with memory_turn(tmp_path) as turn:
+        turn.config.memory.backend = backend
+        locked = LockedTurns(MagicMock(runtime_paths=turn.runtime_paths))
+        locked.deps.runtime.config = turn.config
+        solo = _completed_handoff(locked, turn, team=False)
+        if backend == "file":
+            assert solo is None
+            shared = _completed_handoff(locked, turn, team=True)
+            assert shared is not None
+            shared()
+            assert await wait_for_background_tasks(timeout=5, owner=locked.deps.runtime)
+            [note] = (turn.runtime_paths.storage_root / "team_memory" / "team_general+helper").rglob("*.md")
+            assert "private prompt" in note.read_text(encoding="utf-8")
+        else:
+            assert solo is not None
+            live = turn.config.model_copy(deep=True)
+            live.ai_policy = AIPolicyConfig(default="any", purposes={"memory": []})
+            locked.deps.runtime.config = live
+            with (
+                patch("mindroom.memory._backend.create_memory_instance") as create,
+                patch("mindroom.reply_turn.locked_turn.create_background_task") as schedule,
+            ):
+                solo()
+                await schedule.call_args.args[0]
+            create.assert_not_called()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("team", [False, True])
-@pytest.mark.parametrize("removed", [False, True])
-async def test_completed_plugin_turn_keeps_origin_across_reload(tmp_path: Path, *, team: bool, removed: bool) -> None:
+@pytest.mark.parametrize("reload_mode", ["kept", "removed", "withdrawn"])
+async def test_completed_plugin_turn_keeps_origin_across_reload(
+    tmp_path: Path,
+    *,
+    team: bool,
+    reload_mode: str,
+) -> None:
     """Both scheduling and the owned task resolve only the original selector across a full reload."""
-    async with memory_turn(tmp_path, stores_conversations=True) as turn:
+    async with memory_turn(tmp_path, name=SYNTHETIC_PLUGIN, stores_conversations=True) as turn:
         paths = turn.runtime_paths
         publish_plugins(turn.plugins.generation)
         locked = LockedTurns(MagicMock(runtime_paths=paths))
         locked.deps.runtime.config = turn.config
-        queue = _plugin_handoff(locked, turn, team=team)
+        queue = _completed_handoff(locked, turn, team=team)
         assert queue is not None
         with patch("mindroom.reply_turn.locked_turn.create_background_task") as schedule:
             queue()
         pending = schedule.call_args.args[0]
         live = turn.config.model_copy(deep=True)
         live.memory.backend = "plugin:other"
-        if not removed:
-            live.agents["other"].memory_backend = "plugin:notes"
-        live.plugins[0].settings["version"] = 2
+        live.ai_policy = AIPolicyConfig(default="any", purposes={"memory": []})
+        if reload_mode == "removed":
+            live.plugins = live.plugins[1:]
+        else:
+            live.agents["other"].memory_backend = f"plugin:{SYNTHETIC_PLUGIN}"
+            live.plugins[0].settings["capabilities"] = {"stores_conversations": reload_mode == "kept"}
         async with bound_memory_plugins(live, paths) as fresh:
             locked.deps.runtime.config = live
             publish_plugins(fresh.generation)
@@ -456,15 +497,25 @@ async def test_completed_plugin_turn_keeps_origin_across_reload(tmp_path: Path, 
                 await pending
                 assert not memory_provider(fresh, "other").calls
                 warning = locked.deps.logger.warning
-                if removed:
-                    failure = call("memory_persistence_failed", selector="plugin:notes", operation="store_conversation")
+                if reload_mode == "removed":
+                    failure = call(
+                        "memory_persistence_failed",
+                        selector=f"plugin:{SYNTHETIC_PLUGIN}",
+                        operation="store_conversation",
+                    )
                     assert warning.call_args_list == [failure]
-                    assert _plugin_handoff(locked, turn, team=team) is None
+                    assert _completed_handoff(locked, turn, team=team) is None
                     assert warning.call_args_list == [failure, failure]
                     return
-                assert _plugin_handoff(locked, turn, team=team) is not None
+                provider = memory_provider(fresh, SYNTHETIC_PLUGIN)
+                handoff = _completed_handoff(locked, turn, team=team)
                 warning.assert_not_called()
-                [(action, ctx, _)] = memory_provider(fresh).calls
+                if reload_mode == "withdrawn":
+                    assert handoff is None
+                    assert not provider.calls
+                    return
+                assert handoff is not None
+                [(action, ctx, _)] = provider.calls
                 assert action == "store"
                 assert ctx.config is turn.config
                 assert ctx.identity == turn.execution_identity
@@ -483,7 +534,7 @@ async def test_plugin_conversation_save_gates_and_failures(tmp_path: Path, case:
     async with memory_turn(tmp_path, stores_conversations=case != "disabled") as turn:
         locked = LockedTurns(MagicMock(runtime_paths=turn.runtime_paths))
         locked.deps.runtime.config = turn.config
-        queue = _plugin_handoff(locked, turn, team=True)
+        queue = _completed_handoff(locked, turn, team=True)
         if case == "disabled":
             assert queue is None
             return

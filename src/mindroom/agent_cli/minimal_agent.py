@@ -22,12 +22,8 @@ from mindroom.agent_loop.build import prompt_for_turn
 from mindroom.agent_loop.prompt import CONTEXT_METER_INSTRUCTIONS, join_sections
 from mindroom.error_handling import MinimalModeUnavailableError, minimal_mode_failure_message
 from mindroom.failure_text import failure_text
-from mindroom.hooks.enrichment import (
-    render_enrichment_block,
-    render_system_enrichment_block,
-    render_transient_context,
-)
-from mindroom.llm.messages import Message, system_text
+from mindroom.hooks.enrichment import render_enrichment_block, render_system_enrichment_block
+from mindroom.llm.messages import Message, render_transient_context, system_text
 from mindroom.tool_system.context_scope import get_detached_requester_context, get_tool_runtime_context
 from mindroom.tool_system.runtime_context import DetachedToolRuntime, current_execution_identity
 from mindroom.tool_system.tool_access import ToolKey
@@ -188,7 +184,7 @@ def minimal_turn(
         skill_names=[skill.name for skill in surface.skill_toolkit.skills] if surface.skill_toolkit is not None else (),
         memory_root=surface.memory_root,
         runtime_context=surface.runtime_context,
-        named_workers=surface.named_workers,
+        named_worker_mode=surface.named_worker_mode,
         subagent_context=surface.subagent_context,
     )
     required = [item for item in system_enrichment if item.minimal_required]

@@ -48,7 +48,7 @@ dependencies = [
   "mcp[cli]>=2.3,<3",
   "mdit-py-plugins>=0.5",
   # Owned to-device transport requires the durable NIO API.
-  "mindroom-nio[e2e]==1.4.12",
+  "mindroom-nio[e2e]==1.4.13",
   "ollama>=0.6.1",
   # 3.30 returns a streamed Chat Completions connection to the pool.
   "openai>=3.30",
@@ -304,9 +304,11 @@ knowledge_excel = [
   "xlrd>=2.0.2",
 ]
 knowledge_graph = [
-  # Our RelateDB adapter subclasses the driver and rewrites its generated queries.
-  "graphiti-core[relate]==0.32.1",
-  "relate-db==1.0.1",              # The lazy loader checks direct requirements, not Graphiti's transitive pin.
+  # TODO(https://github.com/getzep/graphiti/pull/2322): Graphiti's [relate] pins 1.0.1, which holds the GIL
+  # during store opens; 1.5.0 releases it. When our Graphiti version includes the fix, restore [relate],
+  # align the direct relate-db pin (the lazy loader checks it), and remove the temporary fulltext adaptation.
+  "graphiti-core==0.32.1",
+  "relate-db==1.5.0",
 ]
 kubernetes = [
   "kubernetes>=37",
@@ -328,6 +330,9 @@ matrix_calls = [
   "livekit-agents[openai]>=1.8.9,<1.8.12",
 ]
 matrix-e2ee = []
+matrix_live_video = [
+  "aiortc>=1.17.2,<1.18",
+]
 matrix_message = []
 matrix_room = []
 matrix_user = []
@@ -453,6 +458,7 @@ tavily = [
 telegram = []
 temporary_secrets = []
 terminal = []
+thread_links = []
 thread_model = []
 thread_move = []
 thread_resolution = []
@@ -697,6 +703,10 @@ ignore_decorators = [
 ]
 min_confidence = 60
 sort_by_size = true
+
+[tool.pyproject-fmt]
+# Keep exact release spellings in dependency pins (e.g. RelateDB 1.5.0).
+keep_full_version = true
 
 [tool.ty.environment]
 python-version = "3.13"

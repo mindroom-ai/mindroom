@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import errno
+import os
 from typing import TYPE_CHECKING
 
 import pytest
@@ -94,7 +96,7 @@ def test_curation_plans_without_the_vocabulary(tmp_path: Path, monkeypatch: pyte
     monkeypatch.setitem(families._encoders, "o200k_base", families._Encoder())
     monkeypatch.setattr(tiktoken, "get_encoding", offline)
     config, automation, root = _setup(tmp_path)
-    counter = counter_for_model(ModelIdentity(id="claude-opus-5-5", provider="anthropic"))
+    counter = counter_for_model(ModelIdentity(id="claude-opus-5-6", provider="anthropic"))
 
     plan = _plan_curation(config, root, "mind", automation, counter)
 
@@ -315,7 +317,10 @@ def _replace_with_a_link(root: Path) -> None:
         (_delete_a_file, "USER.md shrank 100% (more than 25%)"),
         (_corrupt, "MEMORY.md is no longer valid UTF-8"),
         (_grow_past_the_read_cap, "MEMORY.md cannot be read (File exceeds its size limit: MEMORY.md)"),
-        (_replace_with_a_link, "MEMORY.md cannot be read ([Errno 40] Too many levels of symbolic links: 'MEMORY.md')"),
+        (
+            _replace_with_a_link,
+            f"MEMORY.md cannot be read ({OSError(errno.ELOOP, os.strerror(errno.ELOOP), 'MEMORY.md')})",
+        ),
     ],
 )
 def test_a_run_that_misses_the_bounds_is_asked_to_recheck_and_left_as_is(

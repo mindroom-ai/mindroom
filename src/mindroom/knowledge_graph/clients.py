@@ -12,26 +12,33 @@ from contextlib import suppress
 from contextvars import ContextVar
 from functools import partial
 from pathlib import Path
+from string import punctuation
 from time import monotonic
 from typing import TYPE_CHECKING, Any, Self, cast, override
+from unicodedata import category
 from uuid import uuid4
 
 from graphiti_core import Graphiti
 from graphiti_core.cross_encoder.client import CrossEncoderClient
 from graphiti_core.driver.driver import GraphProvider
-from graphiti_core.driver.record_parsers import entity_edge_from_record
+from graphiti_core.driver.record_parsers import entity_edge_from_record, entity_node_from_record
 from graphiti_core.driver.relate import RelateStore, RelateTransaction
 from graphiti_core.driver.relate._session._errors import TransactionOutcomeIndeterminateError
 from graphiti_core.driver.relate._session._store import StoreState
-from graphiti_core.driver.relate.operations.search_ops import RelateSearchOperations
+from graphiti_core.driver.relate.operations.search_ops import MAX_QUERY_LENGTH, RelateSearchOperations
 from graphiti_core.driver.relate_driver import RelateDriver
 from graphiti_core.embedder.client import EmbedderClient
-from graphiti_core.graph_queries import get_relationships_query
+from graphiti_core.graph_queries import get_nodes_query, get_relationships_query
 from graphiti_core.llm_client.client import LLMClient
 from graphiti_core.llm_client.config import DEFAULT_MAX_TOKENS, ModelSize
 from graphiti_core.models.edges.edge_db_queries import get_entity_edge_return_query
-from graphiti_core.search.search_filters import edge_search_filter_query_constructor
+from graphiti_core.models.nodes.node_db_queries import get_entity_node_return_query
+from graphiti_core.search.search_filters import (
+    edge_search_filter_query_constructor,
+    node_search_filter_query_constructor,
+)
 from pydantic import BaseModel
+from relate.exceptions import ProgrammingError
 
 from mindroom.agent_loop.helper import complete_prompt
 from mindroom.embeddings.errors import EmbedderRequestError, embedder_batch_cardinality_mismatch
@@ -379,9 +386,28 @@ class _GuardedRelateStore(RelateStore):
 class _ScopedRelateSearchOperations(RelateSearchOperations):
     """Run BM25 in a physically scoped store without re-matching fact edges."""
 
-    # Graphiti 0.32.1 escapes individual uppercase letters (e.g. OpenAI becomes \Open\AI),
-    # splitting words in RelateDB 1.0.1. Lowercase only BM25 input, not embedding input.
-    # Also skip the group clause, which can hide matches even though the store already isolates the scope.
+    # Graphiti 0.32.1 emits Lucene syntax that RelateDB 1.5.0 rejects or interprets as phrases.
+    # See the pin's TODO in pyproject.toml for when to remove this adaptation.
+    @staticmethod
+    async def _bm25_records(executor: QueryExecutor, cypher: str, query: str, **params: object) -> list[dict[str, Any]]:
+        if len(query.split()) >= MAX_QUERY_LENGTH or not any(char.isalnum() for char in query):
+            return []
+        terms = "".join(
+            " " if char != "_" and (char in punctuation or category(char).startswith("P")) else char for char in query
+        ).split()
+        fulltext = " ".join(term.lower() if term in {"AND", "OR", "NOT"} else term for term in terms)
+        try:
+            records, _, _ = await executor.execute_query(cypher, query=fulltext, **params)
+        except ProgrammingError as exc:
+            # In particular, unspaced CJK text can fit the word cap and still overflow the native clause limit.
+            message = str(exc)
+            if message.startswith("syntax error: Invalid fulltext query") and message.endswith(
+                ": more than 1024 clauses",
+            ):
+                return []  # Let hybrid search keep the vector hits.
+            raise
+        return records
+
     @override
     async def node_fulltext_search(
         self,
@@ -391,8 +417,17 @@ class _ScopedRelateSearchOperations(RelateSearchOperations):
         group_ids: list[str] | None = None,
         limit: int = 10,
     ) -> list[EntityNode]:
+        # The parent calls its module-level query normalizer directly. Scope is already enforced by the store.
         del group_ids
-        return await super().node_fulltext_search(executor, query.lower(), search_filter, group_ids=None, limit=limit)
+        filter_queries, filter_params = node_search_filter_query_constructor(search_filter, GraphProvider.RELATE)
+        where = " WHERE " + " AND ".join(filter_queries) if filter_queries else ""
+        cypher = (
+            get_nodes_query("node_name_and_summary", "$query", limit=limit, provider=GraphProvider.RELATE)
+            + f"YIELD node AS n, score{where} WITH n, score ORDER BY score DESC LIMIT $limit RETURN "
+            + get_entity_node_return_query(GraphProvider.RELATE)
+        )
+        records = await self._bm25_records(executor, cypher, query, limit=limit, **filter_params)
+        return [entity_node_from_record(record) for record in records]
 
     # Reason: the UUID re-match scans the graph for each BM25 hit before LIMIT. Use the hit's endpoints directly.
     # Upstream: graphiti_core/driver/relate/operations/search_ops.py, RelateSearchOperations.edge_fulltext_search.
@@ -408,10 +443,6 @@ class _ScopedRelateSearchOperations(RelateSearchOperations):
         limit: int = 10,
     ) -> list[EntityEdge]:
         del group_ids
-        fuzzy_query = self.build_fulltext_query(query.lower(), None)
-        if not fuzzy_query:
-            return []
-
         filter_queries, filter_params = edge_search_filter_query_constructor(search_filter, GraphProvider.RELATE)
         filter_queries.insert(0, "type(e) = 'RELATES_TO' AND 'Entity' IN labels(n) AND 'Entity' IN labels(m)")
         where = " AND ".join(filter_queries)
@@ -426,7 +457,7 @@ class _ScopedRelateSearchOperations(RelateSearchOperations):
             + get_entity_edge_return_query(GraphProvider.RELATE)
             + " ORDER BY score DESC LIMIT $limit"
         )
-        records, _, _ = await executor.execute_query(cypher, query=fuzzy_query, limit=limit, **filter_params)
+        records = await self._bm25_records(executor, cypher, query, limit=limit, **filter_params)
         return [entity_edge_from_record(record) for record in records]
 
 

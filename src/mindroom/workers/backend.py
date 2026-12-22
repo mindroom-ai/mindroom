@@ -5,17 +5,20 @@ from __future__ import annotations
 import math
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
+from mindroom.config.worker_backend import WorkerBackendError
 from mindroom.workers.models import WorkerMaintenanceResult
 
 if TYPE_CHECKING:
     from mindroom.workers.models import ProgressSink, WorkerHandle, WorkerLaunchConfig, WorkerSpec, WorkerStatus
 
 __all__ = [
+    "AuxiliaryWorkerTouchError",
     "RetiringWorkerBackend",
     "WorkerBackend",
     "WorkerBackendDefaults",
-    "WorkerBackendError",
+    "WorkerBackendShuttingDownError",
     "WorkerStartTimeoutError",
+    "begin_worker_backend_shutdown",
     "effective_idle_status",
     "filter_and_sort_worker_handles",
     "maintain_workers",
@@ -24,8 +27,12 @@ __all__ = [
 ]
 
 
-class WorkerBackendError(RuntimeError):
-    """Raised when a worker backend cannot satisfy a request."""
+class AuxiliaryWorkerTouchError(RuntimeError):
+    """An auxiliary worker's activity could not be refreshed, so maintenance must retry."""
+
+
+class WorkerBackendShuttingDownError(WorkerBackendError):
+    """Raised when worker startup is refused or interrupted by backend shutdown."""
 
 
 class WorkerStartTimeoutError(WorkerBackendError):
@@ -66,6 +73,10 @@ class WorkerBackendDefaults(Protocol):
     def has_named_worker(self, _worker_key: str, /) -> bool:
         """Check whether one named worker exists and is not being removed."""
         return False
+
+    def named_worker_inventory_key(self, worker_key: str, /) -> str:
+        """Express one primary worker key in the namespace used by the backend's named worker inventory."""
+        return worker_key
 
     def named_worker_keys(self) -> frozenset[str]:
         """List existing named workers, running or stopped, that are not being removed."""
@@ -121,11 +132,28 @@ class WorkerBackend(WorkerBackendDefaults, Protocol):
         now: float | None = None,
         startup_count: int | None = None,
         incarnation: str | None = None,
+        stop: bool = True,
     ) -> WorkerHandle:
-        """Persist a worker failure; one from a start or incarnation the backend has since replaced may be ignored.
+        """Record a worker failure; one from a start or incarnation the backend has since replaced may be ignored.
 
         ``startup_count`` and ``incarnation`` are those of the handle the failed request used.
+        ``stop=False`` asks a dedicated backend to recheck readiness next time without stopping the worker,
+        except for Kubernetes named workers, which must not silently reuse a replacement pod.
         """
+
+
+@runtime_checkable
+class _ShutdownSignalingWorkerBackend(Protocol):
+    """Backend that can wake pending starts before its resources are released."""
+
+    def begin_shutdown(self) -> None:
+        """Wake pending starts without waiting for them."""
+
+
+def begin_worker_backend_shutdown(backend: WorkerBackend) -> None:
+    """Signal early shutdown when the backend supports it."""
+    if isinstance(backend, _ShutdownSignalingWorkerBackend):
+        backend.begin_shutdown()
 
 
 @runtime_checkable

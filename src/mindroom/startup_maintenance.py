@@ -7,6 +7,7 @@ from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
+from weakref import WeakSet
 
 from mindroom.logging_config import get_logger
 from mindroom.orchestration.runtime import (
@@ -30,7 +31,7 @@ type _SetupRooms = Callable[[list[AgentBot]], Awaitable[None]]
 type _SyncRuntimeSupport = Callable[[Config], Awaitable[None]]
 type _MarkRuntimeSupportReady = Callable[[], Awaitable[None]]
 type _CleanupOrphanedBots = Callable[[Config], Awaitable[None]]
-type _WaitForFirstSyncs = Callable[[list[AgentBot], float | None], Awaitable[None]]
+type _WaitForFirstSyncs = Callable[[list[AgentBot], float], Awaitable[None]]
 type _RunningBots = Callable[[], list[AgentBot]]
 
 
@@ -41,9 +42,13 @@ class StartupMaintenanceController:
     setup_rooms_and_memberships: _SetupRooms
     sync_runtime_support: _SyncRuntimeSupport
     mark_runtime_support_ready: _MarkRuntimeSupportReady
+    new_first_sync_deadline: Callable[[], float]
     cleanup_orphaned_bots: _CleanupOrphanedBots | None = None
     wait_for_first_syncs: _WaitForFirstSyncs | None = None
+    sync_script_checks: _SyncRuntimeSupport | None = None
     task: asyncio.Task[None] | None = field(default=None, init=False)
+    replay_pending: bool = field(default=False, init=False)
+    _first_sync_budget: tuple[float, WeakSet[AgentBot]] | None = field(default=None, init=False, repr=False)
 
     def start(
         self,
@@ -53,19 +58,46 @@ class StartupMaintenanceController:
         first_sync_deadline: float | None = None,
     ) -> None:
         """Schedule detached startup maintenance for one startup generation."""
+        self.replay_pending = False
+        deadline = self.new_first_sync_deadline() if first_sync_deadline is None else first_sync_deadline
+        self._first_sync_budget = (deadline, WeakSet(bots))
         self.task = create_logged_task(
-            self._run(bots, config, first_sync_deadline=first_sync_deadline),
+            self._run(bots, config, first_sync_deadline=deadline),
             name="startup_maintenance",
             failure_message="Startup maintenance task failed",
         )
+        self.task.add_done_callback(self._clear_completed_budget)
 
-    async def cancel(self) -> bool:
-        """Cancel detached startup maintenance and report whether unfinished work was interrupted."""
-        task = self.task
-        self.task = None
-        should_replay = task is not None and not task.done()
+    def _clear_completed_budget(self, task: asyncio.Task[None]) -> None:
+        if self.task is task:
+            self._first_sync_budget = None
+
+    async def cancel(self, *, replay: bool = False) -> None:
+        """Cancel detached maintenance, retaining unfinished work only for a replacement."""
+        task, self.task = self.task, None
+        self.replay_pending = replay and (self.replay_pending or (task is not None and not task.done()))
+        if not self.replay_pending:
+            self._first_sync_budget = None
         await cancel_logged_task(task)
-        return should_replay
+
+    def resume_pending(self, config: Config | None, running_bots: _RunningBots) -> bool:
+        """Resume interrupted maintenance when bots are available; a missing config discards it."""
+        if not self.replay_pending:
+            return False
+        if config is None:
+            self.replay_pending = False
+        elif bots := running_bots():
+            # Keep the absolute deadline across replays of the same fleet or a subset.
+            # A new bot gets a fresh budget, which later replays must also keep.
+            deadline = None
+            if self._first_sync_budget is not None:
+                prior_deadline, prior_bots = self._first_sync_budget
+                if all(bot in prior_bots for bot in bots):
+                    deadline = prior_deadline
+            self.start(bots, config, first_sync_deadline=deadline)
+            return True
+        self._first_sync_budget = None
+        return False
 
     @asynccontextmanager
     async def paused(
@@ -76,27 +108,21 @@ class StartupMaintenanceController:
     ) -> AsyncIterator[bool]:
         """Cancel maintenance across a runtime replacement, then replay it with the bots running after it.
 
-        Maintenance holds the bots it started with, so a replacement that
-        interrupted it replays it with the replacements, even when the
-        replacement itself failed. Yields whether unfinished maintenance was
-        interrupted and will replay on exit.
+        Yields whether unfinished maintenance needs replay. If no bots are running
+        on exit, replay stays pending until a bot recovers or shutdown cancels it.
         """
-        interrupted = await self.cancel()
+        await self.cancel(replay=True)
         try:
-            yield interrupted
+            yield self.replay_pending
         finally:
-            config = config_provider()
-            if interrupted and config is not None and self.task is None:
-                bots = running_bots()
-                if bots:
-                    self.start(bots, config)
+            self.resume_pending(config_provider(), running_bots)
 
     async def _run(
         self,
         bots: list[AgentBot],
         config: Config,
         *,
-        first_sync_deadline: float | None,
+        first_sync_deadline: float,
     ) -> None:
         if self.wait_for_first_syncs is not None:
             wait = self.wait_for_first_syncs
@@ -104,6 +130,13 @@ class StartupMaintenanceController:
                 "startup_maintenance.wait_for_first_syncs",
                 lambda: wait(bots, first_sync_deadline),
                 failure_message="Startup wait for initial syncs failed",
+            )
+        if self.sync_script_checks is not None:
+            sync_checks = self.sync_script_checks
+            await self._run_phase(
+                "startup_maintenance.script_checks",
+                lambda: sync_checks(config),
+                failure_message="Startup script check polling failed to start",
             )
         if self.cleanup_orphaned_bots is not None:
             cleanup = self.cleanup_orphaned_bots

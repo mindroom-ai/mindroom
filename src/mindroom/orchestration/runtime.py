@@ -90,6 +90,7 @@ __all__ = [
     "log_startup_phase_started",
     "matrix_ingestion_grace_seconds",
     "matrix_sync_startup_timeout_seconds",
+    "request_logged_task_cancel",
     "run_shutdown_step",
     "run_with_retry",
     "sync_forever_with_restart",
@@ -211,17 +212,21 @@ async def cancel_task(
         await task
 
 
+def request_logged_task_cancel(task: asyncio.Task | None) -> None:
+    """Cancel a detached logged task without waiting or interrupting its cancellation cleanup twice."""
+    if task is not None and not task.done() and task not in _CANCELLING_LOGGED_TASKS:
+        _CANCELLING_LOGGED_TASKS.add(task)
+        request_task_cancel(task)
+
+
 async def cancel_logged_task(task: asyncio.Task | None) -> None:
     """Cancel a detached logged task without re-raising its completion exception."""
     if task is None:
         return
-    _CANCELLING_LOGGED_TASKS.add(task)
-    try:
-        await cancel_task(task)
-    except Exception:
-        # `_log_detached_task_result` downgrades these cancellation-time failures to
-        # debug logging, so shutdown/reload should not re-raise them here.
-        return
+    request_logged_task_cancel(task)
+    # `_log_detached_task_result` logs failures from cancellation cleanup.
+    with suppress(asyncio.CancelledError, Exception):
+        await task
 
 
 class _MatrixSyncStalledError(RuntimeError):
@@ -649,6 +654,7 @@ def _handle_poisoned_session(
     task = asyncio.current_task()
     if task is not None and task.cancelling():
         return True
+    bot.begin_call_shutdown()
     bot.invalidate_agent_reply_memberships(reason="session_poisoned")
     logger.warning(
         "matrix_sync_transport_restart",

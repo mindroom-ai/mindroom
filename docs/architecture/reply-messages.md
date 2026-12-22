@@ -46,6 +46,10 @@ Every fact about an AI reply has one owner and one writer, so no two stores can 
 
 ### Writes and restarts
 
+- A silent turn's pending and streaming replies are ordinary `m.notice` messages carrying Boolean `io.mindroom.start_collapsed: true`, `io.mindroom.suppress_push: true`, and `io.mindroom.conversation: true`.
+  The conversation marker lets compact clients list a room-level notice, and these progress markers are not added to finished messages, wake events, or live frames.
+  The collapse hint is presentation, not access control.
+
 - Recovery renders from what a reply may already show, counting writes Matrix has not acknowledged, so a restart continues an interrupted reply in place below what it showed and a retried regeneration rewrites the same message; neither starts a second message.
 - No progress edit is written ahead once a Stop is committed, so only an edit already in flight may land before the Stop's note; what live frames already showed is still recorded, for that note to keep.
 - A span's rows, and the Matrix transaction IDs derived from them, are named by every message of the turn it answers, not by its newest message, because a retry can answer a coalesced turn's messages one by one and a one-message turn must never resolve to the rows the coalesced turn wrote (4).
@@ -67,10 +71,11 @@ Every fact about an AI reply has one owner and one writer, so no two stores can 
 - Each bot start holds the conversations of its principal's pending approvals before it replays the journal.
 - Deleting the message a held reply answers cancels the approval, as a Stop would, and removes the reply.
 - A released approval hands its sources back to replay, unless a Stop is recorded: the reply then ends `cancelled` instead of replaying what the user stopped.
-- A silent-schedule answer that reports nothing after its approval, resumed or approved in place, ends the message its pause showed as a completed answer without the no-report token, or with the nothing-to-show note's text when nothing else is left; any other answer a resume withholds fails its approval.
-  The rule sits in final delivery and keys on the reply already showing a message, not on the span kind, so a run approved in place ends the same way, and so does a silent reply that a restart replays.
-  That replay is delivered whole below what its stopped attempt showed, like every quiet turn, rather than streamed as other replays are, because a stream would show the run's text live and its final skips final delivery's rule.
-  Redacting that message was rejected, because a redaction removes from history every run that wrote or read the message, which includes the silent run itself.
+- A scheduled or trigger run that reports nothing after its reply's approval ends the same message without the no-report token, including when approved in place; any other answer a resume withholds fails its approval.
+  Redacting an approval or a reply that already showed a finding could cut history at a run that wrote or read the message.
+  A wake's provisional progress is removed on a no-report finish and is not linked as the run's response.
+  A silent turn streams an ordinary draft without hiding no-report tokens, and its narration remains provisional even through replay.
+  The completed run or approval pause decides which control lines to omit from the retained display, without modifying the model's saved input or output.
 
 ### Lifetime
 

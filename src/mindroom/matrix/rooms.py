@@ -925,9 +925,9 @@ def _has_is_direct_marker(state_events: list[dict[str, Any]]) -> bool:
 async def is_dm_room(client: nio.AsyncClient, room_id: str) -> bool | None:
     """Check if a room is a Direct Message (DM) room.
 
-    Detection uses multiple signals in this order:
-    1. ``m.direct`` account data (via ``/account_data/m.direct``)
-    2. Nio's in-memory room model for 2-member ad-hoc rooms
+    After checking the cache, detection uses these signals in order:
+    1. Nio's in-memory room model for unnamed, topicless 2-member rooms
+    2. ``m.direct`` account data (via ``/account_data/m.direct``)
     3. Room state events with ``is_direct=true``
 
     Args:
@@ -946,13 +946,13 @@ async def is_dm_room(client: nio.AsyncClient, room_id: str) -> bool | None:
         if time.monotonic() - ts < _DM_ROOM_TTL:
             return is_dm
 
-    direct_room_ids = await _get_direct_room_ids(client)
-    if direct_room_ids is not None and room_id in direct_room_ids:
+    # A positive local observation does not need to wait for account data.
+    if _is_two_member_group_room(client, room_id):
         _DM_ROOM_CACHE[cache_key] = (time.monotonic(), True)
         return True
 
-    # Preserve DM-like rooms even when servers don't expose `is_direct` in state.
-    if _is_two_member_group_room(client, room_id):
+    direct_room_ids = await _get_direct_room_ids(client)
+    if direct_room_ids is not None and room_id in direct_room_ids:
         _DM_ROOM_CACHE[cache_key] = (time.monotonic(), True)
         return True
 
@@ -1008,14 +1008,16 @@ async def leave_non_dm_rooms(
     room_ids: list[str],
     *,
     leave_room_action: Callable[[str], Awaitable[bool]] | None = None,
-) -> None:
-    """Leave non-DM rooms, settling each departure before continuing, and skip rooms whose DM status is unknown."""
+) -> set[str]:
+    """Settle non-DM departures in order and return confirmed DMs, not rooms of unknown status."""
+    dms: set[str] = set()
     for room_id in room_ids:
         is_dm = await is_dm_room(client, room_id)
         if is_dm is None:
             logger.warning("dm_room_status_unknown_leave_skipped", room_id=room_id)
             continue
         if is_dm:
+            dms.add(room_id)
             logger.debug("dm_room_preserved", room_id=room_id)
             continue
         operation = asyncio.create_task(
@@ -1029,3 +1031,4 @@ async def leave_non_dm_rooms(
         cancellation = await _await_leave_operation(operation)
         if cancellation is not None:
             raise cancellation
+    return dms

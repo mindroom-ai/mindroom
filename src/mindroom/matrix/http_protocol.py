@@ -20,6 +20,8 @@ from mindroom.matrix.encrypted_file import ENCRYPTED_FILE_KEY_ALGORITHM, ENCRYPT
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
+    from mindroom.constants import RuntimePaths
+
 __all__ = [
     "DEFAULT_TIMEOUT_MS",
     "ERROR_CODES",
@@ -57,12 +59,14 @@ __all__ = [
     "encoded_json_size",
     "filter_request_headers",
     "filter_response_headers",
+    "matrix_http_enabled",
     "now_ms",
     "request_id_from_content",
     "validate_http_path",
 ]
 
 HTTP_PROTOCOL_VERSION = 1
+_MATRIX_HTTP_ENABLED_ENV = "MINDROOM_MATRIX_HTTP_ENABLED"
 HTTP_HELLO_REQUEST_TYPE = "io.mindroom.http.hello.request"
 HTTP_HELLO_RESPONSE_TYPE = "io.mindroom.http.hello.response"
 HTTP_REQUEST_TYPE = "io.mindroom.http.request"
@@ -462,3 +466,8 @@ class HttpMatrixResponse(_BodyEnvelope):
         elif self.error is not None or self.headers is None or (has_body and self.status in NULL_BODY_STATUSES):
             raise HttpProtocolError("invalid_request")
         return self
+
+
+def matrix_http_enabled(runtime_paths: RuntimePaths) -> bool:
+    """Return whether this runtime advertises and answers the client API over Matrix."""
+    return runtime_paths.env_flag(_MATRIX_HTTP_ENABLED_ENV, default=True)

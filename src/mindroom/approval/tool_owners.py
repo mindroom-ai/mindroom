@@ -6,6 +6,7 @@ import asyncio
 import json
 from typing import TYPE_CHECKING, Any
 
+from mindroom.approval.placement import approval_binds_tool
 from mindroom.approval.tool_approval import approval_policy_names, effective_tool_approval_policy
 from mindroom.authorization import (
     accessed_entities,
@@ -165,6 +166,7 @@ def validate_approval_tool_owners(
     owners: Mapping[tuple[str, str], str],
     calls: Sequence[ApprovalCall],
     requirements: Sequence[RunRequirement],
+    runtime_paths: RuntimePaths,
 ) -> None:
     """Refuse an approved call unless the waiting call it names still has its recorded function, arguments, member, and toolkit.
 
@@ -182,10 +184,8 @@ def validate_approval_tool_owners(
             msg = "Saved approval calls no longer match the pending requirements; retry the request"
             raise RuntimeError(msg)
         tool = requirement.tool_execution
-        if (
-            tool.tool_name != call.tool_name
-            or not call.binds_arguments(tool.tool_args)
-            or (requirement.member_agent_id is not None and requirement.member_agent_id != call.invoking_agent)
+        if not approval_binds_tool(call, tool, runtime_paths) or (
+            requirement.member_agent_id is not None and requirement.member_agent_id != call.invoking_agent
         ):
             msg = "Saved approval function, arguments, or member no longer match the pending call; retry the request"
             raise RuntimeError(msg)

@@ -18,7 +18,7 @@ from mindroom.ai import run_delegated_child_response
 from mindroom.ai_policy import team_ai_policy_scope, with_ai_policy_scope
 from mindroom.ai_runtime import reply_ended_for_follow_up
 from mindroom.approval.receipt_readers import add_approval_receipt_reader
-from mindroom.approval.resume import approval_decisions, with_resumed_turn_log_context
+from mindroom.approval.resume import with_resumed_turn_log_context
 from mindroom.approval.tool_owners import require_original_toolkit, required_approval_tool_names
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.config.resolution import entity_timezone
@@ -34,11 +34,7 @@ from mindroom.hooks.enrichment import render_system_enrichment_block
 from mindroom.llm.provider import ModelRequest, RequestOverrides
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
 from mindroom.loop_hooks import HookTurn, leader_loop_hooks
-from mindroom.matrix_content_keys import (
-    is_silent_schedule_no_report_response,
-    is_standalone_no_reply,
-    without_no_report_lines,
-)
+from mindroom.matrix_content_keys import is_silent_schedule_no_report_response, without_no_report_lines
 from mindroom.owner_run_options import resume_owner_run
 from mindroom.response_turn import CompletedApprovalRun, pause_without_approval_error, paused_attempt_from_response
 from mindroom.run_storage import scope_run_storage
@@ -49,18 +45,12 @@ from mindroom.teams.members import (
     materialized_team_label,
     resolve_exact_team_members,
 )
-from mindroom.teams.presentation import (
-    NO_TEAM_RESPONSE,
-    TeamStreamPresentation,
-    format_team_header,
-    publish_team_presentation,
-)
+from mindroom.teams.presentation import NO_TEAM_RESPONSE, TeamStreamPresentation, format_team_header
 from mindroom.teams.runtime import MemberEvent, TeamDecisions
 from mindroom.tool_jobs.consumption import finalize_consumption, set_consumption_storage
 from mindroom.tool_jobs.execution_scope import owned_tool_execution
 from mindroom.tool_jobs.settings import background_tool_jobs_enabled
 from mindroom.tool_system.context_bound_streams import closing_async_stream
-from mindroom.tool_system.events import strip_visible_tool_markers
 from mindroom.tool_system.runtime_context import current_plugins
 from mindroom.turn_model import ModelScope, resolve_team_turn_models
 from mindroom.usage.turn_storage import prior_approval_provider_calls
@@ -97,8 +87,8 @@ async def _stored_paused_team_run(
     *,
     telemetry: TurnTelemetry | None,
     model_name: str,
-) -> tuple[TeamRunRecord, frozenset[str]]:
-    """Return the paused team run with pre-pause member runs hydrated, and the pre-pause finished member run IDs.
+) -> TeamRunRecord:
+    """Return the paused team run with its pre-pause member runs hydrated.
 
     A run of another session of the scope, or of a session with no stored row, is refused, as the agent path refuses it.
     """
@@ -107,12 +97,12 @@ async def _stored_paused_team_run(
     if not isinstance(persisted, TeamRunRecord) or persisted.status is not RunStatus.paused:
         msg = f"Paused team run {run_id!r} is no longer available"
         raise RuntimeError(msg)
-    record, ended_ids = hydrate_team_member_runs(persisted, runs)
+    record = hydrate_team_member_runs(persisted, runs)
     record.prior_provider_calls = await prior_approval_provider_calls(record, scope.storage)
     if telemetry is not None:
         telemetry.model_name = model_name
         telemetry.observe(record)
-    return record, ended_ids
+    return record
 
 
 def _route_decisions(
@@ -250,16 +240,12 @@ def drive_team_delegations(
 def continued_team_pause(
     presentation: TeamStreamPresentation,
     paused: PausedAttempt,
-    *,
-    quiet: bool,
-    allow_standalone_no_report: bool = False,
 ) -> PausedAttempt:
     """Render the pending calls into their slots and freeze the document the pause shows.
 
     Each call waits in the slot ``pending_call_slot`` names, the rule the approval card anchors by too. The approval
     card of a member's own delegation call adds no marker: the member's slot already shows that call pending under
-    its own id, and the resume finishes it there. Every other call waits under its own id. When no-report lines
-    are hidden, the frozen document still keeps them so the resume reads each run as it was.
+    its own id, and the resume finishes it there. Every other call waits under its own id.
     """
     member_ids = presentation.member_ids
     for requirement in paused.requirements:
@@ -269,13 +255,9 @@ def continued_team_pause(
         if member_id is not None:
             member_id = presentation.resolve_member_id(member_id, requirement.member_display_name)
         presentation.start_tool(requirement.tool_execution.call, member_id=member_id)
-    shown = presentation
-    if quiet or allow_standalone_no_report:
-        shown = replace(presentation)
-        _strip_no_report_lines(shown, quiet=quiet)
     return replace(
         paused,
-        response_text=shown.render_body(finished=False),
+        response_text=presentation.render_body(finished=False),
         tool_trace=tuple(presentation.tool_trace),
         response_presentation_state=presentation.to_state(),
     )
@@ -290,33 +272,32 @@ def settle_team_no_report(
 ) -> str | None:
     """Return the bare leader answer for delivery to withhold only when the entire team reports nothing.
 
-    Inspect raw handovers, before team labels and tool markers. A visible wake needs an explicit standalone
-    marker from its leader and successful members. An empty member handover is fine only when its run completed.
+    A visible wake needs an explicit leader marker, successful members, and no projected prose. Raw handovers
+    may include multiple hidden markers from separate approvals, but the document preserves actual mixed answers.
     """
     answer = (record.handover_content or "").strip()
-    matches = is_silent_schedule_no_report_response if quiet else is_standalone_no_reply
-    leader_no_report = (quiet or record.status is RunStatus.completed) and matches(answer)
-    if leader_no_report and all(
-        (quiet or run.status is RunStatus.completed)
-        and (not (text := (run.handover_content or "").strip()) or matches(text))
-        for run in member_runs
+    if quiet:
+        if (
+            record.status is RunStatus.completed
+            and is_silent_schedule_no_report_response(answer)
+            and all(
+                run.status is RunStatus.completed and is_silent_schedule_no_report_response(run.handover_content or "")
+                for run in member_runs
+            )
+        ):
+            return answer
+    elif (
+        record.status is RunStatus.completed
+        and answer
+        and not without_no_report_lines(answer).strip()
+        and not presentation.text_without_tool_markers(finished=False)
+        and all(
+            run.status is RunStatus.completed and not without_no_report_lines(run.handover_content or "").strip()
+            for run in member_runs
+        )
     ):
-        return answer
-    _strip_no_report_lines(presentation, quiet=quiet)
+        return answer.splitlines()[-1]
     return None
-
-
-def _strip_no_report_lines(presentation: TeamStreamPresentation, *, quiet: bool) -> None:
-    """Replace slot texts, preserving substantive visible slots verbatim."""
-
-    def filter_slot(text: str) -> str:
-        if quiet:
-            return without_no_report_lines(text)
-        answer = strip_visible_tool_markers(text) if presentation.show_tool_calls else text
-        return without_no_report_lines(text) if is_standalone_no_reply(answer) else text
-
-    presentation.consensus = filter_slot(presentation.consensus)
-    presentation.per_member = {member_id: filter_slot(text) for member_id, text in presentation.per_member.items()}
 
 
 async def _build_paused_members(team: TeamSpec, paused: TeamRunRecord) -> None:
@@ -325,24 +306,24 @@ async def _build_paused_members(team: TeamSpec, paused: TeamRunRecord) -> None:
     The resume checks each member's decisions against the member's tools before anything runs; every other member
     builds on its first delegation, as in a turn.
     """
-    paused_members = {member.agent_id for member in paused.member_responses}
-    for member in team.members:
-        if member.id in paused_members:
-            await member.ensure_built()
+    for record in paused.member_responses:
+        member = next((item for item in team.members if item.id == record.agent_id), None)
+        if member is not None:
+            build = await member.ensure_built()
+            record.check_thread_worker_key(build.spec.thread_worker_key)
 
 
 def hydrate_team_member_runs(
     persisted: TeamRunRecord,
     session_runs: Sequence[AnyRunRecord],
-) -> tuple[TeamRunRecord, frozenset[str]]:
-    """Restore member runs onto a reloaded team record; also return the IDs of members that did not pause.
+) -> TeamRunRecord:
+    """Restore member runs onto a reloaded team record.
 
     ``ended_member_runs`` is never stored on the team row itself, so a reloaded paused run starts without pre-pause
     member rows. Hydrating it once from the session's stored child rows gives both live progress and final
     ``TeamAttempt.metadata_content`` one deduplicated member set matching an in-memory ``continue_team``; paused
     members being resumed keep their run ID so ``_MemberRuns._persist`` replaces them in place when they finish.
     """
-    paused_member_ids = {member.run_id for member in persisted.member_responses}
     by_id: dict[str, RunRecord] = {
         row.run_id: row for row in session_runs if isinstance(row, RunRecord) and row.parent_run_id == persisted.run_id
     }
@@ -350,8 +331,7 @@ def hydrate_team_member_runs(
         by_id[member.run_id] = member
     for member in persisted.member_responses:
         by_id[member.run_id] = member
-    pre_pause_finished_ids = frozenset(run_id for run_id in by_id if run_id not in paused_member_ids)
-    return replace(persisted, ended_member_runs=list(by_id.values())), pre_pause_finished_ids
+    return replace(persisted, ended_member_runs=list(by_id.values()))
 
 
 @with_ai_policy_scope(
@@ -426,20 +406,19 @@ async def continue_paused_team_run(  # noqa: PLR0915 - rebuild, resume, and sett
     )
     try:
         set_consumption_storage(scope.storage_factory)
-        persisted, pre_pause_finished_ids = await _stored_paused_team_run(
+        persisted = await _stored_paused_team_run(
             scope,
             run_id,
             telemetry=telemetry,
             model_name=model_name,
         )
-        decided = approval_decisions(approval_calls)
         tools = current_plugins(config, runtime_paths).tools
         async with asyncio.TaskGroup() as recovery:
             required_tool_tasks = {
                 name: recovery.create_task(
                     required_approval_tool_names(
                         name,
-                        tuple(call for call in decided.approved if call.invoking_agent == name),
+                        tuple(call for call in approval_calls if call.approved and call.invoking_agent == name),
                         config=config,
                         runtime_paths=runtime_paths,
                         tools=tools,
@@ -522,7 +501,10 @@ async def continue_paused_team_run(  # noqa: PLR0915 - rebuild, resume, and sett
             configured_team_name=team_name,
             runtime_model_name=model_name,
             prepared_history=None,
+            hold_no_reply=allow_standalone_no_report and not quiet,
+            silent=quiet,
         )
+        attempt.restore_paused_text(persisted)
         # The resumed turn goes on from what its subagents had cost before the pause, and its reply reports it.
         subagent_cost = SubagentCost.from_metadata(persisted.metadata)
         budget = ModelCallBudget(built.spec.leader.max_model_calls_per_turn)
@@ -568,7 +550,7 @@ async def continue_paused_team_run(  # noqa: PLR0915 - rebuild, resume, and sett
             plan=plan,
             user_id=user_id,
         )
-        resumed, driver_calls = resume_from_approval(persisted, approval_calls, resume)
+        resumed, driver_calls = resume_from_approval(persisted, approval_calls, resume, runtime_paths)
         events = drive_team_delegations(
             resumed,
             resume,
@@ -580,25 +562,22 @@ async def continue_paused_team_run(  # noqa: PLR0915 - rebuild, resume, and sett
             approval_calls=driver_calls,
         )
         events = with_resumed_turn_log_context(events, entity_name=entity_name)
+        baseline = (persisted, *persisted.member_responses)
         with helper_usage_context(scope), receiving_subagent_cost(subagent_cost):
-            await publish_team_presentation(progress, presentation)
+            if progress is not None:
+                await progress(attempt.chunk(finished=False))
             async with closing_async_stream(events):
                 async for event in events:
-                    if attempt.apply(event):
-                        await publish_team_presentation(progress, presentation)
+                    if attempt.apply(event, baseline=baseline) and progress is not None:
+                        await progress(attempt.chunk(finished=False))
         continued = attempt.terminal_record()
-        attempt.reconcile_handovers(continued, skip_run_ids=pre_pause_finished_ids)
         paused = paused_attempt_from_response(continued, toolkit_owners=built.spec.tool_owners())
         if paused is not None:
-            return continued_team_pause(
-                presentation,
-                paused,
-                quiet=quiet,
-                allow_standalone_no_report=allow_standalone_no_report,
-            )
+            return continued_team_pause(attempt.pause_document(continued, baseline=baseline), paused)
         if continued.status is not RunStatus.completed:
             # Paused on a call no approval asks about and no delegation answers, as the agent resume fails on it.
             raise pause_without_approval_error(continued, entity_label="team")
+        presentation = presentation.document(progress=False)
         if show_tool_calls:
             tool_trace_collector.extend(presentation.tool_trace)
         # Each member run of this team run is a stored row of it, the resume's updated in place; read only when needed.

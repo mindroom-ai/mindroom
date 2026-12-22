@@ -8,6 +8,7 @@ import contextvars
 import json
 import re
 from datetime import UTC, date, datetime, timedelta
+from functools import partial
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
@@ -20,6 +21,11 @@ from mindroom import redaction
 from mindroom.agents import _apply_tool_approval_capability, _generated_function_visible
 from mindroom.approval import manager as approval_manager
 from mindroom.approval import transport as approval_transport
+from mindroom.approval.card_actions import (
+    MatrixApprovalAction,
+    handle_matrix_approval_action,
+    shutdown_approval_runtime,
+)
 from mindroom.approval.events import card_approvable
 from mindroom.approval.manager import (
     ApprovalActionResult,
@@ -31,17 +37,16 @@ from mindroom.approval.manager import (
     get_approval_store,
     initialize_approval_store,
 )
+from mindroom.approval.policy import rules_may_ask
 from mindroom.approval.recovery import ApprovalRecovery
+from mindroom.approval.response import plan_approval_calls
 from mindroom.approval.tool_approval import (
-    MatrixApprovalAction,
     ToolApprovalScriptError,
-    _rules_may_ask,
     evaluate_tool_approval,
-    handle_matrix_approval_action,
     human_gate,
     resolve_tool_approval_approver,
-    shutdown_approval_runtime,
     tool_may_require_approval,
+    toolkit_approval_alias,
 )
 from mindroom.cli.config import _full_template
 from mindroom.cli.setup_matrix import unconfigured_self_hosted_matrix_selection
@@ -66,6 +71,7 @@ from mindroom.event_journal.models import (
     UnreadableMatrixDelivery,
 )
 from mindroom.event_journal.store import EventJournalStore
+from mindroom.llm.runs import ToolExecution
 from mindroom.matrix.large_messages import (
     _MATRIX_EVENT_HARD_LIMIT,
     _calculate_delivery_event_size,
@@ -76,6 +82,7 @@ from mindroom.reply_lifecycle import ApprovalFailureKind
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.requester_identity import mindroom_user_id
 from mindroom.response_sources import ResponseSources
+from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tools import approved_egress as _approved_egress  # noqa: F401 - registers the approval exemption
 from mindroom.tools import config_manager as _config_manager  # noqa: F401 - registers the approval exemptions
 from tests.approval_card_helpers import card_is_terminal, card_view
@@ -2093,40 +2100,109 @@ async def test_starter_config_asks_before_config_manager_changes_configuration(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tool_name", "toolkit_name"),
+    [
+        ("run_shell_command", None),
+        ("run_worker_command", "shell"),
+        ("run_worker_command", "openclaw_compat"),
+        ("run_worker_command", "plugin_worker"),
+    ],
+)
 async def test_shell_command_allowlist_only_approves_default_cwd_or_an_explicitly_matched_workdir(
     tmp_path: Path,
+    tool_name: str,
+    toolkit_name: str | None,
 ) -> None:
     """Changing the cwd falls through the command-only allowlist, but a rule can allow a named directory."""
     command = {"args": "cat report.txt"}
     config = Config(
         tool_approval=ToolApprovalConfig(
+            default="auto_approve",
             rules=[
-                ApprovalRuleConfig(match="run_shell_command", arguments=command, action="auto_approve"),
+                ApprovalRuleConfig(match=tool_name, arguments=command, action="auto_approve"),
                 ApprovalRuleConfig(
-                    match="run_shell_command",
+                    match=tool_name,
                     arguments={**command, "workdir": "reports"},
                     action="auto_approve",
                 ),
-                ApprovalRuleConfig(match="run_shell_command", action="require_approval", timeout_days=2),
+                ApprovalRuleConfig(match=tool_name, action="require_approval", timeout_days=2),
             ],
         ),
     )
     paths = test_runtime_paths(tmp_path)
-    for arguments in (command, {**command, "workdir": None}, {**command, "workdir": "reports"}):
-        assert await evaluate_tool_approval(config, paths, "run_shell_command", arguments, "mind", None) == (
-            False,
-            7 * 86400,
-        )
-    # Even spelling the default cwd explicitly requires a matching rule.
-    for workdir in ("/etc", "."):
+    worker_command = tool_name == "run_worker_command"
+    if worker_command:
+        command = {**command, "worker": "build"}
+    alias = toolkit_approval_alias(config, builtin_tool_registry(), toolkit_name, tool_name)
+    is_plugin = toolkit_name == "plugin_worker"
+    assert (alias is not None) is (worker_command and not is_plugin)
+    if alias is not None:
+        assert alias.judged_as == "run_shell_command"
+    explicit_workdir = {**command, "workdir": "reports"}
+    for arguments in (command, {**command, "workdir": None}, explicit_workdir):
+        assert await evaluate_tool_approval(
+            config,
+            paths,
+            tool_name,
+            arguments,
+            "mind",
+            alias,
+            toolkit_name=toolkit_name,
+        ) == (False, 7 * 86400)
+    # For built-in commands, even spelling the default cwd explicitly requires a matching rule.
+    for workdir in ("other", "."):
         arguments = {**command, "workdir": workdir}
-        assert await evaluate_tool_approval(config, paths, "run_shell_command", arguments, "mind", None) == (
-            True,
-            2 * 86400,
+        assert await evaluate_tool_approval(
+            config,
+            paths,
+            tool_name,
+            arguments,
+            "mind",
+            alias,
+            toolkit_name=toolkit_name,
+        ) == (not is_plugin, (7 if is_plugin else 2) * 86400)
+        # Static policy does not know the toolkit owner and must keep the fallback reachable.
+        assert tool_may_require_approval(config, tool_name, fixed_arguments=arguments)
+    assert tool_may_require_approval(config, tool_name, fixed_arguments=command)
+    assert not tool_may_require_approval(config, tool_name, fixed_arguments={**command, "workdir": None})
+    assert not tool_may_require_approval(config, tool_name, fixed_arguments=explicit_workdir)
+
+    if toolkit_name is not None:
+        tool = ToolExecution(tool_call_id="call", tool_name=tool_name, tool_args={**command, "workdir": "other"})
+        plan = await plan_approval_calls(
+            ((tool, "mind"),),
+            config=config,
+            runtime_paths=paths,
+            requester_id="@requester:localhost",
+            toolkit_owners={("mind", tool_name): toolkit_name},
+            room_id=None,
+            thread_id=None,
         )
-        assert tool_may_require_approval(config, "run_shell_command", fixed_arguments=arguments)
-    assert tool_may_require_approval(config, "run_shell_command", fixed_arguments=command)
-    assert not tool_may_require_approval(config, "run_shell_command", fixed_arguments={**command, "workdir": None})
+        [call] = plan.calls
+        assert call.human_approval_required is not is_plugin
+
+    if alias is not None:
+        # The worker-specific rule allows reports, but the real ordinary-shell alias still judges the cwd.
+        config.tool_approval.rules.extend(
+            [
+                ApprovalRuleConfig(
+                    match="run_shell_command",
+                    arguments={"args": command["args"]},
+                    action="auto_approve",
+                ),
+                ApprovalRuleConfig(match="run_shell_command", action="require_approval", timeout_days=3),
+            ],
+        )
+        assert await evaluate_tool_approval(
+            config,
+            paths,
+            tool_name,
+            explicit_workdir,
+            "mind",
+            alias,
+            toolkit_name=toolkit_name,
+        ) == (True, 3 * 86400)
 
 
 @pytest.mark.asyncio
@@ -2263,6 +2339,26 @@ def test_get_approval_store_returns_initialized_store(tmp_path: Path) -> None:
     store = initialize_approval_store_for_test(runtime_paths)
 
     assert get_approval_store() is store
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [RuntimeError, asyncio.CancelledError])
+async def test_interrupted_shutdown_discards_approval_script_state(tmp_path: Path, error: type[BaseException]) -> None:
+    paths = test_runtime_paths(tmp_path)
+    manager = initialize_approval_store_for_test(paths)
+    (tmp_path / "review.py").write_text(
+        "from itertools import count\ncalls = count()\ndef check(*args):\n    return next(calls) == 0\n",
+    )
+    config = Config(tool_approval={"rules": [{"match": "write", "script": "review.py"}]})
+
+    async def asks() -> bool:
+        return (await evaluate_tool_approval(config, paths, "write", {}, "code", None))[0]
+
+    assert await asks()
+    assert not await asks()
+    with patch.object(manager, "shutdown", side_effect=error), pytest.raises(error):
+        await shutdown_approval_runtime()
+    assert await asks()
 
 
 @pytest.mark.asyncio
@@ -2622,11 +2718,12 @@ async def test_static_approval_checks_scope_agents_arguments_timeouts_and_approv
         paths,
     )
 
-    assert _rules_may_ask(config, "matrix_message", agent_name="guarded") == (True, 2 * 86400)
-    assert _rules_may_ask(config, "matrix_message", agent_name="free") == (False, 7 * 86400)
-    assert _rules_may_ask(config, "matrix_message") == (True, 2 * 86400)
+    may_ask = partial(rules_may_ask, config.tool_approval, approved_egress_enabled=config.approved_egress_enabled)
+    assert may_ask("matrix_message", agent_name="guarded") == (True, 2 * 86400)
+    assert may_ask("matrix_message", agent_name="free") == (False, 7 * 86400)
+    assert may_ask("matrix_message") == (True, 2 * 86400)
     # Approved egress cannot be bypassed by a conditional auto_approve and takes min(default, rule timeout).
-    assert _rules_may_ask(config, "request_network_access", agent_name="free") == (True, 3 * 86400)
+    assert may_ask("request_network_access", agent_name="free") == (True, 3 * 86400)
     assert await evaluate_tool_approval(
         config,
         paths,

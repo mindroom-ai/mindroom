@@ -34,7 +34,7 @@ from mindroom.tool_system.output_files import (
     output_delivery_succeeded,
 )
 from mindroom.tool_system.runtime_context import current_execution_identity
-from mindroom.tool_system.tool_function import ToolValue
+from mindroom.tool_system.tool_function import ToolReceiptText, ToolValue
 from mindroom.tool_system.toolkits import configure_toolkit_functions
 
 if TYPE_CHECKING:
@@ -189,7 +189,7 @@ async def _wait(
         )
     if waited.claim is not None:
         return await _claimed_result(runtime, waited.job, waited.claim)
-    return waited.handle()
+    return ToolReceiptText(waited.handle())
 
 
 async def _cancel(
@@ -202,7 +202,7 @@ async def _cancel(
     reserved: tuple[BackgroundJob, ...] = ()
     delivered = False
 
-    def reserve_cancel(job: BackgroundJob) -> None:
+    async def reserve_cancel(job: BackgroundJob) -> None:
         nonlocal reserved
         assert session is not None
         reserved = session.reserve_notices((job,))
@@ -217,10 +217,11 @@ async def _cancel(
                 before_cancel=None if session is None else reserve_cancel,
             ),
         )
+        receipt = ToolReceiptText(result)
         if reserved:
-            finalized, delivered = _finalized_output(result)
+            finalized, delivered = _finalized_output(receipt)
             return finalized
-        return result
+        return receipt
     finally:
         if session is not None:
             session.finish_notices(reserved, delivered=delivered)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import weakref
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, cast
 
@@ -42,6 +43,7 @@ from tests.agent_tool_helpers import call_entrypoint, offered_function, source_t
 from tests.desktop_roster_helpers import disconnect_test_computer, seed_desktop_document
 from tests.identity_helpers import persist_entity_accounts
 from tests.runtime_fixture_helpers import test_runtime_paths
+from tests.support.common import gc_paused
 from tests.support.plugins import register_test_tool
 from tests.test_generated_agents import _created, _load, _personal, _with_template
 from tests.turn_model_helpers import turn_model
@@ -51,8 +53,15 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.agent_loop.build import AgentBuild
+    from mindroom.agent_modes import AgentMode
     from mindroom.config.models import ToolDeferMode
     from mindroom.tool_system.tool_function import AdaptedToolkit
+
+
+_CANVAS_EXAMPLE_BULLET = (
+    "- When explaining something users could better understand by experimenting, "
+    "embed interactive examples directly alongside the explanation using `show_canvas`."
+)
 
 
 def _runtime_paths(tmp_path: Path, **env: str) -> RuntimePaths:
@@ -1038,6 +1047,40 @@ def test_code_mode_only_catalog_normalizes_metadata_descriptions(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("agent_mode", ["standard", "minimal"])
+async def test_deferred_discovery_releases_its_turn_graph(tmp_path: Path, agent_mode: AgentMode) -> None:
+    """Portable search and lazy CLI materialization work after assembly without retaining its graph."""
+    raw = _base_config_data()
+    raw["agents"]["code"]["tools"] = [{"calculator": {"defer": True}}]  # type: ignore[index]
+    config = _validated_config(tmp_path, raw)
+    paths = _runtime_paths(tmp_path)
+
+    with gc_paused():
+        build = create_agent(
+            "code",
+            config,
+            paths,
+            execution_identity=None,
+            knowledge=None,
+            model=turn_model(config, paths, "code"),
+            plugins=config_plugins(config, paths),
+            agent_mode=agent_mode,
+        )
+        if agent_mode == "standard":
+            # Observe the turn's adapted callable, not the toolkit's own cycle of bound methods.
+            released = weakref.ref(offered_function(build, "tool_search").entrypoint)
+            assert [match["name"] for match in (await _search(build, "calculate"))["matches"]] == ["calculate"]
+        else:
+            [deferred] = build.surface.deferred
+            released = weakref.ref(deferred.materialize)
+            assert "calculate" not in build.spec.functions
+            assert [fn.name for fn in (await deferred.materialize()).functions] == ["calculate"]
+            del deferred
+        del build
+        assert released() is None
+
+
+@pytest.mark.asyncio
 async def test_tool_search_lists_only_the_deferred_mcp_functions_the_run_offers(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1113,13 +1156,17 @@ def test_native_tool_search_keeps_deferred_toolkit_instructions_in_the_prompt(
     raw = _base_config_data()
     raw["models"]["native"] = {"provider": provider, "id": model_id}  # type: ignore[index]
     raw["agents"]["code"]["model"] = "native"  # type: ignore[index]
-    raw["agents"]["code"]["tools"] = [{"update_awareness": {"defer": True}}]  # type: ignore[index]
+    raw["agents"]["code"]["tools"] = [  # type: ignore[index]
+        {"update_awareness": {"defer": True}},
+        {"chat_ui": {"defer": True, "enable_show_canvas": True, "include_tools": ["show_canvas"]}},
+    ]
     config = _validated_config(tmp_path, raw)
 
     agent = _code_agent(config, tmp_path)
 
-    assert _native_deferred_names(agent) == frozenset({"get_mindroom_update_status", "read_tool_output"})
-    assert _build_prompt(agent).count(instruction_marker) == 1
+    assert _native_deferred_names(agent) == {"get_mindroom_update_status", "read_tool_output", "show_canvas"}
+    prompt = _build_prompt(agent)
+    assert prompt.count(instruction_marker) == prompt.count(_CANVAS_EXAMPLE_BULLET) == 1
     (function,) = _toolkit(agent, "update_awareness").functions
     assert instruction_marker not in (function.description or "")
 
@@ -1277,8 +1324,11 @@ def test_chat_ui_instructions_map_only_the_enabled_functions(
     assert "chat_ui only affects MindRoom Chat" in prompt
     for name in builtin_tool_registry().entries["chat_ui"].function_names:
         assert f"\n- {name}(" not in prompt
+    assert prompt.count(_CANVAS_EXAMPLE_BULLET) == ("show_canvas" not in excluded)
     # With show_canvas beside open_panel, the agent learns that a real website needs the Computer panel, not a canvas.
     assert ("a canvas cannot." in prompt) is ("show_canvas" not in excluded)
+    if "show_canvas" not in excluded:
+        assert f"{_CANVAS_EXAMPLE_BULLET}\n- To show a real website," in prompt
 
 
 @pytest.mark.parametrize(
@@ -1347,6 +1397,8 @@ def test_chat_ui_names_remote_assets_only_for_an_agent_with_canvases(
     )
     assert (hint in prompt) is named
     assert ("from any https: address" in prompt) is named
+    if "exclude_tools" in options:
+        assert _CANVAS_EXAMPLE_BULLET not in prompt
 
 
 @pytest.mark.asyncio
@@ -1375,6 +1427,9 @@ async def test_tool_search_avoids_chat_ui_browser_false_positives_and_finds_scre
     for noisy_word in ("jobs", "messages", "copy", "account"):
         names = [m["name"] for m in cast("list[dict[str, str]]", (await _search(agent, noisy_word))["matches"])]
         assert "show_canvas" not in names
+
+    assert _CANVAS_EXAMPLE_BULLET not in _build_prompt(agent)
+    assert (await _search(agent, "show_canvas"))["instructions"]["chat_ui"].count(_CANVAS_EXAMPLE_BULLET) == 1
 
 
 def test_excluding_a_disabled_chat_ui_function_keeps_the_toolkit(tmp_path: Path) -> None:
@@ -1418,7 +1473,9 @@ def test_chat_ui_instructions_never_point_at_a_missing_function(
         assert f"{name}(" not in instructions
         assert f"{name}(" not in description
     assert "a canvas cannot." not in instructions
-    assert "chat_ui only affects MindRoom Chat" in _build_prompt(agent)
+    prompt = _build_prompt(agent)
+    assert "chat_ui only affects MindRoom Chat" in prompt
+    assert prompt.count(_CANVAS_EXAMPLE_BULLET) == (available == "show_canvas")
 
 
 @pytest.mark.parametrize("narrowed_by", ["function_filter", "persona", "approval"])
@@ -1461,6 +1518,7 @@ def test_chat_ui_instructions_name_only_the_functions_a_narrowed_agent_is_offere
         assert "chat_ui only affects MindRoom Chat" in text
         assert "a canvas cannot." not in text
         assert "https://cdn.jsdelivr.net/npm/" not in text
+        assert _CANVAS_EXAMPLE_BULLET not in text
 
 
 @pytest.mark.parametrize(("provider", "model_id"), [("codex", "gpt-6-astra"), ("openai", "gpt-6-astra")])

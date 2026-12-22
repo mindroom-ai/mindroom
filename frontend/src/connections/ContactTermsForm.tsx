@@ -1,6 +1,6 @@
 import { Checkbox } from "@/components/ui/checkbox";
 import { Textarea } from "@/components/ui/textarea";
-import { openInPage } from "./navigation";
+import { ConnectionsLink } from "./ConnectionsLink";
 import type { ContactAgent, ContactToolChoice } from "./types";
 
 /** The rules and tools an owner is choosing for their side of one contact. */
@@ -26,12 +26,14 @@ export function ToolReach({
   choice,
   connected,
   connectLink = true,
+  agentName,
 }: {
   choice: ContactToolChoice;
   /** Whether the agent's account for the tool is connected, `undefined` when unknown. */
   connected: boolean | undefined;
   /** Link to the Agents page; off in a dialog, where leaving the page would lose the owner's choices. */
   connectLink?: boolean;
+  agentName?: string;
 }) {
   const notes = [
     REACH_NOTES[choice.reach],
@@ -49,13 +51,13 @@ export function ToolReach({
         <span className="block text-xs text-amber-700 dark:text-amber-400">
           Not connected, so contact turns cannot use it.{" "}
           {connectLink ? (
-            <a
-              href="/connections"
-              onClick={openInPage}
+            <ConnectionsLink
+              view="agents"
+              agentName={agentName}
               className="font-medium underline underline-offset-4"
             >
               Connect it
-            </a>
+            </ConnectionsLink>
           ) : (
             "Connect it on the Agents page."
           )}

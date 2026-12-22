@@ -114,7 +114,7 @@ def _send(handler: BaseHTTPRequestHandler, status: int, body: bytes, *, headers:
 def _send_receipt(handler: BaseHTTPRequestHandler, body: bytes, state: str, **details: object) -> None:
     request = json.loads(body)
     digest = digest_arguments(request["arguments"], structured_shell=request.get("structured_shell", False))
-    receipt = {**request, "arguments_digest": digest, "state": state, **details}
+    receipt = {"toolkit_name": "", **request, "arguments_digest": digest, "state": state, **details}
     _send(handler, 202 if state == "pending" else 200, json.dumps(receipt).encode())
 
 
@@ -150,6 +150,55 @@ def test_plain_script_tool_translates_gateway_failures(
     assert [(method, path) for method, path, *_ in seen] == [("POST", "/api/script-gateway/calls")]
 
 
+@pytest.mark.parametrize(
+    ("stage", "mismatch"),
+    [
+        pytest.param(None, {}, id="accepted"),
+        pytest.param("POST", {"toolkit_name": "notebook"}, id="owner-on-post"),
+        pytest.param("GET", {"toolkit_name": "notebook"}, id="owner-on-get"),
+        pytest.param("GET", {"toolkit_name": None}, id="null-owner"),
+        pytest.param("GET", {"function_name": "other"}, id="wrong-function"),
+        pytest.param("GET", {"arguments_digest": "other"}, id="wrong-digest"),
+        pytest.param("GET", {"run_id": "other"}, id="wrong-run"),
+        pytest.param("GET", {"call_id": "other"}, id="wrong-call"),
+    ],
+)
+def test_background_exact_function_validates_the_original_request_on_post_and_get(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    stage: str | None,
+    mismatch: dict[str, object],
+) -> None:
+    """Only the literal omitted-toolkit identity can match a bare request or any of its polls."""
+
+    def respond(handler: BaseHTTPRequestHandler) -> None:
+        if stage is None and len(seen) == 1:
+            _send(handler, 503, b"{}")
+            return
+        details: dict[str, object] = {"result": 8}
+        if stage == handler.command:
+            details.update(mismatch)
+        state = "pending" if handler.command == "POST" else "completed"
+        _send_receipt(handler, seen[0][-1], state, **details)
+
+    with _serve(respond) as (url, seen):
+        _configure(monkeypatch, tmp_path, gateway_url=url)
+        monkeypatch.setenv(ENTRY_ENV, "script")
+        if stage is None:
+            assert tool("tally", function="score", toolkit="memo") == 8
+        else:
+            with pytest.raises(ToolError, match=r"different tool request|invalid receipt"):
+                tool("tally", function="score", toolkit="memo")
+    if stage is None:
+        assert [method for method, *_ in seen] == ["POST", "POST", "GET"]
+        assert seen[0][-1] == seen[1][-1]
+    else:
+        assert [method for method, *_ in seen] == (["POST"] if stage == "POST" else ["POST", "GET"])
+    request = json.loads(seen[0][-1])
+    assert "toolkit_name" not in request
+    assert (request["function_name"], request["arguments"]) == ("tally", {"function": "score", "toolkit": "memo"})
+
+
 def test_background_tool_ignores_cached_keyword_but_accepts_it_in_payload_mapping(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -166,11 +215,14 @@ def test_background_tool_ignores_cached_keyword_but_accepts_it_in_payload_mappin
         workflow_sdk.tool("files", "read", path="a", cached=False)
         workflow_sdk.tool("files", "read", {"cached": "payload"}, path="b", cached=False)
         assert workflow_sdk.shell("true", cached=False).ok
+        assert tool("run_shell_command", args="true") == {"exit_code": 0, "output": "ok"}
     assert [json.loads(body)["arguments"] for _, _, _, _, body in seen] == [
         {"path": "a"},
         {"cached": "payload", "path": "b"},
         {"args": "true", "kill_after": 3600, "tail": 2000},
+        {"args": "true"},
     ]
+    assert json.loads(seen[-1][-1])["structured_shell"] is True
 
 
 @pytest.mark.parametrize("accepted", [False, True])

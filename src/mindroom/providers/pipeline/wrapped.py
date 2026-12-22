@@ -68,7 +68,7 @@ class RequestProjection:
     """
 
     rewrite: Callable[[ModelProvider, ModelRequest], ModelRequest]
-    inputs: Callable[[ModelProvider], object] | None = None
+    inputs: Callable[[ModelProvider, ModelRequest], object] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,7 +129,7 @@ class WrappedProvider:
             return None
         pieces: list[object] = [inner_key]
         if self.projection is not None and self.projection.inputs is not None:
-            pieces.append(self.projection.inputs(self.inner))
+            pieces.append(self.projection.inputs(self.inner, request))
         if len(projected.messages) != len(request.messages):
             own = {id(message) for message in request.messages}
             added = [[at, message.content] for at, message in enumerate(projected.messages) if id(message) not in own]
@@ -177,6 +177,7 @@ async def attempts(
     """
     carried: MessageMetrics | None = None
     sent = request
+    rewritten = False
     while True:
         committed = False
         finished = False
@@ -188,7 +189,7 @@ async def attempts(
                     usage.observe(event)
                     committed = committed or commits_attempt(event)
                     finished = finished or isinstance(event, TurnCompleted)
-                    if isinstance(event, TurnCompleted) and request is not sent:
+                    if isinstance(event, TurnCompleted) and rewritten:
                         # The attempt was another request than the caller's, so its usage sizes none of the caller's.
                         event.message.meta = replace(event.message.meta, attempt_rewritten=True)
                     yield with_carried_usage(event, carried)
@@ -209,9 +210,10 @@ async def attempts(
         if reissue.delay_seconds:
             await asyncio.sleep(reissue.delay_seconds)
         carried = add_usage(carried, usage.settled)
-        request = (
-            replace(reissue.request, strip_encrypted_replay=True, retry_budget=budget) if stripped else reissue.request
-        )
+        rewritten = stripped or reissue.request is not sent
+        request = replace(reissue.request, force_fresh_allowance=True)
+        if stripped:
+            request = replace(request, strip_encrypted_replay=True, retry_budget=budget)
 
 
 def with_carried_usage(event: StreamEvent, carried: MessageMetrics | None) -> StreamEvent:

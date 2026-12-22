@@ -32,6 +32,7 @@ if TYPE_CHECKING:
     from mindroom.desktop.browser_extension_hub import BrowserExtensionHub
     from mindroom.desktop.local_browser_runtime import CDPTargetClassifications
     from mindroom.desktop.native_config import NativeDesktopConfig
+    from mindroom.desktop.overlay import DesktopOverlay
     from mindroom.desktop.session import DesktopMatrixSession, DesktopOwnedSession
     from mindroom.desktop.shell import DesktopApprovalInterlock
     from mindroom.matrix.device_identity import PinnedMatrixDevice
@@ -146,6 +147,8 @@ async def start_desktop_bridge_session(
     extension_hub: BrowserExtensionHub | None = None,
     cdp_instances: dict[str, CDPTargetClassifications] | None = None,
     approval_interlock: DesktopApprovalInterlock | None = None,
+    on_foreground_yield_changed: Callable[[bool], None] | None = None,
+    overlay_factory: Callable[[LocalDesktopProvider], DesktopOverlay] | None = None,
     deps: DesktopBridgeSessionDeps | None = None,
 ) -> DesktopBridgeSession:
     """Open Matrix, build exactly the saved capabilities, admit commands, verify the controller, then start the workers.
@@ -176,6 +179,8 @@ async def start_desktop_bridge_session(
             extension_hub=extension_hub,
             cdp_instances=cdp_instances,
             approval_interlock=approval_interlock,
+            on_foreground_yield_changed=on_foreground_yield_changed,
+            overlay_factory=overlay_factory,
         )
         if shell_auto_approve_seconds is not None:
             for entry in config.controllers:
@@ -230,6 +235,8 @@ async def _build_bridge(
     extension_hub: BrowserExtensionHub | None = None,
     cdp_instances: dict[str, CDPTargetClassifications] | None = None,
     approval_interlock: DesktopApprovalInterlock | None = None,
+    on_foreground_yield_changed: Callable[[bool], None] | None = None,
+    overlay_factory: Callable[[LocalDesktopProvider], DesktopOverlay] | None = None,
 ) -> tuple[DesktopBridge, NativeBrowserProvider | None]:
     """Build the saved capabilities and their bridge, registering each provider's release on `resources`.
 
@@ -318,11 +325,14 @@ async def _build_bridge(
         filesystem=filesystem,
         shell=shell,
         approval_interlock=approval_interlock,
+        on_foreground_yield_changed=on_foreground_yield_changed,
         preserved_controller_keys=preserved_controller_keys,
         journal_path=journal_path,
         legacy_journal_path=None if defer_legacy_import else journal_path.with_name("command_journal.json"),
     )
     resources.callback(bridge.close)
+    if overlay_factory is not None and provider is not None:
+        bridge.overlay = overlay_factory(provider)
     return bridge, browser
 
 

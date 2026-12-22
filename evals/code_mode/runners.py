@@ -59,7 +59,7 @@ SHARED_PROMPT = (
 # Pi 1.7.0's published OpenRouter catalog, base rates in USD/M tokens. Unknown models have no estimate.
 _DEFAULT_PRICE = {"input": 2.0, "output": 10.0, "cache_read": 0.1, "cache_write": 2.5}
 PRICES = {
-    "anthropic/claude-sonnet-5.5": _DEFAULT_PRICE,
+    "anthropic/claude-sonnet-5.6": _DEFAULT_PRICE,
     "openai/gpt-6.2-sol": _DEFAULT_PRICE,
     "anthropic/claude-haiku-5.5": {"input": 0.1, "output": 0.5, "cache_read": 0.01, "cache_write": 0.125},
     "google/gemini-3.8-flash": {"input": 0.825, "output": 4.125, "cache_read": 0.0825, "cache_write": 0.041667},

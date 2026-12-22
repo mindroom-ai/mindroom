@@ -11,8 +11,7 @@ from mindroom.history.request_messages import scope_history_messages
 from mindroom.history.summary_message import compaction_summary_text, is_scope_summary
 from mindroom.history.types import replayed_summary_text
 from mindroom.history.warm_replay import build_scope_replay_request, compaction_fork_request, pin_warm_answer_dispatch
-from mindroom.hooks.enrichment import render_transient_context
-from mindroom.llm.messages import Message
+from mindroom.llm.messages import Message, render_transient_context
 from mindroom.llm.request_identity import is_v2_stamp, message_digest
 from mindroom.native_compaction import checkpoint_items
 

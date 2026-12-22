@@ -22,10 +22,8 @@ If Access protects the homeserver's Matrix endpoints, use MindRoom Chat in a bro
 
 If the app has a saved Access policy that allows push, it requests `event_id_only` when registering or updating a registration.
 If the saved policy does not allow push, the app does not register.
-Moving a homeserver behind Access does not by itself update existing push registrations.
-Before moving a homeserver behind Access, have the homeserver operator remove existing `full` registrations with the public push gateway for iOS (`chat.mindroom.app`) and Android (`com.mindroom_ai.app`), because they can send unencrypted event content.
-Removing those registrations does not prevent a client without a saved Access policy from registering in `full` again.
-For app builds you control, configure `event_id_only` or disable push explicitly.
+Moving a homeserver behind Access does not by itself update existing push registrations, so a `full` registration can still send unencrypted event content.
+Follow the [migration precautions](https://docs.mindroom.chat/deployment/cloudflare-access/) before enabling Access.
 See the [Privacy Policy](https://docs.mindroom.chat/privacy/#push-notifications) for what the gateway receives and retains.
 
 ## Reporting Issues

@@ -253,9 +253,11 @@ Deployments that route `shell` to Docker or Kubernetes workers already isolate c
 When running `shell` directly in the MindRoom process on a Linux systemd host (`defaults.allow_shell_without_worker: true`), spawned commands inherit MindRoom's own service cgroup by default, so heavy builds or test suites can compete with MindRoom for RAM and swap.
 
 To move local shell commands into their own bounded cgroup, set `MINDROOM_SHELL_SYSTEMD_SLICE` to a systemd user slice name ending in `.slice` (for example `mindroom-shells.slice`).
-MindRoom checks the active `systemd --user` manager generation (`systemctl --user show`) and caches the `systemd-run --user --scope` + `env` probe per `(slice, XDG_RUNTIME_DIR, DBUS_SESSION_BUS_ADDRESS, manager generation)`.
-It fails open automatically when the user manager is unavailable or stopping (or on older systemd releases without `--expand-environment=no`), and re-enables slice isolation automatically once the user manager recovers; transient probe timeouts fail open without being cached, so the next command re-probes.
-When active, each command runs in its own named scope (`--unit=mindroom-shell-<id>.scope`) with a fixed `--description=MindRoom shell` so raw arguments are not written to the systemd user journal, `--expand-environment=no` so literal `$$` and `$VAR` arguments pass through unchanged, `--property=OOMPolicy=kill` (setting `memory.oom.group=1` on each transient scope so a slice-level `MemoryMax` OOM cleanly terminates the whole offending command scope instead of picking off single workers one at a time), and `env` restoration so `systemd-run` uses MindRoom's user bus while the command sees the caller's original values or omissions for those two bus variables; stopping a command terminates every process in that scope atomically via `cgroup.kill`.
+This requires a working systemd user manager and a systemd version that supports disabling argument expansion for user scopes.
+Commands can run without slice isolation if the user manager is unavailable, stopping, or times out during the check, or if systemd is too old.
+Slice isolation resumes automatically once the user manager recovers.
+With isolation active, all processes in a command's scope are terminated if you stop the command or if the slice's memory limit triggers an out-of-memory (OOM) kill.
+MindRoom uses a fixed scope description so raw command arguments are not written to the systemd user journal.
 
 Minimal systemd setup for a MindRoom system service running as `<user>` (uid `<uid>`):
 
@@ -304,10 +306,21 @@ Minimal systemd setup for a MindRoom system service running as `<user>` (uid `<u
 
 ### Named workers
 
+In [off-cluster scratch mode](../deployment/kubernetes.md#off-cluster-scratch-workers) or with [scratch shells beside Docker](../deployment/kubernetes.md#explicit-scratch-shells-beside-a-docker-primary), an already trusted local shell keeps `run_shell_command(args="pwd")` on the primary, while `run_worker_command(worker="build", resource_profile="large", args="echo abc > mark")` starts an empty remote workspace that `run_worker_command(worker="build", args="cat mark")` can reuse in the same reply.
+The remote call cannot mount a workspace, opt out of sandboxing, or use `mindroom_output_path`; capture stdout or request explicit output files instead.
+A remote failure does not run the command locally.
+In this mode, use `service=True` only for local commands; a named scratch call can still use `background_after` to run as a work job.
+Beside Docker, named scratch requires a direct human Matrix message or a batch from the same human account, with any alias still bound to the original requester.
+Routed handoffs and batches from multiple alias accounts may still get ordinary replies, but cannot use the auxiliary scratch lane.
+If an edit regenerates a reply using more than one still-visible message, that reply cannot use auxiliary scratch because the edit establishes authorship for only one message.
+
 On the Kubernetes worker backend, an agent's shell commands can run in extra workers that the agent names, so one reply runs several isolated environments side by side, such as end-to-end test stacks that listen on the same ports, or the shards of a test suite or a build.
-Set [`named_workers`](../configuration/agents.md#configuration-options) on the agent to the most named workers it may have at once for one requester; MindRoom then offers `worker`, `resource_profile`, `sandbox`, `mount_dir`, and `mount_read_only` in its `run_shell_command`.
-The agent's workers must be per requester and agent: set `worker_scope: user_agent`, or make it a [private agent](../configuration/agents.md#private-instances) with `private.per: user_agent`.
-The runtime must also run idle-worker cleanup, as for [dedicated subagent workers](agent-orchestration.md#dedicated-workers).
+Set [`named_workers`](../configuration/agents.md#configuration-options) on the agent to the most named workers it may have at once for one requester; use `run_worker_command` with a name and optionally a `resource_profile` to select one.
+Workspace-backed primary Kubernetes also offers `sandbox`, `mount_dir`, and `mount_read_only` to control isolation and mounting; scratch calls are always sandboxed and do not accept mount options.
+When Kubernetes is the primary backend, the agent's workers must be per requester and agent: set `worker_scope: user_agent`, or make it a [private agent](../configuration/agents.md#private-instances) with `private.per: user_agent`.
+When Kubernetes is the primary backend, the runtime must also enable idle-worker cleanup, as for [dedicated subagent workers](agent-orchestration.md#dedicated-workers).
+
+This example uses workspace-backed Kubernetes so both named workers can run scripts from the agent's existing checkout.
 
 ```yaml
 agents:
@@ -320,8 +333,8 @@ agents:
 ```
 
 ```python
-run_shell_command("bash e2e/shard.sh 0 2", worker="e2e-0", resource_profile="large", background_after=0)
-run_shell_command("bash e2e/shard.sh 1 2", worker="e2e-1", resource_profile="large", background_after=0)
+run_worker_command("e2e-0", "bash e2e/shard.sh 0 2", resource_profile="large", background_after=0)
+run_worker_command("e2e-1", "bash e2e/shard.sh 1 2", resource_profile="large", background_after=0)
 ```
 
 - `worker` is a name of 1 to 32 lowercase letters, digits, or hyphens that starts with a letter or digit.
@@ -330,22 +343,39 @@ run_shell_command("bash e2e/shard.sh 1 2", worker="e2e-1", resource_profile="lar
 - `resource_profile` is `small`, `standard`, or `large`, the [background script profiles](../deployment/kubernetes.md#worker-settings), and sizes the worker when its name is first used; omitting it gives the worker the normal worker resources.
   A later call that asks for another size fails.
   Commands in Kubernetes workers (not Docker workers) get the `sandbox-runner` container's CPU limit in `MINDROOM_WORKER_CPUS` and derived `OMP_NUM_THREADS`, `PYTHON_CPU_COUNT`, and `PYTEST_XDIST_AUTO_NUM_WORKERS` so GNU `nproc` (BusyBox `nproc` ignores `OMP_NUM_THREADS`) and parallel tools match the worker container; `free` still reports the host node, so read `MINDROOM_WORKER_MEMORY_BYTES` or cgroup v2 `/sys/fs/cgroup/memory.max` for the container memory limit.
+- Select an operator-provided software `environment` on the first use of a name, or omit it to inherit the worker's choice (the normal image for a new worker).
+- `inputs` stages files before execution without overwriting worker files, and `outputs` brings them back on success without overwriting agent workspace files.
+  Use fresh paths for updated inputs and outputs, or use a new worker to stage inputs at the same paths.
+  An approved scheduled call can transfer files when the live tool still offers them and can authorize that exact call.
+- Use literal non-hidden paths relative to the workspace, not `workdir`, without symlinks in the path or linked files.
+  Each direction allows up to eight files, 10 MiB per file and 20 MiB total.
+- Selecting an environment or transferring explicit files requires an isolated scratch worker without mounts; use a new name if an existing worker shares the workspace.
+- If the configured image changes the worker placement while approval is pending, retry the call for a new approval.
+- If output transfer fails or the call is cancelled, check the reported files and the command's effects before trying again.
+  Cancellation can prevent output publication, but does not undo work already performed or remove files already published.
 - The result starts with `[worker: <name>]`, or `[worker: <name>, started]` on the first call to a Deployment or a start MindRoom recorded.
-  Kubernetes may replace a pod or restart its container without changing the Deployment. The marker does not report those restarts.
+  Kubernetes may replace a pod or restart its container without changing the Deployment.
+  The marker does not report those restarts.
 - A named worker has its own processes, network ports, and `/tmp`.
-  It sees the same workspace, shared directories, and knowledge as the agent's normal worker, with the same leased tool settings and shared credentials, but not the packages installed into the normal worker's environment or its package caches.
-- Workers share the workspace, so give each one its own output directory, and its own git worktree when it changes a checkout, and build or install what all of them need once before starting them.
-- Set `sandbox=true` (empty ephemeral scratch directory only) or `mount_dir` (one existing workspace-relative subdirectory without symlinks, optionally with `mount_read_only=true`; the workspace root `"."` and dot-prefixed segments such as `.mindroom`, `.config`, or `.git` are refused) on the first call for a name to isolate that worker. `mount_dir` always enables sandbox mode.
-  A sandboxed named worker mounts no other workspace files, no shared directories, no additional knowledge bases, and no ordinary-worker `extra_containers` or `extra_volumes`; does not source `.mindroom/worker-env.sh`; and omits mirrored shared credentials, credential leases, Agent Keys broker variables, per-call environment secrets and `extra_env_passthrough`, primary manifest secrets, and `MINDROOM_AGENT_CLI_TOKEN`. Its pod and Deployment carry the label `mindroom.ai/worker-sandbox: "true"` for optional Kubernetes `NetworkPolicy` egress rules.
+  An unsandboxed, workspace-backed named worker sees the same workspace, shared directories, and knowledge as the agent's normal worker, with the same leased tool settings and shared credentials, but not the packages installed into the normal worker's environment or its package caches.
+- When workers share a workspace, give each one its own output directory and its own git worktree when it changes a checkout, and prepare shared build inputs before starting them.
+- On workspace-backed Kubernetes, set `sandbox=true` (empty ephemeral scratch directory only) or `mount_dir` (one existing workspace-relative subdirectory without symlinks, optionally with `mount_read_only=true`; the workspace root `"."` and dot-prefixed segments such as `.mindroom`, `.config`, or `.git` are refused) on the first call for a name to isolate that worker.
+  `mount_dir` always enables sandbox mode.
+  A sandboxed named worker mounts no other workspace files, no shared directories, no additional knowledge bases, and no ordinary-worker `extra_containers` or `extra_volumes`; does not source `.mindroom/worker-env.sh`; and omits mirrored shared credentials, credential leases, Agent Keys broker variables, per-call environment secrets and `extra_env_passthrough`, primary manifest secrets, and `MINDROOM_AGENT_CLI_TOKEN`.
+  Its pod and Deployment carry the label `mindroom.ai/worker-sandbox: "true"` for optional Kubernetes `NetworkPolicy` egress rules.
   Note that a writable `mount_dir` still allows repo-local files such as `.git/hooks` to be modified if the normal worker later runs `git` there; use `mount_read_only=true` or empty-scratch `sandbox=true` for untrusted code.
   `mount_dir` requires an inode-preserving container runtime and storage driver and is refused when `workers.kubernetes.runtimeClassName` is set unless the operator enables [`workers.kubernetes.runtimeClassPreservesInodes`](../deployment/kubernetes.md#worker-settings).
-  Runtimes such as gVisor do not preserve host inode numbers for mount verification. Empty-scratch `sandbox=true` without `mount_dir` works with any `runtimeClassName`.
-  Its `HOME` and `XDG_*_HOME` stay on the writable worker state root while `cwd` and `MINDROOM_AGENT_WORKSPACE` point to the mounted directory (or ephemeral scratch). Explicit `mindroom_output_path` is not supported in sandboxed named workers; auto-saved output on a writable `mount_dir` returns an agent-workspace-relative path (`<mount_dir>/...`).
+  Runtimes such as gVisor do not preserve host inode numbers for mount verification.
+  Empty-scratch `sandbox=true` without `mount_dir` works with any `runtimeClassName`.
+  Its `HOME` and `XDG_*_HOME` stay on the writable worker state root while `cwd` and `MINDROOM_AGENT_WORKSPACE` point to the mounted directory (or ephemeral scratch).
+  Explicit `mindroom_output_path` is not supported in sandboxed named workers; auto-saved output on a writable `mount_dir` returns an agent-workspace-relative path (`<mount_dir>/...`).
   Sandbox settings lock on the first admitted call alongside `resource_profile`; follow-up calls omitting them reuse the locked sandbox and still strip all credentials, secrets, and CLI grants, while conflicting sandbox options fail.
 
 Named workers are removed, with their processes and package caches, when the reply and its background jobs end.
 A named worker in which no command has run for 10 minutes is removed sooner, and every named worker is removed 4 hours after it started, whatever runs in it; [worker settings](../deployment/kubernetes.md#worker-settings) lists both limits.
-Run long work as the call's own command rather than detached with `nohup`, and keep results in the workspace.
+Run long work as the call's own command rather than detached with `nohup`.
+If the worker has a writable workspace or mount, keep files you need there rather than in the worker's temporary directory.
+For scratch, return the results you need as command output before idle cleanup, maximum age, a pod restart, or the end of the reply and its background jobs.
 Stopping the reply or cancelling a job stops its command in the named worker, as in the normal worker.
 A MindRoom restart ends a reply's use of its named workers: the first cleanup pass after the restart removes them, and a later reply's calls start new ones.
 If a named worker crashes, the call that ran in it fails, and the next call with its name starts a new one.
@@ -362,6 +392,7 @@ Errors:
 - `Named workers are off for this agent; named_workers in its config allows them.` - set `named_workers` on the agent.
 - `Named workers need an agent whose workers are per requester and agent: worker_scope: user_agent, or private.per: user_agent.` - set one of the two on the agent.
 - `Named workers need the kubernetes worker backend and idle-worker cleanup, which the API server runs when MINDROOM_WORKER_CLEANUP_INTERVAL_SECONDS is above 0.` - use the Kubernetes worker backend, run the API server, and set the cleanup interval.
+- `Auxiliary scratch named shells require idle-worker cleanup to be running in the API server.` - run the Docker primary with the API server enabled and [auxiliary scratch selected](../deployment/kubernetes.md#explicit-scratch-shells-beside-a-docker-primary).
 - `Cannot start worker '<name>': this agent already has <n> of the <n> named workers it may have for you.` - run the command in a worker this reply started, wait until an idle one is removed, or raise `named_workers`.
 - `Cannot start worker '<name>': this deployment already has its limit of <n> named workers.` - try again later, or raise `MINDROOM_KUBERNETES_NAMED_WORKERS_MAX`.
 - `Worker '<name>' was started with resource_profile <profile> in this reply; omit resource_profile, or name another worker.` - a name keeps the size its first call gave it.
@@ -583,36 +614,9 @@ calculate("is_prime", 97)
 
 ## [`code_mode`]
 
-Add `code_mode` to an agent's `tools` to call its other authorized tools from one Python snippet. No `shell` toolkit is needed.
-Each `code_mode(code, reset_state=False)` call runs in a Monty sandbox with no direct OS access, including shell, filesystem, network, environment, or subprocess access.
-Discover callable tools with `list_tools(limit=100, offset=0, toolkit=None)` or `search_tools(query="", toolkit=None, limit=100)`.
-`describe_tool(toolkit)` returns a list of descriptors for that toolkit's callable tools; use `describe_tool(toolkit, function)` or `describe_tool("toolkit.function")` for a single descriptor.
-Each descriptor shows compact `parameters` and includes `output_schema` and `returns` when declared, omitting empty or unconstrained object output schemas.
-Approval-gated tools, jobs, run controls, delegation, and recursive Code Mode calls are not available inside the script.
-The guest catalog excludes `shell`, code-execution tools (but not sandbox inspection tools), and tools that wait for human input.
-If the agent has `filesystem`, the snippet can call its ungated functions under the agent's [`file_access` rules](../architecture/security-posture.md#file-access).
-Tools may return structured dicts or lists, or JSON strings you can parse with `json.loads(...)` when needed.
-
-```python
-import json
-
-first = json.loads(tool("calculator", "calculate", action="multiply", a=6, b=7))
-second = json.loads(tool("calculator.calculate", action="add", a=first["result"], b=1))
-second["result"]  # 43
-```
-
-Concurrent `code_mode` calls within a turn run one at a time.
-Use `batch([(toolkit, function, kwargs), ...], max_concurrent=8)` to run independent tool calls concurrently and get one result or error per item, in input order.
-A failed `tool()` call raises `RuntimeError` in the script. The tool returns bounded printed output, the final expression's value if not `None`, and a call summary.
-Intermediate results and derived tool arguments stay out of the model context, reply recovery records, and `tool_calls.jsonl` unless the script prints them, returns them, or raises an uncaught exception containing them. Individual tools may still write to their own application logs.
-The sandbox has a 30-second Python compute limit. Time spent waiting for guest tool calls does not count; any timeout set by the called tool still applies.
-Each script has a maximum of 64 tool calls, subject to the remaining turn budget.
-Variables, functions, imports, and a pre-initialized `state` dict persist across `code_mode` calls within the turn, up to a 2 MiB in-memory namespace snapshot.
-The namespace resets when the turn finishes or pauses for approval and is never written to disk or storage.
-Pass `reset_state=True` to start a call with a fresh namespace and an empty `state` dict.
-If a cell fails or its snapshot cannot be saved, the previous namespace is retained even with `reset_state=True`, and completed tool calls are not undone.
-If a cell completes but its snapshot exceeds 2 MiB, it still returns its output normally with a note that the previous namespace was retained.
-Media returned by successful inner tool calls (images, audio, video, and files) is attached natively to the `code_mode` result in deterministic call order, deduplicated and capped at 8 items (10 MiB per item, 20 MiB total, retaining the newest items).
+Add `code_mode` to an agent's `tools` to call its other authorized tools by exact function name or toolkit-qualified name from one Python snippet.
+No `shell` toolkit is needed.
+See [Shell-Free Code Mode](code-mode.md#shell-free-code-mode-code_mode) for callable tools, examples, limits, and state across calls.
 
 ## [`python_sandbox`]
 

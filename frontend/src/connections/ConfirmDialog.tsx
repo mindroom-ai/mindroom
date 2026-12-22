@@ -33,21 +33,27 @@ export function ConfirmDialog({
   onConfirm: () => void;
   children?: ReactNode;
 }) {
+  const action = "h-auto min-h-11 min-w-0 whitespace-normal";
   return (
     <Dialog open={open} onOpenChange={(next) => !next && onCancel()}>
       {/* A long choice scrolls, so the answers stay reachable on a short screen. */}
-      <DialogContent className="max-h-[90dvh] overflow-y-auto">
-        <DialogHeader>
-          <DialogTitle>{title}</DialogTitle>
+      <DialogContent className="max-h-[90dvh] w-[calc(100%-2rem)] grid-cols-1 overflow-y-auto wrap-anywhere">
+        <DialogHeader className="text-start sm:text-start">
+          <DialogTitle className="leading-snug">{title}</DialogTitle>
           <DialogDescription>{description}</DialogDescription>
         </DialogHeader>
         {children}
-        <DialogFooter>
-          <Button variant="outline" onClick={onCancel}>
+        <DialogFooter className="gap-2 sm:flex-wrap sm:space-x-0">
+          <Button variant="outline" className={action} onClick={onCancel}>
             Cancel
           </Button>
           <Button
             variant={destructive ? "destructive" : "default"}
+            className={
+              destructive
+                ? action
+                : `${action} rounded-xl bg-primary text-primary-foreground hover:bg-primary hover:underline`
+            }
             onClick={onConfirm}
           >
             {confirmLabel}

@@ -53,7 +53,6 @@ from mindroom.delegation.sessions import (
     load_paused_child_tools,
     reserve_subagent_turn,
     update_subagent_turn,
-    update_subagent_turn_sync,
 )
 from mindroom.delegation.state import (
     RESTART_INTERRUPTION_REASON,
@@ -368,6 +367,7 @@ def child_tool_runtime_context(
         persona=child.persona,
         turn_id=observation.turn_id,
         parent_turn_id=context.turn_id,
+        _background_worker=False,
         _memory_exposure_turn_id=(
             (context._memory_exposure_turn_id or context.turn_id) if context._memory_exposures is not None else None
         ),
@@ -413,7 +413,7 @@ async def reserve_child_turn(
         child.adopt_retained_attempt(retained)
 
 
-def note_child_run_id(
+async def note_child_run_id(
     child: DelegationChild,
     run_id: str,
     runtime_paths: RuntimePaths,
@@ -432,7 +432,7 @@ def note_child_run_id(
     if model_changed:
         child.model_name = model_name
         _publish(child.delegation_id, lambda feed: feed.model(model_name))
-    update_subagent_turn_sync(child, runtime_paths)
+    await update_subagent_turn(child, runtime_paths)
 
 
 async def start_child_turn(
@@ -1301,9 +1301,12 @@ def bot_in_room(bot: AgentBot | None, room_id: str | None) -> bool | None:
     A bot knows the rooms it is in once it has completed its first sync: one that is not built yet, or is still
     logging in, is starting as well.
     """
-    if bot is None or bot.client is None or not bot.first_sync_complete:
+    if bot is None:
         return None
-    return room_id in bot.client.rooms
+    client = bot.client
+    if client is None or not bot.first_sync_complete:
+        return None
+    return room_id in client.rooms
 
 
 def _run_runs_agent(caller_name: str, agent_name: str, config: Config, context: ToolRuntimeContext | None) -> bool:
@@ -1559,6 +1562,7 @@ def prepare_child_turn(
         dedicated_worker=dedicated_worker,
         worker_resource_profile=worker_resource_profile,
         worker_sandbox=worker_sandbox,
+        workflow_fork_policy=previous.workflow_fork_policy if previous is not None else None,
         max_cost_usd=max_cost_usd,
     )
 

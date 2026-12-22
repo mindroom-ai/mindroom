@@ -259,7 +259,7 @@ def test_config_validate_prints_configured_names_whole_on_one_line(
     model = "a:fire:model_name_long_enough_to_push_each_summary_line_past_eighty_columns"
     target = narrow_markup_dir / "config.yaml"
     config_text = (
-        f'models:\n  "{model}":\n    provider: anthropic\n    id: claude-sonnet-5-5\n'
+        f'models:\n  "{model}":\n    provider: anthropic\n    id: claude-sonnet-5-6\n'
         f'agents:\n  {agent}:\n    display_name: Assistant\n    model: "{model}"\n'
         f"teams:\n  {team}:\n    display_name: Team\n    role: Helps\n    agents: [{agent}]\n"
         f'    model: "{model}"\n'
@@ -709,6 +709,7 @@ class TestConfigInit:
             {"name": "matrix_room", "defer": True},
             {"name": "thread_model", "defer": True},
             {"name": "thread_tags", "defer": True},
+            {"name": "thread_links", "defer": True},
             {"name": "thread_summary", "defer": True},
             {"name": "thread_resolution", "defer": True},
             {"name": "thread_snooze", "defer": True},
@@ -1047,7 +1048,7 @@ class TestConfigInit:
         config = yaml.safe_load(target.read_text())
         assert "mindroom_user" not in config
         assert config["models"]["default"]["provider"] == "vertexai_claude"
-        assert config["models"]["default"]["id"] == "claude-sonnet-5-5"
+        assert config["models"]["default"]["id"] == "claude-sonnet-5-6"
 
         env_content = (tmp_path / ".env").read_text()
         assert "MATRIX_HOMESERVER=https://mindroom.chat" in env_content
@@ -2004,7 +2005,7 @@ class TestConfigInit:
         assert result.exit_code == 0
         config = yaml.safe_load(target.read_text())
         assert config["models"]["default"]["provider"] == "anthropic"
-        assert config["models"]["default"]["id"] == "claude-sonnet-5-5"
+        assert config["models"]["default"]["id"] == "claude-sonnet-5-6"
         assert config["models"]["default"]["context_window"] == 1_000_000
 
         env_content = (tmp_path / ".env").read_text()
@@ -2018,7 +2019,7 @@ class TestConfigInit:
         assert result.exit_code == 0
         config = yaml.safe_load(target.read_text())
         assert config["models"]["default"]["provider"] == "openrouter"
-        assert config["models"]["default"]["id"] == "anthropic/claude-sonnet-5.5"
+        assert config["models"]["default"]["id"] == "anthropic/claude-sonnet-5.6"
         assert config["models"]["default"]["context_window"] == 1_000_000
 
     def test_init_azure_preset_uses_azure_openai_models(self, tmp_path: Path) -> None:
@@ -2108,14 +2109,14 @@ class TestConfigInit:
         assert config["models"] == {
             "default": {
                 "provider": "claude_code",
-                "id": "claude-sonnet-5-5",
-                "display_name": "Claude Sonnet 5.5",
+                "id": "claude-sonnet-5-6",
+                "display_name": "Claude Sonnet 5.6",
                 "context_window": 200_000,
             },
             "opus": {
                 "provider": "claude_code",
-                "id": "claude-opus-5-5",
-                "display_name": "Claude Opus 5.5",
+                "id": "claude-opus-5-6",
+                "display_name": "Claude Opus 5.6",
                 "context_window": 200_000,
             },
             "haiku": {
@@ -2215,7 +2216,7 @@ class TestConfigInit:
 
         config = yaml.safe_load(target.read_text())
         assert config["models"]["default"]["provider"] == "anthropic"
-        assert config["models"]["default"]["id"] == "claude-sonnet-5-5"
+        assert config["models"]["default"]["id"] == "claude-sonnet-5-6"
         assert config["models"]["default"]["context_window"] == 1_000_000
         assert config["memory"]["embedder"]["provider"] == "sentence_transformers"
         assert config["memory"]["embedder"]["config"]["model"] == "sentence-transformers/all-MiniLM-L6-v2"
@@ -2232,7 +2233,7 @@ class TestConfigInit:
         assert result.exit_code == 0
         config = yaml.safe_load(target.read_text())
         assert config["models"]["default"]["provider"] == "vertexai_claude"
-        assert config["models"]["default"]["id"] == "claude-sonnet-5-5"
+        assert config["models"]["default"]["id"] == "claude-sonnet-5-6"
         assert config["models"]["default"]["context_window"] == 1_000_000
 
         env_content = (tmp_path / ".env").read_text()
@@ -2742,7 +2743,7 @@ class TestConfigValidate:
         [
             # Any provider spelling config load accepts gets its route's checks, under the route's name.
             (
-                {"default": ModelConfig(provider="VertexAI-Claude", id="claude-sonnet-5-5")},
+                {"default": ModelConfig(provider="VertexAI-Claude", id="claude-sonnet-5-6")},
                 [
                     ("vertexai_claude", "ANTHROPIC_VERTEX_PROJECT_ID", ("default",)),
                     ("vertexai_claude", "CLOUD_ML_REGION", ("default",)),
@@ -2801,7 +2802,7 @@ class TestConfigValidate:
                 {
                     "default": ModelConfig(
                         provider="VertexAI-Claude",
-                        id="claude-sonnet-5-5",
+                        id="claude-sonnet-5-6",
                         extra_kwargs={"project_id": "own-project", "region": "us-east5"},
                     ),
                 },
@@ -2836,17 +2837,17 @@ class TestConfigValidate:
                 {
                     "default": ModelConfig(
                         provider="VertexAI-Claude",
-                        id="claude-sonnet-5-5",
+                        id="claude-sonnet-5-6",
                         extra_kwargs={"project_id": "own-project", "region": "us-east5"},
                     ),
                     "client": ModelConfig(
                         provider="vertexai-claude",
-                        id="claude-sonnet-5-5",
+                        id="claude-sonnet-5-6",
                         extra_kwargs={"client_params": {"project_id": "own-project", "region": "us-east5"}},
                     ),
                     "regional": ModelConfig(
                         provider="vertexai_claude",
-                        id="claude-sonnet-5-5",
+                        id="claude-sonnet-5-6",
                         extra_kwargs={"region": "us-east5"},
                     ),
                 },

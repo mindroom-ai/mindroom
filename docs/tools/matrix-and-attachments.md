@@ -12,6 +12,7 @@ This page also covers automatic thread summaries.
 - [`matrix_message`](matrix-message.md#matrix-messages) - Send, read, edit, and react in Matrix conversations.
 - [`matrix_room`] - Inspect room metadata, available agents, members, thread roots, and room state.
 - [`matrix_voice_message`] - Generate speech from text and send it as a Matrix voice note.
+- [`thread_links`](#thread_links) - List linked threads, or link and unlink threads.
 - [`thread_tags`] - Add, remove, and list shared tags on Matrix threads.
 - [`thread_resolution`] - Resolve or reopen threads in the current room.
 - [`thread_snooze`] - Snooze a thread until a set time; it returns with a message.
@@ -126,6 +127,25 @@ matrix_voice_message(
 )
 ```
 
+## thread_links
+
+Enable `thread_links` on an agent to work with links from its current thread.
+The tool uses normal [tool approvals](../tool-approval.md) and supports action-scoped grants.
+
+- `thread_links(action="list", thread_id=None, room_id=None)` returns visible counterparts as `room_id` and `thread_id` values.
+  Supply a counterpart to check only that pair.
+- `thread_links(action="link", thread_id="$otherThread", room_id=None)` adds a two-way link without adding a reply or copying history.
+- `thread_links(action="unlink", thread_id="$otherThread", room_id=None)` removes links to the counterpart from either end, including links created by [`matrix_message`](matrix-message.md).
+
+Select a counterpart by its root or reply event ID.
+`room_id` accepts a room ID, alias, or name and defaults to the current room; it requires `thread_id`.
+The original human requester must be joined to both unencrypted rooms.
+The requester and everyone in the output audience, including managed agents, must be able to read the linked roots and their markers.
+An unfiltered list can omit links whose peers cannot be verified.
+A filtered list returns an error if the selected pair cannot be verified.
+Contact rooms are excluded.
+Pasted URLs and forks do not create links.
+
 ## [`thread_tags`]
 
 `thread_tags` adds, removes, and lists tags that every member sees on a thread, such as on MindRoom Chat thread cards.
@@ -140,7 +160,8 @@ Without `thread_id`, `action="tag"` and `action="untag"` use the current thread;
 Without `thread_id`, `action="list"` lists the current thread only when no `room_id`, tag filter, or `include_untagged=True` is given; passing any of those without `thread_id` (or calling outside a thread) lists the whole room.
 
 Tag names that are already valid IDs of up to 50 characters are kept; other input is lowercased and hyphenated into a tag of at most 25 characters.
-Use `thread_tags(action="list")` to discover tags you can read. Automatic thread enrichment can reuse a daily vocabulary only after checking the room’s current history visibility.
+Use `thread_tags(action="list")` to discover tags you can read.
+Automatic thread enrichment can reuse a daily vocabulary only after checking the room’s current history visibility.
 Some tags validate their `data`: `blocked.data.blocked_by` must be a list of strings, `waiting.data.waiting_on` a non-empty string, `priority.data.level` one of `high`, `medium`, or `low`, and `due.data.deadline` an ISO-8601 timestamp.
 
 `resolved` is thread lifecycle state, so `action="tag"` and `action="untag"` reject it; use [`thread_resolution`] instead.
@@ -214,7 +235,8 @@ agents:
 It is not in starter configs or default tool sets.
 
 Matrix cannot move messages between rooms, so `move_thread(room_id, thread_id=None)` copies the messages into a new thread in the target room, without copying any tags.
-The tool posts a `Moved to <link>` notice in the original thread, marks it `resolved`, and ends any active snooze there. Other tags stay on the original thread.
+The tool posts a `Moved to <link>` notice in the original thread, marks it `resolved`, and ends any active snooze there.
+Other tags stay on the original thread.
 Without `thread_id`, it moves the active thread.
 
 The agent doing the move re-posts every message, so the agents in the thread continue the conversation in the new thread with its earlier messages as context.
@@ -429,12 +451,15 @@ personal_agents:
 ### Automatic Thread Summaries
 
 MindRoom starts a background title for a new thread from its first prompt, using the transcription for voice messages, without waiting for the agent's reply.
-It only does so when the first threshold below is 1 or 2, so the first reply would already title the thread. This provisional title does not change the summary or topic-tag refresh schedule below.
+It only does so when the first threshold below is 1 or 2, so the first reply would already title the thread.
+This provisional title does not change the summary or topic-tag refresh schedule below.
 MindRoom generates a thread's title after a response brings it to `defaults.thread_summary_first_threshold` ordinary messages (default `1`), then runs one final title check and initial tagging pass after `defaults.thread_summary_subsequent_interval` further ordinary messages (default `4`), after which automatic retitling stops.
 
 Set `defaults.thread_summary_passive: true` to also title threads in joined rooms where no agent answers, such as bridged or human-only rooms where the room steward is present.
-Only native Matrix thread replies (`m.thread`) trigger this mode, including in rooms configured for room-level agent replies. Standalone posts, ordinary replies, and replies more than an hour old do not trigger it.
-The steward generates the first title at the configured threshold or two ordinary messages, whichever is higher. The final title and tagging pass follows the same schedule as for threads with an agent reply.
+Only native Matrix thread replies (`m.thread`) trigger this mode, including in rooms configured for room-level agent replies.
+Standalone posts, ordinary replies, and replies more than an hour old do not trigger it.
+The steward generates the first title at the configured threshold or two ordinary messages, whichever is higher.
+The final title and tagging pass follows the same schedule as for threads with an agent reply.
 In rooms with available responders, passive titles only run in `mentions` reply mode when no agent is mentioned or has already replied in the thread.
 
 MindRoom meta notices such as compaction, skill-review, and canvas UI-action notices do not count as ordinary messages.

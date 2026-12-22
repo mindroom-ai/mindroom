@@ -7,17 +7,19 @@ from collections.abc import Mapping
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from functools import partial
+from json import JSONDecodeError
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 from mindroom.llm.errors import (
     ENCRYPTED_REPLAY_REJECTED,
+    QUOTA_EXHAUSTED,
     AuthenticationFailed,
     InvalidRequest,
     ProviderError,
     RateLimited,
 )
-from mindroom.llm.provider import NativeCompactionReplay
+from mindroom.llm.provider import NativeCompactionReplay, TurnCompleted
 from mindroom.llm.request_context import apply_request_headers, has_bound_request_headers
 from mindroom.llm.request_identity import v2_digest, wire_context_key
 from mindroom.model_defaults import CODEX_BASE_URL
@@ -45,8 +47,20 @@ from mindroom.providers.openai.codex_auth import (
     shared_login_required_error,
     without_codex_auth_headers,
 )
-from mindroom.providers.openai.codex_usage import require_included_usage
-from mindroom.providers.openai.errors import provider_error, rejected_media, sdk_failures
+from mindroom.providers.openai.codex_usage import (
+    codex_allowance_scope_key,
+    invalidate_included_usage,
+    observe_codex_response_headers,
+    require_included_usage,
+)
+from mindroom.providers.openai.errors import (
+    attribute_openrouter_file_rejection,
+    codex_inline_file_rejection,
+    provider_error,
+    rejected_media,
+    sdk_failures,
+)
+from mindroom.providers.openai.live_image import LiveImageClient
 from mindroom.providers.openai.replay_estimate import (
     responses_body_parts,
     responses_visual_patch_version,
@@ -67,7 +81,7 @@ from mindroom.providers.wire_options import merge_headers, non_secret_routing_he
 from mindroom.token_counting.families import counter_for_model
 from mindroom.token_counting.requests import route_request_tokens
 from mindroom.tool_system.context_bound_streams import closing_async_stream
-from mindroom.usage.limit_store import normalize_codex_scope_key, record_codex_headers
+from mindroom.usage.limit_store import mark_codex_passive_stale, normalize_codex_scope_key, record_codex_headers
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
@@ -214,6 +228,26 @@ class ResponsesAdapter:
         if auth is None:
             return None
         return auth.home or ("~/.codex" if self.settings.auth_scope == "shared" else None)
+
+    def _codex_store_key(self, auth: CodexClientAuth | None, allowance_scope: str | None) -> str:
+        return allowance_scope or normalize_codex_scope_key(self._codex_home(auth), auth.owner if auth else None)
+
+    def _record_codex_failure(
+        self,
+        failure: ProviderError,
+        auth: CodexClientAuth | None,
+        allowance_scope: str | None,
+        error: Exception | None = None,
+    ) -> None:
+        limited = isinstance(failure, RateLimited) or failure.code == QUOTA_EXHAUSTED
+        if self.wire.route != "codex" or not (limited or isinstance(failure, AuthenticationFailed)):
+            return
+        with suppress(Exception):
+            store_key = self._codex_store_key(auth, allowance_scope)
+            if limited and isinstance(headers := getattr(getattr(error, "response", None), "headers", None), Mapping):
+                with suppress(Exception):
+                    record_codex_headers(store_key, headers)
+            mark_codex_passive_stale(store_key)
 
     @property
     def native_history_route(self) -> NativeHistoryRoute:
@@ -442,7 +476,45 @@ class ResponsesAdapter:
         auth: CodexClientAuth | None = None,
     ) -> tuple[dict[str, Any], ResponsesReplay]:
         replay = request_replay(self.wire, request, cache_route_key=route, encrypted_owner=encrypted_owner)
+        if route is not None and (self.wire.reset_scope is not None or self.wire.route == "codex"):
+            replay = replace(replay, inline_file_ids={})
         return self._request_kwargs(request, replay, auth=auth), replay
+
+    def _attribute_rejected_media(
+        self,
+        failure: ProviderError,
+        error: Exception,
+        kwargs: Mapping[str, Any],
+        replay: ResponsesReplay,
+        learning_route: str | None,
+    ) -> None:
+        if self.wire.reset_scope is not None and attribute_openrouter_file_rejection(
+            failure,
+            sdk_request_body(kwargs, SDK_OPTION_KEYS),
+            replay.inline_file_ids,
+            identity=self.identity,
+            learning_route=learning_route,
+        ):
+            return
+        if self.wire.route == "codex" and isinstance(failure, InvalidRequest) and replay.inline_file_ids is not None:
+            inline = codex_inline_file_rejection(
+                error,
+                failure,
+                sdk_request_body(kwargs, SDK_OPTION_KEYS),
+                replay.inline_file_ids,
+                learning_route=learning_route,
+            )
+            failure.inline_file_rejection = inline
+            if inline is not None and inline.ids:
+                return
+        failure.rejected_media = rejected_media(
+            error,
+            kwargs,
+            replay.history[replay.sent_from :],
+            chat=False,
+            provider=self.identity.provider,
+            endpoint=self.identity.endpoint,
+        )
 
     def _request_kwargs(
         self,
@@ -466,16 +538,30 @@ class ResponsesAdapter:
     async def _before_send(
         self,
         request: ModelRequest,
-        kwargs: Mapping[str, Any],
         client: AsyncOpenAI,
         auth: CodexClientAuth | None,
-    ) -> None:
+        *,
+        force_fresh: bool,
+    ) -> tuple[str | None, int]:
         """Admit the exact selected login before the attempt is counted as dispatched."""
-        if self.settings.require_included_usage:
-            if auth is None or auth.manager is None:
-                raise login_required_error()
-            await require_included_usage(client.api_key, auth.account_id, provider=self.identity.provider)
-        await request.on_send(sdk_request_body(kwargs, SDK_OPTION_KEYS))
+        scope = (
+            codex_allowance_scope_key(auth.home, auth.owner) if auth is not None and auth.manager is not None else None
+        )
+        if not self.settings.require_included_usage:
+            if self.wire.route == "codex":
+                invalidate_included_usage(scope)
+            return None, 0
+        if auth is None or auth.manager is None:
+            raise login_required_error()
+        generation = await require_included_usage(
+            client.api_key,
+            auth.account_id,
+            provider=self.identity.provider,
+            deadline_error=request.deadline_error,
+            scope_key=scope,
+            force_fresh=force_fresh or request.force_fresh_allowance or request.overrides.transient_retries == "caller",
+        )
+        return scope, generation
 
     async def _streamed(
         self,
@@ -484,15 +570,17 @@ class ResponsesAdapter:
         accumulator: ResponsesStream,
         timer: TurnTimer,
         auth: CodexClientAuth | None,
+        allowance_scope: str | None,
+        allowance_generation: int,
     ) -> AsyncIterator[StreamEvent]:
         sdk_stream = await client.responses.create(**with_large_fields_untyped(kwargs, ("input", "tools")))
-        if self.wire.route == "codex":
-            headers = getattr(getattr(sdk_stream, "response", None), "headers", None)
-            if isinstance(headers, Mapping):
-                with suppress(Exception):
-                    store_key = normalize_codex_scope_key(self._codex_home(auth), auth.owner if auth else None)
-                    record_codex_headers(store_key, headers)
         try:
+            if self.wire.route == "codex":
+                headers = getattr(getattr(sdk_stream, "response", None), "headers", None)
+                if isinstance(headers, Mapping):
+                    with suppress(Exception):
+                        record_codex_headers(self._codex_store_key(auth, allowance_scope), headers)
+                    observe_codex_response_headers(allowance_scope, headers, generation=allowance_generation)
             async for frame in raw_stream(sdk_stream):
                 if is_heartbeat_event(frame):
                     continue
@@ -527,7 +615,28 @@ class ResponsesAdapter:
             else:
                 return
 
-    async def _stream_once(  # noqa: C901 - keep SDK error normalization and recovery at the request boundary
+    async def _responses_stream_accumulator(
+        self,
+        request: ModelRequest,
+        replay: ResponsesReplay,
+        *,
+        encrypted_owner: str | None,
+    ) -> ResponsesStream:
+        store = request_store(self.wire, request)
+        digest = "" if store is False else await asyncio.to_thread(conversation_digest, request.messages)
+        return ResponsesStream(
+            provider=self.identity.provider,
+            store=store,
+            portable_replay=request.portable_replay,
+            native_compaction=request.native_compaction,
+            compact_on_demand=request.compact_on_demand,
+            conversation_digest=digest,
+            sent_messages=replay.history[replay.sent_from :],
+            encrypted_replay_reset=self.wire.reset_scope if request.strip_encrypted_replay else None,
+            encrypted_owner=encrypted_owner,
+        )
+
+    async def _stream_once(  # noqa: C901, PLR0912, PLR0915 - own admission, SDK recovery and cleanup in one attempt
         self,
         request: ModelRequest,
         static: Mapping[str, str],
@@ -543,6 +652,11 @@ class ResponsesAdapter:
         replay, client = None, None
         auth = None
         managed = False
+        allowance_scope: str | None = None
+        completed = False
+        # Even a preflight failure spends the image; login recovery and retries are text-only.
+        current = request.live_vision.claim() if request.live_vision is not None else None
+        live_client = None
         personal = self.settings.auth_scope == "user"
         try:
             client = await self.clients.client()
@@ -558,8 +672,8 @@ class ResponsesAdapter:
                 dispatched,
                 warm_only=request.overrides.warm_cache_only,
             )
-            # The Codex login can change during a stream, so keep its actual route even if unchanged.
-            if self.wire.route == "codex":
+            # Keep the actual route of a Codex login or an inline-file retry even when it matches the configured one.
+            if self.wire.route == "codex" or request.stamp_inline_retry_route:
                 cache_routing = dispatched
             kwargs, replay = await asyncio.to_thread(
                 self._request_args,
@@ -578,24 +692,26 @@ class ResponsesAdapter:
                 kwargs["extra_headers"] = merge_headers(kwargs.get("extra_headers"), injected)
             if managed and (extra := without_codex_auth_headers(kwargs.pop("extra_headers", None))):
                 kwargs["extra_headers"] = extra
-            accumulator = ResponsesStream(
-                provider=self.identity.provider,
-                store=request_store(self.wire, request),
-                portable_replay=request.portable_replay,
-                native_compaction=request.native_compaction,
-                compact_on_demand=request.compact_on_demand,
-                conversation_digest=await asyncio.to_thread(conversation_digest, request.messages),
-                sent_messages=replay.history[replay.sent_from :],
-                encrypted_replay_reset=self.wire.reset_scope if request.strip_encrypted_replay else None,
+            accumulator = await self._responses_stream_accumulator(
+                request,
+                replay,
                 encrypted_owner=encrypted_owner,
             )
-            await self._before_send(request, kwargs, client, auth)
-            events = self._streamed(client, kwargs, accumulator, timer, auth)
+            allowance_scope, generation = await self._before_send(request, client, auth, force_fresh=not refresh_login)
+            await request.on_send(sdk_request_body(kwargs, SDK_OPTION_KEYS))
+            if current is not None and self.capabilities.live_screen:
+                live_client = LiveImageClient(client._client, current, self.identity.provider)
+                # with_options rereads OPENAI_CUSTOM_HEADERS, including a foreign Codex account ID.
+                admitted_headers = client._custom_headers
+                client = client.with_options(http_client=live_client, max_retries=0)
+                client._custom_headers = admitted_headers
+            events = self._streamed(client, kwargs, accumulator, timer, auth, allowance_scope, generation)
             async with closing_async_stream(events):
                 async for event in events:
                     yield event
         except sdk_failures() as error:
             failure = provider_error(error, provider=self.identity.provider, endpoint=self.identity.endpoint)
+            self._record_codex_failure(failure, auth, allowance_scope, error)
             if isinstance(failure, AuthenticationFailed) and client is not None and auth is not None:
                 await _handle_codex_rejection(
                     error,
@@ -606,38 +722,67 @@ class ResponsesAdapter:
                 )
             self._marked(failure, dashboard=managed and not personal)
             if replay is not None:
-                failure.rejected_media = rejected_media(
+                self._attribute_rejected_media(
+                    failure,
                     error,
                     kwargs,
-                    replay.history[replay.sent_from :],
-                    chat=False,
-                    provider=self.identity.provider,
-                    endpoint=self.identity.endpoint,
+                    replay,
+                    dispatched if request.rejected_inline_files is not None else None,
                 )
-            raise failure from (None if managed else error)
+            if live_client is None or not live_client.attempted:
+                raise failure from (None if managed else error)
+            screen_failure = failure
         except ProviderError as failure:
             # ResponsesStream has already normalized the failure and identified any rejected media.
+            self._record_codex_failure(failure, auth, allowance_scope)
             self._marked(failure, dashboard=managed and not personal)
-            raise
-        if not accumulator.ended:
-            # The stream stopped before the response ended, so the turn did not finish.
+            if live_client is None or not live_client.attempted:
+                raise
+            screen_failure = failure
+        except (JSONDecodeError, UnicodeDecodeError):
+            # The SDK's SSE decoder retains the undecodable frame on the exception itself.
+            if live_client is None or not live_client.attempted:
+                raise
+            screen_failure = None
+        else:
+            if not accumulator.ended:
+                # The stream stopped before the response ended, so the turn did not finish.
+                return
+            parts = accumulator.finish()
+            stop_reason = responses_stop_reason(parts)
+            completed = parts.status == "completed" and stop_reason not in ABNORMAL_STOP_REASONS
+            received = live_client is not None and live_client.sent
+            for event in finished_turn(
+                self.identity,
+                timer,
+                content=parts.content,
+                reasoning=parts.reasoning,
+                tool_calls=parts.tool_calls,
+                # Do not keep opaque provider replay state from a turn containing a screen.
+                provider_data=None if received else parts.provider_data,
+                meta=replace(parts.meta, cache_routing=cache_routing) if cache_routing is not None else parts.meta,
+                usage=parts.usage,
+                stop_reason=stop_reason,
+                raw_stop_reason=(
+                    ("refusal" if stop_reason == "refusal" else parts.incomplete_reason or parts.status)
+                    if stop_reason in ABNORMAL_STOP_REASONS
+                    else None
+                ),
+            ):
+                if received and completed and isinstance(event, TurnCompleted):
+                    yield replace(event, live_image_received=True)
+                else:
+                    yield event
             return
-        parts = accumulator.finish()
-        stop_reason = responses_stop_reason(parts)
-        for event in finished_turn(
-            self.identity,
-            timer,
-            content=parts.content,
-            reasoning=parts.reasoning,
-            tool_calls=parts.tool_calls,
-            provider_data=parts.provider_data,
-            meta=replace(parts.meta, cache_routing=cache_routing) if cache_routing is not None else parts.meta,
-            usage=parts.usage,
-            stop_reason=stop_reason,
-            raw_stop_reason=(
-                ("refusal" if stop_reason == "refusal" else parts.incomplete_reason or parts.status)
-                if stop_reason in ABNORMAL_STOP_REASONS
-                else None
-            ),
-        ):
-            yield event
+        finally:
+            if allowance_scope is not None and not completed:
+                invalidate_included_usage(allowance_scope)
+        # Keep the failure class and status, not provider echoes or transport frames. Raising inside
+        # the handler, even with `from None`, would retain the original request via __context__.
+        msg = "The live screen request failed."
+        if screen_failure is None:
+            raise ProviderError(msg, provider=self.identity.provider)
+        screen_failure.args = (msg,)
+        screen_failure.provider_code = None
+        screen_failure.__cause__ = screen_failure.__context__ = None
+        raise screen_failure.with_traceback(None)

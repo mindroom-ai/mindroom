@@ -22,7 +22,7 @@
           "extra_kwargs": {
             "api_key": "test-key"
           },
-          "id": "claude-sonnet-5-5",
+          "id": "claude-sonnet-5-6",
           "provider": "anthropic"
         }
       },
@@ -56,12 +56,12 @@
   "requests": [
     {
       "model": {
-        "id": "claude-sonnet-5-5",
+        "id": "claude-sonnet-5-6",
         "provider": "Anthropic"
       },
       "messages": [
         {
-          "content": "<your_role>\n## Your Identity\nYou are Assistant, the MindRoom agent exposed through the OpenAI-compatible API as model `assistant`.\nModel: Anthropic (`claude-sonnet-5-5`).\nIn OpenAI-compatible API contexts, prior turns can appear as plain `role: body` lines; keep sender and role labels as provided.\nFollow your assigned role and any leader-assigned subtasks.\n\nAnswer questions about the team handbook.\n</your_role>\n\nYour replies are shown as Markdown, so format them with Markdown where it helps the reader.\n\n`[meter]` lines are runtime telemetry for your use, not messages; never reply to them.",
+          "content": "<your_role>\n## Your Identity\nYou are Assistant, the MindRoom agent exposed through the OpenAI-compatible API as model `assistant`.\nModel: Anthropic (`claude-sonnet-5-6`).\nIn OpenAI-compatible API contexts, prior turns can appear as plain `role: body` lines; keep sender and role labels as provided.\nFollow your assigned role and any leader-assigned subtasks.\n\nAnswer questions about the team handbook.\n</your_role>\n\nYour replies are shown as Markdown, so format them with Markdown where it helps the reader.\n\n`[meter]` lines are runtime telemetry for your use, not messages; never reply to them.",
           "role": "system"
         },
         {
@@ -116,7 +116,7 @@
         },
         {
           "name": "read_tool_output",
-          "description": "Read pruned or compacted tool output. Omit tool_call_id to search across outputs by query.",
+          "description": "Read current, pruned, or compacted tool output. Omit tool_call_id to search by literal query.",
           "parameters": {
             "type": "object",
             "properties": {

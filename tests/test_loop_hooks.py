@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -12,13 +12,14 @@ from mindroom import loop_hooks
 from mindroom.agent_loop.build import AgentBuild, AgentSurface
 from mindroom.agent_loop.model_loop import ContinueText, LoopEnded, LoopHooks, ModelCallBudget, PassText, StopText
 from mindroom.agent_loop.prompt import PromptSpec
-from mindroom.agent_loop.spec import AgentSpec
+from mindroom.agent_loop.spec import AgentSpec, RunContext, UnstoredSession
 from mindroom.ai_policy import agent_ai_policy_scope
 from mindroom.ai_runtime import (
     queued_message_signal_context,
     queued_notice_on_text_continuation,
     reply_ended_for_follow_up,
 )
+from mindroom.approval.placement import freeze_worker_approval_options
 from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.main import Config
 from mindroom.config.participation import ParticipationConfig
@@ -46,7 +47,7 @@ from mindroom.llm.errors import AuthenticationFailed
 from mindroom.llm.events import ToolCompleted, ToolStarted
 from mindroom.llm.messages import Message, is_continuation_notice, is_queued_notice_message
 from mindroom.llm.provider import DeferredTools, ModelRequest
-from mindroom.llm.runs import FailingTool, RunRecord
+from mindroom.llm.runs import FailingTool, RunRecord, ToolExecution
 from mindroom.llm.tool_search import resolve_call_tool_calls
 from mindroom.loop_hooks import HookTurn, agent_loop_hooks, leader_loop_hooks
 from mindroom.mid_turn import MidTurnGate, MidTurnMode
@@ -65,8 +66,10 @@ from mindroom.tool_system.context_scope import detached_requester_context
 from mindroom.tool_system.invocation import JobAdmission
 from mindroom.tool_system.runtime_context import DetachedRequesterContext, detached_tool_scope, live_config_context
 from mindroom.tool_system.tool_hooks import build_tool_hook_middleware
+from mindroom.tool_system.toolkits import adapt_toolkit
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
-from tests.agent_loop.helpers import add, boom, echo, gated, run_loop, run_record, spec, toolkit
+from mindroom.tools.shell import shell_tools
+from tests.agent_loop.helpers import add, boom, gated, run_loop, run_record, spec, toolkit
 from tests.authorization_helpers import isolated_membership_index
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.history_helpers import replay_settings
@@ -86,6 +89,7 @@ if TYPE_CHECKING:
     from mindroom.judgment.state import JudgmentRequest
     from mindroom.llm.provider import TurnCompleted
     from mindroom.tool_system.invocation import ToolCall, ToolNext
+    from mindroom.tool_system.tool_function import AdaptedToolkit
 
 
 async def _middleware(call: ToolCall, call_next: ToolNext) -> object:
@@ -97,9 +101,9 @@ def _stages(hooks: Sequence[object]) -> list[str]:
     return [hook.__qualname__.split(".")[0] for hook in hooks]
 
 
-def _agent_build(model: ScriptedModel) -> AgentBuild:
+def _agent_build(model: ScriptedModel, *toolkits: AdaptedToolkit) -> AgentBuild:
     return AgentBuild(
-        spec=AgentSpec(id="general", name="General", model=model, system_messages=(), toolkits=()),
+        spec=AgentSpec(id="general", name="General", model=model, system_messages=(), toolkits=toolkits),
         prompt=PromptSpec(role="test", instructions=()),
         request_template=ModelRequest(
             messages=(),
@@ -120,9 +124,9 @@ def _agent_build(model: ScriptedModel) -> AgentBuild:
     )
 
 
-def _built_team(model: ScriptedModel) -> BuiltTeam:
+def _built_team(model: ScriptedModel, *toolkits: AdaptedToolkit) -> BuiltTeam:
     return BuiltTeam(
-        spec=team_spec("squad", "Squad", model, "You lead the squad.", ()),
+        spec=team_spec("squad", "Squad", model, "You lead the squad.", (), toolkits=toolkits),
         history_settings=replay_settings(),
         timezone="UTC",
         leader_middleware=(_middleware,),
@@ -141,7 +145,7 @@ def _hook_turn(config: Config, paths: RuntimePaths, *, storage: RunStorage | Non
     )
 
 
-def test_agent_and_leader_runs_install_their_hooks_in_order(tmp_path: Path) -> None:
+def test_agent_and_leader_runs_install_their_hooks_in_order(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Both runs share one policy; the leader has no gate, job definitions, or tool search.
 
     The job definitions project first, so the participation decision and mid-turn compaction see the definitions the
@@ -154,15 +158,21 @@ def test_agent_and_leader_runs_install_their_hooks_in_order(tmp_path: Path) -> N
         runtime_paths,
     )
     model = ScriptedModel([])
-    build = _agent_build(model)
+    shell = adapt_toolkit(shell_tools()(runtime_paths=runtime_paths, named_workers=True), key="shell")
+    build = _agent_build(model, shell)
     turn = _hook_turn(config, runtime_paths)
+    settled = Mock()
+    settled.attach_mock(Mock(wraps=freeze_worker_approval_options), "freeze")
+    settled.attach_mock(Mock(wraps=settle_compaction_at_loop_end), "compact")
+    monkeypatch.setattr(loop_hooks, "freeze_worker_approval_options", settled.freeze)
+    monkeypatch.setattr(loop_hooks, "settle_compaction_at_loop_end", settled.compact)
 
     agent = agent_loop_hooks(
         build,
         turn,
         participation=ParticipationGate(),
     )
-    leader = leader_loop_hooks(_built_team(model), turn)
+    leader = leader_loop_hooks(_built_team(model, shell), turn)
 
     assert _stages(agent.before_request) == [
         "child_usage_hook",
@@ -189,18 +199,37 @@ def test_agent_and_leader_runs_install_their_hooks_in_order(tmp_path: Path) -> N
     assert agent.tool_middleware[1:] == leader.tool_middleware == (_middleware,)
     for hooks in (agent, leader):
         assert hooks.on_run_start is carry_live_compaction_request
-        assert _stages(hooks.after_turn) == ["native_compaction_after_turn_hook"]
+        assert hooks.optional_input is not None
+        assert _stages(hooks.after_turn) == ["unread_tool_result_hooks", "native_compaction_after_turn_hook"]
         assert _stages(hooks.after_tool_batch) == ["queued_notice_after_tool_batch", "job_notice_hook"]
         assert _stages(hooks.on_resume_entry) == ["queued_notice_on_resume_entry"]
-        assert hooks.on_loop_end is settle_compaction_at_loop_end
+        record = run_record()
+        tool = ToolExecution(tool_call_id="worker", tool_name="run_worker_command", requires_confirmation=True)
+        record.tools = [tool]
+        run = RunContext(run_id=record.run_id, session=UnstoredSession("session"))
+        assert hooks.on_loop_end is not None
+        settled.reset_mock()
+        hooks.on_loop_end([], record, run, paused=True, interrupted=False, results_unsent=True)
+        assert tool.worker_approval_options == {}
+        assert [entry[0] for entry in settled.mock_calls] == ["freeze", "compact"]
 
 
 @pytest.mark.asyncio
-async def test_headless_leader_batch_policy_runs_before_per_call_hooks(tmp_path: Path) -> None:
+@pytest.mark.parametrize("registered_toolkit", ["shell", "other"], ids=["worker", "homonym"])
+async def test_headless_leader_batch_policy_runs_before_per_call_hooks(
+    tmp_path: Path,
+    registered_toolkit: str,
+) -> None:
     """The shared planner sees admitted siblings and can decline them without per-call middleware or a pause."""
     paths = test_runtime_paths(tmp_path)
     config = bind_runtime_paths(Config(), paths)
     seen: list[tuple[str, str]] = []
+    policy_name = "run_shell_command" if registered_toolkit == "shell" else "run_worker_command"
+
+    async def run_worker_command(worker: str, args: str) -> str:
+        assert worker == "box"
+        return args
+
     agent_name = "squad"
     requester = "@alice:example.org"
     session = "session-1"
@@ -208,14 +237,15 @@ async def test_headless_leader_batch_policy_runs_before_per_call_hooks(tmp_path:
     @hook(EVENT_TOOL_BEFORE_BATCH, agents=(agent_name,))
     async def plan(ctx: ToolBeforeBatchContext) -> None:
         assert [(call.index, call.tool_name, call.paused) for call in ctx.calls] == [
-            (1, "echo", False),
+            (1, policy_name, False),
             (2, "boom", False),
             (3, "add", True),
         ]
         assert (ctx.agent_name, ctx.requester_id, ctx.session_id) == (agent_name, requester, session)
         assert (ctx.room_id, ctx.thread_id, ctx.shown) == (None, None, False)
+        assert ctx.calls[0].arguments == {"worker": "box", "args": "done"}
         for call in ctx.calls:
-            if call.tool_name != "echo":
+            if call.tool_name != policy_name:
                 call.decline("Run echo by itself.")
 
     @hook(EVENT_TOOL_BEFORE_CALL)
@@ -238,7 +268,7 @@ async def test_headless_leader_batch_policy_runs_before_per_call_hooks(tmp_path:
         [
             calls(
                 tool_call("missing", "missing"),
-                tool_call("echo", "echo", text="done"),
+                tool_call("run_worker_command", "echo", worker="box", args="done"),
                 tool_call("boom", "declined", reason="never ran"),
                 tool_call("add", "declined-gate", a=1, b=2),
             ),
@@ -249,7 +279,13 @@ async def test_headless_leader_batch_policy_runs_before_per_call_hooks(tmp_path:
     record = run_record()
     record.failing_tools = {"boom": FailingTool(failures=2), "add": FailingTool(failures=3)}
     messages = [Message(role="user", content="Work on this.")]
-    agent = spec(model, toolkit(echo, boom), gated(add), max_tool_calls_per_turn=3)
+    agent = spec(
+        model,
+        toolkit(run_worker_command, name=registered_toolkit, registered_toolkit=registered_toolkit),
+        toolkit(boom),
+        gated(add),
+        max_tool_calls_per_turn=3,
+    )
     built = replace(_built_team(model), leader_middleware=middleware, tool_hook_registry=plugins.hooks)
     hooks = leader_loop_hooks(built, turn)
     detached = DetachedRequesterContext(
@@ -281,8 +317,8 @@ async def test_headless_leader_batch_policy_runs_before_per_call_hooks(tmp_path:
         *((ToolStarted, call_id) for call_id in ("missing", "echo", "declined", "declined-gate")),
         *((ToolCompleted, call_id) for call_id in ("missing", "declined", "declined-gate", "echo")),
     ]
-    assert {phase for phase, name in seen if name == "echo"} == {"before", "after", "transform"}
-    assert len(seen) == 3
+    assert seen == [(phase, policy_name) for phase in ("before", "transform", "after")]
+    assert "run_worker_command" in {tool.tool_name for tool in record.tools}
     assert record.counted_tool_calls == 3
     assert not record.requirements
     assert record.failing_tools == {"boom": FailingTool(failures=2), "add": FailingTool(failures=3)}

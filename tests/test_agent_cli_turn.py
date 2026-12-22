@@ -9,6 +9,7 @@ import os
 import socket
 import subprocess
 import time
+import weakref
 from contextvars import ContextVar
 from dataclasses import replace
 from typing import TYPE_CHECKING, Never
@@ -36,6 +37,7 @@ from mindroom.agent_cli.session import (
     CliAuthenticationError,
     CliBashWindowRequiredError,
     CliCallConflictError,
+    CliCatalogReloadedError,
     CliOperationError,
     CliTurnOwner,
     TurnToolRegistry,
@@ -46,7 +48,8 @@ from mindroom.agent_cli.shell_contract import (
     current_agent_cli_shell_env,
 )
 from mindroom.api.agent_cli import bind_agent_cli_registry, router
-from mindroom.cancellation import request_task_cancel
+from mindroom.cancellation import current_task_is_process_shutdown, request_task_cancel
+from mindroom.config.main import Config
 from mindroom.custom_tools.calculator import CalculatorTools
 from mindroom.custom_tools.sleep import SleepTools
 from mindroom.history.storage import remove_history_of_redacted_events
@@ -76,12 +79,13 @@ from mindroom.tool_system.output_files import ToolOutputFilePolicy
 from mindroom.tool_system.owner_tools import tool_output_offer
 from mindroom.tool_system.progress import report_tool_progress
 from mindroom.tool_system.tool_access import ToolKey
-from mindroom.tool_system.tool_function import ToolGate, ToolOutcome, ToolValue
+from mindroom.tool_system.tool_function import ToolGate, ToolOutcome, ToolReceiptText, ToolValue
 from mindroom.tool_system.toolkits import adapt_toolkit, configure_toolkit_functions
+from mindroom.workers.runtime import idle_worker_cleanup_owner
 from tests.agent_tool_helpers import detached_policy, pause_final_progress
 from tests.history_helpers import seed_folded_tool_output
 from tests.minimal_agent_fixtures import capture_bash_batch, cli_window, run_bash_batch, settled_receipt
-from tests.support.common import SETTLE_TIMEOUT_SECONDS
+from tests.support.common import SETTLE_TIMEOUT_SECONDS, gc_paused
 from tests.support.sessions import stored_session_state
 from tests.support.turn_inputs import live_turn_tools_for_test
 from tests.test_agent_cli_shell_access import running_api  # noqa: F401 - pytest fixture
@@ -199,12 +203,12 @@ async def test_outer_shell_cli_nested_shell_cli_mutation_and_late_rejection(
 
 
 def test_cli_operations_select_filesystem_by_its_other_names() -> None:
-    """A call, a description, and a search naming file or coding address the catalog's filesystem toolkit."""
+    """Toolkit-only fields normalize aliases; describe retains the possible exact function spelling."""
     call = ToolCallOperation(operation="tools.call", call_id=uuid4(), toolkit="coding", function="read_file")
     describe = ToolDescribeOperation(operation="tools.describe", toolkit="file", function="read_file")
     search = ToolSearchOperation(operation="tools.search", query="read", toolkit="coding")
 
-    assert (call.toolkit, describe.toolkit, search.toolkit) == ("filesystem", "filesystem", "filesystem")
+    assert (call.toolkit, describe.toolkit, search.toolkit) == ("filesystem", "file", "filesystem")
     assert ToolSearchOperation(operation="tools.search", query="read").toolkit is None
 
 
@@ -454,6 +458,7 @@ async def test_cli_keyword_hint_preserves_job_and_output_arguments(tmp_path: Pat
             typo = await _start_call(owner, "calls", "room_info", roomd="room", raw_result=raw_result)
             failed = await owner.get_call(str(typo["call_id"]), wait=SETTLE_TIMEOUT_SECONDS, window=cli_window())
             assert failed["status"] == "failed"
+            assert failed["error_kind"] is None
             assert (
                 failed["outcome"] == 'Invalid tool arguments: Unexpected property "roomd" at $; did you mean "room_id"?'
             )
@@ -1298,11 +1303,13 @@ async def test_write_failure_prevents_shell_and_inner_effects(
     ("failure", "limit", "text", "failed"),
     [
         (None, None, "work", False),
+        (None, None, ToolReceiptText("[Checked]\nStill running"), False),
+        (None, None, ToolReceiptText(""), False),
         (RuntimeError("worker unavailable"), None, "worker unavailable", True),
         (TimeoutError(), None, "TimeoutError", True),
         (None, 0, "Tool call limit reached", True),
     ],
-    ids=["succeeded", "raised", "raised_without_text", "over_the_call_limit"],
+    ids=["succeeded", "rewritten_handoff", "empty_handoff", "raised", "raised_without_text", "over_the_call_limit"],
 )
 async def test_a_failed_shell_call_answers_its_bash_call_as_failed(
     tmp_path: Path,
@@ -1319,7 +1326,7 @@ async def test_a_failed_shell_call_answers_its_bash_call_as_failed(
     async def run_shell_command(args: str, tail: int = 100) -> str:
         if failure is not None:
             raise failure
-        return args
+        return text
 
     catalog = await _catalog(tmp_path, [_toolkit("shell", run_shell_command)], max_tool_calls_per_turn=limit)
     catalog.store = create_agent_state_storage("helper", tmp_path)
@@ -1335,16 +1342,54 @@ async def test_a_failed_shell_call_answers_its_bash_call_as_failed(
             record = await run_bash_batch(owner, "work")
         [bash] = record.tools or []
         assert (bash.tool_name, bash.result, bash.is_error) == ("bash", text, failed)
+        assert type(bash.result) is type(text)
         [result] = [message for message in record.messages if message.role == "tool"]
-        assert (result.content, result.tool_call_error) == (text, failed)
+        shown = text or "The tool call succeeded with no text output."
+        assert (result.content, result.tool_call_error) == (shown, failed)
+        assert type(result.content) is type(shown)
         await owner.checkpoint.persist("bash-0", refresh=True)
         assert catalog.store is not None
         saved = catalog.store.get_run("run")
         assert saved is not None
         assert [(tool.result, tool.is_error) for tool in saved.tools or ()] == [(text, failed)]
-        assert (saved.messages[-1].content, saved.messages[-1].tool_call_error) == (text, failed)
+        assert (saved.messages[-1].content, saved.messages[-1].tool_call_error) == (shown, failed)
     finally:
         await owner.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("end", ["retire", "close", "close-during-bash"])
+async def test_owner_bound_bash_batch_is_freed_without_a_garbage_collection(tmp_path: Path, end: str) -> None:
+    """The last provider Bash batch cannot keep its owner and catalog alive after retirement or terminal close."""
+    running, release = asyncio.Event(), asyncio.Event()
+
+    async def run_shell_command(args: str) -> str:
+        running.set()
+        await release.wait()
+        return args
+
+    with gc_paused():
+        owner = await _native_owner(tmp_path, [], _allow, extra_toolkits=(_toolkit("shell", run_shell_command),))
+        released = [weakref.ref(owner), weakref.ref(owner.catalog)]
+        async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+            if end == "close-during-bash":
+                async with asyncio.TaskGroup() as tasks:
+                    batch = tasks.create_task(run_bash_batch(owner, "work"))
+                    await running.wait()
+                    tasks.create_task(owner.close())
+                    await asyncio.sleep(0)  # Close revokes the owner before the shell returns.
+                    release.set()
+                record = batch.result()
+            else:
+                release.set()
+                record = await run_bash_batch(owner, "work")
+                if end == "retire":
+                    await owner.retire_binding()
+                else:
+                    await owner.close()
+        assert [(tool.tool_name, tool.result) for tool in record.tools or ()] == [("bash", "work")]
+        del owner
+        assert [reference() for reference in released] == [None, None]
 
 
 def _run_cli(env: dict[str, str], *argv: str) -> subprocess.CompletedProcess[str]:
@@ -1851,6 +1896,88 @@ async def test_cursor_discovery_and_deferred_describe_require_window(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("scratch_configured", [False, True], ids=["refused", "filtered"])
+async def test_missing_worker_command_reports_only_a_real_auxiliary_scratch_refusal(
+    tmp_path: Path,
+    scratch_configured: bool,
+) -> None:
+    """A catalog miss cannot authorize a filtered worker command or invent a refusal from the wrong backend."""
+
+    async def run_shell_command(args: str) -> str:
+        pytest.fail(f"The ordinary shell must not receive this worker call: {args}")
+
+    async def run_worker_command(worker: str, args: str) -> str:
+        pytest.fail(f"The filtered worker command must not run: {worker}, {args}")
+
+    catalog = await _catalog(
+        tmp_path,
+        [_toolkit("shell", run_shell_command, run_worker_command)],
+        include=lambda function: function.name != "run_worker_command",
+    )
+    context = catalog.runtime_context
+    assert context is not None
+    config = Config.model_validate(
+        {
+            "defaults": {"allow_shell_without_worker": True},
+            "agents": {
+                "helper": {"display_name": "Helper", "tools": ["shell"], "worker_tools": [], "named_workers": 1},
+            },
+        },
+    )
+    worker_env = {
+        "MINDROOM_WORKER_BACKEND": "docker",
+        "MINDROOM_SCRATCH_WORKER_BACKEND": "kubernetes",
+        "MINDROOM_SANDBOX_PROXY_TOKEN": "test-docker-token",
+        "MINDROOM_SCRATCH_WORKER_AUTH_TOKEN": "test-scratch-token",
+    }
+    if scratch_configured:
+        worker_env["MINDROOM_KUBERNETES_SCRATCH_WORKER_URL_TEMPLATE"] = "https://workers.example.org/{worker}"
+    catalog.authority = replace(
+        context,
+        config=config,
+        runtime_paths=replace(context.runtime_paths, process_env=worker_env),
+        turn_id="turn",
+        _matrix_reply_available=True,
+        _interactive_reply_author=(context.requester_id, context.requester_id),
+    )
+
+    async def authorize(key, arguments):
+        await catalog.bind(key)
+
+    owner = live_turn_tools_for_test(
+        CliTurnOwner(context.execution_identity, "turn", "run"),
+        catalog=catalog,
+        authorize=authorize,
+        output_file_policy=None,
+    )
+    try:
+        with idle_worker_cleanup_owner(auxiliary_scratch=True):
+            async with owner._window("worker-bash") as window:
+                queued = await owner.operation(
+                    window=window,
+                    operation=ToolCallOperation(
+                        operation="tools.call",
+                        call_id=uuid4(),
+                        toolkit="shell",
+                        function="run_worker_command",
+                        arguments={"worker": "build", "args": "true"},
+                    ),
+                )
+                receipt = await settled_receipt(owner, queued["call_id"])
+        assert receipt["status"] == "failed"
+        if scratch_configured:
+            assert receipt.get("error_kind") is None
+            assert receipt["outcome"] == (
+                "Toolkit 'shell' has no function 'run_worker_command'; its functions: run_shell_command"
+            )
+        else:
+            assert receipt["error_kind"] == "named_worker_refusal"
+            assert receipt["outcome"] == "Auxiliary scratch requires MINDROOM_KUBERNETES_SCRATCH_WORKER_URL_TEMPLATE."
+    finally:
+        await owner.close()
+
+
+@pytest.mark.asyncio
 async def test_refused_tool_requests_are_caller_safe_rejections(tmp_path: Path) -> None:
     """Revoked authority cannot expose the denial reason or disclose argument validation details."""
 
@@ -2248,24 +2375,28 @@ async def test_nested_shell_submits_child_after_outer_shell_returns(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("before_start", [False, True])
+@pytest.mark.parametrize("inferred", [False, True], ids=["qualified", "inferred"])
 async def test_admitted_describe_waiter_settles_when_its_task_is_cancelled(
     tmp_path: Path,
     *,
     before_start: bool,
+    inferred: bool,
 ) -> None:
 
-    factory_entered = asyncio.Event()
-    catalog = await _catalog(tmp_path, [])
+    entered = asyncio.Event()
+    catalog = await _catalog(tmp_path, [_toolkit("prepared", _named_tool("selected"))] if inferred else [])
 
-    async def factory():
-        factory_entered.set()
+    async def block():
+        entered.set()
         await asyncio.Event().wait()
-        pytest.fail("cancelled factory must not finish")
+        pytest.fail("cancelled description must not finish")
 
-    catalog.add_deferred(DeferredAgentToolkit("deferred", "Deferred tools", factory))
+    if not inferred:
+        catalog.add_deferred(DeferredAgentToolkit("deferred", "Deferred tools", block))
 
-    async def authorize(key, arguments):
-        return None
+    async def authorize(_key, _arguments):
+        if inferred:
+            await block()
 
     owner = live_turn_tools_for_test(
         CliTurnOwner(catalog.runtime_context.execution_identity, "turn", "run"),
@@ -2280,8 +2411,8 @@ async def test_admitted_describe_waiter_settles_when_its_task_is_cancelled(
                     window=window,
                     operation=ToolDescribeOperation(
                         operation="tools.describe",
-                        toolkit="deferred",
-                        function="selected",
+                        toolkit="selected" if inferred else "deferred",
+                        function=None if inferred else "selected",
                     ),
                 ),
             )
@@ -2292,9 +2423,9 @@ async def test_admitted_describe_waiter_settles_when_its_task_is_cancelled(
                 for task in owner._active:
                     task.cancel()
             else:
-                await factory_entered.wait()
+                await entered.wait()
             await owner.close()
-        assert factory_entered.is_set() is not before_start
+        assert entered.is_set() is not before_start
         assert describe.done(), "owner teardown abandoned its admitted describe HTTP waiter"
         with pytest.raises(CliAuthenticationError):
             await describe
@@ -2485,13 +2616,75 @@ def _named_tool(name: str) -> Callable[[], str]:
     return fn
 
 
-def _deferred_toolkit(name: str, tools: list[object], loaded: list[str] | None = None) -> DeferredAgentToolkit:
+def _deferred_toolkit(
+    name: str,
+    tools: list[object],
+    loaded: list[str] | None = None,
+    *,
+    functions: frozenset[str] | None = None,
+) -> DeferredAgentToolkit:
     async def factory():
         if loaded is not None:
             loaded.append(name)
         return adapt_toolkit(Toolkit(name=name, tools=tools))
 
-    return DeferredAgentToolkit(name, name, factory)
+    return DeferredAgentToolkit(name, name, factory, functions)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("failure", "status", "detail"),
+    [
+        pytest.param(OSError("private settings"), 422, "No toolkit 'read_digest'", id="io"),
+        pytest.param(PermissionError("private policy"), 422, "No toolkit 'read_digest'", id="denied"),
+        pytest.param(CliAuthenticationError("private authority"), 401, "Agent CLI authority is unavailable", id="auth"),
+        pytest.param(CliCatalogReloadedError("Configuration reloaded"), 422, "Configuration reloaded", id="reload"),
+        pytest.param(None, 422, "Invalid Agent CLI operation", id="stale"),
+    ],
+)
+async def test_inferred_describe_does_not_expose_setup_errors_or_mask_control_flow(
+    tmp_path: Path,
+    failure: Exception | None,
+    status: int,
+    detail: str,
+) -> None:
+    catalog = await _catalog(tmp_path, [_toolkit("gazette", _named_tool("read_digest"))])
+
+    async def authorize(key, _arguments):
+        if key == ToolKey("gazette", "read_digest"):
+            if failure is not None:
+                raise failure
+            owner.end_run_for_reload()
+
+    owner = live_turn_tools_for_test(
+        CliTurnOwner(catalog.runtime_context.execution_identity, "turn", "run"),
+        catalog=catalog,
+        authorize=authorize,
+        output_file_policy=ToolOutputFilePolicy(tmp_path / "workspace"),
+    )
+    registry = TurnToolRegistry()
+    registry.register(owner)
+    grant = owner.issue(now_ns=time.time_ns(), expires_at_ns=time.time_ns() + 10**12)
+    app = FastAPI()
+    app.include_router(router)
+    bind_agent_cli_registry(app, registry)
+    try:
+        metadata = catalog.metadata()
+        async with (
+            owner._window("bash") as window,
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),
+                base_url="http://test",
+                headers={"Authorization": f"Bearer {grant.raw_token}", AGENT_CLI_WINDOW_HEADER: window},
+            ) as client,
+        ):
+            request = {"operation": "tools.describe", "toolkit": "read_digest", "require_single": True}
+            response = await client.post("/api/agent-cli/operations", json=request)
+            assert response.status_code == status
+            assert response.json() == {"detail": detail}
+            assert catalog.metadata() == metadata
+    finally:
+        await owner.close()
 
 
 @pytest.mark.asyncio
@@ -2518,7 +2711,7 @@ async def test_describe_without_function_resolves_singletons_and_dedups_overflow
                 ("attachments", ("attachments", "attachment")),
                 ("workflow", ("workflow", "workflow_write")),
             ):
-                op = ToolDescribeOperation(operation="tools.describe", toolkit=toolkit)
+                op = ToolDescribeOperation(operation="tools.describe", toolkit=toolkit, require_single=True)
                 described = await owner.operation(window=window, operation=op)
                 assert (described["toolkit"], described["function"]) == expected
                 assert "output_schema" not in described
@@ -2544,6 +2737,168 @@ async def test_describe_without_function_resolves_singletons_and_dedups_overflow
     finally:
         await owner.close()
     assert loaded == ["attachments", "workflow"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prepared", [False, True], ids=["deferred", "already-prepared"])
+@pytest.mark.parametrize("singleton", [False, True], ids=["multi", "singleton"])
+async def test_exact_function_collision_uses_bound_toolkit_cardinality(
+    tmp_path: Path,
+    *,
+    prepared: bool,
+    singleton: bool,
+) -> None:
+    """A bare collision never builds a toolkit; checked cardinality can allow an exact call later."""
+    loaded: list[str] = []
+    name = "mcp_almanac"
+    catalog = await _catalog(tmp_path, [_toolkit("mcp_library", _named_tool(name))])
+    names = ["read_index"] if singleton else ["read_index", "read_entry"]
+    catalog.add_deferred(
+        _deferred_toolkit(
+            name,
+            [_named_tool(function) for function in names],
+            loaded,
+            functions=frozenset({"read_index", "read_entry"}),
+        ),
+    )
+    catalog.add_deferred(
+        _deferred_toolkit("unrelated", [_named_tool("read_other")], loaded, functions=frozenset({"read_other"})),
+    )
+    owner = live_turn_tools_for_test(
+        CliTurnOwner(catalog.runtime_context.execution_identity, "turn", "run"),
+        catalog=catalog,
+        authorize=_allow,
+        output_file_policy=ToolOutputFilePolicy(tmp_path / "workspace"),
+    )
+    try:
+        async with owner._window("bash") as window:
+            selector = ToolDescribeOperation(operation="tools.describe", toolkit=name, require_single=True)
+            explicit = selector.model_copy(update={"function": "read_index"})
+            discovery = selector.model_copy(update={"require_single": False})
+            if prepared:
+                await owner.operation(window=window, operation=explicit)
+            else:
+                with pytest.raises(CliOperationError, match=r"^Tool is unavailable$"):
+                    await owner.operation(window=window, operation=selector)
+                assert loaded == []
+                await owner.operation(window=window, operation=discovery)
+            qualified = selector.model_copy(update={"toolkit": "mcp_library", "function": name})
+            exact = await owner.operation(window=window, operation=qualified)
+            assert (exact["toolkit"], exact["function"]) == ("mcp_library", name)
+            if singleton:
+                with pytest.raises(CliOperationError, match=r"^Tool is unavailable$"):
+                    await owner.operation(window=window, operation=selector)
+            else:
+                assert await owner.operation(window=window, operation=selector) == exact
+            assert loaded == [name]
+
+            local = await owner.operation(window=window, operation=explicit)
+            assert (local["toolkit"], local["function"]) == (name, "read_index")
+            group = await owner.operation(window=window, operation=discovery)
+            if singleton:
+                assert group == local
+            else:
+                assert isinstance(functions := group["functions"], list)
+                assert {function["function"] for function in functions} == set(names)
+            assert loaded == [name]
+    finally:
+        await owner.close()
+
+
+@pytest.mark.asyncio
+async def test_cold_multi_function_shorthand_cannot_select_its_own_exact_name(tmp_path: Path) -> None:
+    """An exact match discovered by the cold lookup is eligible only on a later lookup."""
+    catalog = await _catalog(tmp_path, [])
+    catalog.add_deferred(_deferred_toolkit("scheduler", [_named_tool("scheduler"), _named_tool("list_schedules")]))
+    owner = live_turn_tools_for_test(
+        CliTurnOwner(catalog.runtime_context.execution_identity, "turn", "run"),
+        catalog=catalog,
+        authorize=_allow,
+        output_file_policy=ToolOutputFilePolicy(tmp_path / "workspace"),
+    )
+    try:
+        async with owner._window("bash") as window:
+            selector = ToolDescribeOperation(operation="tools.describe", toolkit="scheduler", require_single=True)
+            assert not catalog.prepared_keys("scheduler")
+            with pytest.raises(
+                CliOperationError,
+                match=r"^Toolkit 'scheduler' has multiple functions: list_schedules, scheduler; specify TOOLKIT\.FUNCTION$",
+            ):
+                await owner.operation(window=window, operation=selector)
+            descriptor = await owner.operation(window=window, operation=selector)
+            assert (descriptor["toolkit"], descriptor["function"]) == ("scheduler", "scheduler")
+    finally:
+        await owner.close()
+
+
+@pytest.mark.asyncio
+async def test_unbuilt_singleton_shorthand_does_not_open_a_competing_namespace(tmp_path: Path) -> None:
+    """A named singleton can load beside an opaque toolkit, but not when a prepared function owns its name."""
+    loaded: list[str] = []
+    catalog = await _catalog(tmp_path, [_toolkit("other", _named_tool("press"), _named_tool("inspect"))])
+    for name, actual in (("capture", "screenshot"), ("sleep", "sleep"), ("press", "press_copy")):
+        catalog.add_deferred(
+            _deferred_toolkit(name, [_named_tool(actual)], loaded, functions=frozenset({name, actual})),
+        )
+    owner = live_turn_tools_for_test(
+        CliTurnOwner(catalog.runtime_context.execution_identity, "turn", "run"),
+        catalog=catalog,
+        authorize=_allow,
+        output_file_policy=ToolOutputFilePolicy(tmp_path / "workspace"),
+    )
+    try:
+        async with owner._window("bash") as window:
+            for name, actual in (("capture", "screenshot"), ("sleep", "sleep")):
+                if name == "sleep":
+                    catalog.add_deferred(_deferred_toolkit("opaque", [_named_tool("read_other")], loaded))
+                selector = ToolDescribeOperation(operation="tools.describe", toolkit=name, require_single=True)
+                described = await owner.operation(window=window, operation=selector)
+                qualified = selector.model_copy(update={"function": actual})
+                assert described == await owner.operation(window=window, operation=qualified)
+            for name, message in (
+                ("press", "Tool is unavailable"),
+                ("inspect", "No toolkit 'inspect'"),
+                ("absent", "No toolkit 'absent'"),
+            ):
+                selector = ToolDescribeOperation(operation="tools.describe", toolkit=name, require_single=True)
+                with pytest.raises(CliOperationError, match=f"^{message}$"):
+                    await owner.operation(window=window, operation=selector)
+    finally:
+        await owner.close()
+    assert loaded == ["capture", "sleep"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("declared_names", [frozenset({"sleep"}), None], ids=["explicit-competitor", "opaque"])
+async def test_prepared_singleton_shorthand_checks_only_explicit_deferred_collisions(
+    tmp_path: Path,
+    declared_names: frozenset[str] | None,
+) -> None:
+    """Opaque toolkits do not block singleton shorthand; explicit colliders do without being built."""
+    loaded: list[str] = []
+    catalog = await _catalog(tmp_path, [_toolkit("sleep", _named_tool("sleep"))])
+    catalog.add_deferred(_deferred_toolkit("other", [_named_tool("read_other")], loaded, functions=declared_names))
+    owner = live_turn_tools_for_test(
+        CliTurnOwner(catalog.runtime_context.execution_identity, "turn", "run"),
+        catalog=catalog,
+        authorize=_allow,
+        output_file_policy=ToolOutputFilePolicy(tmp_path / "workspace"),
+    )
+    try:
+        async with owner._window("bash") as window:
+            selector = ToolDescribeOperation(operation="tools.describe", toolkit="sleep", require_single=True)
+            explicit = selector.model_copy(update={"function": "sleep"})
+            descriptor = await owner.operation(window=window, operation=explicit)
+            discovery = selector.model_copy(update={"require_single": False})
+            assert await owner.operation(window=window, operation=discovery) == descriptor
+            if declared_names is None:
+                assert await owner.operation(window=window, operation=selector) == descriptor
+            else:
+                with pytest.raises(CliOperationError, match=r"^Tool is unavailable$"):
+                    await owner.operation(window=window, operation=selector)
+            assert loaded == []
+    finally:
+        await owner.close()
 
 
 @pytest.mark.asyncio
@@ -2586,9 +2941,17 @@ async def test_single_function_resolution_rejects_ambiguous_missing_and_empty_to
     loaded: list[str] = []
     catalog = await _catalog(
         tmp_path,
-        [adapt_toolkit(Toolkit(name="multi", tools=[_named_tool("multi"), _named_tool("alpha")]))],
+        [
+            _toolkit("multi", _named_tool("beta"), _named_tool("alpha")),
+            _toolkit("collision", _named_tool("solo")),
+            _toolkit("other", _named_tool("collision"), _named_tool("file"), _named_tool("press_copy")),
+            _toolkit("filesystem", _named_tool("read_file")),
+        ],
     )
-    catalog.add_deferred(_deferred_toolkit("empty", [], loaded))
+    catalog.add_deferred(_deferred_toolkit("empty", [], loaded, functions=frozenset()))
+    catalog.add_deferred(
+        _deferred_toolkit("press", [_named_tool("press_copy")], loaded, functions=frozenset({"press_copy"})),
+    )
     owner = live_turn_tools_for_test(
         CliTurnOwner(catalog.runtime_context.execution_identity, "turn", "run"),
         catalog=catalog,
@@ -2598,10 +2961,13 @@ async def test_single_function_resolution_rejects_ambiguous_missing_and_empty_to
     try:
         async with owner._window("bash") as window:
             for toolkit, pattern in (
-                ("multi", r"^Toolkit 'multi' has multiple functions: alpha, multi; specify TOOLKIT\.FUNCTION$"),
+                ("multi", r"^Toolkit 'multi' has multiple functions: alpha, beta; specify TOOLKIT\.FUNCTION$"),
+                ("collision", r"^Tool is unavailable$"),
+                ("file", r"^Tool is unavailable$"),
+                ("press_copy", r"^No toolkit 'press_copy'$"),
                 ("missing", r"^No toolkit 'missing'$"),
-                ("empty", r"^No toolkit 'empty'$"),
-                ("empty", r"^No toolkit 'empty'$"),
+                ("empty", r"^Tool is unavailable$"),
+                ("empty", r"^Tool is unavailable$"),
             ):
                 with pytest.raises(CliOperationError, match=pattern):
                     await owner.operation(
@@ -2609,9 +2975,14 @@ async def test_single_function_resolution_rejects_ambiguous_missing_and_empty_to
                         operation=ToolDescribeOperation(
                             operation="tools.describe",
                             toolkit=toolkit,
-                            require_single=toolkit == "multi",
+                            require_single=toolkit in {"multi", "collision", "file"},
                         ),
                     )
+            described = await owner.operation(
+                window=window,
+                operation=ToolDescribeOperation(operation="tools.describe", toolkit="file", function="read_file"),
+            )
+            assert (described["toolkit"], described["function"]) == ("filesystem", "read_file")
     finally:
         await owner.close()
     assert loaded == ["empty"]
@@ -2636,11 +3007,21 @@ async def test_cli_and_python_discover_multi_function_toolkits(
 
     loaded: list[str] = []
     large_text = "📄" * (19000 if paged else 1)
-    parameters = {"type": "object", "description": large_text}
-    read = passthrough_tool(name="read", parameters=parameters)(lambda **_: None)
+    parameters = {"type": "object", "description": large_text, "properties": {"function": {"type": "string"}}}
+    read = passthrough_tool(name="polish", parameters=parameters)(lambda **kwargs: kwargs["function"])
     other = _toolkit("other", _named_tool("solo"))
     owner = await _native_owner(tmp_path, [], authorize, extra_toolkits=(other,))
-    owner.catalog.add_deferred(_deferred_toolkit("desktop", [read, _named_tool("control"), hidden], loaded))
+    owner.catalog.add_deferred(
+        _deferred_toolkit(
+            "desktop",
+            [read, _named_tool("desktop"), hidden],
+            loaded,
+            functions=frozenset({"polish", "desktop", "hidden"}),
+        ),
+    )
+    owner.catalog.add_deferred(
+        _deferred_toolkit("unrelated", [_named_tool("rest")], loaded, functions=frozenset({"rest"})),
+    )
     running_api.register(owner)
     grant = owner.issue(now_ns=time.time_ns(), expires_at_ns=time.time_ns() + 10**12)
     address = get_api_server_address()
@@ -2656,29 +3037,40 @@ async def test_cli_and_python_discover_multi_function_toolkits(
             assert listing["next_cursor"] is None
             assert loaded == []
 
+            assert await asyncio.to_thread(cli_main, ["tools", "call", "polish", '{"function":"first"}']) != 0
+            assert "No toolkit 'polish'" in capsys.readouterr().err
+            assert loaded == []
+            assert await asyncio.to_thread(cli_main, ["tools", "call", "desktop.polish", '{"function":"first"}']) == 0
+            receipt = json.loads(capsys.readouterr().out)
+            assert (receipt["toolkit"], receipt["function"], receipt["outcome"]) == ("desktop", "polish", "first")
+            code = "[tool('polish', function='second'), tool('desktop.polish', function='second'), tool('desktop')]"
+            assert await asyncio.to_thread(cli_main, ["python", "-c", code]) == 0
+            assert json.loads(capsys.readouterr().out) == ["second", "second", "desktop"]
+            assert loaded == ["desktop"]
+
             assert await asyncio.to_thread(cli_main, ["tools", "describe", "desktop"]) == 0
             described = json.loads(capsys.readouterr().out)
             assert described["toolkit"] == "desktop"
             if paged:
                 assert described["context"]["operation"] == "context.read"
             else:
-                assert [entry["function"] for entry in described["functions"]] == ["control", "read"]
+                assert [entry["function"] for entry in described["functions"]] == ["desktop", "polish"]
             assert loaded == ["desktop"]
 
             assert await asyncio.to_thread(cli_main, cli_list) == 0
             first = json.loads(capsys.readouterr().out)
-            assert first["items"][0]["function"] == "read"
+            assert first["items"][0]["function"] == "polish"
             assert await asyncio.to_thread(cli_main, [*cli_list, "--cursor", first["next_cursor"]]) == 0
-            assert json.loads(capsys.readouterr().out)["items"][0]["function"] == "control"
+            assert json.loads(capsys.readouterr().out)["items"][0]["function"] == "desktop"
 
             code = """assert any(row["toolkit"] == "other" for row in list_tools())
 assert any(row["toolkit"] == "other" for row in list_tools(limit=50))
-assert [row["function"] for row in list_tools("desktop", limit=1)] == ["read"]
+assert [row["function"] for row in list_tools("desktop", limit=1)] == ["polish"]
 assert all(row["toolkit"] == "desktop" for row in list_tools(toolkit="desktop", limit=50))
 assert describe_tool("other")["function"] == "solo"
 entries = describe_tool("desktop")
-assert [row["function"] for row in entries] == ["control", "read"]
-assert describe_tool("desktop.read") == describe_tool("desktop", "read") == entries[1]
+assert [row["function"] for row in entries] == ["desktop", "polish"]
+assert describe_tool("polish") == describe_tool("desktop.polish") == describe_tool("desktop", "polish") == entries[1]
 len(entries[1]["input_schema"]["description"])
 """
             assert await asyncio.to_thread(cli_main, ["python", "-c", code]) == 0
@@ -2878,6 +3270,69 @@ async def test_tool_submission_waits_for_terminal_receipt_without_resubmitting(t
     finally:
         await owner.close()
     assert executions == [False, True]
+
+
+@pytest.mark.asyncio
+async def test_shutdown_wakes_receipt_polls_without_interrupting_cancel_confirmation(tmp_path: Path) -> None:
+    """Return a retryable response for a live poll without revoking the grant or skipping first-cancel settlement."""
+    started, cancelling, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    process_shutdown: bool | None = None
+
+    async def query() -> None:
+        nonlocal process_shutdown
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            process_shutdown = current_task_is_process_shutdown()
+            cancelling.set()
+            await release.wait()
+
+    owner = await _native_owner(tmp_path, [query], _allow)
+    registry = TurnToolRegistry()
+    registry.register(owner)
+    grant = owner.issue(now_ns=time.time_ns(), expires_at_ns=time.time_ns() + 10**12)
+    app = FastAPI()
+    app.include_router(router)
+    bind_agent_cli_registry(app, registry, gateway=True)
+    call_id = str(uuid4())
+    request = {"operation": "tools.call", "toolkit": "calls", "function": "query", "call_id": call_id}
+    path = f"/api/agent-cli/calls/{call_id}"
+    try:
+        async with (
+            owner._window("batch") as window,
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://test",
+                headers={"Authorization": f"Bearer {grant.raw_token}", AGENT_CLI_WINDOW_HEADER: window},
+            ) as client,
+            asyncio.timeout(4),
+        ):
+            try:
+                (await client.post("/api/agent-cli/operations", json=request)).raise_for_status()
+                await started.wait()
+                async with asyncio.TaskGroup() as requests:
+                    poll = requests.create_task(client.get(path, params={"wait": 25}))
+                    await asyncio.sleep(0)  # The in-process request runs up to its receipt wait.
+                    assert owner._long_poll_waiters == 1
+                    registry.begin_shutdown()
+                    assert (await poll).status_code == 503
+                    assert (await client.get(path)).json()["status"] == "running"
+
+                    cancel = requests.create_task(client.post(f"{path}/cancel"))
+                    try:
+                        await cancelling.wait()
+                        assert not cancel.done()
+                    finally:
+                        release.set()
+                    assert (await cancel).json()["status"] == "cancelled"
+                assert (await client.get(path, params={"wait": 25})).json()["status"] == "cancelled"
+                assert process_shutdown is False
+            finally:
+                release.set()
+                owner._cancel_window(window)
+    finally:
+        await owner.close()
 
 
 @pytest.mark.asyncio

@@ -311,6 +311,37 @@ async def test_running_child_can_switch_only_to_allowed_models(
 
 
 @pytest.mark.asyncio
+async def test_a_child_of_a_resumed_team_reply_continues_on_the_model_it_switched_to(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    restricted_config: Config,
+) -> None:
+    """Only the resumed team reply itself is held to its models; the child's own turn can still continue."""
+    config, paths, identity = restricted_config, _runtime_paths(tmp_path), _identity()
+    config.agents["leader"].allowed_subagent_models = ["fast", "plain"]
+    config.agents["worker"].tools = ["thread_model"]
+    entity_ids(config, paths)
+    context = replace(
+        _delegate_runtime_context(config, paths, execution_identity=identity),
+        _resumed_team_reply=True,
+    )
+    switch = tool_call("thread_model", "switch", action="switch", model_name="fast", when="after-toolcall")
+    providers = ScriptedAgents({"worker": ScriptedModel([calls(switch), answer("Switched")])})
+    providers.install(monkeypatch)
+    tools = DelegateTools(
+        "leader",
+        paths,
+        config,
+        tmp_path,
+        identity,
+        delegation_executor=default_delegation_executor(),
+    )
+    with tool_runtime_context(context):
+        assert "Switched" in str(await tools.run_subagent("Report", agent_name="worker", model="plain"))
+    assert providers.built_models == ["plain", "fast"]
+
+
+@pytest.mark.asyncio
 async def test_native_delegation_prepares_inherited_model_with_live_config(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -602,7 +633,7 @@ def test_run_subagent_offers_model_aliases_with_ids_and_reasoning_levels(tmp_pat
                 pricing=ModelPricing(input=2, output=8, cache_read=0.2),
             ),
             "devstral": ModelConfig(provider="ollama", id="devstral"),
-            "default": ModelConfig(provider="anthropic", id="claude-opus-5-5"),
+            "default": ModelConfig(provider="anthropic", id="claude-opus-5-6"),
             "unspecified": ModelConfig(provider="openai", id=""),
         },
         defaults=DefaultsConfig(tools=[]),
@@ -614,7 +645,7 @@ def test_run_subagent_offers_model_aliases_with_ids_and_reasoning_levels(tmp_pat
     assert function.parameters["properties"]["model"]["description"] == (
         "Model name or name@level override. "
         "Available models (append @<level> for reasoning effort; * = default): "
-        "default (claude-opus-5-5) [self-copy default]: unknown ctx, unknown rates; "
+        "default (claude-opus-5-6) [self-copy default]: unknown ctx, unknown rates; "
         "devstral: unknown ctx, unknown rates; "
         "sol[low|*high] (openai/gpt-6.2-sol): 200k ctx, 2/8/0.2/2; "
         "unspecified (unknown ID): unknown ctx, unknown rates "

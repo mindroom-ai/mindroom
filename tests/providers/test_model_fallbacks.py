@@ -171,10 +171,15 @@ def _chain(*models: _Model, context_window: int | None = None) -> list[ChainMode
     return [ChainModel(model.name, context_window, partial(lambda found: found, model), model.name) for model in models]
 
 
-def _with_fallbacks(primary: _Model, *fallbacks: _Model) -> WrappedProvider:
+def _with_fallbacks(primary: _Model, *fallbacks: _Model, context_window: int | None = None) -> WrappedProvider:
     return WrappedProvider(
         primary,
-        partial(fallback_stream, model_name=primary.name, chain=_chain(*fallbacks), cooldown_key=primary.name),
+        partial(
+            fallback_stream,
+            model_name=primary.name,
+            chain=_chain(*fallbacks, context_window=context_window),
+            cooldown_key=primary.name,
+        ),
     )
 
 
@@ -650,6 +655,39 @@ async def test_an_exhausted_chain_surfaces_the_last_failure(*, required_input: b
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("ephemeral", "required"), [(True, False), (False, False), (True, True)])
+async def test_lazy_strict_fallback_omits_only_disposable_optional_tail(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    ephemeral: bool,
+    required: bool,
+) -> None:
+    primary = _Model("primary", [[_quota()]])
+    fallback = _Model("fallback", [_answer("fallback")], capabilities=Capabilities(strict_tool_continuation=True))
+    sized: list[ModelRequest] = []
+
+    def size(request: ModelRequest) -> int:
+        sized.append(request)
+        return 10
+
+    monkeypatch.setattr(fallback, "request_tokens", size)
+    provider = _with_fallbacks(primary, fallback, context_window=1000)
+    base = _request()
+    tail = Message(role="user", content="Optional data", ephemeral=ephemeral)
+    request = replace(base, messages=(*base.messages, tail), optional_tail_id=tail.id, requires_optional_tail=required)
+    events = await drain(provider, request)
+
+    omitted = ephemeral and not required
+    assert primary.requests[0].messages == request.messages
+    [sent] = fallback.requests
+    assert sized == [sent]
+    assert sent.messages == (base.messages if omitted else request.messages)
+    turn = events[-1]
+    assert isinstance(turn, TurnCompleted)
+    assert turn.omitted_optional_tail is omitted
+
+
+@pytest.mark.asyncio
 async def test_a_fallback_is_sent_the_request_without_the_first_routes_replay_state() -> None:
     fallback = _Model("fallback", [_answer("fallback")])
     native = NativeCompactionReplay(route="primary-route", threshold=1000)
@@ -670,7 +708,7 @@ async def test_failed_primary_and_answering_fallback_keep_separate_usage_and_cos
         models={
             "paid": ModelConfig(
                 provider="anthropic",
-                id="claude-opus-5-5",
+                id="claude-opus-5-6",
                 pricing=ModelPricing(input=5, output=25),
                 fallbacks=["cheap"],
             ),
@@ -693,7 +731,7 @@ async def test_failed_primary_and_answering_fallback_keep_separate_usage_and_cos
             ],
         ],
     )
-    primary.identity = ModelIdentity(id="claude-opus-5-5", provider="Anthropic")
+    primary.identity = ModelIdentity(id="claude-opus-5-6", provider="Anthropic")
     answer = Message(
         role="assistant",
         content="hi",
@@ -725,7 +763,7 @@ async def test_failed_primary_and_answering_fallback_keep_separate_usage_and_cos
     assert [
         (entry.provider, entry.id, entry.tokens.input_tokens) for entry in (record.metrics.details or {})["model"]
     ] == [
-        ("Anthropic", "claude-opus-5-5", 1_000_000),
+        ("Anthropic", "claude-opus-5-6", 1_000_000),
         ("OpenAI", "gpt-6-mini", 500_000),
     ]
     # Primary billed $5 (1M * $5/M) + fallback billed $0.50 (500k * $1/M) = $5.50.
@@ -1494,13 +1532,13 @@ async def test_same_id_backup_account_and_level_metadata() -> None:
             ),
             "opus": ModelConfig(
                 provider="anthropic",
-                id="claude-opus-5-5",
+                id="claude-opus-5-6",
                 reasoning=ReasoningConfig(levels=["medium", "xhigh"], default="medium"),
                 fallbacks=["backup"],
             ),
             "backup": ModelConfig(
                 provider="anthropic",
-                id="claude-opus-5-5",
+                id="claude-opus-5-6",
                 display_name="Backup",
                 reasoning=ReasoningConfig(levels=["medium", "xhigh"], default="medium"),
             ),
@@ -1551,7 +1589,7 @@ async def test_same_id_backup_account_and_level_metadata() -> None:
 
     # 2. @level preserved on fallback metadata.
     level_meta = build_ai_run_metadata_content(
-        record=RunRecord(run_id="r2", model="claude-opus-5-5", model_provider="Anthropic", model_name="backup@xhigh"),
+        record=RunRecord(run_id="r2", model="claude-opus-5-6", model_provider="Anthropic", model_name="backup@xhigh"),
         config=config,
         model_name="opus@xhigh",
         session_id="s1",
@@ -1560,7 +1598,7 @@ async def test_same_id_backup_account_and_level_metadata() -> None:
     assert level_meta["model"] == {
         "config": "backup@xhigh",
         "display_name": "Backup (xhigh)",
-        "id": "claude-opus-5-5",
+        "id": "claude-opus-5-6",
         "provider": "Anthropic",
         "fallback_from": "opus@xhigh",
     }
@@ -1685,7 +1723,7 @@ async def test_build_model_provider_enforces_exact_level_on_budget_fallback(
     assert calls == ["paid@low"]
 
 
-def test_named_codex_fallbacks_keep_the_requested_connection_across_api_hops() -> None:
+def test_named_codex_fallbacks_traverse_all_configured_routes_across_api_hops() -> None:
     named = {"provider": "codex", "id": "one-upstream", "extra_kwargs": {"auth_scope": "user", "connection": "work"}}
     config = Config(
         models={
@@ -1697,23 +1735,5 @@ def test_named_codex_fallbacks_keep_the_requested_connection_across_api_hops() -
             "api": ModelConfig(provider="openai", id="approved", fallbacks=["personal", "default", "shared"]),
         },
     )
-    assert config.fallback_references("work") == ["api", "work_alias"]
-    assert config.fallback_references("api") == ["default", "shared"]
-
-
-@pytest.mark.parametrize("fallback", ["work", "shared", "api_with_shared_chain"])
-def test_budget_substitution_cannot_change_codex_connections(fallback: str) -> None:
-    models = {
-        "work": ModelConfig(
-            provider="codex",
-            id="same",
-            pricing=ModelPricing(input=1, output=1),
-            extra_kwargs={"auth_scope": "user", "connection": "work"},
-        ),
-        "shared": ModelConfig(provider="codex", id="same"),
-        "api_with_shared_chain": ModelConfig(provider="openai", id="approved", fallbacks=["shared"]),
-        "api": ModelConfig(provider="openai", id="approved"),
-    }
-    with pytest.raises(ValidationError, match="cannot switch Codex connections"):
-        Config(models=models, budgets=BudgetsConfig(fallback_model=fallback))
-    assert Config(models=models, budgets=BudgetsConfig(fallback_model="api")).budgets is not None
+    assert config.fallback_references("work") == ["api", "personal", "default", "shared", "work_alias"]
+    assert config.fallback_references("api") == ["personal", "default", "shared"]

@@ -37,7 +37,7 @@ from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from mindroom.usage import stats
 from mindroom.usage.evidence import BillableEvidence
 from mindroom.usage.settlement import price_run_usage
-from mindroom.usage.stats import UsageRequestBreakdownRow, collect_admin_daily_usage_with_entities, collect_admin_usage
+from mindroom.usage.stats import UsageRequestBreakdownRow, collect_admin_usage
 from mindroom.usage.stats_storage import (
     UsageModelMetrics,
     UsageRequestMetrics,
@@ -45,6 +45,7 @@ from mindroom.usage.stats_storage import (
     UsageSessionRow,
     UsageStorageDiagnostic,
     UsageStorageSource,
+    discover_admin_usage_sources,
     retained_evidence,
 )
 from mindroom.usage.storage import SYSTEM_USAGE_ENTITY
@@ -58,6 +59,16 @@ ALICE = "@alice:example.test"
 BOB = "@bob:example.test"
 ALICE_BRIDGE = "@bridge-alice:example.test"
 NOW = datetime(2026, 10, 9, 12, tzinfo=UTC)
+
+
+def _daily_usage(
+    config: Config,
+    sources: tuple[UsageStorageSource | UsageStorageDiagnostic, ...],
+) -> stats.DailyUsageScan:
+    return stats.collect_admin_daily_usage_with_entities(
+        prices=model_prices(config),
+        sources=sources,
+    )
 
 
 def _config() -> Config:
@@ -351,7 +362,7 @@ def test_spend_charges_a_resumed_run_for_its_requests_this_month(
     config = _config()
     config.models["claude"] = ModelConfig(
         provider="anthropic",
-        id="claude-sonnet-5-5",
+        id="claude-sonnet-5-6",
         pricing=ModelPricing(
             input=1,
             output=0,
@@ -593,7 +604,7 @@ async def test_anthropic_memory_extraction_charges_and_exports_one_request(
 ) -> None:
     config = _config()
     paths = _paths(tmp_path)
-    model = "claude-sonnet-5-5"
+    model = "claude-sonnet-5-6"
     config.models["extraction"] = ModelConfig(
         provider="anthropic",
         id=model,
@@ -694,9 +705,10 @@ def test_retained_dispatch_keeps_billable_request_boundaries(
     )
     retained = ProviderCall.from_dict(json.loads(json.dumps(call.to_dict())))
     assert retained == call
-    _wire(monkeypatch, {_source(): (replace(run, provider_calls=(retained,)),)})
+    source = _source()
+    _wire(monkeypatch, {source: (replace(run, provider_calls=(retained,)),)})
 
-    (day,), _ = collect_admin_daily_usage_with_entities(config=config, runtime_paths=paths)
+    (day,), _ = _daily_usage(config, (source,))
     (model,) = day.model_breakdown
     assert model.cost_usd == pytest.approx(cost)
     assert collect_monthly_spend(config, paths, NOW, model_prices(config)).spend_usd == {ALICE: pytest.approx(cost)}
@@ -872,7 +884,7 @@ def test_retained_tiers_price_requests_not_daily_totals(
         lambda *_a, **_kw: iter([_usage_row(source, run)]),
     )
     paths = _paths(tmp_path)
-    (day,), _ = collect_admin_daily_usage_with_entities(config=config, runtime_paths=paths)
+    (day,), _ = _daily_usage(config, (source,))
     (model,) = day.model_breakdown
     assert model.cost_usd == pytest.approx(expected)
     assert model.cache_savings_usd == (None if savings is None else pytest.approx(savings))
@@ -958,7 +970,7 @@ def test_live_and_scans_keep_attempts_alongside_logical_usage(
         ),
     )
     assert collect_monthly_spend(config, paths, NOW, model_prices(config)).spend_usd == {ALICE: pytest.approx(live)}
-    (day,), _ = collect_admin_daily_usage_with_entities(config=config, runtime_paths=paths)
+    (day,), _ = _daily_usage(config, discover_admin_usage_sources(config=config, runtime_paths=paths))
     assert day.totals == totals
     assert day.model_breakdown[0].cost_usd == pytest.approx(live)
     report = collect_admin_usage(config=config, runtime_paths=paths, include_requests=True)
@@ -1025,7 +1037,7 @@ def test_reconciled_interrupted_request_exports_with_incomplete_coverage() -> No
 
 
 def test_retained_fallback_exports_proven_request_but_not_its_dispatch_remainder() -> None:
-    key = ("Anthropic", "claude-sonnet-5-5")
+    key = ("Anthropic", "claude-sonnet-5-6")
     run = _requested_run("partly-split", (NOW, key, 160))
     totals = TokenCounts(**_counters(160))
     proven = TokenCounts(**_counters(60))
@@ -1056,7 +1068,7 @@ def test_reconciled_retained_claude_requests_keep_matched_proof(
     monkeypatch: pytest.MonkeyPatch,
     provider: str,
 ) -> None:
-    key = (provider, "claude-sonnet-5-5")
+    key = (provider, "claude-sonnet-5-6")
     split_at, singleton_at, legacy_at = (NOW + timedelta(seconds=offset) for offset in (0, 2, 4))
     run = _requested_run("claude-mixed", (split_at, key, 160), (singleton_at, key, 160), (legacy_at, key, 160))
     tokens = TokenCounts(**_counters(160))
@@ -1121,9 +1133,10 @@ def test_equal_sized_dispatches_keep_their_own_completion_dates(
         duration_ms=500,
         request_tokens=(TokenCounts(**_counters(60_000)),) * 2,
     )
-    _wire(monkeypatch, {_source(): (replace(run, provider_calls=(long, short)),)})
+    source = _source()
+    _wire(monkeypatch, {source: (replace(run, provider_calls=(long, short)),)})
     paths = _paths(tmp_path)
-    days, _ = collect_admin_daily_usage_with_entities(config=config, runtime_paths=paths)
+    days, _ = _daily_usage(config, (source,))
     assert [day.date for day in days] == ["2026-09-30", "2026-10-01"]
     assert [day.model_breakdown[0].cost_usd for day in days] == pytest.approx([0.12, 0.60])
     assert collect_monthly_spend(config, paths, NOW, model_prices(config)).spend_usd == {ALICE: pytest.approx(0.60)}
@@ -1191,10 +1204,11 @@ def test_retained_revalues_corrected_dispatch_but_live_honors_settled_quote(
         prices=prices,
     ) == (0.12, False, (checkpoint,))
     run = replace(_requested_run("corrected", (NOW, key, 120_000)), provider_calls=calls)
-    _wire(monkeypatch, {_source(): (run,)})
+    source = _source()
+    _wire(monkeypatch, {source: (run,)})
     paths = _paths(tmp_path)
     assert collect_monthly_spend(config, paths, NOW, prices).spend_usd == {ALICE: pytest.approx(0.36)}
-    (day,), _ = collect_admin_daily_usage_with_entities(config=config, runtime_paths=paths)
+    (day,), _ = _daily_usage(config, (source,))
     assert day.model_breakdown[0].cost_usd == pytest.approx(0.36)
 
 

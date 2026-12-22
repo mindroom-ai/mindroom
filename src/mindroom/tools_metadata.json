@@ -989,6 +989,31 @@
       "consumes_workspace_paths": false,
       "default_execution_target": "primary",
       "dependencies": null,
+      "description": "List linked threads, or link and unlink a pair of threads.",
+      "display_name": "Thread Links",
+      "docs_url": "https://docs.mindroom.chat/tools/matrix-and-attachments/#thread_links",
+      "executes_code": false,
+      "file_access": "none",
+      "function_names": [
+        "thread_links"
+      ],
+      "helper_text": null,
+      "icon": "Share2",
+      "icon_color": "text-emerald-500",
+      "name": "thread_links",
+      "requires_conversation": false,
+      "requires_room_context": true,
+      "setup_type": "none",
+      "status": "available"
+    },
+    {
+      "agent_override_fields": null,
+      "auth_provider": null,
+      "category": "communication",
+      "config_fields": null,
+      "consumes_workspace_paths": false,
+      "default_execution_target": "primary",
+      "dependencies": null,
       "description": "Move a conversation thread into another room",
       "display_name": "Thread Move",
       "docs_url": "https://docs.mindroom.chat/tools/matrix-and-attachments/#thread_move",
@@ -6532,7 +6557,8 @@
       "file_access": "unconfined",
       "function_names": [
         "run_shell_command",
-        "run_unsandboxed_shell_command"
+        "run_unsandboxed_shell_command",
+        "run_worker_command"
       ],
       "helper_text": null,
       "icon": "Terminal",
@@ -6899,7 +6925,7 @@
       "consumes_workspace_paths": false,
       "default_execution_target": "primary",
       "dependencies": null,
-      "description": "Run durable background Python workflows that fan out agents and tools in parallel, loop with checks, cap cost, and resume after failures",
+      "description": "Run durable Python workflows that fan out agents and tools, cap cost, resume, and support live steering, amendments, and reviewer skips",
       "display_name": "Workflows",
       "docs_url": "https://docs.mindroom.chat/tools/workflows/",
       "executes_code": true,

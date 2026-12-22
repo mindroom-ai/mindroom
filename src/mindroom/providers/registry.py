@@ -21,7 +21,6 @@ from mindroom.ai_policy import (
     refresh_active_ai_policy_scope,
 )
 from mindroom.config.models import (
-    allows_connection_fallback,
     fallback_references,
     split_model_reference,
     unsupported_level_message,
@@ -82,6 +81,7 @@ if TYPE_CHECKING:
     from mindroom.config.models import ModelConfig
     from mindroom.constants import RuntimePaths
     from mindroom.llm.provider import ModelProvider, ModelRequest, StreamEvent, TokenCounter
+    from mindroom.providers.pipeline.fallback import FallbackEligibility
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 __all__ = [
@@ -332,7 +332,7 @@ async def abuild_model_provider(
     runtime_paths: RuntimePaths,
     model_name: str | _Unset = _UNSET,
     *,
-    execution_identity: ToolExecutionIdentity | None | _Unset = _UNSET,
+    execution_identity: ToolExecutionIdentity | _Unset | None = _UNSET,
     purpose: AIPurpose | _Unset = _UNSET,
 ) -> ModelProvider:
     """Build a configured provider with its full request pipeline and configured fallbacks.
@@ -403,13 +403,13 @@ def _build_model_provider(
             fallback_stream,
             model_name=model_name,
             chain=chain,
-            connection=config.models[model_name].codex_connection,
             cooldown_key=_cooldown_key(
                 config,
                 model_name,
                 runtime_paths=runtime_paths,
                 execution_identity=execution_identity,
             ),
+            connection=config.models[model_name].codex_connection,
             allow_fallback=fallback_eligibility(
                 config,
                 runtime_paths,
@@ -431,7 +431,7 @@ def fallback_eligibility(
     execution_identity: ToolExecutionIdentity | None = None,
     purpose: AIPurpose = "chat",
     budget_monitor: BudgetMonitor | None = None,
-) -> Callable[[str], bool]:
+) -> FallbackEligibility:
     """Bind the requester and policy scope, checking current policy and budget spend at each candidate attempt."""
     bound_scope = current_ai_policy_scope()
     requester = execution_identity.requester_id if execution_identity is not None else None
@@ -475,11 +475,13 @@ def _cooldown_key(
     runtime_paths: RuntimePaths,
     execution_identity: ToolExecutionIdentity | None = None,
 ) -> str:
-    """Return the route key, partitioned by credential owner for Codex models."""
+    """Return the route key, partitioned by Codex credential scope and allowance policy."""
     base_name = split_model_reference(model_name)[0]
     model = config.models[base_name]
     key = f"{base_name}:{model.provider}:{model.id}:{model.host or ''}"
     if is_user_scoped_codex_model(model):
+        if model.requires_included_usage:
+            key += ":included-usage-only"
         owner = _codex_owner(config, runtime_paths, execution_identity)
         key += user_codex_cooldown_scope(owner, model.codex_connection)
     elif uses_dashboard_shared_codex(model):
@@ -504,8 +506,6 @@ def _fallback_chain(
     chain: list[ChainModel] = []
     for reference in fallback_references(config.models, model_name) if references is None else references:
         candidate = config.models[reference]
-        if not allows_connection_fallback(config.models[model_name], candidate):
-            continue
         # Built once per chain, on its first failover, and logged at debug since that happens per request.
         build = cache(
             partial(
@@ -530,6 +530,7 @@ def _fallback_chain(
                     runtime_paths=runtime_paths,
                     execution_identity=execution_identity,
                 ),
+                connection=candidate.codex_connection,
             ),
         )
     return tuple(chain)

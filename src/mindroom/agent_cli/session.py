@@ -20,6 +20,7 @@ __all__ = [
     "CliGrant",
     "CliOperationError",
     "CliOperationOwner",
+    "CliShuttingDownError",
     "CliTurnOwner",
     "ScopedAgentCliEndpoint",
     "TurnToolBridge",
@@ -175,6 +176,10 @@ class CliAuthenticationError(ValueError):
     """Raised when a response's bearer grant is absent, expired, or revoked."""
 
 
+class CliShuttingDownError(RuntimeError):
+    """The process is shutting down before a receipt can settle."""
+
+
 @dataclass(frozen=True, slots=True)
 class CliGrant:
     """One raw bearer returned to the response's shell setup exactly once."""
@@ -241,6 +246,10 @@ class CliOperationOwner(Protocol):
         """Validate the response's ephemeral bearer authority."""
         ...
 
+    def begin_shutdown(self) -> None:
+        """End receipt polls without revoking the grant."""
+        ...
+
     def revoke(self) -> None:
         """Fence authority before response-owned teardown."""
         ...
@@ -283,12 +292,15 @@ class TurnToolRegistry:
     def __init__(self) -> None:
         self._owners: list[CliOperationOwner] = []
         self._closed = False
+        self._shutting_down = False
 
     def register(self, owner: CliOperationOwner) -> None:
         """Register only a response-created owner while transport is available."""
         if self._closed:
             msg = "Agent CLI registry is closed"
             raise CliAuthenticationError(msg)
+        if self._shutting_down:
+            owner.begin_shutdown()
         self._owners.append(owner)
 
     def unregister(self, owner: CliOperationOwner) -> None:
@@ -315,6 +327,14 @@ class TurnToolRegistry:
                 return owner
         msg = "Agent CLI authority is unavailable"
         raise CliAuthenticationError(msg)
+
+    def begin_shutdown(self) -> None:
+        """End receipt polls while leaving grants valid for settling work."""
+        if self._shutting_down:
+            return
+        self._shutting_down = True
+        for owner in self._owners:
+            owner.begin_shutdown()
 
     def close(self) -> None:
         """Fence new registrations and revoke grants; response owners drain work."""

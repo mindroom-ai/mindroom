@@ -14,6 +14,7 @@ import json
 import os
 import re
 import signal
+import ssl
 import stat
 import sys
 import threading
@@ -24,9 +25,10 @@ from contextvars import ContextVar
 from dataclasses import asdict, replace
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, Self, cast
+from typing import TYPE_CHECKING, Any, Literal, Self, cast
 from unittest.mock import MagicMock, patch
 
+import certifi
 import httpx
 import pytest
 from fastapi.testclient import TestClient
@@ -45,6 +47,7 @@ from mindroom.browser.call_limit import browser_request_budget_seconds
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.main import Config
 from mindroom.config.runtime import load_config, validate_config_with_runtime
+from mindroom.config.worker_backend import WorkerBackendError, WorkerBackendKind
 from mindroom.constants import (
     RETAINED_MEDIA_MAX_BYTES,
     RuntimePaths,
@@ -60,6 +63,7 @@ from mindroom.hooks.registry import HookRegistry
 from mindroom.llm.media import Image
 from mindroom.message_target import MessageTarget
 from mindroom.runtime_env_policy import SHARED_CREDENTIALS_PATH_ENV, VENDOR_TELEMETRY_ENV_VALUES
+from mindroom.runtime_resolution import resolve_agent_execution
 from mindroom.shell.background_scope import ShellBackgroundScope, bind_shell_background_scope, shell_background_scope
 from mindroom.shell.environment import shell_subprocess_env
 from mindroom.tool_jobs.control import JobControl, job_control_context
@@ -89,15 +93,14 @@ from mindroom.tool_system.runtime_context import (
     worker_progress_pump_scope,
 )
 from mindroom.tool_system.settings import ToolInitOverrideError
-from mindroom.tool_system.tool_environment import ToolEnvironment, collected_tool_environment
-from mindroom.tool_system.tool_function import OUTPUT_PATH_ARGUMENT, ToolOutcome, ToolValue
-from mindroom.tool_system.tool_hooks import (
+from mindroom.tool_system.sync_entrypoint import (
     SyncToolCompletionTracker,
-    build_tool_hook_middleware,
-    owned_sync_tool_completion,
     run_sync_tool_entrypoint,
     track_sync_tool_completion,
 )
+from mindroom.tool_system.tool_environment import ToolEnvironment, collected_tool_environment
+from mindroom.tool_system.tool_function import OUTPUT_PATH_ARGUMENT, ToolOutcome, ToolReceiptText, ToolValue
+from mindroom.tool_system.tool_hooks import build_tool_hook_middleware, owned_sync_tool_completion
 from mindroom.tool_system.toolkits import (
     adapt_toolkit,
     configure_toolkit_functions,
@@ -120,11 +123,10 @@ from mindroom.tool_system.worker_routing import (
     resolve_worker_target,
     serialize_tool_execution_identity,
     subagent_worker_key,
+    thread_worker_key,
 )
 from mindroom.tools import apify
 from mindroom.workers import runtime as workers_runtime_module
-from mindroom.workers.backend import WorkerBackendError
-from mindroom.workers.backend_kinds import WorkerBackendKind
 from mindroom.workers.backends import static_runner as static_runner_module
 from mindroom.workers.backends.local import local_worker_state_paths_for_root
 from mindroom.workers.backends.static_runner import StaticSandboxRunnerBackend
@@ -511,6 +513,7 @@ class _TrackingWorkerManager:
     def __init__(self) -> None:
         self.touched: list[str] = []
         self.failures: list[tuple[str, str]] = []
+        self.failure_stops: list[bool] = []
 
     def ensure_worker(self, spec: WorkerSpec, *, now: float | None = None, progress_sink: object = None) -> object:
         del now, progress_sink
@@ -539,9 +542,11 @@ class _TrackingWorkerManager:
         failure_reason: str,
         *,
         now: float | None = None,
+        stop: bool = True,
         **_kwargs: object,
     ) -> object:
         del now
+        self.failure_stops.append(stop)
         self.failures.append((worker_key, failure_reason))
         return None
 
@@ -865,8 +870,8 @@ def test_worker_proxy_transport_timeout_keeps_ready_worker_alive(
             "connection refused",
         ),
         (
-            lambda request: httpx.RemoteProtocolError("malformed worker response", request=request),
-            "malformed worker response",
+            lambda request: httpx.RemoteProtocolError("malformed HTTP framing", request=request),
+            "malformed HTTP framing",
         ),
         (
             lambda request: httpx.ReadError("worker read failed", request=request),
@@ -878,15 +883,16 @@ def test_worker_proxy_transport_timeout_keeps_ready_worker_alive(
         ),
     ],
 )
-def test_worker_proxy_malformed_transport_errors_record_worker_failure(
+def test_worker_proxy_transport_errors_record_worker_failure(
     exception_factory: Callable[[httpx.Request], Exception],
     failure_reason: str,
 ) -> None:
-    """Malformed proxy transport failures must evict the broken shared worker."""
+    """A connection that is refused or breaks asks for a recheck without stopping the worker."""
     manager = _run_worker_proxy_request_with_exception(exception_factory)
 
     assert manager.touched == []
     assert manager.failures == [("agent:test", failure_reason)]
+    assert manager.failure_stops == [False]
 
 
 def test_proxy_wraps_tool_calls(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -5117,6 +5123,8 @@ def test_scoped_dedicated_worker_payload_preserves_resolved_worker_key(monkeypat
 class _SpecRecordingWorkerManager:
     """Record each worker spec a route ensures, answering with one ready handle."""
 
+    cleanup_locator = None
+
     def __init__(self) -> None:
         self.specs: list[WorkerSpec] = []
 
@@ -5139,6 +5147,10 @@ class _SpecRecordingWorkerManager:
             last_used_at=10.0,
             created_at=10.0,
         )
+
+    def touch_worker(self, worker_key: str, *, now: float | None = None) -> None:
+        """Accept activity updates from the proxy."""
+        del worker_key, now
 
 
 _PLACED_SUBAGENT_ID = "d" * 32
@@ -5226,6 +5238,134 @@ def test_unplaced_session_routes_to_its_normal_worker(monkeypatch: pytest.Monkey
 
     assert manager.specs == [WorkerSpec(target.worker_key)]
     assert route.worker_key == target.worker_key
+
+
+def _thread_identity(thread_id: str | None = "$thread-a") -> ToolExecutionIdentity:
+    return ToolExecutionIdentity(
+        channel="matrix",
+        agent_name="code",
+        requester_id="@alice:example.org",
+        room_id="!room:example.org",
+        thread_id=thread_id,
+        resolved_thread_id=thread_id,
+        session_id="!room:example.org:$thread-a",
+    )
+
+
+def _thread_route(
+    monkeypatch: pytest.MonkeyPatch,
+    identity: ToolExecutionIdentity,
+    *,
+    thread_workers: bool = True,
+    private_per: Literal["user", "user_agent"] = "user_agent",
+    backend: WorkerBackendKind = WorkerBackendKind.KUBERNETES,
+    tool_name: str = "shell",
+    configless: bool = False,
+) -> tuple[ResolvedWorkerTarget, _SpecRecordingWorkerManager, WorkerRoute]:
+    monkeypatch.setenv("MINDROOM_WORKER_BACKEND", backend.value)
+    monkeypatch.setenv("MINDROOM_WORKER_CLEANUP_INTERVAL_SECONDS", "60")
+    runtime_paths = _configure_proxy_runtime(monkeypatch, proxy_url=None, execution_mode=None)
+    agent = AgentConfig(
+        display_name="Code",
+        private=AgentPrivateConfig(per=private_per),
+        thread_workers=thread_workers,
+    )
+    config = Config(agents={"code": agent}, models={})
+    execution = resolve_agent_execution("code", config, runtime_paths, identity)
+    target = execution.tool_worker_target(config, runtime_paths)
+    manager = _SpecRecordingWorkerManager()
+    route, _handle = sandbox_proxy_module.worker_route(
+        runtime_paths=runtime_paths,
+        runtime_config=None if configless else config,
+        tool_name=tool_name,
+        function_name="run_shell_command",
+        worker_target=target,
+        worker_manager=cast("WorkerBackend", manager),
+        base_dir=None,
+    )
+    return target, manager, route
+
+
+def test_thread_worker_refuses_to_start_without_idle_cleanup(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Opted-in thread calls cannot silently share a worker or start one nobody retires."""
+    with pytest.raises(RuntimeError, match="Thread workers require idle worker cleanup"):
+        _thread_route(monkeypatch, _thread_identity())
+
+
+@pytest.mark.parametrize("backend", [WorkerBackendKind.KUBERNETES, WorkerBackendKind.DOCKER])
+def test_a_thread_worker_agent_runs_each_thread_in_a_worker_of_its_own(
+    monkeypatch: pytest.MonkeyPatch,
+    backend: WorkerBackendKind,
+) -> None:
+    """Each thread gets its own worker, which serves the normal worker's workspaces and credentials."""
+    with workers_runtime_module.idle_worker_cleanup_owner():
+        target, manager, route = _thread_route(
+            monkeypatch,
+            _thread_identity("$thread-a"),
+            backend=backend,
+            configless=True,
+        )
+        other, other_manager, _ = _thread_route(monkeypatch, _thread_identity("$thread-b"), backend=backend)
+    assert target.worker_key is not None
+
+    pinned = thread_worker_key(target.worker_key, "!room:example.org", "$thread-a")
+    assert manager.specs == [
+        WorkerSpec(pinned, state_scope_worker_key=target.worker_key, private_agent_names=frozenset({"code"})),
+    ]
+    assert (route.worker_key, route.worker_scope) == (pinned, "user_agent")
+    assert other.private_agent_names == target.private_agent_names
+    assert other_manager.specs[0].worker_key not in {pinned, target.worker_key}
+    assert other_manager.specs[0].state_scope_worker_key == target.worker_key
+
+
+@pytest.mark.parametrize(
+    ("thread_id", "thread_workers", "backend"),
+    [
+        (None, True, WorkerBackendKind.KUBERNETES),
+        ("$thread-a", False, WorkerBackendKind.KUBERNETES),
+        ("$thread-a", True, WorkerBackendKind.STATIC_RUNNER),
+    ],
+    ids=["no-thread", "setting-off", "static-runner"],
+)
+def test_a_call_without_a_thread_worker_uses_its_normal_worker(
+    monkeypatch: pytest.MonkeyPatch,
+    thread_id: str | None,
+    thread_workers: bool,
+    backend: WorkerBackendKind,
+) -> None:
+    """A room-level call, an agent without the setting, and a backend without dedicated workers keep one worker."""
+    target, manager, route = _thread_route(
+        monkeypatch,
+        _thread_identity(thread_id),
+        thread_workers=thread_workers,
+        backend=backend,
+    )
+
+    assert manager.specs == [WorkerSpec(target.worker_key, private_agent_names=frozenset({"code"}))]
+    assert route.worker_key == target.worker_key
+
+
+def test_a_dedicated_subagent_placement_wins_over_its_thread_worker(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A subagent given a worker of its own runs there, not in its thread's worker."""
+    identity = _thread_identity("$thread-a")
+    session_id = identity.session_id
+    assert session_id is not None
+
+    with dedicated_worker_placement(session_id, DedicatedWorkerPlacement(_PLACED_SUBAGENT_ID)):
+        target, manager, _route = _thread_route(monkeypatch, identity)
+
+    assert target.worker_key is not None
+    assert manager.specs[0].worker_key == subagent_worker_key(target.worker_key, _PLACED_SUBAGENT_ID)
+
+
+def test_ordinary_browser_and_shell_share_the_thread_worker(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The deployment flag does not split shell and browser on a non-Computer agent."""
+    monkeypatch.setenv("MINDROOM_WORKER_COMPUTER_ENABLED", "true")
+    with workers_runtime_module.idle_worker_cleanup_owner():
+        target, _, shell = _thread_route(monkeypatch, _thread_identity(), private_per="user")
+        _, _, browser = _thread_route(monkeypatch, _thread_identity(), private_per="user", tool_name="browser")
+    assert shell.worker_key == browser.worker_key == target.thread_worker_key
+    assert browser.worker_key != target.worker_key
 
 
 def test_proxy_surfaces_runner_http_detail(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -5379,7 +5519,7 @@ def test_static_runner_asks_once_and_again_after_a_failed_call(monkeypatch: pyte
     backend.ensure_worker(WorkerSpec("worker-b"))
     assert len(probed) == 3
 
-    backend.record_failure("worker-a", "Connection reset by peer")
+    backend.record_failure("worker-a", "Connection reset by peer", stop=False)
     with pytest.raises(WorkerBackendError, match="got 4"):
         backend.ensure_worker(WorkerSpec("worker-b"))
     assert len(probed) == 4
@@ -5610,7 +5750,7 @@ def test_shutdown_primary_worker_manager_resets_cached_runtime_manager() -> None
         def shutdown(self) -> None:
             shutdown_calls.append(self._name)
 
-    workers_runtime_module._PRIMARY_WORKER_MANAGER_ENTRY = workers_runtime_module._WorkerManagerEntry(
+    workers_runtime_module._PRIMARY_WORKER_MANAGER_ENTRIES[False] = workers_runtime_module._WorkerManagerEntry(
         manager=_FakeWorkerManager("cached"),
         config_signature=("docker", "cached"),
     )
@@ -5618,7 +5758,7 @@ def test_shutdown_primary_worker_manager_resets_cached_runtime_manager() -> None
     workers_runtime_module.shutdown_primary_worker_manager(timeout_seconds=0.0)
 
     assert shutdown_calls == ["cached"]
-    assert workers_runtime_module._PRIMARY_WORKER_MANAGER_ENTRY is None
+    assert not workers_runtime_module._PRIMARY_WORKER_MANAGER_ENTRIES
     assert workers_runtime_module._RETIRED_PRIMARY_WORKER_MANAGER_ENTRIES == []
 
 
@@ -5783,7 +5923,7 @@ def test_shutdown_primary_worker_manager_keeps_leased_retired_manager_tracked_un
 
     workers_runtime_module.shutdown_primary_worker_manager(timeout_seconds=0.0)
 
-    assert workers_runtime_module._PRIMARY_WORKER_MANAGER_ENTRY is None
+    assert not workers_runtime_module._PRIMARY_WORKER_MANAGER_ENTRIES
     assert [lease._entry] == workers_runtime_module._RETIRED_PRIMARY_WORKER_MANAGER_ENTRIES
     assert manager.shutdown_calls == 0
 
@@ -7707,6 +7847,7 @@ def test_worker_routed_http_error_spares_the_worker_only_for_a_typed_tool_failur
     if worker_failure:
         assert manager.touched == []
         assert [worker_key for worker_key, _reason in manager.failures] == [worker_target.worker_key]
+        assert manager.failure_stops == [True]
     else:
         assert manager.touched == [worker_target.worker_key]
         assert manager.failures == []
@@ -8594,7 +8735,7 @@ async def test_proxy_shell_scope_fires_remote_kill_only_when_backgrounded_or_in_
         _recording_client_class(captured_calls=captured_calls, responder=bg_responder),
     )
     async with shell_background_scope() as scope:
-        await asyncio.to_thread(
+        receipt = await asyncio.to_thread(
             call_proxy_sync_for_test,
             runtime_paths=paths,
             tool_name="shell",
@@ -8603,6 +8744,11 @@ async def test_proxy_shell_scope_fires_remote_kill_only_when_backgrounded_or_in_
             kwargs={},
             credentials_manager=None,
         )
+    assert isinstance(receipt, ToolReceiptText)
+    assert receipt == "Still running"
+    named = sandbox_proxy_module._format_named_worker_result(receipt, header="[worker: build]", admitted_sandbox=None)
+    assert isinstance(named, ToolReceiptText)
+    assert named == "[worker: build]\nStill running"
     kill_calls = [(url, body) for url, body in captured_calls if url.endswith("/execute/shell-scope/kill")]
     assert kill_calls == [
         (
@@ -8641,7 +8787,9 @@ async def test_proxy_shell_scope_fires_remote_kill_only_when_backgrounded_or_in_
         await asyncio.to_thread(entered.wait, 5.0)
         await racing_scope.close()
         release.set()
-        await task
+        foreground = await task
+        assert type(foreground) is str
+        assert foreground == "done"
     racing_kills = [body for url, body in in_flight_calls if url.endswith("/execute/shell-scope/kill")]
     assert racing_kills == [{"protocol": WORKER_PROTOCOL_VERSION, "shell_scope_id": racing_scope.scope_id}]
 
@@ -8658,9 +8806,16 @@ def test_proxy_shell_scope_keeps_bounded_deadline_under_job_control(monkeypatch:
         deadline: float | None,
         cancellation: worker_proxy_client_module.WorkerCallCancellation | None,
         on_frame: Callable[[dict[str, object]], None] | None = None,
+        max_line: int | None = None,
     ) -> dict[str, object] | None:
         deadlines.append(deadline)
-        return original_read(response, deadline=deadline, cancellation=cancellation, on_frame=on_frame)
+        return original_read(
+            response,
+            deadline=deadline,
+            cancellation=cancellation,
+            on_frame=on_frame,
+            max_line=max_line,
+        )
 
     paths = _configure_proxy_runtime(
         monkeypatch,
@@ -8835,79 +8990,39 @@ async def test_proxy_shell_scope_holds_worker_in_flight_lease_until_scope_closes
     assert manager.touched == []
 
 
-def test_open_worker_http_client_caches_default_ssl_context(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    """Real httpx.Client caches default and stat-keyed SSL_CERT_FILE contexts, bypasses SSL_CERT_DIR, and preserves custom factories."""
-    import certifi  # noqa: PLC0415
-
-    worker_proxy_client_module._cached_default_ssl_context.cache_clear()
-    created_contexts: list[object] = []
-    real_create_ssl_context = httpx.create_ssl_context
-
-    def _tracking_create_ssl_context(*, verify: bool = True) -> object:
-        assert verify is True
-        ctx = real_create_ssl_context(verify=True)
-        created_contexts.append(ctx)
-        return ctx
-
-    monkeypatch.setattr(httpx, "create_ssl_context", _tracking_create_ssl_context)
+def test_worker_client_follows_the_current_ca_bundle(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Worker calls share an unchanged CA bundle, load a replaced one, and honor SSL_CERT_FILE."""
+    old_root, new_root, operator_root = ssl.create_default_context(cafile=certifi.where()).get_ca_certs(
+        binary_form=True,
+    )[:3]
+    bundle = tmp_path / "default.pem"
+    bundle.write_text(ssl.DER_cert_to_PEM_cert(old_root))
+    monkeypatch.setattr(certifi, "where", lambda: str(bundle))
     monkeypatch.delenv("SSL_CERT_FILE", raising=False)
     monkeypatch.delenv("SSL_CERT_DIR", raising=False)
 
-    # 1. Default env reuses the cached SSLContext.
-    with (
-        worker_proxy_client_module._open_worker_http_client(httpx.Client, timeout=5.0) as first,
-        worker_proxy_client_module._open_worker_http_client(httpx.Client, timeout=10.0) as second,
-    ):
-        assert isinstance(first, httpx.Client)
-        assert isinstance(second, httpx.Client)
-        assert first._transport._pool._ssl_context is second._transport._pool._ssl_context
-    assert len(created_contexts) == 1
+    def client_context(*, timeout: float = 5.0) -> ssl.SSLContext:
+        with worker_proxy_client_module._open_worker_http_client(httpx.Client, timeout=timeout) as client:
+            assert isinstance(client, httpx.Client)
+            return client._transport._pool._ssl_context
 
-    # 2. Unchanged SSL_CERT_FILE reuses the cached SSLContext keyed by file stat identity.
-    ca_bytes = Path(certifi.where()).read_bytes()
-    ca_file = tmp_path / "ca.pem"
-    ca_file.write_bytes(ca_bytes)
-    monkeypatch.setenv("SSL_CERT_FILE", str(ca_file))
-    with (
-        worker_proxy_client_module._open_worker_http_client(httpx.Client, timeout=5.0) as file_first,
-        worker_proxy_client_module._open_worker_http_client(httpx.Client, timeout=5.0) as file_second,
-    ):
-        assert isinstance(file_first, httpx.Client)
-        assert isinstance(file_second, httpx.Client)
-        assert file_first._transport._pool._ssl_context is file_second._transport._pool._ssl_context
-        assert file_first._transport._pool._ssl_context is not created_contexts[0]
-    assert len(created_contexts) == 2
+    original = client_context()
+    assert original.get_ca_certs(binary_form=True) == [old_root]
+    assert client_context(timeout=10.0) is original
 
-    # 3. Replacing SSL_CERT_FILE at the same path immediately loads and caches a fresh SSLContext.
-    rotated_ca = tmp_path / "ca-rotated.pem"
-    rotated_ca.write_bytes(ca_bytes + b"\n")
-    rotated_ca.replace(ca_file)
-    with (
-        worker_proxy_client_module._open_worker_http_client(httpx.Client, timeout=5.0) as rotated_first,
-        worker_proxy_client_module._open_worker_http_client(httpx.Client, timeout=5.0) as rotated_second,
-    ):
-        assert isinstance(rotated_first, httpx.Client)
-        assert isinstance(rotated_second, httpx.Client)
-        assert rotated_first._transport._pool._ssl_context is rotated_second._transport._pool._ssl_context
-        assert rotated_first._transport._pool._ssl_context is not created_contexts[1]
-    assert len(created_contexts) == 3
+    replacement = tmp_path / "replacement.pem"
+    replacement.write_text(ssl.DER_cert_to_PEM_cert(new_root))
+    replacement.replace(bundle)
+    assert client_context().get_ca_certs(binary_form=True) == [new_root]
 
-    # 4. Setting SSL_CERT_DIR bypasses the cache on every call.
-    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
-    monkeypatch.setenv("SSL_CERT_DIR", str(tmp_path))
-    with (
-        worker_proxy_client_module._open_worker_http_client(httpx.Client, timeout=5.0) as dir_first,
-        worker_proxy_client_module._open_worker_http_client(httpx.Client, timeout=5.0) as dir_second,
-    ):
-        assert isinstance(dir_first, httpx.Client)
-        assert isinstance(dir_second, httpx.Client)
-        assert dir_first._transport._pool._ssl_context is not dir_second._transport._pool._ssl_context
-    assert len(created_contexts) == 5
+    operator_bundle = tmp_path / "operator.pem"
+    operator_bundle.write_text(ssl.DER_cert_to_PEM_cert(operator_root))
+    monkeypatch.setenv("SSL_CERT_FILE", str(operator_bundle))
+    assert client_context().get_ca_certs(binary_form=True) == [operator_root]
 
-    # 5. Custom / monkeypatched client factories only receive timeout=... (no verify kwarg).
+
+def test_worker_client_passes_only_the_timeout_to_an_injected_factory() -> None:
+    """An injected client factory keeps its own TLS settings."""
     custom_kwargs: list[dict[str, object]] = []
 
     def _custom_factory(**kwargs: object) -> contextlib.nullcontext[None]:
@@ -8917,4 +9032,3 @@ def test_open_worker_http_client_caches_default_ssl_context(
     with worker_proxy_client_module._open_worker_http_client(_custom_factory, timeout=7.5):
         pass
     assert custom_kwargs == [{"timeout": 7.5}]
-    worker_proxy_client_module._cached_default_ssl_context.cache_clear()

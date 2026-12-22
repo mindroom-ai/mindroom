@@ -90,7 +90,7 @@ from mindroom.event_journal.schema import (
 )
 from mindroom.event_journal.sqlite_backend import SqliteBackend
 from mindroom.event_journal.store import EventJournalStore
-from mindroom.interactive_models import InteractivePrompt, InteractiveSelection
+from mindroom.interactive_models import InteractivePrompt, InteractiveSelection, interactive_prompt_content
 from mindroom.matrix.event_types import POLL_START_EVENT_TYPES
 from mindroom.matrix.polls import PollAnswer, PollStart, build_poll_start_content
 from mindroom.reply_lifecycle import ApprovalFailureKind, ReplyState
@@ -2734,10 +2734,10 @@ class TestProjectedInteractivePrompts:
     """The Matrix-visible revision is the sole active-prompt authority."""
 
     @pytest.mark.parametrize(
-        ("prompt_event_id", "prompt_ts", "reaction_event_id", "reaction_ts"),
+        ("prompt_event_id", "prompt_ts", "reaction_event_id", "reaction_ts", "key", "value"),
         [
-            ("$target", 2_000, "$reaction", 1_000),
-            ("$z-target", 2_000, "$a-reaction", 2_000),
+            ("$target", 2_000, "$reaction", 1_000, "📄", "pdf"),
+            ("$z-target", 2_000, "$a-reaction", 2_000, "📊", "xlsx"),
         ],
     )
     async def test_reaction_snapshots_the_current_prompt_without_comparing_origin_clocks(
@@ -2747,16 +2747,31 @@ class TestProjectedInteractivePrompts:
         prompt_ts: int,
         reaction_event_id: str,
         reaction_ts: int,
+        key: str,
+        value: str,
     ) -> None:
         """Admission order is local truth; unrelated Matrix origin clocks are not causal order."""
         await admit(alice, "$turn", sender=BOB, thread_id="$thread", ts=500)
+        prompt = InteractivePrompt(
+            creator_agent="agent",
+            question_text="Choose?",
+            options={"📄": "pdf", "📊": "xlsx"},
+            option_labels={"📄": "PDF", "📊": "Spreadsheet"},
+            source_event_id="$turn",
+            recommended_key="📊",
+        )
         await admit(
             alice,
             prompt_event_id,
             sender="alice",
             thread_id="$thread",
             ts=prompt_ts,
-            content=interactive_prompt("Choose?", "yes", source_event_id="$turn"),
+            content={**text(prompt.question_text), **interactive_prompt_content(prompt)},
+        )
+        assert await alice.interactive_prompt_is_current(
+            room_id=ROOM,
+            question_event_id=prompt_event_id,
+            expected=prompt,
         )
 
         await admit(
@@ -2764,14 +2779,14 @@ class TestProjectedInteractivePrompts:
             reaction_event_id,
             sender=BOB,
             kind=EventKind.REACTION,
-            content=reaction_content(prompt_event_id, "1"),
+            content=reaction_content(prompt_event_id, key),
             thread_id="$thread",
             ts=reaction_ts,
         )
 
         selection = await alice.claim_interactive_reaction(source_event_id=reaction_event_id)
         assert selection is not None
-        assert (selection.question_text, selection.selected_value) == ("Choose?", "yes")
+        assert (selection.question_text, selection.selected_value) == ("Choose?", value)
 
     async def test_reenqueueing_an_attempted_delivery_keeps_its_frozen_row(self, alice: PrincipalStore) -> None:
         """A retry of a delivery already offered to Matrix resolves to the row its first attempt froze."""
@@ -7060,6 +7075,25 @@ class TestApprovalContinuations:
         restored = await alice.approvals.approval_continuation("approval-1")
         assert restored is not None
         assert restored.origin == replace(continuation.origin, acts_for_requester=False)
+
+    async def test_continuation_preserves_human_authorship_without_inventing_it_for_old_pauses(
+        self,
+        alice: PrincipalStore,
+    ) -> None:
+        """Exact approval can resume a verified prompt, but attribution on its own is not authorship."""
+        await self.admit_sources(alice)
+        continuation = self.continuation()
+        continuation = replace(continuation, origin=replace(continuation.origin, _human_authored=True))
+        await paused_for_approval(alice, continuation)
+        assert await alice.approvals.approval_continuation("approval-1") == continuation
+
+        stored = await self.stored_context(alice)
+        assert stored["origin"].pop("direct_human_authored") is True
+        stored["origin"]["human_authored"] = True  # Older evidence did not bind the whole batch to one author.
+        await self.store_context(alice, stored)
+        restored = await alice.approvals.approval_continuation("approval-1")
+        assert restored is not None
+        assert not restored.origin._human_authored
 
     @pytest.mark.parametrize(
         ("intent", "automation_origin", "local_only"),

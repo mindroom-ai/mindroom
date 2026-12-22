@@ -17,6 +17,7 @@ from functools import partial
 from typing import TYPE_CHECKING
 
 import pytest
+from psycopg.errors import SerializationFailure
 
 from mindroom.turn_restrictions import (
     _MALFORMED_TURN_RESTRICTIONS,
@@ -31,7 +32,9 @@ from mindroom.workflow_runs import store as store_module
 from mindroom.workflow_runs.graph import graph_rows
 from mindroom.workflow_runs.models import (
     TERMINAL_RUN_STATES,
+    Amendment,
     DispatchHandle,
+    NodeProtection,
     WorkflowNode,
     WorkflowNodeState,
     WorkflowRun,
@@ -40,10 +43,11 @@ from mindroom.workflow_runs.models import (
     validated_workflow_run_id,
 )
 from mindroom.workflow_runs.postgres_backend import PostgresConnection
-from mindroom.workflow_runs.replay import DIRTY_DIGEST, node_digest
+from mindroom.workflow_runs.replay import DIRTY_AGENT_PREFIX, DIRTY_DIGEST, node_digest, result_digest
 from mindroom.workflow_runs.store import (
     InvocationCost,
     SupersededAttemptError,
+    WorkflowConnection,
     WorkflowRunConflictError,
     WorkflowRunNotFoundError,
     WorkflowRunStore,
@@ -559,10 +563,30 @@ def test_reserve_hit_with_another_owner_or_other_args_is_refused(
     assert store.list_runs() == [first]
 
 
-def test_redelivered_start_hits_its_run_after_an_edited_resume(open_backend_store: OpenStore, tmp_path: Path) -> None:
+@pytest.mark.parametrize("scratch", [False, True], ids=["ordinary", "scratch"])
+def test_redelivered_start_hits_its_run_after_an_edited_resume(
+    open_backend_store: OpenStore,
+    tmp_path: Path,
+    scratch: bool,
+) -> None:
     """The reservation is compared as it was made, so a resume with an edited script does not change it."""
     store = open_backend_store(tmp_path / "w.sqlite3")
-    store.reserve_run(_run(_RUN_A, origin_job_id="job-1"))
+    intent = _run(_RUN_A, origin_job_id="job-1", scratch_workers=scratch)
+    store.reserve_run(intent)
+    with store.read_connection() as connection:
+        row = connection.execute("SELECT reservation_digest FROM workflow_runs WHERE run_id = ?", (_RUN_A,)).fetchone()
+    assert row is not None
+    ordinary = result_digest(
+        [
+            intent.agent_name,
+            intent.owner_user_id,
+            intent.room_id,
+            intent.thread_root_event_id,
+            intent.source_digest,
+            intent.args,
+        ],
+    )
+    assert row["reservation_digest"] == (f"scratch:{ordinary}" if scratch else ordinary)
     resumed = set_run(
         store,
         _RUN_A,
@@ -571,9 +595,14 @@ def test_redelivered_start_hits_its_run_after_an_edited_resume(open_backend_stor
         previous_source_digest="source-digest",
         attempt=2,
     )
-    assert store.reserve_run(_run(_RUN_B, origin_job_id="job-1")) == (resumed, False)
+    assert resumed.scratch_workers is scratch
+    assert store.reserve_run(replace(intent, run_id=_RUN_B)) == (resumed, False)
     with pytest.raises(WorkflowRunConflictError):
-        store.reserve_run(_run(_RUN_B, origin_job_id="job-1", source_digest="edited-digest"))
+        store.reserve_run(replace(intent, run_id=_RUN_B, source_digest="edited-digest"))
+    with pytest.raises(WorkflowRunConflictError):
+        store.reserve_run(replace(intent, run_id=_RUN_B, scratch_workers=not scratch))
+    with pytest.raises(WorkflowRunStoreError, match="scratch_workers"):
+        set_run(store, _RUN_A, scratch_workers=not scratch)
     with pytest.raises(WorkflowRunStoreError, match="origin_job_id"):
         set_run(store, _RUN_A, origin_job_id="job-2")
     assert store.get_run(_RUN_A) == resumed
@@ -1263,6 +1292,88 @@ def test_log_returns_the_last_lines_in_order(open_backend_store: OpenStore, tmp_
     assert store.log(_RUN_A, limit=2) == ["line 2", "line 3"]
 
 
+def test_amendment_receipts_sort_by_utc_instant_then_id(open_backend_store: OpenStore, tmp_path: Path) -> None:
+    """Mixed timestamp widths represent instants, and equal instants still have a stable order."""
+    store = open_backend_store(tmp_path / "w.sqlite3")
+    run, _ = store.reserve_run(_run(state=WorkflowRunState.RUNNING, attempt=1))
+    for key, timestamp in (
+        ("second", "2026-12-18T12:00:00Z"),
+        ("a-tie", "2026-12-18T12:00:00.100000Z"),
+        ("z-tie", "2026-12-18T12:00:00.1Z"),
+        ("latest", "2026-12-18T12:00:00.500000Z"),
+    ):
+        item = Amendment(key, run.epoch, run.owner_user_id, "review", run.source_digest, "edited")
+        store.propose_amendment(run.run_id, item, "replacement source", available=True)
+        assert store.decide_amendment(run, key, "validating", lambda: "not now") == "rejected"
+        with store.write_transaction(run_id=run.run_id) as connection:
+            connection.execute(
+                "UPDATE workflow_amendments SET created_at = ? WHERE run_id = ? AND id = ?",
+                (timestamp, run.run_id, key),
+            )
+    assert [receipt.id for receipt in store.amendments(run.run_id, limit=3)] == ["latest", "z-tie", "a-tie"]
+
+
+def test_queued_amendment_protects_sdk_calls_without_a_revision(open_backend_store: OpenStore, tmp_path: Path) -> None:
+    """Both database backends keep SDK evidence without promoting display rows or applying the source."""
+    store = open_backend_store(tmp_path / "w.sqlite3")
+    run, _ = store.reserve_run(_run(state=WorkflowRunState.RUNNING, attempt=1))
+    sdk = store.put_node(_node(kind="ask", state=WorkflowNodeState.COMPLETED), run.epoch)
+    child = replace(sdk, key="@0?1:ad78da5bce35")
+    store.put_node(child, run.epoch)
+    proposal = Amendment(
+        id="replacement",
+        author=run.owner_user_id,
+        reason="benchmark",
+        from_digest=run.source_digest,
+        to_digest="candidate-digest",
+        epoch=run.epoch,
+        status="queued",
+    )
+    store.propose_amendment(run.run_id, proposal, "replacement source", available=True)
+    recovering = store.update_run(run.run_id, run.epoch, state=WorkflowRunState.STARTING)
+    assert (recovering.revision, recovering.source, store.amendments(run.run_id)) == (None, run.source, [proposal])
+    assert [(row.key, row.protected) for row in store.nodes(run.run_id)] == [
+        (sdk.key, NodeProtection.RECOVERING),
+        (child.key, NodeProtection.NONE),
+    ]
+
+
+def test_adopting_node_only_restamps_current_child_groups(open_backend_store: OpenStore, tmp_path: Path) -> None:
+    """A recovered SDK tool keeps its own display group, not a group from a prior rerun."""
+    store = open_backend_store(tmp_path / "w.sqlite3")
+    run, _ = store.reserve_run(_run(state=WorkflowRunState.RUNNING, attempt=3))
+    parent = store.put_node(
+        _node(attempt=2, generation=2, state=WorkflowNodeState.COMPLETED, protected=NodeProtection.SEALED),
+        run.epoch,
+    )
+    for generation, run_id in enumerate((_RUN_B, _RUN_C), start=1):
+        store.put_node(
+            _node(
+                f"@0@{generation}",
+                kind="group",
+                attempt=generation,
+                stale=generation == 1,
+                links={"child_run_id": run_id, "parent_generation": str(generation)},
+            ),
+            run.epoch,
+        )
+    assert store.update_node(
+        run.run_id,
+        parent.key,
+        parent.generation,
+        run.epoch,
+        display_owner=parent,
+        attempt=run.attempt,
+        stale=False,
+        cached=True,
+    )
+    assert [(node.attempt, node.stale, node.cached) for node in store.nodes(run.run_id, include_stale=True)] == [
+        (3, False, True),
+        (1, True, False),
+        (3, False, True),
+    ]
+
+
 def _schema_version(path: Path) -> int:
     with closing(sqlite3.connect(path)) as connection, connection:
         return connection.execute("SELECT version FROM workflow_schema").fetchone()[0]
@@ -1287,10 +1398,16 @@ def test_v7_migration_backfills_workflow_settlement_revision(open_store: OpenSto
     with closing(sqlite3.connect(path)) as connection, connection:
         if "settlement_revision" in {row[1] for row in connection.execute("PRAGMA table_info(workflow_runs)")}:
             connection.execute("ALTER TABLE workflow_runs DROP COLUMN settlement_revision")
+        connection.execute("ALTER TABLE workflow_runs DROP COLUMN revision")
+        connection.execute("ALTER TABLE workflow_nodes DROP COLUMN wire_digest")
+        connection.execute("ALTER TABLE workflow_nodes DROP COLUMN protected")
+        connection.execute("DROP TABLE workflow_amendments")
         connection.execute("UPDATE workflow_schema SET version = 7")
 
     reopened = open_store(path)
-    assert _schema_version(path) == 8
+    assert _schema_version(path) == store_module.SCHEMA_VERSION
+    assert reopened.amendments(run.run_id) == []
+    assert all(node.wire_digest is None and not node.protected for node in reopened.nodes(run.run_id))
     assert reopened.get_run(run.run_id) == run
     assert reopened.settlement_revision(run.run_id) == 2
     assert reopened.settlement_revision(_RUN_B) == reopened.settlement_revision(_RUN_C) == 0
@@ -1358,7 +1475,7 @@ def test_migrations_run_in_order_from_version_zero(
     path = tmp_path / "w.sqlite3"
     store = open_store(path)
     store.reserve_run(_run())
-    assert _schema_version(path) == store_module.SCHEMA_VERSION == 8
+    assert _schema_version(path) == store_module.SCHEMA_VERSION == 11
 
     calls: list[str] = []
 
@@ -1539,6 +1656,25 @@ def test_call_that_runs_makes_exactly_what_follows_it_in_earlier_attempts_run_ag
     assert _saved(store, "@10").digest == "digest"
 
 
+def test_dirtying_keeps_agent_identity_and_nul_diagnostics_across_repeated_writes(
+    open_backend_store: OpenStore,
+    tmp_path: Path,
+) -> None:
+    """Dirtying retains agent identity once, without interpreting or rewriting diagnostics."""
+    store = open_backend_store(tmp_path / "w.sqlite3")
+    store.reserve_run(_run())
+    failed = {"kind": "failed", "message": 'Provider diagnostic\x00{"kind":"skipped"}'}
+    skipped = {"message": "The owner skipped this review.", "kind": "skipped"}
+    for key, error in (("@1", failed), ("@2", skipped)):
+        store.put_node(_node(key, kind="agent", state=WorkflowNodeState.FAILED, error=error), 0)
+
+    for attempt in (2, 3):
+        store.put_node(_node("@0", attempt=attempt, generation=attempt - 1), 0, dirty_after=True)
+        for key, error in (("@1", failed), ("@2", skipped)):
+            saved = _saved(store, key)
+            assert (saved.digest, saved.error) == (f"{DIRTY_AGENT_PREFIX}digest", error)
+
+
 def test_first_attempt_and_a_clean_stamp_blank_nothing(open_backend_store: OpenStore, tmp_path: Path) -> None:
     """Rows of the attempt that writes are never earlier ones, and a write without `dirty_after` leaves digests alone."""
     store = open_backend_store(tmp_path / "w.sqlite3")
@@ -1683,6 +1819,7 @@ def test_v1_to_v2_migration_adds_attempt_column_and_scopes_log_queries(open_stor
         assert "attempt" not in cols
         for run, line in ((_run(_RUN_A, attempt=1), "legacy attempt 1"), (_run(_RUN_B, attempt=2), "legacy multi")):
             values = store_module._run_values(run, postgres=False)
+            values.pop("revision")  # The version-one schema predates amendments.
             store_module._insert(conn, "INSERT INTO workflow_runs", values)
             conn.execute(
                 "INSERT INTO workflow_log (run_id, created_at, text) VALUES (?, ?, ?)",
@@ -2018,27 +2155,31 @@ def test_script_state_receipts_distinguish_edited_requests(
     tmp_path: Path,
     op: str,
 ) -> None:
-    """Without a saved node, the same request retries once, but edited arguments get a distinct receipt."""
+    """Edited versioned requests do not adopt legacy orphan receipts."""
     store = open_backend_store(tmp_path / "workflow.sqlite3")
-    store.reserve_run(_run())
-    call: dict[str, object] = {"op": op, "key": "phase", "value": "draft", "expected_version": 0}
-    edited = call | {"value": "ready", "expected_version": 1}
-    first = True, {"key": "phase", "saved": True, "version": 1}
-    second = True, {"key": "phase", "saved": True, "version": 2}
-    for args, expected in ((call, first), (edited, second), (dict(reversed(tuple(call.items()))), first)):
-        node = _node(kind="state", request=args, digest=node_digest("state", args))
-        assert peers.script_op(store, node) == expected
-    assert peers.all_state(store, _RUN_A) == {"phase": "ready"}
+    run, _ = store.reserve_run(_run())
+    call: dict[str, object] = {"op": op, "key": "phase", "value": "ready", "expected_version": 0}
+    with store.write_transaction(run_id=run.run_id) as conn:
+        conn.execute(
+            "INSERT INTO workflow_peer_calls VALUES (?, ?, ?)",
+            (run.run_id, "@0:1:earlier", '{"saved":false}'),
+        )
+    node = store.put_node(
+        _node(kind="state", request=call, digest=node_digest("state", call), state=WorkflowNodeState.COMPLETED),
+        run.epoch,
+        prepare=peers.prepare_script_peer,
+    )
+    assert node.result == {"key": "phase", "saved": True, "version": 1}
+    assert peers.all_state(store, run.run_id) == {"phase": "ready"}
 
 
 def test_script_set_versioned_requires_expected_version(open_store: OpenStore, tmp_path: Path) -> None:
     """A versioned write without a precondition must not turn into an unconditional write."""
     store = open_store(tmp_path / "workflow.sqlite3")
-    store.reserve_run(_run())
+    run, _ = store.reserve_run(_run())
     args: dict[str, object] = {"op": "set_versioned", "key": "phase", "value": "draft"}
-    node = _node(kind="state", request=args, digest=node_digest("state", args))
-    with pytest.raises(WorkflowRunStoreError, match=r"expected_version is required for set_versioned\."):
-        peers.script_op(store, node)
+    node = store.put_node(_node(kind="state", request=args), run.epoch, prepare=peers.prepare_script_peer)
+    assert node.error == {"kind": "failed", "message": "expected_version is required for set_versioned."}
     assert peers.all_state(store, _RUN_A) == {}
 
 
@@ -2117,12 +2258,15 @@ def test_worker_sources_questions_and_nested_usage(open_backend_store: OpenStore
     assert _saved(store) == replacement
 
 
-def test_peer_routing_receipts_and_session_turns(open_backend_store: OpenStore, tmp_path: Path) -> None:
+def test_peer_routing_receipts_and_session_turns(  # noqa: PLR0915 - peer routing lifecycle
+    open_backend_store: OpenStore,
+    tmp_path: Path,
+) -> None:
     """Frozen broadcast, self filtering, durable turn cursors, delivery and graph projections agree across stores."""
     store, other = (open_backend_store(tmp_path / "workflow.sqlite3") for _ in range(2))
     run, _ = store.reserve_run(_run(attempt=1))
     source = store.put_node(_node("@0", kind="agent", name="alice"), 0)
-    session = store.put_node(_node("@1", kind="session", name="bob"), 0)
+    session = store.put_node(_node("@1", kind="session", name="bob", state=WorkflowNodeState.COMPLETED), 0)
     prior = store.put_node(_node("@2", kind="turn", session_key=session.key), 0)
     store.put_node(_node("@3", kind="agent", name="sealed", request={"mount_dir": "scope"}), 0)
     alice = peers.NodeRef(source.key, source.generation, "alice")
@@ -2141,24 +2285,30 @@ def test_peer_routing_receipts_and_session_turns(open_backend_store: OpenStore, 
         "label": "",
         "session": True,
     }
-    assert peers.session_turn_message(store, run.run_id, session, prior.key, prior.generation, "first") == "first"
+    assert prior.request.get("effective_message") is None
     with peers.peek_unread(other, run.run_id, bob, ("bob", "*")) as rows:
         assert [(seq, item["text"]) for seq, item in rows] == [(2, "hello")]
     peers.ack_unread(other, run.run_id, bob, [2])
     peers.ack_unread(other, run.run_id, bob, [1])  # Never rewind the cursor.
     assert send(op_id="from-last-turn", sender=bob, to="bob", text="self") == {"delivered": 0, "held": True}
     assert send(op_id="new", sender=alice, to="bob", text="between turns")["delivered"] == 1
-    assert peers.withdraw_unread(other, run.run_id, late.key, 1) == 0
+    with other.write_transaction(run_id=run.run_id) as conn:
+        assert store_module.withdraw_unread(conn, run.run_id, late.key, 1) == 0
     send(op_id="to-withdraw", sender=alice, to="bob", text="never seen")
     send(op_id="to-withdraw-too", sender=alice, to="late", text="never seen")
     # Acknowledge only the delivered prefix and leave the original broadcast intact.
     peers.ack_unread(other, run.run_id, bob, [4])
-    assert peers.withdraw_unread(other, run.run_id, alice.key, 1) == 2
+    with other.write_transaction(run_id=run.run_id) as conn:
+        assert store_module.withdraw_unread(conn, run.run_id, alice.key, 1) == 2
     send(op_id="after", sender=alice, to="bob", text="雪\0later")
-    delivered = peers.session_turn_message(other, run.run_id, session, "@9", 1, "second", prev_turn=prior)
-    assert delivered == "Messages received since your last turn:\nalice: 雪\0later\n\nsecond"
+    turn = other.put_node(
+        _node("@9", kind="turn", request={"message": "second"}, session_key=session.key),
+        0,
+        prepare=partial(peers.session_turn_message, session=session, prev_turn=prior, prefix=""),
+    )
+    assert turn.request["effective_message"] == "Messages received since your last turn:\nalice: 雪\0later\n\nsecond"
     send(op_id="after-replay", sender=alice, to="bob", text="next read")
-    assert peers.session_turn_message(store, run.run_id, session, "@9", 1, "second", prev_turn=prior) == delivered
+    assert store.get_node(run.run_id, "@9") == turn
     reader = peers.NodeRef("@9", 1, "bob", session.key)
     fresh = peers.read_call(other, run.run_id, op_id="read", reader=reader, names=("bob", "*"))
     assert fresh is not None
@@ -2175,6 +2325,26 @@ def test_peer_routing_receipts_and_session_turns(open_backend_store: OpenStore, 
     store.put_node(replace(source, kind="group", generation=2), 0)
     assert send(op_id="renamed", sender=bob, to="alice", text="held now")["held"] is True
     assert peers.message_edges(other, run.run_id, other.nodes(run.run_id)) == []
+
+
+@pytest.mark.parametrize("to", ["refused", "*", "idle"])
+def test_failed_session_is_not_a_peer_recipient(open_backend_store: OpenStore, tmp_path: Path, to: str) -> None:
+    """A failed spawn stays visible as failed but never receives a message, unlike a registered idle session."""
+    store = open_backend_store(tmp_path / "workflow.sqlite3")
+    run, _ = store.reserve_run(_run(attempt=1))
+    refused = store.put_node(_node("@0", kind="session", name="refused", state=WorkflowNodeState.FAILED), 0)
+    store.put_node(_node("@1", kind="session", name="idle", state=WorkflowNodeState.COMPLETED), 0)
+    send = partial(peers.send, store, run.run_id, op_id="send", sender=peers.NodeRef("script", 1, "script"))
+    if to == "refused":
+        with pytest.raises(peers.PeerUnreachableError, match="will not read this"):
+            send(to=to, text="hello")
+    else:
+        assert send(to=to, text="hello") == {"delivered": 1, "held": False}
+    assert [(peer["name"], peer["status"]) for peer in peers.list_peers(store, run.run_id)] == [
+        ("refused", "failed"),
+        ("idle", "idle"),
+    ]
+    assert store.get_node(run.run_id, refused.key) == refused
 
 
 def test_peer_messages_and_state_respect_exact_utf8_limits(open_backend_store: OpenStore, tmp_path: Path) -> None:
@@ -2234,3 +2404,186 @@ def test_concurrent_peer_receipts_and_node_updates_are_serialized(
     assert len(winners) == 1
     assert _saved(first).label == str(winners[0])
     assert [m["seq"] for m in peers.all_messages(second, run.run_id)] == [1, 2, 3, 4]
+
+
+@pytest.mark.parametrize(
+    ("kind", "state", "attempt", "protected", "links", "can_offer"),
+    [
+        ("inbox", "waiting", 2, NodeProtection.NONE, {}, False),
+        ("inbox", "waiting", 1, NodeProtection.RECOVERING, {}, False),
+        ("inbox", "waiting", 1, NodeProtection.NONE, {}, True),
+        ("inbox", "queued", 1, NodeProtection.NONE, {}, False),
+        ("ask", "waiting", 1, NodeProtection.RECOVERING, {}, False),
+        ("ask", "waiting", 1, NodeProtection.NONE, {"event_id": "$posted"}, True),
+        ("ask", "queued", 1, NodeProtection.NONE, {"event_id": "$posted"}, False),
+        ("ask", "queued", 1, NodeProtection.NONE, {}, True),
+        ("sleep", "waiting", 2, NodeProtection.NONE, {}, False),
+        ("sleep", "waiting", 1, NodeProtection.SEALED, {}, False),
+        ("sleep", "waiting", 1, NodeProtection.NONE, {}, True),
+        ("sleep", "queued", 1, NodeProtection.NONE, {"wake_at": "2000-01-01T00:00:00Z"}, True),
+        ("tool", "running", 1, NodeProtection.NONE, {}, False),
+    ],
+)
+def test_offer_waits_for_inbox_that_still_has_to_join(
+    open_backend_store: OpenStore,
+    tmp_path: Path,
+    kind: str,
+    state: str,
+    attempt: int,
+    protected: NodeProtection,
+    links: dict[str, str],
+    *,
+    can_offer: bool,
+) -> None:
+    """A prior passive orphan without a recovery obligation has no caller and cannot block a cut or the clock."""
+    store = open_backend_store(tmp_path / "workflow-runs.sqlite3")
+    store.reserve_run(_run())
+    run = set_run(store, _RUN_A, state=WorkflowRunState.RUNNING, attempt=2)
+    wait = _node(
+        kind=kind,
+        attempt=attempt,
+        protected=protected,
+        state=WorkflowNodeState(state),
+        links=links,
+        waiting_on="peer" if kind == "inbox" else None,
+        wire_digest="wire-v1:node",
+    )
+    store.put_node(wait, run.epoch)
+    proposal = store.propose_amendment(
+        run.run_id,
+        Amendment("proposal", run.epoch, run.owner_user_id, "edit", run.source_digest, "candidate-digest"),
+        "def main(args): return None",
+        available=True,
+    )
+    offered = store.decide_amendment(run, proposal.id, "validating", lambda: None)
+    assert offered == (None if not can_offer else ("def main(args): return None", []))
+    counted_by_clock = not can_offer and (kind, state) != ("inbox", "waiting")
+    assert store.node_states(run.run_id, run.attempt) == ({wait.state} if counted_by_clock else frozenset())
+    [saved] = store.nodes(run.run_id)
+    assert (saved.state, saved.protected, saved.links) == (wait.state, protected, links)
+
+
+@pytest.mark.parametrize("status", ["rejected", "interrupted", "applied"])
+def test_only_the_offered_cut_changes_protection(
+    open_backend_store: OpenStore,
+    tmp_path: Path,
+    status: str,
+) -> None:
+    """A decision restores only pre-offer protection or retains exactly the offered seal across reopening."""
+    path = tmp_path / "workflow-runs.sqlite3"
+    store = open_backend_store(path)
+    store.reserve_run(_run())
+    run = set_run(store, _RUN_A, state=WorkflowRunState.RUNNING, attempt=1)
+    protections = [NodeProtection.SEALED, NodeProtection.RECOVERING, NodeProtection.NONE]
+    for i, protection in enumerate(protections):
+        store.put_node(
+            _node(f"@{i}", state=WorkflowNodeState.COMPLETED, protected=protection, wire_digest="wire-v1:test"),
+            run.epoch,
+        )
+    proposal = store.propose_amendment(
+        run.run_id,
+        Amendment("proposal", run.epoch, run.owner_user_id, "edit", run.source_digest, "candidate-digest"),
+        "def main(args): return None",
+        available=True,
+    )
+    offer = store.decide_amendment(run, proposal.id, "validating", lambda: None)
+    assert offer is not None
+    source, cut = offer
+    assert source.startswith("def main")
+    assert [row.protected for row in cut] == protections
+    assert [row.protected for row in store.nodes(run.run_id)] == [NodeProtection.SEALED] * 3
+    store.put_node(_node("@3", state=WorkflowNodeState.COMPLETED, wire_digest="wire-v1:late"), run.epoch)
+
+    if status == "interrupted":
+        store.close()  # The process lost the offer and its transient Prefix.
+        store = open_backend_store(path)
+        store.update_run(run.run_id, run.epoch, state=WorkflowRunState.STARTING)
+    else:
+        for _ in range(2):
+            store.decide_amendment(run, proposal.id, status, lambda: None, offered=cut)
+    [decision] = store.amendments(run.run_id)
+    expected = protections if status == "rejected" else [NodeProtection.SEALED] * 3
+    assert [row.protected for row in store.nodes(run.run_id)] == [*expected, NodeProtection.NONE]
+    assert decision.status == ("applied" if status == "applied" else "rejected")
+    assert (store.get_run(run.run_id).revision == proposal.id) == (status == "applied")
+    if status == "interrupted":
+        assert "resubmit" in (decision.detail or "")
+
+
+@pytest.mark.parametrize("workflow_database", ["postgres"], indirect=True)
+def test_transfer_retry_admits_again_after_rollback(
+    open_backend_store: OpenStore,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A rolled-back transaction does not win the shutdown order on a later PostgreSQL retry."""
+    store = open_backend_store(tmp_path / "workflow-runs.sqlite3")
+    store.reserve_run(_run())
+    run = set_run(store, _RUN_A, state=WorkflowRunState.RUNNING, attempt=1)
+    proposal = store.propose_amendment(
+        run.run_id,
+        Amendment("proposal", run.epoch, run.owner_user_id, "edit", run.source_digest, "candidate-digest"),
+        "def main(args): return None",
+        available=True,
+    )
+    store.decide_amendment(run, proposal.id, "validating", lambda: None)
+    write = store_module._write_run
+    shutdown = threading.Event()
+    admissions: list[bool] = []
+
+    def admit() -> None:
+        admissions.append(shutdown.is_set())
+        if shutdown.is_set():
+            msg = "shutdown"
+            raise SupersededAttemptError(msg)
+
+    def roll_back(connection: WorkflowConnection, run: WorkflowRun, changes: dict[str, object]) -> WorkflowRun:
+        write(connection, run, changes)
+        shutdown.set()
+        raise SerializationFailure
+
+    monkeypatch.setattr(store_module, "_write_run", roll_back)
+    with pytest.raises(SupersededAttemptError, match="shutdown"):
+        store.decide_amendment(run, proposal.id, "applied", admit)
+    assert admissions == [False, True]
+    assert store.get_run(run.run_id).revision is None
+    [decision] = store.amendments(run.run_id)
+    assert decision.status == "validating"
+
+
+@pytest.mark.parametrize("outcome", ["applied", "rejected", "overtaken", "interrupted"])
+def test_workflow_control_decision_is_pending_until_handoff(
+    open_backend_store: OpenStore,
+    tmp_path: Path,
+    outcome: str,
+) -> None:
+    """Keep only the actual decision, including across a restart and the retention pass."""
+    path = tmp_path / "feedback.sqlite3"
+    store = open_backend_store(path)
+    store.reserve_run(_run())
+    run = set_run(store, _RUN_A, state=WorkflowRunState.RUNNING, attempt=1)
+    proposal = Amendment("owner:proposal", run.epoch, run.owner_user_id, "private reason", "old", "new")
+    store.propose_amendment(run.run_id, proposal, "replacement source", available=True)
+    assert store.pending_control_decisions() == []
+    if outcome != "overtaken":
+        assert store.decide_amendment(run, proposal.id, "validating", lambda: None) == ("replacement source", [])
+    assert store.pending_control_decisions() == []
+    if outcome == "interrupted":
+        store.close()
+        store = open_backend_store(path)
+        run = store.update_run(run.run_id, run.epoch, state=WorkflowRunState.STARTING)
+    elif outcome != "overtaken":
+        assert store.decide_amendment(run, proposal.id, outcome, lambda: None) == outcome
+    store.update_run(run.run_id, run.epoch, state=WorkflowRunState.COMPLETED, finished_at="2026-12-19T00:00:00Z")
+    store.close()
+
+    store = open_backend_store(path)
+    [decision] = store.pending_control_decisions()
+    expected = "rejected" if outcome == "interrupted" else outcome
+    assert (decision.run_id, decision.op_id, decision.outcome) == (run.run_id, proposal.id, expected)
+    assert decision.node_seq is None
+    assert "private reason" not in repr(decision)
+    assert store.prune("2026-12-20T00:00:00Z") == 0
+    store.retire_control_decision(decision)
+    assert store.pending_control_decisions() == []
+    assert store.prune("2026-12-20T00:00:00Z") == 1
