@@ -670,13 +670,18 @@ async def test_only_answered_question_edits_retry(stack: WorkflowStack, status: 
     room = _room(stack)
     room.client.room_send.reset_mock()
     room.refuse_sends = True
-    with patch("asyncio.sleep", new=AsyncMock()) as wait:
+    wait = AsyncMock()
+    with patch("mindroom.workflow_runs.answers.asyncio", wraps=asyncio, sleep=wait):
         if status == "answered":
             assert await _answer(stack, card, option="Yes") == "accepted"
         else:
             await stack.engine.cancel(stack.run_id, reason="Stopped.")
 
     assert room.client.room_send.await_count == 1 + len(delays)
+    for attempt in room.client.room_send.await_args_list:
+        edit = attempt.kwargs["content"]
+        assert edit["m.relates_to"] == {"rel_type": "m.replace", "event_id": card["card_event_id"]}
+        assert edit["m.new_content"][WORKFLOW_QUESTION_CONTENT_KEY]["status"] == status
     assert [call.args[0] for call in wait.await_args_list] == delays
 
 
