@@ -8,6 +8,7 @@ import os
 import subprocess
 import sys
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -175,15 +176,17 @@ def test_a_paused_run_is_claimed_once(tmp_path: Path, conversation_database: Res
         store = ConversationStore.from_database(path, conversation_database, key)
     session = ConversationSession(session_id="s", kind="agent", owner_id="coder")
     paused = RunRecord(run_id="paused", session_id="s", agent_id="coder", status=RunStatus.paused, messages=[])
+    paused.metadata = {"pause": "this one", "share": 0.1}
     done = RunRecord(run_id="done", session_id="s", agent_id="coder", status=RunStatus.completed, messages=[])
     for run in (paused, done):
         assert store.save_run(session, run, record_usage=False) == "written"
 
-    assert not store.claim_paused_run("s", "done")
-    assert not store.claim_paused_run("s", "missing")
-    assert not store.claim_paused_run("another", "paused")
-    assert store.claim_paused_run("s", "paused")
-    assert not store.claim_paused_run("s", "paused")
+    assert not store.claim_paused_run(done)
+    assert not store.claim_paused_run(replace(paused, run_id="missing"))
+    assert not store.claim_paused_run(replace(paused, session_id="another"))
+    assert not store.claim_paused_run(replace(paused, metadata={"pause": "an earlier one"}))
+    assert store.claim_paused_run(paused)
+    assert not store.claim_paused_run(paused)
     assert [run.run_id for run in store.unsettled_runs("s")] == ["paused"]
     claimed = store.get_run("paused")
     assert claimed is not None
@@ -250,7 +253,7 @@ async def test_a_refused_resume_changes_nothing(tmp_path: Path, monkeypatch: pyt
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("changed", ["arguments", "toolkit"])
+@pytest.mark.parametrize("changed", ["arguments", "toolkit", "removed"])
 async def test_a_changed_call_is_refused_before_it_is_claimed(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -266,6 +269,8 @@ async def test_a_changed_call_is_refused_before_it_is_claimed(
             Toolkit(name="library", tools=[library.library_ping]),
             Toolkit(name="archive", tools=[library.library_read]),
         ]
+    elif changed == "removed":
+        options["toolkits"] = []
     else:
         store = _store(tmp_path)
         session = store.load_session(session_id)
@@ -423,7 +428,8 @@ async def test_reopening_does_not_raise_a_dollar_cap(tmp_path: Path, monkeypatch
         assert _spent(await session.send("Count, then read")) == 0.6
     async with library.session(session.session_id, max_cost_usd=5) as reopened:
         result = await reopened.resume({"read": True})
-    assert (result.stop_reason, result.model_calls, _spent(result)) == ("max_cost_usd", 3, 1.0)
+        assert (result.stop_reason, result.model_calls) == ("max_cost_usd", 3)
+        assert _spent(result) == 1.0
     assert library.effects == ["private", "ping", "ping"]
 
 
@@ -522,6 +528,41 @@ def test_two_processes_that_accept_together_run_the_call_once(tmp_path: Path) ->
     assert outcomes[1][0] == "refused"
     assert "another process" in outcomes[1][1]
     assert (tmp_path / "effects").read_text().split() == ["private", "ping", "ping"]
+
+
+async def _pausing_again_process(storage: Path, session_id: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    library = Library(storage, monkeypatch, calls(_read("private-diary", os.environ["SECOND_CALL_ID"])))
+    async with library.session(session_id) as session:
+        assert (await session.resume({"read": True})).stop_reason == "pending_approval"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("second_id", ["again", "read"], ids=["new-call-id", "reused-call-id"])
+async def test_an_acceptor_overtaken_by_a_second_pause_runs_nothing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    second_id: str,
+) -> None:
+    """A decision covers the pause it was made for, even when the same run waits again by the time it is claimed."""
+    library = Library(tmp_path, monkeypatch, calls(_read()), answer("Never sent"))
+    session_id = await library.pause()
+    monkeypatch.setenv("SECOND_CALL_ID", second_id)
+    claim = ConversationStore.claim_paused_run
+
+    def overtaken(store: ConversationStore, *pause: Any) -> bool:  # noqa: ANN401
+        winner = _start("_pausing_again_process", tmp_path, session_id)
+        winner.communicate(timeout=100)
+        assert winner.returncode == 0
+        return claim(store, *pause)
+
+    async with library.session(session_id) as session:
+        with monkeypatch.context() as patched:
+            patched.setattr(ConversationStore, "claim_paused_run", overtaken)
+            with pytest.raises(RuntimeError, match="another process"):
+                await session.resume({"read": True})
+        [waiting] = await session.pending_approvals()
+    assert (waiting.tool_call_id, waiting.arguments) == (second_id, {"shelf": "private-diary"})
+    assert (len(library.model.requests), library.effects) == (1, ["private"])
 
 
 def test_a_call_whose_process_died_never_runs_again(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

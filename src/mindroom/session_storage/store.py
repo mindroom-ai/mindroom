@@ -806,23 +806,32 @@ class ConversationStore:
             statuses = RunStatus.paused.value, RunStatus.cancelled.value
             return _read_runs(connection, self.names, condition, (session_id, *statuses))
 
-    def claim_paused_run(self, session_id: str, run_id: str) -> bool:
-        """Take a paused run for its one resume; return False if it is not paused, or another process took it.
+    def claim_paused_run(self, paused: RunRecord) -> bool:
+        """Take a loaded paused run for its one resume; return False if another process took it since.
 
-        The row becomes cancelled, as a run that dies leaves it: a crash before the resume stores its own ending can
-        never make the call runnable again, and ``recover_interrupted_run`` can put the run into history.
+        A run can pause again under the same ID, so the row must still hold the metadata ``paused`` was loaded with.
+        It becomes cancelled, as a run that dies leaves it: a crash before the resume stores its own ending can never
+        make the calls runnable again, and ``recover_interrupted_run`` can put the run into history.
         """
 
         def write(connection: Connection) -> bool:
+            runs = table(connection, self.names.log_runs)
+            where = f"{store_scope(connection)}session_id = ? AND run_id = ? AND status = ?"
+            row = connection.execute(
+                f"SELECT metadata FROM {runs} WHERE {where}",  # noqa: S608
+                (paused.session_id, paused.run_id, RunStatus.paused.value),
+            ).fetchone()
+            if row is None or decoded_mapping(row[0]) != paused.metadata:
+                return False
             rev = ", rev = rev + 1" if isinstance(connection, PostgresSession) else ""
-            cursor = connection.execute(
-                f"UPDATE {table(connection, self.names.log_runs)} SET status = ?{rev} "  # noqa: S608
-                f"WHERE {store_scope(connection)}session_id = ? AND run_id = ? AND status = ?",
-                (RunStatus.cancelled.value, session_id, run_id, RunStatus.paused.value),
+            connection.execute(
+                f"UPDATE {runs} SET status = ?{rev} WHERE {where}",  # noqa: S608
+                (RunStatus.cancelled.value, paused.session_id, paused.run_id, RunStatus.paused.value),
             )
-            return cursor.rowcount == 1
+            return True
 
-        return self.write_transaction(session_id, write)
+        assert paused.session_id is not None
+        return self.write_transaction(paused.session_id, write)
 
     def get_run(self, run_id: str) -> AnyRunRecord | None:
         """Return one stored run, in whatever session, in its replay view; a paused team run comes with its members."""

@@ -86,8 +86,7 @@ class PausedReply:
 
     async def claim(self) -> None:
         """Take the reply's one resume in storage before any effect; whatever happens next, its calls never run again."""
-        claim, session_id = self.scope.storage.claim_paused_run, self.scope.session_id
-        if not await run_blocking_until_complete(claim, session_id, self.run.run_id):
+        if not await run_blocking_until_complete(self.scope.storage.claim_paused_run, self.run):
             msg = "The pending approval was decided in another process; its calls do not run again here"
             raise RuntimeError(msg)
         self.run.status = RunStatus.cancelled
