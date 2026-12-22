@@ -7,18 +7,12 @@ from collections import Counter
 from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
-from mindroom.config.worker_backend import WorkerBackendError
-from mindroom.logging_config import get_logger
-from mindroom.tool_system.worker_routing import worker_log_id
-
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
     from mindroom.workers.backend import WorkerBackend
 
 __all__ = ["acquire_worker_in_flight", "touch_workers_in_flight", "worker_call_in_flight"]
-
-logger = get_logger(__name__)
 
 _lock = threading.Lock()
 # Keyed by the backend's cleanup locator, so a backend touches only its own workers.
@@ -60,7 +54,4 @@ def touch_workers_in_flight(backend: WorkerBackend) -> None:
     with _lock:
         worker_keys = sorted(key for locator, key in _in_flight if locator == backend.cleanup_locator)
     for worker_key in worker_keys:
-        try:
-            backend.touch_worker(worker_key)
-        except WorkerBackendError:
-            logger.warning("worker_call_touch_pending", worker=worker_log_id(worker_key), exc_info=True)
+        backend.touch_worker(worker_key)

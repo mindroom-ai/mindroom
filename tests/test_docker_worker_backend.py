@@ -25,6 +25,7 @@ import pytest
 import yaml
 from structlog.testing import capture_logs
 
+from mindroom.api.workers import maintain_leased_workers
 from mindroom.config import worker_projection
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig, AgentPrivateKnowledgeConfig
 from mindroom.config.knowledge import KnowledgeBaseConfig
@@ -93,6 +94,7 @@ from mindroom.workers.backends.docker_projection import (
 from mindroom.workers.backends.legacy_state_root_mounts import _remove_docker_workers_mounting_state_roots
 from mindroom.workers.backends.local import local_worker_state_paths_for_root
 from mindroom.workers.compatibility import WorkerProtocolMismatch
+from mindroom.workers.in_flight import worker_call_in_flight
 from mindroom.workers.models import (
     ConfiguredWorkerBackend,
     WorkerLaunchConfig,
@@ -112,6 +114,7 @@ if TYPE_CHECKING:
 
     from pydantic import BaseModel
 
+    from mindroom.workers.backend import WorkerBackend
     from mindroom.workers.models import WorkerHandle
 
 _TEST_AUTH_TOKEN = "test-token"  # noqa: S105
@@ -3461,6 +3464,86 @@ def test_docker_cleanup_caps_only_subagent_worker_idle_timeout(
     assert subagent.removed == 1
     assert worker_root_path(tmp_path, subagent_key).exists() is False
     assert all(fake_client.containers.by_name[handles[key].worker_id].stopped == 0 for key in (base_key, thread_key))
+
+
+@pytest.mark.parametrize("holder", ["call", "script", "connection"])
+def test_docker_maintenance_keeps_subagent_worker_in_use(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    holder: str,
+) -> None:
+    """The idle timeout starts again after the last refresh for each holder."""
+    backend, fake_client, _sync_calls = _backend(monkeypatch, tmp_path, idle_timeout_seconds=24 * 60 * 60)
+    base_key = "v1:t:user_agent:alice:watcher"
+    worker_key = subagent_worker_key(base_key, "d" * 32)
+    handle = backend.ensure_worker(
+        _spec(backend, worker_key, private_agent_names=frozenset(), state_scope_worker_key=base_key),
+        now=0.0,
+    )
+    container = fake_client.containers.by_name[handle.worker_id]
+
+    now = 31 * 60
+    monkeypatch.setattr(docker_backend_module, "time", SimpleNamespace(time=lambda: now))
+    script_running = holder == "script"
+
+    def touch_live_workers(manager: WorkerBackend) -> None:
+        if script_running:
+            manager.touch_worker(worker_key)
+
+    call = worker_call_in_flight(backend, worker_key) if holder == "call" else contextlib.nullcontext()
+    with call:
+        maintenance = maintain_leased_workers(
+            backend,
+            touch_live_workers=touch_live_workers,
+            held_worker_keys=frozenset({worker_key}) if holder == "connection" else frozenset(),
+        )
+        assert maintenance.cleaned == ()
+        assert container.status == "running"
+    script_running = False
+
+    now += 29 * 60
+    maintenance = maintain_leased_workers(backend, touch_live_workers=touch_live_workers, held_worker_keys=frozenset())
+    assert maintenance.cleaned == ()
+    assert container.status == "running"
+
+    now += 60
+    maintenance = maintain_leased_workers(backend, touch_live_workers=touch_live_workers, held_worker_keys=frozenset())
+    assert [worker.worker_key for worker in maintenance.cleaned] == [worker_key]
+    assert container.stopped == 1
+
+
+def test_docker_maintenance_aborts_if_refresh_of_in_flight_call_fails(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Do not stop a worker with a stale idle timestamp after a failed refresh."""
+    backend, fake_client, _sync_calls = _backend(monkeypatch, tmp_path, idle_timeout_seconds=60.0)
+    worker_key = _TEST_UNSCOPED_WORKER_KEY
+    handle = backend.ensure_worker(_spec(backend, worker_key), now=0.0)
+    container = fake_client.containers.by_name[handle.worker_id]
+    monkeypatch.setattr(docker_backend_module, "time", SimpleNamespace(time=lambda: 61.0))
+
+    get_container = fake_client.containers.get
+    fail_next_inspect = True
+
+    def inspect(name: str) -> _FakeContainer:
+        nonlocal fail_next_inspect
+        if fail_next_inspect:
+            fail_next_inspect = False
+            msg = "temporary Docker API failure"
+            raise _FakeDockerError(msg)
+        return get_container(name)
+
+    monkeypatch.setattr(fake_client.containers, "get", inspect)
+
+    with (
+        worker_call_in_flight(backend, worker_key),
+        pytest.raises(WorkerBackendError, match="temporary Docker API failure"),
+    ):
+        maintain_leased_workers(backend, touch_live_workers=lambda _: None, held_worker_keys=frozenset())
+
+    assert container.stopped == 0
+    assert container.status == "running"
 
 
 @pytest.mark.parametrize("thread", [False, True], ids=["subagent", "thread"])
