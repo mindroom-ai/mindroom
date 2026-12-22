@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
-from contextlib import suppress
 from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING, Any, Protocol
@@ -15,19 +13,12 @@ from mindroom.approval.manager import ToolApprovalTransportError
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.event_journal.identity import agent_of_principal, matrix_user_of_principal
 from mindroom.event_journal.matrix_delivery import MatrixDeliveryWorker
-from mindroom.event_journal.outbox import canonical_json
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_delivery import (
     DeliveredMatrixEvent,
     can_send_to_encrypted_room,
     send_frozen_outcome,
     send_room_event_result,
-)
-from mindroom.matrix.history_visibility import (
-    RoomHistoryState,
-    is_valid_history_timestamp,
-    read_authorization_room_state,
-    room_state_encrypted,
 )
 from mindroom.matrix.large_messages import (
     content_fits_normal_event,
@@ -56,7 +47,6 @@ logger = get_logger(__name__)
 
 _UNAVAILABLE_NOTICE_APPROVAL_ID_KEY = "io.mindroom.approval_unavailable_id"
 _UNREADABLE = frozenset({"M_FORBIDDEN", "M_NOT_FOUND"})
-_CARD_PROOF_TIMEOUT_SECONDS = 5
 
 
 def _approval_delivery_content(claimed: MatrixDelivery) -> dict[str, object]:
@@ -338,65 +328,6 @@ class ApprovalMatrixTransport:
             delivery_content=_approval_delivery_content(claimed),
             delivery_event_type=claimed.event_type,
         )
-
-    async def prove_pending_card(
-        self,
-        client: nio.AsyncClient,
-        delivery: MatrixDelivery,
-        sender_principal_id: str,
-        requester_ids: set[str],
-        *,
-        require_current_join: bool,
-    ) -> bool:
-        """Prove the exact frozen pending evidence is intact and within a requester's readable history."""
-        room_id, event_id = delivery.room_id, delivery.acknowledged_event_id
-        sender = matrix_user_of_principal(sender_principal_id)
-        if event_id is None or not sender or not requester_ids or client.user_id != sender:
-            return False
-        # Missing transport or authorization evidence cannot stand in for the audit.
-        with suppress(Exception):
-            async with asyncio.timeout(_CARD_PROOF_TIMEOUT_SECONDS):
-                response = await client.room_get_event(room_id, event_id)
-                if (
-                    not isinstance(response, nio.RoomGetEventResponse)
-                    or not isinstance(event := response.event, nio.UnknownEvent)
-                    or event.event_id != event_id
-                    or not is_valid_history_timestamp(event.server_timestamp)
-                    or event.sender != sender
-                    or event.source.get("room_id", room_id) != room_id
-                    or event.type != "io.mindroom.tool_approval"
-                    or "redacted_because" in event.source
-                    or "redacted_because" in event.source.get("unsigned", {})
-                    or not isinstance(content := event.source.get("content"), dict)
-                    or delivery.payload is None
-                    or canonical_json(content) != canonical_json(delivery.payload)
-                ):
-                    return False
-                state = await read_authorization_room_state(client, room_id)
-                if not isinstance(state, nio.RoomGetStateResponse) or state.room_id != room_id:
-                    return False
-                snapshot = RoomHistoryState.from_response(state)
-                room = client.rooms.get(room_id)
-                encrypted = room_state_encrypted(state)
-                if (
-                    snapshot.create_event is None
-                    or sender not in snapshot.joined_members
-                    or room is None
-                    or encrypted is None
-                    or ((room.encrypted or encrypted) and not event.decrypted)
-                ):
-                    return False
-                # Neither incomplete coverage nor a bot's keys prove access to pre-join history.
-                require_current_join |= room.encrypted or encrypted
-                for requester in requester_ids & snapshot.joined_members.keys():
-                    history = await snapshot.history_for(client, room_id, requester)
-                    if history is not None and (
-                        ((floor := history.since("joined")) is not None and event.server_timestamp >= floor)
-                        if require_current_join
-                        else history.allows_timestamp(event.server_timestamp)
-                    ):
-                        return True
-        return False
 
     async def resolve_approval_action_delivery(self, room_id: str, card_event_id: str) -> str | None:
         """Return the generic delivery ID carried by one exact visible card that its recorded sender sent.

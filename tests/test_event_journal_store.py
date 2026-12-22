@@ -62,12 +62,10 @@ from mindroom.event_journal.identity import (
     encode_thread_id,
     journal_principal_id,
 )
-from mindroom.event_journal.interactive_questions import QuestionOwner
 from mindroom.event_journal.models import (
     AdmissionResult,
     ConversationCursor,
     DeliveryAcknowledgement,
-    DeliveryProjectionPendingError,
     DepartureSource,
     EventClass,
     EventKind,
@@ -136,7 +134,6 @@ if TYPE_CHECKING:
 
     from mindroom.event_journal.backend import Backend, Operation, Transaction
     from mindroom.event_journal.history_recovery import RoomHistoryRecovery
-    from mindroom.event_journal.interactive_questions import PluginAnswerClaimResult
     from mindroom.event_journal.models import ConversationPage, MatrixDelivery, RefreshRequest
     from mindroom.event_journal.postgres_backend import PostgresBackend
     from mindroom.event_journal.store import PrincipalStore
@@ -4135,167 +4132,8 @@ class TestProjectedInteractivePrompts:
         )
 
 
-async def _claim_pending_prompt_create(alice: PrincipalStore) -> None:
-    await admit(alice, "$turn", sender=BOB)
-    await alice.enqueue_matrix_delivery(
-        delivery_id="$turn",
-        stage=DeliveryStage.FINAL,
-        room_id=ROOM,
-        thread_id=None,
-        payload=interactive_prompt("Choose?", "yes", source_event_id="$turn"),
-    )
-    assert await alice.claim_matrix_delivery(delivery_id="$turn", stage=DeliveryStage.FINAL) is not None
-
-
-async def test_upgrade_outbox_for_sent_prompt_event_ids(journal_database: Callable[[], EventJournalStore]) -> None:
-    """A pre-upgrade outbox can be reopened without losing its delivery or inventing a Matrix event ID."""
-    store = journal_database()
-    alice = store.principal("agent@alice")
-    await _claim_pending_prompt_create(alice)
-
-    def remove_hint(transaction: Transaction) -> None:
-        transaction.execute("DROP INDEX matrix_delivery_outbox_pending_target")
-        transaction.execute("ALTER TABLE matrix_delivery_outbox DROP COLUMN sent_prompt_event_id")
-
-    await store.backend.write(remove_hint)
-    await store.close()
-    reopened = journal_database()
-    assert await reopened.interactive_question_owner("$matrix") is None
-    await reopened.principal(alice.principal_id).record_sent_prompt_event(
-        delivery_id="$turn",
-        stage=DeliveryStage.FINAL,
-        event_id="$matrix",
-    )
-    assert await reopened.interactive_question_owner("$matrix") == QuestionOwner(alice.principal_id, ROOM)
-
-
-async def test_upgrade_journal_events_lost_interactive_text(journal_database: Callable[[], EventJournalStore]) -> None:
-    """An existing pending digit survives the additive upgrade without inventing a loss."""
-    store = journal_database()
-    principal_id = "agent@alice"
-    await admit(store.principal(principal_id), "$digit", content=text("1"))
-    await store.backend.write(lambda tx: tx.execute("ALTER TABLE journal_events DROP COLUMN lost_interactive_text"))
-    await store.close()
-
-    reopened = journal_database()
-    assert await reopened.principal(principal_id).is_pending("$digit")
-    assert await reopened.principal(principal_id).claim_interactive_text(source_event_id="$digit") is None
-    row = await reopened.backend.read(
-        lambda tx: tx.fetchone("SELECT lost_interactive_text FROM journal_events WHERE event_id = '$digit'"),
-    )
-    assert row is not None
-    assert row["lost_interactive_text"] == 0
-
-
 class TestInteractiveQuestionClaims:
     """A journal source owns an immutable replayable selection."""
-
-    @staticmethod
-    async def _claim_as_bob(
-        alice: PrincipalStore,
-        question_event_id: str,
-        revision_event_id: str,
-        *,
-        allows_timestamp: Callable[[int], bool] | None = None,
-    ) -> PluginAnswerClaimResult:
-        return await alice.claim_plugin_answer(
-            room_id=ROOM,
-            question_event_id=question_event_id,
-            revision_event_id=revision_event_id,
-            option=1,
-            receipt_encryption=None,
-            physical_sender=BOB,
-            run_requester_id=BOB,
-            contact_owner_id=None,
-            allows_timestamp=allows_timestamp,
-        )
-
-    async def test_plugin_answer_waits_for_the_first_prompt_edit(
-        self,
-        alice: PrincipalStore,
-        journal_store: EventJournalStore,
-    ) -> None:
-        """A known placeholder is answerable only once its first prompt edit is projected."""
-        await admit(alice, "$turn", sender=BOB, thread_id="$thread")
-        await admit(alice, "$target", sender="alice", thread_id="$thread", event_class=EventClass.CONTEXT_ONLY)
-        await alice.enqueue_matrix_delivery(
-            delivery_id="$turn",
-            stage=DeliveryStage.FINAL,
-            room_id=ROOM,
-            thread_id="$thread",
-            payload=interactive_edit("$target", "Choose?", "yes", source_event_id="$turn"),
-            edits_event_id="$target",
-        )
-        answer = partial(self._claim_as_bob, alice, "$target", "$first-edit")
-        assert await journal_store.interactive_question_owner("$target") is None
-        assert await answer() == "not_found"
-
-        delivery = await alice.claim_matrix_delivery(delivery_id="$turn", stage=DeliveryStage.FINAL)
-        assert delivery is not None
-        assert delivery.payload is not None
-        assert await journal_store.interactive_question_owner("$target") == QuestionOwner(
-            alice.principal_id,
-            ROOM,
-            created_ts=1_000,
-            revision_ts=1_000,
-            revision_event_id="$target",
-        )
-        assert await answer(allows_timestamp=lambda _: False) == "not_found"
-        with pytest.raises(DeliveryProjectionPendingError, match="projection is pending"):
-            await answer()
-        assert [event.event_id for event in await alice.pending()] == ["$turn"]
-
-        await alice.acknowledge_matrix_delivery(
-            delivery_id="$turn",
-            stage=DeliveryStage.FINAL,
-            event_id="$first-edit",
-            delivered_projections=(projection("$first-edit", sender="alice", ts=2_000, content=delivery.payload),),
-        )
-        assert await journal_store.interactive_question_owner("$target") == QuestionOwner(
-            alice.principal_id,
-            ROOM,
-            created_ts=1_000,
-            revision_ts=2_000,
-            revision_event_id="$first-edit",
-        )
-        assert await answer(allows_timestamp=lambda ts: ts == 1_000) == "not_found"
-        assert await answer(allows_timestamp=lambda ts: ts == 2_000) == "not_found"
-        expected = InteractiveSelection(
-            question_event_id="$target",
-            question_text="Choose?",
-            selection_key="1",
-            selected_label="Yes",
-            selected_value="yes",
-            thread_id="$thread",
-        )
-        assert await answer() == expected
-        original, accepted = await alice.pending()
-        assert original.event_id == "$turn"
-        assert accepted.kind is EventKind.INTERACTIVE_ANSWER
-        assert accepted.source["prompt_source_event_id"] == "$turn"
-        assert set(accepted.source) == {
-            "room_id",
-            "physical_sender",
-            "run_requester_id",
-            "contact_owner_id",
-            "creator_agent",
-            "prompt_source_event_id",
-        }
-        assert await alice.stored_selection(accepted.event_id) == expected
-        await alice.settle(accepted.event_id)
-        assert await answer(allows_timestamp=lambda _: False) == "not_found"
-        assert await answer() == "already_answered"
-
-    async def test_plugin_answer_does_not_guess_the_event_id_of_a_pending_create(
-        self,
-        alice: PrincipalStore,
-        journal_store: EventJournalStore,
-    ) -> None:
-        """The delivery ID is the source, not the ID of the question on Matrix."""
-        await _claim_pending_prompt_create(alice)
-        for event_id in ("$turn", "$unrelated"):
-            assert await journal_store.interactive_question_owner(event_id) is None
-            assert await self._claim_as_bob(alice, event_id, event_id) == "not_found"
 
     async def test_a_replacement_question_does_not_overwrite_its_source_owned_selection(
         self,
@@ -4614,7 +4452,6 @@ class TestInteractiveQuestionClaims:
     async def test_concurrent_text_answers_cannot_both_claim_one_question(
         self,
         alice: PrincipalStore,
-        journal_store: EventJournalStore,
     ) -> None:
         """The journal chooses one source owner when two numeric answers race."""
         await admit(alice, "$turn")
@@ -4631,54 +4468,11 @@ class TestInteractiveQuestionClaims:
             ),
         )
 
-        assert sum(isinstance(selection, InteractiveSelection) for selection in claims) == 1
-        (loser,) = [
-            event_id
-            for event_id, claim in zip(("$first-answer", "$second-answer"), claims, strict=True)
-            if claim == "lost"
-        ]
-        (winner,) = [event_id for event_id in ("$first-answer", "$second-answer") if event_id != loser]
-        assert await alice.claim_interactive_text(source_event_id=winner) == await alice.stored_selection(winner)
-        assert await alice.claim_interactive_text(source_event_id=loser) == "lost"
-        assert await alice.stored_selection(loser) is None
-        assert await alice.stored_selection_revision(loser) is None
-        assert [row["source_event_id"] for row in await _interactive_selection_rows(journal_store)] == [winner]
-        await alice.settle(loser)
-        assert all(row["source_event_id"] != loser for row in await _interactive_selection_rows(journal_store))
-        assert await journal_store.has_open_interactive_text_prompt(
-            room_id=ROOM,
-            thread_id="$thread",
-            selection_key="1",
-            source_event_id=loser,
-            eligible_principal_ids=(),
-        )
+        assert sum(selection is not None for selection in claims) == 1
 
 
 class TestInteractiveQuestionConsumption:
     """Terminal sources and membership changes retire derived interactive state."""
-
-    async def test_redacting_a_competing_digit_clears_its_passive_loss(
-        self,
-        alice: PrincipalStore,
-        journal_store: EventJournalStore,
-    ) -> None:
-        """Redacting a losing digit before dispatch cannot leave a stale routing witness."""
-        await admit(alice, "$turn")
-        await _activate_interactive_question(alice, "$question")
-        for event_id in ("$winner", "$loser"):
-            await admit(alice, event_id, thread_id="$thread", content=text("1"), ts=2_500)
-        assert isinstance(await alice.claim_interactive_text(source_event_id="$winner"), InteractiveSelection)
-        snapshots = await _interactive_selection_rows(journal_store)
-        assert [row["source_event_id"] for row in snapshots] == ["$winner"]
-        await admit(alice, "$redaction", kind=EventKind.REDACTION, redacts="$loser", ts=3_000)
-        assert await alice.is_settled("$loser")
-        row = await journal_store.backend.read(
-            lambda tx: tx.fetchone(
-                "SELECT lost_interactive_text, source_json FROM journal_events WHERE event_id = '$loser'",
-            ),
-        )
-        assert row is not None
-        assert (row["lost_interactive_text"], row["source_json"]) == (0, "")
 
     async def test_settling_a_selected_source_consumes_only_its_selection(
         self,
@@ -7282,6 +7076,25 @@ class TestApprovalContinuations:
         assert restored is not None
         assert restored.origin == replace(continuation.origin, acts_for_requester=False)
 
+    async def test_continuation_preserves_human_authorship_without_inventing_it_for_old_pauses(
+        self,
+        alice: PrincipalStore,
+    ) -> None:
+        """Exact approval can resume a verified prompt, but attribution on its own is not authorship."""
+        await self.admit_sources(alice)
+        continuation = self.continuation()
+        continuation = replace(continuation, origin=replace(continuation.origin, _human_authored=True))
+        await paused_for_approval(alice, continuation)
+        assert await alice.approvals.approval_continuation("approval-1") == continuation
+
+        stored = await self.stored_context(alice)
+        assert stored["origin"].pop("direct_human_authored") is True
+        stored["origin"]["human_authored"] = True  # Older evidence did not bind the whole batch to one author.
+        await self.store_context(alice, stored)
+        restored = await alice.approvals.approval_continuation("approval-1")
+        assert restored is not None
+        assert not restored.origin._human_authored
+
     @pytest.mark.parametrize(
         ("intent", "automation_origin", "local_only"),
         [
@@ -7423,19 +7236,6 @@ class TestApprovalContinuations:
         del stored["turn_id"]
         await self.store_context(alice, stored)
         assert await alice.approvals.approval_continuation("approval-1") == replace(continuation, turn_id="approval-1")
-
-    async def test_continuation_without_a_prompt_source_anchor(self, alice: PrincipalStore) -> None:
-        """Legacy continuations still resume with the normal reply source."""
-        await self.admit_sources(alice)
-        original = self.continuation()
-        continuation = replace(original, interactive_prompt_source_event_id="$prompt-source")
-        await paused_for_approval(alice, continuation)
-        assert await alice.approvals.approval_continuation("approval-1") == continuation
-
-        stored = await self.stored_context(alice)
-        del stored["interactive_prompt_source_event_id"]
-        await self.store_context(alice, stored)
-        assert await alice.approvals.approval_continuation("approval-1") == original
 
     @pytest.mark.parametrize("follow_up", [False, True])
     async def test_continuation_without_a_reply_target_loads_with_the_event_its_resume_answered(

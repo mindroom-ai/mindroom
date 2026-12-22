@@ -9,9 +9,9 @@ from typing import TYPE_CHECKING
 
 import pytest
 
+from mindroom.config.worker_backend import WorkerBackendError
 from mindroom.constants import resolve_primary_runtime_paths
 from mindroom.runtime_env_policy import CREDENTIALS_ENCRYPTION_KEY_ENV
-from mindroom.workers.backend import WorkerBackendError
 from mindroom.workers.backends import kubernetes_config as kubernetes_config_module
 from mindroom.workers.backends._dedicated_worker_common import stable_signature_json
 from mindroom.workers.backends.docker import configure_docker_worker_backend
@@ -389,12 +389,13 @@ def test_kubernetes_runtime_class_changes_cache_identity_only_when_configured(tm
     assert _kubernetes_signature(configured, auth_token=None) != base_signature
 
 
-def test_kubernetes_tmp_size_limit_changes_cache_identity_only_when_configured(tmp_path: Path) -> None:
-    """The default /tmp size keeps the existing identity while a configured size replaces the backend."""
+@pytest.mark.parametrize("setting", ["TMP_SIZE_LIMIT", "EPHEMERAL_STORAGE_REQUEST"])
+def test_kubernetes_ephemeral_storage_changes_cache_identity_only_when_configured(tmp_path: Path, setting: str) -> None:
+    """An explicit /tmp limit or ephemeral-storage request replaces the backend."""
     base = _runtime_paths(tmp_path, _MINIMAL_KUBERNETES_ENV)
     configured = _runtime_paths(
         tmp_path,
-        {**_MINIMAL_KUBERNETES_ENV, "MINDROOM_KUBERNETES_WORKER_TMP_SIZE_LIMIT": "8Gi"},
+        {**_MINIMAL_KUBERNETES_ENV, f"MINDROOM_KUBERNETES_WORKER_{setting}": "8Gi"},
     )
 
     base_signature = _kubernetes_signature(base, auth_token=None)

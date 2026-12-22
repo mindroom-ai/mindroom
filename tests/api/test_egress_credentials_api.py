@@ -610,6 +610,22 @@ def test_lists_only_usable_agents_that_opted_into_agent_keys(egress_portal: dict
     assert all(s["name"] in ("github", "openai") for a in response.json()["agents"] for s in a["services"])
 
 
+@pytest.mark.parametrize("scratch", [False, True], ids=["ordinary", "scratch"])
+def test_agent_keys_requires_an_available_worker_shell(egress_portal: dict[str, Any], *, scratch: bool) -> None:
+    """An excluded shell grants neither an Agent Keys listing nor a key write."""
+    portal = egress_portal
+    portal["payload"]["agents"]["personal"]["worker_tools"] = ["shell"]
+    env = {"MINDROOM_WORKER_BACKEND": "kubernetes"}
+    if scratch:
+        env["MINDROOM_KUBERNETES_SCRATCH_WORKER_URL_TEMPLATE"] = "https://workers.example.org/{worker}"
+    _restart_with_env(portal, **env)
+
+    listed = "personal" in _listed_agents(portal, "alice")
+    response = _put_key(portal, "alice", "personal", "github")
+
+    assert (listed, response.status_code) == ((False, 404) if scratch else (True, 204))
+
+
 def test_listing_reports_scope_scope_agents_and_managers(egress_portal: dict[str, Any]) -> None:
     """Every listed agent says how its keys are shared: its scope, the agents of the same store, and who manages it."""
     portal = egress_portal
@@ -3069,6 +3085,7 @@ def test_service_writes_require_the_same_origin(egress_portal: dict[str, Any]) -
     evil = {**portal["headers"]["alice"], "Origin": "https://evil.example.com"}
     url = _service_url("personal", "notes")
 
+    assert client.put(f"{url}/enabled", json={"enabled": False}, headers=evil).status_code == 403
     assert client.put(url, json=_NOTES, headers=evil).status_code == 403
     assert client.put(url, json={"description": "invalid"}, headers=evil).status_code == 403
     assert _get_service(portal, "alice", "personal", "notes").status_code == 404
@@ -3395,6 +3412,21 @@ def test_a_restrict_only_limit_is_saved_listed_and_never_takes_a_key(egress_port
     assert allowed.match is not None
     assert allowed.match.service == "github"
     assert route_request(rules, "api.github.com", 443, "/repos/o/b").restricted_by == "github-limited"
+    url = f"{_service_url('shared_dev', 'github-limited')}/enabled"
+    assert client.put(url, headers=portal["headers"]["alice"], json={"enabled": False}).status_code == 403
+    for enabled in (False, True):
+        assert client.put(url, headers=portal["headers"]["bob"], json={"enabled": enabled}).status_code == 204
+        current = EgressRules(
+            operator=config.egress_broker,
+            effective=effective_config(config.egress_broker, manager, target),
+        )
+        assert route_request(current, "api.github.com", 443, "/repos/o/a/pulls") == allowed
+        other = route_request(current, "api.github.com", 443, "/repos/o/b")
+        if enabled:
+            assert other.restricted_by == "github-limited"
+        else:
+            assert other.match is not None
+            assert other.match.service == "github"
 
 
 def test_user_services_are_loaded_off_the_event_loop(
@@ -3468,6 +3500,72 @@ def test_inactive_reason_keeps_its_openapi_component_name() -> None:
     assert "InactiveReason" in schemas
     assert "_InactiveReason" not in schemas
     assert schemas["InactiveUserService"]["properties"]["reason"]["$ref"] == "#/components/schemas/InactiveReason"
+
+
+def test_disable_and_restore_a_service_without_replacing_its_key_or_rules(egress_portal: dict[str, Any]) -> None:
+    """The switch is independent of the editor, including a stale save and a changed operator policy."""
+    portal = egress_portal
+    client, headers = portal["client"], portal["headers"]["alice"]
+    url = f"{_service_url('personal', 'notes')}/enabled"
+    body = {**_NOTES, "placeholder_env": {"NOTES_TOKEN": "placeholder"}, "restrict_to_rules": True}
+    assert _put_service(portal, "alice", "personal", "notes", body).status_code == 204
+    assert _put_key(portal, "alice", "personal", "notes", "same-key").status_code == 204
+    before = _egress_row(portal, "alice", "personal", "notes")
+    assert client.put(url, headers=portal["headers"]["bob"], json={"enabled": False}).status_code == 404
+    for _ in range(2):
+        assert client.put(url, headers=headers, json={"enabled": False}).status_code == 204
+    assert _put_service(portal, "alice", "personal", "notes").status_code == 409
+    assert _put_key(portal, "alice", "personal", "notes").status_code == 404
+    assert _put_service(portal, "alice", "personal", "other", {"preset": "openai"}).status_code == 204
+    assert _listed_names(portal, "alice", "personal") == ["github", "openai", "other"]
+    assert _listed_agents(portal, "alice")["personal"]["inactive_services"] == [
+        {"name": "notes", "reason": "disabled", "oauth_provider": None},
+    ]
+    portal["payload"]["egress_broker"]["unmatched_hosts"] = "deny"
+    _republish(portal)
+    assert client.put(url, headers=headers, json={"enabled": True}).status_code == 422
+    assert "notes" not in _listed_names(portal, "alice", "personal")
+    portal["payload"]["egress_broker"]["unmatched_hosts"] = "passthrough"
+    _republish(portal)
+    assert client.put(url, headers=headers, json={"enabled": True}).status_code == 204
+    assert _stored_key(portal, "notes") == "same-key"
+    assert _get_service(portal, "alice", "personal", "notes").json() == body
+    assert _egress_row(portal, "alice", "personal", "notes") == before
+
+
+def test_only_the_service_switch_accepts_enabled_and_nothing_else(egress_portal: dict[str, Any]) -> None:
+    """Only the dedicated endpoint takes a strict boolean, and never for an operator service."""
+    portal = egress_portal
+    client, headers = portal["client"], portal["headers"]["alice"]
+    url = f"{_service_url('personal', 'notes')}/enabled"
+    assert _put_service(portal, "alice", "personal", "notes", {**_NOTES, "enabled": False}).status_code == 422
+    assert _put_service(portal, "alice", "personal", "notes").status_code == 204
+    for body in ({}, {"enabled": 0}, {"enabled": "false"}, {"enabled": False, "rules": []}):
+        assert client.put(url, headers=headers, json=body).status_code == 422
+    operator = f"{_service_url('personal', 'github')}/enabled"
+    assert client.put(operator, headers=headers, json={"enabled": False}).status_code == 409
+    assert _listed_names(portal, "alice", "personal") == ["github", "openai", "notes"]
+
+
+def test_disabled_service_keeps_its_own_account_and_opt_in(oauth_egress_portal: dict[str, Any]) -> None:
+    """The inactive row only names the preset's provider; re-enabling needs neither login nor opt-in."""
+    portal = oauth_egress_portal
+    _put_own_account_service(portal)
+    _connect_and_allow(portal, "alice", "personal", "mine", "google_drive")
+    headers = portal["headers"]["alice"]
+    url = f"{_service_url('personal', 'mine')}/enabled"
+    assert portal["client"].put(url, headers=headers, json={"enabled": False}).status_code == 204
+    assert _listed_agents(portal, "alice")["personal"]["inactive_services"] == [
+        {"name": "mine", "reason": "disabled", "oauth_provider": "google_drive"},
+    ]
+    assert portal["client"].put(url, headers=headers, json={"enabled": True}).status_code == 204
+    assert _get_service(portal, "alice", "personal", "mine").json() == {
+        "preset": "google_drive",
+        "oauth_separate_account": True,
+    }
+    assert _broker_reads(portal, "@alice:example.org", "personal", "mine", "google_drive") == secrets.Secret(
+        "google_drive-access-token",
+    )
 
 
 def test_active_services_are_not_listed_as_inactive(egress_portal: dict[str, Any]) -> None:
@@ -3563,7 +3661,8 @@ def test_inactive_entries_of_a_shared_agent_are_listed_for_its_users_and_deleted
 def test_inactive_entries_count_toward_the_cap_until_deleted(egress_portal: dict[str, Any]) -> None:
     """A scope full of ignored entries cannot take another service, so the user must be able to delete them."""
     portal = egress_portal
-    _store_raw_entries(portal, {f"stale-{index}": {"rules": []} for index in range(50)})
+    invalid = {f"stale-{index}": {"rules": []} for index in range(49)}
+    _store_raw_entries(portal, {**invalid, "disabled": {**_NOTES, "enabled": False}})
 
     refused = _put_service(portal, "alice", "personal", "notes")
     assert refused.status_code == 422, refused.text

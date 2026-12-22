@@ -302,6 +302,12 @@ async def reserve_subagent_turn(
         with advisory_file_lock(path.with_suffix(".lock")):
             if path.exists():
                 previous = _read(path, owner)
+                if (
+                    child.workflow_fork_policy != previous.workflow_fork_policy
+                    or previous.fork_follow_up_refusal(child.workflow_run_id) is not None
+                ):
+                    msg = "Workflow fork ownership or policy no longer matches its retained session"
+                    raise SubagentSessionError(msg, unavailable=False)
                 expected_worker = (
                     previous.dedicated_worker,
                     previous.worker_resource_profile,

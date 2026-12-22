@@ -654,6 +654,7 @@ def _handle_poisoned_session(
     task = asyncio.current_task()
     if task is not None and task.cancelling():
         return True
+    bot.begin_call_shutdown()
     bot.invalidate_agent_reply_memberships(reason="session_poisoned")
     logger.warning(
         "matrix_sync_transport_restart",

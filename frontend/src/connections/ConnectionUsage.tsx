@@ -15,10 +15,12 @@ export function ConnectionUsage({
   allowance,
   usage,
   showMissing,
+  checkingAllowance,
 }: {
   allowance?: ModelAccountAllowance;
   usage?: ModelAccountUsage;
   showMissing: boolean;
+  checkingAllowance: boolean;
 }) {
   const observed = allowance?.limits_observed_at;
   const [now, setNow] = useState(Date.now);
@@ -64,14 +66,12 @@ export function ConnectionUsage({
                 >
                   {remaining}
                 </strong>
-                {usage && (
-                  <p className="col-span-full">
-                    Resets{" "}
-                    <time dateTime={resets_at ?? undefined}>
-                      {allowanceTime.format(reset)}
-                    </time>
-                  </p>
-                )}
+                <p className="col-span-full">
+                  Resets{" "}
+                  <time dateTime={resets_at ?? undefined}>
+                    {allowanceTime.format(reset)}
+                  </time>
+                </p>
               </Fragment>
             );
           })}
@@ -83,6 +83,10 @@ export function ConnectionUsage({
             {allowance?.stale && " · Stale"}
           </p>
         </div>
+      ) : checkingAllowance ? (
+        <p role="status" className="text-xs text-muted-foreground">
+          Checking allowance…
+        </p>
       ) : allowance && showMissing ? (
         <p className="text-xs text-muted-foreground">
           No active allowance reading.

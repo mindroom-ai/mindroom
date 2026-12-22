@@ -107,6 +107,10 @@ class ApprovalStore(PrincipalRows):
             grant_scope=grant_scope,
         )
 
+    async def detached_arguments_match(self, call: CallKey, arguments_digest: str | None) -> bool:
+        """Verify approval binding before a replayed policy approval can bypass asking again."""
+        return await self._read(approval_calls.detached_arguments_match, call=call, arguments_digest=arguments_digest)
+
     async def detached_decision(self, call: CallKey) -> BackgroundApprovalDecision | None:
         """Return one detached call's decision, if it has one."""
         return await self._read(approval_calls.detached_decision, call)

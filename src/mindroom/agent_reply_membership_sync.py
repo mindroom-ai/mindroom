@@ -111,6 +111,7 @@ class AgentReplyMembershipSync:
         timeline_provenance: nio.TimelineEventProvenance | None,
         *,
         observer_user_id: str,
+        on_observer_uncertainty: Callable[[str | None], None] = lambda _room_id: None,
     ) -> None:
         """Fence one account's sync uncertainty and its own departures before admission, revoking the calls they deny.
 
@@ -122,6 +123,7 @@ class AgentReplyMembershipSync:
         observing = self.observer_is_open(observer_user_id)
         if admission.disposition is IngestionRecordDisposition.HISTORY_LOSS:
             if observing:
+                on_observer_uncertainty(None)
                 self._invalidate_observer(config, observer_user_id, reason="uncertain_sync_response")
             return
         if (
@@ -132,6 +134,7 @@ class AgentReplyMembershipSync:
         ):
             room_id = admission.event.room_id
             reason = "recovered_membership"
+            on_observer_uncertainty(room_id)
         elif (
             admission.membership is not None
             and admission.room_id is not None

@@ -28,7 +28,6 @@ __all__ = [
     "read_event_timestamp",
     "read_event_timestamp_result",
     "read_room_history",
-    "room_state_encrypted",
 ]
 
 # Matrix's history visibilities from the least strict; a value Matrix does not define counts as `joined`.
@@ -50,22 +49,6 @@ _HISTORY_STATE_TYPES = {"m.room.member", "m.room.create", "m.room.tombstone", "m
 def is_valid_history_timestamp(value: object) -> TypeGuard[int]:
     """Require an integer Matrix timestamp, not a boolean, for history authorization."""
     return isinstance(value, int) and not isinstance(value, bool)
-
-
-def room_state_encrypted(response: nio.RoomGetStateResponse) -> bool | None:
-    """Read the room-wide encryption flag, or None if its state is invalid or was dropped."""
-    if getattr(response, "has_invalid_encryption_state", False) is True:
-        return None
-    encrypted = False
-    for event in response.events:
-        if event["type"] != "m.room.encryption":
-            continue
-        state_key = event.get("state_key")
-        if not isinstance(state_key, str) or not isinstance(event.get("content"), Mapping):
-            return None
-        if state_key == "":
-            encrypted = True
-    return encrypted
 
 
 def is_valid_history_state(event: object, *, has_wire_fields: bool = True) -> bool:

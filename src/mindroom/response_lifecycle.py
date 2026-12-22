@@ -71,7 +71,6 @@ if TYPE_CHECKING:
     from mindroom.event_journal.approval_signals import ApprovalSignals, PausedReply
     from mindroom.final_delivery import FinalDeliveryOutcome, TurnEnding
     from mindroom.hooks.context import HookContextSupport, MessageEnvelope
-    from mindroom.interactive_models import InteractivePrompt
     from mindroom.message_target import MessageTarget
     from mindroom.mid_turn import MidTurnGate
     from mindroom.post_response_effects import PostResponseEffectsDeps, ResponseOutcome
@@ -87,6 +86,7 @@ __all__ = [
     "ResponseLifecycleCoordinator",
     "ResponseLifecycleDeps",
     "answer_suppression",
+    "response_draft",
     "response_lifecycle_reservation_context",
 ]
 
@@ -274,7 +274,7 @@ class _Conversation:
     mid_turn_gate: MidTurnGate | None = None
     _active_response_turns: int = 0
     preparing_replays: int = 0
-    # Replaced on every change to signaling messages, so each waiter wakes once per change.
+    # Replaced on changes to waiting messages or finished replay preparation.
     _changed: asyncio.Event = field(default_factory=asyncio.Event)
     _idle_event: asyncio.Event = field(default_factory=asyncio.Event)
     active_requester_id: str | None = None
@@ -370,6 +370,8 @@ class _Conversation:
 
         def release() -> None:
             self.preparing_replays -= 1
+            if not self.preparing_replays:
+                self._notify_changed()
             if not self.has_response_work():
                 self._idle_event.set()
 
@@ -656,6 +658,13 @@ class ResponseLifecycleCoordinator:
         conversation = self._conversations.get(ResponseLifecycleKey(room_id, thread_id))
         return conversation is not None and conversation.preparing_replays > 0
 
+    async def wait_for_replay_preparation(self, room_id: str, thread_id: str | None, runtime: BotRuntimeView) -> None:
+        """Wait for replay to reserve its place on the lock or give up its claim, not for its reply to finish."""
+        key = ResponseLifecycleKey(room_id, thread_id)
+        while (conversation := self._conversations.get(key)) is not None and conversation.preparing_replays:
+            if not await runtime.wait_for_admission_or_shutdown(conversation._changed.wait()):
+                raise ResponseAdmissionRefusedError
+
     def is_conversation_busy(self, room_id: str, thread_id: str | None) -> bool:
         """Return whether a turn, approval, queued message or locked op owns the conversation."""
         conversation = self._conversations.get(ResponseLifecycleKey(room_id, thread_id))
@@ -697,18 +706,9 @@ class ResponseLifecycleCoordinator:
         while (conversation := self._conversations.get(lifecycle_key)) is not None and conversation.has_response_work():
             await conversation.wait_until_idle()
 
-    async def reserve_response_lifecycle(
-        self,
-        response_envelope: MessageEnvelope,
-        *,
-        visible_event_ids: tuple[str, ...] | None = None,
-    ) -> _ResponseLifecycleReservation:
+    async def reserve_response_lifecycle(self, response_envelope: MessageEnvelope) -> _ResponseLifecycleReservation:
         """Reserve FIFO admission on one canonical lifecycle before response preparation."""
-        reservation = self._begin_response_turn(
-            response_envelope,
-            signal_queued_message=True,
-            visible_event_ids=visible_event_ids,
-        )
+        reservation = self._begin_response_turn(response_envelope, signal_queued_message=True)
         try:
             await reservation._wait_until_reserved()
         except BaseException:
@@ -997,6 +997,23 @@ class ResponseLifecycleCoordinator:
                         logger.exception("Response-finished callback failed", **target.log_context)
 
 
+def response_draft(
+    *,
+    identity: ResponseIdentity,
+    response_text: str,
+    tool_trace: list[ToolTraceEntry] | None,
+    extra_content: dict[str, Any] | None,
+) -> ResponseDraft:
+    """Prepare a response for hook execution or no-report classification without sharing mutable data."""
+    return ResponseDraft(
+        response_text=response_text,
+        response_kind=identity.response_kind,
+        tool_trace=deepcopy(tool_trace) if tool_trace is not None else None,
+        extra_content=deepcopy(extra_content) if extra_content is not None else None,
+        envelope=identity.response_envelope,
+    )
+
+
 @dataclass
 class ResponseHookService:
     """Own response hook execution around final delivery."""
@@ -1007,6 +1024,11 @@ class ResponseHookService:
     # `_emit_after_response` runs under.
     reply_mirror: Callable[[MessageEnvelope, str], Coroutine[Any, Any, None] | None] | None = None
 
+    @property
+    def has_before_response(self) -> bool:
+        """Whether whole-answer hooks may suppress or rewrite a draft."""
+        return self.hook_context.registry.has_hooks(EVENT_MESSAGE_BEFORE_RESPONSE)
+
     async def apply_before_response(
         self,
         *,
@@ -1016,14 +1038,13 @@ class ResponseHookService:
         extra_content: dict[str, Any] | None,
     ) -> ResponseDraft:
         """Return a whole answer as the ``message:before_response`` hooks leave it; raises what a hook raises."""
-        draft = ResponseDraft(
+        draft = response_draft(
+            identity=identity,
             response_text=response_text,
-            response_kind=identity.response_kind,
-            tool_trace=deepcopy(tool_trace) if tool_trace is not None else None,
-            extra_content=deepcopy(extra_content) if extra_content is not None else None,
-            envelope=identity.response_envelope,
+            tool_trace=tool_trace,
+            extra_content=extra_content,
         )
-        if not self.hook_context.registry.has_hooks(EVENT_MESSAGE_BEFORE_RESPONSE):
+        if not self.has_before_response:
             return draft
         context = BeforeResponseContext(
             **self.hook_context.base_kwargs(EVENT_MESSAGE_BEFORE_RESPONSE, identity.correlation_id),
@@ -1071,8 +1092,6 @@ class ResponseHookService:
         response_text: str,
         response_event_id: str,
         delivery_kind: Literal["sent", "edited"],
-        revision_event_id: str | None,
-        interactive_prompt: InteractivePrompt | None,
         run: RunTelemetry | None = None,
     ) -> None:
         if identity.response_kind == "ai" and self.reply_mirror is not None:
@@ -1104,8 +1123,6 @@ class ResponseHookService:
                 delivery_kind=delivery_kind,
                 response_kind=identity.response_kind,
                 envelope=identity.response_envelope,
-                revision_event_id=revision_event_id,
-                interactive_prompt=interactive_prompt,
             ),
             run=run,
         )
@@ -1196,6 +1213,7 @@ async def answer_suppression(
     config: Config,
     runtime_paths: RuntimePaths,
     run_succeeded: bool = False,
+    failed_reply: bool = False,
 ) -> Suppression | None:
     """Return why a whole answer the hooks left must not be shown, and record a silent schedule's result.
 
@@ -1203,14 +1221,10 @@ async def answer_suppression(
     """
     suppression = Suppression.HOOK if draft.suppress else None
     silent = draft.envelope.origin.silent
-    if suppression is None and (
-        silent
-        or (
-            run_succeeded
-            and identity.silent_schedule is not None
-            and not identity.contact_turn
-            and not identity.response_envelope.origin.silent
-        )
+    if (
+        suppression is None
+        and not failed_reply
+        and (silent or (run_succeeded and identity.silent_schedule is not None and not identity.contact_turn))
     ):
         text = strip_matching_visible_tool_markers(draft.response_text, draft.tool_trace or ())
         matches = is_silent_schedule_no_report_response if silent else is_standalone_no_reply
@@ -1358,8 +1372,6 @@ class ResponseLifecycle:
                         response_text=final_delivery_outcome.final_visible_body,
                         response_event_id=response_event_id,
                         delivery_kind=final_delivery_outcome.delivery_kind,
-                        revision_event_id=final_delivery_outcome.revision_event_id,
-                        interactive_prompt=final_delivery_outcome.interactive_prompt,
                         run=run,
                     )
             elif (failure_reason := hook_failure_reason(final_delivery_outcome.ending)) is not None:

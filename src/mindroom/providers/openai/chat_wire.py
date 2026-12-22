@@ -69,6 +69,7 @@ __all__ = [
     "folds_chat_tool_context_gauge",
     "function_definition",
     "is_empty_keepalive_chunk",
+    "preload_sdk_endpoint",
     "sdk_call_kwargs",
     "wraps_openrouter_gemini_tool_results",
 ]
@@ -544,6 +545,15 @@ def _sdk_body_fields(endpoint: _SDKEndpoint) -> frozenset[str]:
 
         create = AsyncResponses.create
     return frozenset(inspect.signature(create).parameters) - {"self", *SDK_OPTION_KEYS}
+
+
+def preload_sdk_endpoint(endpoint: _SDKEndpoint) -> None:
+    """Load the SDK resource and cache its request fields before the first request."""
+    if endpoint == "chat":
+        # The Chat resource wraps completions and is loaded separately by the SDK client.
+        import openai.resources.chat.chat  # noqa: F401, PLC0415 - keep the SDK out of module import time
+
+    _sdk_body_fields(endpoint)
 
 
 def sdk_call_kwargs(params: Mapping[str, Any], endpoint: _SDKEndpoint) -> dict[str, Any]:

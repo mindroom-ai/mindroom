@@ -44,11 +44,11 @@ __all__ = []
         ("anthropic.claude-fable-5-1-v1:0", ClaudeModel("fable", (5, 1))),
         ("anthropic.claude-sonnet-4-5-20250929-v1:0", ClaudeModel("sonnet", (4, 5))),
         ("us.anthropic.claude-opus-5-5-20260901-v1:0", ClaudeModel("opus", (5, 5))),
-        ("~anthropic/claude-opus-5.5", ClaudeModel("opus", (5, 5))),
+        ("~anthropic/claude-opus-5.6", ClaudeModel("opus", (5, 6))),
         ("anthropic/claude-fable-5.2", ClaudeModel("fable", (5, 2))),
         ("anthropic/claude-fable-5.2@preset/review", None),
-        ("anthropic/claude-opus-4.5@preset/claude-opus-5-5", None),
-        ("@preset/claude-opus-5-5", None),
+        ("anthropic/claude-opus-4.5@preset/claude-opus-5-6", None),
+        ("@preset/claude-opus-5-6", None),
         ("anthropic/claude-opus-5-20260723", ClaudeModel("opus", (5, 0))),
         ("anthropic/claude-opus-5-20260723:nitro", ClaudeModel("opus", (5, 0))),
         ("claude-opus-5-20260723[1m]", ClaudeModel("opus", (5, 0))),
@@ -57,9 +57,9 @@ __all__ = []
         ("anthropic/claude-mythos-preview:nitro", ClaudeModel("mythos", None, is_mythos_preview=True)),
         ("claude-mythos-preview[1m]", ClaudeModel("mythos", None, is_mythos_preview=True)),
         ("vertex_ai/claude-opus-4-7@20260101", ClaudeModel("opus", (4, 7))),
-        ("azure_ai/claude-sonnet-5-5", ClaudeModel("sonnet", (5, 5))),
-        ("litellm_proxy/claude-sonnet-5-5", ClaudeModel("sonnet", (5, 5))),
-        ("databricks-claude-sonnet-5-5", ClaudeModel("sonnet", (5, 5))),
+        ("azure_ai/claude-sonnet-5-6", ClaudeModel("sonnet", (5, 6))),
+        ("litellm_proxy/claude-sonnet-5-6", ClaudeModel("sonnet", (5, 6))),
+        ("databricks-claude-sonnet-5-6", ClaudeModel("sonnet", (5, 6))),
         ("claude-4-10", ClaudeModel(None, (4, 10))),
         ("claude-opus-4-10", ClaudeModel("opus", (4, 10))),
         ("claude-3-opus", ClaudeModel("opus", (3, 0))),
@@ -82,7 +82,7 @@ def test_claude_model_id(model_id: str, expected: ClaudeModel | None) -> None:
 
 
 def test_claude_preset_name_is_not_a_model_marker() -> None:
-    assert has_claude_model_marker("@preset/claude-opus-5-5") is False
+    assert has_claude_model_marker("@preset/claude-opus-5-6") is False
 
 
 @pytest.mark.parametrize(

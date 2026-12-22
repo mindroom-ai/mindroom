@@ -14,7 +14,6 @@ from mindroom.dispatch_source import (
     is_automation_source_kind,
 )
 from mindroom.history.types import HistoryScope
-from mindroom.matrix_identifiers import storable_matrix_id
 from mindroom.redaction import redact_sensitive_text
 from mindroom.reply_lifecycle import ApprovalFailureKind, ReplyState
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
@@ -214,6 +213,7 @@ def _origin_to_dict(origin: TurnOrigin) -> dict[str, object]:
         "source_kind": origin.source_kind,
         "trust": origin.trust.value,
         "acts_for_requester": origin.acts_for_requester,
+        **({"direct_human_authored": True} if origin._human_authored else {}),
         "automation_origin": origin.automation_origin,
         "silent": origin.silent,
         "restrictions": origin.restrictions.to_dict(),
@@ -261,6 +261,8 @@ def _origin_from_dict(stored: Mapping[str, object], *, legacy_hook_source: objec
         #   continuation paused before contact turns let another sender's message run for an agent's owner.
         # Coverage: tests/test_event_journal_store.py::TestApprovalContinuations::test_continuation_origin_without_the_acts_for_requester_flag_loads_with_it_unset.
         acts_for_requester=stored.get("acts_for_requester") is True,
+        # The earlier human_authored bit also covered relays and could describe only the latest event of a batch.
+        _human_authored=stored.get("direct_human_authored") is True,
         silent=stored.get("silent") is True,  # TurnOrigin also restores the legacy silent-schedule default.
         automation_origin=automation_origin,
         restrictions=restrictions,
@@ -319,7 +321,6 @@ class ApprovalContinuation:
     history_scope: HistoryScope | None = None
     scheduled_history_budget: ScheduledHistoryBudget | None = None
     silent_schedule: dict[str, str] | None = None
-    interactive_prompt_source_event_id: str | None = None
     participation_turn: bool = False
     # Who sent and who requested the paused turn, restored for the resumed hooks.
     origin: TurnOrigin = field(kw_only=True)
@@ -396,7 +397,6 @@ def _context(continuation: ApprovalContinuation) -> dict[str, object]:
             asdict(continuation.scheduled_history_budget) if continuation.scheduled_history_budget is not None else None
         ),
         "silent_schedule": continuation.silent_schedule,
-        "interactive_prompt_source_event_id": continuation.interactive_prompt_source_event_id,
         **({"participation_turn": True} if continuation.participation_turn else {}),
         "origin": _origin_to_dict(continuation.origin),
         "memory_prompt": continuation.memory_prompt,
@@ -413,6 +413,11 @@ def _scheduled_history_budget(value: object) -> ScheduledHistoryBudget | None:
             return ScheduledHistoryBudget(limit=limit, source_event_id=event_id)
         case _:
             return None
+
+
+def _json(value: Mapping[str, object]) -> str:
+    """Encode one stable JSON object for both durable backends."""
+    return json.dumps(dict(value), ensure_ascii=True, separators=(",", ":"), sort_keys=True)
 
 
 def get(
@@ -568,12 +573,6 @@ def _from_rows(
         history_scope=HistoryScope.from_metadata(stored["history_scope"]),
         scheduled_history_budget=budget,
         silent_schedule=cast("dict[str, str] | None", stored.get("silent_schedule")),
-        # LEGACY_COMPAT: Approval continuations without an interactive prompt source anchor.
-        # Legacy format: continuations before trusted-plugin answers omit interactive_prompt_source_event_id.
-        # Last legacy release: all releases before trusted-plugin answers; replacement: the first release with this change.
-        # Handling: absence uses the normal reply source rather than a separate prompt source anchor.
-        # Coverage: tests/test_event_journal_store.py::TestApprovalContinuations::test_continuation_without_a_prompt_source_anchor.
-        interactive_prompt_source_event_id=storable_matrix_id(stored.get("interactive_prompt_source_event_id")),
         participation_turn=stored.get("participation_turn") is True,
         origin=origin,
         memory_prompt=cast("str | None", stored["memory_prompt"]),
@@ -650,7 +649,7 @@ def create(
             continuation.runtime_generation,
             None if continuation.failure is None else continuation.failure.kind.value,
             None if continuation.failure is None else continuation.failure.detail,
-            outbox.canonical_json(_context(continuation)),
+            _json(_context(continuation)),
             time.time_ns(),
         ),
     )
@@ -764,13 +763,7 @@ def checkpoint_memory_exposures(
         WHERE principal_id = ? AND approval_id = ? AND state = 'ready' AND generation = ? AND claim_span_id = ?
         RETURNING approval_id
         """,
-        (
-            outbox.canonical_json(context),
-            principal_id,
-            continuation.approval_id,
-            continuation.generation,
-            continuation.claim_span_id,
-        ),
+        (_json(context), principal_id, continuation.approval_id, continuation.generation, continuation.claim_span_id),
     )
     return updated is not None
 
@@ -840,7 +833,7 @@ class ApprovalAdvance:
                 state,
                 next_generation,
                 publication_owner,
-                outbox.canonical_json(_context(advanced)),
+                _json(_context(advanced)),
                 principal_id,
                 self.approval_id,
                 self.claimant_generation,

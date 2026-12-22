@@ -1724,7 +1724,7 @@ def ensure_dashboard_api_key(
     non_loopback: bool,
 ) -> bool:
     """Generate a key for an exposed dashboard or dedicated workers; return whether to reload `.env`."""
-    from mindroom.workers.backend_kinds import worker_backend_kind  # noqa: PLC0415
+    from mindroom.config.worker_backend import worker_backend_kind  # noqa: PLC0415
 
     if dashboard_has_credential:
         return False

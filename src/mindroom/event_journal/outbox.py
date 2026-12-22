@@ -30,22 +30,20 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, cast
 
 from mindroom.interactive_models import INTERACTIVE_PROMPT_KEY
-from mindroom.matrix_content_keys import DURABLE_DELIVERY_ID_KEY, INTERACTIVE_ANSWER_EVENT_TYPE
+from mindroom.matrix_content_keys import DURABLE_DELIVERY_ID_KEY
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 
 from . import approval_signals
 from .identity import decode_thread_id, delivery_transaction_id, encode_thread_id, matrix_user_of_principal
-from .membership_state import claim_membership_epoch, current_membership_epoch
+from .membership_state import claim_membership_epoch
 from .models import MatrixDelivery, ReplyRowFacts, UnreadableMatrixDelivery
 
 if TYPE_CHECKING:
     from .backend import Row, Transaction
-    from .history_recovery import RoomHistoryRecovery
 
 __all__ = [
     "RUN_SUCCEEDED_RESULT_KEY",
     "acknowledge",
-    "canonical_json",
     "claim",
     "claim_active_delivery_ownership",
     "delivery_ownership",
@@ -56,10 +54,8 @@ __all__ = [
     "load",
     "materialize_intent",
     "matrix_delivery_payload",
-    "pending_prompt_owners",
     "record_matrix_delivery_device",
     "record_permanent_failure",
-    "record_sent_prompt_event",
     "retire",
     "retire_unattempted_intent",
     "turn_ownership",
@@ -109,10 +105,10 @@ def _delivery_payload_json(
     payload: Mapping[str, object],
 ) -> str:
     """Return the canonical stored Matrix payload, including its identity."""
-    return canonical_json(matrix_delivery_payload(principal_id, delivery_id, stage, payload))
+    return _canonical_json(matrix_delivery_payload(principal_id, delivery_id, stage, payload))
 
 
-def canonical_json(value: Mapping[str, object]) -> str:
+def _canonical_json(value: Mapping[str, object]) -> str:
     """Encode a JSON object deterministically for storage and exact CAS comparisons."""
     return json.dumps(dict(value), ensure_ascii=True, separators=(",", ":"), sort_keys=True)
 
@@ -249,8 +245,8 @@ def enqueue(
             encode_thread_id(thread_id),
             transaction_id,
             None if payload is None else _delivery_payload_json(principal_id, delivery_id, stage, payload),
-            None if response_intent is None else canonical_json(response_intent),
-            None if result is None else canonical_json(result),
+            None if response_intent is None else _canonical_json(response_intent),
+            None if result is None else _canonical_json(result),
             edits_event_id,
             int(edit_target_pending),
             permanent_failure_reason,
@@ -290,13 +286,13 @@ def materialize_intent(
         """,
         (
             _delivery_payload_json(principal_id, delivery_id, stage, payload),
-            None if result is None else canonical_json(result),
+            None if result is None else _canonical_json(result),
             edits_event_id,
             principal_id,
             delivery_id,
             stage.value,
-            canonical_json(expected_response_intent),
-            None if expected_result is None else canonical_json(expected_result),
+            _canonical_json(expected_response_intent),
+            None if expected_result is None else _canonical_json(expected_result),
             edits_event_id,
         ),
     )
@@ -384,8 +380,6 @@ def claim(  # noqa: C901, PLR0911
     delivery_id: str,
     stage: DeliveryStage,
     sending_device_id: str | None,
-    proven_recovery: RoomHistoryRecovery | None = None,
-    receipt_encrypted: bool | None = None,
 ) -> MatrixDelivery | None:
     """Freeze one delivery and atomically record its first device intent.
 
@@ -411,7 +405,7 @@ def claim(  # noqa: C901, PLR0911
         UPDATE matrix_delivery_outbox SET attempted = attempted
         WHERE principal_id = ? AND delivery_id = ? AND stage = ?
         RETURNING attempted, retired, permanent_failure_reason, edits_event_id, edit_target_pending, reply_id,
-                  payload_json IS NOT NULL AS materialized, event_type
+                  payload_json IS NOT NULL AS materialized
         """,
         (principal_id, delivery_id, stage.value),
     )
@@ -468,77 +462,16 @@ def claim(  # noqa: C901, PLR0911
         )
         if unresolved_initial is not None:
             return None
-    result_json = None
-    if current["event_type"] == INTERACTIVE_ANSWER_EVENT_TYPE:
-        receipt = load(transaction, principal_id, delivery_id=delivery_id, stage=stage)
-        assert receipt is not None, "the receipt row is locked"
-        if not _receipt_claim_allowed(transaction, principal_id, receipt, proven_recovery, receipt_encrypted):
-            return None
-        # Before the first attempt this is a floor. Freeze the actual send endpoint with that attempt.
-        result_json = (
-            canonical_json({**(receipt.result or {}), "require_encryption": receipt_encrypted})
-            if receipt_encrypted is not None
-            else None
-        )
     marked = transaction.fetchone(
         """
-        UPDATE matrix_delivery_outbox SET attempted = 1, sending_device_id = ?, result_json = COALESCE(?, result_json)
+        UPDATE matrix_delivery_outbox SET attempted = 1, sending_device_id = ?
         WHERE principal_id = ? AND delivery_id = ? AND stage = ? AND attempted = 0
         RETURNING delivery_id
         """,
-        (sending_device_id, result_json, principal_id, delivery_id, stage.value),
+        (sending_device_id, principal_id, delivery_id, stage.value),
     )
     delivery = load(transaction, principal_id, delivery_id=delivery_id, stage=stage)
     return None if delivery is None else replace(delivery, attempted=marked is None)
-
-
-def _receipt_claim_allowed(
-    transaction: Transaction,
-    principal_id: str,
-    receipt: MatrixDelivery,
-    proven_recovery: RoomHistoryRecovery | None,
-    receipt_encrypted: bool | None,
-) -> bool:
-    """Require current prompt and encryption evidence before marking a receipt attempted."""
-    from .journal import room_history_recovery  # noqa: PLC0415 - journal imports the outbox
-
-    if receipt.resolved:
-        return True
-    if _receipt_prompt_redacted(transaction, receipt):
-        retire(
-            transaction,
-            principal_id,
-            delivery_id=receipt.delivery_id,
-            stage=receipt.stage,
-            room_id=receipt.room_id,
-            membership_epoch=receipt.membership_epoch,
-        )
-        return False
-    if receipt.membership_epoch != current_membership_epoch(transaction, principal_id, receipt.room_id):
-        return True  # The worker only reconciles a stale membership; it never sends.
-    if not receipt.attempted:
-        requires_encryption = (receipt.result or {}).get("require_encryption") is True
-        if receipt_encrypted is None or (requires_encryption and not receipt_encrypted):
-            return False
-    recovery = room_history_recovery(transaction, principal_id, receipt.room_id)
-    return recovery is None or recovery == proven_recovery
-
-
-def _receipt_prompt_redacted(transaction: Transaction, delivery: MatrixDelivery) -> bool:
-    """A tombstone from any observer blocks publication, without changing the answer turn."""
-    payload = delivery.payload or {}
-    relation = payload.get("m.relates_to")
-    question_id = relation.get("event_id") if isinstance(relation, Mapping) else None
-    revision_id = payload.get("revision_event_id")
-    tombstone = transaction.fetchone(
-        "SELECT 1 FROM event_redactions WHERE room_id = ? AND event_id IN (?, ?) LIMIT 1",
-        (
-            delivery.room_id,
-            question_id if isinstance(question_id, str) else None,
-            revision_id if isinstance(revision_id, str) else None,
-        ),
-    )
-    return tombstone is not None
 
 
 def record_matrix_delivery_device(
@@ -565,25 +498,6 @@ def record_matrix_delivery_device(
         WHERE principal_id = ? AND delivery_id = ? AND stage = ?
         """,
         (device_id, principal_id, delivery_id, stage.value),
-    )
-
-
-def record_sent_prompt_event(
-    transaction: Transaction,
-    principal_id: str,
-    *,
-    delivery_id: str,
-    stage: DeliveryStage,
-    event_id: str,
-) -> None:
-    """Make a newly sent prompt discoverable without binding or settling the delivery."""
-    transaction.execute(
-        """
-        UPDATE matrix_delivery_outbox SET sent_prompt_event_id = ?
-        WHERE principal_id = ? AND delivery_id = ? AND stage = ? AND edits_event_id IS NULL
-          AND attempted = 1 AND retired = 0 AND acknowledged_event_id IS NULL AND permanent_failure_reason IS NULL
-        """,
-        (event_id, principal_id, delivery_id, stage.value),
     )
 
 
@@ -704,7 +618,7 @@ def record_permanent_failure(
     if not reason:
         msg = "A permanent Matrix delivery failure requires a reason"
         raise ValueError(msg)
-    intent = None if expected_response_intent is None else canonical_json(expected_response_intent)
+    intent = None if expected_response_intent is None else _canonical_json(expected_response_intent)
     failed = transaction.fetchone(
         """
         UPDATE matrix_delivery_outbox SET permanent_failure_reason = ?
@@ -961,45 +875,6 @@ def unacknowledged(
     return tuple(_recovery_delivery(row) for row in rows)
 
 
-_PROMPT_PAYLOAD_PATTERN = f'%"{INTERACTIVE_PROMPT_KEY}"%'
-# Keep room_id as a filter on the question lookup. Otherwise SQLite prefers the
-# room/revision index and walks the room instead of seeking the question ID.
-_PROMPT_TARGET = "COALESCE(delivery.edits_event_id, delivery.sent_prompt_event_id)"
-_PENDING_PROMPT_DELIVERY = """
-    delivery.event_type = 'm.room.message'
-    AND delivery.attempted = 1 AND delivery.retired = 0 AND delivery.acknowledged_event_id IS NULL
-    AND delivery.permanent_failure_reason IS NULL
-    AND (
-        delivery.payload_json LIKE ?
-        OR (delivery.edits_event_id IS NOT NULL AND EXISTS (
-            SELECT 1 FROM interactive_questions AS question
-            WHERE question.principal_id = delivery.principal_id
-              AND question.question_event_id = delivery.edits_event_id
-              AND (question.room_id = delivery.room_id) IS TRUE
-        ))
-    )
-"""
-
-
-def pending_prompt_owners(transaction: Transaction, *, target_event_id: str) -> tuple[Row, ...]:
-    """Find up to two candidate owners and any projected timestamps for this pending prompt target."""
-    return transaction.fetchall(
-        f"""
-        SELECT DISTINCT delivery.principal_id, delivery.room_id, vm.created_ts, vm.revision_ts, vm.revision_event_id
-        FROM matrix_delivery_outbox AS delivery
-        JOIN room_membership AS membership
-          ON membership.principal_id = delivery.principal_id AND membership.room_id = delivery.room_id
-         AND membership.membership_epoch = delivery.membership_epoch AND membership.departure_fenced = 0
-        LEFT JOIN visible_messages AS vm
-          ON vm.principal_id = delivery.principal_id AND vm.room_id = delivery.room_id
-         AND vm.logical_event_id = ? AND vm.membership_epoch = delivery.membership_epoch
-        WHERE {_PROMPT_TARGET} = ? AND {_PENDING_PROMPT_DELIVERY}
-        LIMIT 2
-        """,  # noqa: S608 - fixed predicate, not input
-        (target_event_id, target_event_id, _PROMPT_PAYLOAD_PATTERN),
-    )
-
-
 def has_attempted_unacknowledged_prompt_delivery(
     transaction: Transaction,
     principal_id: str,
@@ -1009,28 +884,23 @@ def has_attempted_unacknowledged_prompt_delivery(
     target_event_id: str | None = None,
     thread_id: str | None | object = _UNSET_THREAD,
     oldest_question_event_id: str | None = None,
-    allow_unbound_create: bool = True,
 ) -> bool:
     """Return whether unresolved delivery could affect a prompt target, thread, or the whole membership."""
     scope = ""
     scope_params: tuple[str, ...] = ()
     if target_event_id is not None:
-        if allow_unbound_create:
-            # An unbound create cannot be a different event we already projected.
-            scope = f"""
-            AND (
-              {_PROMPT_TARGET} = ?
-              OR ({_PROMPT_TARGET} IS NULL AND NOT EXISTS (
+        # An unacknowledged create cannot be a different event we already projected.
+        scope = """
+          AND (
+              delivery.edits_event_id = ?
+              OR (delivery.edits_event_id IS NULL AND NOT EXISTS (
                   SELECT 1 FROM visible_messages AS vm
                   WHERE vm.principal_id = delivery.principal_id AND vm.room_id = delivery.room_id
                     AND vm.logical_event_id = ?
               ))
-            )
-            """  # noqa: S608 - fixed target expression
-            scope_params = (target_event_id, target_event_id)
-        else:
-            scope = f"AND {_PROMPT_TARGET} = ?"
-            scope_params = (target_event_id,)
+          )
+        """
+        scope_params = (target_event_id, target_event_id)
     elif thread_id is not _UNSET_THREAD:
         # Replacements keep the original message's thread. The stored delivery target can differ from that
         # projection (e.g. a hook overrode the original relation), so fall back to it only without a projection.
@@ -1046,15 +916,28 @@ def has_attempted_unacknowledged_prompt_delivery(
             # A numeric answer selects the oldest prompt. Its edits and pending creates can still change that choice.
             scope += " AND (delivery.edits_event_id IS NULL OR delivery.edits_event_id = ?)"
             scope_params += (oldest_question_event_id,)
+    # Keep room_id as a filter on the question lookup. Otherwise SQLite prefers the
+    # room/revision index and walks the room instead of seeking the question ID.
     row = transaction.fetchone(
         f"""
         SELECT 1 AS present FROM matrix_delivery_outbox AS delivery
         WHERE principal_id = ? AND room_id = ? AND membership_epoch = ?
-          AND {_PENDING_PROMPT_DELIVERY}
+          AND event_type = 'm.room.message'
+          AND attempted = 1 AND retired = 0 AND acknowledged_event_id IS NULL
+          AND permanent_failure_reason IS NULL
           {scope}
+          AND (
+              payload_json LIKE ?
+              OR (edits_event_id IS NOT NULL AND EXISTS (
+                  SELECT 1 FROM interactive_questions AS question
+                  WHERE question.principal_id = delivery.principal_id
+                    AND question.question_event_id = delivery.edits_event_id
+                    AND (question.room_id = delivery.room_id) IS TRUE
+              ))
+          )
         LIMIT 1
-        """,  # noqa: S608 - fixed predicate and scope clauses, not input
-        (principal_id, room_id, membership_epoch, _PROMPT_PAYLOAD_PATTERN, *scope_params),
+        """,  # noqa: S608 - fixed scope clauses, not interpolated input
+        (principal_id, room_id, membership_epoch, *scope_params, f'%"{INTERACTIVE_PROMPT_KEY}"%'),
     )
     return row is not None
 
@@ -1174,7 +1057,7 @@ def _delivery(row: Row) -> MatrixDelivery:
 
 
 def _reply_row_json(facts: ReplyRowFacts) -> str:
-    return canonical_json({"placeholder_only": facts.placeholder_only})
+    return _canonical_json({"placeholder_only": facts.placeholder_only})
 
 
 def _reply_row(stored: str) -> ReplyRowFacts:

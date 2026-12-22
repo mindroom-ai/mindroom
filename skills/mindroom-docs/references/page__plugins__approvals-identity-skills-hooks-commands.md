@@ -29,7 +29,8 @@ async def on_button(approval_id: str, user_id: str, choice: str) -> None:
 ```
 
 Before offering an approve button, check `ctx.approval.approvable` and `ctx.approval.arguments_truncated`.
-If the preview is truncated but the card is approvable, direct the requester to the Matrix card to review the full arguments.
+If the preview is truncated but the card is approvable, show the requester the full arguments before they approve: `await tool_approval_arguments(approval_id, *, acting_user_id)` returns them as the card shows them, read from the card, or link to the Matrix card.
+It raises `ToolApprovalDecisionRefusedError` unless `acting_user_id` is the approval's requester, `LookupError` for an unknown or finished approval, and `RuntimeError` when MindRoom is not running, the card cannot be read, or it is called during a tool call.
 If the card is not approvable, offer only a deny button: approving raises `ToolApprovalDecisionRefusedError` without deciding the card, while denying still works.
 
 `await decide_tool_approval(approval_id, *, acting_user_id, approve, auto_approve_minutes=None, reason=None)` records the requester's decision and edits the card.
@@ -47,48 +48,30 @@ MindRoom trusts the `acting_user_id` it is given, so the plugin must verify who 
 **Security for Matrix-based plugins:** Verify the sender is a real human and ignore messages marked `io.mindroom.agent_authored`, even when their Matrix sender looks like the requester. Otherwise an agent could trigger approvals on a user's behalf.
 A plugin that uses it declares `"mindroom_plugin_api": "1.47"` in its manifest.
 
-### Reading tool approval arguments
+## Answering interactive questions from a plugin
 
-Call `await tool_approval_arguments(approval_id, acting_user_id=user_id)` from `mindroom.plugin_api` to show the complete reviewable arguments before asking the requester for a decision.
-It returns a fresh dictionary (possibly empty) from the pending approval's frozen, redacted card payload, including full arguments stored as an attachment in encrypted rooms.
-It never returns the truncated preview.
-It returns `None` if the card is missing, no longer pending, cannot be approved, or the requester does not have access.
-MindRoom verifies the exact card and checks that a currently joined identity of the requester can see it under the room's history policy, both before and after reading any attachment.
-In encrypted rooms or when sync coverage is incomplete, the card must be from the requester's current membership.
-MindRoom returns `None` when it cannot verify the card or rule out a redaction.
-If the runtime, membership check, or argument download is unavailable, it raises `RuntimeError`.
-The plugin must authenticate the requester and show these arguments only to them.
-Fetch the arguments when they open the review, not in a tool call or as part of an automatic decision.
+A plugin can offer the options of an agent's [interactive question](https://docs.mindroom.chat/interactive/) somewhere else, such as buttons in a chat app, by calling `answer_interactive_question` from `mindroom.plugin_api` when someone picks one:
 
-## Answering interactive questions
+```python
+from mindroom.plugin_api import InteractiveAnswerRefusedError, answer_interactive_question
 
-A trusted plugin can call `await answer_interactive_question(question_event_id, option, revision_event_id=revision_event_id, acting_user_id=user_id)` from `mindroom.plugin_api`.
-Read the question and both IDs from the [`message:after_response` result](https://docs.mindroom.chat/hooks/#message-objects) and keep them with the buttons you render.
-Pass the button's one-based `int` number, not an emoji, a string, or `bool`.
-To show reaction icons beside those numbered buttons, use the prompt's optional `option_order` rather than matching labels or values.
-For a Matrix original, the question and revision IDs match; for a replacement, use the original question ID and the edit's own ID.
-Do not fetch the latest revision when the person clicks: an old button must not answer a replacement question.
-The plugin must authenticate the human choosing the option. Use the Matrix ID that person verified with the plugin, not a user ID supplied alongside an unverified callback.
-MindRoom checks that one of the person's Matrix identities is joined to the room, can read both the question and its current edit under the room's history visibility, and can send a reply or reaction there.
-In an encrypted room the same identity must have been joined when both the question and its current edit were posted, because the agent's ability to decrypt earlier events does not show that the person has the historical keys.
-In encrypted rooms, replies use `m.room.encrypted` and reactions still use `m.reaction` for Matrix's send-power check.
-In a contact room, only the agent's owner or the counterparty can answer, and MindRoom checks agent access as the agent's owner.
 
-`InteractiveAnswerResult.status` is `"answered"`, `"already_answered"`, or `"not_found"`.
-An absent, unreadable, or replaced revision, an acting user with no joined identity, and an unavailable owning agent or one already gone from the room at lookup all return `"not_found"`.
-Only the winning answer includes `selected_key`, `selected_label`, and `selected_value`.
-MindRoom queues the normal answer turn in the question's conversation and publishes the winner for clients that display answered choices.
-Contact rooms skip winner publication and the Thinking placeholder, and the turn runs as the agent's owner under the contact's send rules.
-A joined requester who can read the question but lacks send power, agent access, or contact permission receives `InteractiveAnswerRefusedError` without learning the choice, answer status, or whether delivery is pending.
-Outside contact rooms, MindRoom also raises `InteractiveAnswerRefusedError` without consuming the answer if the agent lacks send power for the winner receipt (`io.mindroom.interactive_answer` in plaintext rooms or `m.room.encrypted` in encrypted rooms).
-Invalid input raises `TypeError` or `ValueError`.
-An unavailable primary runtime or Matrix state, a change of agent session after authorization, or calling from a tool raises `RuntimeError`.
-The call raises `RuntimeError` without waiting if the primary runtime is shutting down or has closed admission for reload.
-An authorized requester also receives a retryable `RuntimeError` if the question's delivery has not finished projecting or if the agent leaves the room during the claim.
-If a gap in the room's recent history still needs repair, the answer remains unclaimed and the call raises a retryable `RuntimeError`.
-After the repair budget is exhausted, MindRoom verifies the original and the exact revision in Matrix before accepting the click or resuming a pending answer.
-A missing or redacted event returns `"not_found"` for a click and stops a pending answer; a failed verification read is retryable.
-A plugin using either of these new APIs declares `"mindroom_plugin_api": "1.72"` in its manifest.
+async def on_button(question_event_id: str, user_id: str, option: int) -> None:
+    # user_id is the Matrix ID of the person who pressed the button, as the plugin verified it.
+    try:
+        await answer_interactive_question(question_event_id, acting_user_id=user_id, option=option)
+    except InteractiveAnswerRefusedError as error:
+        ...  # Show the person str(error), such as that an older open question needs an answer first.
+```
+
+`await answer_interactive_question(question_event_id, *, acting_user_id, option)` answers that question for that person: MindRoom posts the option number in the question's thread on their behalf, showing "<name> chose <number>: <label>", and the agent that asked continues.
+The posted number names its question, so it answers this one as a reaction on it would, even when older questions in the thread are still open.
+`question_event_id` is the Matrix event ID of the agent's message that shows the question, and `option` is the `int` shown beside the chosen option, from 1.
+It returns an `InteractiveAnswerResult` whose `status` is `"answered"` when the answer was posted, `"already_answered"` when the question was already answered, or `"not_found"` for an unknown question or one no longer open.
+It raises `InteractiveAnswerRefusedError` when `acting_user_id` is not a person who is joined to the question's room and allowed to use its agent there, or when the question has no such option.
+It raises `TypeError` if `option` is not an `int`, and `RuntimeError` if MindRoom is not running, no MindRoom account is in the room, the room's membership could not be verified, the answer could not be sent, or it is called during a tool call.
+MindRoom trusts the `acting_user_id` it is given, so the plugin must verify who answered before answering for them.
+A plugin that uses it declares `"mindroom_plugin_api": "1.72"` in its manifest.
 
 ## People, agents, and administrators
 

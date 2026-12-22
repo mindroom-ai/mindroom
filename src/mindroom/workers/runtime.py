@@ -8,16 +8,23 @@ import logging
 import math
 import threading
 import time
+from collections import Counter
 from contextlib import contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Never, cast
 
+from mindroom.config.worker_backend import (
+    WorkerBackendError,
+    WorkerBackendKind,
+    auxiliary_scratch_auth_token,
+    auxiliary_scratch_selected,
+    worker_backend_kind,
+)
 from mindroom.config.worker_projection import worker_config_data
 from mindroom.tool_system.placement import sandbox_proxy_config
-from mindroom.workers.backend import WorkerBackendError, begin_worker_backend_shutdown
-from mindroom.workers.backend_kinds import WorkerBackendKind, worker_backend_kind
+from mindroom.workers.backend import begin_worker_backend_shutdown
 from mindroom.workers.backends.docker import configure_docker_worker_backend
 from mindroom.workers.backends.docker_config import DockerWorkerBackendConfig
 from mindroom.workers.backends.kubernetes import configure_kubernetes_worker_backend
@@ -56,8 +63,8 @@ logger = logging.getLogger(__name__)
 _DEFAULT_PRIMARY_WORKER_SHUTDOWN_TIMEOUT_SECONDS = 5.0
 _WORKER_CLEANUP_INTERVAL_ENV = "MINDROOM_WORKER_CLEANUP_INTERVAL_SECONDS"
 _IDLE_WORKER_CLEANUP_LOCK = threading.Lock()
-# How many idle-worker cleanup loops run in this process; `mindroom run --no-api` runs none.
-_idle_worker_cleanup_owners = 0
+# Count owners separately for the primary and auxiliary scratch lanes; `mindroom run --no-api` runs neither.
+_idle_worker_cleanup_owners: Counter[bool] = Counter()
 
 
 @dataclass(slots=True)
@@ -107,9 +114,10 @@ class _WorkerLaunchConfigSource:
     epoch: int = 0
 
 
-_PRIMARY_WORKER_MANAGER_ENTRY: _WorkerManagerEntry | None = None
+# The only slots are the primary backend (False) and Docker's auxiliary Kubernetes scratch lane (True).
+_PRIMARY_WORKER_MANAGER_ENTRIES: dict[bool, _WorkerManagerEntry] = {}
 _RETIRED_PRIMARY_WORKER_MANAGER_ENTRIES: list[_WorkerManagerEntry] = []
-_PRIMARY_WORKER_MANAGER_BUILDING_SIGNATURES: set[tuple[str, ...]] = set()
+_PRIMARY_WORKER_MANAGER_BUILDING_SIGNATURES: set[tuple[bool, tuple[str, ...]]] = set()
 _PRIMARY_WORKER_MANAGER_EPOCH = 0
 _PRIMARY_WORKER_MANAGER_ACCEPTING_BUILDS = True
 _WORKER_LAUNCH_CONFIG_SOURCE = _WorkerLaunchConfigSource()
@@ -226,8 +234,11 @@ def _build_worker_launch_config(
     )
 
 
-def worker_cleanup_interval_seconds(runtime_paths: RuntimePaths) -> float:
-    """Return how often idle-worker cleanup runs, or 0 when it never does."""
+def worker_cleanup_interval_seconds(runtime_paths: RuntimePaths, *, auxiliary_scratch: bool = False) -> float:
+    """Return the cleanup cadence for this lane, or 0 when it is disabled."""
+    if auxiliary_scratch:
+        # Opting into scratch must not turn on Docker's idle-container cleanup.
+        return 30.0 if auxiliary_scratch_selected(runtime_paths) else 0.0
     raw = runtime_paths.env_value(_WORKER_CLEANUP_INTERVAL_ENV, default="0")
     try:
         interval = float(raw)
@@ -238,23 +249,22 @@ def worker_cleanup_interval_seconds(runtime_paths: RuntimePaths) -> float:
 
 
 @contextmanager
-def idle_worker_cleanup_owner() -> Iterator[None]:
-    """Mark this process as running idle-worker cleanup while the block runs, as the API server's cleanup loop does."""
-    global _idle_worker_cleanup_owners
+def idle_worker_cleanup_owner(*, auxiliary_scratch: bool = False) -> Iterator[None]:
+    """Mark this process as owning the selected lane's idle-worker cleanup while the block runs."""
     with _IDLE_WORKER_CLEANUP_LOCK:
-        _idle_worker_cleanup_owners += 1
+        _idle_worker_cleanup_owners[auxiliary_scratch] += 1
     try:
         yield
     finally:
         with _IDLE_WORKER_CLEANUP_LOCK:
-            _idle_worker_cleanup_owners -= 1
+            _idle_worker_cleanup_owners[auxiliary_scratch] -= 1
 
 
-def idle_worker_cleanup_runs(runtime_paths: RuntimePaths) -> bool:
-    """Return whether idle workers are cleaned up in this process: a cleanup loop runs and has a positive interval."""
+def idle_worker_cleanup_runs(runtime_paths: RuntimePaths, *, auxiliary_scratch: bool = False) -> bool:
+    """Return whether this lane has a live cleanup loop and a positive interval."""
     with _IDLE_WORKER_CLEANUP_LOCK:
-        owned = _idle_worker_cleanup_owners > 0
-    return owned and worker_cleanup_interval_seconds(runtime_paths) > 0
+        owned = _idle_worker_cleanup_owners[auxiliary_scratch] > 0
+    return owned and worker_cleanup_interval_seconds(runtime_paths, auxiliary_scratch=auxiliary_scratch) > 0
 
 
 def worker_visible_storage_root(runtime_paths: RuntimePaths) -> Path | None:
@@ -272,12 +282,18 @@ def lease_configured_primary_worker_manager(
     runtime_paths: RuntimePaths,
     *,
     required_backend_locator: str | None = None,
+    auxiliary_scratch: bool = False,
 ) -> PrimaryWorkerManagerLease | None:
     """Lease the current worker manager when it owns the requested durable identity."""
-    configured = _configured_primary_worker_backend(runtime_paths)
+    if auxiliary_scratch:
+        if not auxiliary_scratch_selected(runtime_paths):
+            return None
+        configured = _configure_auxiliary_scratch_backend(runtime_paths)
+    else:
+        configured = _configured_primary_worker_backend(runtime_paths)
     if configured is None:
         return None
-    lease = _lease_primary_worker_manager(runtime_paths, configured)
+    lease = _lease_primary_worker_manager(runtime_paths, configured, auxiliary_scratch=auxiliary_scratch)
     if required_backend_locator is None or lease.manager.cleanup_locator == required_backend_locator:
         return lease
     lease.release()
@@ -323,6 +339,15 @@ def _configure_primary_worker_backend(
             return configure_docker_worker_backend(runtime_paths, auth_token=proxy_token, storage_root=storage_root)
         case WorkerBackendKind.KUBERNETES:
             return configure_kubernetes_worker_backend(runtime_paths, auth_token=proxy_token, storage_root=storage_root)
+
+
+def _configure_auxiliary_scratch_backend(runtime_paths: RuntimePaths) -> ConfiguredWorkerBackend:
+    return configure_kubernetes_worker_backend(
+        runtime_paths,
+        auth_token=auxiliary_scratch_auth_token(runtime_paths),
+        storage_root=runtime_paths.storage_root,
+        auxiliary_scratch=True,
+    )
 
 
 def _configure_static_runner(*, proxy_url: str | None, proxy_token: str | None) -> ConfiguredWorkerBackend:
@@ -387,36 +412,36 @@ def _capture_primary_worker_manager_epoch() -> int:
 
 
 def _reserve_primary_worker_manager_build(
-    config_signature: tuple[str, ...],
+    build_key: tuple[bool, tuple[str, ...]],
     *,
     acquisition_epoch: int,
 ) -> _WorkerManagerEntry | None:
+    slot, config_signature = build_key
     with _PRIMARY_WORKER_MANAGER_CONDITION:
         while True:
             _require_primary_worker_manager_epoch_locked(acquisition_epoch)
-            active_entry = _PRIMARY_WORKER_MANAGER_ENTRY
+            active_entry = _PRIMARY_WORKER_MANAGER_ENTRIES.get(slot)
             if active_entry is not None and active_entry.config_signature == config_signature:
                 active_entry.active_leases += 1
                 return active_entry
-            if config_signature not in _PRIMARY_WORKER_MANAGER_BUILDING_SIGNATURES:
-                _PRIMARY_WORKER_MANAGER_BUILDING_SIGNATURES.add(config_signature)
+            if build_key not in _PRIMARY_WORKER_MANAGER_BUILDING_SIGNATURES:
+                _PRIMARY_WORKER_MANAGER_BUILDING_SIGNATURES.add(build_key)
                 return None
             _PRIMARY_WORKER_MANAGER_CONDITION.wait()
 
 
 def _publish_primary_worker_manager_build(
     built_manager: WorkerBackend,
-    config_signature: tuple[str, ...],
+    build_key: tuple[bool, tuple[str, ...]],
     *,
     acquisition_epoch: int,
 ) -> tuple[_WorkerManagerEntry, list[WorkerBackend]] | None:
-    global _PRIMARY_WORKER_MANAGER_ENTRY
-
+    slot, config_signature = build_key
     with _PRIMARY_WORKER_MANAGER_CONDITION:
         if not _primary_worker_manager_epoch_current_locked(acquisition_epoch):
             return None
-        _PRIMARY_WORKER_MANAGER_BUILDING_SIGNATURES.discard(config_signature)
-        active_entry = _PRIMARY_WORKER_MANAGER_ENTRY
+        _PRIMARY_WORKER_MANAGER_BUILDING_SIGNATURES.discard(build_key)
+        active_entry = _PRIMARY_WORKER_MANAGER_ENTRIES.get(slot)
         if active_entry is not None and active_entry.config_signature == config_signature:
             # Another build of the same settings won; lease it and retire this duplicate.
             active_entry.active_leases += 1
@@ -430,7 +455,7 @@ def _publish_primary_worker_manager_build(
                 config_signature=config_signature,
                 active_leases=1,
             )
-            _PRIMARY_WORKER_MANAGER_ENTRY = leased_entry
+            _PRIMARY_WORKER_MANAGER_ENTRIES[slot] = leased_entry
             if active_entry is not None:
                 _RETIRED_PRIMARY_WORKER_MANAGER_ENTRIES.append(active_entry)
         managers_to_shutdown = _drain_retired_entries_locked()
@@ -440,13 +465,13 @@ def _publish_primary_worker_manager_build(
 
 def _dispose_fenced_primary_worker_manager(
     built_manager: WorkerBackend,
-    config_signature: tuple[str, ...],
+    build_key: tuple[bool, tuple[str, ...]],
 ) -> Never:
     try:
         shutdown_failure = _shutdown_worker_manager_now(built_manager)
     finally:
         with _PRIMARY_WORKER_MANAGER_CONDITION:
-            _PRIMARY_WORKER_MANAGER_BUILDING_SIGNATURES.discard(config_signature)
+            _PRIMARY_WORKER_MANAGER_BUILDING_SIGNATURES.discard(build_key)
             _PRIMARY_WORKER_MANAGER_CONDITION.notify_all()
     message = "Primary worker manager runtime shut down during construction."
     if shutdown_failure is not None:
@@ -457,10 +482,12 @@ def _dispose_fenced_primary_worker_manager(
 def _resolve_primary_worker_manager_entry(
     runtime_paths: RuntimePaths,
     configured: ConfiguredWorkerBackend,
+    *,
+    auxiliary_scratch: bool,
 ) -> tuple[_WorkerManagerEntry, list[WorkerBackend]]:
     acquisition_epoch = _capture_primary_worker_manager_epoch()
-    config_signature = configured.signature
-    active_entry = _reserve_primary_worker_manager_build(config_signature, acquisition_epoch=acquisition_epoch)
+    build_key = (auxiliary_scratch, configured.signature)
+    active_entry = _reserve_primary_worker_manager_build(build_key, acquisition_epoch=acquisition_epoch)
     if active_entry is not None:
         return active_entry, []
 
@@ -469,18 +496,18 @@ def _resolve_primary_worker_manager_entry(
         built_manager.cleanup_locator = _stable_json_digest(configured.cleanup_signature)
     except Exception:
         with _PRIMARY_WORKER_MANAGER_CONDITION:
-            _PRIMARY_WORKER_MANAGER_BUILDING_SIGNATURES.discard(config_signature)
+            _PRIMARY_WORKER_MANAGER_BUILDING_SIGNATURES.discard(build_key)
             _PRIMARY_WORKER_MANAGER_CONDITION.notify_all()
         raise
 
     published = _publish_primary_worker_manager_build(
         built_manager,
-        config_signature,
+        build_key,
         acquisition_epoch=acquisition_epoch,
     )
     if published is not None:
         return published
-    _dispose_fenced_primary_worker_manager(built_manager, config_signature)
+    _dispose_fenced_primary_worker_manager(built_manager, build_key)
 
 
 def _release_primary_worker_manager_entry(entry: _WorkerManagerEntry) -> None:
@@ -499,20 +526,30 @@ def lease_primary_worker_manager(
     *,
     proxy_url: str | None,
     proxy_token: str | None,
+    auxiliary_scratch: bool = False,
 ) -> PrimaryWorkerManagerLease:
     """Borrow the active primary worker manager for one request-scoped operation."""
     return _lease_primary_worker_manager(
         runtime_paths,
-        _configure_primary_worker_backend(runtime_paths, proxy_url=proxy_url, proxy_token=proxy_token),
+        _configure_auxiliary_scratch_backend(runtime_paths)
+        if auxiliary_scratch
+        else _configure_primary_worker_backend(runtime_paths, proxy_url=proxy_url, proxy_token=proxy_token),
+        auxiliary_scratch=auxiliary_scratch,
     )
 
 
 def _lease_primary_worker_manager(
     runtime_paths: RuntimePaths,
     configured: ConfiguredWorkerBackend,
+    *,
+    auxiliary_scratch: bool = False,
 ) -> PrimaryWorkerManagerLease:
     """Borrow the manager ``configured`` identifies, building it from that same reading when none is active."""
-    entry, managers_to_shutdown = _resolve_primary_worker_manager_entry(runtime_paths, configured)
+    entry, managers_to_shutdown = _resolve_primary_worker_manager_entry(
+        runtime_paths,
+        configured,
+        auxiliary_scratch=auxiliary_scratch,
+    )
     _shutdown_retired_managers(managers_to_shutdown)
     return PrimaryWorkerManagerLease(entry)
 
@@ -520,8 +557,8 @@ def _lease_primary_worker_manager(
 def begin_primary_worker_manager_shutdown() -> None:
     """Wake pending worker starts without waiting for their leases to drain."""
     with _PRIMARY_WORKER_MANAGER_CONDITION:
-        entries = (*_RETIRED_PRIMARY_WORKER_MANAGER_ENTRIES, _PRIMARY_WORKER_MANAGER_ENTRY)
-        managers = [entry.manager for entry in entries if entry is not None]
+        entries = (*_RETIRED_PRIMARY_WORKER_MANAGER_ENTRIES, *_PRIMARY_WORKER_MANAGER_ENTRIES.values())
+        managers = [entry.manager for entry in entries]
     for manager in managers:
         begin_worker_backend_shutdown(manager)
 
@@ -532,7 +569,6 @@ def shutdown_primary_worker_manager(
 ) -> None:
     """Drain and shut down the cached primary worker manager from a real shutdown path."""
     global _PRIMARY_WORKER_MANAGER_ACCEPTING_BUILDS
-    global _PRIMARY_WORKER_MANAGER_ENTRY
     global _PRIMARY_WORKER_MANAGER_EPOCH
 
     deadline = time.monotonic() + max(timeout_seconds, 0.0)
@@ -546,10 +582,8 @@ def shutdown_primary_worker_manager(
     begin_primary_worker_manager_shutdown()
     while True:
         with _PRIMARY_WORKER_MANAGER_CONDITION:
-            active_entry = _PRIMARY_WORKER_MANAGER_ENTRY
-            if active_entry is not None:
-                _RETIRED_PRIMARY_WORKER_MANAGER_ENTRIES.append(active_entry)
-                _PRIMARY_WORKER_MANAGER_ENTRY = None
+            _RETIRED_PRIMARY_WORKER_MANAGER_ENTRIES.extend(_PRIMARY_WORKER_MANAGER_ENTRIES.values())
+            _PRIMARY_WORKER_MANAGER_ENTRIES.clear()
 
             managers_to_shutdown = _drain_retired_entries_locked()
             if not managers_to_shutdown:

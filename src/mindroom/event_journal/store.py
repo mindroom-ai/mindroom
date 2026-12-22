@@ -7,6 +7,7 @@ something it can express. Cross-principal reads belong to the shared store.
 
 from __future__ import annotations
 
+import json
 import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -27,7 +28,6 @@ from . import (
 )
 from .approval_signals import ApprovalSignals
 from .goals import GoalStore
-from .history_recovery import HistoryRecoveryState
 from .identity import agent_of_principal
 from .models import (
     IngestionConsumer,
@@ -54,7 +54,7 @@ if TYPE_CHECKING:
 
     from .approval_continuations import ApprovalContinuation
     from .backend import Backend, Transaction, TransactionBackend
-    from .history_recovery import RoomHistoryRecovery
+    from .interactive_questions import AnswerableQuestion
     from .models import (
         AdmissionResult,
         InboundEvent,
@@ -175,49 +175,9 @@ class PrincipalStore(
         self,
         *,
         source_event_id: str,
-    ) -> interactive_questions.TextAnswerClaimResult:
-        """Claim the frozen selection, distinguish an exact loss, or leave an unbound digit alone."""
+    ) -> InteractiveSelection | None:
+        """Atomically transfer the oldest eligible selection to one text source."""
         return await self._write(interactive_questions.claim_text, source_event_id=source_event_id)
-
-    async def stored_selection(self, source_event_id: str) -> InteractiveSelection | None:
-        """Read a selection that still has a projected revision to replay."""
-        return await self._read(interactive_questions.stored_selection, source_event_id)
-
-    async def stored_selection_revision(self, source_event_id: str) -> str | None:
-        """Read the exact Matrix revision a source selected."""
-        return await self._read(interactive_questions.stored_selection_revision, source_event_id)
-
-    async def claim_plugin_answer(
-        self,
-        *,
-        room_id: str,
-        question_event_id: str,
-        revision_event_id: str,
-        option: int,
-        receipt_encryption: bool | None,
-        physical_sender: str,
-        run_requester_id: str,
-        contact_owner_id: str | None,
-        allows_timestamp: Callable[[int], bool] | None = None,
-        proven_recovery: RoomHistoryRecovery | None = None,
-    ) -> interactive_questions.PluginAnswerClaimResult:
-        """Atomically admit the plugin answer if the current revision is still available."""
-        try:
-            return await self._write(
-                interactive_questions.claim_plugin_answer,
-                room_id=room_id,
-                question_event_id=question_event_id,
-                revision_event_id=revision_event_id,
-                option=option,
-                receipt_encryption=receipt_encryption,
-                physical_sender=physical_sender,
-                run_requester_id=run_requester_id,
-                contact_owner_id=contact_owner_id,
-                allows_timestamp=allows_timestamp,
-                proven_recovery=proven_recovery,
-            )
-        except interactive_questions.PluginAnswerLostError:
-            return "already_answered"
 
     async def deleted_event_ids(self, room_id: str, event_ids: tuple[str, ...]) -> frozenset[str]:
         """Return which of these events are deleted: redacted, or answering for a relayed message that was."""
@@ -283,12 +243,6 @@ class EventJournalStore:
             _approval_signals=self.approval_signals,
         )
 
-    async def interactive_question_owner(self, question_event_id: str) -> interactive_questions.QuestionOwner | None:
-        """Find the candidate principal and room without deciding whether the prompt is answerable."""
-        return await self.backend.read(
-            partial(interactive_questions.question_owner, question_event_id=question_event_id),
-        )
-
     async def has_open_interactive_text_prompt(
         self,
         *,
@@ -298,7 +252,7 @@ class EventJournalStore:
         source_event_id: str,
         eligible_principal_ids: tuple[str, ...],
     ) -> bool:
-        """Return whether an eligible owner expects this answer or any owner already classified it."""
+        """Return whether an eligible owner expects this answer or any owner has already consumed it."""
         return await self.backend.read(
             partial(
                 interactive_questions.has_open_text_prompt,
@@ -310,37 +264,35 @@ class EventJournalStore:
             ),
         )
 
+    async def answerable_interactive_question(self, question_event_id: str) -> AnswerableQuestion | None:
+        """Return one question as an option number typed in its thread would meet it, whichever agent asked it."""
+        return await self.backend.read(
+            partial(interactive_questions.answerable_question, question_event_id=question_event_id),
+        )
+
     async def redacted_event_ids(self, refs: Sequence[tuple[str, str]]) -> set[tuple[str, str]]:
         """Look up a page's Matrix event references across journal principals in one short read."""
-        _, _, redacted = await self.audit_redactions_snapshot((), refs)
+        _, redacted = await self.audit_redactions_snapshot((), refs)
         return redacted
 
     async def audit_redactions_snapshot(
         self,
         room_ids: Sequence[str],
         refs: Sequence[tuple[str, str]],
-    ) -> tuple[set[str], set[str], set[tuple[str, str]]]:
-        """Read rooms with unfinished recovery, rooms still repairable, and known redactions together."""
+    ) -> tuple[set[str], set[tuple[str, str]]]:
+        """Read unfinished history recovery and redacted event references from the same snapshot."""
         if not room_ids and not refs:
-            return set(), set(), set()
-        room_placeholders = ", ".join("?" for _ in room_ids)
+            return set(), set()
+        rooms = tuple(room_ids)
         pairs = ", ".join("(?, ?)" for _ in refs)
         params = tuple(part for ref in refs for part in ref)
 
-        def read(transaction: Transaction) -> tuple[set[str], set[str], set[tuple[str, str]]]:
-            recovery = (
-                transaction.fetchall(
-                    f"""SELECT DISTINCT room_id, state FROM room_history_recovery
-                WHERE room_id IN ({room_placeholders}) AND state IN (?, ?)""",  # noqa: S608 - only placeholders vary
-                    (*room_ids, HistoryRecoveryState.REPAIRABLE.value, HistoryRecoveryState.TRUNCATED.value),
-                )
-                if room_ids
-                else ()
+        def read(transaction: Transaction) -> tuple[set[str], set[tuple[str, str]]]:
+            unfinished = (
+                set(journal.unfinished_room_history_recovery_principals(transaction, rooms)) if rooms else set()
             )
-            unfinished = {str(row["room_id"]) for row in recovery}
-            repairable = {str(row["room_id"]) for row in recovery if row["state"] == HistoryRecoveryState.REPAIRABLE}
             if not pairs:
-                return unfinished, repairable, set()
+                return unfinished, set()
             redacted = {
                 (str(row["room_id"]), str(row["event_id"]))
                 for row in transaction.fetchall(
@@ -353,7 +305,7 @@ class EventJournalStore:
                     params,
                 )
             }
-            return unfinished, repairable, redacted
+            return unfinished, redacted
 
         return await self.backend.read(read)
 
@@ -465,6 +417,24 @@ class EventJournalStore:
         ownership is the only one whose saves land.
         """
         return ToolJobStore(_backend=self.backend, _runtime_generation=runtime_generation)
+
+    async def load_tool_job_adapter_field(self, job_id: str, key: str) -> object:
+        """Read one job's committed adapter field without owning its runtime or loading its result payload."""
+
+        def read(transaction: Transaction) -> object:
+            saved = tool_jobs.load_by_id(transaction, job_id=job_id)
+            if saved is None:
+                return None
+            try:
+                snapshot = json.loads(saved.job_json)
+            except ValueError:
+                return None
+            if not isinstance(snapshot, dict) or snapshot.get("job_id") != job_id:
+                return None
+            adapter = snapshot.get("adapter")
+            return adapter.get(key) if isinstance(adapter, dict) else None
+
+        return await self.backend.read(read)
 
     async def close(self) -> None:
         """Release every connection the backend owns."""

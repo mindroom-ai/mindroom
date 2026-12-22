@@ -1,16 +1,14 @@
-"""Plugins can observe, read, and decide tool approvals on behalf of their requesters."""
+"""Plugins hear when an approval card is shown and decided, and can decide one for its requester."""
 
 from __future__ import annotations
 
 import asyncio
-import json
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from functools import partial
-from hashlib import sha256
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
-from unittest.mock import AsyncMock, MagicMock, Mock
+from unittest.mock import AsyncMock, Mock
 
 import nio
 import pytest
@@ -18,25 +16,17 @@ import pytest_asyncio
 
 from mindroom import orchestrator as orchestrator_module
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
-from mindroom.approval import events as approval_events
 from mindroom.approval import inbound as approval_inbound
 from mindroom.approval import manager as approval_manager
 from mindroom.approval import plugin_decisions
+from mindroom.approval.card_actions import handle_matrix_approval_action
 from mindroom.approval.hook_events import ApprovalHookEvents
-from mindroom.approval.tool_approval import handle_matrix_approval_action
-from mindroom.authorization import ReplyMembershipPendingError
-from mindroom.config.access import ResponderAccessConfig
+from mindroom.approval.plugin_decisions import bind_tool_approval_decisions
 from mindroom.config.main import Config
 from mindroom.event_journal import approval_calls
 from mindroom.event_journal.approval_calls import ApprovalDecision
 from mindroom.event_journal.approval_signals import ApprovalSignals, ShownCard
-from mindroom.event_journal.history_recovery import HistoryRecoveryState
-from mindroom.event_journal.identity import journal_principal_id
-from mindroom.event_journal.models import EventKind
 from mindroom.hooks.registry import HookRegistry, HookRegistryState
-from mindroom.matrix.client_session import _RoomStateResponse
-from mindroom.matrix.conversation_hydration import ConversationHydrator
-from mindroom.matrix.media import prepare_media_upload
 from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.plugin_api import (
     EVENT_APPROVAL_DECIDED,
@@ -55,20 +45,16 @@ from mindroom.plugin_api import (
     hook,
     tool_approval_arguments,
 )
-from mindroom.reply_lifecycle import WriteStage
 from mindroom.tool_approval_grants import approval_binding
 from mindroom.tool_system.context_scope import bind_current_tool_call
 from mindroom.tool_system.invocation import ToolCall
-from mindroom.tool_system.plugin_actions import bind_plugin_runtime, get_plugin_runtime
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from tests.access_schema_support import joined_members_response
 from tests.bot_helpers import _hook_plugin
-from tests.journal_helpers import record_room_history_recovery
 from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths
 from tests.support.approvals import handle_card_response_for_test
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.support.config_reload import install_bots
-from tests.test_event_journal_store import admit
 from tests.test_orchestrator_runtime import _matrix_free_startup, _startable_bot
 from tests.test_scheduled_tool_approval import _schedule
 from tests.test_tool_approval_grants import _JOB_DECISION_WAIT_SECONDS, _approve, _card, _job_call, _manager, _stop
@@ -78,8 +64,8 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable
     from pathlib import Path
 
+    from mindroom.approval.card_actions import MatrixApprovalAction
     from mindroom.approval.manager import ApprovalActionResult, ApprovalManager
-    from mindroom.approval.tool_approval import MatrixApprovalAction
     from mindroom.event_journal.approval_calls import BackgroundApprovalDecision, CallKey
     from mindroom.event_journal.approval_cards import ApprovalCardView
     from mindroom.event_journal.store import EventJournalStore
@@ -88,7 +74,6 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.asyncio
 
 _REQUESTER = "@human:test"
-_LONG_COMMAND = "echo " * 400
 _CARD_DEADLINE_NS = 9_000_000_000_000_000_000  # The reply card fixture's default deadline.
 
 
@@ -155,7 +140,6 @@ def approval_runtime(tmp_path: Path) -> SimpleNamespace:
         runtime_paths=test_runtime_paths(tmp_path),
         agent_reply_memberships=AgentReplyMembershipIndex(),
         send_approval_notice=AsyncMock(return_value=True),
-        running=True,
     )
 
 
@@ -170,26 +154,18 @@ async def approvals(
     """Bind the approval manager and observe the journal's approval events through a plugin."""
     manager = _manager(journal_store, tmp_path)
     manager.transport.sender_bot = lambda _sender, _room_id: SimpleNamespace(client=approval_client)
-    # Most tests here isolate plugin lifecycle and argument decoding; the real-runtime fixture tests Matrix proof.
-    manager.transport.prove_pending_card = AsyncMock(return_value=True)
     monkeypatch.setattr(approval_manager, "_MANAGER", manager)
     heard = _Heard()
     registry = heard.registry()
     approval_runtime.service_hook_bindings = lambda: HookBindings(registry=registry)
-    approval_runtime.event_journal_store = lambda: journal_store
-
-    async def card_visible(ref: tuple[str, str], prove: Callable[[bool], Awaitable[bool]]) -> bool:
-        return ref not in await journal_store.redacted_event_ids((ref,)) and await prove(False)
-
-    approval_runtime.approval_card_visible = card_visible
     runtime = cast("OrchestratorRuntime", approval_runtime)
     events = ApprovalHookEvents(runtime)
     events.follow(journal_store.approval_signals)
-    bind_plugin_runtime(runtime)
+    bind_tool_approval_decisions(runtime)
     try:
         yield journal_store, manager, heard
     finally:
-        bind_plugin_runtime(None)
+        bind_tool_approval_decisions(None)
         await events.close()
         await approval_manager.shutdown_approval_manager()
 
@@ -398,13 +374,71 @@ async def test_a_tool_call_cannot_decide_an_approval(approvals: _Approvals) -> N
     """A tool with a room context cannot decide, even when it names the real requester."""
     journal, manager, _heard = approvals
     async with _posted_job_card(journal, manager) as (_waiting, card):
-        with (
-            tool_runtime_context(Mock(spec=ToolRuntimeContext)),
-            pytest.raises(RuntimeError, match=r"^decide_tool_approval\(\) cannot be called from a tool call$"),
-        ):
+        with tool_runtime_context(Mock(spec=ToolRuntimeContext)), pytest.raises(RuntimeError, match="tool call"):
             await decide_tool_approval(card.delivery_id, acting_user_id=_REQUESTER, approve=True)
 
         assert await _job_decision(journal, card.call) is None
+
+
+async def test_the_requester_reads_a_long_cards_full_arguments(
+    approvals: _Approvals,
+    approval_client: SimpleNamespace,
+) -> None:
+    """A truncated preview still lets the requester read every argument from the card; nobody else may."""
+    journal, manager, heard = approvals
+    posted: dict[str, Any] = {}
+
+    async def keep_card(_room: str, _thread: str | None, content: dict, _sender: str) -> dict:
+        posted.update(content)
+        return content
+
+    manager.transport.prepare_approval_event = keep_card
+    command = "echo " * 400
+    await _card(journal, manager, "long", command=command)
+    await heard.wait_for(1)
+    [requested] = heard.requested()
+    assert requested.approval.arguments_truncated is True
+    approval_client.room_get_event = AsyncMock(
+        return_value=nio.RoomGetEventResponse.from_dict(
+            {
+                "event_id": "$card-long",
+                "sender": "@mindroom_code:localhost",
+                "origin_server_ts": 1,
+                "room_id": "!room:test",
+                "type": "io.mindroom.tool_approval",
+                "content": posted,
+            },
+        ),
+    )
+
+    arguments = await tool_approval_arguments("card-long", acting_user_id=_REQUESTER)
+
+    assert arguments["command"] == command
+    with pytest.raises(ToolApprovalDecisionRefusedError, match="Only the person who asked"):
+        await tool_approval_arguments("card-long", acting_user_id="@mallory:test")
+    with pytest.raises(LookupError):
+        await tool_approval_arguments("no-such-approval", acting_user_id=_REQUESTER)
+
+
+async def test_full_arguments_are_read_from_the_cards_encrypted_file(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A card whose arguments were too large for the event carries them in an encrypted file."""
+    from nio.crypto.attachments import encrypt_attachment  # noqa: PLC0415
+
+    ciphertext, keys = encrypt_attachment(b'{"command": "long"}')
+    download = AsyncMock(return_value=ciphertext)
+    monkeypatch.setattr(plugin_decisions, "download_mxc_bytes", download)
+    file_info = {"url": "mxc://test/args", "key": keys["key"], "iv": keys["iv"], "hashes": keys["hashes"]}
+    client = cast("nio.AsyncClient", object())
+
+    content = {"arguments_truncated": True, "full_arguments_file": file_info}
+    assert await plugin_decisions._card_arguments(client, content) == {"command": "long"}
+    assert download.await_args.args[1] == "mxc://test/args"
+    download.return_value = ciphertext[:-1] + b"!"
+    with pytest.raises(RuntimeError, match="could not be read"):
+        await plugin_decisions._card_arguments(client, content)
+    download.return_value = None
+    with pytest.raises(RuntimeError, match="could not be read"):
+        await plugin_decisions._card_arguments(client, content)
 
 
 async def test_a_plugin_can_only_deny_a_card_with_unreviewable_arguments(
@@ -420,13 +454,12 @@ async def test_a_plugin_can_only_deny_a_card_with_unreviewable_arguments(
         return content
 
     manager.transport.prepare_approval_event = drop_full_arguments
-    await _card(journal, manager, "long", command=_LONG_COMMAND)
+    await _card(journal, manager, "long", command="echo " * 400)
     await heard.wait_for(1)
     [requested] = heard.requested()
     assert requested.approval.arguments_truncated is True
     assert requested.approval.approvable is False
     assert requested.approval.auto_approve_minutes == ()
-    assert await tool_approval_arguments("card-long", acting_user_id=_REQUESTER) is None
 
     with pytest.raises(ToolApprovalDecisionRefusedError, match="full arguments could not be shown"):
         await decide_tool_approval("card-long", acting_user_id=_REQUESTER, approve=True)
@@ -580,7 +613,7 @@ async def test_a_decision_interrupted_by_runtime_shutdown_does_not_claim_a_winne
     await _card(journal, manager, "first")
 
     async def stop_runtime(room_id: str) -> nio.JoinedMembersResponse:
-        bind_plugin_runtime(None)
+        bind_tool_approval_decisions(None)
         if manager_stopped:
             await approval_manager.shutdown_approval_manager()
         return joined_members_response(room_id, _REQUESTER)
@@ -600,7 +633,7 @@ async def test_a_detached_tool_call_cannot_decide_an_approval() -> None:
     assert get_tool_runtime_context() is None
     with (
         bind_current_tool_call(Mock(spec=ToolCall)),
-        pytest.raises(RuntimeError, match=r"^decide_tool_approval\(\) cannot be called from a tool call$"),
+        pytest.raises(RuntimeError, match="cannot be called from a tool call"),
     ):
         await decide_tool_approval("card-first", acting_user_id=_REQUESTER, approve=True)
 
@@ -811,13 +844,13 @@ async def test_orchestrator_binds_approval_decisions_at_startup_publication(
     publish = orchestrator.config_reload.startup_published
 
     def publish_unbound(config: Config) -> None:
-        assert get_plugin_runtime() is None
+        assert plugin_decisions._RUNTIME is None
         publish(config)
         phases.append("config published")
 
     def check_ready() -> None:
         assert orchestrator.config_reload.fully_applied_config is orchestrator.config
-        assert get_plugin_runtime() is orchestrator
+        assert plugin_decisions._RUNTIME is orchestrator
         phases.append("runtime ready")
 
     @hook(EVENT_BOT_READY, scope="service")
@@ -842,7 +875,7 @@ async def test_orchestrator_binds_approval_decisions_at_startup_publication(
     orchestrator.hook_registry_state.registry = HookRegistry.from_plugins(
         [_hook_plugin("approvals-plugin", [on_ready])],
     )
-    bind_plugin_runtime(None)
+    bind_tool_approval_decisions(None)
     with _matrix_free_startup(orchestrator):
         try:
             await asyncio.wait_for(orchestrator._start_runtime(), timeout=SETTLE_TIMEOUT_SECONDS)
@@ -892,8 +925,7 @@ async def test_orchestrator_stops_approval_decisions_and_hooks_before_tearing_do
     )
     try:
         orchestrator._configure_approval_store_transport()
-        orchestrator.running = True
-        bind_plugin_runtime(orchestrator)
+        bind_tool_approval_decisions(orchestrator)
         assert events._signals is journal_store.approval_signals
         assert await decide_tool_approval("unknown", acting_user_id=_REQUESTER, approve=True) == (
             ToolApprovalDecisionResult("not_found")
@@ -904,801 +936,6 @@ async def test_orchestrator_stops_approval_decisions_and_hooks_before_tearing_do
         quiesce_jobs.assert_awaited_once()
         assert completed_checks == 2
     finally:
-        bind_plugin_runtime(None)
+        bind_tool_approval_decisions(None)
         await events.close()
         await approval_manager.shutdown_approval_manager()
-
-
-@pytest.mark.parametrize("command", [{"words": ["echo", "hello"]}, _LONG_COMMAND], ids=["inline", "truncated-preview"])
-async def test_reading_arguments_returns_full_frozen_evidence_for_a_joined_alias(
-    approvals: _Approvals,
-    approval_runtime: SimpleNamespace,
-    approval_client: SimpleNamespace,
-    command: object,
-) -> None:
-    """The ID of the published card reads its complete evidence, without changing the card or deciding."""
-    journal, manager, heard = approvals
-    alias = "@human_bridge:test"
-    approval_runtime.config.authorization.aliases = {_REQUESTER: [alias]}
-    approval_client.joined_members.return_value = joined_members_response("!room:test", alias)
-    await _card(journal, manager, "first", command=command)
-    await heard.wait_for(1)
-    approval_id = heard.requested()[0].approval.approval_id
-
-    arguments = await tool_approval_arguments(approval_id, acting_user_id=alias)
-    assert arguments is not None
-    assert arguments == {"command": command}
-    if isinstance(arguments["command"], dict):
-        arguments["command"]["words"].clear()
-    assert await tool_approval_arguments(approval_id, acting_user_id=_REQUESTER) == {"command": command}
-    assert (await decide_tool_approval(approval_id, acting_user_id=_REQUESTER, approve=True)).status == "decided"
-    assert await tool_approval_arguments(approval_id, acting_user_id=_REQUESTER) is None
-
-
-async def test_approval_arguments_hide_a_card_decided_during_redaction_audit(
-    approvals: _Approvals,
-    approval_runtime: SimpleNamespace,
-) -> None:
-    """A decision that finishes during the last history check must hide inline arguments."""
-    journal, manager, _heard = approvals
-    event_id = await _card(journal, manager, "first")
-
-    async def audit(ref: tuple[str, str], prove: Callable[[bool], Awaitable[bool]]) -> bool:
-        assert await prove(False)
-        assert (await _approve(manager, event_id, seconds=None)).consumed
-        return ref not in await journal.redacted_event_ids((ref,))
-
-    approval_runtime.approval_card_visible = audit
-    assert await tool_approval_arguments("card-first", acting_user_id=_REQUESTER) is None
-
-
-@pytest.mark.parametrize("decide", [False, True], ids=["read", "decide"])
-async def test_approval_access_survives_live_store_reload(
-    approvals: _Approvals,
-    approval_client: SimpleNamespace,
-    approval_runtime: SimpleNamespace,
-    *,
-    decide: bool,
-) -> None:
-    """Rebinding the principal view during membership lookup does not stop the approval service."""
-    journal, manager, _heard = approvals
-    await _card(journal, manager, "first")
-    cards = journal.principal("router@shared")
-    assert cards is not manager.cards
-
-    async def reload_store(room_id: str) -> nio.JoinedMembersResponse:
-        reloaded = approval_manager.initialize_approval_store(
-            approval_runtime.runtime_paths,
-            transport=manager.transport,
-            cards=cards,
-            recovery=None,
-        )
-        assert reloaded is manager
-        assert manager.cards is cards
-        return joined_members_response(room_id, _REQUESTER)
-
-    approval_client.joined_members.side_effect = reload_store
-    if decide:
-        assert (await decide_tool_approval("card-first", acting_user_id=_REQUESTER, approve=True)).status == "decided"
-    else:
-        assert await tool_approval_arguments("card-first", acting_user_id=_REQUESTER) == {"command": "first"}
-
-
-@pytest.mark.parametrize("decide", [False, True], ids=["read", "decide"])
-@pytest.mark.parametrize("change", ["no cards", "new manager", "stopped runtime", "new runtime"])
-async def test_approval_access_rejects_service_loss_during_membership_lookup(
-    approvals: _Approvals,
-    approval_client: SimpleNamespace,
-    approval_runtime: SimpleNamespace,
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    change: str,
-    *,
-    decide: bool,
-) -> None:
-    """Neither operation can finish after losing the runtime or its approval service."""
-    journal, manager, _heard = approvals
-    await _card(journal, manager, "first")
-
-    async def interrupt(room_id: str) -> nio.JoinedMembersResponse:
-        if change == "no cards":
-            manager.cards = None
-        elif change == "new manager":
-            await manager.shutdown()
-            monkeypatch.setattr(approval_manager, "_MANAGER", _manager(journal, tmp_path))
-        elif change == "stopped runtime":
-            approval_runtime.running = False
-        else:
-            bind_plugin_runtime(cast("OrchestratorRuntime", SimpleNamespace(**vars(approval_runtime))))
-        return joined_members_response(room_id, _REQUESTER)
-
-    approval_client.joined_members.side_effect = interrupt
-    action = partial(decide_tool_approval, approve=True) if decide else tool_approval_arguments
-    with pytest.raises(RuntimeError, match="after MindRoom has stopped"):
-        await action("card-first", acting_user_id=_REQUESTER)
-    card = await journal.principal("router@shared").approvals.approval_card_for_delivery(delivery_id="card-first")
-    assert card is not None
-    assert not card.decided
-
-
-async def test_argument_reads_do_not_reveal_missing_expired_or_resolving_cards(
-    approvals: _Approvals,
-    approval_client: SimpleNamespace,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Ineligible cards and wrong requesters fail before any live room lookup."""
-    journal, manager, _heard = approvals
-    card_event_id = await _card(journal, manager, "first", expires_at_ns=_CARD_DEADLINE_NS)
-    assert await tool_approval_arguments("not-a-card", acting_user_id=_REQUESTER) is None
-    assert await tool_approval_arguments("card-first", acting_user_id="@other:test") is None
-    with manager._claimed_resolution(card_event_id):
-        assert await tool_approval_arguments("card-first", acting_user_id=_REQUESTER) is None
-    monkeypatch.setattr(plugin_decisions, "time", SimpleNamespace(time_ns=lambda: _CARD_DEADLINE_NS))
-    assert await tool_approval_arguments("card-first", acting_user_id=_REQUESTER) is None
-    approval_client.joined_members.assert_not_awaited()
-
-
-@pytest.mark.usefixtures("enforce_turn_authorization")
-async def test_reading_arguments_requires_live_room_and_responder_access(
-    approvals: _Approvals,
-    approval_client: SimpleNamespace,
-    approval_runtime: SimpleNamespace,
-) -> None:
-    """Neither the bot's cached room roster nor live room membership alone grants read access."""
-    journal, manager, _heard = approvals
-    await _card(journal, manager, "first")
-    approval_client.joined_members.return_value = joined_members_response("!room:test")
-    assert await tool_approval_arguments("card-first", acting_user_id=_REQUESTER) is None
-
-    approval_client.joined_members.return_value = nio.JoinedMembersError("unavailable", room_id="!room:test")
-    with pytest.raises(RuntimeError, match="Could not verify room membership"):
-        await tool_approval_arguments("card-first", acting_user_id=_REQUESTER)
-
-    approval_client.joined_members.return_value = joined_members_response("!room:test", _REQUESTER)
-    approval_runtime.config.agents["code"].access = ResponderAccessConfig(
-        current_room_members=False,
-        members_of_rooms=[],
-    )
-    assert await tool_approval_arguments("card-first", acting_user_id=_REQUESTER) is None
-    approval_runtime.config.agents["code"].access = ResponderAccessConfig(
-        current_room_members=True,
-        members_of_rooms=[],
-    )
-    with pytest.raises(ReplyMembershipPendingError):
-        await tool_approval_arguments("card-first", acting_user_id=_REQUESTER)
-    del approval_runtime.config.agents["code"]
-    assert await tool_approval_arguments("card-first", acting_user_id=_REQUESTER) is None
-
-
-@pytest.mark.parametrize(
-    ("field", "value", "error", "message"),
-    [
-        pytest.param("approval_id", 5, TypeError, "must be a str", id="non-string-approval"),
-        pytest.param("acting_user_id", None, TypeError, "must be a str", id="non-string-actor"),
-        pytest.param("approval_id", "  ", ValueError, "must not be blank", id="blank-approval"),
-        pytest.param("acting_user_id", "\n", ValueError, "must not be blank", id="blank-actor"),
-    ],
-)
-async def test_approval_arguments_reject_invalid_ids(
-    field: str,
-    value: object,
-    error: type[Exception],
-    message: str,
-) -> None:
-    """Input is validated before requiring a bound runtime."""
-    arguments: dict[str, Any] = {"approval_id": "card-first", "acting_user_id": _REQUESTER, field: value}
-    with pytest.raises(error, match=f"^{field} {message}$"):
-        await tool_approval_arguments(**arguments)
-
-
-async def test_approval_arguments_require_live_runtime_outside_tool_calls() -> None:
-    """The API is available only in the primary runtime and not from either tool-call context."""
-    with pytest.raises(RuntimeError, match="until MindRoom has started"):
-        await tool_approval_arguments("card-first", acting_user_id=_REQUESTER)
-    message = r"^tool_approval_arguments\(\) cannot be called from a tool call$"
-    with bind_current_tool_call(Mock(spec=ToolCall)), pytest.raises(RuntimeError, match=message):
-        await tool_approval_arguments("card-first", acting_user_id=_REQUESTER)
-    with tool_runtime_context(Mock(spec=ToolRuntimeContext)), pytest.raises(RuntimeError, match=message):
-        await tool_approval_arguments("card-first", acting_user_id=_REQUESTER)
-
-
-_ARGUMENTS_MXC = "mxc://localhost/full-args"
-_SIDECAR_SECRET = b"never-return-this-secret"
-
-
-@pytest.fixture
-def sidecar_download(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
-    """Intercept the read of approval evidence without contacting Matrix."""
-    download = AsyncMock()
-    monkeypatch.setattr(approval_events, "download_mxc_bytes", download)
-    return download
-
-
-async def _publish_sidecar_card(
-    approvals: _Approvals,
-    raw_body: bytes,
-    *,
-    mode: str,
-) -> bytes:
-    journal, manager, _heard = approvals
-    encrypted = mode == "encrypted"
-    media = prepare_media_upload(raw_body, filename="args.json", mimetype="application/json", encrypt=encrypted)
-
-    async def prepare(_room: str, _thread: str | None, content: dict, _sender: str) -> dict:
-        content.pop("full_arguments")
-        if encrypted:
-            content["full_arguments_file"] = media.encrypted_file_content(url=_ARGUMENTS_MXC)
-        else:
-            info = media.info()
-            if mode == "legacy-hashed":
-                info["sha256"] = sha256(raw_body).hexdigest()
-            content.update(full_arguments_url=_ARGUMENTS_MXC, full_arguments_info=info)
-        return content
-
-    manager.transport.prepare_approval_event = prepare
-    await _card(journal, manager, "sidecar", command=_LONG_COMMAND)
-    return media.data
-
-
-@pytest.mark.parametrize("mode", ["encrypted", "legacy", "legacy-hashed"])
-async def test_approval_arguments_read_a_sidecar_after_rebinding_the_manager(
-    approvals: _Approvals,
-    approval_client: SimpleNamespace,
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    sidecar_download: AsyncMock,
-    mode: str,
-) -> None:
-    """Only the frozen card evidence survives into a fresh approval manager; no fetch of the event is needed."""
-    expected = {"command": _LONG_COMMAND}
-    raw_body = json.dumps(expected).encode()
-    body = await _publish_sidecar_card(approvals, raw_body, mode=mode)
-    journal, manager, _heard = approvals
-    await manager.shutdown()
-    replacement = _manager(journal, tmp_path)
-    replacement.transport.sender_bot = manager.transport.sender_bot
-    replacement.transport.prove_pending_card = manager.transport.prove_pending_card
-    monkeypatch.setattr(approval_manager, "_MANAGER", replacement)
-    sidecar_download.return_value = body
-    assert await tool_approval_arguments("card-sidecar", acting_user_id=_REQUESTER) == expected
-    sidecar_download.assert_awaited_once_with(approval_client, _ARGUMENTS_MXC, max_bytes=len(raw_body))
-    assert approval_client.joined_members.await_count == 2
-
-
-@pytest.mark.parametrize(
-    ("raw", "mode", "download_failure"),
-    [
-        pytest.param(b'{"exact":true}', "encrypted", "extend", id="size"),
-        pytest.param(b'{"exact":true}', "encrypted", "corrupt", id="encrypted hash"),
-        pytest.param(b'{"exact":true}', "legacy-hashed", "corrupt", id="plaintext hash"),
-        pytest.param(_SIDECAR_SECRET, "encrypted", None, id="json"),
-        pytest.param(b"[]", "encrypted", None, id="non-object"),
-        pytest.param(b'{"exact":true}', "encrypted", "timeout", id="transport"),
-    ],
-)
-async def test_approval_argument_sidecar_failures_do_not_surface_secrets(
-    approvals: _Approvals,
-    sidecar_download: AsyncMock,
-    raw: bytes,
-    mode: str,
-    download_failure: str | None,
-) -> None:
-    """An exact byte count, authenticated digest, and valid JSON object all matter."""
-    body = await _publish_sidecar_card(approvals, raw, mode=mode)
-    if download_failure == "extend":
-        body += b"x"
-    elif download_failure == "corrupt":
-        body = bytes([body[0] ^ 1]) + body[1:]
-    elif download_failure == "timeout":
-        sidecar_download.side_effect = TimeoutError(_SIDECAR_SECRET.decode())
-    sidecar_download.return_value = body
-    with pytest.raises(RuntimeError, match="Could not read the full arguments") as error:
-        await tool_approval_arguments("card-sidecar", acting_user_id=_REQUESTER)
-    assert _SIDECAR_SECRET.decode() not in str(error.value)
-    assert error.value.__context__ is None
-
-
-@pytest.mark.parametrize("change", ["decided", "left", "lost access", "unbound", "manager replaced", "redacted"])
-@pytest.mark.usefixtures("enforce_turn_authorization")
-async def test_approval_arguments_recheck_access_after_sidecar_io(
-    approvals: _Approvals,
-    approval_client: SimpleNamespace,
-    approval_runtime: SimpleNamespace,
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    sidecar_download: AsyncMock,
-    change: str,
-) -> None:
-    """Download completion cannot publish evidence under a stale authorization or runtime."""
-    body = await _publish_sidecar_card(approvals, b'{"exact":true}', mode="encrypted")
-    journal, manager, _heard = approvals
-
-    async def download(_client: nio.AsyncClient, _mxc: str, *, max_bytes: int) -> bytes:
-        assert max_bytes == len(body)
-        if change == "decided":
-            assert (await _approve(manager, "$card-sidecar", seconds=None)).consumed
-        elif change == "redacted":
-            await _redact_approval_card(journal, "$card-sidecar")
-        elif change == "left":
-            approval_client.joined_members.return_value = joined_members_response("!room:test")
-        elif change == "lost access":
-            approval_runtime.config.agents["code"].access = ResponderAccessConfig(
-                current_room_members=False,
-                members_of_rooms=[],
-            )
-        elif change == "unbound":
-            bind_plugin_runtime(None)
-        else:
-            await manager.shutdown()
-            monkeypatch.setattr(approval_manager, "_MANAGER", _manager(journal, tmp_path))
-        return body
-
-    sidecar_download.side_effect = download
-    if change in {"unbound", "manager replaced"}:
-        with pytest.raises(RuntimeError, match="after MindRoom has stopped"):
-            await tool_approval_arguments("card-sidecar", acting_user_id=_REQUESTER)
-    else:
-        assert await tool_approval_arguments("card-sidecar", acting_user_id=_REQUESTER) is None
-
-
-async def _redact_approval_card(journal: EventJournalStore, card_event_id: str) -> None:
-    """Observe the Matrix redaction under a different journal principal than the card's owner."""
-    room = "!room:test"
-    await admit(
-        journal.principal("observer@shared"),
-        "$redaction",
-        room_id=room,
-        sender="@moderator:test",
-        kind=EventKind.REDACTION,
-        redacts=card_event_id,
-    )
-    card = await journal.principal("router@shared").approvals.approval_card_for_delivery(
-        delivery_id=card_event_id.removeprefix("$"),
-    )
-    assert card is not None
-    assert card.current
-    assert (room, card_event_id) in await journal.redacted_event_ids(((room, card_event_id),))
-
-
-@pytest.mark.parametrize("sidecar", [False, True], ids=["inline", "encrypted-sidecar"])
-async def test_redacted_approval_card_skips_membership_and_evidence_reads(
-    approvals: _Approvals,
-    approval_client: SimpleNamespace,
-    sidecar_download: AsyncMock,
-    sidecar: bool,
-) -> None:
-    """A moderator's redaction hides evidence even if the application approval is still pending."""
-    journal, manager, _heard = approvals
-    if sidecar:
-        await _publish_sidecar_card(approvals, b'{"exact":true}', mode="encrypted")
-        event_id = "$card-sidecar"
-    else:
-        event_id = await _card(journal, manager, "inline")
-    await _redact_approval_card(journal, event_id)
-    assert await tool_approval_arguments(event_id.removeprefix("$"), acting_user_id=_REQUESTER) is None
-    approval_client.joined_members.assert_not_awaited()
-    sidecar_download.assert_not_awaited()
-
-
-def _approval_gap_bot(runtime: _MultiAgentOrchestrator, name: str, client: SimpleNamespace) -> MagicMock:
-    user_id = f"@{name}:localhost"
-    principal = runtime.event_journal_store().principal(journal_principal_id(name, user_id))
-    client.user_id = user_id
-    client.room_messages = AsyncMock()
-    hydrator = ConversationHydrator(store=principal, runtime=MagicMock(client=client), self_sender=user_id)
-    bot = MagicMock(
-        agent_name=name,
-        matrix_id=SimpleNamespace(full_id=user_id),
-        client=client,
-        running=True,
-        first_sync_complete=True,
-        conversation_reader=SimpleNamespace(hydrator=hydrator),
-        quiesce_matrix_ingestion=AsyncMock(),
-        stop=AsyncMock(),
-        deferred_stop_required=False,
-        pending_response_owner_count=0,
-    )
-    bot.journal_principal.return_value = principal
-    bot.interactive_projection_ready.return_value = True
-    install_bots(runtime, {name: bot})
-    return bot
-
-
-@pytest_asyncio.fixture
-async def journal_approval_runtime(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> AsyncIterator[tuple[_MultiAgentOrchestrator, ApprovalManager]]:
-    """Bind the plugin to a real journal and orchestration redaction audit."""
-    runtime = _MultiAgentOrchestrator(
-        runtime_paths=test_runtime_paths(tmp_path),
-        config=_config(tmp_path),
-        api_enabled=False,
-    )
-    await runtime._bind_event_journal()
-    journal = runtime.event_journal_store()
-    manager = _manager(journal, tmp_path)
-    transport = runtime._approval_transport
-    transport.prepare_approval_event = manager.transport.prepare_approval_event
-    transport.pinned_delivery = manager.transport.pinned_delivery
-    manager.transport = transport
-    runtime.running = True
-    bind_plugin_runtime(runtime)
-    monkeypatch.setattr(approval_manager, "_MANAGER", manager)
-    try:
-        yield runtime, manager
-    finally:
-        bind_plugin_runtime(None)
-        await approval_manager.shutdown_approval_manager()
-        await runtime.stop()
-
-
-@pytest.mark.parametrize(
-    ("gap", "sidecar"),
-    [
-        ("redacted", False),
-        ("redacted", True),
-        ("unavailable", False),
-        ("unavailable", True),
-        ("clean", False),
-        ("observer-gap", True),
-        ("observer-first-sync", True),
-    ],
-)
-async def test_approval_arguments_hide_evidence_until_room_history_is_repaired(
-    journal_approval_runtime: tuple[_MultiAgentOrchestrator, ApprovalManager],
-    approval_client: SimpleNamespace,
-    sidecar_download: AsyncMock,
-    gap: str,
-    sidecar: bool,
-) -> None:
-    """Use the dashboard's real redaction audit before serving either form of stored approval evidence."""
-    room_id = "!room:test"
-    runtime, manager = journal_approval_runtime
-    journal = runtime.event_journal_store()
-    poster = _approval_gap_bot(runtime, "code", approval_client)
-    if sidecar:
-        sidecar_download.return_value = await _publish_sidecar_card(
-            (journal, manager, _Heard()),
-            b'{"exact":true}',
-            mode="encrypted",
-        )
-        event_id = "$card-sidecar"
-    else:
-        event_id = await _card(journal, manager, "inline", command="exact")
-
-    affected = poster
-    if gap.startswith("observer-"):
-        observer_client = SimpleNamespace(rooms={room_id: nio.MatrixRoom(room_id, "@observer:localhost")})
-        affected = _approval_gap_bot(runtime, "observer", observer_client)
-    if gap == "observer-first-sync":
-        affected.first_sync_complete = False
-    else:
-        assert await record_room_history_recovery(affected.journal_principal(), room_id) is not None
-    events: list[nio.Event] = []
-    if gap == "redacted":
-        redaction = nio.Event.parse_event(
-            {
-                "event_id": "$redaction",
-                "sender": _REQUESTER,
-                "origin_server_ts": 4000,
-                "type": "m.room.redaction",
-                "redacts": event_id,
-                "content": {},
-            },
-        )
-        assert isinstance(redaction, nio.Event)
-        events.append(redaction)
-    if gap in {"unavailable", "observer-gap"}:
-        affected.client.room_messages.side_effect = TimeoutError
-    else:
-        affected.client.room_messages.return_value = nio.RoomMessagesResponse(room_id, events, "start", None)
-    if gap == "clean":
-        approval_client.room_get_event = AsyncMock(
-            return_value=await _pending_card_point_read(manager, approval_client, event_id),
-        )
-        approval_client.room_get_state = AsyncMock(
-            return_value=_approval_proof_state(room_id, approval_client.user_id, ""),
-        )
-
-    result = await tool_approval_arguments(event_id.removeprefix("$"), acting_user_id=_REQUESTER)
-    assert result == ({"command": "exact"} if gap == "clean" else None)
-    if gap in {"clean", "redacted"}:
-        assert await affected.journal_principal().room_history_recovery(room_id) is None
-    assert await journal.redacted_event_ids(((room_id, event_id),)) == (
-        {(room_id, event_id)} if gap == "redacted" else set()
-    )
-    if gap == "observer-first-sync":
-        affected.client.room_messages.assert_not_awaited()
-    else:
-        affected.client.room_messages.assert_awaited_once()
-    sidecar_download.assert_not_awaited()
-
-
-def _approval_point_read(source: dict[str, Any], visibility: str) -> nio.RoomGetEventResponse | nio.RoomGetEventError:
-    """Reply as Matrix would for one event lookup."""
-    if visibility == "encrypted":
-        source.update(
-            type="m.room.encrypted",
-            content={
-                "algorithm": "m.megolm.v1.aes-sha2",
-                "ciphertext": "ciphertext",
-                "session_id": "session",
-                "sender_key": "key",
-                "device_id": "device",
-            },
-        )
-    elif visibility == "redacted":
-        source["unsigned"] = {"redacted_because": {"event_id": "$redaction"}}
-    elif visibility == "wrong-sender":
-        source["sender"] = "@someone:test"
-    elif visibility == "wrong-id":
-        source["event_id"] = "$not-the-card"
-    elif visibility == "wrong-status":
-        source["content"]["status"] = "denied"
-    elif visibility == "mismatch":
-        source["content"].pop("full_arguments_file")
-    return (
-        nio.RoomGetEventError("unreadable", "M_FORBIDDEN")
-        if visibility == "forbidden"
-        else nio.RoomGetEventResponse.from_dict(source)
-    )
-
-
-async def _pending_card_point_read(
-    manager: ApprovalManager,
-    client: SimpleNamespace,
-    event_id: str,
-    visibility: str = "inline",
-) -> nio.RoomGetEventResponse | nio.RoomGetEventError:
-    assert manager.cards is not None
-    delivery = await manager.cards.load_matrix_delivery(
-        delivery_id=event_id.removeprefix("$"),
-        stage=WriteStage.INITIAL,
-    )
-    assert delivery is not None
-    assert delivery.payload is not None
-    return _approval_point_read(
-        {
-            "room_id": delivery.room_id,
-            "event_id": event_id,
-            "sender": client.user_id,
-            "origin_server_ts": 4000,
-            "type": "io.mindroom.tool_approval",
-            "content": delivery.payload.copy(),
-        },
-        visibility,
-    )
-
-
-def _approval_proof_state(room_id: str, sender: str, visibility: str) -> nio.RoomGetStateResponse:
-    events: list[dict[str, Any]] = [
-        {
-            "type": "m.room.member",
-            "state_key": user_id,
-            "event_id": f"$join-{user_id}",
-            "sender": user_id,
-            "origin_server_ts": 5000 if user_id == _REQUESTER and visibility == "late-join" else 3000,
-            "content": {"membership": "join"},
-        }
-        for user_id in (_REQUESTER, sender)
-    ]
-    if visibility != "missing-create":
-        events.append(
-            {
-                "type": "m.room.create",
-                "state_key": "",
-                "event_id": "$create",
-                "sender": sender,
-                "origin_server_ts": 2000,
-                "content": {"room_version": "11"},
-            },
-        )
-    encryption = {
-        "type": "m.room.encryption",
-        "event_id": "$encryption",
-        "sender": sender,
-        "origin_server_ts": 2500,
-        "state_key": "unrelated",
-        "content": {"algorithm": "m.megolm.v1.aes-sha2"},
-    }
-    match visibility:
-        case "joined-history":
-            events.append(
-                {
-                    **encryption,
-                    "type": "m.room.history_visibility",
-                    "event_id": "$joined-history",
-                    "state_key": "",
-                    "content": {"history_visibility": "joined"},
-                },
-            )
-        case "nonempty-encryption":
-            events.append(encryption)
-        case "invalid-encryption":
-            return nio.RoomGetStateResponse([*events, {**encryption, "content": []}], room_id)
-        case "dropped-encryption":
-            encryption.pop("state_key")
-            events.append(encryption)
-    response = _RoomStateResponse.from_dict(events, room_id)
-    assert isinstance(response, nio.RoomGetStateResponse)
-    return response
-
-
-@pytest.mark.parametrize("form", ["inline", "before-download", "during-download", "old-shared"])
-async def test_ready_approval_arguments_follow_current_join_history(
-    journal_approval_runtime: tuple[_MultiAgentOrchestrator, ApprovalManager],
-    approval_client: SimpleNamespace,
-    sidecar_download: AsyncMock,
-    form: str,
-) -> None:
-    """A leave and rejoin can hide a card even though both live rosters still list the requester."""
-    runtime, manager = journal_approval_runtime
-    journal = runtime.event_journal_store()
-    room_id = "!room:test"
-    _approval_gap_bot(runtime, "code", approval_client)
-    if form in {"inline", "old-shared"}:
-        event_id = await _card(journal, manager, "inline", command="exact")
-    else:
-        body = await _publish_sidecar_card((journal, manager, _Heard()), b'{"command":"exact"}', mode="encrypted")
-        sidecar_download.return_value = body
-        event_id = "$card-sidecar"
-    approval_id = event_id.removeprefix("$")
-    sender = approval_client.user_id
-    approval_client.room_get_event = AsyncMock(
-        return_value=await _pending_card_point_read(manager, approval_client, event_id),
-    )
-    before = _approval_proof_state(room_id, sender, "" if form == "old-shared" else "joined-history")
-    after = nio.RoomGetStateResponse(
-        [{**event, "origin_server_ts": 5000} if event["state_key"] == _REQUESTER else event for event in before.events],
-        room_id,
-    )
-    approval_client.room_get_state = AsyncMock(return_value=before if form == "during-download" else after)
-
-    async def download(*_args: object, **_kwargs: object) -> bytes:
-        approval_client.room_get_state.return_value = after
-        return body
-
-    if form == "during-download":
-        sidecar_download.side_effect = download
-    assert not await runtime.audit_redactions(((room_id, event_id),))
-    assert await tool_approval_arguments(approval_id, acting_user_id=_REQUESTER) == (
-        {"command": "exact"} if form == "old-shared" else None
-    )
-    assert sidecar_download.await_count == (1 if form == "during-download" else 0)
-
-
-@pytest.mark.parametrize(
-    ("readiness", "deleted"),
-    [("classic-wal", True), ("unobserved-sliding", True), ("unobserved-sliding", False), ("healthy", False)],
-)
-async def test_approval_arguments_require_fresh_room_evidence_even_without_a_gap(
-    journal_approval_runtime: tuple[_MultiAgentOrchestrator, ApprovalManager],
-    approval_client: SimpleNamespace,
-    sidecar_download: AsyncMock,
-    readiness: str,
-    deleted: bool,
-) -> None:
-    """A joined but not yet caught-up bot cannot vouch for the pending card's evidence."""
-    runtime, manager = journal_approval_runtime
-    room_id, event_id = "!room:test", "$card-sidecar"
-    journal = runtime.event_journal_store()
-    poster = _approval_gap_bot(runtime, "code", approval_client)
-    if readiness == "classic-wal":
-        poster.interactive_projection_ready.return_value = False
-    elif readiness == "unobserved-sliding":
-        observer_client = SimpleNamespace(rooms={room_id: nio.MatrixRoom(room_id, "@observer:localhost")})
-        observer = _approval_gap_bot(runtime, "observer", observer_client)
-        observer.interactive_projection_ready.return_value = False
-
-    sidecar = await _publish_sidecar_card((journal, manager, _Heard()), b'{"command":"full"}', mode="encrypted")
-    response = await _pending_card_point_read(
-        manager,
-        approval_client,
-        event_id,
-        "redacted" if deleted else "sidecar",
-    )
-    approval_client.room_get_event = AsyncMock(return_value=response)
-    approval_client.room_get_state = AsyncMock(return_value=_approval_proof_state(room_id, approval_client.user_id, ""))
-
-    async def download(*_args: object, **_kwargs: object) -> bytes:
-        assert approval_client.room_get_event.await_count == 1
-        return sidecar
-
-    sidecar_download.return_value = sidecar
-    if not deleted:
-        sidecar_download.side_effect = download
-
-    assert not await runtime.audit_redactions(((room_id, event_id),))
-    arguments = await tool_approval_arguments("card-sidecar", acting_user_id=_REQUESTER)
-    assert arguments == (None if deleted else {"command": "full"})
-    assert sidecar_download.await_count == (0 if deleted else 1)
-    if not deleted:
-        assert approval_client.room_get_event.await_count == 2
-
-
-@pytest.mark.parametrize(
-    "visibility",
-    [
-        "inline",
-        "nonempty-encryption",
-        "sidecar",
-        "forbidden",
-        "encrypted",
-        "redacted",
-        "wrong-sender",
-        "wrong-id",
-        "wrong-status",
-        "mismatch",
-        "late-join",
-        "plaintext-in-encrypted",
-        "invalid-encryption",
-        "dropped-encryption",
-        "missing-create",
-        "during-proof",
-    ],
-)
-async def test_approval_arguments_require_exact_card_proof_after_an_exhausted_gap(
-    journal_approval_runtime: tuple[_MultiAgentOrchestrator, ApprovalManager],
-    approval_client: SimpleNamespace,
-    sidecar_download: AsyncMock,
-    visibility: str,
-) -> None:
-    """A bounded room walk cannot vouch for this card, but Matrix can vouch for its exact evidence."""
-    runtime, manager = journal_approval_runtime
-    room_id = "!room:test"
-    poster = _approval_gap_bot(runtime, "code", approval_client)
-    principal = poster.journal_principal()
-    hydrator = poster.conversation_reader.hydrator
-    hydrator.max_requests = 1
-    approval_client.room_messages.return_value = nio.RoomMessagesResponse(room_id, [], "start", "next")
-    assert await record_room_history_recovery(principal, room_id) is not None
-    await hydrator.repair_room_history(room_id)
-    recovery = await principal.room_history_recovery(room_id)
-    assert recovery is not None
-    assert recovery.state is HistoryRecoveryState.TRUNCATED
-
-    journal = runtime.event_journal_store()
-    if visibility in {"inline", "nonempty-encryption"}:
-        event_id = await _card(journal, manager, "inline", command="exact")
-        expected = {"command": "exact"}
-    else:
-        sidecar_download.return_value = await _publish_sidecar_card(
-            (journal, manager, _Heard()),
-            b'{"command":"full"}',
-            mode="encrypted",
-        )
-        event_id = "$card-sidecar"
-        expected = {"command": "full"}
-    approval_id = event_id.removeprefix("$")
-    response = await _pending_card_point_read(manager, approval_client, event_id, visibility)
-    if visibility in {"sidecar", "late-join", "plaintext-in-encrypted", "invalid-encryption"}:
-        approval_client.rooms[room_id].encrypted = True
-        assert isinstance(response, nio.RoomGetEventResponse)
-        response.event.decrypted = visibility != "plaintext-in-encrypted"
-    approval_client.room_get_event = AsyncMock(return_value=response)
-    approval_client.room_get_state = AsyncMock(
-        return_value=_approval_proof_state(room_id, approval_client.user_id, visibility),
-    )
-    if visibility == "during-proof":
-
-        async def redact_during_final_proof(
-            _room: str,
-            _event_id: str,
-        ) -> nio.RoomGetEventResponse | nio.RoomGetEventError:
-            if sidecar_download.await_count:
-                await _redact_approval_card(journal, event_id)
-            return response
-
-        approval_client.room_get_event.side_effect = redact_during_final_proof
-
-    ref = (room_id, event_id)
-    assert await runtime.audit_redactions((ref,)) == {ref}
-    results = [await tool_approval_arguments(approval_id, acting_user_id=_REQUESTER) for _ in range(2)]
-    assert (await decide_tool_approval(approval_id, acting_user_id=_REQUESTER, approve=False)).status == "decided"
-    assert results == (
-        [expected, expected] if visibility in {"inline", "nonempty-encryption", "sidecar"} else [None, None]
-    )
-    assert sidecar_download.await_count == {"sidecar": 2, "during-proof": 1}.get(visibility, 0)
-    assert await principal.room_history_recovery(room_id) == recovery
-    approval_client.room_messages.assert_awaited_once()

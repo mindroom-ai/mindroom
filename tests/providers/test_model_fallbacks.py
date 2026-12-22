@@ -694,7 +694,7 @@ async def test_failed_primary_and_answering_fallback_keep_separate_usage_and_cos
         models={
             "paid": ModelConfig(
                 provider="anthropic",
-                id="claude-opus-5-5",
+                id="claude-opus-5-6",
                 pricing=ModelPricing(input=5, output=25),
                 fallbacks=["cheap"],
             ),
@@ -717,7 +717,7 @@ async def test_failed_primary_and_answering_fallback_keep_separate_usage_and_cos
             ],
         ],
     )
-    primary.identity = ModelIdentity(id="claude-opus-5-5", provider="Anthropic")
+    primary.identity = ModelIdentity(id="claude-opus-5-6", provider="Anthropic")
     answer = Message(
         role="assistant",
         content="hi",
@@ -749,7 +749,7 @@ async def test_failed_primary_and_answering_fallback_keep_separate_usage_and_cos
     assert [
         (entry.provider, entry.id, entry.tokens.input_tokens) for entry in (record.metrics.details or {})["model"]
     ] == [
-        ("Anthropic", "claude-opus-5-5", 1_000_000),
+        ("Anthropic", "claude-opus-5-6", 1_000_000),
         ("OpenAI", "gpt-6-mini", 500_000),
     ]
     # Primary billed $5 (1M * $5/M) + fallback billed $0.50 (500k * $1/M) = $5.50.
@@ -1518,13 +1518,13 @@ async def test_same_id_backup_account_and_level_metadata() -> None:
             ),
             "opus": ModelConfig(
                 provider="anthropic",
-                id="claude-opus-5-5",
+                id="claude-opus-5-6",
                 reasoning=ReasoningConfig(levels=["medium", "xhigh"], default="medium"),
                 fallbacks=["backup"],
             ),
             "backup": ModelConfig(
                 provider="anthropic",
-                id="claude-opus-5-5",
+                id="claude-opus-5-6",
                 display_name="Backup",
                 reasoning=ReasoningConfig(levels=["medium", "xhigh"], default="medium"),
             ),
@@ -1575,7 +1575,7 @@ async def test_same_id_backup_account_and_level_metadata() -> None:
 
     # 2. @level preserved on fallback metadata.
     level_meta = build_ai_run_metadata_content(
-        record=RunRecord(run_id="r2", model="claude-opus-5-5", model_provider="Anthropic", model_name="backup@xhigh"),
+        record=RunRecord(run_id="r2", model="claude-opus-5-6", model_provider="Anthropic", model_name="backup@xhigh"),
         config=config,
         model_name="opus@xhigh",
         session_id="s1",
@@ -1584,7 +1584,7 @@ async def test_same_id_backup_account_and_level_metadata() -> None:
     assert level_meta["model"] == {
         "config": "backup@xhigh",
         "display_name": "Backup (xhigh)",
-        "id": "claude-opus-5-5",
+        "id": "claude-opus-5-6",
         "provider": "Anthropic",
         "fallback_from": "opus@xhigh",
     }

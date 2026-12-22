@@ -18,6 +18,8 @@ Each calls-enabled agent uses one of three backends:
 
 1. MindRoom installs the `matrix_calls` extra automatically when a calls-enabled agent starts, including after a config reload, unless `MINDROOM_NO_AUTO_INSTALL_TOOLS=1` is set.
    If auto-install is disabled or fails, install it yourself with `pip install "mindroom[matrix_calls]"` or `uv sync --extra matrix_calls`.
+   An agent with native video enabled requires both `matrix_calls` and `matrix_live_video` at startup; see [Native viewing with GPT-Live 1.2](#native-viewing-with-gpt-live-12) for manual installation.
+   If either required extra is unavailable, that agent cannot take calls, including direct WebSocket calls.
 2. Define call profiles, set their speech credentials, and assign one profile to each calls-enabled agent.
 3. For MatrixRTC calls only, set up the MatrixRTC backend; see [Server requirements](#server-requirements).
    Direct WebSocket calls use the same call profiles and speech dependencies but do not need a LiveKit SFU, a MatrixRTC authorization service, or `calls.livekit_service_url`.
@@ -76,6 +78,7 @@ Configuration loading fails with one of these errors when references are wrong:
 | `backend` | yes | `live` |
 | `tags` | no | List of [AI policy tags](https://docs.mindroom.chat/ai-policy/#tagging-destinations) for the speech transport; defaults to `[]`. |
 | `model` | yes | OpenAI Live speech model ID, independent of `agent_model`. |
+| `native_video` | no | Boolean, default `false`; set to `true` only with the exact model `gpt-live-1.2` for [native viewing](#native-viewing-with-gpt-live-12) on MatrixRTC, not for direct WebSocket calls, which stay voice-only. |
 | `credentials_service` | yes | Named credential service holding the OpenAI API key; Live needs no separate STT or TTS credentials. |
 | `voice` | yes | Live voice preset name, or a custom prompt-to-voice reference (`{id: "voice_..."}`). |
 | `speed` | no | Initial speaking rate multiplier (`0.25` to `1.5`; default `1.0`), applied as a standing pacing instruction. |
@@ -126,7 +129,8 @@ See the example in [Setup](#setup).
 ### Live with agent delegation
 
 Live answers from the agent's full rendered system prompt, including its context files and caller-specific workspace, and delegates requests that need tools, research, more memory, or actions to the normal MindRoom agent, then relays the result conversationally.
-If the agent's prompt plus voice guidance exceeds about 16,000 tokens (a local estimate, not a provider limit), Live instead delegates every substantive request, including questions about identity and preferences, to the normal agent.
+If the agent's prompt plus voice guidance exceeds about 16,000 tokens (a local estimate, not a provider limit), Live instead delegates substantive requests, including questions about identity and preferences, to the normal agent.
+Direct questions about a live view are an exception on native-video profiles: the speech model still answers them without delegating.
 Delegated turns keep their history while the call lasts, and each new call starts a fresh delegate session.
 For MatrixRTC calls, Live runs audio in a separate Python process, so a busy MindRoom process does not interrupt the call's audio; expect one extra process per active call, plus one idle process (about 130 MB) that MindRoom starts ahead of the next call so pickup stays fast.
 
@@ -136,7 +140,7 @@ This example uses GPT-Live for speech and the `default` model for delegated turn
 models:
   default:
     provider: anthropic
-    id: claude-opus-5-5
+    id: claude-opus-5-6
 
 agents:
   assistant:
@@ -156,34 +160,82 @@ calls:
     assistant: openai-live
 ```
 
-### Showing the agent a screen
 
-In a private, encrypted MatrixRTC call from a supported MindRoom Chat Mac client, choose the option to share with the agent and select a source.
-Wait for the agent to confirm that it is receiving the share, then ask a question aloud.
-This confirmation means the agent received a frame, not that any particular reply used it.
+
+### Sharing a screen or camera with the agent
+
+Share only in a private, invite-only MatrixRTC call with the agent.
+Sharing uses the call room's existing encryption mode.
+In a call without end-to-end encryption the media server can read or alter audio and shared video, so share only if you trust it.
+[Live desktop actions](https://docs.mindroom.chat/tools/desktop/#live-window-assistance-in-a-private-call) require separate consent and stay end-to-end encrypted even when call media is not.
 Stop sharing to keep talking without sending more frames.
 Sharing does not grant desktop control, and the agent does not receive screen audio.
 The `realtime` and `cascaded` profiles decline the share without interrupting voice.
+A generic screen or camera track is not enough in either sharing mode.
 On any profile, once the agent verifies your request to share, the call cannot use ordinary paired desktop or browser commands, even if sharing fails, you stop, or the call reconnects.
-
-Use a `live` profile with a vision-capable GPT-5 or newer delegate on the official OpenAI Responses or Codex endpoint.
-For example, point the profile's `agent_model` at an OpenAI model with `api: responses` and `id: gpt-5.4`, rather than the Anthropic model in the example above.
-A custom endpoint, a text-only model or a client that sends only a generic screen track is not sufficient.
-Requests that prewarm a cache, explicitly extend retention or disable generation cannot carry a live image.
 Only the caller and agent may be joined to the call room, with one device each in the call.
-A change of participants, failed encryption, a muted or stalled screen, or a disconnect ends the share; start a new share to resume.
+A change of participants or encryption mode, failed encryption, a muted or stalled video source, or a disconnect ends the share.
+If the view stalls, start sharing again once the connection is stable.
+Joining from a second device can disable sharing for the rest of the call, even after that device leaves.
+To resume sharing in that case, leave the private call on all devices and rejoin on just one.
 
-Once MindRoom admits a screen image for an answer, only the sharing device can continue that voice conversation, even after Stop or a reconnect.
-Joining from a second device ends sharing, but the original device can keep talking.
-If only the second device remains, the agent leaves rather than continuing there. End the call and start a new one to switch devices.
+Once MindRoom admits a still for a delegated answer or the first frame for native viewing, only the sharing device can continue that voice conversation, even after Stop or a reconnect.
+If only the second device remains, the agent leaves rather than continuing there.
+End the call and start a new one to switch devices.
 
-The speech model does not watch a live video feed. Silence alone never sends an image to the agent model.
+#### Stills for delegated questions
+
+Stills are screen-only: on a supported MindRoom Chat Mac client, choose still sharing in the screen picker and select a source.
+Use a `live` profile with a vision-capable GPT-5 or newer delegate on the official OpenAI Responses or Codex endpoint, not a custom endpoint or text-only model.
+For example, point the profile's `agent_model` at an OpenAI model with `api: responses` and `id: gpt-5.4`, rather than the Anthropic model in the example above.
+Requests that prewarm a cache, explicitly extend retention or disable generation cannot carry a still.
+Wait for the agent to confirm that it received a frame, then ask a question aloud; this confirmation does not mean a reply used that frame.
+The speech model does not watch a live feed, and silence alone does not send an image to a model.
 For a delegated request, MindRoom can send one recent still to the selected agent model when it can attribute speech to the sharing device.
 It skips missing or stale frames, model fallbacks, retries, and turns that need a saved provider compaction checkpoint.
 MindRoom does not save the images in chat, call transcripts, agent history, or request logs.
 The request uses `store: false`, but the provider's own data controls and prompt caching still apply.
 The agent's normal text and tool records can contain information it read on screen, and the speech service receives the delegated answer.
 Do not share information you would not send to these services.
+
+#### Native viewing with GPT-Live 1.2
+
+When native video is enabled, MindRoom installs the `matrix_live_video` extra alongside `matrix_calls` at agent startup unless auto-install is disabled.
+For a manual install, use `pip install "mindroom[matrix_calls,matrix_live_video]"` or `uv sync --extra matrix_calls --extra matrix_live_video`.
+Use a profile with native video enabled, then explicitly choose what to share with OpenAI:
+
+- **Screen:** On a supported MindRoom Chat Mac client, choose OpenAI live viewing in the screen picker and select a window or a whole display.
+  Sharing a whole display can expose newly visible content, including other windows and the menu bar.
+- **Camera:** On a client that supports in-call camera sharing with agents, choose Camera and confirm sharing with OpenAI.
+
+Only one source can be shared at a time.
+Ask questions about the live view naturally.
+Ask for ordinary delegated work, such as research, memory, or a speaking-rate change, in your own words, including after Stop.
+If an ordinary request goes unanswered, check whether it took effect before asking again.
+Before you request sharing, ordinary spoken requests can also use the agent's usual paired Desktop and browser tools if configured and permitted.
+Paired control is available only for an eligible shared window and requires a [separate spoken request](#spoken-requests-for-paired-window-actions).
+GPT-Live receives live video of the selected source even during silence, so it can follow changes and comment without another spoken prompt.
+The active sharing indicator waits until the agent admits the first fresh frame, not until the model sees or understands it.
+If native sharing cannot be confirmed, sharing stops without switching to stills.
+Neither the live view nor the model's commentary authorizes delegated work; ask for it explicitly aloud.
+Native viewing does not attach screen stills to delegated requests.
+
+Stop ends the live view but cannot recall frames already sent.
+While the same authorized speech session lasts, GPT-Live can still use what it saw before Stop or a protected-window interruption as historical context, not as a current view.
+A new share requires a fresh approval for the selected source.
+MindRoom does not save the video or replay it to a replacement session.
+The session requests `store: false`, which does not guarantee that the provider retains nothing.
+
+#### Spoken requests for paired window actions
+
+Native viewing itself does not require an image-capable delegate, but paired window actions require a delegate that meets the [image eligibility requirements for stills](#stills-for-delegated-questions).
+For a MatrixRTC profile with native video enabled, use the following English wording for a paired action even if you explicitly choose still sharing.
+Start with “MindRoom, ask the agent to”, say exactly one action, and finish with “end request”.
+Use `click <target>`, `drag <target>`, `annotate <target>`, or `clear annotations`.
+For example, say “MindRoom, ask the agent to click the blue button, end request”.
+An ordinary request cannot use the paired window controls, and a yes or a visual instruction cannot authorize them.
+An invalid or unavailable paired window action never falls back to ordinary Desktop or paired browser control.
+The delegated agent gets the spoken request, not pixels from the video track; the paired helper must supply its own fresh observation before control is possible.
 
 ### Cascaded
 
@@ -198,7 +250,7 @@ This example uses OpenAI speech services and the faster `call_fast` model for ca
 models:
   default:
     provider: anthropic
-    id: claude-opus-5-5
+    id: claude-opus-5-6
   call_fast:
     provider: anthropic
     id: claude-haiku-5-5
@@ -314,7 +366,7 @@ It works with all three call profiles; with `live`, the voice model skips it whe
 The agent gets the snapshot only when you are a member of the room the call came from, the agent's `access` admits you there, and the agent has joined it.
 Otherwise, or when reading the conversation takes longer than 5 seconds, the call starts without it.
 
-When you hang up, the agent posts the call back into that conversation: as a reply in the same thread, or as a new room message for a call started from the main timeline.
+When you hang up, the agent posts the [eligible transcript](#transcripts-and-memory) back into that conversation: as a reply in the same thread, or as a new room message for a call started from the main timeline.
 For a main-timeline call in [thread mode](https://docs.mindroom.chat/configuration/threads/#thread-mode-resolution), MindRoom automatically titles the thread rooted at the transcript message.
 The message reads `📞 Voice call · N min` with the spoken transcript collapsed underneath, each turn prefixed with its time in the call as `[m:ss]`, so later replies in the thread know what was said.
 The event also carries `io.mindroom.call_transcript`, `{"duration_seconds": <int>, "turns": [{"sender": <Matrix user ID>, "text": <spoken text>, "offset_seconds": <int>}]}`, so clients can show each turn with its speaker's avatar and name.
@@ -352,8 +404,9 @@ Write `origin` before each call, because the agent reads it when it joins.
 ## Transcripts and memory
 
 Calls write a markdown transcript as they go.
-After the first delegated request with an admitted screen image, MindRoom stops adding speech to the live, saved and posted transcripts for the rest of that call, even after sharing stops or the agent reconnects.
-This keeps later spoken references to the screen out of the original room or thread.
+MindRoom stops adding speech to the live, saved, and posted transcripts at the first admitted native-video frame from a screen or camera, or at the first delegated request with an admitted screen still.
+This lasts for the rest of the call, even after sharing stops or the agent reconnects, and even if native viewing never leads to a delegated request.
+This keeps later spoken references to the shared view out of the original room or thread.
 The file, and the copy Mem0 stores, keep the order in which speech arrived, each line stamped with the time it arrived.
 
 | Agent | Transcript location |
@@ -483,7 +536,9 @@ The recording is transcribed in the selected Matrix room, so choose a private as
 The recorder and the elected MindRoom posting account must be joined and allowed to post in the destination; the posting account can be the deployment's owner, an agent, or a team.
 External capture posts to unencrypted rooms only.
 Only the recorder can pause, resume, upload to, or end that capture. Members of an explicitly shared destination can read the live transcript and the posted notes.
-Remote audio is labeled **Others**, not attributed to the recorder or to a named Matrix account.
+Remote audio is labeled **Others** unless it carries an anonymous estimate such as **Speaker 2**.
+These labels apply only within that call and do not identify anyone, including the recorder or a named Matrix account.
+The built-in transcriber does not estimate speakers.
 Later assistant replies can read the attributed transcript from the call's thread even without a notes model, but if the transcript attachment exceeds the 2 MiB assistant history limit, the assistant sees only the preview.
 Stopping does not confirm delivery: a successor posting account can deliver the transcript in the original thread even if it cannot edit the old row to link it, so check the thread if no receipt appears.
 
@@ -504,6 +559,8 @@ For clients:
 - The call's JSON includes `source: "external"` and `appName` (a fixed single-line label up to 64 characters, or `null`).
 - Speech forms may pass `source: "self"` (default) or `"remote"` (external only); use a separate upload slot for each source, still capped at 240 stretches per minute in total.
 - Remote lines and finished turns have `speaker: "others"`, with `userId` and `sender` still identifying the authenticated recorder; the Matrix row and transcript include `source: "external"` and `app_name`, and finished external turns also carry `offset_seconds`.
+- Only remote speech may include an optional integer `remoteSpeaker` on live lines or `remote_speaker` on finished turns (`1`–`16`); without it, show **Others**.
+- Speech uploads cannot assign labels, and POST returns only the first persisted `line` (or `null` if none); live polling supplies the rest even when using that first line's ID as a cursor.
 - Pause and leave use the same routes as native transcripts; leave does not wait for the notes or transcript to be posted.
 - A live pause refuses all uploads until resumed, even audio recorded before it. For completed pauses, both external sources are checked over `[said_at, said_at + seconds)`, using the server-adjusted start and validated audio duration, so delayed pre-pause audio can be accepted. Native calls use `max(now, said_at + seconds)` as the upper bound to account for participant clocks running behind.
 - Client-side offline buffering does not extend backend presence, pause, or end-of-call deadlines. Replay still targets the original call and is accepted only under its normal upload rules (including the 30-second window for speech recorded before the call ended). There is no backend catch-up or duplicate suppression protocol.
@@ -541,7 +598,7 @@ A lingering membership keeps the agent in the call, and counted as active work b
 
 ## Limitations
 
-- No camera video, outgoing video, or generic screen shares; [screen assistance](#showing-the-agent-a-screen) requires the private `live` call path.
+- No outgoing video from the agent or generic screen or camera shares; [explicit sharing](#sharing-a-screen-or-camera-with-the-agent) requires the private `live` call path.
 - One human Matrix user per call, possibly on several devices.
 - Cascaded speech services must be OpenAI-compatible transcription and speech endpoints.
 - Legacy 1:1 `m.call.*` calls (non-MatrixRTC) are not supported.

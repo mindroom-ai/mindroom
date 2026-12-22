@@ -89,6 +89,7 @@ class ApprovalCardReservation:
     grant_operation: ApprovalOperation | None = None
     # The journal principal of the account that sends and edits the card.
     sender_principal_id: str | None = None
+    arguments_digest: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -142,11 +143,6 @@ class ApprovalCardView:
     explicit_confirmation: bool = False
     # The principal of the account that sends and edits the card; None for a card the router sent before upgrade.
     sender_principal_id: str | None = None
-
-    @property
-    def authorization_responder(self) -> str | None:
-        """Return the responder whose room access governs actions on the card."""
-        return self.responder_entity_name if self.owner_kind == "reply" else self.invoking_agent
 
     @property
     def terminal(self) -> bool:
@@ -448,8 +444,14 @@ def reserve_detached_card(
         toolkit_name=toolkit_name,
         approver_user_id=card.approver_user_id,
         expires_at_ns=expires_at_ns,
+        arguments_digest=card.arguments_digest,
     ):
-        return True
+        return approval_calls.detached_arguments_match(
+            transaction,
+            principal_id,
+            call=call,
+            arguments_digest=card.arguments_digest,
+        )
     _reserve_card(
         transaction,
         principal_id,

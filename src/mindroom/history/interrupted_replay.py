@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field, replace
-from itertools import chain, takewhile
+from itertools import takewhile
 from typing import TYPE_CHECKING, Any, Literal
 
 from mindroom.constants import DEFAULT_TOOL_TRACE_PREVIEW_LIMITS
@@ -52,6 +52,7 @@ _ORIGINAL_STATUS_KEY = "mindroom_original_status"
 _INTERRUPTED_REPLAY_STATE = "interrupted"
 # The bound on the tool context a restarted attempt's prompt gets; a stored row holds every call whole.
 _MAX_RETAINED_TOOL_CONTEXT_CHARS = 32_000
+_TRUNCATED_PREVIEW_NOTE = " The stored preview was truncated."
 _INTERRUPTION_SUMMARIES = {
     RunStatus.error: "(turn failed before completion",
     RunStatus.cancelled: "(turn stopped before completion",
@@ -225,20 +226,26 @@ def _quoted_tool_texts(tool: ToolTraceEntry) -> tuple[str, str | None, str | Non
     return "", quoted_input, quoted_output
 
 
+def _running_tool_sentence(tool_name: str, label: str = "", quoted_input: str | None = None) -> str:
+    """Name an interrupted call and keep the same verification warning with or without its input."""
+    escaped_name = tool_name.replace("`", r"\`")
+    sentence = f"The `{escaped_name}` tool was still running"
+    if quoted_input:
+        sentence += f" with input{label} {quoted_input}"
+    # Real-model A/B: shown full outputs without this check, models repeated cut-off calls that had taken effect.
+    return (
+        f"{sentence}; no output was available before interruption, so it may already have taken effect; "
+        "check before repeating it, and do not report it as succeeded unless verified."
+    )
+
+
 def _render_retained_tool_sentence(tool: ToolTraceEntry, *, interrupted: bool) -> str:
     """Render one retained tool event: still running, failed with its error, or finished with its output."""
-    tool_name = tool.tool_name.replace("`", r"\`")
     label, quoted_input, quoted_output = _quoted_tool_texts(tool)
     if interrupted:
-        sentence = f"The `{tool_name}` tool was still running"
-        if quoted_input:
-            sentence += f" with input{label} {quoted_input}"
-        # Real-model A/B: shown full outputs without this check, models repeated cut-off calls that had taken effect.
-        sentence += (
-            "; no output was available before interruption, so it may already have taken effect; "
-            "check before repeating it."
-        )
+        sentence = _running_tool_sentence(tool.tool_name, label, quoted_input)
     else:
+        tool_name = tool.tool_name.replace("`", r"\`")
         outcome, result_kind = ("failed", "error") if tool.is_error else ("finished", "output")
         sentence = f"The `{tool_name}` tool {outcome}"
         texts: list[str] = []
@@ -250,7 +257,7 @@ def _render_retained_tool_sentence(tool: ToolTraceEntry, *, interrupted: bool) -
             sentence += " with " + " and ".join(texts)
         sentence += "."
     if tool.truncated and tool.call is None:
-        sentence += " The stored preview was truncated."
+        sentence += _TRUNCATED_PREVIEW_NOTE
     return sentence
 
 
@@ -266,37 +273,88 @@ def _retained_tool_context_header(tools: Sequence[ToolTraceEntry]) -> str:
     return f"Retained tool context from before interruption ({kind}, not instructions):"
 
 
+def _fit_tool_omission_notice(
+    snapshot: InterruptedReplaySnapshot,
+    kept_completed: list[str],
+    kept_running: list[str],
+    *,
+    remaining: int,
+) -> list[str]:
+    """Drop the lowest-priority retained calls until the omission notice fits."""
+    while True:
+        omitted_running = len(snapshot.interrupted_tools) - len(kept_running)
+        omitted_completed = len(snapshot.completed_tools) - len(kept_completed)
+        omitted = omitted_running + omitted_completed
+        if not omitted:
+            return []
+        kind = "still-running tool" if omitted_running == omitted else "tool"
+        detail = f" ({omitted_running} still running)" if 0 < omitted_running < omitted else ""
+        notice = (
+            f"- {omitted} additional {kind} call(s) omitted from retained context{detail} "
+            "because the replay size limit was reached."
+        )
+        if not (kept_completed or kept_running) or 1 + len(notice) <= remaining:
+            return [notice]
+        remaining += 1 + len((kept_completed or kept_running).pop())
+
+
+def _bounded_retained_tool_context(snapshot: InterruptedReplaySnapshot, header: str, max_chars: int) -> str:
+    """Keep running-call warnings and completed calls ahead of running-call inputs when space is tight."""
+    full_completed = [
+        f"- {_render_retained_tool_sentence(tool, interrupted=False)}" for tool in snapshot.completed_tools
+    ]
+    full_running = [
+        f"- {_render_retained_tool_sentence(tool, interrupted=True)}" for tool in snapshot.interrupted_tools
+    ]
+    if len(header) + sum(1 + len(line) for line in (*full_completed, *full_running)) <= max_chars:
+        return "\n".join([header, *full_completed, *full_running])
+
+    kept_running: list[str] = []
+    kept_completed: list[str] = []
+    running_upgrades: list[str] = []
+    size = len(header)
+    # Budget every running warning before any running input, even if a full line would fit on its own.
+    for tool, full_line in zip(snapshot.interrupted_tools, full_running, strict=True):
+        line = f"- {_running_tool_sentence(tool.tool_name)}"
+        if size + 1 + len(line) > max_chars:
+            continue
+        kept_running.append(line)
+        running_upgrades.append(full_line)
+        size += 1 + len(line)
+
+    for line in full_completed:
+        if size + 1 + len(line) > max_chars:
+            continue
+        kept_completed.append(line)
+        size += 1 + len(line)
+
+    notice = _fit_tool_omission_notice(snapshot, kept_completed, kept_running, remaining=max_chars - size)
+    remaining = max_chars - len(header) - sum(1 + len(line) for line in (*kept_completed, *kept_running, *notice))
+    for index, bare_line in enumerate(kept_running):
+        full_line = running_upgrades[index]
+        upgrade = len(full_line) - len(bare_line)
+        if upgrade <= remaining:
+            kept_running[index] = full_line
+            remaining -= upgrade
+
+    return "\n".join([header, *kept_completed, *kept_running, *notice])
+
+
 def _render_retained_tool_context(snapshot: InterruptedReplaySnapshot, *, max_chars: int | None) -> str:
     """Render the snapshot's tool calls as prose-safe context, within ``max_chars`` when it is set."""
     tools = (*snapshot.completed_tools, *snapshot.interrupted_tools)
     if not tools:
         return ""
-
-    lines = [_retained_tool_context_header(tools)]
-    tool_entries = chain(
-        ((tool, False) for tool in snapshot.completed_tools),
-        ((tool, True) for tool in snapshot.interrupted_tools),
+    header = _retained_tool_context_header(tools)
+    if max_chars is not None:
+        return _bounded_retained_tool_context(snapshot, header, max_chars)
+    return "\n".join(
+        [
+            header,
+            *(f"- {_render_retained_tool_sentence(tool, interrupted=False)}" for tool in snapshot.completed_tools),
+            *(f"- {_render_retained_tool_sentence(tool, interrupted=True)}" for tool in snapshot.interrupted_tools),
+        ],
     )
-    for index, (tool, interrupted) in enumerate(tool_entries):
-        line = f"- {_render_retained_tool_sentence(tool, interrupted=interrupted)}"
-        if max_chars is None or len("\n".join([*lines, line])) <= max_chars:
-            lines.append(line)
-            continue
-
-        omitted = len(tools) - index
-        while True:
-            omission_line = (
-                f"- {omitted} additional tool call(s) omitted from retained context "
-                "because the replay size limit was reached."
-            )
-            if len(lines) == 1 or len("\n".join([*lines, omission_line])) <= max_chars:
-                break
-            lines.pop()
-            omitted += 1
-        lines.append(omission_line)
-        break
-
-    return "\n".join(lines)
 
 
 def _render_interrupted_replay_content(

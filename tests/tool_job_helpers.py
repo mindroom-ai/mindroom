@@ -251,6 +251,7 @@ class JobApprovalCards:
 async def tool_job_runtime(
     storage_root: Path,
     *,
+    journal: EventJournalStore | None = None,
     grant: Callable[[BackgroundJob], JobGrant] = _grant_all,
     authorize_execution: Callable[[ToolExecutionIdentity, JobTool, Mapping[str, Any]], None] = _allow_execution,
     cancel: Callable[[BackgroundJob], Awaitable[BackgroundOutcome | None]] = _no_cleanup,
@@ -266,7 +267,7 @@ async def tool_job_runtime(
     `continue_stopped_jobs`; without, every job a restart stops ends.
     """
     runtime = ProcessRuntime(
-        tool_job_journal(storage_root),
+        journal if journal is not None else tool_job_journal(storage_root),
         grant=grant,
         authorize_execution=authorize_execution,
         cancel=cancel,

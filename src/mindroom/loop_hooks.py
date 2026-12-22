@@ -28,6 +28,7 @@ from mindroom.agent_loop.model_loop import LoopHooks, SendRequest, StreamSteerHo
 from mindroom.agent_loop.output_limit import OutputLimitPolicy
 from mindroom.agent_loop.tools import PlannedCall, decline_planned_call, failed_answer
 from mindroom.ai_policy import refresh_active_ai_policy_scope, restricted_ai_policy_scope
+from mindroom.approval.placement import freeze_worker_approval_options
 from mindroom.approval.receipt import approval_receipt_hook
 from mindroom.budgets.run_budget import current_run_cost_budget
 from mindroom.config.models import ModelTable
@@ -59,12 +60,12 @@ from mindroom.tool_jobs.consumption import acknowledge_saved_run
 from mindroom.tool_jobs.execution import agent_tool_middleware, job_definitions_hook
 from mindroom.tool_jobs.notices import clear_turn_start_job_notes, job_notice_hook
 from mindroom.tool_system.runtime_context import live_runtime_config
-from mindroom.tool_system.tool_hooks import resolve_tool_batch_hooks
+from mindroom.tool_system.tool_hooks import resolve_tool_batch_hooks, tool_hook_name
 from mindroom.usage.storage import carry_request_usage
 from mindroom.workflow_runs.peer_delivery import peer_mail_hooks
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Mapping, Sequence
     from pathlib import Path
 
     from mindroom.agent_loop.build import AgentBuild
@@ -80,7 +81,7 @@ if TYPE_CHECKING:
         TurnLoopControl,
         TurnProgressHook,
     )
-    from mindroom.agent_loop.spec import AgentSpec
+    from mindroom.agent_loop.spec import AgentSpec, RunContext
     from mindroom.agent_loop.tools import RefusedCall, ToolBatch
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
@@ -100,6 +101,7 @@ if TYPE_CHECKING:
     from mindroom.teams.members import BuiltTeam
     from mindroom.tool_jobs.execution import JobActor
     from mindroom.tool_system.invocation import ToolMiddleware
+    from mindroom.tool_system.tool_function import ToolFunction
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 
@@ -175,6 +177,7 @@ def agent_loop_hooks(
         show_tool_limit=build.surface.mode != "minimal",
         tool_middleware=agent_tool_middleware(build),
         tool_hook_registry=build.tool_hook_registry,
+        functions=build.spec.functions,
         participation=participation,
         job_definitions=jobs,
         # A delegated child cannot collect jobs; its caller hears when they end. A team member hears of its
@@ -242,6 +245,7 @@ def leader_loop_hooks(built: BuiltTeam, turn: HookTurn) -> LoopHooks:
         deferred_tools=DeferredTools(),
         tool_middleware=built.leader_middleware,
         tool_hook_registry=built.tool_hook_registry,
+        functions=built.spec.leader.functions,
         # Hook filters name the configured team, not the channel-specific routing identity.
         batch_hook_agent_name=built.configured_team_name,
         participation=None,
@@ -303,6 +307,7 @@ def _loop_hooks(  # noqa: C901 - composes independent optional hooks
     queued_notices: bool,
     steering: bool,
     tool_hook_registry: HookRegistry | None = None,
+    functions: Mapping[str, ToolFunction] | None = None,
     batch_hook_agent_name: str | None = None,
     before_compaction: tuple[BeforeRequestHook, ...] = (),
     continue_after_text: tuple[ContinueAfterTextHook, ...] = (),
@@ -398,6 +403,31 @@ def _loop_hooks(  # noqa: C901 - composes independent optional hooks
         """Do not retry a cut-off wrap-up while a newer message waits."""
         return None if ai_runtime.told_to_pause(messages) else output_limit.retry_empty_output(messages)
 
+    def settle_loop_end(
+        messages: list[Message],
+        record: AnyRunRecord,
+        run: RunContext,
+        *,
+        paused: bool,
+        interrupted: bool,
+        results_unsent: bool,
+    ) -> None:
+        if paused:
+            freeze_worker_approval_options(
+                record.requirements,
+                turn.runtime_paths,
+                batch_hook_agent_name or scope.scope_id,
+                functions or {},
+            )
+        settle_compaction_at_loop_end(
+            messages,
+            record,
+            run,
+            paused=paused,
+            interrupted=interrupted,
+            results_unsent=results_unsent,
+        )
+
     return LoopHooks(
         on_run_start=carry_live_compaction_request,
         before_request=tuple(before_request),
@@ -431,7 +461,7 @@ def _loop_hooks(  # noqa: C901 - composes independent optional hooks
         ),
         on_usage_updated=turn.on_usage_updated,
         on_login_fallback=turn.on_login_fallback,
-        on_loop_end=settle_compaction_at_loop_end,
+        on_loop_end=settle_loop_end,
     )
 
 
@@ -454,7 +484,7 @@ def _tool_batch_planner(
         calls = tuple(
             ToolBatchCall(
                 tool_call_id=call.execution.tool_call_id,
-                tool_name=call.execution.tool_name,
+                tool_name=tool_hook_name(call.function),
                 index=call.index,
                 arguments=call.execution.tool_args or {},
                 paused=call.execution.is_paused,

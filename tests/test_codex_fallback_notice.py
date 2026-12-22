@@ -230,7 +230,7 @@ async def test_visible_human_reply_posts_notice_once_until_reset(
                 )
                 assert origin.intent is TurnIntent.ROUTER_HANDOFF
                 assert origin.may_answer_interactive_prompt
-                assert not request.quiet
+                assert not request.allows_no_report
                 request = replace(request, response_envelope=replace(envelope, origin=origin))
             if index == 6:
                 reset_disconnected_notice(paths.storage_root, "@user:localhost", "codex")

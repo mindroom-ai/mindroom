@@ -20,8 +20,10 @@ if TYPE_CHECKING:
     from .replies import PostCommitEffect
 
 __all__ = [
+    "FOLLOW_UP_ID_PREFIX",
     "RUNTIME_SOURCE_KINDS",
     "TURN_BACKED_KINDS",
+    "WORKFLOW_CONTROL_FOLLOW_UP_ID_PREFIX",
     "AdmissionFacts",
     "AdmissionResult",
     "ConversationCursor",
@@ -106,7 +108,6 @@ class EventKind(StrEnum):
     # A runtime source, not a Matrix event: background jobs ended that no reply collected.
     JOB_FOLLOW_UP = "job_follow_up"
     TURN_RERUN = "turn_rerun"
-    INTERACTIVE_ANSWER = "interactive_answer"
     # A target owes a manual history fold, not a reply.
     COMPACTION = "compaction"
     # A person asks from their client to cancel background jobs.
@@ -127,14 +128,11 @@ class EventKind(StrEnum):
 # in a thread and be mistaken for an unanswered turn.
 TURN_BACKED_KINDS = frozenset({EventKind.MESSAGE, EventKind.MEDIA, EventKind.SCHEDULE_TRIGGER, EventKind.ROUTE})
 # Runtime sources admitted by MindRoom itself rather than Matrix sync; nothing for Matrix ingress to parse.
-RUNTIME_SOURCE_KINDS = frozenset(
-    {
-        EventKind.JOB_FOLLOW_UP,
-        EventKind.COMPACTION,
-        EventKind.TURN_RERUN,
-        EventKind.INTERACTIVE_ANSWER,
-    },
-)
+RUNTIME_SOURCE_KINDS = frozenset({EventKind.JOB_FOLLOW_UP, EventKind.COMPACTION, EventKind.TURN_RERUN})
+
+FOLLOW_UP_ID_PREFIX = "job-follow-up:"
+# Unlike an ordinary job wake, this source belongs to the exact membership that admitted the decision.
+WORKFLOW_CONTROL_FOLLOW_UP_ID_PREFIX = f"{FOLLOW_UP_ID_PREFIX}workflow-control:"
 
 
 class SemanticConsumer(StrEnum):
@@ -151,7 +149,6 @@ class SemanticConsumer(StrEnum):
     TOOL_APPROVAL_REACTION = "tool_approval_reaction"
     STOP_REACTION = "stop_reaction"
     INTERACTIVE_REACTION = "interactive_reaction"
-    INTERACTIVE_TEXT_LOST = "interactive_text_lost"
     REACTION_HOOKS = "reaction_hooks"
 
 

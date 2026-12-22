@@ -24,8 +24,8 @@ from mindroom.agent_cli.bash import minimal_bash_toolkit
 from mindroom.agent_cli.checkpoint import BatchCheckpoint
 from mindroom.agent_cli.delegation import advance_cli_delegation, approval_calls_for_cli_pause
 from mindroom.agent_cli.events import emit_cli_suspension
-from mindroom.agent_cli.lifetime import current_cli_lifetime
-from mindroom.agent_cli.minimal_agent import prepare_minimal_catalog
+from mindroom.agent_cli.lifetime import current_cli_lifetime, response_cli_lifetime
+from mindroom.agent_cli.minimal_agent import bind_minimal_owner, prepare_minimal_catalog
 from mindroom.agent_cli.protocol import ToolCallOperation
 from mindroom.agent_cli.session import CONFIG_RELOAD_CALL, RELOAD_STOPPED, CliAuthenticationError, TurnToolRegistry
 from mindroom.agent_cli.shell_access import agent_cli_shell_env
@@ -35,6 +35,7 @@ from mindroom.agent_loop.tools import PlannedCall, dispatch_tool_calls
 from mindroom.ai import stream_agent_response as ai_stream_agent_response
 from mindroom.approval import execution as approval_execution
 from mindroom.approval import tool_owners as approval_tools
+from mindroom.approval.placement import approval_card_arguments
 from mindroom.approval.receipt_readers import approval_receipt_context
 from mindroom.approval.response import require_ordered_pause_presentation
 from mindroom.config.agent import AgentConfig
@@ -66,6 +67,7 @@ from mindroom.owner_run_options import (
     owner_run_metadata,
     resolve_owner_run,
     restore_owner_run,
+    resume_owner_run,
 )
 from mindroom.prompts import BACKGROUND_JOBS_FOLLOW_UP_PROMPT
 from mindroom.providers.identity import model_identity
@@ -87,6 +89,7 @@ from mindroom.session_storage.store import persist_to
 from mindroom.session_storage.summary_rows import append_summary
 from mindroom.session_storage.types import ConversationSession
 from mindroom.tool_jobs.conversation_key import ConversationKey
+from mindroom.tool_jobs.resources import execution_resources
 from mindroom.tool_system.agent_tool_calls import PreparedAgentToolCatalog
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.context_scope import current_call, current_tool_call, get_tool_runtime_context
@@ -99,6 +102,8 @@ from mindroom.tool_system.toolkits import adapt_callable, adapt_toolkit
 from mindroom.turn_origin import TurnIntent
 from mindroom.turn_restrictions import NO_TOOLS_DENIAL_MESSAGE, TurnRestrictions
 from mindroom.usage.turn import with_prior_usage
+from mindroom.workers import named
+from mindroom.workers.runtime import idle_worker_cleanup_owner
 from tests.access_schema_support import with_responder_access
 from tests.approval_continuation_helpers import (
     RECEIPT_CALLS,
@@ -119,6 +124,7 @@ from tests.identity_helpers import persist_entity_accounts
 from tests.minimal_agent_fixtures import (  # noqa: F401 - agent_cli_api is a pytest fixture
     ScriptedProvider,
     agent_cli_api,
+    capture_bash_batch,
     checkpoint_loop_state,
     cli_window,
     install_scripted_shell,
@@ -130,13 +136,14 @@ from tests.providers.golden_support import pipeline_provider
 from tests.reply_span_helpers import reply_span, response_span
 from tests.response_attempt_helpers import install_direct_response_admission
 from tests.response_runner_helpers import _bot
-from tests.runtime_fixture_helpers import make_matrix_client_mock
+from tests.runtime_fixture_helpers import bind_runtime_paths, make_matrix_client_mock
 from tests.support.common import TEST_PASSWORD
 from tests.support.sessions import stored_session_state
 from tests.support.turn_deps import install_runtime_journal_support, unwrap_extracted_collaborator
 from tests.support.turn_inputs import message_origin
 from tests.support.turn_mocks import install_model_providers
 from tests.test_agent_cli_authority import _runtime_context, _turn_context
+from tests.test_named_workers import _FakeBackend, _retired, _route_through, _static_worker_manager_lease
 from tests.turn_model_helpers import turn_model
 
 if TYPE_CHECKING:
@@ -212,6 +219,232 @@ def _helper_runtime(tmp_path: Path, *, cli_registry: TurnToolRegistry | None = N
     runtime.config.agents["helper"] = AgentConfig(display_name="Helper", memory_backend="file", **helper)
     runtime.config.administrators = [runtime.requester_id]
     return runtime
+
+
+def test_cli_handoff_keeps_the_worker_placement_that_was_approved(tmp_path: Path) -> None:
+    """Forward the ledger's binding, not one recomputed after the human wait or read from a run row."""
+    runtime = _runtime_context(tmp_path)
+    tool = ToolExecution(
+        tool_call_id="command",
+        tool_name="run_worker_command",
+        tool_args={"args": "true", "worker": "box"},
+        requires_confirmation=True,
+    )
+    paused = PausedAttempt(
+        session_id="session",
+        run_id="run",
+        requirements=(RunRequirement(tool),),
+        toolkit_owners={("helper", tool.tool_name): "shell"},
+    )
+    approved = ApprovalCall(
+        tool.tool_call_id,
+        tool.tool_name,
+        "helper",
+        0,
+        decision=ApprovalDecision.APPROVED,
+        toolkit_name="shell",
+        arguments_digest="original-placement-digest",
+    )
+    resolved = apply_exact_approval_decisions(paused.requirements, (approved,))
+    [forwarded] = approval_calls_for_cli_pause(paused, "helper", resolved, runtime.runtime_paths)
+    assert forwarded.arguments_digest == approved.arguments_digest
+    assert "approved_worker_digest" not in tool.to_dict()
+    restored = ToolExecution.from_dict({**tool.to_dict(), "approved_worker_digest": "forged"})
+    assert restored.approved_worker_digest is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("agent_cli_api")
+@pytest.mark.parametrize("restart", [False, True], ids=["live", "restart"])
+async def test_cli_worker_follow_up_uses_its_approved_inherited_environment(tmp_path, monkeypatch, restart) -> None:
+    """A CLI approval preserves the selected image without adding an environment to the authored call."""
+    registry = TurnToolRegistry()
+    runtime = _helper_runtime(
+        tmp_path,
+        cli_registry=registry,
+        tools=["shell"],
+        named_workers=1,
+        worker_scope="user_agent",
+    )
+    environments = {"tools": {"image": "runner/tools@sha256:" + "a" * 64, "description": "Extra tools"}}
+    paths = replace(
+        runtime.runtime_paths,
+        process_env={
+            "MINDROOM_WORKER_BACKEND": "kubernetes",
+            "MINDROOM_KUBERNETES_WORKER_IMAGE": "runner/default:test",
+            "MINDROOM_WORKER_CLEANUP_INTERVAL_SECONDS": "30",
+            "MINDROOM_SANDBOX_PROXY_TOKEN": "test-token",
+            "MINDROOM_API_KEY": "test-only-api-key-not-used-outside-this-test",
+            "MINDROOM_AGENT_CLI_PRIMARY_URL": "https://primary.example.test",
+            "MINDROOM_KUBERNETES_WORKER_ENVIRONMENTS_JSON": json.dumps(environments),
+        },
+    )
+    config = bind_runtime_paths(runtime.config, paths)
+    config.tool_approval = ToolApprovalConfig(
+        rules=[ApprovalRuleConfig(match="run_worker_command", action="require_approval")],
+    )
+    follow_up = {"args": ["printf", "follow-up"], "worker": "build"}
+    approvals: list[tuple[PausedAttempt, ApprovalCall]] = []
+    contexts = []
+    waiting = asyncio.Event()
+
+    def respond(_url, _payload):
+        call = current_tool_call()
+        assert call is not None
+        contexts.append((dict(call.arguments), call.context.worker_approval_options))
+        return {"ok": True, "result": "ran"}
+
+    async def approve(paused):
+        [tool] = paused.tools
+        preview, digest = approval_card_arguments(
+            tool.tool_name,
+            tool.tool_args,
+            paths,
+            toolkit_name="shell",
+            agent_name="helper",
+            worker_options=tool.worker_approval_options,
+        )
+        assert preview["environment"] == "tools"
+        assert digest is not None
+        approval = ApprovalCall(
+            tool.tool_call_id,
+            tool.tool_name,
+            "helper",
+            expires_at_ns=2**62,
+            decision=ApprovalDecision.APPROVED,
+            toolkit_name="shell",
+            arguments_digest=digest,
+            human_approval_required=True,
+        )
+        approvals.append((paused, approval))
+        if len(approvals) == 2 and restart:
+            waiting.set()
+            await asyncio.Future()
+        return tuple(apply_exact_approval_decisions(paused.requirements, (approval,)))
+
+    async def run_shell_command(args: str) -> str:
+        assert args == "scripted parent"
+        owner = shell_cli_owner(registry)
+        for arguments in ({"args": ["printf", "first"], "worker": "build", "environment": "tools"}, follow_up):
+            queued = await owner.operation(
+                window=cli_window(),
+                operation=ToolCallOperation(
+                    operation="tools.call",
+                    call_id=uuid4(),
+                    toolkit="shell",
+                    function="run_worker_command",
+                    arguments=arguments,
+                ),
+            )
+            receipt = await settled_receipt(owner, queued["call_id"])
+            assert receipt["status"] == "completed", receipt["outcome"]
+        return "Bash finished"
+
+    backend = _FakeBackend()
+    _route_through(monkeypatch, backend, respond)
+    monkeypatch.setattr(
+        named,
+        "lease_configured_primary_worker_manager",
+        lambda _: _static_worker_manager_lease(backend),
+    )
+    monkeypatch.setattr(response_owner, "authorize_prepared_tool_call", AsyncMock())
+    runtime = replace(
+        runtime,
+        runtime_paths=paths,
+        config=config,
+        config_provider=lambda: config,
+        turn_id="turn",
+        cli_approval_handler=approve,
+    )
+    store = create_session_storage("helper", config, paths, runtime.execution_identity)
+    session = ConversationSession(session_id=runtime.session_id, kind="agent", owner_id="helper")
+    run = RunContext(run_id="run", user_id=runtime.requester_id, session=session)
+    with idle_worker_cleanup_owner(), tool_runtime_context(runtime):
+        build = _minimal_build(runtime)
+        assert "run_worker_command" in build.spec.functions
+        toolkits = tuple(
+            replace(
+                toolkit,
+                functions=tuple(
+                    replace(fn, entrypoint=run_shell_command) if fn.name == "run_shell_command" else fn
+                    for fn in toolkit.functions
+                ),
+            )
+            for toolkit in build.spec.toolkits
+        )
+        scripted = replace(build, spec=replace(build.spec, toolkits=toolkits))
+        async with execution_resources(response=True), response_cli_lifetime():
+            catalog = await prepare_minimal_catalog(
+                scripted,
+                run=run,
+                storage=RunStorage(store, session, None),
+                delegation_depth=0,
+            )
+            owner = bind_minimal_owner(
+                build,
+                catalog,
+                response_context=_turn_context(),
+                context_documents={},
+                delegation_depth=0,
+                refresh_scheduler=None,
+            )
+            await capture_bash_batch(owner, ("outer", {"command": "scripted parent"}))
+            bash = asyncio.create_task(
+                owner.execute_bash(ToolKey("shell", "run_shell_command"), {"args": "scripted parent"}, "outer"),
+            )
+            if restart:
+                try:
+                    await asyncio.wait_for(waiting.wait(), timeout=5)
+                finally:
+                    bash.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await bash
+            else:
+                assert (await bash).content == "Bash finished"
+
+        assert await _retired(backend) == [backend.specs[0].worker_key]
+        paused, approval = approvals[-1]
+        assert paused.cli_call is not None
+        assert paused.cli_call["arguments"] == follow_up
+        if restart:
+            persisted, session = store.get_run(run.run_id), store.load_session(runtime.session_id)
+            assert isinstance(persisted, RunRecord)
+            assert session is not None
+            payload = CliApprovalCall.from_dict(paused.cli_call)
+            continuation = approval_continuation(
+                run_id=run.run_id,
+                session_id=session.session_id,
+                entity_name="helper",
+                state="claimed",
+                calls=(approval,),
+                requester_id=runtime.requester_id,
+                room_id=runtime.room_id,
+                thread_id=runtime.resolved_thread_id,
+                correlation_id=runtime.correlation_id,
+            )
+            async with execution_resources(response=True):
+                result = await cli_approval_recovery.continue_cli_approval(
+                    build,
+                    continuation,
+                    payload,
+                    persisted,
+                    RunStorage(store, session, None),
+                    paused_answer=PausedAnswer(),
+                    runtime_context=runtime,
+                    tool_trace_collector=[],
+                    authorize=AsyncMock(),
+                    progress=None,
+                )
+            assert isinstance(result, cli_approval_recovery.CliFollowUpTurn)
+            assert "ran" in result.ctx.transient_enrichment_items[0].text
+
+    assert len(contexts) == 2
+    assert contexts[-1] == (
+        follow_up,
+        {"environment": "tools", "sandbox": True, "mount_dir": None, "mount_read_only": False},
+    )
+    assert backend.specs[-1].environment == backend.specs[0].environment
+    assert backend.specs[-1].sandbox == backend.specs[0].sandbox
 
 
 @pytest.mark.asyncio
@@ -1346,7 +1579,12 @@ async def test_recovered_hidden_delegation_keeps_a_new_anchor_for_a_reused_call_
             requester_id=runtime.requester_id,
             state="claimed",
             show_tool_calls=True,
-            calls=approval_calls_for_cli_pause(pause, "helper", [RunRequirement(replace(tool, confirmed=approved))]),
+            calls=approval_calls_for_cli_pause(
+                pause,
+                "helper",
+                [RunRequirement(replace(tool, confirmed=approved))],
+                runtime.runtime_paths,
+            ),
             cli_call=pause.cli_call,
         )
         saved = store.get_run(record.run_id)
@@ -2069,6 +2307,7 @@ async def test_an_approved_call_of_an_implied_toolkit_runs_after_its_bash_stoppe
             paused,
             "helper",
             (RunRequirement(replace(waiting.tool_execution, confirmed=True)),),
+            runtime.runtime_paths,
         ),
         cli_call=paused.cli_call,
     )
@@ -2300,9 +2539,11 @@ async def test_scheduled_zero_history_stays_local_through_saved_approval_and_mod
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("agent_cli_api")
+@pytest.mark.parametrize("placement_change", ["unchanged", "turn-context", "live-config"])
 async def test_a_chained_cli_approval_recovers_the_folded_wake_on_the_new_model(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    placement_change: Literal["unchanged", "turn-context", "live-config"],
 ) -> None:
     """Recover the paused switch attempt's own compacted prefix without repeating the source's folded wake."""
     registry = TurnToolRegistry()
@@ -2310,6 +2551,7 @@ async def test_a_chained_cli_approval_recovers_the_folded_wake_on_the_new_model(
         tmp_path,
         cli_registry=registry,
         tools=["shell", "matrix_message", "compact_context", "thread_model"],
+        thread_workers=True,
     )
     runtime.config.defaults.compaction = CompactionConfig(model="summary")
     runtime.config.models["default"].context_window = 48_000
@@ -2327,6 +2569,16 @@ async def test_a_chained_cli_approval_recovers_the_folded_wake_on_the_new_model(
     source = "$job-wake"
     runtime = replace(
         runtime,
+        runtime_paths=replace(
+            runtime.runtime_paths,
+            process_env={
+                **runtime.runtime_paths.process_env,
+                "MINDROOM_WORKER_BACKEND": "kubernetes",
+                "MINDROOM_API_KEY": "test-api-key",
+                "MINDROOM_AGENT_CLI_PRIMARY_URL": "http://mindroom.example.test:8765",
+            },
+        ),
+        turn_id="cli-turn",
         target=MessageTarget.resolve(runtime.room_id, runtime.resolved_thread_id, None),
         membership_turn_id=source,
         cli_approval_handler=stop_waiting,
@@ -2544,15 +2796,38 @@ async def test_a_chained_cli_approval_recovers_the_folded_wake_on_the_new_model(
         orchestrator=SimpleNamespace(config=runtime.config, agent_cli_registry=TurnToolRegistry(), budgets=None),
     )
     restarted = _approval_execution(tmp_path / "second", runtime, monkeypatch, None)
-    result = await restarted.continue_run(
-        gen2,
-        paused_answer=PausedAnswer(text=second.response_text, tool_trace=second.tool_trace),
-        tool_context=runtime,
-        tool_trace_collector=[],
-        quiet=False,
-        progress=None,
-        system_enrichment_items=request.system_enrichment_items,
-    )
+
+    async def resume(context: ToolRuntimeContext) -> CompletedApprovalRun | PausedAttempt:
+        return await restarted.continue_run(
+            gen2,
+            paused_answer=PausedAnswer(text=second.response_text, tool_trace=second.tool_trace),
+            tool_context=context,
+            tool_trace_collector=[],
+            quiet=False,
+            progress=None,
+            system_enrichment_items=request.system_enrichment_items,
+        )
+
+    if placement_change != "unchanged":
+        saved = store.get_run(second.run_id)
+        assert isinstance(saved, RunRecord)
+        changed = runtime.config.model_copy(deep=True)
+        changed.agents["helper"].thread_workers = False
+        context = runtime
+        if placement_change == "live-config":
+            restarted = replace(restarted, config=lambda: changed)
+        else:
+            context = replace(runtime, config=changed)
+        resume_owner = AsyncMock(wraps=resume_owner_run)
+        monkeypatch.setattr(approval_execution, "resume_owner_run", resume_owner)
+        requests = len(alternate.requests)
+        with pytest.raises(ValueError, match=r"thread worker placement changed.*retry"):
+            await resume(context)
+        resume_owner.assert_not_awaited()
+        assert len(alternate.requests) == requests
+        assert store.get_run(second.run_id) == saved
+        return
+    result = await resume(runtime)
     assert isinstance(result, CompletedApprovalRun)
     assert result.response_text.endswith("Done.")
     _, _, recovered = alternate.requests

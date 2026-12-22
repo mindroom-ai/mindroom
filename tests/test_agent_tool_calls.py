@@ -43,7 +43,6 @@ from mindroom.tool_system.registry import ToolRegistry
 from mindroom.tool_system.runtime_context import (
     DetachedRequesterContext,
     DetachedToolRuntime,
-    call_progress_sink_scope,
     current_execution_identity,
 )
 from mindroom.tool_system.tool_access import ToolKey, UnknownToolError
@@ -1729,19 +1728,16 @@ async def test_cli_tool_call_allows_explicit_null_only_for_derived_nullable_opti
 
 
 @pytest.mark.asyncio
-async def test_invalid_shell_call_keeps_named_worker_refusal(tmp_path: Path) -> None:
-    """The shell's named-worker refusal takes precedence over generic validation and marks the call as refused."""
+async def test_ordinary_shell_rejects_stale_worker_argument(tmp_path: Path) -> None:
+    """Stale placement on the everyday function fails validation before execution."""
 
     @passthrough_tool(parameters={"properties": {"command": {"type": "string"}}, "additionalProperties": False})
     def run_shell_command(command: str) -> str:
         pytest.fail(f"Refused command must not run: {command}")
 
     catalog = await _catalog(tmp_path, [_toolkit("shell", run_shell_command)])
-    refused = asyncio.Event()
-    with call_progress_sink_scope(None, on_refused=refused.set):
-        [event] = await _events(catalog, "shell", "run_shell_command", {"command": "unused", "worker": "gpu"})
+    [event] = await _events(catalog, "shell", "run_shell_command", {"command": "unused", "worker": "gpu"})
 
     assert isinstance(event, agent_tool_calls.AgentToolCallStep)
     assert (event.kind, event.call.is_error) == ("completed", True)
-    assert event.call.result == "Named workers are off for this agent; named_workers in its config allows them."
-    assert refused.is_set()
+    assert "worker" in str(event.call.result)

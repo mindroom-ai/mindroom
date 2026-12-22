@@ -4254,6 +4254,29 @@ def test_batch_facts_take_latest_evidence_priority_modality_and_deepest_hook_cha
     assert turn.handled_turn.discovery_event_ids == ("$routed:localhost",)
 
 
+@pytest.mark.parametrize("first_author", ["@user:localhost", "@bridge:localhost"])
+def test_batch_human_authorship_requires_the_same_physical_author(first_author: str) -> None:
+    """Two aliases can share a reply, but must not share a scratch authorship proof."""
+    user = "@user:localhost"
+    room = nio.MatrixRoom("!room:localhost", "@mindroom:localhost")
+    pending = [
+        make_pending_event(
+            _text_event(f"$text{index}:localhost", "text", 1_774_019_700_000 + index),
+            room,
+            source_kind=MESSAGE_SOURCE_KIND,
+            facts=replace(make_ingress_facts(author, requester_user_id=user), physical_sender_is_human=True),
+        )
+        for index, author in enumerate((first_author, user))
+    ]
+    turn = build_prepared_turn(
+        requester_coalescing_key(room.room_id, None, user),
+        pending,
+        queues_other_run=nothing_else_queued,
+    )
+    assert turn.facts.physical_sender_is_human
+    assert turn.facts.origin._human_authored == (first_author == user)
+
+
 def test_batch_facts_keep_the_first_relayed_original_sender() -> None:
     """The first trusted relayed sender in a batch stays its original sender, with its own human bit."""
     room = nio.MatrixRoom("!room:localhost", "@mindroom:localhost")

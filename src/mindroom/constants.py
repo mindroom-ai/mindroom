@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import os
@@ -61,6 +62,7 @@ __all__ = [
     "FORK_CONTENT_KEY",
     "HOOK_MESSAGE_RECEIVED_DEPTH_KEY",
     "HOOK_SOURCE_KEY",
+    "INTERACTIVE_ANSWER_TARGET_KEY",
     "KNOWLEDGE_FILE_INDEX_CONCURRENCY_ENV",
     "KNOWLEDGE_REFRESH_SUBPROCESS_TIMEOUT_ENV",
     "MAX_ALLOWED_CONCURRENT_KNOWLEDGE_FILE_INDEXES",
@@ -147,6 +149,7 @@ __all__ = [
     "serialize_runtime_paths",
     "shell_execution_runtime_env_values",
     "shell_extra_env_values",
+    "startup_manifest_json",
     "startup_manifest_sha256",
     "subagent_sessions_dir",
     "subprocess_path_with_prepends",
@@ -526,7 +529,18 @@ def _overlaps_worker_mount_backing(
     worker_mounts: tuple[Path, ...],
     mounts: list[LinuxMount],
 ) -> bool:
-    session_backings = mount_tree_backings(path.resolve(), mounts)
+    return _mount_tables_overlap(path.resolve(), storage_root, worker_mounts, tuple(mounts))
+
+
+@functools.lru_cache(maxsize=512)
+def _mount_tables_overlap(
+    resolved_path: Path,
+    storage_root: Path,
+    worker_mounts: tuple[Path, ...],
+    mounts: tuple[LinuxMount, ...],
+) -> bool:
+    # Pure in its arguments, and recomputed for every streamed delegation event without this cache.
+    session_backings = mount_tree_backings(resolved_path, mounts)
     return mount_backing(storage_root, mounts) in session_backings or mount_backings_overlap(
         session_backings,
         (backing for mount in worker_mounts for backing in mount_tree_backings(mount, mounts)),
@@ -836,32 +850,7 @@ def serialize_public_runtime_paths(runtime_paths: RuntimePaths) -> dict[str, obj
     }
 
 
-def _serialize_startup_manifest(
-    runtime_paths: RuntimePaths,
-    *,
-    tool_validation_snapshot: Mapping[str, object] | None = None,
-    public_runtime: bool = False,
-    eager_setup_plugins: Sequence[str] | None = None,
-    sandbox_mount: Mapping[str, object] | None = None,
-) -> dict[str, object]:
-    """Return one JSON-compatible startup manifest for sandbox runners.
-
-    ``eager_setup_plugins`` asks the runner to prepare itself when its container starts, and lists the enabled plugin
-    paths it may then import once for all its calls; None leaves the runner preparing itself on its first request.
-    ``sandbox_mount`` pins a sandboxed worker's mounted workspace path and inode; omitted when None so non-sandboxed
-    manifests and hashes remain byte-identical.
-    """
-    return {
-        "runtime_paths": serialize_public_runtime_paths(runtime_paths)
-        if public_runtime
-        else serialize_runtime_paths(runtime_paths),
-        "tool_validation_snapshot": dict(tool_validation_snapshot or {}),
-        **({} if eager_setup_plugins is None else {STARTUP_MANIFEST_EAGER_SETUP_PLUGINS: list(eager_setup_plugins)}),
-        **({} if sandbox_mount is None else {STARTUP_MANIFEST_SANDBOX_MOUNT: dict(sandbox_mount)}),
-    }
-
-
-def _startup_manifest_json(
+def startup_manifest_json(
     runtime_paths: RuntimePaths,
     *,
     tool_validation_snapshot: Mapping[str, object] | None = None,
@@ -869,15 +858,24 @@ def _startup_manifest_json(
     eager_setup_plugins: Sequence[str] | None = None,
     sandbox_mount: Mapping[str, object] | None = None,
 ) -> str:
-    """Return one deterministic JSON string for sandbox-runner startup state."""
+    """Return one deterministic JSON startup manifest for sandbox runners.
+
+    ``eager_setup_plugins`` asks the runner to prepare itself when its container starts, and lists the enabled plugin
+    paths it may then import once for all its calls; None leaves the runner preparing itself on its first request.
+    ``sandbox_mount`` pins a sandboxed worker's mounted workspace path and inode; omitted when None so non-sandboxed
+    manifests and hashes remain byte-identical.
+    """
     return json.dumps(
-        _serialize_startup_manifest(
-            runtime_paths,
-            tool_validation_snapshot=tool_validation_snapshot,
-            public_runtime=public_runtime,
-            eager_setup_plugins=eager_setup_plugins,
-            sandbox_mount=sandbox_mount,
-        ),
+        {
+            "runtime_paths": serialize_public_runtime_paths(runtime_paths)
+            if public_runtime
+            else serialize_runtime_paths(runtime_paths),
+            "tool_validation_snapshot": dict(tool_validation_snapshot or {}),
+            **(
+                {} if eager_setup_plugins is None else {STARTUP_MANIFEST_EAGER_SETUP_PLUGINS: list(eager_setup_plugins)}
+            ),
+            **({} if sandbox_mount is None else {STARTUP_MANIFEST_SANDBOX_MOUNT: dict(sandbox_mount)}),
+        },
         separators=(",", ":"),
         sort_keys=True,
     )
@@ -892,7 +890,7 @@ def startup_manifest_sha256(
     sandbox_mount: Mapping[str, object] | None = None,
 ) -> str:
     """Return one stable content hash for sandbox-runner startup state."""
-    payload = _startup_manifest_json(
+    payload = startup_manifest_json(
         runtime_paths,
         tool_validation_snapshot=tool_validation_snapshot,
         public_runtime=public_runtime,
@@ -921,7 +919,7 @@ def write_startup_manifest(
     manifest_path.parent.mkdir(parents=True, exist_ok=True)
     _write_manifest_without_following_symlinks(
         manifest_path,
-        _startup_manifest_json(
+        startup_manifest_json(
             runtime_paths,
             tool_validation_snapshot=tool_validation_snapshot,
             public_runtime=public_runtime,
@@ -1466,6 +1464,8 @@ def find_config_path(*, process_env: Mapping[str, str]) -> Path:
 VOICE_PREFIX = "🎤 "
 VOICE_STT_POLICY_BLOCKED_MESSAGE = "voice.stt is blocked by AI policy (speech)."
 ORIGINAL_SENDER_KEY = "com.mindroom.original_sender"
+# On a typed option number: the question it answers, in place of the oldest open one, as a reaction on it would.
+INTERACTIVE_ANSWER_TARGET_KEY = "com.mindroom.interactive_answer_target"
 # Says an agent wrote this event, whoever's account sent it: from an account MindRoom does not manage, a message,
 # reaction, approval or job cancel never acts as its sender, and a message stays conversation history. Only the key's
 # presence counts, never its value.

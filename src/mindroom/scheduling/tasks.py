@@ -24,6 +24,7 @@ from pydantic import BaseModel, Field, field_validator
 from pydantic.json_schema import SkipJsonSchema  # noqa: TC002 - pydantic resolves field annotations at runtime
 
 from mindroom.approval import manager as approval_manager
+from mindroom.approval.placement import approval_card_arguments
 from mindroom.approval.tool_approval import (
     ToolApprovalScriptError,
     evaluate_tool_approval,
@@ -1293,16 +1294,25 @@ async def _checked_scheduled_call(
     if approver_id is None:
         msg = "Only a human requester can pre-approve a scheduled tool call."
         raise SchedulingError(msg)
+    # A scheduled call runs in a new reply, just as its card and receipt are bound to a fresh placement.
+    projected, _ = approval_card_arguments(
+        tool_name,
+        arguments,
+        runtime_paths,
+        toolkit_name=call.function.registered_toolkit,
+        fresh_worker=True,
+    )
     try:
         requires_approval, _timeout_seconds = await evaluate_tool_approval(
             config,
             runtime_paths,
             tool_name,
-            arguments,
+            projected,
             agent_name,
             toolkit_approval_alias(config, config_plugins(config, runtime_paths).tools, call.toolkit_name, tool_name),
             requester_id=scheduled_by,
             toolkit_name=call.toolkit_name,
+            arguments_projected=True,
         )
     except ToolApprovalScriptError as exc:
         msg = f"Could not evaluate the approval policy for `{tool_name}`: {exc}"

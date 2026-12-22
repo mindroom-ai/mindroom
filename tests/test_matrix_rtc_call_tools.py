@@ -356,6 +356,20 @@ def _chat_build(config: Config, runtime_paths: RuntimePaths, context: ToolRuntim
     )
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+def test_voice_thread_uses_the_same_worker_for_built_and_composed_tools(tmp_path: Path, enabled: bool) -> None:
+    """A voice dispatch has a real Matrix thread even though it does not own a chat reply turn ID."""
+    runtime_paths = replace(test_runtime_paths(tmp_path), process_env={"MINDROOM_WORKER_BACKEND": "kubernetes"})
+    config = _ollama_config(runtime_paths, thread_workers=enabled)
+    target = replace(_room_target(), source_thread_id="$thread", resolved_thread_id="$thread")
+    context = _runtime_context(config=config, runtime_paths=runtime_paths, target=target)
+    assert context.turn_id is None
+    build = _chat_build(config, runtime_paths, context)
+    route = context.resolve_worker_target().thread_worker_key
+    assert route == build.spec.thread_worker_key
+    assert (route is not None) == enabled
+
+
 def _cached_call_build(config: Config, runtime_paths: RuntimePaths, context: ToolRuntimeContext) -> AgentBuild:
     """Return the build a cascaded or Live call's cache makes for its turns."""
     cache = _CallAgentCache(
@@ -2017,7 +2031,7 @@ async def test_realtime_call_tools_use_the_callers_budget_and_count_helper_usage
     config = Config(
         agents={AGENT: AgentConfig(display_name="Helper", model="large")},
         models={
-            "large": ModelConfig(provider="anthropic", id="claude-opus-5-5", pricing=ModelPricing(input=5, output=25)),
+            "large": ModelConfig(provider="anthropic", id="claude-opus-5-6", pricing=ModelPricing(input=5, output=25)),
             "cheap": ModelConfig(provider="anthropic", id="claude-haiku-5-5"),
         },
         budgets=BudgetsConfig(fallback_model="cheap", monthly_limit_usd=0),

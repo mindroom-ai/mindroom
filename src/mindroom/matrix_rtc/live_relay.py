@@ -52,13 +52,13 @@ class LiveRelay:
         identity: str,
         share_id: str,
         receive: Callable[[str | None], None],
-        encrypted: Callable[[], bool],
+        media_ready: Callable[[], bool],
     ) -> None:
         from livekit import rtc  # noqa: PLC0415
 
         self.binding = binding
         self.turn = binding
-        self._encrypted = encrypted
+        self._media_ready = media_ready
         self._room = room
         self._identity = identity
         self._participant = room.remote_participants.get(identity)
@@ -78,7 +78,7 @@ class LiveRelay:
     def _ready(self) -> bool:
         peers = self._room.remote_participants
         return (
-            self._encrypted()
+            self._media_ready()
             and self._room.connection_state == self._connected
             and len(peers) == 1
             and self._participant is not None

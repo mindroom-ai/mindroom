@@ -39,7 +39,6 @@ async def authorization_state_client(
     versions: _Route,
     state: _Route,
     *,
-    joined: _Route | None = None,
     event: _Route | None = None,
     send: _Route | None = None,
     user_id: str = "@bot:localhost",
@@ -49,8 +48,6 @@ async def authorization_state_client(
     app = web.Application()
     app.router.add_get("/_matrix/client/versions", versions)
     app.router.add_get("/_matrix/client/v3/rooms/{room_id}/state", state)
-    if joined is not None:
-        app.router.add_get("/_matrix/client/v3/rooms/{room_id}/joined_members", joined)
     if event is not None:
         app.router.add_get("/_matrix/client/v3/rooms/{room_id}/event/{event_id}", event)
     if send is not None:

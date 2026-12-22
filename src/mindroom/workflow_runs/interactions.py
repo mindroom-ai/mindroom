@@ -8,14 +8,24 @@ from dataclasses import replace
 from functools import partial
 from typing import TYPE_CHECKING, Literal, cast
 
+from aiohttp import ClientError
+from nio import ProtocolError
+
 from mindroom.background_tasks import run_blocking_until_complete
+from mindroom.logging_config import get_logger
 from mindroom.script_runs.broker import ScriptRuntimeUnavailableError
 from mindroom.script_runs.models import utc_timestamp
 from mindroom.tool_system.runtime_context import ToolRuntimeContext
-from mindroom.workflow_runs.answers import MAX_OPTION_BYTES, MAX_OPTIONS, RETRY_SECONDS, show_question
+from mindroom.workflow_runs.answers import (
+    MAX_OPTION_BYTES,
+    MAX_OPTIONS,
+    RETRY_SECONDS,
+    find_question_cards,
+    show_question,
+)
 from mindroom.workflow_runs.graph import node_label
 from mindroom.workflow_runs.models import TERMINAL_RUN_STATES, WorkflowNode, WorkflowNodeState, WorkflowRun
-from mindroom.workflow_runs.peers import NodeRef, read_call, valid_wait_seconds
+from mindroom.workflow_runs.peers import NodeRef, finish_inbox, read_call, valid_wait_seconds
 from mindroom.workflow_runs.peers import send as send_peer_message
 from mindroom.workflow_runs.replay import node_digest, result_digest
 from mindroom.workflow_runs.store import SupersededAttemptError, WorkflowRunNotFoundError, WorkflowRunStoreError
@@ -39,6 +49,8 @@ __all__ = [
     "wait_for_messages",
     "wait_inbox",
 ]
+
+logger = get_logger(__name__)
 
 _NOT_ASKED = "The question could not be posted in the run's thread yet. Try again in a moment."
 _NOT_ANSWERED = "The run ended before the question was answered."
@@ -80,8 +92,14 @@ async def close_card(
         await show_question(client, run, node, status, answer_text, retries)
 
 
-async def retry_question_cards(engine: WorkflowEngine, root: str) -> None:
-    """Post any unposted waiting question cards across *root* and its live descendants."""
+async def retry_question_cards(
+    engine: WorkflowEngine,
+    root: str,
+    *,
+    recover: bool,
+    recoveries: asyncio.TaskGroup,
+) -> bool:
+    """Retry owned cards and report whether a read-only history lookup was scheduled."""
 
     def live_tree(run_id: str) -> list[str]:
         with suppress(WorkflowRunNotFoundError):
@@ -89,15 +107,81 @@ async def retry_question_cards(engine: WorkflowEngine, root: str) -> None:
                 return [run_id, *(cid for c in engine.store.child_runs(run_id) for cid in live_tree(c.run_id))]
         return []
 
+    queried = False
     for run_id in await asyncio.to_thread(live_tree, root):
-        async with engine.condition(run_id):
-            with suppress(WorkflowRunNotFoundError):
+        with suppress(WorkflowRunNotFoundError):
+            async with engine.condition(run_id):
                 run = await run_blocking_until_complete(engine.store.get_run, run_id)
-                if run.state in TERMINAL_RUN_STATES:
+                if run.state in TERMINAL_RUN_STATES or engine.is_stopping(run_id):
                     continue
-                for node in await asyncio.to_thread(engine.store.unposted_questions, run_id):
-                    with suppress(ScriptRuntimeUnavailableError, SupersededAttemptError):
-                        await asked(engine, run, node, run.epoch)
+                nodes = await asyncio.to_thread(engine.store.unposted_questions, run_id)
+                orphaned = []
+                for node in nodes:
+                    # Reload can revoke the script while a previous question's Matrix send is in flight.
+                    if "?" in node.key.rpartition("@")[2] or (
+                        node.attempt == run.attempt and await asyncio.to_thread(engine.attempt_is_live, run)
+                    ):
+                        with suppress(ScriptRuntimeUnavailableError, SupersededAttemptError):
+                            await asked(engine, run, node, run.epoch)
+                    else:
+                        orphaned.append(node)
+            if recover and orphaned and (client := poster(engine, run)) is not None and client.user_id:
+                queried = True
+                recoveries.create_task(_recover_question_cards(engine, run, orphaned, client))
+    return queried
+
+
+async def _recover_question_cards(
+    engine: WorkflowEngine,
+    run: WorkflowRun,
+    nodes: list[WorkflowNode],
+    client: nio.AsyncClient,
+) -> None:
+    """Read before taking the run lock; reconcile only proven cards from its current bot."""
+    sender = client.user_id
+    try:
+        try:
+            async with asyncio.timeout(2):
+                found = await find_question_cards(client, run, nodes)
+        except (ClientError, ProtocolError, RuntimeError, TimeoutError):
+            return
+        await _reconcile_question_cards(engine, run.run_id, found, client, sender)
+    except WorkflowRunNotFoundError:
+        return
+    except Exception:
+        logger.exception("workflow_question_recovery_failed", run_id=run.run_id)
+
+
+async def _reconcile_question_cards(
+    engine: WorkflowEngine,
+    run_id: str,
+    found: dict[tuple[str, int], str],
+    client: nio.AsyncClient,
+    sender: str,
+) -> None:
+    """Adopt a still-open question, or edit its original without adopting it if the run stopped in the meantime."""
+    for (key, generation), event_id in found.items():
+        async with engine.condition(run_id):
+            current = await run_blocking_until_complete(engine.store.get_run, run_id)
+            node = await run_blocking_until_complete(engine.store.get_node, run_id, key)
+            if (
+                node is None
+                or node.generation != generation
+                or "event_id" in node.links
+                or poster(engine, current) is not client
+                or client.user_id != sender
+            ):
+                continue
+            stopping = engine.is_stopping(run_id)
+            waits = (node.state, node.waiting_on) == (WorkflowNodeState.WAITING, "user")
+            links = {**node.links, "event_id": event_id}
+            if waits and not node.stale and not stopping and current.state not in TERMINAL_RUN_STATES:
+                await engine.stamp(node, current.epoch, ignore=True, links=links)
+                continue
+            if node.state is not WorkflowNodeState.CANCELLED and not (waits and stopping):
+                continue
+        # Stop can finish independently of this best-effort edit, and the recovered link never becomes answerable.
+        await show_question(client, current, replace(node, links=links), "cancelled")
 
 
 def validate_question_options(options: object) -> None:
@@ -304,22 +388,25 @@ async def wait_for_messages(
         return result
 
 
-async def wait_inbox(engine: WorkflowEngine, run: WorkflowRun, node: WorkflowNode, epoch: int, wait: float) -> None:
-    """Wait for a script's `inbox()` message call and settle its node when mail arrives or the deadline expires.
-
-    `script_op` already validated *wait*; raising here would leave the node waiting in a background task.
-    """
-    reader = NodeRef("script", 1, "script")
-    read_fn = partial(
-        read_call,
-        engine.store,
-        run.run_id,
-        op_id=f"{node.key}:{node.generation}",
-        reader=reader,
-        names=("script",),
-    )
-    cond, deadline = engine.condition(run.run_id), engine.clock() + wait
+async def wait_inbox(engine: WorkflowEngine, node: WorkflowNode, epoch: int, wait: float) -> None:
+    """Consume mail and settle the waiting generation together, or leave both unchanged."""
+    run_id = node.run_id
+    cond, deadline = engine.condition(run_id), engine.clock() + wait
     async with cond:
-        outcome = await _await_peer_mail(engine, cond, run.run_id, read_fn, wait, deadline)
-    await engine.settle_node(node, epoch, state=WorkflowNodeState.COMPLETED, result=outcome, ignore=True)
-    await engine.notify(run.run_id)
+        while not engine.is_stopping(run_id, epoch=epoch) and not await engine.run_ended(run_id):
+            remaining = deadline - engine.clock()
+            note = f"No message arrived within {wait:g} s." if remaining <= 0 else None
+            with suppress(SupersededAttemptError):
+                if await run_blocking_until_complete(partial(finish_inbox, engine.store, node, epoch, empty_note=note)):
+                    engine.wake_node(run_id, f"n{node.seq}")
+                    cond.notify_all()
+                    return
+                current = await run_blocking_until_complete(engine.store.get_node, run_id, node.key)
+                if (
+                    current is not None
+                    and current.generation == node.generation
+                    and current.state is WorkflowNodeState.WAITING
+                ):
+                    await engine.wait_for_change(cond, remaining)
+                    continue
+            return

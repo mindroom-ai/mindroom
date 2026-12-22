@@ -106,7 +106,7 @@ if TYPE_CHECKING:
     from mindroom.llm.usage import ProviderCall
     from mindroom.providers.anthropic.settings import ClaudeRouteKind
 
-# Sonnet 5.5, the model these tests default to, asks the Anthropic and Vertex routes to drop stale replayed thinking.
+# Sonnet 5.6, the model these tests default to, asks the Anthropic and Vertex routes to drop stale replayed thinking.
 _THINKING_BINDING_BETA = "thinking-binding-controls-2026-08-01"
 _DROP_STALE = {"prefix_mismatch_behavior": "drop_block"}
 
@@ -120,12 +120,12 @@ def _user(text: str = "Hello") -> list[Message]:
 def test_unknown_extra_kwargs_are_rejected_with_the_accepted_keys() -> None:
     """Dropped Agno features and another route's keys fail at construction and name what is accepted."""
     with pytest.raises(ValueError, match=r"skills.*Accepted keys: .*cache_system_prompt") as skills:
-        parse_claude_settings("anthropic", "claude-sonnet-5-5", {"skills": [{"type": "anthropic", "skill_id": "pptx"}]})
+        parse_claude_settings("anthropic", "claude-sonnet-5-6", {"skills": [{"type": "anthropic", "skill_id": "pptx"}]})
     assert "mcp_servers" not in str(skills.value)
     with pytest.raises(ValueError, match="project_id"):
-        parse_claude_settings("anthropic", "claude-sonnet-5-5", {"project_id": "p"})
+        parse_claude_settings("anthropic", "claude-sonnet-5-6", {"project_id": "p"})
     assert (
-        parse_claude_settings("vertexai_claude", "claude-sonnet-5-5", {"project_id": "p", "region": "global"}).region
+        parse_claude_settings("vertexai_claude", "claude-sonnet-5-6", {"project_id": "p", "region": "global"}).region
         == "global"
     )
     settings = parse_claude_settings(
@@ -140,14 +140,14 @@ def test_unknown_extra_kwargs_are_rejected_with_the_accepted_keys() -> None:
     )
     assert settings.max_tokens == 8192
     assert settings.timeout is None
-    assert parse_claude_settings("anthropic", "claude-sonnet-5-5", {"timeout": 120.0}).timeout == 120.0
+    assert parse_claude_settings("anthropic", "claude-sonnet-5-6", {"timeout": 120.0}).timeout == 120.0
 
 
 def test_cache_control_is_read_from_the_effective_top_level_body() -> None:
     """Raw cache control can be replaced or cleared by ``extra_body``."""
     short = {"type": "ephemeral"}
     long = {**short, "ttl": "1h"}
-    settings = parse_claude_settings("anthropic", "claude-sonnet-5-5", {"request_params": {"cache_control": long}})
+    settings = parse_claude_settings("anthropic", "claude-sonnet-5-6", {"request_params": {"cache_control": long}})
     assert settings.effective_cache_control() == long
     for value in (short, None):
         params = {"cache_control": long, "extra_body": {"cache_control": value}}
@@ -159,7 +159,7 @@ def test_empty_default_headers_replace_client_params_defaults(monkeypatch: pytes
     monkeypatch.delenv("ANTHROPIC_CUSTOM_HEADERS", raising=False)
     settings = parse_claude_settings(
         "anthropic",
-        "claude-sonnet-5-5",
+        "claude-sonnet-5-6",
         {"default_headers": {}, "client_params": {"default_headers": {"Anthropic-Beta": "mcp-client-2025-04-04"}}},
     )
     assert settings.authored_default_headers("anthropic") == {}
@@ -270,7 +270,7 @@ async def test_stream_reports_start_usage_deltas_tool_calls_and_the_finished_mes
         ],
     }
     assert message.meta == MessageMeta(
-        model=ModelProvenance("claude-sonnet-5-5", "Anthropic"),
+        model=ModelProvenance("claude-sonnet-5-6", "Anthropic"),
         native_compaction=None,
     )
     assert wire.body()["thinking"] == {"type": "adaptive", "block_binding": _DROP_STALE}
@@ -626,7 +626,7 @@ async def test_a_direct_route_without_any_credential_fails_as_a_missing_key(tmp_
     wire = Wire(sse_reply([{"type": "text", "text": "unreachable"}]))
 
     with isolated_provider_environment():
-        provider = provider_for({"provider": "anthropic", "id": "claude-sonnet-5-5"}, tmp_path, wire.client)
+        provider = provider_for({"provider": "anthropic", "id": "claude-sonnet-5-6"}, tmp_path, wire.client)
         with pytest.raises(AuthenticationFailed) as raised:
             await claude_turn(provider, ModelRequest(messages=_user()))
 
@@ -681,7 +681,7 @@ async def test_summary_overrides_drop_thinking_cache_markers_and_sampling(tmp_pa
 @pytest.mark.parametrize(
     ("route", "model_id"),
     [
-        ("anthropic", "claude-sonnet-5-5"),
+        ("anthropic", "claude-sonnet-5-6"),
         ("anthropic", "claude-haiku-5-5"),
         ("bedrock_claude", "anthropic.claude-haiku-5-5"),
         ("vertexai_claude", "claude-haiku-5-5"),
@@ -835,7 +835,7 @@ def test_unrecognized_claude_capabilities_warn_once_for_the_sent_id(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("route", "model_id"),
-    [("anthropic", "claude-sonnet-5-5"), ("bedrock_claude", _OPAQUE_BEDROCK_ARN)],
+    [("anthropic", "claude-sonnet-5-6"), ("bedrock_claude", _OPAQUE_BEDROCK_ARN)],
 )
 async def test_history_ending_with_an_assistant_turn_gets_a_trailing_user_turn(
     tmp_path: Path,
@@ -868,7 +868,7 @@ async def test_an_assistant_turn_with_nothing_to_replay_is_left_out(tmp_path: Pa
     provider = route_provider("anthropic", tmp_path, wire)
     cut_off = Message(
         role="assistant",
-        meta=MessageMeta(model=ModelProvenance("claude-sonnet-5-5", "Anthropic")),
+        meta=MessageMeta(model=ModelProvenance("claude-sonnet-5-6", "Anthropic")),
     )
     messages = [*_user("Summarize the report."), cut_off, Message(role="user", content="Try again.")]
     await claude_turn(provider, ModelRequest(messages=messages))
@@ -911,7 +911,7 @@ def test_opaque_bedrock_govcloud_profile_disables_prefill_and_forced_tools() -> 
         ("us.anthropic.claude-3-7-sonnet-20250219-v1:0", False),
         ("claude-sonnet-4@20250514", False),
         ("anthropic/claude-opus-4-6", True),
-        ("claude-sonnet-5-5", True),
+        ("claude-sonnet-5-6", True),
     ],
 )
 def test_structured_output_support_reads_the_model_behind_route_decorated_ids(
@@ -1014,14 +1014,14 @@ async def test_anthropic_plain_text_strips_only_the_effective_output_format(tmp_
 @pytest.mark.parametrize(
     ("route", "model_id", "extra_kwargs", "max_tokens"),
     [
-        ("anthropic", "claude-opus-5-5", {}, 128_000),
+        ("anthropic", "claude-opus-5-6", {}, 128_000),
         ("anthropic", "claude-sonnet-4-6", {}, 128_000),
         ("anthropic", "claude-haiku-4-5-20251001", {}, 64_000),
         ("anthropic", "claude-3-7-sonnet-20250219", {}, 8192),
-        ("vertexai_claude", "claude-opus-5-5", {}, 8192),
+        ("vertexai_claude", "claude-opus-5-6", {}, 8192),
         ("bedrock_claude", "anthropic.claude-opus-5-5", {}, 8192),
-        ("anthropic", "claude-opus-5-5", {"max_tokens": 2000}, 2000),
-        ("anthropic", "claude-opus-5-5", {"request_params": {"max_tokens": 3000}}, 3000),
+        ("anthropic", "claude-opus-5-6", {"max_tokens": 2000}, 2000),
+        ("anthropic", "claude-opus-5-6", {"request_params": {"max_tokens": 3000}}, 3000),
         ("bedrock_claude", "anthropic.claude-opus-5-5", {"max_tokens": 32_000}, 32_000),
     ],
     ids=[
@@ -1257,7 +1257,7 @@ async def test_injected_beta_headers_extend_the_requests_betas(
 ) -> None:
     """Bound betas select the beta method and never replace the betas the request already needs."""
     wire = Wire(sse_reply([{"type": "text", "text": '{"city": "Paris"}'}]))
-    fallbacks = [{"model": "claude-opus-5-5"}]
+    fallbacks = [{"model": "claude-opus-5-6"}]
     # The stable SDK method does not take ``fallbacks``.
     extra_kwargs = {"request_params": {"fallbacks": fallbacks, "extra_headers": {"x-trace": "authored"}}}
     if required:
@@ -1266,7 +1266,7 @@ async def test_injected_beta_headers_extend_the_requests_betas(
         "anthropic",
         tmp_path,
         wire,
-        id="claude-sonnet-5-5" if required else "claude-sonnet-4-6",
+        id="claude-sonnet-5-6" if required else "claude-sonnet-4-6",
         extra_kwargs=extra_kwargs,
     )
     with bind_request_headers(lambda: {"Anthropic-Beta": injected, "x-trace": "injected"}):
@@ -1562,10 +1562,10 @@ async def test_claude_sdk_workspace_preserves_warm_cache(tmp_path: Path) -> None
 @pytest.mark.parametrize(
     ("route", "model_id", "bound"),
     [
-        ("anthropic", "claude-sonnet-5-5", True),
-        ("anthropic", "claude-opus-5-5", True),
+        ("anthropic", "claude-sonnet-5-6", True),
+        ("anthropic", "claude-opus-5-6", True),
         ("anthropic", "claude-opus-6-0", True),
-        ("vertexai_claude", "claude-sonnet-5-5", True),
+        ("vertexai_claude", "claude-sonnet-5-6", True),
         ("bedrock_claude", "anthropic.claude-sonnet-5-5", False),
     ],
 )
@@ -1578,7 +1578,7 @@ async def test_replayed_thinking_whose_context_changed_is_dropped_where_the_rout
 ) -> None:
     """A request whose earlier context changed drops the stale thinking instead of failing, on routes that accept it.
 
-    Sonnet 5.5 checks replayed thinking against the system prompt, tools, and messages before it, which the date in
+    Sonnet 5.6 checks replayed thinking against the system prompt, tools, and messages before it, which the date in
     MindRoom's system prompt, compaction, and replay limits change; Bedrock has not shown that it accepts the beta, so
     it sends no binding.
     """
@@ -1654,11 +1654,11 @@ async def test_unrecognized_claude_replays_earlier_thinking_only_with_authored_b
 @pytest.mark.parametrize(
     ("route", "model_id", "extra_kwargs", "bound", "earlier_kept"),
     [
-        pytest.param("anthropic", "claude-sonnet-5-5", {}, True, True, id="anthropic-bound"),
-        pytest.param("vertexai_claude", "claude-sonnet-5-5", {}, True, True, id="vertex-bound"),
+        pytest.param("anthropic", "claude-sonnet-5-6", {}, True, True, id="anthropic-bound"),
+        pytest.param("vertexai_claude", "claude-sonnet-5-6", {}, True, True, id="vertex-bound"),
         pytest.param(
             "anthropic",
-            "claude-opus-5-5",
+            "claude-opus-5-6",
             {
                 "thinking": {"type": "between_tools"},
                 "request_params": {"extra_body": {"thinking": {"type": "adaptive"}}},
@@ -1794,7 +1794,7 @@ async def test_an_earlier_turn_of_only_thinking_is_left_out_whole(tmp_path: Path
             id="checked-mythos-5-2",
         ),
         pytest.param(
-            "claude-opus-5-5",
+            "claude-opus-5-6",
             {"thinking": {"type": "adaptive"}, "request_params": {"extra_body": {"thinking": {"type": "adaptive"}}}},
             RequestOverrides(),
             {"type": "adaptive", "block_binding": _DROP_STALE},
@@ -1815,7 +1815,7 @@ async def test_an_earlier_turn_of_only_thinking_is_left_out_whole(tmp_path: Path
             id="authored-default-binding",
         ),
         pytest.param(
-            "claude-sonnet-5-5",
+            "claude-sonnet-5-6",
             {"thinking": {"type": "adaptive", "block_binding": None}},
             RequestOverrides(),
             {"type": "adaptive", "block_binding": _DROP_STALE},
@@ -1829,7 +1829,7 @@ async def test_an_earlier_turn_of_only_thinking_is_left_out_whole(tmp_path: Path
             id="unchecked-null-binding",
         ),
         pytest.param(
-            "anthropic/claude-sonnet-5-5",
+            "anthropic/claude-sonnet-5-6",
             {},
             RequestOverrides(),
             {"type": "adaptive", "block_binding": _DROP_STALE},
@@ -1843,7 +1843,7 @@ async def test_an_earlier_turn_of_only_thinking_is_left_out_whole(tmp_path: Path
             id="between-tools",
         ),
         pytest.param(
-            "claude-sonnet-5-5",
+            "claude-sonnet-5-6",
             {},
             RequestOverrides(omit_thinking_setting=True),
             None,
@@ -1897,7 +1897,7 @@ async def test_a_reply_that_dropped_replayed_thinking_says_so_in_the_log(tmp_pat
         await claude_turn(route_provider("vertexai_claude", tmp_path, wire), ModelRequest(messages=_user()))
     (entry,) = [log for log in logs if log["event"] == "claude_replayed_thinking_dropped"]
     assert (entry["model_id"], entry["blocks"], entry["reasons"]) == (
-        "claude-sonnet-5-5",
+        "claude-sonnet-5-6",
         2,
         ["model_binding_mismatch", "prefix_binding_mismatch"],
     )
@@ -1912,7 +1912,7 @@ async def test_a_reply_that_dropped_replayed_thinking_says_so_in_the_log(tmp_pat
         ("vertexai_claude", "claude-mythos-5-1", True),
         ("anthropic", "claude-mythos-5-2", True),
         ("bedrock_claude", "anthropic.claude-opus-5-5", True),
-        ("vertexai_claude", "claude-sonnet-5-5@20261001", True),
+        ("vertexai_claude", "claude-sonnet-5-6@20261001", True),
         ("anthropic", "anthropic/claude-haiku-5-5", True),
         ("bedrock_claude", "anthropic.claude-mythos-5-1", False),
         ("anthropic", "claude-fable-5", False),
@@ -1928,7 +1928,7 @@ def test_the_thinking_prefix_check_reads_the_model_behind_route_decorated_ids(
     *,
     checked: bool,
 ) -> None:
-    """Fable and Mythos 5.1 and 5.2 and the 5.5 models check replayed thinking under every route's spelling.
+    """Fable and Mythos 5.1 and 5.2 and the 5.5 and 5.6 models check replayed thinking under every route's spelling.
 
     Bedrock does not check Mythos 5.1, and Fable 5 and older models are checked nowhere.
     """
@@ -1938,8 +1938,8 @@ def test_the_thinking_prefix_check_reads_the_model_behind_route_decorated_ids(
 @pytest.mark.parametrize(
     ("route", "model_id", "binding"),
     [
-        ("anthropic", "claude-sonnet-5-5", True),
-        ("vertexai_claude", "claude-sonnet-5-5", True),
+        ("anthropic", "claude-sonnet-5-6", True),
+        ("vertexai_claude", "claude-sonnet-5-6", True),
         ("bedrock_claude", "anthropic.claude-sonnet-5-5", False),
         ("anthropic", "claude-opus-4-6", False),
     ],
@@ -1963,6 +1963,8 @@ def test_thinking_binding_requires_a_supported_route_and_release(
         ("claude-mythos-5-2", False),
         ("claude-opus-5-5", False),
         ("claude-sonnet-5-5", False),
+        ("claude-opus-5-6", False),
+        ("claude-sonnet-5-6", False),
         ("claude-fable-5", True),
         ("claude-opus-5", True),
         ("claude-haiku-5-5", True),
@@ -1976,7 +1978,7 @@ def test_thinking_binding_requires_a_supported_route_and_release(
     ],
 )
 def test_forced_tool_use_is_left_out_for_models_that_reject_it(model_id: str, *, forced: bool) -> None:
-    """Fable and Mythos 5.1 and 5.2, Opus 5.5, and Sonnet 5.5 reject a forced tool call.
+    """Fable and Mythos 5.1 and 5.2, and Opus and Sonnet 5.5 and 5.6 reject a forced tool call.
 
     Fable 5, Opus 5, and Haiku 5.5 accept one.
     """
@@ -2203,7 +2205,7 @@ _COMPACTION_USAGE = {
         },
         {
             "type": "message",
-            "model": "claude-sonnet-5-5",
+            "model": "claude-sonnet-5-6",
             "input_tokens": 2_000,
             "output_tokens": 9,
             "cache_read_input_tokens": 0,
@@ -2620,7 +2622,7 @@ async def test_native_compaction_eligibility_uses_the_sent_model_id(
 @pytest.mark.asyncio
 async def test_openrouter_messages_does_not_infer_capabilities_from_a_preset_name(tmp_path: Path) -> None:
     """A preset can reroute the request, even if its name looks like a Claude release."""
-    model_id = "anthropic/claude-opus-4.5@preset/claude-opus-5-5"
+    model_id = "anthropic/claude-opus-4.5@preset/claude-opus-5-6"
     wire = Wire(sse_reply([{"type": "text", "text": "Ok."}]))
     provider = route_provider(
         "anthropic",
@@ -2932,7 +2934,7 @@ async def test_build_provider_resolves_route_credentials_from_the_runtime_env(tm
     wire = Wire(sse_reply([{"type": "text", "text": "Hi."}]))
     with isolated_provider_environment():
         direct = build_provider(
-            ModelConfig(provider="anthropic", id="claude-sonnet-5-5", api_key="config-key"),
+            ModelConfig(provider="anthropic", id="claude-sonnet-5-6", api_key="config-key"),
             runtime_paths,
         )
         await claude_turn(replace(direct, http_client=wire.client), ModelRequest(messages=_user()))
@@ -2947,7 +2949,7 @@ async def test_build_provider_resolves_route_credentials_from_the_runtime_env(tm
         assert (bedrock.settings.aws_access_key, bedrock.settings.session) == ("env-access", None)
 
         vertex = build_provider(
-            ModelConfig(provider="vertexai_claude", id="claude-sonnet-5-5", api_key="ignored"),
+            ModelConfig(provider="vertexai_claude", id="claude-sonnet-5-6", api_key="ignored"),
             runtime_paths,
         )
         assert (vertex.settings.project_id, vertex.settings.region, vertex.settings.api_key) == (
@@ -2959,7 +2961,7 @@ async def test_build_provider_resolves_route_credentials_from_the_runtime_env(tm
         assert vertex.identity.endpoint == "https://vertex-gateway.example/v1|env-project|europe-west1"
         assert (
             provider_for(
-                {"provider": "vertexai_claude", "id": "claude-sonnet-5-5"},
+                {"provider": "vertexai_claude", "id": "claude-sonnet-5-6"},
                 tmp_path,
                 wire.client,
             ).settings.region
@@ -3010,7 +3012,7 @@ async def test_the_direct_endpoint_is_client_params_then_base_url_then_anthropic
     with isolated_provider_environment():
         providers = [
             build_provider(
-                ModelConfig(provider="anthropic", id="claude-sonnet-5-5", api_key="k", extra_kwargs=extra_kwargs),
+                ModelConfig(provider="anthropic", id="claude-sonnet-5-6", api_key="k", extra_kwargs=extra_kwargs),
                 runtime_paths,
             )
             for extra_kwargs in (None, params, own, {**own, **params}, openrouter, *unset)
@@ -3069,9 +3071,9 @@ def test_a_blank_exported_anthropic_base_url_keeps_the_direct_route_on_anthropic
     hide_provider_environment(monkeypatch)
     monkeypatch.setenv("ANTHROPIC_BASE_URL", "")
     own = {"client_params": {"base_url": "https://own-gateway.example"}}
-    default = build_provider(ModelConfig(provider="anthropic", id="claude-sonnet-5-5", api_key="k"), runtime_paths)
+    default = build_provider(ModelConfig(provider="anthropic", id="claude-sonnet-5-6", api_key="k"), runtime_paths)
     configured = build_provider(
-        ModelConfig(provider="anthropic", id="claude-sonnet-5-5", api_key="k", extra_kwargs=own),
+        ModelConfig(provider="anthropic", id="claude-sonnet-5-6", api_key="k", extra_kwargs=own),
         runtime_paths,
     )
 
@@ -3099,7 +3101,7 @@ def test_a_blank_exported_vertex_endpoint_or_region_fails_the_build_and_names_th
     env = {"ANTHROPIC_VERTEX_PROJECT_ID": "p", "CLOUD_ML_REGION": "us-east5", name: ""}
     runtime_paths = resolve_runtime_paths(config_path=config_path, storage_path=tmp_path / "data", process_env=env)
     hide_provider_environment(monkeypatch)
-    model = ModelConfig(provider="vertexai_claude", id="claude-sonnet-5-5")
+    model = ModelConfig(provider="vertexai_claude", id="claude-sonnet-5-6")
 
     with pytest.raises(ValueError, match=f"{name} is exported blank, .*; {fix}"):
         build_provider(model, runtime_paths)
@@ -3125,7 +3127,7 @@ async def test_a_null_or_empty_vertex_project_or_region_falls_back_to_the_runtim
     with isolated_provider_environment():
         providers = [
             build_provider(
-                ModelConfig(provider="vertexai_claude", id="claude-sonnet-5-5", extra_kwargs=extra_kwargs),
+                ModelConfig(provider="vertexai_claude", id="claude-sonnet-5-6", extra_kwargs=extra_kwargs),
                 runtime_paths,
             )
             for values in unset
@@ -3139,7 +3141,7 @@ async def test_a_null_or_empty_vertex_project_or_region_falls_back_to_the_runtim
 
     assert [str(sent.url) for sent in wire.requests] == [
         "https://us-east5-aiplatform.googleapis.com/v1/projects/env-project/locations/us-east5/publishers/anthropic/"
-        "models/claude-sonnet-5-5:streamRawPredict",
+        "models/claude-sonnet-5-6:streamRawPredict",
     ] * len(providers)
     assert {provider.identity.endpoint for provider in providers} == {
         "https://us-east5-aiplatform.googleapis.com/v1|env-project|us-east5",
@@ -3153,7 +3155,7 @@ def test_a_blank_exported_vertex_project_still_builds(tmp_path: Path, monkeypatc
     runtime_paths = resolve_runtime_paths(config_path=config_path, storage_path=tmp_path / "data", process_env=env)
     hide_provider_environment(monkeypatch)
 
-    vertex = build_provider(ModelConfig(provider="vertexai_claude", id="claude-sonnet-5-5"), runtime_paths)
+    vertex = build_provider(ModelConfig(provider="vertexai_claude", id="claude-sonnet-5-6"), runtime_paths)
 
     assert (vertex.settings.project_id, vertex.settings.region) == (None, "us-east5")
 
@@ -3193,7 +3195,7 @@ async def test_client_params_override_route_settings_but_not_headers_or_the_http
     await claude_turn(vertex, ModelRequest(messages=_user()))
     assert str(wire.requests[-1].url) == (
         "https://vertex.example/v1/projects/params-project/locations/eu/publishers/anthropic/models/"
-        "claude-sonnet-5-5:streamRawPredict"
+        "claude-sonnet-5-6:streamRawPredict"
     )
     # The endpoint identity names the endpoint the client reaches.
     assert (direct.identity.endpoint, vertex.identity.endpoint) == (
@@ -3255,7 +3257,7 @@ async def test_vertex_discovers_ambient_google_credentials_once_per_adapter(
     wire = Wire(sse_reply([{"type": "text", "text": "Hi."}]))
     with isolated_provider_environment():
         built = build_provider(
-            ModelConfig(provider="vertexai_claude", id="claude-sonnet-5-5", extra_kwargs={"region": "us-east5"}),
+            ModelConfig(provider="vertexai_claude", id="claude-sonnet-5-6", extra_kwargs={"region": "us-east5"}),
             runtime_paths,
         )
     assert built.google_credentials.credentials is None, "discovery waits for the first request"
@@ -3337,7 +3339,7 @@ async def test_vertex_token_refresh_failures_map_to_the_shared_provider_errors(
     wire = Wire(sse_reply([{"type": "text", "text": "Hi."}]))
     with isolated_provider_environment():
         built = build_provider(
-            ModelConfig(provider="vertexai_claude", id="claude-sonnet-5-5", extra_kwargs={"region": "us-east5"}),
+            ModelConfig(provider="vertexai_claude", id="claude-sonnet-5-6", extra_kwargs={"region": "us-east5"}),
             runtime_paths,
         )
     provider = replace(built, http_client=wire.client)
@@ -3599,7 +3601,7 @@ def test_strict_thinking_prefix_capability_matches_route_and_request_binding(tmp
     assert opus_4_6.capabilities.native_compaction
     assert opus_4_6.capabilities.strict_thinking_prefix is None
 
-    direct = route_provider("anthropic", tmp_path, wire, id="claude-sonnet-5-5")
+    direct = route_provider("anthropic", tmp_path, wire, id="claude-sonnet-5-6")
     assert direct.capabilities.strict_thinking_prefix is not None
     assert direct.capabilities.strict_thinking_prefix(req) is False
     assert direct.capabilities.strict_thinking_prefix(omit_req) is True
@@ -3608,7 +3610,7 @@ def test_strict_thinking_prefix_capability_matches_route_and_request_binding(tmp
         "anthropic",
         tmp_path,
         wire,
-        id="claude-sonnet-5-5",
+        id="claude-sonnet-5-6",
         extra_kwargs={"thinking": {"type": "enabled", "budget_tokens": 2048}},
     )
     assert direct_manual.capabilities.strict_thinking_prefix is not None
@@ -3618,13 +3620,13 @@ def test_strict_thinking_prefix_capability_matches_route_and_request_binding(tmp
         "anthropic",
         tmp_path,
         wire,
-        id="claude-sonnet-5-5",
+        id="claude-sonnet-5-6",
         extra_kwargs={"thinking": {"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "error"}}},
     )
     assert direct_error_binding.capabilities.strict_thinking_prefix is not None
     assert direct_error_binding.capabilities.strict_thinking_prefix(req) is True
 
-    vertex = route_provider("vertexai_claude", tmp_path, wire, id="claude-sonnet-5-5")
+    vertex = route_provider("vertexai_claude", tmp_path, wire, id="claude-sonnet-5-6")
     assert vertex.capabilities.strict_thinking_prefix is not None
     assert vertex.capabilities.strict_thinking_prefix(req) is False
     assert vertex.capabilities.strict_thinking_prefix(omit_req) is True
@@ -3635,7 +3637,7 @@ def test_strict_thinking_prefix_capability_matches_route_and_request_binding(tmp
     ("route", "model_id", "pruned"),
     [
         pytest.param("bedrock_claude", "anthropic.claude-sonnet-5-5", False, id="bedrock-strict-preserves-prefix"),
-        pytest.param("anthropic", "claude-sonnet-5-5", True, id="anthropic-drop-block-prunes"),
+        pytest.param("anthropic", "claude-sonnet-5-6", True, id="anthropic-drop-block-prunes"),
     ],
 )
 async def test_in_turn_tool_image_pruning_respects_claude_thinking_prefix_binding(
@@ -3753,7 +3755,7 @@ async def test_in_turn_tool_image_pruning_preserves_prefix_after_failover_to_bed
     primary_wire = Wire(_tool_reply(1), overloaded)
     bedrock_wire = Wire(*(_tool_reply(i) for i in range(2, 12)), sse_reply([{"type": "text", "text": "Done."}]))
 
-    primary = route_provider("anthropic", tmp_path, primary_wire, id="claude-sonnet-5-5")
+    primary = route_provider("anthropic", tmp_path, primary_wire, id="claude-sonnet-5-6")
     bedrock = route_provider("bedrock_claude", tmp_path, bedrock_wire, id="anthropic.claude-sonnet-5-5")
     provider = WrappedProvider(
         primary,

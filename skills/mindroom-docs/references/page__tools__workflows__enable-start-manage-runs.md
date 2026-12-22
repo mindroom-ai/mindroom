@@ -74,6 +74,9 @@ workflow_read(action="get", run_id=..., nodes="active", messages=False, include_
 workflow_read(action="node", run_id=..., node_id="n4")
 workflow_write(action="start", source=None, path=None, name=None, args=None, title=None, description=None, max_concurrent=16, resource_profile=None, max_cost_usd=None)
 workflow_write(action="cancel", run_id=...)
+workflow_write(action="steer", run_id=..., message=...)
+workflow_write(action="amend", run_id=..., source=None, path=None, reason=...)
+workflow_write(action="skip", run_id=..., node_id="n10", reason=..., attempt=None)
 workflow_write(action="resume", run_id=..., source=None, path=None, rerun=None, max_cost_usd=None)
 workflow_write(action="save", run_id=..., name=..., description=None)
 ```
@@ -89,6 +92,7 @@ workflow_write(action="save", run_id=..., name=..., description=None)
   Each returned node includes its phase, attempt, generation and cache status, plus a short result preview when available.
   Pass `include_source=True` to see the run's current script.
   Pass `messages=True` to include the full, uncapped peer message history (`messages`) and shared state (`shared_state`).
+  The `amendments` field, when present, gives recent proposal receipts with their author, reason, source digests, and decision, without returning the proposed source.
   For a run that has ended it also returns `result`: the report, or why the run has none.
   See [Cost](#cost) for `usage`.
 - `action="node"` inspects a single call by its display ID and returns its state, request, result or error, and links.
@@ -115,3 +119,77 @@ Where a call cannot become a background job, such as inside a subagent or a mini
 Cancelling that call cancels its run, unless another call still waits for the same run.
 The same call delivered again finds its own run: it waits for it, or returns the report the run ended with, and runs nothing a second time.
 A run that another call resumed since belongs to that call: the earlier one neither cancels it nor returns its report, and ends with `Run <id> was resumed by another call.`
+
+## Steer Or Amend A Live Run
+
+The original requester can intervene in a root run through the owning agent's own Matrix bot in the exact room and thread, with current direct workflow tool access and the usual approval and hook policy.
+Calls through a team, including an ad hoc team, cannot use live controls, and a direct turn cannot control a run started through a team's bot or another agent's bot.
+An interactive approval card for a live control can expose the submitted arguments to the room, even though the workflow progress card does not.
+These calls return inline; omit `background_after`.
+Headless sessions, unattended or indirect calls, delegated children, and restricted turns cannot use them.
+
+- `steer` delivers `message` to the script's ordinary `inbox()` with `origin="owner"` without interrupting the script or changing earlier reads.
+  Only the script inbox receives this owner mail, including saved code called inline with `run()`, not an agent or session named `script`.
+  The delivery receipt does not mean that the script read or acted on the instruction.
+- `amend` queues a complete replacement script (`source` or workspace `path`) and a short `reason`, without editing the original file.
+  There can be one pending proposal per run, and `queued` is not acceptance.
+  An automatic follow-up tells the original owning agent in the original thread when the proposal settles, provided the agent and requester still have access there.
+  To verify an outcome if no feedback arrives, use `workflow_read(action="get", run_id=...)` and match the proposal ID in `amendments` for `applied`, `rejected`, or `overtaken`.
+  This list shows only the ten most recent proposals.
+
+For example, queue a replacement that inserts a benchmark before review while the existing tests run.
+Keep the code that leads to the test and all other completed calls the same.
+No checkpoint is needed: validation starts before the next new top-level durable call or a successful return from `main`, never partway through a call, parallel group, or nested workflow.
+An outstanding peer or human wait can delay that boundary indefinitely.
+
+The same worker runs the replacement against the saved outcomes, including failures and uncached calls, without dispatching those calls again.
+An omitted or changed call, extra work inside a finished group, or unavailable evidence rejects the proposal and leaves the original script running.
+On acceptance only the replacement can issue new workflow calls or report, under the same run, attempt, limits, and job.
+An automatic restart does not repeat settled calls while an amendment is pending or in its accepted prefix.
+On restart, the original script must also reproduce its protected SDK calls, even if an amendment is only queued.
+Unlike ordinary replay, a moving deadline such as `sleep_until(datetime.now(UTC) + timedelta(minutes=5))` can stop protected recovery instead of rearming the timer.
+That is a failure to recover the original, not a validation rejection that leaves the original running.
+Prefer `sleep(300)`, a fixed timestamp, or `sleep_until()` with a deadline derived from the recorded workflow `now()`.
+A restarted script that reaches a still-waiting `inbox()` resumes the wait for its configured interval, and a pending amendment cannot be offered until that protected call joins.
+If MindRoom restarts during validation, it rejects the interrupted proposal and asks you to resubmit.
+The replacement cannot take over if past calls cannot be verified, for example on older runs or with opaque Python inputs.
+The replacement runs on a separate thread, so avoid Python features that require the main thread, such as installing signal handlers.
+An explicit [resume](#resume-a-run) remains the way to rerun past calls deliberately.
+These guarantees cover recorded workflow SDK calls, not file writes, subprocesses, or other side effects done directly in Python.
+
+
+### Skip a running reviewer
+
+Find the running standalone `agent()` call with `workflow_read(action="get", run_id=...)`, then use `action="node"` to read its `branch.group_id` and zero-based `branch.index` in `parallel()` or `foreach()`.
+This also works when a fan-out item calls the reviewer through an inline saved `run()`.
+If the current script handles the intended skip, request it directly; otherwise **first** queue a complete `amend` that wraps the identical group or its enclosing saved `run()` with a handler like this, using the reported index:
+
+```python
+from mindroom.workflow import AgentError, PartialFailure
+
+try:
+    results = run_reviews()  # Keep the same parallel() or foreach() calls.
+except PartialFailure as exc:
+    error = exc.errors.get(9)
+    if set(exc.errors) != {9} or not isinstance(error, AgentError) or error.kind != "skipped":
+        raise
+    results = exc.results
+```
+
+For nested fan-outs, follow the recorded branch indexes through each enclosing `PartialFailure` before accepting the innermost skip.
+**Then** call `workflow_write(action="skip", run_id=..., node_id="n10", reason="Nine reviews suffice")` without waiting for the amendment to apply, supplying the observed `attempt` if it is not the first attempt.
+This targets one currently running reviewer, not sessions, proxy calls, or a structured answer's correction turn.
+Older workflow workers refuse the skip without stopping the reviewer.
+A `requested` receipt is not proof of a skip.
+The original owning agent gets an automatic follow-up on the reviewer's outcome, subject to the same access checks as amendment feedback.
+If no feedback arrives, inspect `workflow_read(action="node", run_id=..., node_id=...)` and confirm the current retained node is from the requested attempt.
+These reads are not a complete audit log.
+An answer that won the race is kept, and the pending amendment can still apply at an ordinary cut.
+A stop with unknown effects is not a clean skip or an undo.
+If a reviewer may need to be skipped, give it the review material upfront or use known read-only tools.
+Even `git diff` through a general shell tool can count as a possible write and prevent a clean skip.
+The skip-specific cut opens only after the group has settled and the original would fail from the skip alone.
+An uncaught failure without an accepted replacement still fails the run, with the other results retained at their original positions.
+Ordinary resume of the same call reuses a clean skip; use explicit `rerun` to retry it deliberately.
+Keep a skip-capable backend when recovering or resuming workflows with recorded skips, including runs that have already ended.
+An older backend can dispatch the same reviewer again on ordinary resume or lose a queued amendment during recovery after interruption.

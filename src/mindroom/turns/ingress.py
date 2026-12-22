@@ -7,8 +7,8 @@ from dataclasses import dataclass, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, Protocol
 
+from mindroom.approval.card_actions import is_process_active_approval_card
 from mindroom.approval.inbound import maybe_handle_tool_approval_reply
-from mindroom.approval.tool_approval import is_process_active_approval_card
 from mindroom.coalescing.batch import (
     CoalescingKey,
     PendingEvent,
@@ -340,8 +340,6 @@ class TurnIngress:
                     selection = await self.deps.interactive_questions.claim_interactive_text(
                         source_event_id=prepared_event.event_id,
                     )
-            if selection == "lost":
-                return TurnDispatchOutcome.INTENTIONALLY_IGNORED
             if selection is not None:
                 # As a reaction's answer does, the response runs on a runner-owned task behind this conversation's
                 # earlier messages, so neither its run nor an approval it waits for holds the room's event lane. The

@@ -55,6 +55,7 @@ class TeamAttempt:
     prepared_history: PreparedHistoryState | None
     records: TerminalRecord[TeamRunRecord] = field(default_factory=partial(TerminalRecord, TeamRunRecord))
     hold_no_reply: bool = False
+    silent: bool = False
     # A run's reserved prefix, or whether its prose streamed here (True) or was restored (False).
     _run_text: dict[str, DeferredTeamText | bool] = field(default_factory=dict, init=False, repr=False)
 
@@ -94,11 +95,12 @@ class TeamAttempt:
         baseline: tuple[AnyRunRecord, ...] = (),
     ) -> TeamStreamPresentation:
         """Keep received tool markers in place and settle paused text before adding missing approval markers."""
-        if self.hold_no_reply:
+        if self.hold_no_reply or self.silent:
             self._finish_run(None, paused, baseline)
             for member in paused.member_responses:
-                slot = self.presentation.resolve_member_id(member.agent_id, member.agent_display_name)
-                self._finish_run(slot, member, baseline)
+                if self.hold_no_reply or member.status is RunStatus.paused:
+                    slot = self.presentation.resolve_member_id(member.agent_id, member.agent_display_name)
+                    self._finish_run(slot, member, baseline)
         self.presentation = self.presentation.document(progress=False)
         return self.presentation
 
@@ -130,6 +132,11 @@ class TeamAttempt:
 
     def _finish_run(self, slot: str | None, run: AnyRunRecord, baseline: tuple[AnyRunRecord, ...]) -> None:
         state = self._run_text.pop(run.run_id, None)
+        if self.silent and run.status in {RunStatus.completed, RunStatus.paused}:
+            carried = next((row.content for row in baseline if row.run_id == run.run_id), None)
+            handover = run.handover_after(carried) or ""
+            self.presentation.settle_silent_slot(slot, handover, streamed=state is True)
+            return
         failed = run.status is RunStatus.error
         if not failed and (state is True or (not self.hold_no_reply and self.prepared_history is not None)):
             return

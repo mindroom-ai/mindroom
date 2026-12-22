@@ -15,7 +15,9 @@ from typing import TYPE_CHECKING, Protocol
 
 from mindroom.agent_loop.run import resume_agent
 from mindroom.agent_loop.spec import RunContext
+from mindroom.approval.placement import approval_binds_tool, worker_approval_digest
 from mindroom.approval.receipt_readers import add_approval_receipt_reader
+from mindroom.event_journal.approval_calls import approval_arguments_digest
 from mindroom.history.native import rebase_resumed_native_history, restore_native_history, with_native_history
 from mindroom.history.replay import configured_replay_plan
 from mindroom.history.request_messages import build_resume_request, replayed_history
@@ -49,7 +51,7 @@ if TYPE_CHECKING:
     from mindroom.llm.events import RunEvent
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelRequest, ModelSelected
-    from mindroom.llm.runs import AnyRunRecord, RunRecord
+    from mindroom.llm.runs import AnyRunRecord, RunRecord, RunRequirement
     from mindroom.run_storage import RunStorage
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
@@ -90,10 +92,33 @@ class ContinueRun[R: AnyRunRecord](Protocol):
         ...
 
 
-def approval_decisions(calls: Sequence[ApprovalCall]) -> ResumeDecisions:
-    """Return the decisions one approval generation took on ``calls``: each call not approved is denied with its reason."""
+def approval_decisions(
+    calls: Sequence[ApprovalCall],
+    requirements: Sequence[RunRequirement],
+    runtime_paths: RuntimePaths,
+) -> ResumeDecisions:
+    """Verify placement up front and retain the original worker binding for the fleet admission check."""
+    waiting = {r.tool_execution.tool_call_id: r.tool_execution for r in requirements if r.needs_confirmation}
+    approved: list[ApprovalCall] = []
+    for call in calls:
+        if not call.approved:
+            continue
+        tool = waiting.get(call.tool_call_id)
+        if tool is None:
+            msg = "Saved approval calls no longer match the pending requirements; retry the request"
+            raise RuntimeError(msg)
+        if not approval_binds_tool(call, tool, runtime_paths):
+            msg = "Saved approval function or arguments no longer match the pending call; retry the request"
+            raise RuntimeError(msg)
+        approved.append(
+            replace(
+                call,
+                arguments_digest=approval_arguments_digest(tool.tool_args),
+                approved_worker_digest=worker_approval_digest(call),
+            ),
+        )
     return ResumeDecisions(
-        approved=tuple(call for call in calls if call.approved),
+        approved=tuple(approved),
         denied={call.tool_call_id: call.reason for call in calls if not call.approved},
     )
 

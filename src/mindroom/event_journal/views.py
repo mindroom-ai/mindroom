@@ -657,8 +657,6 @@ class MatrixDeliveryView(_MembershipEpochView):
         delivery_id: str,
         stage: DeliveryStage,
         sending_device_id: str | None = None,
-        proven_recovery: RoomHistoryRecovery | None = None,
-        receipt_encrypted: bool | None = None,
     ) -> MatrixDelivery | None:
         """Freeze one delivery before network I/O and return the row as it stood."""
         return await self._write(
@@ -666,8 +664,6 @@ class MatrixDeliveryView(_MembershipEpochView):
             delivery_id=delivery_id,
             stage=stage,
             sending_device_id=sending_device_id,
-            proven_recovery=proven_recovery,
-            receipt_encrypted=receipt_encrypted,
         )
 
     async def record_matrix_delivery_device(
@@ -688,10 +684,6 @@ class MatrixDeliveryView(_MembershipEpochView):
     async def load_matrix_delivery(self, *, delivery_id: str, stage: DeliveryStage) -> MatrixDelivery | None:
         """Return one delivery without claiming it."""
         return await self._read(outbox.load, delivery_id=delivery_id, stage=stage)
-
-    async def record_sent_prompt_event(self, *, delivery_id: str, stage: DeliveryStage, event_id: str) -> None:
-        """Make an unacknowledged prompt create discoverable by its assigned Matrix ID."""
-        await self._write(outbox.record_sent_prompt_event, delivery_id=delivery_id, stage=stage, event_id=event_id)
 
     async def acknowledged_response_outcomes(self, source_event_ids: tuple[str, ...]) -> dict[str, bool]:
         """Return recorded run outcomes only when the source's final answer was confirmed."""

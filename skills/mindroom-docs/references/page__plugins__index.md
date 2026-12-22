@@ -35,7 +35,7 @@ Choose a task or match the URL fragment:
   `#origins-of-your-own` `#certificates-on-demand` `#a-gate-for-an-agents-app`
 
 - Approvals, identity, skills, hooks & commands: `page__plugins__approvals-identity-skills-hooks-commands.md`
-  `#deciding-approvals-from-a-plugin` `#reading-tool-approval-arguments` `#answering-interactive-questions` `#people-agents-and-administrators` `#plugin-skills` `#reserved-namespaces` `#hooks` `#chat-commands`
+  `#deciding-approvals-from-a-plugin` `#answering-interactive-questions-from-a-plugin` `#people-agents-and-administrators` `#plugin-skills` `#reserved-namespaces` `#hooks` `#chat-commands`
 
 - Automations & plugin testing: `page__plugins__automations-plugin-testing.md`
   `#automations` `#minimal-example_1` `#the-check-and-its-steps` `#what-mindroom-guarantees` `#helpers-the-built-ins-use` `#testing-plugins`

@@ -20,7 +20,6 @@ if TYPE_CHECKING:
     from mindroom.history.turn_recorder import TurnRecorder
     from mindroom.hooks.types import TurnOutcome
     from mindroom.interactive import InteractiveMetadata
-    from mindroom.interactive_models import InteractivePrompt
     from mindroom.providers.login_notices import FallbackLoginNotice
     from mindroom.run_telemetry import RunTelemetry
     from mindroom.tool_system.events import ToolTraceEntry
@@ -178,8 +177,6 @@ class FinalDeliveryOutcome:
     interactive_metadata: InteractiveMetadata | None = None
     # Best-effort follow-up for a live reply; never part of its Matrix payload or durable delivery.
     login_fallback: FallbackLoginNotice | None = None
-    revision_event_id: str | None = None
-    interactive_prompt: InteractivePrompt | None = None
 
     def __post_init__(self) -> None:  # noqa: D105
         object.__setattr__(self, "tool_trace", tuple(self.tool_trace or ()))

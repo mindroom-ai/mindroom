@@ -15,7 +15,7 @@ import threading
 import time
 from contextlib import closing, contextmanager, suppress
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 from uuid import UUID, uuid4
 
 if TYPE_CHECKING:
@@ -126,7 +126,7 @@ def _parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
         help="run Python with pre-imported tool(), foreach(), parallel(), and large raw results",
     ).set_defaults(action=None)
     args = parser.parse_args(argv)
-    if args.group == "workers":
+    if (args.group, args.action) == ("workers", "run"):
         _select_worker_command(parser, args, worker_command)
     if args.group == "tools":
         if args.action in {"describe", "call"}:
@@ -173,6 +173,18 @@ def _add_workers_run(groups: argparse._SubParsersAction[argparse.ArgumentParser]
         ),
     ).add_subparsers(dest="action", required=True)
     run = workers.add_parser("run", usage="mindroom-agent workers run NAME [options] -- COMMAND [ARG ...]")
+    workers.add_parser("list-environments", help="List the named worker software available to this reply")
+    run.add_argument("--environment", help="Operator-defined software alias")
+    run.add_argument(
+        "--input",
+        action="append",
+        help="Stage a workspace-relative file at a fresh worker path (repeatable)",
+    )
+    run.add_argument(
+        "--output",
+        action="append",
+        help="Return a workspace-relative file to a fresh local path (repeatable)",
+    )
     run.add_argument("name", help="the worker's name: 1 to 32 lowercase letters, digits, or hyphens")
     run.add_argument(
         "--resource-profile",
@@ -585,7 +597,7 @@ def _submit_once(client: AgentCliClient, payload: dict[str, object]) -> dict[str
 
 
 def _worker_run_arguments(args: argparse.Namespace) -> dict[str, object]:
-    """Build `run_shell_command` arguments for `workers run`, omitting unset optional flags."""
+    """Build `run_worker_command` arguments for `workers run`, omitting unset optional flags."""
     # `tail` stays an argument, as before output was streamed, so approval, hooks and audit see the same call.
     arguments: dict[str, object] = {
         "args": args.command,
@@ -593,6 +605,12 @@ def _worker_run_arguments(args: argparse.Namespace) -> dict[str, object]:
         "kill_after": args.timeout,
         "tail": args.tail,
     }
+    if args.environment is not None:
+        arguments["environment"] = args.environment
+    if args.input:
+        arguments["inputs"] = args.input
+    if args.output:
+        arguments["outputs"] = args.output
     if args.resource_profile is not None:
         arguments["resource_profile"] = args.resource_profile
     if args.sandbox:
@@ -602,6 +620,22 @@ def _worker_run_arguments(args: argparse.Namespace) -> dict[str, object]:
     if args.mount_read_only:
         arguments["mount_read_only"] = True
     return arguments
+
+
+def _workers(args: argparse.Namespace) -> int:
+    if args.action == "run":
+        return _run_in_worker(args)
+    described = AgentCliClient().operation(
+        {
+            "operation": "tools.describe",
+            "toolkit": "shell",
+            "function": "run_worker_command",
+        },
+    )
+    schema = cast("dict[str, Any]", described["input_schema"])
+    choices = schema["properties"].get("environment", {}).get("oneOf", [])
+    print(canonical_json({choice["const"]: choice["description"] for choice in choices}))
+    return 0
 
 
 def _run_in_worker(args: argparse.Namespace) -> int:
@@ -637,7 +671,7 @@ def _run_in_worker(args: argparse.Namespace) -> int:
                         {
                             "operation": "tools.call",
                             "toolkit": "shell",
-                            "function": "run_shell_command",
+                            "function": "run_worker_command",
                             "call_id": call_id,
                             "arguments": arguments,
                             "stream": True,
@@ -802,8 +836,7 @@ def main(argv: list[str] | None = None) -> int:
         if isinstance(args, int):
             return args
         if args.group == "workers":
-            return _run_in_worker(args)
-        # Only a background script's launcher sets its run ID.
+            return _workers(args)
         if os.environ.get(RUN_ID_ENV):
             result = _script_tool_call(args)
             # The gateway bounded the outcome already; its receipt may still pass the CLI's 64 KiB wire limit.

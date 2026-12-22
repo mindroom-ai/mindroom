@@ -1037,7 +1037,10 @@ async def test_an_account_that_is_not_a_plain_subscription_sign_in_is_refused(
     assert isinstance(error, AuthenticationFailed)
 
 
-@pytest.mark.parametrize("plan", ["Claude Pro", "Claude Max", "Claude Max 20x", "Claude Team", "Claude Enterprise"])
+@pytest.mark.parametrize(
+    "plan",
+    ["Claude Pro", "Claude Max", "Claude Max 20x", "Claude Ultra", "Claude Team", "Claude Enterprise"],
+)
 async def test_each_claude_subscription_plan_is_answered(tmp_path: Path, plan: str) -> None:
     account = {"subscriptionType": plan, "apiProvider": "firstParty"}
     cli = fake_cli(tmp_path, {"account": account, "turns": [text_turn("Hello.")]})

@@ -56,6 +56,7 @@ from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.context_scope import current_tool_call
 from mindroom.tool_system.progress import report_tool_progress
 from mindroom.tool_system.tool_function import ToolGate
+from mindroom.workers.runtime import idle_worker_cleanup_owner
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.goal_helpers import goal_context
 from tests.support.postgres import postgres_schema_target
@@ -1201,6 +1202,84 @@ async def test_alias_policy_uses_the_admitted_plugin_and_fails_closed(
     assert output.count("Tool approval policy could not be evaluated.") == 2
     assert "internal alias failure" not in output
     assert "internal policy failure" not in output
+
+
+@pytest.mark.parametrize(
+    ("tool_name", "selector"),
+    [
+        ("run_worker_command", "sandbox"),
+        ("run_worker_command", "mount_read_only"),
+        ("run_subagent", "dedicated_worker"),
+        ("run_subagent", "sandbox"),
+        ("run_subagent", "mount_read_only"),
+    ],
+)
+async def test_scratch_placement_flags_are_checked_before_inline_approval(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tool_name: str,
+    selector: str,
+) -> None:
+    """Only a boolean or JSON null is a placement flag, even when the schema hides it."""
+    monkeypatch.setenv("MINDROOM_WORKER_BACKEND", "kubernetes")
+    monkeypatch.setenv("MINDROOM_KUBERNETES_SCRATCH_WORKER_URL_TEMPLATE", "https://workers.example.org/{worker}")
+    monkeypatch.setenv("MINDROOM_WORKER_CLEANUP_INTERVAL_SECONDS", "60")
+    config = _config(
+        tools=["shell", "delegate"],
+        worker_tools=[],
+        worker_scope="user_agent",
+        delegate_to=["helper"],
+    )
+    config["agents"]["helper"] = {"display_name": "Helper", "model": "child", "include_default_tools": False}
+    config["agents"]["coder"]["named_workers"] = 1
+    config["models"]["child"] = {"provider": "openai", "id": "child-scripted"}
+    config["tool_approval"] = {
+        "rules": [
+            {"match": tool_name, "arguments": {selector: False}, "action": "require_approval"},
+            *([{"match": tool_name, "action": "require_approval"}] if tool_name == "run_worker_command" else []),
+        ],
+    }
+    malformed = ("false", "off", "null", "none", 0, 1.0)
+    arguments = (
+        {"worker": "build", "args": "printf worker-shell"}
+        if tool_name == "run_worker_command"
+        else {
+            "task": "Check status",
+            "agent_name": "helper",
+            "title": "Check child status",
+        }
+    )
+    provider_calls = [
+        tool_call(tool_name, str(i), **arguments, **{selector: value})
+        for i, value in enumerate((*malformed, False, None))
+    ]
+    ordinary = tool_call("run_shell_command", "ordinary", args="printf local-shell")
+    model = ScriptedModel([calls(*provider_calls, ordinary), answer("Done")])
+    child = ScriptedModel([answer("local-child")] * (len(malformed) + 1))
+    install_model_providers(monkeypatch, {"default": model, "child": child})
+    seen: list[HeadlessApprovalRequest] = []
+
+    def deny(request: HeadlessApprovalRequest) -> bool:
+        seen.append(request)
+        return False
+
+    with idle_worker_cleanup_owner():
+        await run_turn(config, agent="coder", config_dir=tmp_path, workdir=tmp_path, prompt="Check", on_approval=deny)
+
+    definition = next(tool for tool in model.requests[0].tools if tool.name == tool_name)
+    assert selector not in definition.parameters["properties"]
+    expected = [(str(len(malformed)), False)]
+    if tool_name == "run_worker_command":
+        expected.append((str(len(malformed) + 1), True if selector == "sandbox" else None))
+    assert [(request.tool_call_id, request.arguments[selector]) for request in seen] == expected
+    if tool_name == "run_subagent":
+        assert len(child.requests) == 1
+    results = {msg.tool_call_id: msg.get_content_string() for msg in model.requests[-1].messages if msg.role == "tool"}
+    assert "local-shell" in results["ordinary"]
+    if tool_name == "run_subagent":
+        assert "local-child" in results[str(len(malformed) + 1)]
+    for i in range(len(malformed)):
+        assert f"{selector} must be a boolean or null" in results[str(i)]
 
 
 async def test_inline_approvals_are_scoped_to_concurrent_sessions(monkeypatch: pytest.MonkeyPatch) -> None:

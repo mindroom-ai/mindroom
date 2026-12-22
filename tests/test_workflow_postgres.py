@@ -108,7 +108,7 @@ def test_generation_guard_is_readonly_and_rejects_future_schema(tmp_path: Path, 
 
 
 @pytest.mark.parametrize("pinned_open", [True, False], ids=["pinned", "unpinned"])
-@pytest.mark.parametrize("version", [1, 2])
+@pytest.mark.parametrize("version", [1, 2, 3, 4, 5])
 def test_workflow_store_upgrades_and_backfills_settlement_revision(
     tmp_path: Path,
     postgres_journal_url: str,
@@ -117,7 +117,7 @@ def test_workflow_store_upgrades_and_backfills_settlement_revision(
     *,
     pinned_open: bool,
 ) -> None:
-    """Both old versions keep their generation and backfill work; the current schema opens read-only."""
+    """Old versions keep their generation and default to no proof; the current schema opens read-only."""
     from psycopg import connect, sql  # noqa: PLC0415 - optional postgres extra
     from psycopg.conninfo import make_conninfo  # noqa: PLC0415
 
@@ -129,7 +129,16 @@ def test_workflow_store_upgrades_and_backfills_settlement_revision(
         run, _ = store.reserve_run(_run())
         _seed_settlement_history(store, run)
     with connect(target.database_url) as raw:
-        raw.execute(sql.SQL("ALTER TABLE {} DROP COLUMN IF EXISTS settlement_revision").format(runs))
+        nodes = sql.Identifier(target.schema, "workflow_nodes")
+        raw.execute(sql.SQL("DROP TABLE {}").format(sql.Identifier(target.schema, "workflow_control_feedback")))
+        if version < 5:
+            raw.execute(sql.SQL("ALTER TABLE {} DROP COLUMN abandoned").format(nodes))
+        if version < 4:
+            raw.execute(sql.SQL("ALTER TABLE {} DROP COLUMN revision").format(runs))
+            if version < 3:
+                raw.execute(sql.SQL("ALTER TABLE {} DROP COLUMN settlement_revision").format(runs))
+            raw.execute(sql.SQL("ALTER TABLE {} DROP COLUMN wire_digest, DROP COLUMN protected").format(nodes))
+            raw.execute(sql.SQL("DROP TABLE {}").format(sql.Identifier(target.schema, "workflow_amendments")))
         if version == 1:
             raw.execute(sql.SQL("ALTER TABLE {} DROP budget_stop_json").format(runs))
             raw.execute(sql.SQL("DROP TABLE {}").format(sql.Identifier(target.schema, "workflow_usage_owners")))
@@ -150,16 +159,21 @@ def test_workflow_store_upgrades_and_backfills_settlement_revision(
 
     with closing(WorkflowRunStore.from_database(pinned if pinned_open else settings, sqlite_path=path)) as reopened:
         assert reopened.get_run(run.run_id) == run
+        assert reopened.amendments(run.run_id) == []
+        assert all(
+            node.wire_digest is None and not node.protected and not node.abandoned
+            for node in reopened.nodes(run.run_id)
+        )
         reopened.note_budget_stop(run.run_id, run.epoch, run.owner, {"binding_cap_usd": 1.0}, terminal=False)
     with connect(target.database_url) as raw:
-        assert raw.execute(sql.SQL("SELECT version, generation FROM {}").format(meta)).fetchone() == (3, old[0])
+        assert raw.execute(sql.SQL("SELECT version, generation FROM {}").format(meta)).fetchone() == (6, old[0])
         owners = sql.Identifier(target.schema, "workflow_usage_owners")
         assert raw.execute(sql.SQL("SELECT count(*) FROM {}").format(owners)).fetchone() == (0,)
     with closing(WorkflowRunStore.from_database(read_only, sqlite_path=path)) as guard:
         assert guard.get_run(run.run_id).budget_stop == {"binding_cap_usd": 1.0}
         assert guard.settlement_revision(run.run_id) == 2
-    monkeypatch.setattr(postgres_backend, "_PG_SCHEMA_VERSION", 2)
-    with pytest.raises(WorkflowRunStoreError, match=r"is from a newer MindRoom \(schema 3\)\."):
+    monkeypatch.setattr(postgres_backend, "_PG_SCHEMA_VERSION", 3)
+    with pytest.raises(WorkflowRunStoreError, match=r"is from a newer MindRoom \(schema 6\)\."):
         WorkflowRunStore.from_database(settings, sqlite_path=path)
 
 

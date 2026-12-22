@@ -17,7 +17,7 @@ from mindroom.delegation.state import member_slot_id
 from mindroom.llm.events import ToolCompleted, ToolStarted
 from mindroom.llm.provider import TextDelta
 from mindroom.matrix.message_builder import opens_with_markdown_block
-from mindroom.matrix_content_keys import is_standalone_no_reply
+from mindroom.matrix_content_keys import is_silent_schedule_no_report_response, is_standalone_no_reply
 from mindroom.teams.legacy_team_presentation import upgrade_v2_team_snapshot
 from mindroom.teams.runtime import MemberEvent
 from mindroom.tool_system.events import (
@@ -30,6 +30,7 @@ from mindroom.tool_system.events import (
     remap_visible_tool_marker_indices,
     strip_visible_tool_markers,
     tool_markers_match_trace,
+    without_terminal_no_report,
 )
 
 if TYPE_CHECKING:
@@ -295,6 +296,20 @@ class TeamStreamPresentation:
             self.consensus = text
         else:
             self.per_member[member_id] = text
+
+    def settle_silent_slot(self, slot: str | None, handover: str, *, streamed: bool) -> None:
+        """Settle this run before another run or approval resume writes into the same slot."""
+        if not streamed:
+            self._append_text(slot, without_terminal_no_report(handover, verified_tool_markers=False), separate=True)
+        elif handover.strip() and is_silent_schedule_no_report_response(handover):
+            document = "\n\n".join(self._slot_text(key) for key in (*self.member_ids, None))
+            text = without_terminal_no_report(
+                self._slot_text(slot),
+                verified_tool_markers=self.show_tool_calls and tool_markers_match_trace(document, self.tool_trace),
+            )
+            self._set_slot_text(slot, text)
+            if not text:
+                self.separate_next_slots.discard(slot)
 
     def reserve_text(self, slot: str | None) -> DeferredTeamText:
         """Leave a position for delayed prose; tools and subsequent deltas still append to the slot."""

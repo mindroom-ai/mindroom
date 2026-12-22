@@ -609,7 +609,6 @@ class ConversationHydrator:
     # bounds never once used them and every thread the bot had answered in was
     # unexportable until a rejoin moved the membership epoch.
     require_complete: bool = False
-    interactive_projection_ready: Callable[[str], bool] = lambda _room_id: False
     _in_flight: dict[tuple[str, str | None], asyncio.Task[None]] = field(
         default_factory=dict,
         init=False,
@@ -639,66 +638,14 @@ class ConversationHydrator:
             raise RuntimeError(msg)
         return client
 
-    async def repair_room_history(self, room_id: str) -> bool:
+    async def repair_room_history(self, room_id: str) -> None:
         """Install what a sync gap skipped in a room, if a repair is owed, and nothing else.
 
-        Return whether this caller waited for repair, so it knows if it should recheck external authorization.
+        The messages a gap skipped reach the journal only through this repair, older than what arrived after the gap.
         """
         recovery = await self.store.room_history_recovery(room_id)
         if recovery is not None and recovery.state is HistoryRecoveryState.REPAIRABLE:
             await self.ensure_hydrated(room_id=room_id, thread_id=None)
-            return True
-        return False
-
-    async def prove_interactive_prompt(
-        self,
-        room_id: str,
-        question_event_id: str,
-        revision_event_id: str,
-    ) -> tuple[bool, RoomHistoryRecovery | None, bool]:
-        """Return whether the prompt survives, its gap proof, and whether Matrix was read."""
-        recovery = await self.store.room_history_recovery(room_id)
-        if recovery is None and self.interactive_projection_ready(room_id):
-            return True, None, False
-        if recovery is not None and recovery.state is HistoryRecoveryState.REPAIRABLE:
-            msg = "Interactive question room history recovery is pending"
-            raise ConversationReadError(msg)
-        # A truncated walk or a restored projection before fresh sync can miss a deletion.
-        # Only fetch the original and the exact edit; local claims still decide which edit is current.
-        intact = None
-        with contextlib.suppress(Exception):
-            async with asyncio.timeout(5):
-                intact = await self._interactive_prompt_intact(room_id, question_event_id, revision_event_id)
-        if intact is None:
-            msg = "Unable to verify interactive question events"
-            raise ConversationReadError(msg)
-        if await self.store.room_history_recovery(room_id) != recovery:
-            msg = "Interactive question room history recovery is pending"
-            raise ConversationReadError(msg)
-        return intact, recovery, True
-
-    async def _interactive_prompt_intact(self, room_id: str, question_id: str, revision_id: str) -> bool:
-        client = self._client()
-        for event_id in dict.fromkeys((question_id, revision_id)):
-            response = await client.room_get_event(room_id, event_id)
-            if isinstance(response, nio.RoomGetEventError) and response.status_code == "M_NOT_FOUND":
-                return False
-            if not isinstance(response, nio.RoomGetEventResponse):
-                raise TypeError
-            source = response.event.source
-            identity = (source.get("event_id"), source.get("room_id", room_id), source.get("sender"))
-            if identity != (event_id, room_id, self.self_sender):
-                raise ValueError
-            if _is_redacted(source) or "redacted_because" in source:
-                return False
-            event = readable_event(client, response.event)
-            if event is None or event.source.get("type") != "m.room.message":
-                raise ValueError
-            content = event.source.get("content")
-            replaces = None if event_id == question_id else question_id
-            if not isinstance(content, dict) or not content or replacement_target(content) != replaces:
-                raise ValueError
-        return True
 
     async def ensure_hydrated(self, *, room_id: str, thread_id: str | None) -> None:
         """Hydrate a conversation once, sharing one task among concurrent readers.

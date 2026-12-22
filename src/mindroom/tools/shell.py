@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, get_args
 
 from mindroom.agent_cli_launchers import append_agent_cli_path
 from mindroom.background_tasks import run_blocking_until_complete
+from mindroom.config.worker_backend import auxiliary_scratch_selected, scratch_workers_enabled
 from mindroom.constants import (
     RuntimePaths,
     shell_execution_runtime_env_values,
@@ -49,6 +50,7 @@ from mindroom.terminal.session import TerminalError, TerminalLaunch
 from mindroom.tool_jobs.control import job_owns_execution
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.declarations import (
+    ApprovalAlias,
     ConfigField,
     SetupType,
     ToolCategory,
@@ -72,6 +74,7 @@ from mindroom.tool_system.tool_environment import (
 )
 from mindroom.tool_system.tool_function import ToolGate, ToolOutcome, ToolReceiptText
 from mindroom.tool_system.tool_schema import closed_parameters
+from mindroom.workers.backends.kubernetes_config import configured_worker_environments
 from mindroom.workers.models import ScriptResourceProfileName  # noqa: TC001 - the tool schema reads it at runtime.
 
 if TYPE_CHECKING:
@@ -124,25 +127,15 @@ _UNMANAGED_RUN_NOTE = (
     "at 120s; set `kill_after` above 120s for longer calls in this case. "
     "Wait in one command (`until <check>; do sleep 10; done`), not in repeated tool calls."
 )
+_WORKER_SELECTORS = frozenset({"worker", "resource_profile", "mount_dir", "environment"})
+_WORKER_FLAGS = ("sandbox", "mount_read_only")
 _SAVE_OUTPUT_NOTE = "`mindroom_output_path` saves full output (up to the byte limit, ignoring `tail`) on completion."
 
-# How a call uses the named workers its agent may run, which `workers.named` owns and removes.
-_NAMED_WORKERS_NOTE = (
-    "Named workers: pass `worker` (short name) for an isolated pod (own processes, ports, `/tmp`; same workspace), "
-    "started on first use and reused across calls in this reply. Scripts can call "
-    "`mindroom-agent workers run NAME -- COMMAND`. `kill_after` applies inside the worker after boot. "
-    "`[worker: NAME, started]` marks MindRoom-recorded startup, not pod restarts. "
-    "Removed after the turn's work finishes or several idle minutes—save outputs to workspace "
-    "and keep long work in the call itself (not detached). Give each worker its own output dir and git worktree; "
-    "pre-install shared deps in workspace (caches start empty). `request_network_access` does not apply to named "
-    "workers. Pass `sandbox=true` (scratch only) or `mount_dir` (non-hidden workspace subdir; optional "
-    "`mount_read_only=true`) on first call for sandboxed isolation (no shared dirs, KB, credentials, env secrets, "
-    "or CLI grants)."
-)
-_NO_NAMED_WORKERS_ERROR = (
-    "Error: `worker` and `resource_profile` need a shell that runs in a worker on the kubernetes worker backend, "
-    "and this agent's shell runs in MindRoom's own process."
-)
+
+def _judge_worker_shell(arguments: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
+    """Retain ordinary shell policy, including rules that previously matched explicit placement."""
+    return (arguments,)
+
 
 _NO_WORKER_ERROR = (
     "Error: Shell commands run only in a worker, and this agent's shell runs in MindRoom's own process. "
@@ -360,7 +353,8 @@ def _shell_output_policies(
     ),
     dependencies=[],
     docs_url="https://docs.mindroom.chat/tools/execution-and-coding/#shell",
-    function_names=("run_shell_command", "run_unsandboxed_shell_command"),
+    function_names=("run_shell_command", "run_unsandboxed_shell_command", "run_worker_command"),
+    approval_aliases={"run_worker_command": ApprovalAlias(judged_as="run_shell_command", judge=_judge_worker_shell)},
 )
 def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its functions and its terminal
     """Return shell tools for command execution."""
@@ -408,7 +402,7 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
             )
             self._refuse_commands = shell_refuses_commands(runtime_paths, allow_without_worker=allow_without_worker)
             # Whether calls may name a worker of their own, which the primary then routes them to.
-            self._named_workers = named_workers
+            self._scratch_workers = auxiliary_scratch_selected(runtime_paths) or scratch_workers_enabled(runtime_paths)
             self._in_worker = runtime_paths.env_flag(SANDBOX_RUNTIME_ENV_BY_KEY["runner_mode"])
             self._in_sandbox_request = in_sandbox_request
             self._sandbox = sandbox
@@ -423,6 +417,8 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
             tools: list[Callable[..., object]] = []
             if all or enable_run_shell_command:
                 tools.append(self.run_shell_command)
+                if named_workers and not self._in_worker and not in_sandbox_request:
+                    tools.append(self.run_worker_command)
                 if self._local_sandbox_active:
                     tools.append(self.run_unsandboxed_shell_command)
 
@@ -435,6 +431,7 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                 dispatch.socket_path if dispatch is not None else os.environ.get(SHELL_SUPERVISOR_SOCKET_ENV)
             ) or None
             self._process_environ = dispatch.process_environ if dispatch is not None else None
+            self._named_execution = dispatch.named_execution if dispatch is not None else None
             if in_sandbox_request:
                 # The runner's request paths include its authorized execution env and worker overlays.
                 self._runtime_env = shell_execution_runtime_env_values(
@@ -456,7 +453,7 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
             self._shell_path_prepend = shell_path_prepend
 
         def offered_function(self, function: ToolFunction) -> ToolFunction:
-            """Describe ``run_shell_command`` with where and how it runs, offering named workers only where it may."""
+            """Describe the ordinary shell placement or the explicit worker choices this toolkit exposes."""
             if function.name == "run_unsandboxed_shell_command":
                 return replace(
                     function,
@@ -465,6 +462,42 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                     offer_background_after=False,
                     offer_output_path=False,
                     parameters=closed_parameters(self.run_unsandboxed_shell_command, function.parameters),
+                )
+            if function.name == "run_worker_command":
+                properties = dict(function.parameters["properties"])
+                environments = configured_worker_environments(self._runtime_paths)
+                if environments:
+                    properties["environment"] = {
+                        "oneOf": [
+                            {"const": alias, "description": value.description} for alias, value in environments.items()
+                        ],
+                    }
+                else:
+                    properties.pop("environment", None)
+                if self._local_sandbox_active and self._local_sandbox == "read_only":
+                    properties.pop("outputs", None)
+                if self._scratch_workers:
+                    properties = {
+                        name: value for name, value in properties.items() if name not in (*_WORKER_FLAGS, "mount_dir")
+                    }
+                placement = (
+                    "Starts empty Kubernetes scratch."
+                    if self._scratch_workers
+                    else "Shares the agent workspace unless sandboxed."
+                )
+                description = f"{function.description} {placement} Reuse its name in this reply."
+                return replace(
+                    function,
+                    description=description,
+                    managed_description=f"{description} Startup counts toward background_after; set it to 0 to fan out.",
+                    literal_arguments=_WORKER_SELECTORS,
+                    strict_boolean_arguments=_WORKER_FLAGS,
+                    offer_service=not self._scratch_workers,
+                    offer_output_path=not self._scratch_workers,
+                    parameters=closed_parameters(
+                        self.run_worker_command,
+                        {**function.parameters, "properties": properties},
+                    ),
                 )
             read_only = self._local_sandbox_active and self._local_sandbox == "read_only"
             cwd_note = _WORKDIR_CWD_NOTE if self._beside_workdir else _WORKSPACE_CWD_NOTE
@@ -488,27 +521,22 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                         *notes,
                         "For unsandboxed host access, request run_unsandboxed_shell_command with a justification.",
                     )
-            if self._named_workers:
-                notes = (*notes, _NAMED_WORKERS_NOTE)
-                managed += " Cold pod startup counts toward `background_after`; set `background_after=0` to fan out."
             if not read_only:
                 managed += f" {_SAVE_OUTPUT_NOTE} Stopped commands save no file."
                 unavailable = "Stopped" if self._local_sandbox_active else "Stopped or backgrounded"
                 unmanaged += f" {_SAVE_OUTPUT_NOTE} {unavailable} commands save no file."
-            hidden = (
-                () if self._named_workers else ("worker", "resource_profile", "sandbox", "mount_dir", "mount_read_only")
-            )
-            properties = {
-                name: value for name, value in function.parameters["properties"].items() if name not in hidden
-            }
             return replace(
                 function,
                 description="\n\n".join((description, unmanaged, *notes)).strip(),
                 managed_description="\n\n".join((description, managed, *notes)).strip(),
                 offer_service=True,
                 offer_output_path=not read_only,
-                parameters=closed_parameters(self.run_shell_command, {**function.parameters, "properties": properties}),
+                parameters=closed_parameters(self.run_shell_command, function.parameters),
             )
+
+        def runs_on_primary(self, function_name: str, arguments: Mapping[str, object]) -> bool:  # noqa: ARG002 - placement interface
+            """Keep ordinary calls in their configured place, never explicit worker calls."""
+            return self._primary_local_execution and function_name != "run_worker_command"
 
         @property
         def _primary_local_execution(self) -> bool:
@@ -629,15 +657,6 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
             launch = TerminalLaunch(argv=tuple(argv), env=env, cwd=cwd)
             return launch, shell_call_timeout(kill_after)
 
-        def _refusal(self, *, named_worker: bool) -> str | None:
-            """Return why a call cannot run here, where ``named_worker`` says it names a worker of its own."""
-            if self._refuse_commands:
-                return _NO_WORKER_ERROR
-            # The primary routes a call to the worker it names, so one that reaches a shell outside a worker has none.
-            if named_worker and not self._in_worker:
-                return _NO_NAMED_WORKERS_ERROR
-            return None
-
         def _background_log_policy(self, log_root: Path | None) -> BackgroundLogPolicy:
             if log_root is None or not _shell_log_dirs_writable(log_root):
                 temp_root = (
@@ -693,46 +712,22 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
             args: str | list[str],
             tail: int | None = None,
             kill_after: int | None = None,
-            worker: str | None = None,
-            resource_profile: ScriptResourceProfileName | None = None,
-            sandbox: bool | None = None,
-            mount_dir: str | None = None,
-            mount_read_only: bool | None = None,
+            *,
             workdir: str | None = None,
         ) -> str | ToolOutcome | ToolOutputFileHandled:
-            """Run a command via non-login Bash (prepared env; pass ``["bash", "-lc", cmd]`` only if login startup is needed).
-
-            Returns stdout then stderr (all retained stderr on failure).
+            """Run a command via non-login Bash in the configured execution location.
 
             Args:
-                args: Shell command string (preferred; cd, &&, pipes, redirects), or argv list (no shell syntax).
-                tail: Omit (null) to let large output auto-spill to writable storage with a preview.
-                    Set only for the last N lines of each stream.
+                args: Shell command string (supports pipes and redirects), or argv list.
+                tail: Last N lines of each stream; omit for automatic output spill.
                 kill_after: Hard-kill the command and its process group after this many seconds.
-                worker: Named worker (1-32 lowercase letters/digits/hyphens); null uses normal worker.
-                resource_profile: Named worker size (small/standard/large; set on first call; null = default).
-                sandbox: Run named worker in isolated sandbox (scratch only unless mount_dir set; no creds/secrets/CLI grants).
-                mount_dir: Non-hidden workspace subdir to mount in sandbox (e.g. "scratch/job1"; "." and dot-segments refused; implies sandbox; writable mounts can still edit repo-local files like .git/hooks).
-                mount_read_only: Mount mount_dir read-only (requires mount_dir).
-                workdir: Existing directory for this call (absolute or relative to default CWD; ~ uses command HOME).
-
-            Returns:
-                The command output or an error message.
+                workdir: Existing starting directory, absolute or relative to the default CWD.
 
             """
-            refusal = self._refusal(
-                named_worker=(
-                    worker is not None
-                    or resource_profile is not None
-                    or sandbox is True
-                    or mount_dir is not None
-                    or mount_read_only is True
-                ),
-            )
             read_only = self._local_sandbox_active and self._local_sandbox == "read_only"
             request = active_tool_output_file_request() if self._local_sandbox_active else None
-            if refusal is not None:
-                result = _not_started(refusal)
+            if self._refuse_commands:
+                result = _not_started(_NO_WORKER_ERROR)
                 return ToolOutputFileHandled(result) if request is not None else result
             if read_only and request is not None and request.path is not None:
                 return ToolOutputFileHandled(
@@ -765,8 +760,8 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                 workdir,
                 subprocess_env,
                 local_policy=policy,
-                named_worker=worker is not None,
-                mount_read_only=bool(mount_read_only),
+                named_worker=self._named_execution is not None,
+                mount_read_only=self._named_execution == "read_only",
                 inline_only=False,
             )
             if (
@@ -776,6 +771,41 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
             ):
                 return ToolOutputFileHandled(result)
             return result
+
+        async def run_worker_command(
+            self,
+            worker: str,  # noqa: ARG002 - dispatched by the primary stand-in
+            args: str | list[str],  # noqa: ARG002 - dispatched by the primary stand-in
+            *,
+            resource_profile: ScriptResourceProfileName | None = None,  # noqa: ARG002 - dispatched by the primary stand-in
+            environment: str | None = None,  # noqa: ARG002 - dispatched by the primary stand-in
+            inputs: list[str] | None = None,  # noqa: ARG002 - dispatched by the primary stand-in
+            outputs: list[str] | None = None,  # noqa: ARG002 - dispatched by the primary stand-in
+            sandbox: bool | None = None,  # noqa: ARG002 - dispatched by the primary stand-in
+            mount_dir: str | None = None,  # noqa: ARG002 - dispatched by the primary stand-in
+            mount_read_only: bool | None = None,  # noqa: ARG002 - dispatched by the primary stand-in
+            workdir: str | None = None,  # noqa: ARG002 - dispatched by the primary stand-in
+            tail: int | None = None,  # noqa: ARG002 - dispatched by the primary stand-in
+            kill_after: int | None = None,  # noqa: ARG002 - dispatched by the primary stand-in
+        ) -> ToolOutcome:
+            """Run a command on an explicitly named worker.
+
+            Args:
+                worker: Name (1-32 lowercase letters, digits or hyphens).
+                args: Shell command string or argv list.
+                resource_profile: Compute size, selected on first use.
+                environment: Installed software, selected on first use; requires empty isolated scratch.
+                inputs: Workspace-relative files to stage without overwriting worker files; use fresh paths or a new worker.
+                outputs: Workspace-relative files to bring back on success without overwriting local files; use fresh paths.
+                sandbox: Isolate from the workspace and credentials.
+                mount_dir: Optional workspace subdirectory to mount in the sandbox.
+                mount_read_only: Mount that subdirectory read-only.
+                workdir: Starting directory on the worker.
+                tail: Last N lines of each stream; omit for automatic output spill.
+                kill_after: Stop after this many seconds of command execution.
+
+            """
+            return _not_started("Error: Explicit worker dispatch is unavailable in this context.")
 
         async def run_unsandboxed_shell_command(
             self,

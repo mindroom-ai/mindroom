@@ -27,12 +27,14 @@ ACTIVE_ADMIN = MIGRATIONS_DIR / "008_require_active_admin.sql"
 DROP_SUBSCRIPTION_LIMITS = MIGRATIONS_DIR / "009_drop_subscription_limits.sql"
 DROP_USAGE_METRICS = MIGRATIONS_DIR / "010_drop_usage_metrics.sql"
 SUBSCRIPTION_PRICE = MIGRATIONS_DIR / "011_subscription_price.sql"
+HOSTED_SIGNUP_HOOK = MIGRATIONS_DIR / "014_hosted_signup_hook.sql"
 
 SUPABASE_STANDINS = """
 DO $$ BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN CREATE ROLE anon NOLOGIN; END IF;
     IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN CREATE ROLE authenticated NOLOGIN; END IF;
     IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role') THEN CREATE ROLE service_role NOLOGIN BYPASSRLS; END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'supabase_auth_admin') THEN CREATE ROLE supabase_auth_admin NOLOGIN; END IF;
 END $$;
 CREATE SCHEMA auth;
 CREATE TABLE auth.users (id uuid PRIMARY KEY, email text, email_confirmed_at timestamptz, raw_user_meta_data jsonb DEFAULT '{}');
@@ -313,6 +315,93 @@ def test_member_writes_enforce_seats_and_keep_rows_private(postgres: Postgres) -
     """,
     )
     assert lifecycle.returncode == 0, lifecycle.stderr
+
+
+def test_hosted_signup_hook_requires_an_eligible_pending_invite(postgres: Postgres) -> None:
+    database = "hosted_signup"
+    postgres.create_database(database)
+    applied = postgres.apply(database, BASELINE, HOSTED_SIGNUP_HOOK)
+    assert applied.returncode == 0, applied.stderr
+
+    checked = postgres.run(
+        database,
+        f"""
+        INSERT INTO auth.users (id, email) VALUES ('{ACCOUNT_A}', 'owner@example.com'), ('{ACCOUNT_B}', 'b@example.com');
+        INSERT INTO subscriptions (id, account_id, tier, status)
+            VALUES ('10000000-0000-0000-0000-00000000000a', '{ACCOUNT_A}', 'family', 'active');
+        INSERT INTO instances (instance_id, account_id, subscription_id, multi_user_ready_at)
+            VALUES (42, '{ACCOUNT_A}', '10000000-0000-0000-0000-00000000000a', NOW());
+        CREATE TEMP TABLE before_signup AS SELECT * FROM write_instance_member(42, 'family', 2,
+            '{{"invited_email":"Invitee@Example.com","matrix_localpart":"invitee"}}');
+
+        DO $$ DECLARE hook regprocedure := 'hosted_signup.before_user_created(jsonb)'; caller oid; BEGIN
+            -- OID zero represents PUBLIC, not a login role.
+            FOREACH caller IN ARRAY ARRAY[0::oid, 'anon'::regrole::oid,
+                'authenticated'::regrole::oid, 'service_role'::regrole::oid] LOOP
+                ASSERT NOT has_schema_privilege(caller, 'hosted_signup', 'USAGE, CREATE');
+                ASSERT NOT has_function_privilege(caller, hook, 'EXECUTE');
+            END LOOP;
+            ASSERT NOT has_schema_privilege('supabase_auth_admin', 'hosted_signup', 'CREATE');
+            ASSERT NOT has_table_privilege('supabase_auth_admin', 'public.instance_members', 'SELECT, INSERT, UPDATE, DELETE');
+        END $$;
+
+        SET ROLE supabase_auth_admin;
+        DO $$ DECLARE denied jsonb := hosted_signup.before_user_created('{{}}'); BEGIN
+            ASSERT denied #> '{{error,http_code}}' = '403'::jsonb AND denied #>> '{{error,message}}' <> '';
+            ASSERT hosted_signup.before_user_created('{{"user":{{"email":" Invitee@Example.COM ",
+                "email_confirmed_at":null}}}}') = '{{}}'::jsonb, 'new email signup need not be confirmed yet';
+            ASSERT hosted_signup.before_user_created('{{"user":{{"email":"Invitee@Example.COM",
+                "app_metadata":{{"provider":"google"}}}}}}') = '{{}}'::jsonb, 'OAuth uses the same invited email';
+            ASSERT hosted_signup.before_user_created('{{"user":{{"email":"   "}}}}') = denied;
+            ASSERT hosted_signup.before_user_created('{{"user":{{"email":"invitee+alias@example.com"}}}}') = denied;
+            ASSERT hosted_signup.before_user_created('{{"user":{{"email":"outsider@example.com",
+                "app_metadata":{{"provider":"google"}},"user_metadata":{{"email":"invitee@example.com"}}}}}}') = denied;
+            ASSERT hosted_signup.before_user_created('{{"user":{{"user_metadata":{{"email":"invitee@example.com"}}}}}}') = denied;
+        END $$;
+        RESET ROLE;
+        DO $$ BEGIN
+            ASSERT (SELECT to_jsonb(m) FROM instance_members m) = (SELECT to_jsonb(b) FROM before_signup b),
+                'the hook never consumes or changes an invitation';
+        END $$;
+        """,
+    )
+    assert checked.returncode == 0, checked.stderr
+
+    trial = "UPDATE subscriptions SET status = 'trialing'"
+    for change, admitted in [
+        ("DELETE FROM instance_members", False),
+        ("UPDATE instance_members SET status = 'revoked'", False),
+        ("UPDATE instance_members SET revoked_at = NOW()", False),
+        ("UPDATE instance_members SET joined_at = NOW()", False),
+        (f"UPDATE instance_members SET account_id = '{ACCOUNT_B}'", False),
+        ("UPDATE instance_members SET role = 'owner'", False),
+        ("UPDATE instance_members SET invited_email = ' ' || invited_email", False),
+        ("UPDATE instances SET multi_user_ready_at = NULL", False),
+        ("UPDATE instances SET status = 'deprovisioned'", False),
+        (f"UPDATE accounts SET status = 'suspended' WHERE id = '{ACCOUNT_A}'", False),
+        (f"UPDATE accounts SET deleted_at = NOW() WHERE id = '{ACCOUNT_A}'", False),
+        (f"UPDATE subscriptions SET account_id = '{ACCOUNT_B}'", False),
+        ("UPDATE subscriptions SET tier = 'free'", False),
+        ("UPDATE subscriptions SET status = 'unpaid'", False),
+        (trial, False),
+        (f"{trial}, trial_ends_at = NOW()", False),
+        (f"{trial}, trial_ends_at = NOW() + INTERVAL '1 day'", True),
+        ("UPDATE subscriptions SET status = 'past_due', tier = 'future-tier'", True),
+    ]:
+        expected = "'{}'::jsonb" if admitted else "hosted_signup.before_user_created('{}')"
+        result = postgres.run(
+            database,
+            f"""
+            BEGIN;
+            {change};
+            SET LOCAL ROLE supabase_auth_admin;
+            DO $$ BEGIN
+                ASSERT hosted_signup.before_user_created('{{"user":{{"email":"invitee@example.com"}}}}') = {expected};
+            END $$;
+            ROLLBACK;
+            """,
+        )
+        assert result.returncode == 0, f"{change}: {result.stderr}"
 
 
 @pytest.mark.parametrize("delete_auth_user", [True, False])

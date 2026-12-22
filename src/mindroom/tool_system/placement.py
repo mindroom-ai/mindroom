@@ -8,8 +8,8 @@ from functools import cached_property
 from typing import TYPE_CHECKING
 
 from mindroom.config.tool_aliases import canonical_tool_name
+from mindroom.config.worker_backend import WorkerBackendKind, worker_backend_kind
 from mindroom.runtime_env_policy import SANDBOX_RUNTIME_ENV_BY_KEY
-from mindroom.workers.backend_kinds import WorkerBackendKind, worker_backend_kind
 
 if TYPE_CHECKING:
     from collections.abc import Collection

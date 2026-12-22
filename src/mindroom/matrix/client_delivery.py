@@ -68,8 +68,6 @@ class DeliveredMatrixEvent:
 
     event_id: str
     content_sent: dict[str, Any]
-    # Durable replies report a logical event ID above, but this ID belongs to the acknowledged row.
-    revision_event_id: str | None = None
 
 
 class MatrixDeliveryFailureKind(enum.Enum):
@@ -487,7 +485,7 @@ async def send_frozen_outcome(
         client,
         room_id,
         operation=operation,
-        verify_plaintext=wire_event_type == message_type and message_type != "m.reaction",
+        verify_plaintext=wire_event_type == "m.room.message",
     )
     if isinstance(room_encrypted, MatrixDeliveryFailure):
         return room_encrypted

@@ -352,6 +352,7 @@ class CallRoom:
                             "sender": turn.sender,
                             "text": turn.text,
                             **({"speaker": "others"} if turn.speaker == "others" else {}),
+                            **({"remote_speaker": turn.remote_speaker} if turn.remote_speaker is not None else {}),
                             **({"offset_seconds": turn.offset_seconds} if turn.offset_seconds is not None else {}),
                         }
                         for turn in transcript.turns

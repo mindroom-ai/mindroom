@@ -3,18 +3,13 @@
 from __future__ import annotations
 
 import json
-from typing import cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import nio
 import pytest
 
 from mindroom import interactive
-from mindroom.interactive_models import (
-    InteractiveSelection,
-    interactive_prompt_content,
-    interactive_prompt_from_content,
-)
+from mindroom.interactive_models import InteractiveSelection, interactive_prompt_from_content
 from mindroom.matrix.message_builder import markdown_to_html
 from tests.cpu_budget_helpers import cpu_budget
 from tests.runtime_fixture_helpers import make_matrix_client_mock
@@ -66,7 +61,6 @@ def test_nonfirst_recommendation_round_trips_through_frozen_metadata_and_matrix_
     payload = {
         "creator_agent": "exporter",
         "option_labels": {"1": "PDF", "2": "Archive", "📄": "PDF", "🗂️": "Archive"},
-        "option_order": ["📄", "🗂️"],
         "options": {"1": "pdf", "2": "zip", "📄": "pdf", "🗂️": "zip"},
         "question_text": "Which format?",
         "source_event_id": "$request",
@@ -77,7 +71,7 @@ def test_nonfirst_recommendation_round_trips_through_frozen_metadata_and_matrix_
     assert prompt is not None
     assert prompt.recommended_key == "🗂️"
 
-    # Missing and corrupt recommendations must still leave the same answerable question.
+    # Old payloads and corrupt hints must still decode as the same answerable question.
     old_content = interactive.build_prompt_content(
         plain.interactive_metadata,
         creator_agent="exporter",
@@ -97,70 +91,6 @@ def test_nonfirst_recommendation_round_trips_through_frozen_metadata_and_matrix_
         bad_content = {"io.mindroom.interactive": {**payload, "recommended_key": bad_key}}
         assert interactive.InteractiveMetadata.from_metadata(frozen) == plain.interactive_metadata
         assert interactive_prompt_from_content(bad_content) == old_prompt
-
-
-def test_option_order_keeps_distinct_reactions_for_identical_choices_after_maps_are_reordered() -> None:
-    """The exact pairing comes from the rendered choices, not either map's iteration order."""
-    text = """```interactive
-{"question":"Which one?","options":[{"emoji":"🟢","label":"Same","value":"same"},
-{"emoji":"🔴","label":"Same","value":"same"},{"emoji":"🔴","label":"Other","value":"other"}]}
-```"""
-    parsed = interactive.parse_and_format_interactive(text, extract_mapping=True)
-    assert parsed.interactive_metadata is not None
-    content = interactive.build_prompt_content(
-        parsed.interactive_metadata,
-        creator_agent="agent",
-        source_event_id="$src",
-    )
-    reordered = json.loads(json.dumps(content, sort_keys=True))
-    prompt = interactive_prompt_from_content(reordered)
-    assert prompt is not None
-    assert prompt.option_order == ("🟢", "🔴", "3️⃣")
-    assert interactive_prompt_content(prompt) == content
-    del reordered["io.mindroom.interactive"]["option_order"]
-    assert prompt == interactive_prompt_from_content(reordered)
-    assert prompt.option_order == ("🟢", "🔴", "3️⃣")
-
-
-@pytest.mark.parametrize(
-    "overrides",
-    [
-        pytest.param({"option_order": "🔵🔴"}, id="not-an-array"),
-        pytest.param({"option_order": ["🔵", 2]}, id="non-string"),
-        pytest.param({"option_order": ["🔵", "🔵"]}, id="duplicate"),
-        pytest.param({"option_order": ["🔵"]}, id="incomplete"),
-        pytest.param({"option_order": ["🔵", "2"]}, id="numeric"),
-        pytest.param({"option_order": ["🔵\ufe0f", "🔴"]}, id="nonexact-key"),
-        pytest.param({"option_order": ["🔴", "🔵"]}, id="swapped-values"),
-        pytest.param({"options": {"1": "blue", "3": "red", "🔵": "blue", "🔴": "red"}}, id="missing-alias"),
-        pytest.param({"options": {"1": "blue", "2": "red", "🔵": "blue", "🔴": "red", "02": "red"}}, id="extra-alias"),
-        pytest.param({"option_labels": {"1": "Red", "2": "Blue", "🔵": "Blue", "🔴": "Red"}}, id="swapped-labels"),
-        pytest.param(
-            {"option_labels": {"1": "Blue", "2": "Red", "🔵": "Blue", "🔴": "Red", "🟢": "Green"}},
-            id="extra-label",
-        ),
-    ],
-)
-def test_invalid_option_order_is_ignored_without_changing_legacy_prompt(overrides: dict[str, object]) -> None:
-    """An optional hint cannot turn malformed aliases into an ordered or different prompt."""
-    key = "io.mindroom.interactive"
-    payload = {
-        "creator_agent": "agent",
-        "question_text": "Which color?",
-        "source_event_id": "$src",
-        "options": {"1": "blue", "2": "red", "🔵": "blue", "🔴": "red"},
-        "option_labels": {"1": "Blue", "2": "Red", "🔵": "Blue", "🔴": "Red"},
-        "option_order": ["🔵", "🔴"],
-        **overrides,
-    }
-    prompt = interactive_prompt_from_content({key: payload})
-    del payload["option_order"]
-    legacy = interactive_prompt_from_content({key: payload})
-    assert prompt is not None
-    assert legacy is not None
-    assert prompt.option_order is legacy.option_order is None
-    assert prompt == legacy
-    assert interactive_prompt_content(prompt) == {key: payload}
 
 
 @pytest.mark.parametrize(
@@ -193,37 +123,24 @@ def test_unusable_recommendations_leave_the_question_unchanged(
     assert interactive.parse_and_format_interactive(block(advised), extract_mapping=True) == plain
 
 
-def test_option_order_uses_only_the_budget_left_by_the_recommendation(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Both optional hints pay for escaped emoji, with recommendation taking precedence."""
+def test_only_the_recommendation_is_dropped_if_it_overflows_the_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Budget for the escaped key exactly; one byte less still keeps the whole question."""
     text = '```interactive\n{"options":[{"emoji":"🗂️","label":"Archive","recommended":true}]}\n```'
-
-    def payload() -> dict[str, object]:
-        parsed = interactive.parse_and_format_interactive(text, extract_mapping=True)
-        assert parsed.interactive_metadata is not None
-        wire = interactive.build_prompt_content(
-            parsed.interactive_metadata,
-            creator_agent="agent",
-            source_event_id="$src",
-        )
-        return cast("dict[str, object]", wire["io.mindroom.interactive"])
-
-    def budget(fields: dict[str, object]) -> int:
-        charged = {key: value for key, value in fields.items() if key not in {"creator_agent", "source_event_id"}}
-        return len(json.dumps(charged, ensure_ascii=True, separators=(",", ":")))
-
-    full = payload()
-    assert full["option_order"] == ["🗂️"]
-    assert full["recommended_key"] == "🗂️"
-    monkeypatch.setattr(interactive, "_MAX_PROMPT_METADATA_BYTES", budget(full))
-    assert payload() == full
-    monkeypatch.setattr(interactive, "_MAX_PROMPT_METADATA_BYTES", budget(full) - 1)
-    recommended = {key: value for key, value in full.items() if key != "option_order"}
-    assert payload() == recommended
-    ordered = {key: value for key, value in full.items() if key != "recommended_key"}
-    monkeypatch.setattr(interactive, "_MAX_PROMPT_METADATA_BYTES", budget(ordered))
-    assert payload() == ordered
-    monkeypatch.setattr(interactive, "_MAX_PROMPT_METADATA_BYTES", budget(ordered) - 1)
-    assert payload() == {key: value for key, value in ordered.items() if key != "option_order"}
+    hinted = interactive.parse_and_format_interactive(text, extract_mapping=True)
+    assert hinted.interactive_metadata is not None
+    assert hinted.interactive_metadata.recommended_key == "🗂️"
+    payload = {
+        "question_text": hinted.interactive_metadata.question_text,
+        "options": hinted.interactive_metadata.option_map,
+        "option_labels": hinted.interactive_metadata.option_labels,
+        "recommended_key": "🗂️",
+    }
+    size = len(json.dumps(payload, ensure_ascii=True, separators=(",", ":")))
+    monkeypatch.setattr(interactive, "_MAX_PROMPT_METADATA_BYTES", size)
+    assert interactive.parse_and_format_interactive(text, extract_mapping=True) == hinted
+    monkeypatch.setattr(interactive, "_MAX_PROMPT_METADATA_BYTES", size - 1)
+    plain = interactive.parse_and_format_interactive(text.replace(',"recommended":true', ""), extract_mapping=True)
+    assert interactive.parse_and_format_interactive(text, extract_mapping=True) == plain
 
 
 @pytest.fixture

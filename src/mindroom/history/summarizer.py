@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import TYPE_CHECKING, Literal, NamedTuple
@@ -201,6 +203,22 @@ def _warn_model_load_failure(session_id: str, scope: HistoryScope, primary: str,
     )
 
 
+_SUMMARY_CONFIG_GUARD: ContextVar[tuple[str, Callable[[Config], None]] | None] = ContextVar(
+    "summary_config_guard",
+    default=None,
+)
+
+
+@contextmanager
+def summary_config_guard(session_id: str, validate: Callable[[Config], None]) -> Iterator[None]:
+    """Validate the route snapshot before loading a summarizer for this session, including after reload."""
+    token = _SUMMARY_CONFIG_GUARD.set((session_id, validate))
+    try:
+        yield
+    finally:
+        _SUMMARY_CONFIG_GUARD.reset(token)
+
+
 def load_summarizer(  # noqa: C901 - Keep route planning and initial provider promotion together.
     execution_plan: ResolvedHistoryExecutionPlan,
     history_settings: ResolvedHistorySettings,
@@ -217,6 +235,8 @@ def load_summarizer(  # noqa: C901 - Keep route planning and initial provider pr
     execution_identity: ToolExecutionIdentity | None = None,
 ) -> Summarizer:
     """Load the first usable summary model on a worker thread and plan the remaining routes."""
+    if (guard := _SUMMARY_CONFIG_GUARD.get()) is not None and guard[0] == session_id:
+        guard[1](config)
     plan = execution_plan
     assert plan.summary_input_budget_tokens is not None
     steer = format_compaction_focus(focus)
@@ -690,4 +710,5 @@ __all__ = [
     "load_summarizer",
     "summarize_chunk",
     "summarize_runs",
+    "summary_config_guard",
 ]

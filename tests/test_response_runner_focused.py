@@ -134,7 +134,7 @@ from mindroom.reply_presentation import (
     Segment,
     encode_presentation,
 )
-from mindroom.reply_turn.enrichment import prepare_memory_and_model_context
+from mindroom.reply_turn.enrichment import interrupted_attempt_model_prompt, prepare_memory_and_model_context
 from mindroom.reply_turn.inbox import InboxResponses
 from mindroom.reply_turn.locked_turn import LockedTurns
 from mindroom.reply_turn.request import PreparedResponseRuntime, ResponseRequest, response_typing_indicator
@@ -2002,6 +2002,63 @@ async def test_claimed_approval_non_interruption_uses_ordinary_settlement(
     settle_failure.assert_awaited_once_with(continuation, failure)
 
 
+@pytest.mark.parametrize(
+    "outcomes",
+    [
+        "interrupted",
+        "failed",
+        "failed interrupted",
+        "succeeded",
+        "succeeded failed",
+        "succeeded interrupted",
+        "succeeded failed interrupted",
+    ],
+)
+def test_replay_instructions_distinguish_recorded_tool_outcomes(outcomes: str) -> None:
+    """Tell a replay to trust known successes, inspect failures, and verify unconfirmed calls before claiming success."""
+    calls = {
+        "succeeded": ToolTraceEntry(type="tool_call_completed", tool_name="noop"),
+        "failed": ToolTraceEntry(
+            type="tool_call_completed",
+            tool_name="fetch",
+            result_preview="Offline",
+            is_error=True,
+        ),
+        "interrupted": ToolTraceEntry(type="tool_call_started", tool_name="save_file"),
+    }
+    prompt = interrupted_attempt_model_prompt(
+        "Do the work",
+        span_kind=rl.SpanKind.REPLAY,
+        stopped_work=(),
+        recorded=tuple(calls[outcome] for outcome in outcomes.split()),
+    )
+    assert prompt is not None
+    instruction = prompt.split('<item key="interrupted_attempt" cache_policy="volatile">\n', 1)[1].split("\n\n", 1)[0]
+    assert ("their effects stand" in instruction) is (outcomes == "succeeded")
+    assert ("finished tool calls that succeeded stand" in instruction.lower()) is (
+        "succeeded" in outcomes and outcomes != "succeeded"
+    )
+    for clause in (
+        "do not call a finished tool with side effects again",
+        "a read-only call whose shortened result is not enough may run again",
+    ):
+        assert (clause in instruction) is ("succeeded" in outcomes)
+    assert ("Failed calls did not complete successfully and may have had partial side effects" in instruction) is (
+        "failed" in outcomes
+    )
+    if outcomes == "failed":
+        assert "inspect the error and verify state before retrying a side-effecting action" in instruction
+        assert "unless the retry is known to be safe" in instruction
+    for clause in (
+        "its outcome is unknown",
+        "check whether it already took effect before repeating it",
+        "do not report it as succeeded unless verified",
+    ):
+        assert (clause in instruction) is ("interrupted" in outcomes)
+    if outcomes == "interrupted":
+        assert "started the tool calls below" in instruction
+
+
 def test_a_replay_account_lists_finished_and_running_tools_without_team_chrome(tmp_path: Path) -> None:
     """The replayed turn learns which tools of the stopped attempt finished and which may still have been running."""
     runner = unwrap_extracted_collaborator(_bot(tmp_path)._response_runner)
@@ -2025,7 +2082,8 @@ def test_a_replay_account_lists_finished_and_running_tools_without_team_chrome(t
     assert 'The `report` tool was still running with input preview "{\\"pages\\": 3}"' in account
     assert "Team Response" not in account
     assert "No team consensus" not in account
-    assert "their effects stand: do not call a finished tool with side effects again" in account
+    assert "finished tool calls that succeeded stand: do not call a finished tool with side effects again" in account
+    assert "do not report it as succeeded unless verified" in account
 
 
 @pytest.mark.asyncio
@@ -2376,20 +2434,7 @@ async def test_a_recovered_approval_answer_reports_what_its_final_showed(tmp_pat
         stage=DeliveryStage.FINAL,
         room_id="!room:localhost",
         thread_id="$thread",
-        payload={
-            "body": "* transformed",
-            "m.new_content": {
-                "body": "transformed",
-                "io.mindroom.interactive": {
-                    "creator_agent": "general",
-                    "question_text": "Rendered prompt",
-                    "options": {"1": "yes", "✅": "yes"},
-                    "option_labels": {"1": "Yes", "✅": "Yes"},
-                    "option_order": ["✅"],
-                    "source_event_id": "$source",
-                },
-            },
-        },
+        payload={"body": "* transformed", "m.new_content": {"body": "transformed"}},
         edits_event_id="$waiting",
     )
     await store.claim_matrix_delivery(delivery_id="$source", stage=DeliveryStage.FINAL)
@@ -2413,11 +2458,6 @@ async def test_a_recovered_approval_answer_reports_what_its_final_showed(tmp_pat
             replace(frozen, reply_id="reply-1", span_id="span-resume"),
         )
     assert restored.final_visible_body == "transformed"
-    assert restored.final_visible_event_id == "$waiting"
-    assert restored.revision_event_id == "$final"
-    assert restored.interactive_prompt is not None
-    assert restored.interactive_prompt.question_text == "Rendered prompt"
-    assert restored.interactive_prompt.option_order == ("✅",)
 
 
 @pytest.mark.asyncio
@@ -6052,55 +6092,6 @@ async def test_delivery_hook_sees_exposures_from_recall_and_tool_reads(
     assert delivered[0].turn_id == drafts[0].turn_id != drafts[1].turn_id
     expected_delivery = ("$stream" if streaming else "$sent1", "edited" if placeholder else "sent")
     assert (delivered[0].result.response_event_id, delivered[0].result.delivery_kind) == expected_delivery
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("streaming", [False, True], ids=["original", "edit"])
-async def test_after_response_hook_sees_the_acknowledged_interactive_revision(
-    tmp_path: Path,
-    streaming: bool,
-) -> None:
-    """The hook can render buttons tied to the event Matrix actually acknowledged."""
-    bot = _bot(tmp_path)
-    runner = unwrap_extracted_collaborator(bot._response_runner)
-    delivered: list[AfterResponseContext] = []
-
-    @hook(EVENT_MESSAGE_AFTER_RESPONSE)
-    async def after(ctx: AfterResponseContext) -> None:
-        delivered.append(ctx)
-
-    bot.orchestrator.hook_registry_state.registry = HookRegistry.from_plugins([_hook_plugin("prompt", [after])])
-    unique_room_send_responses(bot.client)
-    prompt = '```interactive\n{"question":"Choose?","options":[{"label":"Yes","value":"yes"}]}\n```'
-    with (
-        patch_response_runner_module(
-            stream_agent_response=streamed_answer(AsyncMock(return_value=prompt)),
-            should_use_streaming=AsyncMock(return_value=streaming),
-            typing_indicator=_noop_typing,
-        ),
-        nullcontext() if streaming else patch.object(DeliveryGateway, "send_text", new=AsyncMock(return_value=None)),
-    ):
-        await runner.generate_response(_plain_request(_target()))
-
-    (ctx,) = delivered
-    content = bot.client.room_send.await_args_list
-    messages = [call.kwargs["content"] for call in content if call.kwargs["message_type"] == "m.room.message"]
-    wire = messages[-1]
-    if streaming:
-        assert wire["m.relates_to"] == {"rel_type": "m.replace", "event_id": ctx.result.response_event_id}
-        wire = wire["m.new_content"]
-    assert ctx.result.response_event_id == "$sent1"
-    assert ctx.result.revision_event_id == f"$sent{len(messages)}"
-    assert (ctx.result.revision_event_id != ctx.result.response_event_id) == streaming
-    metadata = ctx.result.interactive_prompt
-    assert metadata is not None
-    assert metadata.question_text == "Choose?"
-    assert metadata.options["1"] == "yes"
-    assert metadata.option_order == ("❓",)
-    wire["io.mindroom.interactive"]["options"]["1"] = "changed"
-    wire["io.mindroom.interactive"]["option_order"][0] = "🔴"
-    assert metadata.options["1"] == "yes"
-    assert metadata.option_order == ("❓",)
 
 
 @pytest.mark.asyncio

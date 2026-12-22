@@ -224,7 +224,7 @@ It does not parse `SKILL.md` contents or evaluate skill eligibility, and it does
 
 `PLUGIN_API_VERSION` in `mindroom.plugin_api` is the version, as `(major, minor)`, of what this page and [Hooks](hooks.md) let plugins use: the manifest format, and the names they say to import from `mindroom.plugin_api` and the other modules they name.
 A change that only adds to the API bumps the minor version, so a plugin written for an earlier minor of the same major keeps working.
-Plugin API 1.72 adds [answering interactive questions](#answering-interactive-questions) and [reading full tool approval arguments](#reading-tool-approval-arguments).
+Plugin API 1.72 adds [`tool_approval_arguments`](#deciding-approvals-from-a-plugin) and [`answer_interactive_question`](#answering-interactive-questions-from-a-plugin).
 Plugin API 1.71 adds optional `ProviderCall.codex_usage_scope`, an opaque key for retained personal Codex usage attribution.
 It does not contain requester IDs, connection names, or credentials.
 Plugins that create provider attempts can leave it unset.
@@ -756,6 +756,9 @@ async def run_reads_first(ctx: ToolBeforeBatchContext) -> None:
 ```
 
 ### Redacting credentials
+
+The built-in `shell.run_worker_command` appears as `run_shell_command` to [tool hooks](hooks.md#gate), so existing shell policies continue to apply.
+Check `ctx.arguments.get("worker")` when your policy needs to distinguish a named-worker call.
 
 To keep or show text from a tool call, such as a shell command or a search query, without the credentials it may carry, pass it through `redact_sensitive_text` from `mindroom.plugin_api`, which needs plugin API 1.17:
 
@@ -1908,7 +1911,6 @@ Implement unused optional methods as no-ops, returning `None` or `MemoryEntrypoi
 
 An empty result or missing read is not a refusal; raise `MemoryNotFoundError(memory_id)` for a missing mutation target, `MemoryPolicyError()` to refuse access, and `MemoryBackendUnavailableError()` for an outage.
 The last two report `Memory access denied.` and `Memory backend unavailable.`, respectively; unexpected provider errors are reported as unavailable without their raw details.
-A refusal during automatic recall or entrypoint loading stops the reply before model dispatch, whereas a failed automatic save does not undo a delivered reply.
 Only put a safe partial-search notice in `MemorySearchOutcome.degraded_reason`, never a denial or a raw provider error.
 
 ### Prompt reuse and reply references
@@ -1918,11 +1920,17 @@ Opt into `supports_entrypoint_context` only for stable, file-like text safe for 
 Keep dynamic or audience-dependent material in recall, not the preamble.
 Turn-local placement does not erase replayed history, summaries, saved tool results, displayed progress, provider caches, or earlier replies, and a final transform cannot take back text already streamed or data already seen by the model.
 
+A denial or outage during automatic recall or entrypoint loading, including an entrypoint reload after compaction, aborts preparation of a fresh reply before its model request is dispatched.
+A refusal from a tool during generation affects only that operation, and a deferred save failure does not undo a delivered reply.
+These pre-generation checks do not cover resumed attempts that reuse stored prompts, prior history or summaries, or changes to the audience or policy after recall.
+
 Call `ctx.expose(token)` for every contribution you return to a reply, including recall, search, list, get, and any similar rows returned by add.
 For an entrypoint, record a reference to the entire reusable source on each turn it is read, even if MindRoom keeps its previous copy in the preamble.
 `ctx.turn_id` matches the response hooks for the same turn, including team member calls and replies resumed after approval, and is `None` outside a turn.
 `ctx.exposures` returns an immutable tuple of contributions so far, `()` for an empty reply ledger, or `None` when there is no reply ledger.
 A deferred `store_conversation` receives the completed reply's frozen tuple, including contributions after approval, and `ctx.expose()` has no effect there or on detached calls.
+Exposure records are provenance, not permission to publish.
+Plugin API 1.71 does not provide a send-time authorization hook that rechecks reply memory against the live audience.
 Use non-secret strings and see [Reply memory exposures](hooks.md#reply-memory-exposures) for the snapshots, approval retention, and delivered event ID.
 
 ## Event sources
@@ -2195,6 +2203,8 @@ A plugin that uses the bridge states `"mindroom_plugin_api": "1.21"` in its mani
 
 A route reaches a worker service of its own plugin, or a server the agent runs in its worker, such as a web app it started from its shell, through `await worker_relay(connection, target)` from `mindroom.plugin_http`.
 `target` is the `worker_target` of an `AgentWorkspace` that `agent()` or `agents()` returned, so the caller's room and agent checks have run, or one a tool of the plugin recorded, also [across restarts](#keeping-a-target-across-restarts).
+An `AgentWorkspace` obtained by room and agent reaches the normal worker.
+To relay to a server started in a [thread worker](deployment/sandbox-proxy.md#thread-workers), use the target captured by a tool in that turn rather than rebuilding it from the room and agent.
 A tool with `requires_primary_runtime=True` passes its plugin's [context](#plugin-context) instead of `connection`, and only its own agent's `resolve_worker_target()`, since the relay checks no caller.
 It never starts the worker: it answers 503 with `The agent's worker is not running.` until the agent's first tool call there or an `ensure_worker_service` starts it, and after idle cleanup stops it, and 503 without a dedicated worker backend.
 
@@ -2606,7 +2616,8 @@ async def on_button(approval_id: str, user_id: str, choice: str) -> None:
 ```
 
 Before offering an approve button, check `ctx.approval.approvable` and `ctx.approval.arguments_truncated`.
-If the preview is truncated but the card is approvable, direct the requester to the Matrix card to review the full arguments.
+If the preview is truncated but the card is approvable, show the requester the full arguments before they approve: `await tool_approval_arguments(approval_id, *, acting_user_id)` returns them as the card shows them, read from the card, or link to the Matrix card.
+It raises `ToolApprovalDecisionRefusedError` unless `acting_user_id` is the approval's requester, `LookupError` for an unknown or finished approval, and `RuntimeError` when MindRoom is not running, the card cannot be read, or it is called during a tool call.
 If the card is not approvable, offer only a deny button: approving raises `ToolApprovalDecisionRefusedError` without deciding the card, while denying still works.
 
 `await decide_tool_approval(approval_id, *, acting_user_id, approve, auto_approve_minutes=None, reason=None)` records the requester's decision and edits the card.
@@ -2624,48 +2635,30 @@ MindRoom trusts the `acting_user_id` it is given, so the plugin must verify who 
 **Security for Matrix-based plugins:** Verify the sender is a real human and ignore messages marked `io.mindroom.agent_authored`, even when their Matrix sender looks like the requester. Otherwise an agent could trigger approvals on a user's behalf.
 A plugin that uses it declares `"mindroom_plugin_api": "1.47"` in its manifest.
 
-### Reading tool approval arguments
+## Answering interactive questions from a plugin
 
-Call `await tool_approval_arguments(approval_id, acting_user_id=user_id)` from `mindroom.plugin_api` to show the complete reviewable arguments before asking the requester for a decision.
-It returns a fresh dictionary (possibly empty) from the pending approval's frozen, redacted card payload, including full arguments stored as an attachment in encrypted rooms.
-It never returns the truncated preview.
-It returns `None` if the card is missing, no longer pending, cannot be approved, or the requester does not have access.
-MindRoom verifies the exact card and checks that a currently joined identity of the requester can see it under the room's history policy, both before and after reading any attachment.
-In encrypted rooms or when sync coverage is incomplete, the card must be from the requester's current membership.
-MindRoom returns `None` when it cannot verify the card or rule out a redaction.
-If the runtime, membership check, or argument download is unavailable, it raises `RuntimeError`.
-The plugin must authenticate the requester and show these arguments only to them.
-Fetch the arguments when they open the review, not in a tool call or as part of an automatic decision.
+A plugin can offer the options of an agent's [interactive question](interactive.md) somewhere else, such as buttons in a chat app, by calling `answer_interactive_question` from `mindroom.plugin_api` when someone picks one:
 
-## Answering interactive questions
+```python
+from mindroom.plugin_api import InteractiveAnswerRefusedError, answer_interactive_question
 
-A trusted plugin can call `await answer_interactive_question(question_event_id, option, revision_event_id=revision_event_id, acting_user_id=user_id)` from `mindroom.plugin_api`.
-Read the question and both IDs from the [`message:after_response` result](hooks.md#message-objects) and keep them with the buttons you render.
-Pass the button's one-based `int` number, not an emoji, a string, or `bool`.
-To show reaction icons beside those numbered buttons, use the prompt's optional `option_order` rather than matching labels or values.
-For a Matrix original, the question and revision IDs match; for a replacement, use the original question ID and the edit's own ID.
-Do not fetch the latest revision when the person clicks: an old button must not answer a replacement question.
-The plugin must authenticate the human choosing the option. Use the Matrix ID that person verified with the plugin, not a user ID supplied alongside an unverified callback.
-MindRoom checks that one of the person's Matrix identities is joined to the room, can read both the question and its current edit under the room's history visibility, and can send a reply or reaction there.
-In an encrypted room the same identity must have been joined when both the question and its current edit were posted, because the agent's ability to decrypt earlier events does not show that the person has the historical keys.
-In encrypted rooms, replies use `m.room.encrypted` and reactions still use `m.reaction` for Matrix's send-power check.
-In a contact room, only the agent's owner or the counterparty can answer, and MindRoom checks agent access as the agent's owner.
 
-`InteractiveAnswerResult.status` is `"answered"`, `"already_answered"`, or `"not_found"`.
-An absent, unreadable, or replaced revision, an acting user with no joined identity, and an unavailable owning agent or one already gone from the room at lookup all return `"not_found"`.
-Only the winning answer includes `selected_key`, `selected_label`, and `selected_value`.
-MindRoom queues the normal answer turn in the question's conversation and publishes the winner for clients that display answered choices.
-Contact rooms skip winner publication and the Thinking placeholder, and the turn runs as the agent's owner under the contact's send rules.
-A joined requester who can read the question but lacks send power, agent access, or contact permission receives `InteractiveAnswerRefusedError` without learning the choice, answer status, or whether delivery is pending.
-Outside contact rooms, MindRoom also raises `InteractiveAnswerRefusedError` without consuming the answer if the agent lacks send power for the winner receipt (`io.mindroom.interactive_answer` in plaintext rooms or `m.room.encrypted` in encrypted rooms).
-Invalid input raises `TypeError` or `ValueError`.
-An unavailable primary runtime or Matrix state, a change of agent session after authorization, or calling from a tool raises `RuntimeError`.
-The call raises `RuntimeError` without waiting if the primary runtime is shutting down or has closed admission for reload.
-An authorized requester also receives a retryable `RuntimeError` if the question's delivery has not finished projecting or if the agent leaves the room during the claim.
-If a gap in the room's recent history still needs repair, the answer remains unclaimed and the call raises a retryable `RuntimeError`.
-After the repair budget is exhausted, MindRoom verifies the original and the exact revision in Matrix before accepting the click or resuming a pending answer.
-A missing or redacted event returns `"not_found"` for a click and stops a pending answer; a failed verification read is retryable.
-A plugin using either of these new APIs declares `"mindroom_plugin_api": "1.72"` in its manifest.
+async def on_button(question_event_id: str, user_id: str, option: int) -> None:
+    # user_id is the Matrix ID of the person who pressed the button, as the plugin verified it.
+    try:
+        await answer_interactive_question(question_event_id, acting_user_id=user_id, option=option)
+    except InteractiveAnswerRefusedError as error:
+        ...  # Show the person str(error), such as that an older open question needs an answer first.
+```
+
+`await answer_interactive_question(question_event_id, *, acting_user_id, option)` answers that question for that person: MindRoom posts the option number in the question's thread on their behalf, showing "<name> chose <number>: <label>", and the agent that asked continues.
+The posted number names its question, so it answers this one as a reaction on it would, even when older questions in the thread are still open.
+`question_event_id` is the Matrix event ID of the agent's message that shows the question, and `option` is the `int` shown beside the chosen option, from 1.
+It returns an `InteractiveAnswerResult` whose `status` is `"answered"` when the answer was posted, `"already_answered"` when the question was already answered, or `"not_found"` for an unknown question or one no longer open.
+It raises `InteractiveAnswerRefusedError` when `acting_user_id` is not a person who is joined to the question's room and allowed to use its agent there, or when the question has no such option.
+It raises `TypeError` if `option` is not an `int`, and `RuntimeError` if MindRoom is not running, no MindRoom account is in the room, the room's membership could not be verified, the answer could not be sent, or it is called during a tool call.
+MindRoom trusts the `acting_user_id` it is given, so the plugin must verify who answered before answering for them.
+A plugin that uses it declares `"mindroom_plugin_api": "1.72"` in its manifest.
 
 ## People, agents, and administrators
 

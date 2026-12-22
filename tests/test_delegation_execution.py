@@ -940,15 +940,17 @@ async def test_a_blocking_pause_shows_the_delegation_answered_before_it_as_compl
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("change_placement", [False, True], ids=["same-route", "changed-route"])
 async def test_a_call_gated_two_delegations_down_keeps_the_toolkit_of_the_agent_that_made_it(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    change_placement: bool,
 ) -> None:
     """The leader's card for a grandchild's gated call names the grandchild's toolkit, so the approved call runs."""
-    paths = _runtime_paths(tmp_path)
+    paths = replace(_runtime_paths(tmp_path), process_env={"MINDROOM_WORKER_BACKEND": "kubernetes"})
     config = _config(paths, child_tools=())
     config.agents["code"].delegate_to = ["writer"]
-    config.agents["writer"] = AgentConfig(display_name="Writer", tools=["report"])
+    config.agents["writer"] = AgentConfig(display_name="Writer", tools=["report"], thread_workers=True)
     with_responder_access(config, "writer", users=[REQUESTER])
     entity_ids(config, paths)
     identity = _leader_identity()
@@ -975,6 +977,25 @@ async def test_a_call_gated_two_delegations_down_keeps_the_toolkit_of_the_agent_
         )
         assert isinstance(paused, PausedAttempt)
         assert paused.toolkit_owners == {("writer", "write_report"): "report"}
+        if change_placement:
+            parent = _parent_record(config, paths, identity, "parent-run").to_dict()
+            [outer] = DelegationState.from_metadata(parent["metadata"]).children
+            outer_store = create_session_storage("code", config, paths, child_execution_identity(outer))
+            outer_run = outer_store.get_run(outer.run_id)
+            assert isinstance(outer_run, RunRecord)
+            [child] = DelegationState.from_metadata(outer_run.metadata).children
+            child_store = create_session_storage("writer", config, paths, child_execution_identity(child))
+            child_run = child_store.get_run(child.run_id)
+            assert isinstance(child_run, RunRecord)
+            current = config.model_copy(deep=True)
+            current.agents["writer"].thread_workers = False
+            with pytest.raises(ValueError, match=r"thread worker placement changed.*retry"):
+                await _approve_the_child_s_pending_call(current, paths, paused, "approval")
+            assert not report.written
+            assert child_store.get_run(child.run_id) == child_run
+            assert outer_store.get_run(outer.run_id) == outer_run
+            assert _parent_record(config, paths, identity, "parent-run").to_dict() == parent
+            return
         result = await _approve_the_child_s_pending_call(config, paths, paused, "approval")
 
     assert isinstance(result, CompletedApprovalRun)
@@ -1622,6 +1643,7 @@ async def test_member_delegation_gate_and_card_keep_the_member_call_id(tmp_path:
             agent_name="leader",
             config=config,
             approval_calls=None,
+            runtime_paths=paths,
         )
         asked = await execution._advance_delegation_call(
             requirement,
@@ -1643,6 +1665,7 @@ async def test_member_delegation_gate_and_card_keep_the_member_call_id(tmp_path:
             agent_name="leader",
             config=config,
             approval_calls=card,
+            runtime_paths=paths,
         )
         assert state.gates == {"code:call": False}
         denied = await execution._advance_delegation_call(

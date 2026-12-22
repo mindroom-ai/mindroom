@@ -83,7 +83,7 @@ def test_price_table_keys_models_by_their_recorded_provider_identity(tmp_path: P
             "codex": ModelConfig(provider="codex", id="gpt-6.1-sol"),
             "opus": ModelConfig(
                 provider="anthropic",
-                id="claude-opus-5-5",
+                id="claude-opus-5-6",
                 api_key="key",
                 pricing=ModelPricing(input=5, output=25),
             ),
@@ -96,10 +96,10 @@ def test_price_table_keys_models_by_their_recorded_provider_identity(tmp_path: P
     sol = build_model_provider(config, paths, "sol").identity
     opus = build_model_provider(config, paths, "opus").identity
     codex = build_model_provider(config, paths, "codex").identity
-    assert set(table) == {(sol.provider, "gpt-6.1-sol"), (opus.provider, "claude-opus-5-5")}
+    assert set(table) == {(sol.provider, "gpt-6.1-sol"), (opus.provider, "claude-opus-5-6")}
     assert (codex.provider, "gpt-6.1-sol") not in table
     assert table[(sol.provider, "gpt-6.1-sol")].input_includes_cache is True
-    assert table[(opus.provider, "claude-opus-5-5")].input_includes_cache is False
+    assert table[(opus.provider, "claude-opus-5-6")].input_includes_cache is False
 
 
 @pytest.mark.parametrize("provider", ["anthropic", "bedrock_claude", "vertexai_claude"])
@@ -111,7 +111,7 @@ def test_anthropic_family_providers_report_cache_outside_input(provider: str) ->
         models={
             "claude": ModelConfig(
                 provider=provider,
-                id="claude-sonnet-5-5",
+                id="claude-sonnet-5-6",
                 api_key="key" if provider == "anthropic" else None,
                 extra_kwargs=extra,
                 pricing=ModelPricing(input=3, output=15),

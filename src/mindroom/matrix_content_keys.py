@@ -19,12 +19,12 @@ __all__ = [
     "EDIT_REPLACEMENT_ONLY_CONTENT_KEYS",
     "EXTERNAL_TRIGGER_ID_KEY",
     "INLINE_MEDIA_CONTENT_KEY",
-    "INTERACTIVE_ANSWER_EVENT_TYPE",
     "MEMBER_NOTIFICATION_CONTENT_KEY",
     "NONTERMINAL_STREAM_STATUSES",
     "NON_TURN_META_NOTICE_CONTENT_KEYS",
     "REACTIVE_TRIGGER_ID_KEY",
     "REASONING_CONTENT_KEY",
+    "REPLY_ID_CONTENT_KEY",
     "RESOLVED_IN_TURN_KEY",
     "ROOM_THREAD_MODE_EVENT_TYPE",
     "ROUTE_DISPOSITION_KEY",
@@ -70,6 +70,7 @@ __all__ = [
     "UNFINISHED_REPLY_STATUSES",
     "UNREADABLE_EDIT_NOTICE",
     "UNREADABLE_SIDECAR_NOTICE",
+    "collapsed_reply_content",
     "is_member_notification",
     "is_no_reply_prefix",
     "is_silent_schedule_no_report_response",
@@ -109,7 +110,6 @@ SCHEDULED_TASK_ID_KEY = "io.mindroom.scheduled_task_id"
 REACTIVE_TRIGGER_ID_KEY = "io.mindroom.reactive_trigger.id"
 EXTERNAL_TRIGGER_ID_KEY = "io.mindroom.external_trigger.id"
 SILENT_SCHEDULE_EVENT_TYPE = "io.mindroom.scheduled.trigger"
-INTERACTIVE_ANSWER_EVENT_TYPE = "io.mindroom.interactive_answer"
 SILENT_SCHEDULE_RUN_EVENT_TYPE = "io.mindroom.scheduled.run"
 SILENT_SCHEDULE_RUN_CONTENT_KEY = "io.mindroom.scheduled_run"
 SILENT_SCHEDULE_CLEARTEXT_KEY = "io.mindroom.silent_scheduled"
@@ -141,8 +141,20 @@ def is_silent_schedule_no_report_response(response_text: str) -> bool:
 
 
 def without_no_report_lines(text: str) -> str:
-    """Return ``text`` without the lines that hold only the no-report token, which a reply never shows."""
+    """Return ``text`` without lines holding only the no-report token."""
     return "\n".join(line for line in text.splitlines() if not is_standalone_no_reply(line)).rstrip()
+
+
+def collapsed_reply_content(silent: bool) -> dict[str, bool | str]:
+    """Mark a live silent reply as a conversational notice without sending push notifications."""
+    if not silent:
+        return {}
+    return {
+        "msgtype": "m.notice",
+        "io.mindroom.start_collapsed": True,
+        SUPPRESS_PUSH_KEY: True,
+        CONVERSATION_CONTENT_KEY: True,
+    }
 
 
 STREAM_STATUS_KEY = "io.mindroom.stream_status"
@@ -178,6 +190,8 @@ COMPACTION_NOTICE_CONTENT_KEY = "io.mindroom.compaction"
 COMPACTIONS_CONTENT_KEY = "io.mindroom.compactions"
 SKILL_REVIEW_NOTICE_CONTENT_KEY = "io.mindroom.skill_review"
 TODO_POKE_CONTENT_KEY = "io.mindroom.todo_poke"
+# Opaque correlation for an original primary reply, not an authorization token.
+REPLY_ID_CONTENT_KEY = "io.mindroom.reply_id"
 UI_ACTION_CONTENT_KEY = "io.mindroom.ui_action"
 MEMBER_NOTIFICATION_CONTENT_KEY = "io.mindroom.member_notification"
 # MindRoom runtime meta notices that are never conversation turns (excludes thread summaries).

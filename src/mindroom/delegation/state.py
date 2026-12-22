@@ -281,6 +281,9 @@ class DelegationChild:
     workflow_run_id: str | None = None
     workflow_node_key: str | None = None
     workflow_generation: int | None = None
+    # LEGACY_COMPAT: Snapshots before workflow session forks lack a policy pin and remain ordinary delegations.
+    # Coverage: tests/test_legacy_delegation_snapshots.py::test_every_reader_reads_a_rewritten_snapshot_as_the_release_before_the_rewrite_did.
+    workflow_fork_policy: str | None = None
     # Defaults also read snapshots written before per-turn cost limits existed.
     max_cost_usd: float | None = None
     node_timeout_seconds: float | None = None
@@ -308,6 +311,14 @@ class DelegationChild:
             and self.workflow_generation is not None
         ):
             return self.workflow_run_id, self.workflow_node_key, self.workflow_generation
+        return None
+
+    def fork_follow_up_refusal(self, workflow_run_id: str | None) -> str | None:
+        """Keep a fork-owned conversation in the run that owns its lineage and budget."""
+        if self.workflow_fork_policy is not None and (
+            workflow_run_id is None or workflow_run_id != self.workflow_run_id
+        ):
+            return "Cannot continue a workflow session fork outside its owning run; use the branch's ask() instead."
         return None
 
     def adopt_retained_attempt(self, retained: DelegationChild) -> None:

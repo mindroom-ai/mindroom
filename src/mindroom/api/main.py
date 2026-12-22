@@ -98,6 +98,7 @@ from mindroom.origins import BUNDLED_CONNECTIONS_ORIGIN, allowed_client_origins
 from mindroom.personal_agents import read_personal_agent_user_ids
 from mindroom.runtime_env_policy import COMPUTER_ALLOWED_ORIGINS_ENV
 from mindroom.runtime_state import get_runtime_state
+from mindroom.tool_system.dedicated_threads import WORKER_PROXY_CALL_EXECUTOR
 from mindroom.usage.codex_connections import CodexUsageReader
 from mindroom.workers.runtime import (
     idle_worker_cleanup_owner,
@@ -332,12 +333,19 @@ def _cleanup_workers_once(
     *,
     touch_live_workers: Callable[[WorkerBackend], None],
     held_worker_keys: frozenset[str] = frozenset(),
+    auxiliary_scratch: bool = False,
+    cancelled: threading.Event | None = None,
 ) -> int:
     """Run one worker maintenance pass when a backend is configured; return how many idle workers it cleaned."""
-    worker_lease = lease_configured_primary_worker_manager(runtime_paths)
+    if cancelled is not None and cancelled.is_set():
+        return 0
+    worker_lease = lease_configured_primary_worker_manager(runtime_paths, auxiliary_scratch=auxiliary_scratch)
     if worker_lease is None:
         return 0
     with worker_lease as worker_manager:
+        # First use can block in Kubernetes startup fencing, even before there is a manager to maintain.
+        if cancelled is not None and cancelled.is_set():
+            return 0
         maintenance = maintain_leased_workers(
             worker_manager,
             touch_live_workers=touch_live_workers,
@@ -364,31 +372,72 @@ async def _worker_cleanup_loop(
     *,
     touch_live_workers: Callable[[WorkerBackend], None],
     idle_poll_interval_seconds: float = 1.0,
+    auxiliary_scratch: bool = False,
 ) -> None:
     """Periodically clean idle workers using the app's current runtime paths, owning this process's cleanup meanwhile."""
-    with idle_worker_cleanup_owner():
+
+    def run_pass(
+        runtime_paths: constants.RuntimePaths,
+        held_worker_keys: frozenset[str],
+        cancelled: threading.Event | None = None,
+    ) -> None:
+        try:
+            _cleanup_workers_once(
+                runtime_paths,
+                touch_live_workers=touch_live_workers,
+                held_worker_keys=held_worker_keys,
+                auxiliary_scratch=auxiliary_scratch,
+                cancelled=cancelled,
+            )
+        except Exception:
+            # Log even if the auxiliary daemon thread finishes after its async waiter was cancelled.
+            logger.exception("Background worker cleanup failed", auxiliary_scratch=auxiliary_scratch)
+
+    with idle_worker_cleanup_owner(auxiliary_scratch=auxiliary_scratch):
         while not stop_event.is_set():
             runtime_paths = _app_runtime_paths(api_app)
-            interval_seconds = worker_cleanup_interval_seconds(runtime_paths)
-            if interval_seconds <= 0:
-                try:
-                    await asyncio.wait_for(stop_event.wait(), timeout=idle_poll_interval_seconds)
-                    break
-                except TimeoutError:
-                    continue
+            interval = worker_cleanup_interval_seconds(runtime_paths, auxiliary_scratch=auxiliary_scratch)
             try:
-                await asyncio.wait_for(stop_event.wait(), timeout=interval_seconds)
-                break
+                await asyncio.wait_for(stop_event.wait(), timeout=interval or idle_poll_interval_seconds)
             except TimeoutError:
+                if not interval:
+                    continue
+            else:
+                break
+
+            if stop_event.is_set():
+                break
+            runtime_paths = _app_runtime_paths(api_app)
+            if not worker_cleanup_interval_seconds(runtime_paths, auxiliary_scratch=auxiliary_scratch):
+                continue
+            held_worker_keys = (
+                frozenset()
+                if auxiliary_scratch
+                else active_computer_worker_keys(api_app) | active_tailnet_ssh_worker_keys(api_app)
+            )
+            if auxiliary_scratch:
+                # Await each pass, but do not make Docker's executor shutdown join stalled Kubernetes I/O.
+                cancelled = threading.Event()
                 try:
-                    await asyncio.to_thread(
-                        _cleanup_workers_once,
-                        _app_runtime_paths(api_app),
-                        touch_live_workers=touch_live_workers,
-                        held_worker_keys=active_computer_worker_keys(api_app) | active_tailnet_ssh_worker_keys(api_app),
+                    await asyncio.get_running_loop().run_in_executor(
+                        WORKER_PROXY_CALL_EXECUTOR,
+                        run_pass,
+                        runtime_paths,
+                        held_worker_keys,
+                        cancelled,
                     )
-                except Exception:
-                    logger.exception("Background worker cleanup failed")
+                finally:
+                    cancelled.set()
+            else:
+                await asyncio.to_thread(run_pass, runtime_paths, held_worker_keys)
+
+
+async def _auxiliary_scratch_cleanup_loop(stop_event: asyncio.Event, api_app: FastAPI) -> None:
+    """Report a stopped scratch loop without taking Docker and the dashboard down with it."""
+    try:
+        await _worker_cleanup_loop(stop_event, api_app, touch_live_workers=lambda _: None, auxiliary_scratch=True)
+    except Exception:
+        logger.exception("Auxiliary scratch cleanup loop stopped unexpectedly")
 
 
 def _app_context(api_app: FastAPI) -> ApiSnapshot:
@@ -456,18 +505,24 @@ async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
     worker_cleanup = asyncio.create_task(
         _worker_cleanup_loop(stop_event, _app, touch_live_workers=runtime.script_worker_keepalive),
     )
-
-    async with gateway_lifespan(_app):
-        yield
-
-    app_state.connections_sessions = None
-    withdraw_computer_runtime(_app)
-    stop_event.set()
-    worker_cleanup.cancel()
-    with suppress(asyncio.CancelledError):
-        await worker_cleanup
-    close_usage_export_runner(_app)
-    await close_dictation_http_client(_app)
+    scratch_cleanup = asyncio.create_task(_auxiliary_scratch_cleanup_loop(stop_event, _app))
+    try:
+        async with gateway_lifespan(_app):
+            yield
+    finally:
+        app_state.connections_sessions = None
+        withdraw_computer_runtime(_app)
+        stop_event.set()
+        worker_cleanup.cancel()
+        scratch_cleanup.cancel()
+        try:
+            # Drain the isolated scratch task before surfacing any unexpected failure from ordinary cleanup.
+            for cleanup in (scratch_cleanup, worker_cleanup):
+                with suppress(asyncio.CancelledError):
+                    await cleanup
+        finally:
+            close_usage_export_runner(_app)
+            await close_dictation_http_client(_app)
 
 
 def bind_external_trigger_runtime(

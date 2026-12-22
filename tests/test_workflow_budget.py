@@ -1800,10 +1800,16 @@ def main(args):
     submit = nodes_module.submit_node
     first_submitted = asyncio.Event()
 
-    async def ordered_submit(engine: WorkflowEngine, attempt: ScriptRunRecord, request: NodeRequest) -> NodeReceipt:
+    async def ordered_submit(
+        engine: WorkflowEngine,
+        attempt: ScriptRunRecord,
+        request: NodeRequest,
+        *,
+        continuation: str | None = None,
+    ) -> NodeReceipt:
         if request.kind in {"agent", "tool"} and request.kind != first:
             await first_submitted.wait()
-        receipt = await submit(engine, attempt, request)
+        receipt = await submit(engine, attempt, request, continuation=continuation)
         if request.kind == first:
             first_submitted.set()
         return receipt

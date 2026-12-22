@@ -107,17 +107,18 @@ Leave Connections open until it shows **Connected**; future replies use your Cod
 **Reconnect** keeps your existing sign-in until a new one succeeds, and **Disconnect** removes it from MindRoom.
 If your operator configured [named Codex connections](configuration/models.md#separate-work-and-personal-codex-sign-ins), sign in to each row with the intended ChatGPT account, then choose one of that row's listed models when you want to use it.
 **Cancel**, **Reconnect**, and **Disconnect** affect only that row; if a model is removed, you can still disconnect its saved sign-in.
-Connected cards show the last reported allowance remaining for the current sign-in, if available.
+Connected cards show the remaining allowance and reset time for each active window, if available.
+Opening **Model accounts** or finishing sign-in checks OpenAI for allowance on eligible connections, reusing readings up to a minute old.
+Select **Refresh status** to check OpenAI again without waiting for that minute, unless a live check just succeeded.
 A stale reading is last known, not live, and a window disappears at its reported reset time rather than guessing how much is left after reset.
-Select **Show usage** for the reported reset times and seven-day token details across configured rows.
+Select **Show usage** for seven-day token details across configured rows.
 Each configured row then shows reported tokens for that connection over the last seven days, from currently configured agents and other visible sessions.
 Removing an agent can lower this total even if its sessions are still on disk.
 If any usage snapshots could not be read, the row warns that the displayed total may be incomplete.
 Unreadable snapshots do not necessarily mean tokens are missing from that total.
 This is not an estimate of your subscription allowance; older untracked requests and API fallbacks are not included.
 The last reported time refers to the allowance reading as a whole, not the reset of any individual window.
-Connections never contacts Codex to refresh those limits.
-After completing or canceling sign-in or disconnecting, select **Show usage** again for token details.
+After refreshing status, completing or canceling sign-in, or disconnecting, select **Show usage** again for token details.
 
 If your login is missing or no longer works, eligible replies use the configured fallback and MindRoom posts a one-time notice; without a fallback, sign in and retry the reply.
 Background system tasks without a requester identity, such as routing and thread summaries, use the configured fallback model instead of a personal Codex sign-in.

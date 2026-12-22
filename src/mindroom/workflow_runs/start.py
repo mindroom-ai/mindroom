@@ -219,6 +219,7 @@ async def reserve_workflow(  # noqa: C901 - reserve and bind under the same call
         resource_profile=arguments.get("resource_profile"),
         runtime_seconds_left=hours * 3600 if hours else None,
         origin_job_id=origin,
+        scratch_workers=engine.scratch_workers,
         owner=origin,
         job_id=job_id,
         parent_run_id=outer[0] if outer else None,

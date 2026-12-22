@@ -250,6 +250,18 @@ def test_rehydration_cannot_infer_owner(context: ToolRuntimeContext, field: str,
         _support(context).context_for_identity(replace(context.execution_identity, **{field: value}))
 
 
+def test_background_gateway_keeps_the_normal_worker_in_a_thread(context: ToolRuntimeContext) -> None:
+    """Rebuilding a script's Matrix owner does not move calls to a reply's worker."""
+    context.config.agents[context.agent_name].thread_workers = True
+    paths = replace(context.runtime_paths, process_env={"MINDROOM_WORKER_BACKEND": "kubernetes"})
+    context = replace(context, runtime_paths=paths)
+    rebuilt = _support(context).context_for_identity(context.execution_identity)
+    assert rebuilt is not None
+    assert rebuilt.execution_identity == context.execution_identity
+    assert context.worker_target().thread_worker_key is not None
+    assert rebuilt.worker_target().thread_worker_key is None
+
+
 def _workflow(context: ToolRuntimeContext, restrictions: TurnRestrictions) -> WorkflowRun:
     return WorkflowRun(
         run_id="wf-" + "a" * 32,
@@ -391,10 +403,11 @@ def test_tool_runtime_context_field_classification() -> None:
             "correlation_id message_received_depth membership_turn_id source_kind silent hook_source "
             "turn_id parent_turn_id automation_origin"
         ),  # source journal and run/approval records
+        # Interactive reply provenance is rebuilt from verified ingress, not carried by a detached identity.
         "turn_local": (
             "active_model_name attachment_ids runtime_attachment_ids runtime_media_attachments "
             "tool_function_filter tool_output_paths tool_calls_shown _matrix_reply_available _resolved_thread_ids "
-            "_memory_exposures _memory_exposure_turn_id"
+            "_memory_exposures _memory_exposure_turn_id _background_worker _interactive_reply_author"
         ),
     }
     classification = {name: kind for kind, names in by_kind.items() for name in names.split()}

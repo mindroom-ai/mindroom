@@ -25,9 +25,6 @@ Turn handling applies the general [architecture principles](../dev/2026-04-15-mi
 The gate-to-dispatch seam is one-way: the gate hands dispatch each turn together with what dispatch may know about the queue it left, so dispatch never holds the gate and the gate is built after the dispatcher it calls.
 The queued notices of follow-ups still waiting behind a flushed batch are a snapshot taken at the flush, but whether the queue holds another run stays a live read, because dispatch asks after awaiting the turn's context and a message admitted meanwhile must still keep a newer message from absorbing the turn out of receipt order.
 An interactive selection crosses the gate as a value its owner runs after the gate, not as a closure.
-A plugin answer instead claims the visible prompt revision and inserts its runtime source in one journal transaction.
-Replay enters the same coalescing barrier so the answer cannot overtake earlier messages from its requester.
-Its synthetic source has no visible Matrix event to mark as waiting and never becomes the source of a subsequent Matrix prompt.
 
 The dispatch-to-execution seam is one-way too: dispatch hands the runner immutable values, and the runner assembles the final payload itself after it takes the lifecycle lock.
 A callback that runs payload building back inside turn dispatch after the lock was rejected, because data must cross the seam as values, not closures.
@@ -64,7 +61,6 @@ Interactive selections:
 - The selecting source, not the reusable question event, is the turn's execution and deduplication identity.
 - The selection's history ends at the selecting source while the question stays the reply target, so clarification in between remains available.
 - An interactive reaction stays pending while its detached response owns the selection, so a restart can replay it until delivery is durable.
-- Matrix assigns a new prompt's event ID, so an answer can recognize a pending create only after we know that exact ID; an edit already has its target before sending.
 
 When the current event is in thread history, its turn's history is bounded at that event, so later entries cannot enter a backlog turn's context or displace its earlier history from the budget.
 
@@ -204,7 +200,7 @@ Clients consume approval events under these rules, which this repository's code 
 - Clients associate approval history with the response through `response_event_id`, never by tool names or argument similarity.
   A paused reply's cards always carry it.
   A background job's card for the reply's own tool call carries it when that reply showed an event before making the call, and names the job in `background_run_id` as `tool-job:<job_id>`, the `job_id` of the call's job handle.
-  A job card without it names no reply: a background subagent's card, whose call is the child's, or a card for a call made before its reply showed an event, such as every card of a silent schedule, a contact turn, or a participation-judged turn that does not stream, and the card of a call that is the first output of a turn that compacts first.
+  A job card without it names no reply: a background subagent's card, whose call is the child's, or a card for a call made before its reply showed an event, such as a card of a contact turn or a participation-judged turn that does not stream, and the card of a call that is the first output of a turn that compacts first.
   The field names the reply, not the call: an edit regenerates a reply in place, so a job its earlier generation started can still hold a pending card naming the same event as the new generation's cards, and a client prefers the job that the call's job handle names when the call has one.
 - Clients render compact history from the original event plus its latest same-sender terminal edit, taking complete argument evidence from the original, inline or as its Matrix attachment, because terminal edits omit it.
 - Only the originating grant card carries mutable auto-approval controls, and revocation or expiry never changes the historical authorization of calls the grant covered.
