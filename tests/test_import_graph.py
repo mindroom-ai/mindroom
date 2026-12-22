@@ -298,7 +298,7 @@ def test_slim_entry_point_import_contract(module: str) -> None:
 
 
 def test_bare_loop_resumes_sync_tool_without_matrix() -> None:
-    """Neither loading the bare driver nor running a confirmed tool needs Matrix delivery."""
+    """Neither loading the bare driver nor running a confirmed tool needs the host or Matrix delivery."""
     probe = """
 import asyncio
 import sys
@@ -307,13 +307,21 @@ from dataclasses import replace
 
 blocked_imports = []
 
-class BlockMatrix:
+class BlockHost:
     def find_spec(self, fullname, path, target=None):
-        if fullname in ("mindroom.matrix", "nio"):
+        if fullname in (
+            "mindroom.config",
+            "mindroom.credentials",
+            "mindroom.event_journal",
+            "mindroom.matrix",
+            "mindroom.oauth",
+            "mindroom.workers",
+            "nio",
+        ):
             blocked_imports.append(fullname)
             raise AssertionError(f"Unexpected import: {fullname}")
 
-sys.meta_path.insert(0, BlockMatrix())
+sys.meta_path.insert(0, BlockHost())
 from mindroom.agent_loop.run import resume_agent, run_agent
 from mindroom.agent_loop.model_loop import EMPTY_REQUEST, NO_HOOKS
 from mindroom.history.request_messages import build_resume_request
@@ -373,6 +381,19 @@ async def main():
 asyncio.run(main())
 """
     _run_script(probe, cwd=Path(__file__).resolve().parents[1])
+
+
+@pytest.mark.parametrize("module", ["mindroom.providers.openai.chat", "mindroom.providers.anthropic.messages"])
+def test_chat_adapters_import_without_hooks_or_matrix(module: str) -> None:
+    """Recognizing transient context for prompt caching needs neither hooks nor Matrix."""
+    probe = f"""
+import importlib, sys
+
+sys.modules["mindroom.hooks"] = None
+sys.modules["mindroom.matrix"] = None
+importlib.import_module({module!r})
+"""
+    _run_script(probe)
 
 
 def test_plugin_api_defers_memory_storage() -> None:

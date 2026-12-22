@@ -27,6 +27,8 @@ logger = get_logger(__name__)
 
 COMPACTION_STATUS_KEY = "compaction_status"
 CONTEXT_GAUGE_KEY = "context_budget"
+_TRANSIENT_CONTEXT_OPEN = "<mindroom_transient_context>"
+_TRANSIENT_CONTEXT_CLOSE = "</mindroom_transient_context>"
 
 
 def stable_serialize(value: object) -> str:
@@ -106,6 +108,23 @@ def is_consumable_runtime_event(message: Message) -> bool:
 def wake_prompt_event(meta: MessageMeta | None) -> Literal["wake"] | None:
     """Preserve provenance only for a runtime wake used as the prompt."""
     return "wake" if meta is not None and meta.runtime_event == "wake" else None
+
+
+def render_transient_context(parts: Sequence[str]) -> str:
+    """Wrap per-turn MindRoom context, such as memory results, transient enrichment, or notes, in one block."""
+    body = "\n\n".join(part for part in parts if part)
+    if not body:
+        return ""
+    return f"{_TRANSIENT_CONTEXT_OPEN}\n{body}\n{_TRANSIENT_CONTEXT_CLOSE}"
+
+
+def is_transient_context(text: object) -> bool:
+    """Return whether text is a block produced by ``render_transient_context``."""
+    return (
+        isinstance(text, str)
+        and text.startswith(f"{_TRANSIENT_CONTEXT_OPEN}\n")
+        and text.endswith(f"\n{_TRANSIENT_CONTEXT_CLOSE}")
+    )
 
 
 def is_standing_turn_context(message: Message) -> bool:
@@ -491,7 +510,9 @@ __all__ = [
     "is_point_in_time_notice",
     "is_queued_notice_message",
     "is_standing_turn_context",
+    "is_transient_context",
     "media_items",
+    "render_transient_context",
     "stable_serialize",
     "stored_tool_call",
     "system_text",

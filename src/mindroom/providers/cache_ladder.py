@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from mindroom.hooks.enrichment import is_transient_context
+from mindroom.llm.messages import is_transient_context
 from mindroom.providers.claude_wire_blocks import TOOL_SEARCH_TOOL_TYPE, RebuiltBlock, as_dict
 
 if TYPE_CHECKING:

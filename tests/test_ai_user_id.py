@@ -42,11 +42,7 @@ from mindroom.history.interrupted_replay import is_interrupted_replay_run
 from mindroom.history.request_messages import TurnMessages
 from mindroom.history.turn_recorder import TurnRecorder
 from mindroom.history.types import PreparedHistoryState
-from mindroom.hooks.enrichment import (
-    render_enrichment_block,
-    render_system_enrichment_block,
-    render_transient_context,
-)
+from mindroom.hooks.enrichment import render_enrichment_block, render_system_enrichment_block
 from mindroom.hooks.types import EnrichmentItem
 from mindroom.knowledge.availability import KnowledgeAvailability
 from mindroom.knowledge.utils import KnowledgeAvailabilityDetail
@@ -54,7 +50,7 @@ from mindroom.llm.errors import ProviderError, ProviderUnavailable
 from mindroom.llm.events import ToolStarted
 from mindroom.llm.media import File
 from mindroom.llm.message_meta import MessageMeta, ModelProvenance
-from mindroom.llm.messages import Message
+from mindroom.llm.messages import Message, render_transient_context
 from mindroom.llm.provider import TextDelta, TurnCompleted, UsageReported
 from mindroom.llm.runs import RunRecord, RunRequirement, RunStatus, TeamRunRecord, ToolExecution
 from mindroom.llm.usage import MessageMetrics, ModelMetrics, RunMetrics, TokenCounts

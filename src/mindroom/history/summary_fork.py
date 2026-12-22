@@ -10,9 +10,8 @@ from mindroom.history.policy import fork_input_limit_tokens
 from mindroom.history.request_messages import request_layout, scope_history_messages
 from mindroom.history.summary_message import compaction_summary_text, is_scope_summary
 from mindroom.history.types import replayed_summary_text
-from mindroom.hooks.enrichment import render_transient_context
 from mindroom.llm.errors import WarmCacheUnavailableError
-from mindroom.llm.messages import Message
+from mindroom.llm.messages import Message, render_transient_context
 from mindroom.llm.prompt_cache import prompt_activity_window
 from mindroom.llm.provider import ModelRequest, answering_identity
 from mindroom.llm.request_identity import is_v2_stamp, message_digest

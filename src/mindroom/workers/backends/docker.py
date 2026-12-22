@@ -938,8 +938,9 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
         now: float | None = None,
         startup_count: int | None = None,
         incarnation: str | None = None,
+        stop: bool = True,
     ) -> WorkerHandle:
-        """Persist a failed worker startup or execution state."""
+        """Record a failed worker startup or execution, optionally leaving the worker running."""
         # A worker's record counts its starts for as long as its key exists, so the count tells them apart.
         del incarnation
         timestamp = time.time() if now is None else now
@@ -952,7 +953,7 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
             if startup_count is not None and metadata.lifecycle.startup_count != startup_count:
                 # The request failed on a container this worker has since replaced.
                 return self._to_handle(metadata, None, now=timestamp, paths=paths)
-            return self._record_failure_locked(paths, metadata, failure_reason, now=timestamp)
+            return self._record_failure_locked(paths, metadata, failure_reason, now=timestamp, stop=stop)
 
     def _worker_paths(self, worker_key: str) -> _DockerWorkerPaths:
         return _docker_worker_paths(self._workers_root, worker_dir_name(worker_key))
@@ -1417,12 +1418,14 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
         failure_reason: str,
         *,
         now: float,
+        stop: bool = True,
     ) -> WorkerHandle:
         self._invalidate_ready_worker(metadata.worker_key)
         container = self._read_owned_container(metadata.worker_key)
-        self._stop_container(container)
-        metadata.lifecycle = mark_worker_failed(metadata.lifecycle, now=now, failure_reason=failure_reason)
-        self._save_metadata(paths, metadata)
+        if stop:
+            self._stop_container(container)
+            metadata.lifecycle = mark_worker_failed(metadata.lifecycle, now=now, failure_reason=failure_reason)
+            self._save_metadata(paths, metadata)
         return self._to_handle(metadata, container, now=now, paths=paths)
 
     def _control_token(self, worker_key: str) -> str:

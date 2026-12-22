@@ -57,7 +57,6 @@ from mindroom.history.warm_frames import (
     remember_fork_frame,
     warm_frame_key,
 )
-from mindroom.hooks.enrichment import is_transient_context
 from mindroom.llm.errors import (
     MALFORMED_TOOL_CALL,
     QUOTA_EXHAUSTED,
@@ -72,7 +71,7 @@ from mindroom.llm.errors import (
 from mindroom.llm.events import RunFinished
 from mindroom.llm.media import Image
 from mindroom.llm.message_meta import MessageMeta, ModelProvenance
-from mindroom.llm.messages import Message
+from mindroom.llm.messages import Message, is_transient_context
 from mindroom.llm.prompt_cache import (
     ELASTIC_PROMPT_CACHE,
     EXTENDED_PROMPT_CACHE,

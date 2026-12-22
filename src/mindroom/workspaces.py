@@ -22,6 +22,7 @@ from mindroom.path_confinement import (
     open_directory_within_root,
     open_regular_file_within_root,
     resolve_path_within_root,
+    resolve_relative_path_within_root_preserving_leaf,
 )
 from mindroom.runtime_env_policy import SANDBOX_RUNTIME_ENV_BY_KEY
 from mindroom.tool_system.worker_routing import private_root_name
@@ -42,7 +43,6 @@ __all__ = [
     "iter_local_copy_source_entries",
     "linked_agents_directory",
     "resolve_agent_workspace_from_scope",
-    "resolve_relative_path_within_root_preserving_leaf",
     "resolve_workspace_relative_path",
     "runs_in_sandbox_runner",
     "validate_local_copy_source_dir",
@@ -164,23 +164,6 @@ def resolve_workspace_relative_path(
     except ValueError:
         msg = f"{field_name} must stay within the workspace root: {root.expanduser().resolve()}"
         raise ValueError(msg) from None
-
-
-def resolve_relative_path_within_root_preserving_leaf(
-    root: Path,
-    relative_path: str | Path,
-    *,
-    field_name: str,
-    root_label: str = "canonical root",
-) -> Path:
-    """Resolve one relative path under a canonical root without following the final component."""
-    lexical_root = root.expanduser()
-    try:
-        resolved = resolve_path_within_root(lexical_root, relative_path, symlinks="preserve_leaf")
-    except ValueError:
-        msg = f"{field_name} must stay within the {root_label}: {lexical_root.resolve()}"
-        raise ValueError(msg) from None
-    return resolved if Path(relative_path) == Path() else lexical_root / relative_path
 
 
 def validate_workspace_template_dir(template_dir: Path) -> Path:

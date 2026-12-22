@@ -6,7 +6,7 @@ import html
 from typing import TYPE_CHECKING, Literal
 
 from mindroom.llm.message_meta import MessageMeta
-from mindroom.llm.messages import Message
+from mindroom.llm.messages import Message, render_transient_context
 
 from .types import EnrichmentItem
 
@@ -15,16 +15,12 @@ if TYPE_CHECKING:
 
 __all__ = [
     "continuation_notice_message",
-    "is_transient_context",
     "render_enrichment_block",
     "render_system_enrichment_block",
-    "render_transient_context",
     "runtime_enrichment_message",
     "strip_enrichment_blocks",
 ]
 
-_TRANSIENT_CONTEXT_OPEN = "<mindroom_transient_context>"
-_TRANSIENT_CONTEXT_CLOSE = "</mindroom_transient_context>"
 _MESSAGE_CONTEXT_OPEN = "<mindroom_message_context>"
 _MESSAGE_CONTEXT_CLOSE = "</mindroom_message_context>"
 
@@ -84,23 +80,6 @@ def strip_enrichment_blocks(text: str) -> str:
     pieces[1:] = [_after_block(piece) for piece in pieces[1:]]
     pieces[1:-1] = [piece.rstrip() for piece in pieces[1:-1]]
     return "\n\n".join(piece for piece in pieces if piece)
-
-
-def render_transient_context(parts: Sequence[str]) -> str:
-    """Wrap per-turn MindRoom context, such as memory results, transient enrichment, or notes, in one block."""
-    body = "\n\n".join(part for part in parts if part)
-    if not body:
-        return ""
-    return f"{_TRANSIENT_CONTEXT_OPEN}\n{body}\n{_TRANSIENT_CONTEXT_CLOSE}"
-
-
-def is_transient_context(text: object) -> bool:
-    """Return whether text is a block produced by ``render_transient_context``."""
-    return (
-        isinstance(text, str)
-        and text.startswith(f"{_TRANSIENT_CONTEXT_OPEN}\n")
-        and text.endswith(f"\n{_TRANSIENT_CONTEXT_CLOSE}")
-    )
 
 
 def runtime_enrichment_message(key: str, text: str, *, event: Literal["notice", "handoff", "continuation"]) -> Message:

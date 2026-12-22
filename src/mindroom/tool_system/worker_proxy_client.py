@@ -273,9 +273,9 @@ def _record_proxy_exception_for_worker(
 ) -> None:
     """Record one failed request against the worker unless the worker answered that the request was at fault.
 
-    A worker that refused a request says why in a typed failure, so only that failure's kind, a timeout, or a
-    connection that never got an answer decide; any other HTTP error, such as a missing route or a rejected token,
-    and a broken or malformed answer mean the worker cannot serve this primary.
+    Typed failures follow their reported kind, and timeouts only refresh last use. A connection that is refused or
+    breaks does not identify the serving pod, so ask the backend to recheck readiness on next use. Untyped HTTP
+    errors and invalid or missing result bodies still stop dedicated workers.
     """
     if worker_handle is None:
         return
@@ -295,6 +295,7 @@ def _record_proxy_exception_for_worker(
         str(exc),
         startup_count=worker_handle.startup_count,
         incarnation=worker_handle.incarnation,
+        stop=not isinstance(exc, httpx.TransportError),
     )
 
 

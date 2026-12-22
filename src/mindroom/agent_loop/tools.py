@@ -8,7 +8,8 @@ from dataclasses import dataclass, field, replace
 from time import monotonic
 from typing import TYPE_CHECKING, Any, cast
 
-from mindroom.goal_mode import goal_start_error, is_goal_action, is_goal_start
+from mindroom.goal_mode import is_goal_action, is_goal_start
+from mindroom.goal_rules import goal_start_error
 from mindroom.llm.events import ToolProgress
 from mindroom.llm.messages import MEDIA_FOLLOW_UP_TEXT, Message
 from mindroom.llm.runs import FailingTool, ToolExecution

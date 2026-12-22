@@ -41,6 +41,7 @@ __all__ = [
     "open_regular_file_within_root",
     "read_regular_file_within_root",
     "resolve_path_within_root",
+    "resolve_relative_path_within_root_preserving_leaf",
     "sweep_generated_output",
     "write_file_within_root",
 ]
@@ -251,6 +252,23 @@ def resolve_path_within_root(
     if not resolved.is_relative_to(canonical_root):
         raise ValueError(message)
     return resolved
+
+
+def resolve_relative_path_within_root_preserving_leaf(
+    root: Path,
+    relative_path: str | Path,
+    *,
+    field_name: str,
+    root_label: str = "canonical root",
+) -> Path:
+    """Resolve one relative path under a canonical root without following the final component."""
+    lexical_root = root.expanduser()
+    try:
+        resolved = resolve_path_within_root(lexical_root, relative_path, symlinks="preserve_leaf")
+    except ValueError:
+        msg = f"{field_name} must stay within the {root_label}: {lexical_root.resolve()}"
+        raise ValueError(msg) from None
+    return resolved if Path(relative_path) == Path() else lexical_root / relative_path
 
 
 def _relative_parts(path: str | Path) -> tuple[str, ...]:

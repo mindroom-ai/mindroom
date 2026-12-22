@@ -22,7 +22,7 @@ from mindroom.delegation.personas import _inline_persona
 from mindroom.dispatch_source import ScheduledHistoryBudget
 from mindroom.history.session_context import ScopeSessionContext
 from mindroom.history.types import HistoryScope, ScopeSummary
-from mindroom.hooks.enrichment import render_transient_context
+from mindroom.llm.messages import render_transient_context
 from mindroom.llm.prompt_cache import PromptCachePolicy
 from mindroom.memory._backend import resolve_memory_backend
 from mindroom.memory.contracts import MemoryBackendUnavailableError, MemoryPolicyError

@@ -4,13 +4,9 @@ from __future__ import annotations
 
 import pytest
 
-from mindroom.hooks.enrichment import (
-    is_transient_context,
-    render_enrichment_block,
-    render_transient_context,
-    strip_enrichment_blocks,
-)
+from mindroom.hooks.enrichment import render_enrichment_block, strip_enrichment_blocks
 from mindroom.hooks.types import EnrichmentItem
+from mindroom.llm.messages import is_transient_context, render_transient_context
 from tests.cpu_budget_helpers import cpu_budget
 
 
