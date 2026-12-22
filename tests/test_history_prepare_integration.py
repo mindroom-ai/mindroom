@@ -38,11 +38,10 @@ from mindroom.history.storage import read_scope_seen_event_ids, read_scope_state
 from mindroom.history.summary_input import build_summary_input
 from mindroom.history.summary_message import is_compaction_summary
 from mindroom.history.types import HistoryPolicy, HistoryScope, PreparedHistoryState, with_force_compaction
-from mindroom.hooks.enrichment import render_transient_context
 from mindroom.llm.events import RunFinished
 from mindroom.llm.media import Audio, File, Image, Video
 from mindroom.llm.message_meta import MessageMeta
-from mindroom.llm.messages import Message, stable_serialize, system_text
+from mindroom.llm.messages import Message, render_transient_context, stable_serialize, system_text
 from mindroom.llm.provider import TokenCounter, TurnCompleted
 from mindroom.llm.runs import RunStatus
 from mindroom.media_inputs import MediaInputs

@@ -5910,7 +5910,6 @@ depends_on = [
     "mindroom.history.request_messages",
     "mindroom.history.summary_message",
     "mindroom.history.types",
-    "mindroom.hooks.enrichment",
     "mindroom.llm",
     "mindroom.providers.names",
 ]
@@ -6075,7 +6074,7 @@ visibility = ["mindroom.providers.anthropic.messages", "mindroom.providers.claud
 
 [[modules]]
 path = "mindroom.providers.cache_ladder"
-depends_on = ["mindroom.hooks.enrichment", "mindroom.providers.claude_wire_blocks"]
+depends_on = ["mindroom.llm", "mindroom.providers.claude_wire_blocks"]
 visibility = ["mindroom.providers.anthropic.prompt_cache", "mindroom.providers.openai.openrouter_cache"]
 
 [[modules]]
@@ -15061,7 +15060,6 @@ depends_on = [
     "mindroom.agent_loop",
     "mindroom.history.message_content",
     "mindroom.history.summary_message",
-    "mindroom.hooks.enrichment",
     "mindroom.json_utils",
     "mindroom.judgment.state",
     "mindroom.llm",

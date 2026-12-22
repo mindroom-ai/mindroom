@@ -42,10 +42,9 @@ from mindroom.constants import primary_records_dir, resolve_runtime_paths
 from mindroom.dispatch_source import HOOK_SOURCE_KIND
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.error_handling import MinimalModeUnavailableError, describe_reply_error
-from mindroom.hooks.enrichment import is_transient_context
 from mindroom.hooks.types import EnrichmentItem
 from mindroom.llm.events import RunFinished
-from mindroom.llm.messages import Message, system_text
+from mindroom.llm.messages import Message, is_transient_context, system_text
 from mindroom.llm.provider import DeferredTools
 from mindroom.mcp.config import MCPServerConfig
 from mindroom.mcp.manager import MCPServerManager

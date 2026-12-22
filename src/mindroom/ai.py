@@ -60,15 +60,11 @@ from mindroom.history.runtime import note_prepared_history_timing
 from mindroom.history.session_context import ScopeSessionContext, load_scope_session
 from mindroom.history.tool_output_lookup import bind_tool_output_reader
 from mindroom.history.types import HistoryScope
-from mindroom.hooks.enrichment import (
-    render_enrichment_block,
-    render_system_enrichment_block,
-    render_transient_context,
-)
+from mindroom.hooks.enrichment import render_enrichment_block, render_system_enrichment_block
 from mindroom.knowledge.utils import resolve_agent_knowledge_access_async
 from mindroom.llm.events import RunFinished, ToolCompleted, ToolProgress, ToolStarted
 from mindroom.llm.message_meta import EMPTY_META
-from mindroom.llm.messages import Message, is_parent_steering_message, wake_prompt_event
+from mindroom.llm.messages import Message, is_parent_steering_message, render_transient_context, wake_prompt_event
 from mindroom.llm.prompt_cache import PromptCachePolicy
 from mindroom.llm.provider import ReasoningDelta, ReasoningReset, TextDelta
 from mindroom.llm.request_context import RequestAttribution, bind_llm_request_log_context

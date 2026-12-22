@@ -382,6 +382,19 @@ asyncio.run(main())
     _run_script(probe, cwd=Path(__file__).resolve().parents[1])
 
 
+@pytest.mark.parametrize("module", ["mindroom.providers.openai.chat", "mindroom.providers.anthropic.messages"])
+def test_chat_adapters_import_without_hooks_or_matrix(module: str) -> None:
+    """Recognizing transient context for prompt caching needs neither hooks nor Matrix."""
+    probe = f"""
+import importlib, sys
+
+sys.modules["mindroom.hooks"] = None
+sys.modules["mindroom.matrix"] = None
+importlib.import_module({module!r})
+"""
+    _run_script(probe)
+
+
 def test_plugin_api_defers_memory_storage() -> None:
     """Importing public memory contracts must not import the concrete adapters."""
     _assert_probe_clean(

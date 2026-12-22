@@ -29,9 +29,9 @@ from mindroom.goal_mode import (
     stateless_completion,
 )
 from mindroom.history.interrupted_replay import stored_prompt_index
-from mindroom.hooks.enrichment import continuation_notice_message, render_enrichment_block, render_transient_context
+from mindroom.hooks.enrichment import continuation_notice_message, render_enrichment_block
 from mindroom.hooks.types import EnrichmentItem
-from mindroom.llm.messages import Message
+from mindroom.llm.messages import Message, render_transient_context
 from mindroom.reply_scope import current_span
 from mindroom.run_metadata_keys import MATRIX_SOURCE_EVENT_REVISIONS_METADATA_KEY
 from mindroom.tool_jobs.control import job_owns_execution
