@@ -403,7 +403,7 @@ async def test_a_failure_after_the_approved_call_ends_the_reply_with_its_note_on
 ) -> None:
     """The approval gets the run's own exception, and the reply shows what it showed before, then one error note.
 
-    A recoverable failure keeps the run as history; an unexpected one keeps an interrupted replay.
+    A failure a later request can follow keeps the run as history; an unexpected one stores it as failed.
     """
     error, note, recoverable = _FAILURES[failure]
     async with _chat(tmp_path, monkeypatch, _publish(), [raising(error)]) as chat:
@@ -684,7 +684,7 @@ def _tool_results(request: ModelRequest) -> dict[str | None, str]:
             marks=pytest.mark.xfail(
                 strict=True,
                 raises=AssertionError,
-                reason="A resumed subagent binds no agent CLI for its shell.",
+                reason="A resumed run binds no agent CLI for its shell.",
             ),
         ),
     ],

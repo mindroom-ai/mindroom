@@ -43,6 +43,7 @@ from mindroom.delegation.records import DelegationRecordLocator, DelegationRecor
 from mindroom.delegation.recovery import cancel_approval_delegations
 from mindroom.delegation.sessions import load_retained_subagent_turn, reserve_subagent_turn
 from mindroom.delegation.state import DELEGATION_STATE_KEY, DelegationState, child_execution_identity
+from mindroom.history.interrupted_replay import is_interrupted_replay_run
 from mindroom.history.storage import append_compaction_chunk, new_scope_session, read_chunk_basis
 from mindroom.history.types import HistoryScope
 from mindroom.llm.errors import ModelOutputLimitError, ProviderError
@@ -1116,7 +1117,11 @@ async def test_delegated_approval_preserves_redacted_provider_failure(
                 await continuation
             assert report.written == ["written"]
             failed = _parent_record(config, paths, identity, "parent-run")
-            assert failed.status is RunStatus.error
+            assert failed.status is RunStatus.completed
+            assert is_interrupted_replay_run(failed)
+            assert "child result" in (failed.content or "")
+            assert "provider connection lost" not in (failed.content or "")
+            assert "example-secret" not in json.dumps(failed.to_dict())
             return
         result = await continuation
 

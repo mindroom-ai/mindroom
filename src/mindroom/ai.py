@@ -2029,6 +2029,7 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
         continuation_state: TurnContinuationRunState,
     ) -> AsyncGenerator[AIStreamChunk | AttemptResolved]:
         """Stream one agent attempt, ending with its ``AttemptResolved`` sentinel."""
+        nonlocal ctx
         paused = run.paused
         state = _StreamingAttemptState(
             tool_tracker=StreamingToolTracker(preview_limits=config.defaults.tool_trace_preview.to_limits()),
@@ -2095,6 +2096,9 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
         record = state.terminal.record
         tools = tuple(record.tools or ()) if record is not None else ()
         if paused is not None and record is not None:
+            # A later attempt must see the delegation state as the resume settled it.
+            ctx = replace(ctx, matrix_run_metadata=record.metadata)
+            run.record.prompt_folded |= stored_turn_input(record.messages).prompt_folded
             for chunk in _finish_paused_agent_run(state, record):
                 yield chunk
             new_ids = {entry.tool_call_id for entry in state.completed_tools[earlier_completions:]}
