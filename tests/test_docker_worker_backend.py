@@ -7,6 +7,7 @@ import copy
 import hashlib
 import json
 import os
+import ssl
 import subprocess
 import sys
 import textwrap
@@ -18,6 +19,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Literal, Never
 
+import certifi
 import httpx
 import pytest
 import yaml
@@ -7694,68 +7696,38 @@ def test_docker_backend_ready_cache_ttl_tradeoff_for_external_projected_asset_ed
     assert second_container.removed == 1
 
 
-def test_open_health_http_client_reuses_default_ssl_context_and_respects_monkeypatch(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    """Health checks cache default and stat-keyed SSL_CERT_FILE contexts, bypass SSL_CERT_DIR, and respect patches."""
-    import certifi  # noqa: PLC0415
-
-    docker_backend_module._cached_default_ssl_context.cache_clear()
-    created_contexts: list[object] = []
-    real_create_ssl_context = httpx.create_ssl_context
-
-    def _tracking_create_ssl_context(*, verify: bool = True) -> object:
-        assert verify is True
-        ctx = real_create_ssl_context(verify=True)
-        created_contexts.append(ctx)
-        return ctx
-
-    monkeypatch.setattr(httpx, "create_ssl_context", _tracking_create_ssl_context)
+def test_health_client_follows_the_current_ca_bundle(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Health checks share an unchanged CA bundle, load a replaced one, and honor SSL_CERT_FILE."""
+    old_root, new_root, operator_root = ssl.create_default_context(cafile=certifi.where()).get_ca_certs(
+        binary_form=True,
+    )[:3]
+    bundle = tmp_path / "default.pem"
+    bundle.write_text(ssl.DER_cert_to_PEM_cert(old_root))
+    monkeypatch.setattr(certifi, "where", lambda: str(bundle))
     monkeypatch.delenv("SSL_CERT_FILE", raising=False)
     monkeypatch.delenv("SSL_CERT_DIR", raising=False)
 
-    with (
-        docker_backend_module._open_health_http_client(timeout=5.0) as first,
-        docker_backend_module._open_health_http_client(timeout=5.0) as second,
-    ):
-        assert first._transport._pool._ssl_context is second._transport._pool._ssl_context
-    assert len(created_contexts) == 1
+    def client_context() -> ssl.SSLContext:
+        with docker_backend_module._open_health_http_client(timeout=5.0) as client:
+            return client._transport._pool._ssl_context
 
-    # Unchanged SSL_CERT_FILE reuses the cached SSLContext; replacing the file at the same path reloads it.
-    ca_bytes = Path(certifi.where()).read_bytes()
-    ca_file = tmp_path / "ca.pem"
-    ca_file.write_bytes(ca_bytes)
-    monkeypatch.setenv("SSL_CERT_FILE", str(ca_file))
-    with (
-        docker_backend_module._open_health_http_client(timeout=5.0) as file_first,
-        docker_backend_module._open_health_http_client(timeout=5.0) as file_second,
-    ):
-        assert file_first._transport._pool._ssl_context is file_second._transport._pool._ssl_context
-        assert file_first._transport._pool._ssl_context is not created_contexts[0]
-    assert len(created_contexts) == 2
+    original = client_context()
+    assert original.get_ca_certs(binary_form=True) == [old_root]
+    assert client_context() is original
 
-    rotated_ca = tmp_path / "ca-rotated.pem"
-    rotated_ca.write_bytes(ca_bytes + b"\n")
-    rotated_ca.replace(ca_file)
-    with (
-        docker_backend_module._open_health_http_client(timeout=5.0) as rotated_first,
-        docker_backend_module._open_health_http_client(timeout=5.0) as rotated_second,
-    ):
-        assert rotated_first._transport._pool._ssl_context is rotated_second._transport._pool._ssl_context
-        assert rotated_first._transport._pool._ssl_context is not created_contexts[1]
-    assert len(created_contexts) == 3
+    replacement = tmp_path / "replacement.pem"
+    replacement.write_text(ssl.DER_cert_to_PEM_cert(new_root))
+    replacement.replace(bundle)
+    assert client_context().get_ca_certs(binary_form=True) == [new_root]
 
-    # Setting SSL_CERT_DIR bypasses caching on every call.
-    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
-    monkeypatch.setenv("SSL_CERT_DIR", str(tmp_path))
-    with (
-        docker_backend_module._open_health_http_client(timeout=5.0) as dir_first,
-        docker_backend_module._open_health_http_client(timeout=5.0) as dir_second,
-    ):
-        assert dir_first._transport._pool._ssl_context is not dir_second._transport._pool._ssl_context
-    assert len(created_contexts) == 5
+    operator_bundle = tmp_path / "operator.pem"
+    operator_bundle.write_text(ssl.DER_cert_to_PEM_cert(operator_root))
+    monkeypatch.setenv("SSL_CERT_FILE", str(operator_bundle))
+    assert client_context().get_ca_certs(binary_form=True) == [operator_root]
 
+
+def test_health_client_passes_only_the_timeout_to_a_patched_client(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A replaced httpx.Client keeps its own TLS settings."""
     seen_kwargs: list[dict[str, object]] = []
 
     def _patched_client(**kwargs: object) -> contextlib.nullcontext[None]:
@@ -7766,4 +7738,3 @@ def test_open_health_http_client_reuses_default_ssl_context_and_respects_monkeyp
     with docker_backend_module._open_health_http_client(timeout=3.0):
         pass
     assert seen_kwargs == [{"timeout": 3.0}]
-    docker_backend_module._cached_default_ssl_context.cache_clear()
