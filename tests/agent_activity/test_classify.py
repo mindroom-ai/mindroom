@@ -103,6 +103,7 @@ def test_poll_and_reminder_mutations_are_external_writes(name: str, writes: tupl
         ("mem0_add", (None,), ()),
         ("mem0_delete_all", (None,), ()),
         ("mem0_read", (), ("search", "get_all")),
+        ("personal_status", ("set", "clear"), ()),
     ],
 )
 def test_hosted_writes_only(name: str, writes: tuple[str | None, ...], reads: tuple[str | None, ...]) -> None:

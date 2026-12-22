@@ -22,6 +22,7 @@ This page also covers automatic thread summaries.
 - [`react`] - Add an emoji reaction to a message in the current room, and do nothing else.
 - [`email_invite`] - Invite people to the current room by email, after someone who may invite approves.
 - [`reminders`](#reminders) - Get a private reminder about a Matrix message.
+- [`personal_status`](#personal-status) - Let an agent set what you are up to for a while.
 - [`thread_model`](../configuration/models.md#thread_model) - List models or show, switch, and reset the current thread's model override.
 - [`matrix_api`] - Low-level Matrix event, state, redaction, and search calls with explicit IDs.
 - [`matrix_user`] - Read Matrix as a personal agent's owner and, when they ask, write as them.
@@ -60,6 +61,20 @@ Reminders belong to the requester and arrive in a private encrypted direct messa
   Supply notes yourself rather than having the agent copy from the source message.
   Shared-room replies hide notes, and creating or updating a reminder for another room there also hides its source details.
 - `cancel` uses the `reminder_id` to cancel your pending reminder.
+
+## Personal Status
+
+Tell your agents "on my way", "tired" or "focus mode" once, and every agent and team that answers your messages takes it into account until it ends.
+
+- `/now` shows your status, `/now on my way 45m` sets it, and `/now clear` removes it.
+  The length can be `45m`, `2h`, `1h30m` or `1d`, from 1 minute to 7 days; without one the status lasts 2 hours.
+- An agent with `personal_status` in its `tools` can set or clear a status when you say what you are up to.
+  It never changes a status you set yourself.
+- You can also set it, and keep, change or discard an agent's, in MindRoom Chat.
+
+You have one status everywhere, of at most 200 characters on one line.
+It is not secret: agents see it with your own messages and may mention it in a shared room.
+Scheduled runs and voice calls do not get it.
 
 ## [`matrix_room`]
 

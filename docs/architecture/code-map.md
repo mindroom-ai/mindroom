@@ -57,6 +57,8 @@ Matrix sync callback
 | `orchestration/rooms.py` | Managed room setup through the owner account: room creation, policy, invitations, root Space, server emoji room, and bot memberships |
 | `orchestration/accounts.py` | Managed Matrix accounts: the internal user's and each configured entity's, localpart collisions checked before any is created, then the identity registry validated |
 | `orchestration/storage_preparation.py` | Every startup migration, in the one order they depend on, before anything reads the storage root |
+| `personal_status/store.py` | Each person's one short status and its end time; an agent's write leaves what the person set |
+| `api/personal_status.py`, `commands/now_command.py`, `custom_tools/personal_status.py` | The status in MindRoom Chat, `/now`, and the opt-in agent tool; `reply_turn/enrichment.py` adds its line to a person's own turns |
 | `reminders/legacy_migration.py` | One-time relocation of the old root-level SQLite reminders database into `tracking/` at startup or first store access, with WAL recovery before publication |
 | `orchestration/turn_recovery.py` | When each bot replays the turn-journal work it left pending: once the bots its turns need completed their first sync |
 | `config/bundle.py` | Native staged bundle validation, drift protection, directory publication, and recovery journals |
@@ -904,6 +906,7 @@ A database converted from the Agno layout keeps its pre-conversion copy beside i
 `tracking/contacts.json` holds the contacts between personal agents and people, written only by the primary.
 `tracking/agent_activity.sqlite` is the primary-written, retention-bounded native activity audit index.
 Approval rows keep metadata and link to the Matrix card without copying its arguments.
+`tracking/personal_status.json` holds each person's current status text, its end time, and the agent that set it.
 `tracking/listening_markers.json` holds where each listening agent has heard each listened room up to.
 `tracking/tailnet_ssh.json` holds link IDs, hostnames, and host private keys by worker key; only the primary writes it, and no worker mounts it.
 `call_transcripts/calls.db` holds live and recently ended calls between people, each call's lines until its transcript message is posted, what each call's row was last edited to say, who paused each call and since when, and when each person's app last checked in to each call.

@@ -5995,6 +5995,7 @@ This page lists the built-in commands and covers `/help`, `/hi`, `/config`, and 
 | `/help [topic]` | Get help on commands or a specific topic | [`/help`](#help) |
 | `/hi` | Show the welcome message again | [`/hi`](#hi) |
 | `/goal [task\|pause\|resume\|clear]` | Start, inspect, pause, resume, or clear a persistent goal | [`/goal`](#goal) |
+| `/now [<status> [<length>]\|clear]` | Show, set, or clear what you are up to for a while, so your agents know | [Personal Status](https://docs.mindroom.chat/tools/matrix-and-attachments/#personal-status) |
 | `/list_schedules` | List pending scheduled tasks | [Scheduling](https://docs.mindroom.chat/scheduling/#list_schedules) |
 | `/cancel_schedule <id>` | Cancel a scheduled task | [Scheduling](https://docs.mindroom.chat/scheduling/#cancel_schedule) |
 | `/jobs` | List the background jobs running in this thread, or in the whole room when sent outside any thread | [Background jobs](https://docs.mindroom.chat/tools/agent-orchestration/#background-jobs) |
@@ -15549,6 +15550,7 @@ This page also covers automatic thread summaries.
 - [`react`] - Add an emoji reaction to a message in the current room, and do nothing else.
 - [`email_invite`] - Invite people to the current room by email, after someone who may invite approves.
 - [`reminders`](#reminders) - Get a private reminder about a Matrix message.
+- [`personal_status`](#personal-status) - Let an agent set what you are up to for a while.
 - [`thread_model`](https://docs.mindroom.chat/configuration/models/#thread_model) - List models or show, switch, and reset the current thread's model override.
 - [`matrix_api`] - Low-level Matrix event, state, redaction, and search calls with explicit IDs.
 - [`matrix_user`] - Read Matrix as a personal agent's owner and, when they ask, write as them.
@@ -15587,6 +15589,20 @@ Reminders belong to the requester and arrive in a private encrypted direct messa
   Supply notes yourself rather than having the agent copy from the source message.
   Shared-room replies hide notes, and creating or updating a reminder for another room there also hides its source details.
 - `cancel` uses the `reminder_id` to cancel your pending reminder.
+
+## Personal Status
+
+Tell your agents "on my way", "tired" or "focus mode" once, and every agent and team that answers your messages takes it into account until it ends.
+
+- `/now` shows your status, `/now on my way 45m` sets it, and `/now clear` removes it.
+  The length can be `45m`, `2h`, `1h30m` or `1d`, from 1 minute to 7 days; without one the status lasts 2 hours.
+- An agent with `personal_status` in its `tools` can set or clear a status when you say what you are up to.
+  It never changes a status you set yourself.
+- You can also set it, and keep, change or discard an agent's, in MindRoom Chat.
+
+You have one status everywhere, of at most 200 characters on one line.
+It is not secret: agents see it with your own messages and may mention it in a shared room.
+Scheduled runs and voice calls do not get it.
 
 ## [`matrix_room`]
 
@@ -21077,7 +21093,7 @@ Only window sharing can grant paired control, for which the helper and agent sep
 In an encrypted call the active outbound voice key must have been exposed only to the sharing device; a pending rotation does not count.
 After the first admitted still or native-video frame only that device may receive voice or media keys for the logical call, including after Stop or reconnect.
 Subsequent speech is withheld from transcript consumers for the rest of the logical call; ordinary agent text and tool history can still describe the view.
-The authoritative private-instance owner records, invited-room and pending-invite ledgers, personal-room records, conversation modes, auto-approve windows, shared-directory membership, and contacts live in primary-only `tracking/`.
+The authoritative private-instance owner records, invited-room and pending-invite ledgers, personal-room records, conversation modes, auto-approve windows, personal statuses, shared-directory membership, and contacts live in primary-only `tracking/`.
 Private workspace mount reservations also live in `tracking/`, and writes inside a reserved dedicated mount cannot activate the instance.
 The Desktop pairing discovery publisher keeps a restart marker in `tracking/` without storing any credentials, user IDs, or pairing details in it.
 Dedicated Docker and Kubernetes workers mount only workspaces and shared directories.
@@ -21530,6 +21546,7 @@ Do not report or "fix" these; they are deliberate.
 - An agent's 🛑 reaction, its Stop button included, stops nothing unless it comes from [`stop_reply`](https://docs.mindroom.chat/tools/matrix-and-attachments/#stop_reply), which counts as the Stop of the user the agent acts for and needs that user's access to the stopped agent.
 - The agent or team that answers in a conversation lists, reads, and cancels the background jobs its team members started there for the same requester, because the team already receives its members' output.
 - `!auto_approve` lets a person approve every gated tool call they request in one thread, or in the whole room when it has no threads, for up to 24 hours, including tools that ask for their own confirmation but not tool calls scheduled to run later; only that person can send it, never an agent acting for them.
+- A personal status is not secret: every agent that answers the person reads it and may repeat it in a shared room, but no contact's counterparty, scheduled run, or other agent's message brings it into a turn.
 - Each room's steward publishes the room's open `!auto_approve` windows as unencrypted room state keyed by its own user ID: thread, requester ID, and end time, so the homeserver and every room member can read them even in an encrypted room.
 - Each room's steward also publishes which joined members of the room are its installation's owner, agent, and team accounts, as unencrypted room state keyed by its own user ID, so the homeserver and every room member can read them even in an encrypted room.
   Other members cannot write under the publisher's user ID but can publish lists under their own, so a client must trust the publisher itself before it uses a list; see [Room Accounts List](https://docs.mindroom.chat/architecture/matrix/#room-accounts-list).
