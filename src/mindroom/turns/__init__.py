@@ -24,13 +24,13 @@ Inbound Matrix turn pipeline (paths relative to src/mindroom)::
            -> selections: hand back to turns/interactive_selection.py to start the response
            -> other turns: merge claims, prepare context, and recheck access
                 -> command_turn_executor.py for commands; otherwise turn_policy.py decides ignore, route, or respond
-                -> turn_store.py records a pending response before handoff
+                -> turn_store.py records a pending response in event_journal/turn_rows.py before handoff
       -> response_runner.py (take the conversation lock, prepare the response, and run it)
            -> reply_turn/locked_turn.py (run the attempt and settle the reply; also used for approval resumes)
                 -> ai.py or teams/envelope.py -> response_turn.py (shared stream driver and run record)
                 -> delivery_gateway.py -> streaming.py for live progress
                 -> delivery_gateway.py records the final write in the outbox before sending it to Matrix
-                     -> event_journal/matrix_delivery_rows.py and replies.py settle the sources in that transaction
+                     -> event_journal/matrix_delivery_rows.py settles the sources in that transaction
 
 See docs/architecture/bot-runtime.md for the reasons behind these boundaries.
 """
