@@ -8,7 +8,6 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
 from mindroom.logging_config import get_logger
-from mindroom.matrix.media import decrypt_media_bytes, download_mxc_bytes
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.tool_approval_grants import AUTO_APPROVE_OPTIONS
 from mindroom.tool_system.context_scope import current_tool_call, get_tool_runtime_context
@@ -193,7 +192,7 @@ async def tool_approval_arguments(approval_id: str, *, acting_user_id: str) -> d
     if get_tool_runtime_context() is not None or current_tool_call() is not None:
         msg = "tool_approval_arguments() cannot be called from a tool call"
         raise RuntimeError(msg)
-    from mindroom.approval.manager import _approval_action_authorized, get_approval_store  # noqa: PLC0415
+    from mindroom.approval.manager import approval_action_authorized, get_approval_store  # noqa: PLC0415
     from mindroom.authorization import ReplyMembershipPendingError, is_sender_allowed_for_responder  # noqa: PLC0415
     from mindroom.requester_identity import resolve_human_requester_alias  # noqa: PLC0415
 
@@ -215,7 +214,7 @@ async def tool_approval_arguments(approval_id: str, *, acting_user_id: str) -> d
         raise LookupError(msg)
     _room, client = await _joined_approval_room(manager, runtime, card, requester_id)
     try:
-        allowed = _approval_action_authorized(
+        allowed = approval_action_authorized(
             card,
             lambda entity_name: is_sender_allowed_for_responder(
                 requester_id,
@@ -265,6 +264,8 @@ async def _card_arguments(client: nio.AsyncClient, content: dict[str, Any]) -> d
 
 async def _encrypted_json(client: nio.AsyncClient, file_info: dict[str, Any]) -> object:
     """The JSON in one encrypted Matrix file, or None when it cannot be fetched, decrypted, or parsed."""
+    from mindroom.matrix.media import decrypt_media_bytes, download_mxc_bytes  # noqa: PLC0415 - keep plugin_api slim
+
     try:
         body = await download_mxc_bytes(client, file_info["url"], max_bytes=_MAX_CARD_ARGUMENTS_BYTES)
         if body is None:

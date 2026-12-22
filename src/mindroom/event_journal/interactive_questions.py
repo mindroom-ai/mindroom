@@ -354,6 +354,7 @@ def _snapshot_targeted_candidate(
     )
     if (
         question_row is None
+        or question_row["room_id"] != event.room_id
         or (revision_event_id is not None and question_row["revision_event_id"] != revision_event_id)
         or int(question_row["membership_epoch"]) != membership_epoch
     ):

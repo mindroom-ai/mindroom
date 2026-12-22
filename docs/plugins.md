@@ -1931,7 +1931,7 @@ For an entrypoint, record a reference to the entire reusable source on each turn
 A deferred `store_conversation` receives the completed reply's frozen tuple, including contributions after approval, and `ctx.expose()` has no effect there or on detached calls.
 Exposure records are provenance, not permission to publish.
 Plugin API 1.71 does not provide a send-time authorization hook that rechecks reply memory against the live audience.
-Use non-secret strings and see [Reply memory exposures](hooks.md#reply-memory-exposures) for the snapshots, approval retention, and delivered event ID.
+Use non-secret strings and see [Reply memory exposures](hooks.md#reply-memory-exposures) for the snapshots and approval retention.
 
 ## Event sources
 
@@ -2654,7 +2654,7 @@ async def on_button(question_event_id: str, revision_event_id: str, user_id: str
         ...  # Show the person str(error).
 ```
 
-Use the [after-response hook](hooks.md#reply-memory-exposures) to build the buttons from `interactive_prompt`: keep `response_event_id` as `question_event_id` and `revision_event_id` with them.
+Use the [after-response hook](hooks.md#message-objects) to build the buttons from `interactive_prompt`: keep `response_event_id` as `question_event_id` and `revision_event_id` with them.
 The numeric keys `"1"` through `"n"` of `options` and `option_labels` give the button order; pass the selected number as an `int`.
 MindRoom posts the answer on the person's behalf as "<name> chose <number>: <label>", targeting only that question revision even if older questions are still open.
 The result's `status` is `"submitted"` when Matrix accepted the message, not necessarily when it won the selection.

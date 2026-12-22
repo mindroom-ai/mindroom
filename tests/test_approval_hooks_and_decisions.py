@@ -28,7 +28,7 @@ from mindroom.event_journal import approval_calls
 from mindroom.event_journal.approval_calls import ApprovalDecision
 from mindroom.event_journal.approval_signals import ApprovalSignals, ShownCard
 from mindroom.hooks.registry import HookRegistry, HookRegistryState
-from mindroom.matrix import large_messages
+from mindroom.matrix import large_messages, media
 from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.plugin_api import (
     EVENT_APPROVAL_DECIDED,
@@ -470,7 +470,7 @@ async def test_the_requester_reads_the_frozen_encrypted_sidecar(
     )
     if download_status == "failed":
         download.side_effect = OSError("Matrix download failed")
-    monkeypatch.setattr(plugin_decisions, "download_mxc_bytes", download)
+    monkeypatch.setattr(media, "download_mxc_bytes", download)
     if download_status == "ok":
         assert await tool_approval_arguments("card-sidecar", acting_user_id=_REQUESTER) == {"command": command}
     else:

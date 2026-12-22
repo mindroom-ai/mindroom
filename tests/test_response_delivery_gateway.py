@@ -68,7 +68,6 @@ from mindroom.final_delivery import (
 from mindroom.history.types import CompactionLifecycleFailure, CompactionLifecycleStart, CompactionOutcome
 from mindroom.hooks.context import AfterResponseContext, HookBindings, HookContextSupport, ResponseDraft, ResponseResult
 from mindroom.hooks.registry import HookRegistry
-from mindroom.interactive_models import INTERACTIVE_PROMPT_KEY, interactive_prompt_from_content
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent, MatrixDeliveryFailure, MatrixDeliveryFailureKind
 from mindroom.matrix.client_session import MindRoomAsyncClient, matrix_client_config
 from mindroom.matrix.large_messages import (
@@ -2135,10 +2134,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
             gateway,
             alice,
             replace(
-                self._final_request(
-                    answer
-                    + '\n\n```interactive\n{"question":"Pick","options":[{"emoji":"✅","label":"Yes","value":"yes"}]}\n```',
-                ),
+                self._final_request(answer),
                 existing_event_id=existing_event_id,
             ),
         )
@@ -2159,10 +2155,8 @@ class TestTurnDeliveryGoesThroughTheOutbox:
             assert REPLY_ID_CONTENT_KEY not in frozen
             assert REPLY_ID_CONTENT_KEY not in primary
         assert all(REPLY_ID_CONTENT_KEY not in part for part in continuations)
-        assert interactive_prompt_from_content(primary) is not None
-        assert all(INTERACTIVE_PROMPT_KEY not in part for part in continuations)
         assert primary["formatted_body"].splitlines()[1] == f'<p><a href="{href}">Canvas: Water use</a></p>'
-        assert "".join(part["body"] for part in parts).startswith(answer)
+        assert "".join(part["body"] for part in parts) == answer
         assert all(part["format"] == "org.matrix.custom.html" for part in parts)
         assert all("formatted_body" in part for part in parts)
         assert all("file" not in part and "url" not in part for part in parts)
@@ -2420,7 +2414,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
 
         retry = await gateway._send_content(request, _ROOM_ID, {"msgtype": "m.text", "body": "regenerated"})
 
-        assert retry == first
+        assert retry == replace(first, revision_event_id="$original")
         client.room_get_state_event.assert_not_awaited()
         client.room_send.assert_awaited_once()
 

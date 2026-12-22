@@ -583,7 +583,7 @@ class _DeliveredText:
 
     event_id: str
     body: str
-    revision_event_id: str
+    revision_event_id: str | None
 
 
 @dataclass(frozen=True)
@@ -774,10 +774,9 @@ class DeliveryGateway:
         if row is None:
             return DeliveredMatrixEvent(event_id=event_id, content_sent=fallback)
         assert row.payload is not None, "an acknowledged delivery has a wire payload"
-        content = dict(row.payload)
         return DeliveredMatrixEvent(
             event_id=event_id,
-            content_sent=content,
+            content_sent=dict(row.payload),
             revision_event_id=row.acknowledged_event_id,
         )
 
@@ -1954,7 +1953,7 @@ class DeliveryGateway:
         outcome = await self._send_content(request, resolved_target.room_id, content)
         if isinstance(outcome, DeliveredMatrixEvent):
             self.deps.logger.info("Sent response", event_id=outcome.event_id, **resolved_target.log_context)
-            return _DeliveredText(outcome.event_id, content["body"], outcome.revision_event_id or outcome.event_id)
+            return _DeliveredText(outcome.event_id, content["body"], outcome.revision_event_id)
         self._log_delivery_failure(
             outcome,
             durable=request.delivery_turn_id is not None or request.reply_write is not None,
@@ -2038,7 +2037,7 @@ class DeliveryGateway:
         outcome = await self._edit_content(request, target.room_id, content)
         if isinstance(outcome, DeliveredMatrixEvent):
             self.deps.logger.info("Edited message", event_id=request.event_id, **target.log_context)
-            return _DeliveredText(request.event_id, content["body"], outcome.revision_event_id or outcome.event_id)
+            return _DeliveredText(request.event_id, content["body"], outcome.revision_event_id)
         self._log_delivery_failure(
             outcome,
             durable=request.reply_write is not None,

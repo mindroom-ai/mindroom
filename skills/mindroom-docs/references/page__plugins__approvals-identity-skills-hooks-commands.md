@@ -67,7 +67,7 @@ async def on_button(question_event_id: str, revision_event_id: str, user_id: str
         ...  # Show the person str(error).
 ```
 
-Use the [after-response hook](https://docs.mindroom.chat/hooks/#reply-memory-exposures) to build the buttons from `interactive_prompt`: keep `response_event_id` as `question_event_id` and `revision_event_id` with them.
+Use the [after-response hook](https://docs.mindroom.chat/hooks/#message-objects) to build the buttons from `interactive_prompt`: keep `response_event_id` as `question_event_id` and `revision_event_id` with them.
 The numeric keys `"1"` through `"n"` of `options` and `option_labels` give the button order; pass the selected number as an `int`.
 MindRoom posts the answer on the person's behalf as "<name> chose <number>: <label>", targeting only that question revision even if older questions are still open.
 The result's `status` is `"submitted"` when Matrix accepted the message, not necessarily when it won the selection.

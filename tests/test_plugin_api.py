@@ -421,7 +421,9 @@ _SIGNATURES = {
         "placement)"
     ),
     "ResponseDraft": "(response_text, response_kind, tool_trace, extra_content, envelope, suppress)",
-    "ResponseResult": "(response_text, response_event_id, delivery_kind, response_kind, envelope)",
+    "ResponseResult": (
+        "(response_text, response_event_id, delivery_kind, response_kind, envelope, *, interactive_prompt, revision_event_id)"
+    ),
     "RoomMemberJoinedContext": (
         f"({_HOOK}, agent_name, room_id, event_id, user_id, sender_id, display_name, avatar_url, membership, "
         f"prev_membership, *, {_HOOK_HELPERS})"
@@ -509,7 +511,7 @@ _SIGNATURES = {
     "current_execution_identity": "()",
     "current_plugin_context": "(plugin_name)",
     "decide_tool_approval": "(approval_id, *, acting_user_id, approve, auto_approve_minutes, reason)",
-    "answer_interactive_question": "(question_event_id, *, acting_user_id, option)",
+    "answer_interactive_question": "(question_event_id, *, revision_event_id, option, acting_user_id)",
     "dump_worker_target": "(target)",
     "emit_custom_event": "(plugin_name, event_name, payload)",
     "ensure_worker_service": "(context, service, target)",
@@ -941,7 +943,7 @@ _ELSEWHERE_SIGNATURES = {
 }
 
 # The plugin API version these pins describe, and their digest.
-_PINNED_VERSION = ((1, 72), "ec5b74bbb38e170685444ff844b2dc9a313f81bd987e7941c2d3f9a82f2f505e")
+_PINNED_VERSION = ((1, 72), "f0bdfef1dd2095214cd13e4bcf03d4b645b4dca2aa645c7c55aea784738eb99a")
 
 
 def _is_enum(obj: object) -> bool:
