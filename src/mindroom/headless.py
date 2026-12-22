@@ -81,7 +81,7 @@ from mindroom.budgets.run_budget import (
 )
 from mindroom.config.database import StoreDatabaseConfig
 from mindroom.constants import tracking_dir
-from mindroom.delegation.cost import SubagentCost, stored_receipts
+from mindroom.delegation.cost import SubagentCost, received_delegation_ids, stored_receipts
 from mindroom.delegation.lifecycle import detached_child_run_scope, running_child_run
 from mindroom.delegation.steering import MAX_STEERING_CHARS, SteeringMailbox
 from mindroom.entity_resolution import persist_offline_entity_accounts
@@ -710,10 +710,13 @@ class _TurnControl:
             return
         self.record_spend(run)
         own_usd = project_turn_usage(run, self.config, scope="own_run").ledger_cost_usd or 0.0
-        turn_usd = project_turn_usage(run, self.config, scope="turn").ledger_cost_usd or 0.0
-        budget.record_spend(f"{run.run_id}:earlier-attempts", turn_usd - own_usd, is_child=False)
-        for delegation_id, usd in stored_receipts(run.metadata).items():
-            budget.record_spend(delegation_id, usd, is_child=True)
+        turn = project_turn_usage(run, self.config, scope="turn")
+        earlier_usd = (turn.ledger_cost_usd or 0.0) - own_usd
+        budget.record_spend(f"{run.run_id}:earlier-attempts", earlier_usd, is_child=False, unknown=turn.cost_unknown)
+        receipts, incomplete = stored_receipts(run.metadata), received_delegation_ids(run.metadata)
+        for delegation_id in receipts.keys() | incomplete:
+            usd, unknown = receipts.get(delegation_id), delegation_id in incomplete
+            budget.record_spend(delegation_id, usd, is_child=True, unknown=unknown)
 
     @staticmethod
     def _stage(state: LoopState, message: Message) -> tuple[LoopState, str]:

@@ -590,6 +590,41 @@ async def test_a_cap_on_reopening_counts_an_uncapped_reply(tmp_path: Path, monke
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("subagent", "spent"), [("priced", 0.9), ("incomplete", 0.9), ("unpriced", 0.7)])
+async def test_reopening_keeps_an_incomplete_cost_marked(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    subagent: str,
+    spent: float,
+) -> None:
+    """A budget says its spend is a lower bound when a subagent before the pause had a cost nobody knows in full."""
+    library = _spending_library(tmp_path, monkeypatch)
+    if subagent == "unpriced":
+        library.config["models"]["child"] = {"provider": "openai", "id": "child"}
+    if subagent == "incomplete":
+        ask = tool_call("run_subagent", "deeper", task="Count one shelf", agent_name="scout", title="One")
+        helper = ScriptedModel(
+            [calls(ask, metrics=usage(200_000, 0)), answer("Four", usage(0, 0))],
+            identity=ModelIdentity(id="child", provider="OpenAI"),
+        )
+        install_model_providers(monkeypatch, {"child": helper, "unpriced": ScriptedModel([answer("One", usage(9, 9))])})
+        library.config["models"]["unpriced"] = {"provider": "openai", "id": "unpriced"}
+        library.config["agents"]["helper"] |= {"tools": ["delegate"], "delegate_to": ["scout"]}
+        library.config["agents"]["scout"] = {
+            "display_name": "Scout",
+            "model": "unpriced",
+            "include_default_tools": False,
+        }
+    async with library.session() as session:
+        await session.send("Hello")
+        await session.send("Count, then read")
+    async with library.session(session.session_id, cost_budget=RunCostBudget(5)) as reopened:
+        result = await _approve(reopened)
+    assert _spent(result) == spent
+    assert result.run_metadata["run_cost_budget"]["cost_unknown"] is (subagent != "priced")
+
+
+@pytest.mark.asyncio
 async def test_reopening_does_not_refill_the_subagents_share(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A subagent that used up its share of the cap before the pause leaves none for another one."""
     library = _spending_library(tmp_path, monkeypatch)
