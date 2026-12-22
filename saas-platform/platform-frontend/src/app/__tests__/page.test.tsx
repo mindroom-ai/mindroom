@@ -1,10 +1,6 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import LandingPage from '../page'
 
-jest.mock('@/components/landing/HeroParticleBackground', () => ({
-  HeroParticleBackground: () => <div data-testid="hero-particles" />,
-}))
-
 jest.mock('@/components/DarkModeToggle', () => ({
   DarkModeToggle: () => <button type="button">Toggle dark mode</button>,
 }))

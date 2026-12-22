@@ -1,13 +1,12 @@
 import { render, screen } from '@testing-library/react'
 
 jest.mock('@basnijholt/particular-drift/react', () => ({
-  ParticularDriftCanvas: ({ className, imageUrl, options }: {
-    className?: string
+  ParticularDriftCanvas: ({ imageUrl, options }: {
     imageUrl: string
-    options: { particleColor: string; particleCount: number }
+    options: { particleColor: string; particleCount: number; interactive: boolean }
   }) => (
     <canvas
-      className={className}
+      data-interactive={String(options.interactive)}
       data-image-url={imageUrl}
       data-particle-color={options.particleColor}
       data-particle-count={String(options.particleCount)}
@@ -16,62 +15,21 @@ jest.mock('@basnijholt/particular-drift/react', () => ({
   ),
 }), { virtual: true })
 
-jest.mock('@/hooks/useDarkMode', () => ({
-  useDarkMode: jest.fn(),
-}))
+import { ParticleBackground } from '../ParticleBackground'
 
-import { useDarkMode } from '@/hooks/useDarkMode'
-import { HeroParticleBackground } from '../HeroParticleBackground'
+describe('ParticleBackground', () => {
+  it('shows a decorative, interactive MindRoom logo in the dark auth palette', () => {
+    render(<ParticleBackground />)
 
-beforeEach(() => {
-  ;(useDarkMode as jest.Mock).mockReturnValue({ isDarkMode: true })
-})
-
-describe('HeroParticleBackground', () => {
-  it('renders a scoped MindRoom logo particle canvas for the landing hero', () => {
-    render(<HeroParticleBackground />)
-
-    const background = screen.getByTestId('landing-particle-background')
     const canvas = screen.getByTestId('particle-canvas')
-
-    expect(background).toHaveAttribute('aria-hidden', 'true')
-    expect(background).toHaveClass('absolute')
-    expect(background).toHaveClass('block')
-    expect(background).toHaveClass('top-80')
-    expect(background).toHaveClass('lg:w-[70%]')
-    expect(background).not.toHaveClass('hidden')
+    expect(canvas.closest('[aria-hidden]')).toHaveAttribute('aria-hidden', 'true')
     expect(canvas).toHaveAttribute('data-image-url', '/res/branding/mindroom.svg')
     expect(canvas).toHaveAttribute('data-particle-color', '#dda290')
-  })
-
-  it('uses the light MindRoom Chat palette in light mode, except on the dark auth screen', () => {
-    ;(useDarkMode as jest.Mock).mockReturnValue({ isDarkMode: false })
-    const { rerender } = render(<HeroParticleBackground />)
-
-    expect(screen.getByTestId('landing-particle-background').style.getPropertyValue('--particle-backdrop')).toBe('#f6e8d6')
-    expect(screen.getByTestId('particle-canvas')).toHaveAttribute('data-particle-color', '#5636a3')
-
-    rerender(<HeroParticleBackground variant="auth" />)
-
-    expect(screen.getByTestId('particle-canvas')).toHaveAttribute('data-particle-color', '#dda290')
-  })
-
-  it('can fill the auth screen with the MindRoom particle field', () => {
-    render(<HeroParticleBackground variant="auth" />)
-
-    const background = screen.getByTestId('landing-particle-background')
-    const canvas = screen.getByTestId('particle-canvas')
-
-    expect(background).toHaveAttribute('data-variant', 'auth')
-    expect(background).toHaveClass('fixed')
-    expect(background).toHaveClass('inset-0')
-    expect(background).toHaveClass('bg-[#0f0d2e]')
-    expect(background).not.toHaveClass('top-80')
-    expect(background).not.toHaveClass('lg:w-[70%]')
-    expect(canvas).toHaveClass('opacity-90')
+    expect(canvas).toHaveAttribute('data-interactive', 'true')
   })
 
   it.each([
+    { hardwareConcurrency: 12, devicePixelRatio: 1, width: 1440, height: 900, coarsePointer: true, expected: '9000' },
     { hardwareConcurrency: 4, devicePixelRatio: 1, width: 1440, height: 900, coarsePointer: false, expected: '9000' },
     { hardwareConcurrency: 8, devicePixelRatio: 1, width: 1440, height: 900, coarsePointer: false, expected: '20000' },
     { hardwareConcurrency: 12, devicePixelRatio: 2, width: 1440, height: 900, coarsePointer: false, expected: '20000' },
@@ -88,7 +46,7 @@ describe('HeroParticleBackground', () => {
       Object.defineProperty(window, 'innerHeight', { configurable: true, value: height })
       window.matchMedia = jest.fn().mockReturnValue({ matches: coarsePointer })
 
-      render(<HeroParticleBackground />)
+      render(<ParticleBackground />)
 
       expect(screen.getByTestId('particle-canvas')).toHaveAttribute('data-particle-count', expected)
     },
@@ -101,7 +59,7 @@ describe('HeroParticleBackground', () => {
     Object.defineProperty(window, 'innerHeight', { configurable: true, value: 900 })
     window.matchMedia = undefined as unknown as typeof window.matchMedia
 
-    render(<HeroParticleBackground />)
+    render(<ParticleBackground />)
 
     expect(screen.getByTestId('particle-canvas')).toHaveAttribute('data-particle-count', '32000')
   })

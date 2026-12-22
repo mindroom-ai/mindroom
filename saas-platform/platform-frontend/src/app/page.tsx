@@ -3,7 +3,6 @@
 import Link from 'next/link'
 import { Fragment, type ReactNode, useEffect, useRef, useState } from 'react'
 import { DarkModeToggle } from '@/components/DarkModeToggle'
-import { HeroParticleBackground } from '@/components/landing/HeroParticleBackground'
 import { ProductFilm } from '@/components/landing/ProductFilm'
 import { ProductPreview } from '@/components/landing/ProductPreview'
 import { PlausibleAnalytics } from '@/components/PlausibleAnalytics'
@@ -516,7 +515,6 @@ export default function LandingPage() {
       </nav>
 
       <section className="relative overflow-hidden border-b border-gray-950/8 bg-white dark:border-white/8 dark:bg-gray-950">
-        <HeroParticleBackground />
         <div className="relative z-10 mx-auto max-w-7xl px-4 pt-14 sm:px-6 sm:pt-20 lg:px-8 lg:pt-24">
           <div className="mx-auto max-w-6xl text-center">
             <h1 className="text-balance font-display text-[2.6rem] font-semibold leading-[1.04] tracking-[-0.03em] text-gray-950 dark:text-white sm:text-6xl lg:text-[4.1rem]">

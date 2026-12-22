@@ -3,7 +3,7 @@ import '@testing-library/jest-dom'
 import SignupPage from '../page'
 import LoginPage from '../../login/page'
 
-jest.mock('@/components/landing/HeroParticleBackground', () => ({ HeroParticleBackground: () => null }))
+jest.mock('@/components/auth/ParticleBackground', () => ({ ParticleBackground: () => null }))
 jest.mock('@/components/PlausibleAnalytics', () => ({ PlausibleAnalytics: () => null }))
 jest.mock('@/components/auth/auth-wrapper', () => ({
   AuthWrapper: ({ redirectTo }: { redirectTo?: string }) => <output aria-label="Redirect">{redirectTo ?? 'default'}</output>,
