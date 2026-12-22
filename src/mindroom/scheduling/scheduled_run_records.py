@@ -194,7 +194,7 @@ def _existing_receipt_state(
 
 
 def _is_silent_schedule_run(envelope: MessageEnvelope) -> bool:
-    """Return whether this message fires a silent schedule; job follow-ups only borrow its silent delivery."""
+    """Return whether this message fires a silent schedule, rather than reporting jobs one started."""
     return (
         envelope.source_kind == SILENT_SCHEDULE_SOURCE_KIND and envelope.origin.intent is not TurnIntent.JOB_FOLLOW_UP
     )
