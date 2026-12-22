@@ -16,7 +16,7 @@ This page lists the built-in commands and covers `/help`, `/hi`, `/config`, and 
 | `/help [topic]` | Get help on commands or a specific topic | [`/help`](#help) |
 | `/hi` | Show the welcome message again | [`/hi`](#hi) |
 | `/goal [task\|pause\|resume\|clear]` | Start, inspect, pause, resume, or clear a persistent goal | [`/goal`](#goal) |
-| `/now [<status> [<length>]\|clear]` | Show, set, or clear what you are up to for a while, so your agents know | [Personal Status](tools/matrix-and-attachments.md#personal-status) |
+| `/now [<status> [45m\|2h\|1d]\|clear]` | Show, set, or clear what you are up to for a while, so your agents know | [Personal Status](tools/matrix-and-attachments.md#personal-status) |
 | `/list_schedules` | List pending scheduled tasks | [Scheduling](scheduling.md#list_schedules) |
 | `/cancel_schedule <id>` | Cancel a scheduled task | [Scheduling](scheduling.md#cancel_schedule) |
 | `/jobs` | List the background jobs running in this thread, or in the whole room when sent outside any thread | [Background jobs](tools/agent-orchestration.md#background-jobs) |

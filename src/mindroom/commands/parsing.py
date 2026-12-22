@@ -54,8 +54,8 @@ class CommandType(Enum):
     ENCRYPT = "encrypt"  # Room encryption enablement command
     E2EE = "e2ee"  # Encryption diagnostics command
     HI = "hi"  # Welcome message command
-    GOAL = "goal"
     NOW = "now"  # The sender's personal status
+    GOAL = "goal"
     PLUGIN = "plugin"
     UNKNOWN = "unknown"  # Special type for unrecognized commands
 
@@ -108,7 +108,7 @@ _COMMAND_DOCS = {
     CommandType.E2EE: ("/e2ee", "Show encryption diagnostics for this room"),
     CommandType.HI: ("/hi", "Show welcome message"),
     CommandType.GOAL: ("/goal <task>", "Start a persistent goal, or use /goal to inspect it"),
-    CommandType.NOW: ("/now [<status> [45m|2h|1h30m|1d]|clear]", "Tell your agents what you are up to for a while"),
+    CommandType.NOW: ("/now [<status> [45m|2h|1d]|clear]", "Tell your agents what you are up to for a while"),
 }
 # Every noncanonical spelling the parser accepts; the first word of each syntax is the canonical spelling.
 _COMMAND_ALIASES = {
