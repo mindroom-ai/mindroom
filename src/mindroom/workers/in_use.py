@@ -3,12 +3,14 @@
 A worker can expire once it goes unused for its idle timeout. Each use resets that clock, and
 ``maintain_leased_workers`` resets it again before cleanup for the workers one of these holds:
 
-- a running tool call, also as a background job, or a request or stream relayed to an app or plugin service
+- a tool call executing in the worker, also as a background job,
+  or a request or stream relayed to an app or plugin service
 - a shell command that moved to the background, through cleanup at the end of its turn or voice call
 - an unfinished background script that runs in the worker
 - an open Computer viewer stream, or an SSH connection its gateway recently reported as open
 
 If a reset raises an error, the pass stops nothing and the next scheduled pass tries again.
+An attached terminal viewer instead marks its worker used every minute (``terminal/client.py``).
 A process that a finished call left behind does not keep its worker on its own.
 Some workers also end at a maximum age, even in use. The backends own the timeouts and that age.
 """
