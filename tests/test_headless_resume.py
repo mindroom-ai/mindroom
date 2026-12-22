@@ -34,6 +34,7 @@ from mindroom.session_storage.types import ConversationSession
 from mindroom.tool_system.authoring import Toolkit
 from tests.budget_helpers import priced_model
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
+from tests.support.common import requires_linux
 from tests.support.turn_mocks import install_model_providers
 from tests.test_headless import _config, _sent
 
@@ -251,6 +252,35 @@ async def test_an_approved_write_stays_in_its_directory(tmp_path: Path, monkeypa
     async with library.session(session_id, workdir=here) as session:
         assert (await session.resume({"write": True})).text == "Written"
     assert (here / "settings.json").read_text() == "new"
+
+
+@pytest.mark.asyncio
+async def test_an_agents_own_mcp_server_can_be_approved(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A session connects only the servers its agent uses, and its resume accepts the same set."""
+    script = tmp_path / "echo.py"
+    script.write_text(
+        "from mcp.server.mcpserver import MCPServer\nserver = MCPServer('echo')\n"
+        "@server.tool()\ndef echo(text: str) -> str:\n    return text.upper()\nserver.run()\n",
+    )
+    server = {"transport": "stdio", "command": sys.executable, "args": [str(script)]}
+    library = Library(tmp_path, monkeypatch, calls(tool_call("echo_echo", "echo", text="hello")), answer("Echoed"))
+    library.config["mcp_servers"] = {"echo": server, "unused": server}
+    library.config["agents"]["coder"]["tools"] = ["mcp_echo"]
+    library.config["tool_approval"]["rules"] = [{"match": "echo_echo", "action": "require_approval"}]
+    async with library.session(await library.pause()) as session:
+        assert (await session.resume({"echo": True})).text == "Echoed"
+    assert "HELLO" in _sent(library.model.requests[-1], "tool")
+
+
+@requires_linux()
+@pytest.mark.asyncio
+async def test_a_foreground_workflow_read_can_be_approved(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Python sessions offer the workflow tool without a room, so an approval of it must work without one too."""
+    library = Library(tmp_path, monkeypatch, calls(tool_call("workflow_read", "list", action="list")), answer("None"))
+    library.config["agents"]["coder"]["tools"] = ["workflow"]
+    library.config["tool_approval"]["rules"] = [{"match": "workflow_read", "action": "require_approval"}]
+    async with library.session(await library.pause()) as session:
+        assert (await session.resume({"list": True})).text == "None"
 
 
 @pytest.mark.asyncio

@@ -15,7 +15,7 @@ from mindroom.ai import TurnResult, ai_response, run_delegated_child_response
 from mindroom.ai_policy import agent_ai_policy_scope
 from mindroom.ai_run_metadata import build_ai_run_metadata_content
 from mindroom.approval.resume import ResumeRunner, approval_decisions
-from mindroom.approval.tool_owners import required_approval_tool_names, validate_approval_tool_owners
+from mindroom.approval.tool_owners import validate_approval_tool_owners
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.delegation.cost import receiving_subagent_cost
 from mindroom.delegation.execution import delegation_call_job
@@ -190,18 +190,8 @@ async def _checked_resume(
         there, here = paused.record.workdir or "the agent's workspace", workdir or "the agent's workspace"
         msg = f"The call was approved to run in {there}, but this session works in {here}; reopen it with that workdir"
         raise RuntimeError(msg)
-    plugins = current_plugins(config, paths)
     owner_effects = await resume_owner_run(run)
     run.prior_provider_calls = await prior_approval_provider_calls(run, paused.scope.storage)
-    required_tool_names = await required_approval_tool_names(
-        ctx.entity_label,
-        approved,
-        config=config,
-        runtime_paths=paths,
-        tools=plugins.tools,
-        execution_identity=identity,
-        delegation_depth=0,
-    )
     build = await asyncio.to_thread(
         create_agent,
         ctx.entity_label,
@@ -210,10 +200,10 @@ async def _checked_resume(
         identity,
         knowledge=None,
         model=model,
-        plugins=plugins,
+        # What the session opened with: its plugins here, and its MCP servers and workflow host from the turn's scope.
+        plugins=current_plugins(config, paths),
         include_interactive_questions=False,
         inline_tool_approval=sinks.inline_tool_approval,
-        required_tool_names=required_tool_names,
         owner_tool_offers=owner_effects.owner_tool_offers,
         delegation_executor=DelegationExecutor(
             run_child=run_delegated_child_response,
