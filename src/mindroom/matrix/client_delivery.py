@@ -68,6 +68,8 @@ class DeliveredMatrixEvent:
 
     event_id: str
     content_sent: dict[str, Any]
+    # When the caller reports a logical event ID instead of the actual receipt.
+    revision_event_id: str | None = None
 
 
 class MatrixDeliveryFailureKind(enum.Enum):

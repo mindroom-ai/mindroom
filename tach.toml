@@ -771,6 +771,8 @@ depends_on = [
 path = "mindroom.interactive_models"
 depends_on = []
 visibility = [
+    "mindroom.matrix.segmented_messages",
+    "mindroom.response_lifecycle",
     "mindroom.event_journal",
     "mindroom.interactive",
 ]
@@ -7068,6 +7070,7 @@ visibility = [
 [[modules]]
 path = "mindroom.response_lifecycle"
 depends_on = [
+    "mindroom.interactive_models",
     "mindroom.bot_runtime_view",
     "mindroom.response_admission",
     "mindroom.cancellation",
@@ -21601,6 +21604,7 @@ depends_on = ["mindroom.matrix.encrypted_file", "mindroom.attachments.ids"]
 [[modules]]
 path = "mindroom.matrix.segmented_messages"
 depends_on = [
+    "mindroom.interactive_models",
     "mindroom.matrix_content_keys",
     "mindroom.matrix.inline_media",
     "mindroom.matrix.large_messages",

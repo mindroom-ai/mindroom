@@ -667,7 +667,9 @@ Direct workflow replies also report `shown=False` for their workflow start, sinc
 In plugin API `1.67`, `BeforeResponseContext`, `FinalResponseTransformContext`, and `AfterResponseContext` expose `ctx.memory_exposures`, an immutable `tuple[MemoryExposure, ...]` captured at each hook dispatch, or `()` if none were recorded.
 Each `MemoryExposure` has a `backend` selector and an opaque `token` recorded by a [memory provider](https://docs.mindroom.chat/plugins/#prompt-reuse-and-reply-references).
 These are the contributions recorded for this reply, in recording order with repetitions preserved, not a deduplicated log of provenance for the reply text or its history.
-In `message:after_response`, `ctx.result.response_event_id` identifies the delivered message; for an edit it is the original visible event's ID, not the Matrix edit receipt.
+In `message:after_response`, `ctx.result.response_event_id` is the original visible message ID, while `ctx.result.revision_event_id` is the Matrix receipt ID for this delivery (the edit's own ID for an edit).
+If `ctx.result.interactive_prompt` is present, keep both IDs with the buttons and use the numeric keys `"1"` through `"n"` in `options` and `option_labels` for their order.
+Pass the selected number as an `int` to [`answer_interactive_question`](https://docs.mindroom.chat/plugins/#answering-interactive-questions-from-a-plugin).
 A reply that pauses for tool approval retains these references when it resumes, and MindRoom can store them in the approval continuation in plaintext until the continuation is deleted.
 Tokens must therefore be non-secret references, never memory text, credentials, or permission to read a record.
 

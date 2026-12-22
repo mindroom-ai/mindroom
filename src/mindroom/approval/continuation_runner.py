@@ -1268,6 +1268,7 @@ class ApprovalContinuationRunner:
             delivery_kind="edited" if delivery.edits_event_id is not None else "sent",
             extra_content=visible,
             interactive_metadata=interactive_metadata,
+            revision_event_id=acknowledged_event_id,
         )
 
     @with_ai_policy_scope(

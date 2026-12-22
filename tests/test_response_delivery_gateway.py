@@ -13,7 +13,7 @@ import threading
 import time
 from dataclasses import replace
 from types import SimpleNamespace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import aiohttp
@@ -23,10 +23,13 @@ from nio.crypto.attachments import decrypt_attachment
 from structlog.testing import capture_logs
 
 from mindroom import reply_lifecycle as rl
+from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.cancellation import current_task_is_process_shutdown, request_task_cancel
+from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import DefaultsConfig, _LargeMessageStrategy
+from mindroom.config.plugin import PluginEntryConfig
 from mindroom.constants import ACTING_REQUESTER_KEY, TURN_RESTRICTIONS_KEY
 from mindroom.delivery_gateway import (
     DeliveryGateway,
@@ -41,6 +44,7 @@ from mindroom.delivery_gateway import (
 )
 from mindroom.dispatch_source import MESSAGE_SOURCE_KIND, SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.entity_resolution import entity_identity_registry
+from mindroom.event_journal.identity import journal_principal_id
 from mindroom.event_journal.matrix_delivery import (
     MatrixDeliveryWorker,
     PermanentDeliveryError,
@@ -56,12 +60,15 @@ from mindroom.final_delivery import (
     Completed,
     Failed,
     FailureCause,
+    FinalDeliveryOutcome,
     Owed,
     Suppressed,
     Suppression,
 )
 from mindroom.history.types import CompactionLifecycleFailure, CompactionLifecycleStart, CompactionOutcome
-from mindroom.hooks.context import ResponseDraft
+from mindroom.hooks.context import AfterResponseContext, HookBindings, HookContextSupport, ResponseDraft, ResponseResult
+from mindroom.hooks.registry import HookRegistry
+from mindroom.interactive_models import INTERACTIVE_PROMPT_KEY, interactive_prompt_from_content
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent, MatrixDeliveryFailure, MatrixDeliveryFailureKind
 from mindroom.matrix.client_session import MindRoomAsyncClient, matrix_client_config
 from mindroom.matrix.large_messages import (
@@ -84,17 +91,22 @@ from mindroom.matrix_content_keys import (
     TOOL_TRACE_CONTENT_KEY,
 )
 from mindroom.message_target import MessageTarget
+from mindroom.plugin_api import answer_interactive_question, hook
+from mindroom.post_response_effects import PostResponseEffectsDeps, ResponseOutcome
 from mindroom.reply_lifecycle import NoteKind
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.reply_presentation import Presentation, ProgressPermission, Segment, note_segment
 from mindroom.reply_scope import current_span, initial_write, terminal_write
 from mindroom.reply_turn.inbox import InboxResponses
+from mindroom.response_lifecycle import ResponseHookService, ResponseLifecycle, ResponseLifecycleDeps
 from mindroom.response_sources import ResponseSources
 from mindroom.runtime_shutdown import ORDERLY_SHUTDOWN
 from mindroom.streaming import StreamCompletion, TerminalStreamAnswer
 from mindroom.tool_system.events import ToolTraceEntry, tool_markers_out_of_text
 from mindroom.turn_record import TurnRecord
 from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, GitHubPRScope, TurnRestrictions
+from mindroom.turns.interactive_answers import bind_interactive_answers
+from tests.access_schema_support import joined_members_response
 from tests.identity_helpers import entity_ids
 from tests.journal_helpers import admit_room_event
 from tests.journal_membership_helpers import admit_room_membership
@@ -121,6 +133,7 @@ if TYPE_CHECKING:
     from mindroom.event_journal.models import MatrixDelivery
     from mindroom.event_journal.store import EventJournalStore, PrincipalStore
     from mindroom.event_journal.views import MatrixDeliveryView
+    from mindroom.runtime_protocols import OrchestratorRuntime
 
 
 async def _empty_stream() -> AsyncIterator[str]:
@@ -378,6 +391,157 @@ async def test_direct_text_publishes_its_explicit_provenance(tmp_path: Path) -> 
     content = gateway.deps.runtime.client.room_send.await_args.kwargs["content"]
     assert content[TURN_RESTRICTIONS_KEY] == {"denied": [AUTOMATION_WRITE_CAPABILITY]}
     assert ACTING_REQUESTER_KEY not in content
+
+
+async def _observe_after_response(
+    gateway: DeliveryGateway,
+    identity: ResponseIdentity,
+    outcome: FinalDeliveryOutcome,
+) -> ResponseResult:
+    """Run lifecycle finalization through a plugin's registered hook."""
+    results: list[ResponseResult] = []
+
+    @hook("message:after_response")
+    async def observe(ctx: AfterResponseContext) -> None:
+        results.append(ctx.result)
+
+    registry = HookRegistry.from_plugins(
+        [
+            SimpleNamespace(
+                name="observer",
+                plugin_order=0,
+                entry_config=PluginEntryConfig(path="observer"),
+                discovered_hooks=(observe,),
+                discovered_automations=(),
+            ),
+        ],
+    )
+    support = MagicMock(spec=HookContextSupport, registry=registry)
+    support.base_kwargs.side_effect = lambda name, correlation: HookBindings(registry).context_kwargs(
+        name,
+        config=gateway.deps.runtime.config,
+        runtime_paths=gateway.deps.runtime_paths,
+        correlation_id=correlation,
+    )
+    lifecycle = ResponseLifecycle(
+        ResponseLifecycleDeps(ResponseHookService(support), gateway.deps.logger, lambda: False),
+        identity=identity,
+        pipeline_timing=None,
+    )
+    await lifecycle.finalize(
+        outcome,
+        build_post_response_outcome=lambda _: ResponseOutcome(),
+        post_response_deps=lambda: PostResponseEffectsDeps(gateway.deps.logger),
+    )
+    [result] = results
+    return result
+
+
+@pytest.mark.parametrize("streamed", [False, True], ids=["create", "streamed-edit"])
+async def test_the_hook_question_revision_round_trips_through_plugin_answers(
+    tmp_path: Path,
+    journal_store: EventJournalStore,
+    *,
+    streamed: bool,
+) -> None:
+    """A plugin can answer the delivered revision, but a regeneration makes its old buttons stale."""
+    alice = journal_store.principal(journal_principal_id("agent", _AGENT_USER_ID))
+    gateway = _gateway(tmp_path, alice)
+    client = gateway.deps.runtime.client
+    requester = "@user:localhost"
+    room = nio.MatrixRoom(_ROOM_ID, _AGENT_USER_ID)
+    room.add_member(requester, "User", None)
+    client.rooms[_ROOM_ID] = room
+    client.joined_members.return_value = joined_members_response(_ROOM_ID, requester)
+    sent: dict[str, dict[str, object]] = {}
+    receipts = iter(("$final", "$regen", "$answer"))
+
+    async def send(*, content: dict[str, object], **_kwargs: object) -> nio.RoomSendResponse:
+        event_id = next(receipts)
+        sent[event_id] = content
+        return nio.RoomSendResponse(event_id, _ROOM_ID)
+
+    client.room_send.side_effect = send
+    client.room_get_event.side_effect = lambda room_id, event_id: _delivered_event_response(
+        room_id,
+        event_id,
+        content=sent.get(event_id),
+        timestamp=2_000 if event_id == "$regen" else 1_000,
+    )
+    text = '```interactive\n{"question":"Pick","options":[{"emoji":"✅","label":"Yes","value":"yes"}]}\n```'
+    request = TestTurnDeliveryGoesThroughTheOutbox._final_request(text)
+    if streamed:
+        request = replace(
+            request,
+            existing_event_id="$placeholder",
+            stream_completion=StreamCompletion(
+                span=Segment(kind="answer", text=text),
+                event_id="$placeholder",
+                terminal=TerminalStreamAnswer(text, "streamed"),
+            ),
+        )
+    outcome = await final_in_span(gateway, alice, request)
+    original = await _observe_after_response(gateway, request.identity, outcome)
+    assert original.response_event_id == ("$placeholder" if streamed else "$final")
+    assert original.revision_event_id == "$final"
+    assert original.interactive_prompt is not None
+    assert original.interactive_prompt.options["1"] == "yes"
+
+    regenerated = replace(
+        request,
+        identity=replace(_identity("$edit"), sources=ResponseSources(("$edit",), ("$cause",))),
+        existing_event_id=original.response_event_id,
+        stream_completion=None,
+    )
+    new_outcome = await final_in_span(gateway, alice, regenerated, regenerates=True)
+    current = await _observe_after_response(gateway, regenerated.identity, new_outcome)
+    assert current.response_event_id == original.response_event_id
+    assert current.revision_event_id == "$regen"
+    assert current.interactive_prompt is not None
+
+    gateway.deps.runtime.config.agents["agent"].access = ResponderAccessConfig(users=[requester])
+    poster = SimpleNamespace(client=client, running=True)
+    runtime = SimpleNamespace(
+        config=gateway.deps.runtime.config,
+        runtime_paths=gateway.deps.runtime_paths,
+        agent_reply_memberships=AgentReplyMembershipIndex(),
+        agent_bots={"agent": poster},
+        event_journal_store=lambda: journal_store,
+        room_poster=lambda _: poster,
+    )
+    bind_interactive_answers(cast("OrchestratorRuntime", runtime))
+    try:
+        stale = await answer_interactive_question(
+            original.response_event_id,
+            revision_event_id=original.revision_event_id,
+            acting_user_id=requester,
+            option=1,
+        )
+        submitted = await answer_interactive_question(
+            current.response_event_id,
+            revision_event_id=current.revision_event_id,
+            acting_user_id=requester,
+            option=1,
+        )
+    finally:
+        bind_interactive_answers(None)
+    assert stale.status == "not_found"
+    assert submitted.status == "submitted"
+    await alice.admit(
+        InboundEvent(
+            event_id="$answer",
+            room_id=_ROOM_ID,
+            thread_id=None,
+            kind=EventKind.MESSAGE,
+            event_class=EventClass.ACTIONABLE,
+            sender=_AGENT_USER_ID,
+            origin_server_ts=3_000,
+            source={"content": client.room_send.await_args.kwargs["content"]},
+        ),
+    )
+    selection = await alice.claim_interactive_text(source_event_id="$answer")
+    assert selection is not None
+    assert selection.question_event_id == current.response_event_id
 
 
 class TestTurnDeliveryGoesThroughTheOutbox:
@@ -1971,7 +2135,10 @@ class TestTurnDeliveryGoesThroughTheOutbox:
             gateway,
             alice,
             replace(
-                self._final_request(answer),
+                self._final_request(
+                    answer
+                    + '\n\n```interactive\n{"question":"Pick","options":[{"emoji":"✅","label":"Yes","value":"yes"}]}\n```',
+                ),
                 existing_event_id=existing_event_id,
             ),
         )
@@ -1992,8 +2159,10 @@ class TestTurnDeliveryGoesThroughTheOutbox:
             assert REPLY_ID_CONTENT_KEY not in frozen
             assert REPLY_ID_CONTENT_KEY not in primary
         assert all(REPLY_ID_CONTENT_KEY not in part for part in continuations)
+        assert interactive_prompt_from_content(primary) is not None
+        assert all(INTERACTIVE_PROMPT_KEY not in part for part in continuations)
         assert primary["formatted_body"].splitlines()[1] == f'<p><a href="{href}">Canvas: Water use</a></p>'
-        assert "".join(part["body"] for part in parts) == answer
+        assert "".join(part["body"] for part in parts).startswith(answer)
         assert all(part["format"] == "org.matrix.custom.html" for part in parts)
         assert all("formatted_body" in part for part in parts)
         assert all("file" not in part and "url" not in part for part in parts)

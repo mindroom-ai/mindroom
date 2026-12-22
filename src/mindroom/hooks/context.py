@@ -68,6 +68,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.history.types import HistoryScope
     from mindroom.hooks.types import HookMessageSender
+    from mindroom.interactive_models import InteractivePrompt
     from mindroom.judgment.observation import JudgmentSummary
     from mindroom.llm.prompt_cache import PromptCacheStatus
     from mindroom.matrix.agent_message_snapshot import AgentMessageSnapshot
@@ -497,6 +498,8 @@ class ResponseResult:
     delivery_kind: str
     response_kind: str
     envelope: MessageEnvelope
+    interactive_prompt: InteractivePrompt | None = field(default=None, kw_only=True)
+    revision_event_id: str | None = field(default=None, kw_only=True)
 
 
 @dataclass(slots=True)
