@@ -324,7 +324,8 @@ class ResponsePayloadPreparer:
             target_member_names=target_member_names,
             turn_id=request.turn_id,
         )
-        runtime = self.ingress_hook_runner.hook_context.runtime
+        hook_context = self.ingress_hook_runner.hook_context
+        runtime = hook_context.runtime
         if runtime.client is not None:
             items, instructions_item = await asyncio.gather(
                 hook_coro,
@@ -335,12 +336,11 @@ class ResponsePayloadPreparer:
         filtered = tuple(item for item in (*items, *request.system_enrichment_items) if item.key != "room_instructions")
         if instructions_item is not None:
             filtered = (*filtered, instructions_item)
-        deps = self.normalizer.deps
         status_items = personal_status_items(
             request.response_envelope,
             entity_name=self.agent_name,
-            config=deps.runtime.config,
-            runtime_paths=deps.runtime_paths,
+            config=runtime.config,
+            runtime_paths=hook_context.runtime_paths,
         )
         return replace(
             request,
