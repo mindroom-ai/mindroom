@@ -86,14 +86,15 @@ Pass `storage` explicitly if you need to keep history or workspace files, or use
 | Field | Meaning |
 |---|---|
 | `text` | The reply, without tool calls. |
-| `completed` | Whether the turn ended without an error, including budget stops and interrupts. |
+| `completed` | Whether the turn ended without an error, including budget stops and interrupts. It is false while the reply waits for approval. |
 | `failed` | Whether `stop_reason` is `"error"`. For invalid structured output, `text` is still the original reply. |
 | `tool_calls` | How many tool calls the lead and, for `run_team()`, the configured members made in the final attempt; delegated subagents' calls are not counted. |
 | `run_metadata` | The run metadata MindRoom stores with a reply, including the model, usage, and cost. |
-| `stop_reason` | `"completed"`, `"max_model_calls"`, `"max_tool_calls"`, `"max_cost_usd"`, `"interrupted"`, or `"error"`. |
+| `stop_reason` | `"completed"`, `"max_model_calls"`, `"max_tool_calls"`, `"max_cost_usd"`, `"interrupted"`, `"pending_approval"`, or `"error"`. |
 | `model_calls` | The number of lead model requests started, including requests that were interrupted or failed. Provider retries or fallbacks, subagents, and compaction do not count. |
 | `error` | A `HeadlessError` with a classified `type` and user-facing `message`, or `None`. |
 | `undelivered_steers` | A tuple of steering notes the turn did not send to the model, in enqueue order. |
+| `pending_approvals` | The calls that wait for a decision when `stop_reason` is [`"pending_approval"`](#pause-for-approval-and-resume-later), otherwise empty. |
 | `parsed` | The validated JSON value or Pydantic instance when `schema` is supplied and the reply matches; otherwise `None`. |
 
 The model budget applies across retries and continuations of the same turn. A reply that finishes on the last allowed request is still `"completed"`; the reason is `"max_model_calls"` when the budget prevents another request. Budget stops and interrupts preserve settled text and tool calls, even if the turn has no final text. They are completed results, not errors.
@@ -187,7 +188,8 @@ Pass `on_approval` to `HeadlessSession`, `from_agent()`, `run_turn()`, `run_agen
 The sync or async callback receives a `HeadlessApprovalRequest` containing the tool, its detached arguments, and the current agent and requester.
 Return `True` to approve that call only, `False` to deny, or `HeadlessApprovalDecision(False, "Reason for denying")` to give the agent a reason.
 The callback applies only to foreground native tool calls from a standard agent or configured team member; it does not grant approvals inside Code Mode, delegated subagents, or workflow jobs.
-It cannot be used with `minimal=True`, and there is no pause and resume across processes.
+It cannot be used with `minimal=True`.
+To decide later or in another process, [pause the reply](#pause-for-approval-and-resume-later) instead.
 Without a callback gated calls remain hidden or refused.
 
 Set `approval_timeout` in positive seconds to cap the wait; a shorter rule timeout takes precedence, and if neither is set, `tool_approval.timeout_days` applies.
@@ -218,6 +220,46 @@ async def summarize_readme(config):
     )
 ```
 
+## Pause for approval and resume later
+
+Pass `pause_for_approval=True` to `HeadlessSession` or `from_agent()` to end the reply at a gated call and finish it after a person decides, even if the process has exited.
+It needs an explicit `storage`, and cannot be combined with `on_approval`, `approval_timeout`, or `minimal=True`.
+
+```python
+from mindroom.headless import HeadlessSession
+
+OPTIONS = {"agent": "archivist", "storage": "~/.cache/archive", "requester_id": "@robin:localhost", "pause_for_approval": True}
+
+
+async def ask(config):
+    async with HeadlessSession(config, **OPTIONS) as session:
+        result = await session.send("Tidy up the drafts folder.")
+        return session.session_id, result.pending_approvals
+
+
+async def decide(config, session_id, approved: bool):
+    async with HeadlessSession(config, session_id=session_id, **OPTIONS) as session:
+        pending = await session.pending_approvals()
+        return await session.resume({request.tool_call_id: approved for request in pending})
+```
+
+When a call needs a person, `send()` returns `stop_reason="pending_approval"` with the text so far and one `HeadlessApprovalRequest` per waiting call.
+`await session.pending_approvals()` reads the same requests from storage.
+`await session.resume(decisions, *, on_event=None, include_reasoning=False)` takes `True`, `False`, or a `HeadlessApprovalDecision` for every pending `tool_call_id`, and its result covers the whole reply.
+The resumed reply can pause again.
+
+- Only the requester whose message paused can decide; `resume()` from anyone else raises `PermissionError`.
+- Missing or unknown call IDs raise `ValueError`, and nothing runs.
+- While a call waits, `send()` raises `RuntimeError` for everyone and names the call.
+- A call expires after the `timeout_days` of its [approval rule](tool-approval.md) and then counts as denied, so a late approval does not run it and anyone can send the next message.
+- An approved call runs at most once, only with the stored arguments and from the same toolkit; if either changed, `resume()` raises `RuntimeError` and the call stays pending.
+- If the process dies during `resume()`, the call may have run: it never runs again, `resume()` raises `RuntimeError`, and the next `send()` tells the agent that the outcome is unknown.
+- Do not call `send()` from another process while `resume()` is still running, because the conversation would then record the call's outcome as unknown.
+- The reply keeps the cost and model-call limits it started with, and everything spent before the pause counts; a lower `max_cost_usd` on the reopened session also applies.
+- A `schema` passed to `send()` does not validate the resumed reply.
+
+Gated calls inside Code Mode, delegated subagents, and workflow jobs cannot pause and stay hidden or refused.
+
 ## Keep a conversation open
 
 `HeadlessSession(config, *, agent, storage=None, ...)` takes the connection, approval, and turn-default options from `run_turn()`, plus an optional `session_id`.
@@ -244,7 +286,8 @@ The model-call limit uses the send override first, then the session default, the
 An individual `send(max_cost_usd=..., child_budget_fraction=...)` can apply its own cap and child share without replenishing the session budget.
 Cost limits are checked between model requests using known prices, so an in-flight request can overshoot and unpriced requests do not count toward the limit.
 
-To reopen a saved conversation, keep `session.session_id` and pass it to `HeadlessSession(..., session_id=saved_id)` with the same storage, agent, and requester.
+To reopen a saved conversation, keep `session.session_id` and pass it to `HeadlessSession(..., session_id=saved_id)` with the same storage and agent.
+Any administrator can continue a shared agent's conversation under their own `requester_id`; a [private agent](configuration/agents.md) keeps each person's conversations apart.
 It accepts only `headless:` followed by 32 lowercase hexadecimal characters; an invalid ID raises `ValueError`.
 Reopening restores the saved history, including prompts and settled output from budget-stopped or interrupted turns.
 The next `send()` starts a new turn with a fresh budget.
