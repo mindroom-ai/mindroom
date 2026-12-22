@@ -312,6 +312,7 @@ class BlockHost:
         if fullname in (
             "mindroom.config",
             "mindroom.credentials",
+            "mindroom.event_journal",
             "mindroom.matrix",
             "mindroom.oauth",
             "mindroom.workers",

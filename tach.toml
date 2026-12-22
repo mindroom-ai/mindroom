@@ -652,6 +652,7 @@ depends_on = [
     "mindroom.constants",
     "mindroom.matrix_content_keys",
     "mindroom.run_metadata_keys",
+    "mindroom.goal_rules",
     "mindroom.event_journal.history_recovery",
     "mindroom.response_sources",
     "mindroom.history.types",
@@ -679,9 +680,6 @@ visibility = [
     "mindroom.approval.placement",
     "mindroom.approval.resume",
     "mindroom.commands.goal_commands",
-    "mindroom.owner_run_options",
-    "mindroom.goal_mode",
-    "mindroom.goal_admission",
     "mindroom.orchestrator",
     "mindroom.agent_cli.delegation",
     "mindroom.agent_reply_membership_sync",
@@ -11329,7 +11327,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.owner_run_options"
 depends_on = [
-    "mindroom.event_journal",
+    "mindroom.goal_rules",
     "mindroom.history.interrupted_replay",
     "mindroom.llm",
     "mindroom.reply_scope",
@@ -11363,9 +11361,20 @@ visibility = [
 ]
 
 [[modules]]
+path = "mindroom.goal_rules"
+depends_on = []
+visibility = [
+    "mindroom.agent_loop",
+    "mindroom.event_journal",
+    "mindroom.goal_admission",
+    "mindroom.goal_mode",
+    "mindroom.owner_run_options",
+]
+
+[[modules]]
 path = "mindroom.goal_mode"
 depends_on = [
-    "mindroom.event_journal",
+    "mindroom.goal_rules",
     "mindroom.run_metadata_keys",
     "mindroom.tool_system.owner_tools",
     "mindroom.tool_system.tool_function",
@@ -12391,6 +12400,7 @@ path = "mindroom.agent_loop"
 depends_on = [
     "mindroom.native_compaction",
     "mindroom.goal_mode",
+    "mindroom.goal_rules",
     "mindroom.tool_system.tool_access",
     "mindroom.llm",
     "mindroom.tool_system.context_bound_streams",
@@ -23219,7 +23229,7 @@ depends_on = [
     "mindroom.llm",
     "mindroom.reply_lifecycle",
     "mindroom.commands.parsing",
-    "mindroom.event_journal",
+    "mindroom.goal_rules",
     "mindroom.owner_run_options",
     "mindroom.turn_origin",
     "mindroom.turn_record",
