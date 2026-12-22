@@ -16,23 +16,20 @@ from mindroom.api.worker_responses import (
     SandboxWorkerListResponse,
     serialize_sandbox_worker_response,
 )
-from mindroom.workers.backend import maintain_workers
-from mindroom.workers.in_flight import touch_workers_in_flight
+from mindroom.workers.in_use import maintain_leased_workers
 from mindroom.workers.runtime import lease_configured_primary_worker_manager
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from fastapi import FastAPI
 
-    from mindroom.workers.backend import WorkerBackend
-    from mindroom.workers.models import WorkerMaintenanceResult
     from mindroom.workers.runtime import PrimaryWorkerManagerLease
 
 
 __all__ = [
     "cleanup_idle_workers",
     "list_workers",
-    "maintain_leased_workers",
     "router",
+    "workers_held_open",
 ]
 
 router = APIRouter(prefix="/api/workers", tags=["workers"])
@@ -56,30 +53,16 @@ async def list_workers(request: Request, include_idle: bool = True) -> SandboxWo
     return SandboxWorkerListResponse(workers=workers)
 
 
-def maintain_leased_workers(
-    manager: WorkerBackend,
-    *,
-    touch_live_workers: Callable[[WorkerBackend], None],
-    held_worker_keys: frozenset[str],
-) -> WorkerMaintenanceResult:
-    """Mark every worker still in use as active, then run the backend's maintenance pass on a leased manager.
-
-    ``held_worker_keys`` are the workers a Computer viewer or an SSH connection holds open.
-    The pass cleans idle workers and, on Kubernetes, reconciles drifted pod templates.
-    """
-    touch_live_workers(manager)
-    for worker_key in held_worker_keys:
-        manager.touch_worker(worker_key)
-    touch_workers_in_flight(manager)
-    return maintain_workers(manager)
+def workers_held_open(app: FastAPI) -> frozenset[str]:
+    """Snapshot workers with live viewers or SSH activity on the app's event loop."""
+    return active_computer_worker_keys(app) | active_tailnet_ssh_worker_keys(app)
 
 
 @router.post("/cleanup", response_model=SandboxWorkerCleanupResponse)
 async def cleanup_idle_workers(request: Request) -> SandboxWorkerCleanupResponse:
     """Run one worker maintenance pass on the configured backend, like the background cleanup does."""
     touch_live_workers = app_state(request.app).runtime.script_worker_keepalive
-    # Computer sessions live on the app's event loop, so the held keys are read here before the pass leaves it.
-    held_worker_keys = active_computer_worker_keys(request.app) | active_tailnet_ssh_worker_keys(request.app)
+    held_worker_keys = workers_held_open(request.app)
 
     def run_pass() -> SandboxWorkerCleanupResponse:
         with _worker_manager_lease(request) as worker_manager:

@@ -131,7 +131,7 @@ from mindroom.workers.backends import static_runner as static_runner_module
 from mindroom.workers.backends.local import local_worker_state_paths_for_root
 from mindroom.workers.backends.static_runner import StaticSandboxRunnerBackend
 from mindroom.workers.compatibility import worker_health_payload
-from mindroom.workers.in_flight import touch_workers_in_flight
+from mindroom.workers.in_use import _touch_workers_in_flight
 from mindroom.workers.models import (
     ConfiguredWorkerBackend,
     WorkerHandle,
@@ -8901,7 +8901,7 @@ async def test_proxy_shell_scope_kills_remote_scope_after_execute_exception(
 
 @pytest.mark.asyncio
 async def test_proxy_shell_scope_holds_worker_in_flight_lease_until_scope_closes() -> None:
-    """A backgrounded scoped call keeps touch_workers_in_flight active until scope.close() finishes."""
+    """A backgrounded call keeps its worker in use until the shell scope finishes closing."""
     manager = _TrackingWorkerManager()
     handle = WorkerHandle(
         worker_id="worker-bg",
@@ -8935,7 +8935,7 @@ async def test_proxy_shell_scope_holds_worker_in_flight_lease_until_scope_closes
         if url.endswith("/execute/shell-scope/kill"):
             kill_urls.append(url)
             manager.touched.clear()
-            touch_workers_in_flight(manager)
+            _touch_workers_in_flight(manager)
             touch_during_kill.extend(manager.touched)
             return {"ok": True}
         return {"ok": True, "result": "Still running", "shell_backgrounded": True}
@@ -8954,14 +8954,14 @@ async def test_proxy_shell_scope_holds_worker_in_flight_lease_until_scope_closes
         )
         # Even after /execute returns, the worker stays protected from idle cleanup while backgrounded.
         manager.touched.clear()
-        touch_workers_in_flight(manager)
+        _touch_workers_in_flight(manager)
         assert manager.touched == [handle.worker_key]
 
     # During /execute/shell-scope/kill the lease was still held; after close() it is released.
     assert kill_urls == ["http://worker-bg/api/sandbox-runner/execute/shell-scope/kill"]
     assert touch_during_kill == [handle.worker_key]
     manager.touched.clear()
-    touch_workers_in_flight(manager)
+    _touch_workers_in_flight(manager)
     assert manager.touched == []
 
     # Even when /execute fails AND /execute/shell-scope/kill fails, the lease is acquired and still released.
@@ -8983,10 +8983,10 @@ async def test_proxy_shell_scope_holds_worker_in_flight_lease_until_scope_closes
                 shell_scope=failing_scope,
             )
         manager.touched.clear()
-        touch_workers_in_flight(manager)
+        _touch_workers_in_flight(manager)
         assert manager.touched == [handle.worker_key]
     manager.touched.clear()
-    touch_workers_in_flight(manager)
+    _touch_workers_in_flight(manager)
     assert manager.touched == []
 
 

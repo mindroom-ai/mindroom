@@ -32,7 +32,6 @@ import httpx
 import pytest
 from structlog.testing import capture_logs
 
-from mindroom.api.workers import maintain_leased_workers
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.runtime import load_config
@@ -96,7 +95,7 @@ from mindroom.workers.backends.kubernetes_resources import (
     parse_sandbox_annotation,
     worker_auth_token,
 )
-from mindroom.workers.in_flight import worker_call_in_flight
+from mindroom.workers.in_use import maintain_leased_workers, worker_call_in_flight
 from mindroom.workers.models import (
     LABEL_WORKER_SANDBOX,
     WorkerEnvironment,

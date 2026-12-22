@@ -25,7 +25,6 @@ import pytest
 import yaml
 from structlog.testing import capture_logs
 
-from mindroom.api.workers import maintain_leased_workers
 from mindroom.config import worker_projection
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig, AgentPrivateKnowledgeConfig
 from mindroom.config.knowledge import KnowledgeBaseConfig
@@ -94,7 +93,7 @@ from mindroom.workers.backends.docker_projection import (
 from mindroom.workers.backends.legacy_state_root_mounts import _remove_docker_workers_mounting_state_roots
 from mindroom.workers.backends.local import local_worker_state_paths_for_root
 from mindroom.workers.compatibility import WorkerProtocolMismatch
-from mindroom.workers.in_flight import worker_call_in_flight
+from mindroom.workers.in_use import maintain_leased_workers, worker_call_in_flight
 from mindroom.workers.models import (
     ConfiguredWorkerBackend,
     WorkerLaunchConfig,
