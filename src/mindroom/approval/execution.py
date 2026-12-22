@@ -18,7 +18,7 @@ from mindroom.agent_cli.minimal_agent import minimal_attempt, minimal_context_do
 from mindroom.agent_cli.session import reload_stop_text
 from mindroom.agent_loop.build import tool_owners_by_agent
 from mindroom.agents import create_agent
-from mindroom.ai import run_delegated_child_response, stream_agent_response
+from mindroom.ai import AIStreamChunk, run_delegated_child_response, stream_agent_response
 from mindroom.ai_policy import entity_ai_policy_scope, with_ai_policy_scope
 from mindroom.ai_run_metadata import ai_run_error_from_metadata, build_ai_run_metadata_content, model_payload
 from mindroom.ai_runtime import reply_ended_for_follow_up
@@ -86,7 +86,7 @@ from mindroom.tool_jobs.consumption import finalize_consumption, set_consumption
 from mindroom.tool_jobs.execution_scope import owned_tool_execution
 from mindroom.tool_jobs.settings import background_tool_jobs_enabled
 from mindroom.tool_system.context_bound_streams import closing_async_stream
-from mindroom.tool_system.events import CollectedStreamPresentation, append_stream_text, with_stored_calls
+from mindroom.tool_system.events import CollectedStreamPresentation, FailedReply, append_stream_text, with_stored_calls
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_function import EXPLICIT_CONFIRMATION_APPROVAL_TYPE
 from mindroom.turn_model import ModelScope, resolve_turn_model
@@ -587,6 +587,15 @@ def _continuation_turn_context(
     )
 
 
+async def _approval_chunks(stream: AsyncIterator[AIStreamChunk]) -> AsyncIterator[AIStreamChunk]:
+    """An approval owns the error note, not the answer it was continuing."""
+    async with closing_async_stream(stream):
+        async for chunk in stream:
+            if isinstance(chunk, FailedReply):
+                raise chunk.error
+            yield chunk
+
+
 async def _stream_continuation_turn(
     ctx: ResponseTurnContext,
     presentation: CollectedStreamPresentation,
@@ -641,7 +650,7 @@ async def _stream_continuation_turn(
     )
     try:
         response_text, tool_trace = await collect_streamed_response_content(
-            stream,
+            _approval_chunks(stream),
             presentation=presentation,
             on_update=lambda _chunk: presentation.publish(progress),
         )

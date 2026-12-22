@@ -815,11 +815,6 @@ async def test_a_subagent_s_helper_model_is_charged_to_its_own_conversation(
         assert (_helper_usage(store), _helper_usage(reply_store)) == ([child_session], [])
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="The approval gets the whole reply as the error's text, and adds it to the reply again.",
-)
 async def test_a_failure_of_the_attempt_after_an_approved_run_ends_the_reply_with_its_note_once(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
