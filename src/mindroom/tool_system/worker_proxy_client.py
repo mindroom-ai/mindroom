@@ -27,6 +27,7 @@ from mindroom.runtime_env_policy import (
     scrub_active_service_venv_path_prepends,
     shell_path_prepend_entries,
 )
+from mindroom.tls_trust import httpx_ssl_context
 from mindroom.tool_jobs.control import job_owns_execution
 from mindroom.tool_system.media_transport import decode_media_result, is_media_result_envelope
 from mindroom.tool_system.output_files import saved_output_envelope
@@ -70,8 +71,6 @@ from mindroom.workers.protocol import (
 )
 
 if TYPE_CHECKING:
-    import ssl
-
     from mindroom.credentials.manager import CredentialsManager
     from mindroom.shell.background_scope import ShellBackgroundScope
     from mindroom.tool_system.runtime_context import CallOutputStream
@@ -146,36 +145,13 @@ _WorkerProxyClientFactory = Callable[..., AbstractContextManager[_WorkerProxyCli
 _REAL_HTTPX_CLIENT = httpx.Client
 
 
-@functools.lru_cache(maxsize=4)
-def _cached_default_ssl_context(
-    cache_key: tuple[str, int, int, int, int] | None,
-) -> ssl.SSLContext:
-    del cache_key
-    return httpx.create_ssl_context(verify=True)
-
-
-def _default_ssl_context() -> ssl.SSLContext:
-    if os.environ.get("SSL_CERT_DIR"):
-        return httpx.create_ssl_context(verify=True)
-    ssl_cert_file = os.environ.get("SSL_CERT_FILE")
-    if not ssl_cert_file:
-        return _cached_default_ssl_context(None)
-    try:
-        stat_result = Path(ssl_cert_file).stat()
-    except OSError:
-        return httpx.create_ssl_context(verify=True)
-    return _cached_default_ssl_context(
-        (ssl_cert_file, stat_result.st_dev, stat_result.st_ino, stat_result.st_mtime_ns, stat_result.st_size),
-    )
-
-
 def _open_worker_http_client(
     client_factory: _WorkerProxyClientFactory,
     *,
     timeout: float,
 ) -> AbstractContextManager[_WorkerProxyClient]:
     if client_factory is _REAL_HTTPX_CLIENT:
-        return client_factory(timeout=timeout, verify=_default_ssl_context())
+        return client_factory(timeout=timeout, verify=httpx_ssl_context(os.environ))
     return client_factory(timeout=timeout)
 
 
