@@ -233,23 +233,26 @@ async def ask(config):
         return session.session_id, result.pending_approvals
 
 
-async def decide(config, session_id, approved: bool):
+# Show those requests to the person, then pass {request.approval_id: True or False} for the ones they saw.
+async def decide(config, session_id, decisions: dict[str, bool]):
     async with HeadlessSession(config, session_id=session_id, **OPTIONS) as session:
-        pending = await session.pending_approvals()
-        return await session.resume({request.approval_id: approved for request in pending})
+        return await session.resume(decisions)
 ```
 
 When a call needs a person, `send()` returns `stop_reason="pending_approval"` with the text so far and one `HeadlessApprovalRequest` per waiting call.
 `await session.pending_approvals()` reads the same requests from storage.
 `await session.resume(decisions, *, on_event=None, include_reasoning=False)` takes `True`, `False`, or a `HeadlessApprovalDecision` for every pending `approval_id`, and its result covers the whole reply.
 The resumed reply can pause again.
+Decide with the `approval_id`s of the requests the person saw instead of reading them again after the answer, because by then another call may be waiting.
+A paused result reports `tool_calls` as 0, and the resumed result counts the calls of the whole reply.
 
-- Only the requester whose message paused can decide; `resume()` from anyone else raises `PermissionError`.
+- Only the requester whose message paused can decide; `resume()` from anyone else raises `PermissionError`, or `RuntimeError` for a private agent, where they have their own conversation with nothing to decide.
 - Missing or unknown approval IDs raise `ValueError`, and nothing runs; an `approval_id` from an earlier pause of the reply is unknown too, so sending a decision twice never approves a later call.
-- While a call waits, `send()` raises `RuntimeError` for everyone and names the call.
-- A call expires after the `timeout_days` of its [approval rule](https://docs.mindroom.chat/tool-approval/) and then counts as denied, so a late approval does not run it and anyone can send the next message.
+- While any call waits, `send()` raises `RuntimeError` for everyone and names the calls; it works again once every waiting call is decided or has expired.
+- A call expires after the `timeout_days` of its [approval rule](https://docs.mindroom.chat/tool-approval/) and then counts as denied, so a late approval does not run it.
 - An approved call runs at most once, only with the stored arguments, from the same toolkit and in the same `workdir`; if any of them changed, `resume()` raises `RuntimeError` and the call stays pending.
-- If the process dies during `resume()`, the call may have run: it never runs again, `resume()` raises `RuntimeError`, and the next `send()` tells the agent that the outcome is unknown.
+- If the process dies while `resume()` is still checking the calls, they keep waiting and `resume()` works again.
+- If it dies after that, the calls may have run: they never run again, `resume()` raises `RuntimeError`, and the next `send()` tells the agent that the outcome is unknown.
 - Do not call `send()` from another process while `resume()` is still running, because the conversation would then record the call's outcome as unknown.
 - The reply keeps the cost and model-call limits it started with, and everything it spent before the pause counts, subagents included; a `max_cost_usd` on the reopened session also applies and counts the same reply.
 - A `schema` passed to `send()` does not validate the resumed reply.
