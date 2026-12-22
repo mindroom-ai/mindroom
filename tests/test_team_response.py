@@ -1410,7 +1410,6 @@ async def test_a_resume_shows_the_saved_document_first_then_each_change_and_coll
     team.models["default"] = ScriptedModel([answer("Done.")])
     team.models["general-model"] = ScriptedModel([answer("After approval.")])
     published: list[str] = []
-    trace: list[Any] = []
 
     async def progress(chunk: StructuredStreamChunk) -> None:
         published.append(chunk.content)
@@ -1420,7 +1419,6 @@ async def test_a_resume_shows_the_saved_document_first_then_each_change_and_coll
         approved=True,
         approvals=(_approval("call-touch", "dangerous"),),
         show_tool_calls=True,
-        tool_trace_collector=trace,
         progress=progress,
     )
 
@@ -1435,35 +1433,33 @@ async def test_a_resume_shows_the_saved_document_first_then_each_change_and_coll
     assert "**GeneralAgent**: Before approval.\n\n🔧 `touch` [1]\n\nAfter approval." in result.response_text
     assert result.response_text.endswith("Done.")
     assert result.metadata_content[AI_RUN_METADATA_KEY]["status"] == "completed"
-    assert [(entry.tool_call_id, entry.member_id, entry.type) for entry in trace] == [
+    assert [(entry.tool_call_id, entry.member_id, entry.type) for entry in result.tool_trace] == [
         ("call-touch", "general", "tool_call_completed"),
         ("call-team", None, "tool_call_completed"),
     ]
 
 
 @pytest.mark.asyncio
-async def test_a_resume_whose_reply_hides_tool_calls_collects_no_trace(
+async def test_a_resume_whose_reply_hides_tool_calls_still_returns_its_trace(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     probe: type[ProbeToolkit],
 ) -> None:
-    """A resumed team run whose reply hides tool calls hands its caller no tool trace."""
+    """A resumed team run returns the calls its reply hides, so only the delivery decides what is shown."""
     team, paused = await _pause_on_general(tmp_path, monkeypatch)
     team.models["default"] = ScriptedModel([answer("Done.")])
     team.models["general-model"] = ScriptedModel([answer("After approval.")])
-    trace: list[Any] = []
 
     result = await team.resume(
         paused,
         approved=True,
         approvals=(_approval("call-touch", "dangerous"),),
         show_tool_calls=False,
-        tool_trace_collector=trace,
     )
 
     assert isinstance(result, CompletedApprovalRun)
     assert probe.calls == ["dangerous"]
-    assert trace == []
+    assert [entry.tool_call_id for entry in result.tool_trace] == ["call-touch", "call-team"]
 
 
 @pytest.mark.asyncio

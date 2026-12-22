@@ -1682,6 +1682,7 @@ async def test_interactive_selection_waiting_on_idle_compaction_publishes_workin
     dispatch = InteractiveSelectionDispatch(
         selection=InteractiveSelection("$q1", "Choose", "1", "A", "a", _THREAD),
         response_target=_TARGET,
+        answer_source_kind="message",
     )
     facts = IngressFacts(
         physical_sender="@user:example.org",

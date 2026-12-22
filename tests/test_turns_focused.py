@@ -167,6 +167,7 @@ from mindroom.turn_store import (
 from mindroom.turns.dispatch import TurnDispatchDeps, TurnDispatcher
 from mindroom.turns.facts import command_for
 from mindroom.turns.ingress import TurnIngress, TurnIngressDeps
+from mindroom.turns.interactive_answers import _answer_relay_content
 from mindroom.turns.interactive_selection import (
     InteractiveSelectionDispatch,
     InteractiveSelections,
@@ -2379,6 +2380,7 @@ async def test_a_selection_coalesced_with_another_message_is_refused(config: Con
                 thread_id=None,
             ),
             response_target=target,
+            answer_source_kind=MESSAGE_SOURCE_KIND,
         ),
     )
     message = PendingEvent(
@@ -7707,17 +7709,17 @@ async def test_numeric_interactive_selection_defers_to_tool_approval_continuatio
     )
     event = _text_event("1", event_id="$selection:localhost", thread_id=selection.thread_id)
 
-    outcome = await harness.ingress.handle_text_event(
-        _room_with_members(config, "general"),
-        event,
-    )
+    room = _room_with_members(config, "general")
+    expected_origin = harness.ingress.deps.ingress.classify(event, room_id=room.room_id).origin
+    outcome = await harness.ingress.handle_text_event(room, event)
     # The queue and the runner-owned task own the answer, so a retry of its source is not refused as claimed.
     assert harness.turn_store.has_live_turn_claim(event.event_id) is False
     await harness.gate.drain_all()
     await harness.runner.settle_inbox_responses()
 
     assert outcome is TurnDispatchOutcome.DEFERRED
-    assert len(harness.runner.requests) == 1
+    [request] = harness.runner.requests
+    assert request.response_envelope.origin == expected_origin
     assert await harness.turn_store.is_handled(_ROOM_ID, event.event_id) is False
     assert harness.ignored_dispatch_sources == []
 
@@ -7787,6 +7789,117 @@ async def test_steward_does_not_route_another_bots_numeric_selection(
     assert steward.runner.requests == []
     if not already_answered:
         await answer_on_owner()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sender_entity", [ROUTER_AGENT_NAME, "general"], ids=["owner-relay", "asker-relay"])
+@pytest.mark.parametrize("scenario", ["race", "edit-before-admission", "replay", "typed"])
+async def test_a_plugin_answer_answers_only_its_revision(  # noqa: PLR0915 - exercise each outcome at the same journal and ingress seam
+    tmp_path: Path,
+    journal_store: EventJournalStore,
+    scenario: str,
+    sender_entity: str,
+) -> None:
+    """Only the winning relay starts a turn, and replay resumes its claimed selection instead of chatting."""
+    config = _two_agent_config(tmp_path)
+    entities = (
+        ("general", "research", ROUTER_AGENT_NAME) if sender_entity == ROUTER_AGENT_NAME else ("general", "research")
+    )
+    room = _room_with_members(config, *entities)
+    asker_id = _entity_user_id(config, "general")
+    principal_id = journal_principal_id("general", asker_id)
+    principal = journal_store.principal(principal_id)
+    await _project_text_prompt(room, principal, asker_id)
+    question = await journal_store.answerable_interactive_question(
+        "$question",
+        revision_event_id="$question",
+        principal_ids=(principal_id,),
+    )
+    assert question is not None
+    content = _answer_relay_content(
+        "$question",
+        "$question",
+        question,
+        option=1,
+        requester_id=_SENDER,
+        display_name="User",
+    )
+
+    def relay(event_id: str, ts: int) -> nio.RoomMessageText:
+        return nio.RoomMessageText.from_dict(
+            {
+                "content": content,
+                "event_id": event_id,
+                "sender": _entity_user_id(config, sender_entity),
+                "origin_server_ts": ts,
+                "room_id": _ROOM_ID,
+                "type": "m.room.message",
+            },
+        )
+
+    answer = relay("$answer", 1_000_003)
+    if scenario == "edit-before-admission":
+        revised = _text_event("* New question?", sender=asker_id, event_id="$revision", origin_server_ts=1_000_002)
+        prompt = InteractivePrompt("general", "New question?", {"1": "yes"}, {"1": "Yes"}, _THREAD_ROOT)
+        revised.source["content"].update(
+            {
+                "m.relates_to": {"rel_type": "m.replace", "event_id": "$question"},
+                "m.new_content": {"msgtype": "m.text", "body": "New question?", **interactive_prompt_content(prompt)},
+            },
+        )
+        await principal.admit(
+            _inbound_event(room.room_id, revised, EventKind.MESSAGE, EventClass.CONTEXT_ONLY),
+            _projected_event(room.room_id, revised, EventKind.MESSAGE, self_sender=asker_id),
+        )
+    await principal.admit(_inbound_event(room.room_id, answer, EventKind.MESSAGE, EventClass.ACTIONABLE))
+    if scenario == "replay":
+        assert await principal.claim_interactive_text(source_event_id=answer.event_id) is not None
+
+    harness = _build_harness(config, tmp_path, agent_name="general")
+    _replace_harness_deps(harness, interactive_questions=journal_store.principal(principal_id))
+    facts = harness.ingress.deps.ingress.classify(answer, room_id=room.room_id)
+    assert facts.trusted_user_relay
+    assert facts.run_requester_id == _SENDER
+    assert facts.origin.may_answer_interactive_prompt
+    assert not facts.aimed_at_owner
+    second = relay("$second", 1_000_004) if scenario == "race" else None
+    if second is not None:
+        await principal.admit(_inbound_event(room.room_id, second, EventKind.MESSAGE, EventClass.ACTIONABLE))
+    with turn_dispatch_recovery_scope(active=scenario == "replay"):
+        outcome = await harness.ingress.handle_text_event(room, answer)
+    if scenario == "edit-before-admission":
+        assert outcome is TurnDispatchOutcome.INTENTIONALLY_IGNORED
+        await harness.gate.drain_all()
+        await harness.runner.settle_inbox_responses()
+        assert harness.runner.requests == []
+        return
+    assert outcome is TurnDispatchOutcome.DEFERRED
+    if second is not None:
+        assert await harness.ingress.handle_text_event(room, second) is TurnDispatchOutcome.INTENTIONALLY_IGNORED
+    await harness.gate.drain_all()
+    await harness.runner.settle_inbox_responses()
+
+    [request] = harness.runner.requests
+    origin = request.response_envelope.origin
+    assert origin.may_answer_interactive_prompt
+    assert origin.speaker_id is None
+    assert origin.requester_id == _SENDER
+    assert origin.source_kind == MESSAGE_SOURCE_KIND
+    assert origin == replace(facts.origin, source_kind=MESSAGE_SOURCE_KIND)
+    assert request.response_envelope.target.reply_to_event_id == "$question"
+    answered = await journal_store.answerable_interactive_question(
+        "$question",
+        revision_event_id="$question",
+        principal_ids=(principal_id,),
+    )
+    assert answered is not None
+    assert answered.answered
+    if scenario == "typed":
+        typed = _text_event("1", thread_id=_THREAD_ROOT, origin_server_ts=1_000_005)
+        await principal.admit(_inbound_event(room.room_id, typed, EventKind.MESSAGE, EventClass.ACTIONABLE))
+        assert await harness.ingress.handle_text_event(room, typed) is TurnDispatchOutcome.DEFERRED
+        await harness.gate.drain_all()
+        assert any(typed.event_id == batch.event.event_id for batch in harness.gate_batches)
 
 
 async def _project_text_prompt(

@@ -431,7 +431,6 @@ async def test_cli_worker_follow_up_uses_its_approved_inherited_environment(tmp_
                     RunStorage(store, session, None),
                     paused_answer=PausedAnswer(),
                     runtime_context=runtime,
-                    tool_trace_collector=[],
                     authorize=AsyncMock(),
                     progress=None,
                 )
@@ -650,7 +649,6 @@ async def test_recovered_model_switch_call_retains_response_lifecycle(
             continuation,
             paused_answer=PausedAnswer(),
             tool_context=runtime,
-            tool_trace_collector=[],
             quiet=False,
             progress=None,
             system_enrichment_items=(instruction,),
@@ -812,7 +810,6 @@ async def test_a_recovered_call_s_follow_up_publishes_the_usage_its_turn_spent_b
                 continuation,
                 paused_answer=PausedAnswer(),
                 tool_context=runtime,
-                tool_trace_collector=[],
                 quiet=False,
                 progress=None,
                 system_enrichment_items=(),
@@ -1048,7 +1045,6 @@ async def test_restart_resolves_hidden_call_and_never_replays_parent(
             RunStorage(store, session, None),
             paused_answer=PausedAnswer(text=presentation.final_text(), tool_trace=tuple(presentation.tool_trace)),
             runtime_context=runtime,
-            tool_trace_collector=[],
             authorize=authorize,
             progress=publish,
         )
@@ -1198,7 +1194,6 @@ async def test_a_later_save_of_the_recovered_session_keeps_the_state_the_recover
             RunStorage(store, session, None),
             paused_answer=PausedAnswer(text="", tool_trace=()),
             runtime_context=runtime,
-            tool_trace_collector=[],
             authorize=authorize,
             progress=None,
         )
@@ -1286,7 +1281,6 @@ async def test_restart_settles_outer_bash_approval_without_running_it(
             RunStorage(store, session, None),
             paused_answer=PausedAnswer(text=presentation.final_text(), tool_trace=tuple(presentation.tool_trace)),
             runtime_context=runtime,
-            tool_trace_collector=[],
             authorize=AsyncMock(),
             progress=None,
         )
@@ -1378,7 +1372,6 @@ async def test_a_recovered_approval_keeps_the_thread_messages_its_paused_turn_re
             RunStorage(store, session, None),
             paused_answer=PausedAnswer(text=presentation.final_text(), tool_trace=tuple(presentation.tool_trace)),
             runtime_context=runtime,
-            tool_trace_collector=[],
             authorize=AsyncMock(),
             progress=None,
         )
@@ -1476,7 +1469,6 @@ async def test_a_recovered_approval_saves_no_tool_call_its_fold_already_summariz
             RunStorage(store, session, None),
             paused_answer=PausedAnswer(text=presentation.final_text(), tool_trace=tuple(presentation.tool_trace)),
             runtime_context=runtime,
-            tool_trace_collector=[],
             authorize=AsyncMock(),
             progress=None,
         )
@@ -1598,7 +1590,6 @@ async def test_recovered_hidden_delegation_keeps_a_new_anchor_for_a_reused_call_
                 storage,
                 paused_answer=paused_answer,
                 runtime_context=runtime,
-                tool_trace_collector=[],
                 authorize=AsyncMock(),
                 progress=None,
                 run_child=ai.run_delegated_child_response,
@@ -2008,7 +1999,6 @@ async def test_minimal_recovery_keeps_mode_media_and_uses_fresh_shell_grant(  # 
             RunStorage(store, session, None),
             paused_answer=PausedAnswer(text=presentation.response_text, tool_trace=tuple(presentation.tool_trace)),
             runtime_context=runtime,
-            tool_trace_collector=[],
             authorize=authorize,
             progress=publish,
         )
@@ -2026,7 +2016,6 @@ async def test_minimal_recovery_keeps_mode_media_and_uses_fresh_shell_grant(  # 
             resume=TurnResume(continuation_count=recovered.initial_continuation_count),
             config=runtime.config,
             runtime_paths=runtime.runtime_paths,
-            tool_trace_collector=[],
             progress=publish,
             subagent_cost=SubagentCost(),
         )
@@ -2072,6 +2061,8 @@ async def test_minimal_recovery_keeps_mode_media_and_uses_fresh_shell_grant(  # 
         # A call the reload refused, now or before the restart, ends the recovered turn with the reason: the model is
         # not asked again.
         assert RELOAD_STOPPED in result.response_text
+        expected_trace = ["run_shell_command", *(["media"] if nested == "saved_stop" else [])]
+        assert [entry.tool_name for entry in result.tool_trace] == expected_trace
         assert provider.requests == []
         assert responses == []
         assert effects == ["exact approved shell", *(["nested media"] if nested == "saved_stop" else [])]
@@ -2199,7 +2190,6 @@ async def test_generated_cli_approval_rebuilds_and_authorizes_exact_function(
             continuation,
             paused_answer=PausedAnswer(),
             tool_context=runtime,
-            tool_trace_collector=[],
             quiet=False,
             progress=None,
             system_enrichment_items=(),
@@ -2320,7 +2310,6 @@ async def test_an_approved_call_of_an_implied_toolkit_runs_after_its_bash_stoppe
             continuation,
             paused_answer=PausedAnswer(text=paused.response_text, tool_trace=paused.tool_trace if saved_trace else ()),
             tool_context=runtime,
-            tool_trace_collector=[],
             quiet=False,
             progress=None,
             system_enrichment_items=(),
@@ -2518,7 +2507,6 @@ async def test_scheduled_zero_history_stays_local_through_saved_approval_and_mod
             claimed,
             paused_answer=PausedAnswer(text=pause.response_text, tool_trace=pause.tool_trace),
             tool_context=runtime,
-            tool_trace_collector=[],
             quiet=False,
             progress=None,
             system_enrichment_items=(),
@@ -2748,7 +2736,6 @@ async def test_a_chained_cli_approval_recovers_the_folded_wake_on_the_new_model(
             claimed,
             paused_answer=PausedAnswer(text=first.response_text, tool_trace=first.tool_trace),
             tool_context=runtime,
-            tool_trace_collector=[],
             quiet=False,
             progress=None,
             system_enrichment_items=(),
@@ -2802,7 +2789,6 @@ async def test_a_chained_cli_approval_recovers_the_folded_wake_on_the_new_model(
             gen2,
             paused_answer=PausedAnswer(text=second.response_text, tool_trace=second.tool_trace),
             tool_context=context,
-            tool_trace_collector=[],
             quiet=False,
             progress=None,
             system_enrichment_items=request.system_enrichment_items,

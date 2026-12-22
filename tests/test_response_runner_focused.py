@@ -3344,7 +3344,6 @@ async def test_approval_collaborators_read_live_config_after_hot_reload(tmp_path
             continuation,
             paused_answer=PausedAnswer(),
             tool_context=turn_tool_context(runner.deps.runtime.config, runner.deps.runtime_paths, identity),
-            tool_trace_collector=[],
             quiet=False,
             progress=None,
             system_enrichment_items=(),
@@ -4139,11 +4138,9 @@ async def test_completed_approval_continuation_delivers_canonical_ordered_body_u
 
     async def continue_call(
         *_args: object,
-        tool_trace_collector: list[ToolTraceEntry],
         **_kwargs: object,
     ) -> CompletedApprovalRun:
-        tool_trace_collector.extend(trace)
-        return CompletedApprovalRun(response_text=ordered_body, metadata_content={})
+        return CompletedApprovalRun(response_text=ordered_body, metadata_content={}, tool_trace=tuple(trace))
 
     deliver_final = AsyncMock(
         return_value=FinalDeliveryOutcome(
@@ -4236,15 +4233,13 @@ async def test_approval_continuation_streams_into_its_reply_only_for_streaming_r
     async def continue_call(
         _continuation: ApprovalContinuation,
         *,
-        tool_trace_collector: list[ToolTraceEntry],
         progress: ProgressPublisher | None,
         **_kwargs: object,
     ) -> CompletedApprovalRun:
         assert (progress is not None) is requester_online
         if progress is not None:
             await progress(StructuredStreamChunk(content=body, tool_trace=[completed]))
-        tool_trace_collector.append(completed)
-        return CompletedApprovalRun(response_text=body, metadata_content={})
+        return CompletedApprovalRun(response_text=body, metadata_content={}, tool_trace=(completed,))
 
     with patch.object(runner.approvals, "_continue_entity_call", new=continue_call):
         async with _resumed_streamable_approval(bot, requester_online=requester_online) as claimed:
@@ -5463,7 +5458,6 @@ async def test_team_approval_resume_reuses_persisted_member_models(tmp_path: Pat
                 claimed,
                 request=_plain_request(target, source_event_id="$source"),
                 target=target,
-                tool_trace_collector=[],
                 progress=None,
             )
 
@@ -5605,7 +5599,6 @@ async def test_continuation_tool_context_preserves_original_correlation_id(tmp_p
                 claimed,
                 request=request,
                 target=request.response_envelope.target,
-                tool_trace_collector=[],
                 progress=progress,
             )
 
@@ -5705,7 +5698,6 @@ async def test_a_chained_approval_s_receipt_records_every_call_the_run_s_approva
                 resumed,
                 request=request,
                 target=request.response_envelope.target,
-                tool_trace_collector=[],
                 progress=None,
             )
 
@@ -10019,7 +10011,6 @@ async def test_approval_resume_restores_vetted_cross_room_fork_parent_scopes_for
                 claimed,
                 request=request,
                 target=target,
-                tool_trace_collector=[],
                 progress=None,
             )
 
@@ -10179,7 +10170,6 @@ async def test_approval_resume_filters_foreign_parent_pdf_attachment_when_reauth
                 claimed,
                 request=request,
                 target=target,
-                tool_trace_collector=[],
                 progress=None,
             )
 

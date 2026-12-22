@@ -302,7 +302,6 @@ async def test_approval_resumed_helpers_keep_caller_usage_and_reset_context(  # 
                     progress=None,
                     member_model_names=None,
                     show_tool_calls=True,
-                    tool_trace_collector=[],
                     system_enrichment_items=(),
                     quiet=False,
                 )
@@ -323,7 +322,6 @@ async def test_approval_resumed_helpers_keep_caller_usage_and_reset_context(  # 
             ),
             paused_answer=PausedAnswer(),
             tool_context=context,
-            tool_trace_collector=[],
             quiet=False,
             progress=None,
             system_enrichment_items=(),

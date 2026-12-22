@@ -75,6 +75,7 @@ __all__ = [
     "ApprovalManager",
     "ToolApprovalTransportError",
     "UnverifiableApprovalCardError",
+    "approval_action_authorized",
     "approval_card_store",
     "exact_approval_preview",
     "get_approval_store",
@@ -101,7 +102,7 @@ _MANAGER: ApprovalManager | None = None
 logger = get_logger(__name__)
 
 
-def _approval_action_authorized(card: ApprovalCardView, authorize_responder: Callable[[str], bool]) -> bool:
+def approval_action_authorized(card: ApprovalCardView, authorize_responder: Callable[[str], bool]) -> bool:
     """Authorize an actionable card against its trusted originating responder."""
     entity_name = card.responder_entity_name if card.owner_kind == "reply" else card.invoking_agent
     return entity_name is not None and authorize_responder(entity_name)
@@ -858,7 +859,7 @@ class ApprovalManager:
         if (
             not self._sender_ready(card)
             or card.approver_user_id != sender_id
-            or not _approval_action_authorized(card, authorize_responder)
+            or not approval_action_authorized(card, authorize_responder)
             or (
                 auto_approve_seconds is not None
                 and (

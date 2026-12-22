@@ -363,7 +363,6 @@ async def continue_paused_team_run(  # noqa: PLR0915 - rebuild, resume, and sett
     prior_tool_trace: Sequence[ToolTraceEntry],
     prior_presentation_state: Mapping[str, object] | None,
     show_tool_calls: bool,
-    tool_trace_collector: list[ToolTraceEntry],
     progress: ProgressPublisher | None,
     system_enrichment_items: tuple[EnrichmentItem, ...],
     quiet: bool,
@@ -578,8 +577,6 @@ async def continue_paused_team_run(  # noqa: PLR0915 - rebuild, resume, and sett
             # Paused on a call no approval asks about and no delegation answers, as the agent resume fails on it.
             raise pause_without_approval_error(continued, entity_label="team")
         presentation = presentation.document(progress=False)
-        if show_tool_calls:
-            tool_trace_collector.extend(presentation.tool_trace)
         # Each member run of this team run is a stored row of it, the resume's updated in place; read only when needed.
         member_runs = (row for row in storage.session.runs if row.parent_run_id == run_id)
         no_report_answer = (
@@ -588,12 +585,8 @@ async def continue_paused_team_run(  # noqa: PLR0915 - rebuild, resume, and sett
             else None
         )
         ended_for_follow_up = reply_ended_for_follow_up()
-        # Keep the document if it has content. An empty steered resume still needs an acknowledged completion.
-        fallback = (
-            "Tool approval continuation completed"
-            if ended_for_follow_up
-            else format_team_header(members.display_names) + NO_TEAM_RESPONSE
-        )
+        # Keep the document if it has content. The delivery words an empty steered resume, as it does an agent's.
+        fallback = "" if ended_for_follow_up else format_team_header(members.display_names) + NO_TEAM_RESPONSE
         response_text = (
             no_report_answer if no_report_answer is not None else presentation.render_body(finished=True) or fallback
         )
@@ -611,6 +604,7 @@ async def continue_paused_team_run(  # noqa: PLR0915 - rebuild, resume, and sett
             return CompletedApprovalRun(
                 response_text=response_text,
                 login_fallback=attempt.login_fallback.notice,
+                tool_trace=tuple(presentation.tool_trace),
                 metadata_content=attempt.metadata_content(
                     config,
                     session_id=session_id,

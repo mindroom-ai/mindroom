@@ -129,6 +129,7 @@ from mindroom.tool_system.plugins import (
 from mindroom.tool_system.skills import clear_skill_cache, default_skill_roots, get_skill_snapshot
 from mindroom.tool_system.tool_calls import aclose_tool_call_logs
 from mindroom.turn_restrictions import DENY_ALL
+from mindroom.turns.interactive_answers import bind_interactive_answers
 from mindroom.workers.runtime import (
     begin_primary_worker_manager_shutdown,
     bind_worker_launch_config_source,
@@ -1545,6 +1546,7 @@ class _MultiAgentOrchestrator:
                 self.config_reload.startup_published(config)
                 if not self._stopping:
                     bind_tool_approval_decisions(self)
+                    bind_interactive_answers(self)
                     await self._reminders.sync(self.config)
                     await self._budgets.sync(self.config)
                 maintenance_bots = self._running_bots_for_entities(self.agent_bots)
@@ -2061,6 +2063,7 @@ class _MultiAgentOrchestrator:
         # First, so integration events that arrive from now on are refused instead of reaching stopping bots.
         integration_runtimes = self._unbind_integrations()
         bind_tool_approval_decisions(None)
+        bind_interactive_answers(None)
         self.begin_shutdown()
         self.fleet.begin_process_shutdown()
         self._tool_job_runtime.begin_shutdown()

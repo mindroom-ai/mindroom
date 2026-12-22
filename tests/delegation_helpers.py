@@ -444,7 +444,6 @@ async def resume(
         continuation,
         paused_answer=PausedAnswer(text=paused.response_text, tool_trace=paused.tool_trace),
         tool_context=runtime,
-        tool_trace_collector=[],
         quiet=False,
         progress=None,
         system_enrichment_items=(),
@@ -633,7 +632,6 @@ async def resume_team(
             member_model_names=None,
             history_scope=None,
             show_tool_calls=True,
-            tool_trace_collector=[],
             system_enrichment_items=(),
             quiet=False,
         )

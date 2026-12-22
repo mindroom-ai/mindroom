@@ -51,7 +51,6 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.tool_system.events import ToolTraceEntry
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
 
@@ -495,13 +494,11 @@ async def test_an_approved_childs_call_and_its_delegation_keep_their_own_results
         runtime_model_name=paused.runtime_model_name,
         delegation_storage_bindings=paused.delegation_storage_bindings,
     )
-    trace: list[ToolTraceEntry] = []
 
     result = await approval_executor(config, paths).continue_run(
         continuation,
         paused_answer=PausedAnswer(text=paused.response_text, tool_trace=paused.tool_trace),
         tool_context=_delegate_runtime_context(config, paths, execution_identity=identity, agent_name="leader"),
-        tool_trace_collector=trace,
         quiet=False,
         progress=None,
         system_enrichment_items=(),
@@ -509,12 +506,12 @@ async def test_an_approved_childs_call_and_its_delegation_keep_their_own_results
 
     assert isinstance(result, CompletedApprovalRun)
     assert result.response_text == "🔧 `run_subagent` [1]\n\n🔧 `calculate` [2]\n\nDone."
-    assert [(entry.type, entry.tool_name) for entry in trace] == [
+    assert [(entry.type, entry.tool_name) for entry in result.tool_trace] == [
         ("tool_call_completed", "run_subagent"),
         ("tool_call_completed", "calculate"),
     ]
-    assert json.loads(trace[0].result_preview or "")["result"] == "Child finished."
-    assert trace[1].result_preview == '{"operation": "addition", "result": 5.0}'
+    assert json.loads(result.tool_trace[0].result_preview or "")["result"] == "Child finished."
+    assert result.tool_trace[1].result_preview == '{"operation": "addition", "result": 5.0}'
 
 
 @pytest.mark.asyncio

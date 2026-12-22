@@ -371,7 +371,6 @@ class TeamTurn:
         kwargs.setdefault("model_name", paused.runtime_model_name or "default")
         kwargs.setdefault("member_model_names", dict(paused.team_member_model_names) or None)
         kwargs.setdefault("show_tool_calls", False)
-        kwargs.setdefault("tool_trace_collector", [])
         kwargs.setdefault("progress", None)
         kwargs.setdefault("history_scope", self.scope)
         kwargs.setdefault("system_enrichment_items", ())

@@ -168,7 +168,6 @@ async def test_a_team_reply_paused_by_v2026_10_674_resumes_in_place(
     team.models["default"] = ScriptedModel([answer("Done.")])
     team.models["review-model"] = ScriptedModel([answer("After approval.")])
     published: list[str] = []
-    trace: list[Any] = []
 
     async def progress(chunk: StructuredStreamChunk) -> None:
         published.append(chunk.content)
@@ -187,7 +186,6 @@ async def test_a_team_reply_paused_by_v2026_10_674_resumes_in_place(
             ),
         ),
         show_tool_calls=show_tool_calls,
-        tool_trace_collector=trace,
         progress=progress,
     )
 
@@ -197,12 +195,10 @@ async def test_a_team_reply_paused_by_v2026_10_674_resumes_in_place(
     marker = "🔧 `touch` [1]\n\n" if show_tool_calls else ""
     assert f"**Code Review**: Before approval.\n\n{marker}After approval." in result.response_text
     assert result.response_text.endswith("Done.")
-    # A reply that hides its tool calls collects no trace.
-    assert [(entry.tool_call_id, entry.member_id, entry.type) for entry in trace] == (
-        [("call-touch", "Code_Review", "tool_call_completed"), ("call-team", None, "tool_call_completed")]
-        if show_tool_calls
-        else []
-    )
+    assert [(entry.tool_call_id, entry.member_id, entry.type) for entry in result.tool_trace] == [
+        ("call-touch", "Code_Review", "tool_call_completed"),
+        ("call-team", None, "tool_call_completed"),
+    ]
 
 
 @pytest.mark.parametrize(
