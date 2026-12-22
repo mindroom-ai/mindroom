@@ -4537,6 +4537,31 @@ def _expire(apps_api: _FakeAppsApi, worker_id: str, *, replicas: int) -> None:
     deployment.spec.replicas = replicas
 
 
+def test_kubernetes_cleanup_caps_only_subagent_worker_idle_timeout(tmp_path: Path) -> None:
+    """With a 24-hour general timeout, only the subagent worker expires after 30 minutes."""
+    runtime_paths = resolve_primary_runtime_paths(
+        config_path=Path("config.yaml"),
+        storage_path=tmp_path / "mindroom-test-storage",
+    )
+    backend, apps_api, _core_api = _backend(runtime_paths=runtime_paths, idle_timeout_seconds=24 * 60 * 60)
+    base_key = _TEST_SCOPED_WORKER_KEY_A
+    subagent_key = subagent_worker_key(base_key, "d" * 32)
+    thread_key = thread_worker_key(base_key, "!room:example.test", "$thread")
+    handles = {
+        key: backend.ensure_worker(_spec(key, state_scope_worker_key=None if key == base_key else base_key), now=0.0)
+        for key in (base_key, subagent_key, thread_key)
+    }
+
+    assert backend.cleanup_idle_workers(now=29 * 60) == []
+    assert [worker.worker_key for worker in backend.cleanup_idle_workers(now=31 * 60)] == [subagent_key]
+    subagent_id = handles[subagent_key].worker_id
+    assert apps_api.deployments[subagent_id].spec.replicas == 0
+    assert [worker.worker_key for worker in backend.cleanup_idle_workers(now=31 * 60 + 1)] == [subagent_key]
+    assert subagent_id not in apps_api.deployments
+    assert (backend.storage_root / backend._state_subpath(subagent_key)).exists() is False
+    assert all(apps_api.deployments[handles[key].worker_id].spec.replicas == 1 for key in (base_key, thread_key))
+
+
 _PINNED_OWN_WORKERS = pytest.mark.parametrize(
     "pin",
     [

@@ -191,7 +191,7 @@ run_subagent(
 Outside scratch mode, a dedicated worker without `sandbox=True` sees the same workspace, shared directories, and knowledge as the subagent's normal worker, with the same file access, leased tool settings, and shared credentials.
 Credentials and settings saved in the normal worker's own credential store and packages installed into its environment are not there, so a subagent that needs extra packages installs them again or uses a virtual environment in the workspace.
 The subagent's first worker call waits for the new worker to start, and `continue_subagent` follow-ups use the same worker while it exists.
-Ordinary dedicated workers have a 30-minute default idle timeout (`MINDROOM_KUBERNETES_WORKER_IDLE_TIMEOUT_SECONDS` or `MINDROOM_DOCKER_WORKER_IDLE_TIMEOUT_SECONDS`).
+A non-sandboxed dedicated subagent worker expires after 30 minutes of inactivity, or sooner if the general worker idle timeout (`MINDROOM_KUBERNETES_WORKER_IDLE_TIMEOUT_SECONDS` or `MINDROOM_DOCKER_WORKER_IDLE_TIMEOUT_SECONDS`) is shorter.
 Sandboxed Kubernetes dedicated workers, including off-cluster scratch workers, use `MINDROOM_KUBERNETES_NAMED_WORKER_IDLE_TIMEOUT_SECONDS` (600 seconds by default).
 With a nonzero `MINDROOM_WORKER_CLEANUP_INTERVAL_SECONDS`, idle cleanup removes the worker even while the subagent waits for an approval and stops any processes left there.
 A later follow-up starts a new worker.
