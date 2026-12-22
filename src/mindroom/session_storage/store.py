@@ -799,12 +799,15 @@ class ConversationStore:
             ]
         return True
 
-    def claim_paused_run(self, session_id: str, run_id: str) -> bool:
-        """Take a paused run for its one resume; return False if it is not paused, or another process took it.
+    def unsettled_runs(self, session_id: str) -> list[AnyRunRecord]:
+        """Return the session's top-level runs that paused or were cut off, without loading its history."""
+        condition = "run.session_id = ? AND run.parent_run_id IS NULL AND run.status IN (?, ?)"
+        with self._read_connection() as connection:
+            statuses = RunStatus.paused.value, RunStatus.cancelled.value
+            return _read_runs(connection, self.names, condition, (session_id, *statuses))
 
-        The row becomes cancelled, as a run that dies leaves it: a crash before the resume stores its own ending can
-        never make the call runnable again, and ``recover_interrupted_run`` can put the run into history.
-        """
+    def claim_paused_run(self, session_id: str, run_id: str) -> bool:
+        """Take a paused run for its one resume, leaving the row as a run that dies would; False if it is not paused."""
 
         def write(connection: Connection) -> bool:
             rev = ", rev = rev + 1" if isinstance(connection, PostgresSession) else ""

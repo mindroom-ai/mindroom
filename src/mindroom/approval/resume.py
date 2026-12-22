@@ -34,7 +34,13 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 
     from mindroom.agent_loop.build import AgentBuild
-    from mindroom.agent_loop.model_loop import ContinueAfterTextHook, LoopHooks, LoopState
+    from mindroom.agent_loop.model_loop import (
+        ContinueAfterTextHook,
+        LoopHooks,
+        LoopState,
+        ModelCallBudget,
+        TurnLoopControl,
+    )
     from mindroom.agent_loop.run import Persist
     from mindroom.agent_loop.spec import AgentSpec
     from mindroom.config.main import Config
@@ -309,6 +315,9 @@ class ResumeRunner:
     on_usage_updated: Callable[[AnyRunRecord, Sequence[Message]], None] | None = None
     """Receives the live record and messages as the resumed run's usage, model, or tool calls advance."""
     on_login_fallback: Callable[[ModelSelected], None] | None = None
+    model_call_budget: ModelCallBudget | None = None
+    loop_control: TurnLoopControl | None = None
+    """Holds the resumed run to the limits of the turn that paused, for a caller that owns them."""
 
     @cached_property
     def _replay_plan(self) -> ResolvedReplayPlan:
@@ -351,6 +360,8 @@ class ResumeRunner:
                 on_usage_updated=_note_usage if on_usage is not None else None,
                 on_login_fallback=self.on_login_fallback,
                 pruned_tool_output_version=offered_tool_output_version(self.build.spec),
+                model_call_budget=self.model_call_budget,
+                loop_control=self.loop_control,
             ),
             steering=self.steering,
         )

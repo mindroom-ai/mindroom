@@ -10,43 +10,39 @@ from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
 from typing import TYPE_CHECKING, Any, Self
 
+from pydantic import TypeAdapter
+
 from mindroom.agent_loop.tools import PlannedCall, decline_planned_call
-from mindroom.approval.placement import approval_arguments
+from mindroom.approval.placement import approval_arguments, approval_tool_digest
 from mindroom.approval.tool_approval import approval_policy_names, evaluate_tool_approval, toolkit_approval_alias
 from mindroom.background_tasks import wait_for_future_until_complete
 from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision
-from mindroom.llm.runs import RunStatus
 from mindroom.logging_config import get_logger
 from mindroom.redaction import redact_sensitive_text
-from mindroom.tool_system.tool_function import (
-    EXPLICIT_CONFIRMATION_APPROVAL_TYPE,
-    POLICY_CONFIRMATION_APPROVAL_TYPE,
-    ToolGate,
-)
+from mindroom.tool_system.tool_function import EXPLICIT_CONFIRMATION_APPROVAL_TYPE, ToolGate
 
 if TYPE_CHECKING:
     from mindroom.agent_loop.model_loop import LoopState
     from mindroom.agent_loop.tools import RefusedCall, ToolBatch
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.llm.runs import AnyRunRecord, RunRecord
+    from mindroom.llm.runs import AnyRunRecord
     from mindroom.tool_system.registry import ToolRegistry
 
 __all__ = [
+    "PAUSE_RECORD_KEY",
     "ApprovalHandler",
-    "CarriedBudget",
     "HeadlessApprovalDecision",
     "HeadlessApprovalRequest",
     "InlineApprovals",
     "PauseRecord",
     "PausingApprovals",
-    "pending_requests",
+    "normalized_decision",
 ]
 
 logger = get_logger(__name__)
 _DECLINED = "Tool approval declined."
-_BY_POLICY, _BY_TOOL = "Tool approval policy requires confirmation.", "The tool requires confirmation."
-_PAUSE_RECORD_KEY = "headless_approval"
+PAUSE_RECORD_KEY = "headless_approval"
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,8 +69,33 @@ class HeadlessApprovalDecision:
     reason: str | None = None
 
 
+# What to ask a person, and for how many seconds.
+type _Question = tuple[HeadlessApprovalRequest, float]
 type _Approval = bool | HeadlessApprovalDecision
 type ApprovalHandler = Callable[[HeadlessApprovalRequest], _Approval | Awaitable[_Approval]]
+
+
+def normalized_decision(decision: _Approval) -> bool | str:
+    """Return True for an approval, else what the model reads about the denial; anything malformed is a denial."""
+    if decision is True:
+        return True
+    if not isinstance(decision, HeadlessApprovalDecision):
+        return _DECLINED
+    reason = decision.reason
+    if reason is not None and not isinstance(reason, str):
+        return _DECLINED
+    if decision.approved is True:
+        return True
+    if decision.approved is False and reason is not None:
+        return redact_sensitive_text(reason[:500].strip(), max_length=500) or _DECLINED
+    return _DECLINED
+
+
+async def _cancel_and_drain(*tasks: asyncio.Task[object]) -> None:
+    for task in tasks:
+        if not task.done():
+            task.cancel()
+    await wait_for_future_until_complete(asyncio.gather(*tasks, return_exceptions=True))
 
 
 def _settled(call: PlannedCall, decision: bool | str) -> PlannedCall | RefusedCall:
@@ -87,25 +108,15 @@ def _settled(call: PlannedCall, decision: bool | str) -> PlannedCall | RefusedCa
     return call
 
 
-async def _cancel_and_drain(*tasks: asyncio.Task[object]) -> None:
-    for task in tasks:
-        if not task.done():
-            task.cancel()
-    await wait_for_future_until_complete(asyncio.gather(*tasks, return_exceptions=True))
-
-
 @dataclass(frozen=True, slots=True)
-class InlineApprovals:
-    """Bind consent to the current SDK invocation, never to tool names, call IDs, or reusable functions."""
-
+class _Approvals:
     config: Config
     paths: RuntimePaths
     tools: ToolRegistry
-    handler: ApprovalHandler
     timeout: float | None
-    interrupted: asyncio.Event | None
 
-    async def _decision(self, agent: str, state: LoopState, call: PlannedCall) -> bool | str:
+    async def _judge(self, agent: str, state: LoopState, call: PlannedCall) -> bool | str | _Question:
+        """Return False if policy permits the call, else a reason to refuse it or a question for a person."""
         execution = call.execution
         name, toolkit = execution.tool_name, call.function.registered_toolkit
         timeout = self.timeout if self.timeout is not None else self.config.tool_approval.timeout_days * 86400
@@ -133,7 +144,7 @@ class InlineApprovals:
         requester = state.run.user_id
         if requester is None:
             return "Tool approval has no requester."
-        return await self._ask(
+        return (
             HeadlessApprovalRequest(
                 tool_call_id=execution.tool_call_id,
                 tool_name=name,
@@ -144,10 +155,18 @@ class InlineApprovals:
                 run_id=state.run.run_id,
                 requester=requester,
                 approval_type=execution.approval_type or EXPLICIT_CONFIRMATION_APPROVAL_TYPE,
-                reason=_BY_TOOL if authored else _BY_POLICY,
+                reason="The tool requires confirmation." if authored else "Tool approval policy requires confirmation.",
             ),
             timeout,
         )
+
+
+@dataclass(frozen=True, slots=True)
+class InlineApprovals(_Approvals):
+    """Bind consent to the current SDK invocation, never to tool names, call IDs, or reusable functions."""
+
+    handler: ApprovalHandler
+    interrupted: asyncio.Event | None
 
     async def _ask(self, request: HeadlessApprovalRequest, timeout_seconds: float) -> bool | str:
         async def invoke() -> bool | HeadlessApprovalDecision:
@@ -169,23 +188,7 @@ class InlineApprovals:
             return "Tool approval callback failed."
         finally:
             await _cancel_and_drain(task)
-        return self.normalize(decision)
-
-    @staticmethod
-    def normalize(decision: bool | HeadlessApprovalDecision) -> bool | str:
-        """Return True for an approval, else what the model reads about the denial; anything malformed is a denial."""
-        if decision is True:
-            return True
-        if not isinstance(decision, HeadlessApprovalDecision):
-            return _DECLINED
-        reason = decision.reason
-        if reason is not None and not isinstance(reason, str):
-            return _DECLINED
-        if decision.approved is True:
-            return True
-        if decision.approved is False and reason is not None:
-            return redact_sensitive_text(reason[:500].strip(), max_length=500) or _DECLINED
-        return _DECLINED
+        return normalized_decision(decision)
 
     async def _resolve(self, agent: str, state: LoopState, batch: ToolBatch) -> ToolBatch:
         calls: list[PlannedCall | RefusedCall] = []
@@ -193,7 +196,10 @@ class InlineApprovals:
             if self.interrupted is not None and self.interrupted.is_set():
                 break
             if isinstance(call, PlannedCall) and call.execution.requires_confirmation:
-                calls.append(_settled(call, await self._decision(agent, state, call)))
+                decision = await self._judge(agent, state, call)
+                if isinstance(decision, tuple):
+                    decision = await self._ask(*decision)
+                calls.append(_settled(call, decision))
             else:
                 calls.append(call)
         return replace(batch, calls=tuple(calls))
@@ -223,123 +229,66 @@ class InlineApprovals:
 
 
 @dataclass(frozen=True, slots=True)
-class CarriedBudget:
-    """The tightest dollar cap of a paused reply, and the spend under it that the paused run does not store itself."""
-
-    max_cost_usd: float
-    child_budget_fraction: float
-    spent_usd: float
-    subagents_usd: float
-
-
-@dataclass(frozen=True, slots=True)
 class PauseRecord:
-    """What a paused run stores for its resume, in the same write as the pause.
+    """What a paused run stores for its resume, in the same write as the pause."""
 
-    ``calls`` are every gated call of the batch; one policy allows is decided already and runs with the resume.
-    """
-
+    requests: tuple[HeadlessApprovalRequest, ...]
+    # Every gated call of the batch; one that policy settled is decided already and is answered with the resume.
     calls: tuple[ApprovalCall, ...]
     prompt: str
     model_name: str | None
     max_model_calls: int | None
-    budget: CarriedBudget | None
+    max_cost_usd: float | None
+    # Under that cap, without the subagent receipts the run stores: earlier sends count too.
+    spent_usd: float
 
     @classmethod
     def of(cls, run: AnyRunRecord) -> Self | None:
         """Read the record of a run that paused in a Python session, or None for any other run."""
-        if (stored := (run.metadata or {}).get(_PAUSE_RECORD_KEY)) is None:
-            return None
-        calls = tuple(
-            replace(ApprovalCall(**call), decision=ApprovalDecision(call["decision"]) if call["decision"] else None)
-            for call in stored["calls"]
-        )
-        budget = stored["budget"] and CarriedBudget(**stored["budget"])
-        return cls(calls, stored["prompt"], stored["model_name"], stored["max_model_calls"], budget)
-
-    @staticmethod
-    def without(metadata: dict[str, Any] | None) -> dict[str, Any]:
-        """Return run metadata for a further attempt of the reply, which is not itself waiting for anyone."""
-        return {key: value for key, value in (metadata or {}).items() if key != _PAUSE_RECORD_KEY}
+        stored = (run.metadata or {}).get(PAUSE_RECORD_KEY)
+        return None if stored is None else TypeAdapter(cls).validate_python(stored)
 
 
 @dataclass(frozen=True, slots=True)
-class PausingApprovals:
+class PausingApprovals(_Approvals):
     """Leave a batch gated when a call of it needs a person, so the loop stores the run paused, as it does for a room."""
 
-    config: Config
-    paths: RuntimePaths
-    timeout: float | None
     prompt: str
-    carried_budget: Callable[[AnyRunRecord], CarriedBudget | None]
+    spend_under_cap: Callable[[AnyRunRecord], tuple[float | None, float]]
 
     async def plan(self, agent: str, state: LoopState, batch: ToolBatch) -> ToolBatch:
-        """Run or refuse a batch that needs nobody; otherwise record what a resume must check and change nothing."""
-        # The planner's module also publishes cards; only a session that pauses loads that.
-        from mindroom.approval.response import plan_approval_calls  # noqa: PLC0415
-
+        """Settle a batch that needs nobody; otherwise change nothing and record what a resume must check."""
         gated = [call for call in batch.planned if call.execution.requires_confirmation]
-        if not gated:
-            return batch
-        assert state.run.user_id is not None
-        planned = await plan_approval_calls(
-            tuple((call.execution, agent) for call in gated),
-            config=self.config,
-            runtime_paths=self.paths,
-            requester_id=state.run.user_id,
-            toolkit_owners={
-                (agent, call.execution.tool_name): call.function.toolkit for call in gated if call.function.toolkit
-            },
-            room_id=None,
-            thread_id=None,
-        )
-        if all(call.decision is not None for call in planned.calls):
-            answers = {
-                call.tool_call_id: False if call.approved else call.reason or _DECLINED for call in planned.calls
-            }
-            return replace(
-                batch,
-                calls=tuple(
-                    _settled(call, answers[call.execution.tool_call_id])
-                    if isinstance(call, PlannedCall) and call.execution.requires_confirmation
-                    else call
-                    for call in batch.calls
-                ),
+        answers = {call.execution.tool_call_id: await self._judge(agent, state, call) for call in gated}
+        settled = {call_id: answer for call_id, answer in answers.items() if not isinstance(answer, tuple)}
+        if len(settled) == len(answers):
+            calls = tuple(
+                _settled(call, settled[call.execution.tool_call_id])
+                if isinstance(call, PlannedCall) and call.execution.requires_confirmation
+                else call
+                for call in batch.calls
             )
-        latest = float("inf") if self.timeout is None else time.time_ns() + int(self.timeout * 1e9)
-        budget = state.model_call_budget
+            return replace(batch, calls=calls)
+        max_cost_usd, spent_usd = self.spend_under_cap(state.record)
         record = PauseRecord(
-            calls=tuple(replace(call, expires_at_ns=int(min(call.expires_at_ns, latest))) for call in planned.calls),
+            requests=tuple(answer[0] for answer in answers.values() if isinstance(answer, tuple)),
+            calls=tuple(self._stored(agent, call, answers[call.execution.tool_call_id]) for call in gated),
             prompt=self.prompt,
             model_name=state.run.model_name,
-            max_model_calls=None if budget is None else budget.limit,
-            budget=self.carried_budget(state.record),
+            max_model_calls=None if state.model_call_budget is None else state.model_call_budget.limit,
+            max_cost_usd=max_cost_usd,
+            spent_usd=spent_usd,
         )
-        state.record.metadata = {**(state.record.metadata or {}), _PAUSE_RECORD_KEY: asdict(record)}
+        state.record.metadata = {**(state.record.metadata or {}), PAUSE_RECORD_KEY: asdict(record)}
         return batch
 
-
-def pending_requests(run: RunRecord, paths: RuntimePaths) -> tuple[HeadlessApprovalRequest, ...]:
-    """Return the calls of a paused run that still wait for a person, as its session shows them in any process."""
-    record = PauseRecord.of(run)
-    if record is None or run.status is not RunStatus.paused:
-        return ()
-    waiting = {call.tool_call_id: call for call in record.calls if call.decision is None}
-    return tuple(
-        HeadlessApprovalRequest(
-            tool_call_id=tool.tool_call_id,
-            tool_name=tool.tool_name,
-            toolkit_name=call.toolkit_name,
-            arguments=deepcopy(
-                approval_arguments(tool.tool_name, tool.tool_args, paths, toolkit_name=call.toolkit_name),
-            ),
-            agent=call.invoking_agent,
-            session_id=run.session_id or "",
-            run_id=run.run_id,
-            requester=run.user_id or "",
-            approval_type=tool.approval_type or EXPLICIT_CONFIRMATION_APPROVAL_TYPE,
-            reason=_BY_POLICY if tool.approval_type == POLICY_CONFIRMATION_APPROVAL_TYPE else _BY_TOOL,
-        )
-        for tool in run.tools or ()
-        if tool.is_paused and (call := waiting.get(tool.tool_call_id)) is not None
-    )
+    def _stored(self, agent: str, call: PlannedCall, answer: bool | str | _Question) -> ApprovalCall:
+        tool, name, toolkit = call.execution, call.execution.tool_name, call.function.toolkit
+        digest = approval_tool_digest(name, tool.tool_args, self.paths, toolkit_name=toolkit, agent_name=agent)
+        stored = ApprovalCall(tool.tool_call_id, name, agent, 0, toolkit_name=toolkit, arguments_digest=digest)
+        if isinstance(answer, tuple):
+            deadline = time.time_ns() + int(answer[1] * 1e9)
+            return replace(stored, expires_at_ns=deadline, human_approval_required=True)
+        if isinstance(answer, str):
+            return replace(stored, decision=ApprovalDecision.DENIED, reason=answer)
+        return replace(stored, decision=ApprovalDecision.APPROVED)

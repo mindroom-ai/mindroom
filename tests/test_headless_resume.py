@@ -2,24 +2,34 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
 
 from mindroom import logging_config
-from mindroom.headless import HeadlessApprovalRequest, HeadlessSession
+from mindroom.headless import HeadlessApprovalDecision, HeadlessApprovalRequest, HeadlessSession
+from mindroom.history.run_checkpoint import INTERRUPTED_CALL_RESULT
 from mindroom.history.types import HistoryScope
+from mindroom.llm.errors import ProviderUnavailable
+from mindroom.llm.provider import ModelIdentity
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.session_storage.agent_storage import create_state_storage, state_store_key
 from mindroom.session_storage.store import ConversationStore
 from mindroom.session_storage.types import ConversationSession
 from mindroom.tool_system.authoring import Toolkit
-from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
+from tests.budget_helpers import priced_model
+from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.support.turn_mocks import install_model_providers
 from tests.test_headless import _config, _sent
 
 if TYPE_CHECKING:
-    from pathlib import Path
     from typing import Any
 
     from mindroom.config.database import ResolvedStoreDatabase
@@ -37,20 +47,33 @@ class Library:
 
     def __init__(self, storage: Path, monkeypatch: pytest.MonkeyPatch, *turns: Any) -> None:  # noqa: ANN401
         self.storage = storage
-        self.model = ScriptedModel(list(turns))
-        self.effects: list[str] = []
+        self.model = ScriptedModel(list(turns), identity=ModelIdentity(id="default", provider="OpenAI"))
         install_model_providers(monkeypatch, {"default": self.model})
         rule = {"match": "library_read", "arguments": {"shelf": "private*"}, "action": "require_approval"}
         self.config = _config(tools=[]) | {"administrators": [ALICE, BOB], "tool_approval": {"rules": [rule]}}
+        self.config["models"] = {"default": priced_model("default")}
+        self.crash = False
+
+    @property
+    def effects(self) -> list[str]:
+        """What the tools did, in any process."""
+        log = self.storage / "effects"
+        return log.read_text().split() if log.exists() else []
+
+    def _effect(self, name: str) -> None:
+        with (self.storage / "effects").open("a") as log:
+            log.write(f"{name}\n")
 
     async def library_read(self, shelf: str) -> str:
         """Read one shelf."""
-        self.effects.append(shelf)
+        self._effect(shelf)
+        if self.crash:
+            os._exit(9)
         return f"books on {shelf}"
 
     async def library_ping(self) -> str:
         """Check that the library is open."""
-        self.effects.append("ping")
+        self._effect("ping")
         return "open"
 
     def session(self, session_id: str | None = None, **options: Any) -> HeadlessSession:  # noqa: ANN401
@@ -70,10 +93,19 @@ def _read(shelf: str = "private", call_id: str = "read") -> dict[str, Any]:
     return tool_call("library_read", call_id, shelf=shelf)
 
 
+def _store(storage: Path) -> ConversationStore:
+    [path] = storage.rglob("coder.db")
+    return create_state_storage("coder", path.parents[1], HistoryScope(kind="agent", scope_id="coder"))
+
+
+def _unsettled(storage: Path, session_id: str) -> list[str]:
+    return [run.run_id for run in _store(storage).unsettled_runs(session_id)]
+
+
 @pytest.mark.parametrize(
     "options",
-    [{"storage": None}, {"on_approval": lambda _: True}, {"minimal": True}],
-    ids=["temporary-storage", "callback", "minimal"],
+    [{"storage": None}, {"on_approval": lambda _: True}, {"minimal": True}, {"approval_timeout": 5}],
+    ids=["temporary-storage", "callback", "minimal", "timeout"],
 )
 def test_pausing_refuses_options_it_cannot_serve(tmp_path: Path, options: dict[str, Any]) -> None:
     """A session that could not be reopened, or that decides otherwise, fails at construction."""
@@ -87,9 +119,9 @@ async def test_a_paused_reply_waits_in_storage(tmp_path: Path, monkeypatch: pyte
     """The call has not run, any later process can list it, and nobody can talk past it."""
     library = Library(tmp_path, monkeypatch, calls(_read(), content="Let me look."), answer("Never sent"))
     async with library.session() as session:
-        assert session.pending_approvals() == ()
+        assert await session.pending_approvals() == ()
         paused = await session.send("Read the private shelf")
-        assert session.pending_approvals() == paused.pending_approvals
+        assert await session.pending_approvals() == paused.pending_approvals
     assert (paused.stop_reason, paused.completed, paused.failed) == ("pending_approval", False, False)
     assert (paused.text, paused.model_calls) == ("Let me look.", 1)
     (request,) = paused.pending_approvals
@@ -100,7 +132,7 @@ async def test_a_paused_reply_waits_in_storage(tmp_path: Path, monkeypatch: pyte
         arguments={"shelf": "private"},
         agent="coder",
         session_id=session.session_id,
-        run_id=paused.run_metadata["io.mindroom.ai_run"]["run_id"],
+        run_id=request.run_id,
         requester=ALICE,
         approval_type="mindroom_policy",
         reason="Tool approval policy requires confirmation.",
@@ -108,8 +140,7 @@ async def test_a_paused_reply_waits_in_storage(tmp_path: Path, monkeypatch: pyte
 
     for options in ({}, {"requester_id": BOB}, {"pause_for_approval": False}):
         async with library.session(session.session_id, **options) as reopened:
-            if "pause_for_approval" not in options:
-                assert reopened.pending_approvals() == (request,)
+            assert await reopened.pending_approvals() == (request,)
             with pytest.raises(RuntimeError, match=r"library_read.*@alice:localhost"):
                 await reopened.send("Never mind")
     assert (len(library.model.requests), library.effects) == (1, [])
@@ -151,3 +182,309 @@ def test_a_paused_run_is_claimed_once(tmp_path: Path, conversation_database: Res
     assert claimed.status is RunStatus.cancelled
     paused.status = RunStatus.completed
     assert store.save_run(session, paused, record_usage=False) == "written"
+
+
+@pytest.mark.asyncio
+async def test_an_approved_call_runs_once_and_the_reply_finishes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A reopened session finishes the reply, and a colleague on the shared agent carries on from it."""
+    library = Library(tmp_path, monkeypatch, calls(_read(), content="Let me look."), answer("Two books."), answer("Hi"))
+    session_id = await library.pause()
+    events: list[str] = []
+    async with library.session(session_id) as session:
+        result = await session.resume({"read": True}, on_event=lambda event: events.append(type(event).__name__))
+        assert (result.text, result.stop_reason, result.completed) == ("Let me look.\n\nTwo books.", "completed", True)
+        assert (result.model_calls, result.tool_calls, result.pending_approvals) == (2, 1, ())
+        assert await session.pending_approvals() == ()
+        with pytest.raises(RuntimeError, match="No tool call"):
+            await session.resume({"read": True})
+    assert events[:3] == ["HeadlessToolStarted", "HeadlessToolCompleted", "HeadlessTextDelta"]
+    async with library.session(session_id, requester_id=BOB) as colleague:
+        assert (await colleague.send("What did you find?")).text == "Hi"
+    assert library.effects == ["private"]
+    assert "books on private" in _sent(library.model.requests[-1], "tool")
+
+
+@pytest.mark.asyncio
+async def test_a_denied_call_never_runs_and_the_model_reads_why(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A denial ends the call, not the reply; the calls policy had allowed in its batch still run."""
+    batch = calls(_read("public", "a"), _read("private", "b"))
+    library = Library(tmp_path, monkeypatch, batch, answer("Understood"))
+    async with library.session(await library.pause()) as session:
+        result = await session.resume({"b": HeadlessApprovalDecision(False, "That shelf is closed.")})
+    assert (result.text, library.effects) == ("Understood", ["public"])
+    assert "That shelf is closed." in _sent(library.model.requests[-1], "tool")
+
+
+@pytest.mark.asyncio
+async def test_a_refused_resume_changes_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only the requester decides, on exactly the pending calls, in a session that can pause again."""
+    library = Library(tmp_path, monkeypatch, calls(_read()), answer("Done"))
+    session_id = await library.pause()
+    async with library.session(session_id, requester_id=BOB) as colleague:
+        with pytest.raises(PermissionError, match="Only @alice:localhost"):
+            await colleague.resume({"read": True})
+    async with library.session(session_id, pause_for_approval=False) as unable:
+        with pytest.raises(RuntimeError, match="pause_for_approval"):
+            await unable.resume({"read": True})
+    async with library.session(session_id) as session:
+        for decisions in ({}, {"other": True}, {"read": True, "other": True}):
+            with pytest.raises(ValueError, match="read"):
+                await session.resume(decisions)
+        assert (len(library.model.requests), library.effects) == (1, [])
+        assert (await session.resume({"read": True})).text == "Done"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("changed", ["arguments", "toolkit"])
+async def test_a_changed_call_is_refused_before_it_is_claimed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    changed: str,
+) -> None:
+    """An approval covers the stored arguments and toolkit; the call stays pending for whoever restores them."""
+    library = Library(tmp_path, monkeypatch, calls(_read()))
+    session_id = await library.pause()
+    options: dict[str, Any] = {}
+    if changed == "toolkit":
+        options["toolkits"] = [Toolkit(name="archive", tools=[library.library_read])]
+    else:
+        store = _store(tmp_path)
+        session = store.load_session(session_id)
+        assert session is not None
+        [run] = session.runs
+        assert run.tools
+        run.tools[0].tool_args = {"shelf": "private-diary"}
+        assert store.save_run(session, run, record_usage=False) == "written"
+    async with library.session(session_id, **options) as reopened:
+        with pytest.raises(RuntimeError, match="Saved approval"):
+            await reopened.resume({"read": True})
+    async with library.session(session_id) as again:
+        assert await again.pending_approvals()
+    assert (len(library.model.requests), library.effects) == (1, [])
+
+
+@pytest.mark.asyncio
+async def test_a_resumed_reply_can_pause_again(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each gated call waits for its own decision, in whichever process the reply reached it."""
+    second = calls(_read("private-diary", "again"), content="One more.")
+    library = Library(tmp_path, monkeypatch, calls(_read(), content="First."), second, answer("Done"))
+    session_id = await library.pause()
+    async with library.session(session_id) as session:
+        paused = await session.resume({"read": True})
+        assert (paused.stop_reason, paused.text) == ("pending_approval", "First.\n\nOne more.")
+        assert [request.tool_call_id for request in await session.pending_approvals()] == ["again"]
+        with pytest.raises(ValueError, match="again"):
+            await session.resume({"read": True})
+    async with library.session(session_id) as session:
+        result = await session.resume({"again": True})
+    assert (result.text, result.model_calls) == ("First.\n\nOne more.\n\nDone", 3)
+    assert library.effects == ["private", "private-diary"]
+
+
+@pytest.mark.asyncio
+async def test_a_provider_failure_after_the_call_fails_the_reply(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The failure is a result, the call is spent, and the next message still knows what it returned."""
+
+    async def fail() -> None:
+        msg = "synthetic outage"
+        raise ProviderUnavailable(msg, provider="OpenAI")
+
+    library = Library(tmp_path, monkeypatch, calls(_read()), [Await(fail)], answer("Back"))
+    async with library.session(await library.pause()) as session:
+        failed = await session.resume({"read": True})
+        assert (failed.failed, failed.completed, failed.stop_reason) == (True, False, "error")
+        assert failed.error is not None
+        assert failed.error.type == "provider_unavailable"
+        with pytest.raises(RuntimeError, match="No tool call"):
+            await session.resume({"read": True})
+        assert (await session.send("Try again")).text == "Back"
+    assert library.effects == ["private"]
+    assert "books on private" in _sent(library.model.requests[-1], "tool")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("late", ["resume", "send"])
+async def test_an_expired_call_is_denied(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, late: str) -> None:
+    """A late approval runs nothing, and a colleague can go on without the requester."""
+    library = Library(tmp_path, monkeypatch, calls(_read()), *(answer("Too late") for _ in range(3)))
+    library.config["tool_approval"]["timeout_days"] = 1e-9
+    session_id = await library.pause()
+    async with library.session(session_id, requester_id=ALICE if late == "resume" else BOB) as session:
+        result = await (session.resume({"read": True}) if late == "resume" else session.send("Anyone here?"))
+        assert await session.pending_approvals() == ()
+        assert (result.text, library.effects) == ("Too late", [])
+        await session.send("Second")
+        await session.send("Third")
+    assert _sent(library.model.requests[-1], "tool").count("Tool approval request timed out.") == 1
+    assert _unsettled(tmp_path, session_id) == []
+
+
+@pytest.mark.asyncio
+async def test_a_private_agent_keeps_a_pause_to_its_requester(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The same session ID names another conversation for another person."""
+    library = Library(tmp_path, monkeypatch, calls(_read()), answer("Hello Bob"))
+    library.config["agents"]["coder"]["private"] = {"per": "user"}
+    session_id = await library.pause()
+    async with library.session(session_id, requester_id=BOB) as other:
+        assert await other.pending_approvals() == ()
+        assert (await other.send("Hello")).text == "Hello Bob"
+    assert "Read the private shelf" not in _sent(library.model.requests[-1])
+    async with library.session(session_id) as session:
+        assert await session.pending_approvals()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reopened", [False, True])
+async def test_a_resumed_reply_keeps_its_dollar_cap(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    reopened: bool,
+) -> None:
+    """An earlier send, the paused run, and its subagent all count, once each, whoever resumes with whatever cap."""
+    spend = {"earlier": 100_000, "paused": 300_000, "child": 200_000, "resumed": 200_000}
+    ask = tool_call("run_subagent", "ask", task="Count the shelves", agent_name="helper", title="Count")
+    ping = [calls(tool_call("library_ping", f"ping-{n}"), metrics=usage(spend["resumed"], 0)) for n in range(3)]
+    library = Library(
+        tmp_path,
+        monkeypatch,
+        answer("Hello", usage(spend["earlier"], 0)),
+        calls(ask, _read(), metrics=usage(spend["paused"], 0)),
+        *ping,
+    )
+    child = ScriptedModel(
+        [answer("Four", usage(spend["child"], 0))],
+        identity=ModelIdentity(id="child", provider="OpenAI"),
+    )
+    install_model_providers(monkeypatch, {"default": library.model, "child": child})
+    library.config["models"]["child"] = priced_model("child")
+    library.config["agents"]["coder"] |= {"tools": ["delegate"], "delegate_to": ["helper"]}
+    library.config["agents"]["helper"] = {"display_name": "Helper", "model": "child", "include_default_tools": False}
+    async with library.session(max_cost_usd=1) as session:
+        await session.send("Hello")
+        paused = await session.send("Count, then read")
+        assert paused.run_metadata["run_cost_budget"]["run_spend_usd"] == pytest.approx(0.6)
+        result = None if reopened else await session.resume({"read": True})
+    if reopened:
+        async with library.session(session.session_id, max_cost_usd=5) as session:
+            result = await session.resume({"read": True})
+    assert result is not None
+    assert (result.stop_reason, result.model_calls) == ("max_cost_usd", 3)
+    assert result.run_metadata["run_cost_budget"]["run_spend_usd"] == pytest.approx(1.0)
+    assert library.effects == ["private", "ping", "ping"]
+
+
+@pytest.mark.asyncio
+async def test_a_resumed_reply_keeps_its_model_call_limit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Reopening with a larger limit does not extend the reply that paused."""
+    ping = calls(tool_call("library_ping", "ping"))
+    library = Library(tmp_path, monkeypatch, calls(_read()), ping, answer("Never sent"))
+    session_id = await library.pause(max_model_calls=2)
+    async with library.session(session_id, max_model_calls=50) as session:
+        result = await session.resume({"read": True})
+    assert (result.stop_reason, result.model_calls) == ("max_model_calls", 2)
+    assert library.effects == ["private", "ping"]
+
+
+@pytest.mark.asyncio
+async def test_a_resumed_goal_is_still_a_goal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Progress text after the resume does not end a turn that has not completed its goal."""
+    done = calls(tool_call("complete_goal", "goal"))
+    library = Library(tmp_path, monkeypatch, calls(_read()), answer("Halfway"), done, answer("All read"))
+    session_id = await library.pause(goal=True)
+    async with library.session(session_id) as session:
+        assert (await session.resume({"read": True})).text == "Halfway\n\nAll read"
+
+
+async def _pausing_process(storage: Path, _session_id: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    library = Library(storage, monkeypatch, calls(_read(), metrics=usage(600_000, 0)))
+    print(await library.pause(max_cost_usd=1))
+
+
+async def _crashing_process(storage: Path, session_id: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    library = Library(storage, monkeypatch)
+    library.crash = True
+    async with library.session(session_id) as session:
+        await session.resume({"read": True})
+
+
+async def _racing_process(storage: Path, session_id: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    claim = ConversationStore.claim_paused_run
+
+    def claim_together(store: ConversationStore, *run: str) -> bool:
+        (storage / f"ready-{os.getpid()}").touch()
+        deadline = time.monotonic() + 60
+        while len(list(storage.glob("ready-*"))) < 2:
+            assert time.monotonic() < deadline, "the other process never came to claim the call"
+            time.sleep(0.01)
+        return claim(store, *run)
+
+    monkeypatch.setattr(ConversationStore, "claim_paused_run", claim_together)
+    ping = [calls(tool_call("library_ping", f"ping-{n}"), metrics=usage(200_000, 0)) for n in range(3)]
+    library = Library(storage, monkeypatch, *ping)
+    async with library.session(session_id) as session:
+        try:
+            result = await session.resume({"read": True})
+        except RuntimeError as refused:
+            print(json.dumps(["refused", str(refused)]))
+        else:
+            spent = result.run_metadata["run_cost_budget"]["run_spend_usd"]
+            print(json.dumps([result.stop_reason, len(library.model.requests), round(spent, 6)]))
+
+
+def _start(role: str, storage: Path, session_id: str = "") -> subprocess.Popen[str]:
+    script = (
+        "import asyncio, pathlib, sys, pytest; from tests import test_headless_resume as roles; "
+        "asyncio.run(getattr(roles, sys.argv[1])(pathlib.Path(sys.argv[2]), sys.argv[3], pytest.MonkeyPatch()))"
+    )
+    command = [sys.executable, "-c", script, role, str(storage), session_id]
+    return subprocess.Popen(command, cwd=Path(__file__).parents[1], stdout=subprocess.PIPE, text=True)
+
+
+def _pause_and_exit(storage: Path) -> str:
+    process = _start("_pausing_process", storage)
+    output, _ = process.communicate(timeout=100)
+    assert process.returncode == 0
+    return output.split()[-1]
+
+
+def test_two_processes_that_accept_together_run_the_call_once(tmp_path: Path) -> None:
+    """One is refused; the other goes on with the $0.40 that the exited process had left of its $1 cap."""
+    session_id = _pause_and_exit(tmp_path)
+    racers = [_start("_racing_process", tmp_path, session_id) for _ in range(2)]
+    outcomes = sorted(json.loads(racer.communicate(timeout=100)[0].splitlines()[-1]) for racer in racers)
+    assert outcomes[0] == ["max_cost_usd", 2, 1.0]
+    assert outcomes[1][0] == "refused"
+    assert "another process" in outcomes[1][1]
+    assert (tmp_path / "effects").read_text().split() == ["private", "ping", "ping"]
+
+
+def test_a_call_whose_process_died_never_runs_again(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Its outcome stays unknown to the requester and to the model, and the conversation goes on."""
+    session_id = _pause_and_exit(tmp_path)
+    crashed = _start("_crashing_process", tmp_path, session_id)
+    crashed.communicate(timeout=100)
+    assert crashed.returncode == 9
+    library = Library(tmp_path, monkeypatch, *(answer("Let me check") for _ in range(3)))
+
+    async def go_on() -> None:
+        async with library.session(session_id) as session:
+            assert await session.pending_approvals() == ()
+            with pytest.raises(RuntimeError, match="may have run"):
+                await session.resume({"read": True})
+        async with library.session(session_id, requester_id=BOB) as colleague:
+            for prompt in ("What happened?", "Second", "Third"):
+                await colleague.send(prompt)
+
+    asyncio.run(go_on())
+    assert library.effects == ["private"]
+    assert _sent(library.model.requests[-1], "tool").count(INTERRUPTED_CALL_RESULT) == 1
+    assert _unsettled(tmp_path, session_id) == []

@@ -735,6 +735,7 @@ visibility = [
     "mindroom.tool_jobs.detached",
     "mindroom.workers.named",
     "mindroom._headless_approvals",
+    "mindroom._headless_resume",
 ]
 
 [[modules]]
@@ -1104,6 +1105,7 @@ visibility = [
     "mindroom.listening.turn",
     "mindroom.headless",
     "mindroom.reply_turn.workflow",
+    "mindroom._headless_resume",
 ]
 
 [[modules]]
@@ -1333,6 +1335,7 @@ visibility = [
     "mindroom.automations.exploration",
     "mindroom.memory._mem0_backend",
     "mindroom.orchestration.storage_preparation",
+    "mindroom._headless_resume",
 ]
 
 [[modules]]
@@ -1377,6 +1380,7 @@ visibility = [
     "mindroom.knowledge.chunk_context",
     "mindroom.history.mid_turn_compaction",
     "mindroom.custom_tools.claude_agent",
+    "mindroom._headless_resume",
 ]
 
 [[modules]]
@@ -1865,7 +1869,13 @@ depends_on = [
     "mindroom.history.tool_output_lookup",
     "mindroom.tool_system.context_scope",
 ]
-visibility = ["mindroom.ai", "mindroom.approval.execution", "mindroom.delegation.execution", "mindroom.teams"]
+visibility = [
+    "mindroom.ai",
+    "mindroom.approval.execution",
+    "mindroom.delegation.execution",
+    "mindroom.teams",
+    "mindroom._headless_resume",
+]
 
 [[modules]]
 path = "mindroom.loop_hooks"
@@ -1916,6 +1926,7 @@ visibility = [
     "mindroom.approval.resume",
     "mindroom.delegation.execution",
     "mindroom.teams",
+    "mindroom._headless_resume",
 ]
 
 [[modules]]
@@ -1941,6 +1952,7 @@ visibility = [
     "mindroom.approval.execution",
     "mindroom.teams",
     "mindroom.agent_cli.response_owner",
+    "mindroom._headless_resume",
 ]
 
 [[modules]]
@@ -1996,7 +2008,6 @@ visibility = [
     "mindroom.delegation.job_approvals",
     "mindroom.response_runner",
     "mindroom.tool_jobs.approvals",
-    "mindroom._headless_approvals",
 ]
 
 [[modules]]
@@ -10724,6 +10735,7 @@ visibility = [
     "mindroom.providers.pipeline",
     "mindroom.streaming",
     "mindroom.response_runner",
+    "mindroom._headless_resume",
 ]
 
 [[modules]]
@@ -11365,6 +11377,7 @@ visibility = [
     "mindroom.reply_turn.request",
     "mindroom.response_turn",
     "mindroom.teams",
+    "mindroom._headless_resume",
 ]
 
 [[modules]]
@@ -16743,6 +16756,7 @@ visibility = [
     "mindroom.tool_jobs.execution",
     "mindroom.tool_jobs.execution_scope",
     "mindroom.custom_tools.job",
+    "mindroom._headless_resume",
 ]
 
 [[modules]]
@@ -16774,6 +16788,7 @@ visibility = [
     "mindroom.approval.execution",
     "mindroom.response_turn",
     "mindroom.teams",
+    "mindroom._headless_resume",
 ]
 
 [[modules]]
@@ -18156,6 +18171,7 @@ visibility = [
     "mindroom.teams",
     "mindroom.tool_jobs.execution",
     "mindroom.workflow_runs.start",
+    "mindroom._headless_resume",
 ]
 
 # Knowledge graph: one store per runtime, fed by background ingestion and read by the knowledge_graph tool.
@@ -18430,6 +18446,7 @@ visibility = [
     "mindroom.agent_cli.cli_approval_recovery",
     "mindroom.approval.execution",
     "mindroom.workflow_runs.peer_delivery",
+    "mindroom._headless_resume",
 ]
 
 [[modules]]
@@ -22315,9 +22332,7 @@ depends_on = [
     "mindroom.logging_config",
     "mindroom.redaction",
     "mindroom.tool_system.tool_function",
-    "mindroom.approval.response",
     "mindroom.event_journal",
-    "mindroom.llm",
 ]
 visibility = ["mindroom.headless", "mindroom._headless_resume"]
 
@@ -22329,6 +22344,31 @@ depends_on = [
     "mindroom.history.session_context",
     "mindroom.history.types",
     "mindroom.llm",
+    "mindroom.agents",
+    "mindroom.ai",
+    "mindroom.ai_policy",
+    "mindroom.ai_run_metadata",
+    "mindroom.approval.resume",
+    "mindroom.approval.tool_owners",
+    "mindroom.delegation.cost",
+    "mindroom.delegation.execution",
+    "mindroom.delegation.state",
+    "mindroom.error_handling",
+    "mindroom.event_journal",
+    "mindroom.helper_usage",
+    "mindroom.history.run_checkpoint",
+    "mindroom.owner_run_options",
+    "mindroom.response_turn",
+    "mindroom.run_storage",
+    "mindroom.session_storage.agent_storage",
+    "mindroom.tool_jobs.consumption",
+    "mindroom.tool_jobs.execution_scope",
+    "mindroom.tool_jobs.settings",
+    "mindroom.tool_system.context_bound_streams",
+    "mindroom.tool_system.events",
+    "mindroom.tool_system.runtime_context",
+    "mindroom.usage.turn_storage",
+    "mindroom.agent_loop.build",
 ]
 visibility = ["mindroom.headless"]
 
