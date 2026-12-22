@@ -511,6 +511,7 @@ class _TrackingWorkerManager:
     def __init__(self) -> None:
         self.touched: list[str] = []
         self.failures: list[tuple[str, str]] = []
+        self.failure_stops: list[bool] = []
 
     def ensure_worker(self, spec: WorkerSpec, *, now: float | None = None, progress_sink: object = None) -> object:
         del now, progress_sink
@@ -539,9 +540,11 @@ class _TrackingWorkerManager:
         failure_reason: str,
         *,
         now: float | None = None,
+        stop: bool = True,
         **_kwargs: object,
     ) -> object:
         del now
+        self.failure_stops.append(stop)
         self.failures.append((worker_key, failure_reason))
         return None
 
@@ -865,8 +868,8 @@ def test_worker_proxy_transport_timeout_keeps_ready_worker_alive(
             "connection refused",
         ),
         (
-            lambda request: httpx.RemoteProtocolError("malformed worker response", request=request),
-            "malformed worker response",
+            lambda request: httpx.RemoteProtocolError("malformed HTTP framing", request=request),
+            "malformed HTTP framing",
         ),
         (
             lambda request: httpx.ReadError("worker read failed", request=request),
@@ -878,15 +881,16 @@ def test_worker_proxy_transport_timeout_keeps_ready_worker_alive(
         ),
     ],
 )
-def test_worker_proxy_malformed_transport_errors_record_worker_failure(
+def test_worker_proxy_transport_errors_record_worker_failure(
     exception_factory: Callable[[httpx.Request], Exception],
     failure_reason: str,
 ) -> None:
-    """Malformed proxy transport failures must evict the broken shared worker."""
+    """A connection that is refused or breaks asks for a recheck without stopping the worker."""
     manager = _run_worker_proxy_request_with_exception(exception_factory)
 
     assert manager.touched == []
     assert manager.failures == [("agent:test", failure_reason)]
+    assert manager.failure_stops == [False]
 
 
 def test_proxy_wraps_tool_calls(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -5513,7 +5517,7 @@ def test_static_runner_asks_once_and_again_after_a_failed_call(monkeypatch: pyte
     backend.ensure_worker(WorkerSpec("worker-b"))
     assert len(probed) == 3
 
-    backend.record_failure("worker-a", "Connection reset by peer")
+    backend.record_failure("worker-a", "Connection reset by peer", stop=False)
     with pytest.raises(WorkerBackendError, match="got 4"):
         backend.ensure_worker(WorkerSpec("worker-b"))
     assert len(probed) == 4
@@ -7841,6 +7845,7 @@ def test_worker_routed_http_error_spares_the_worker_only_for_a_typed_tool_failur
     if worker_failure:
         assert manager.touched == []
         assert [worker_key for worker_key, _reason in manager.failures] == [worker_target.worker_key]
+        assert manager.failure_stops == [True]
     else:
         assert manager.touched == [worker_target.worker_key]
         assert manager.failures == []

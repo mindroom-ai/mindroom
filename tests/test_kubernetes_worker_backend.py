@@ -335,7 +335,7 @@ class _FakeAppsApi:
                     **annotations,
                 }
         spec = body.get("spec")
-        if isinstance(spec, dict) and "replicas" in spec:
+        if isinstance(spec, dict) and "replicas" in spec and spec["replicas"] != deployment.spec.replicas:
             deployment.spec.replicas = spec["replicas"]
             deployment.status.ready_replicas = spec["replicas"]
         deployment.metadata.generation += 1
@@ -4777,6 +4777,17 @@ def _named_spec(name_digit: str = "e") -> WorkerSpec:
     )
 
 
+def test_kubernetes_broken_answer_still_stops_a_named_worker(tmp_path: Path) -> None:
+    """A named worker must not silently resume on a replacement pod."""
+    backend, apps_api, _core_api = _named_backend(tmp_path)
+    handle = backend.ensure_worker(_named_spec(), now=10.0)
+
+    result = backend.record_failure(handle.worker_key, "answer broke off", now=11.0, stop=False)
+
+    assert result.status == "failed"
+    assert apps_api.deployments[handle.worker_id].spec.replicas == 0
+
+
 def test_kubernetes_cleanup_stops_then_removes_a_named_worker_no_call_ran_in(tmp_path: Path) -> None:
     """A named worker idle past its own, shorter timeout is stopped and then removed with its state."""
     backend, apps_api, core_api = _named_backend(tmp_path, named_worker_idle_timeout_seconds=5.0)
@@ -5814,6 +5825,54 @@ def test_kubernetes_backend_failure_invalidates_ready_cache() -> None:
     assert restarted.status == "ready"
     assert restarted.startup_count == 2
     assert _kubernetes_api_call_counts(apps_api, core_api) != calls_after_failure
+
+
+@pytest.mark.parametrize("replacement_starting", [False, True])
+def test_kubernetes_broken_answer_rechecks_worker_without_stopping_it(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    replacement_starting: bool,
+) -> None:
+    """Recheck the existing Deployment, waiting for its pod if it is not yet ready."""
+    backend, apps_api, _core_api = _backend()
+    spec = _spec(_TEST_SCOPED_WORKER_KEY_A)
+    health_reads = _answer_worker_health(backend, lambda: WORKER_PROTOCOL_VERSION)
+    first = backend.ensure_worker(spec, now=10.0)
+    deployment = apps_api.deployments[first.worker_id]
+    if replacement_starting:
+        deployment.status.ready_replicas = 0
+    polls: list[float] = []
+
+    def finish_starting(delay: float) -> None:
+        assert deployment.spec.replicas == 1
+        polls.append(delay)
+        deployment.status.ready_replicas = 1
+
+    monkeypatch.setattr(kubernetes_resources_module, "time", SimpleNamespace(time=time.time, sleep=finish_starting))
+    apps_api.patched_bodies.clear()
+    result = backend.record_failure(
+        spec.worker_key,
+        "answer broke off",
+        now=11.0,
+        startup_count=first.startup_count,
+        stop=False,
+    )
+
+    assert apps_api.patched_bodies == []
+    assert deployment.spec.replicas == 1
+    assert result.status == ("starting" if replacement_starting else "ready")
+    assert health_reads == [first.worker_id]
+
+    verified = backend.ensure_worker(spec, now=12.0)
+
+    assert verified.status == "ready"
+    assert verified.startup_count == first.startup_count
+    assert verified.incarnation == first.incarnation
+    assert health_reads == [first.worker_id, first.worker_id]
+    assert len(polls) == int(replacement_starting)
+    assert all(
+        cast("dict[str, object]", body.get("spec", {})).get("replicas", 1) == 1 for _, body in apps_api.patched_bodies
+    )
 
 
 @pytest.mark.parametrize("crashed", [False, True])
