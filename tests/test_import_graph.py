@@ -149,7 +149,8 @@ _ALLOWED_THIRD_PARTY_ROOTS: dict[str, frozenset[str]] = {
         {"annotated_types", "dotenv", "pydantic", "pydantic_core", "typing_extensions", "typing_inspection"},
     ),
     "mindroom.tool_system.settings": _CONFIG_LAYER_ROOTS,
-    "mindroom.tool_system.metadata": _REGISTRY_ROOTS,
+    # The sandbox proxy client checks certifi's CA bundle for changes; certifi itself is only a path lookup.
+    "mindroom.tool_system.metadata": _REGISTRY_ROOTS | frozenset({"certifi"}),
     "mindroom.tool_system.registration": _CONFIG_LAYER_ROOTS,
     # Plugins import their entry points without Agno: the registry footprint plus the OAuth helpers' clients
     # (authlib, requests, and the httpx transport tree), toolkit schema generation (docstring_parser),
