@@ -31,11 +31,11 @@ from mindroom.agents import ensure_default_agent_workspaces
 from mindroom.api.api_socket_holder import borrow_listening_sockets
 from mindroom.api.app_state import EmbeddedRuntime, ensure_app_state
 from mindroom.api.startup_probes import serve_startup_probes
+from mindroom.approval.card_actions import shutdown_approval_runtime
 from mindroom.approval.hook_events import ApprovalHookEvents
 from mindroom.approval.manager import approval_card_store, initialize_approval_store
 from mindroom.approval.plugin_decisions import bind_tool_approval_decisions
 from mindroom.approval.recovery import ApprovalRecovery
-from mindroom.approval.tool_approval import shutdown_approval_runtime
 from mindroom.approval.transport import ApprovalMatrixTransport
 from mindroom.attachments.storage import wait_for_attachment_cleanup_tasks
 from mindroom.automations.builtins import resolve_automation_definition
@@ -517,6 +517,7 @@ class _MultiAgentOrchestrator:
             runtime_paths=self.runtime_paths,
             config_provider=lambda: self.config,
             bots=lambda: self.agent_bots,
+            entity_is_disabled=self.fleet.is_disabled,
         )
         self._runtime_binders = (
             self._external_trigger_runtime,
@@ -620,7 +621,11 @@ class _MultiAgentOrchestrator:
                 broker=self._script_runtime.broker,
             ),
         )
-        self._workflow_runtime = build_workflow_runtime(self._script_runtime, reply_open=self._reply_delivery_open)
+        self._workflow_runtime = build_workflow_runtime(
+            self._script_runtime,
+            journal_provider=self.event_journal_store,
+            reply_open=self._reply_delivery_open,
+        )
         self._rooms = RoomSetup(
             runtime_paths=self.runtime_paths,
             config_provider=lambda: self.config,
@@ -982,12 +987,15 @@ class _MultiAgentOrchestrator:
         validate_entity_accounts(self.config, self.runtime_paths)
 
     def _create_managed_bot(self, entity_name: str, user: AgentMatrixUser) -> AgentBot:
-        return create_bot_for_entity(
+        bot = create_bot_for_entity(
             entity_name,
             user,
             self,
             on_response_finished=partial(self._idle_compaction.note_turn_finished, entity_name),
         )
+        if self._shutdown_pending():
+            bot.begin_call_shutdown()
+        return bot
 
     async def _create_bots(self, entity_names: set[str]) -> dict[str, AgentBot]:
         """Prepare Matrix accounts, then build bots for entities the published config configures."""
@@ -1400,6 +1408,7 @@ class _MultiAgentOrchestrator:
             for observer in self.agent_bots.values():
                 observer.personal_room_target_ready()
         self.turn_recovery.schedule()
+        self._workflow_runtime.wake_control_feedback()
 
     def _personal_room_root_space_ready(self) -> None:
         if self._stopping:
@@ -1414,6 +1423,7 @@ class _MultiAgentOrchestrator:
         outcome = await self.agent_reply_memberships.refresh(config, self.runtime_paths, observers)
         if outcome != "voided":
             self.turn_recovery.schedule()
+            self._workflow_runtime.wake_control_feedback()
         await self.agent_reply_membership_sync.apply_grant_change(refresh_outcome=outcome)
         return outcome
 
@@ -2032,6 +2042,9 @@ class _MultiAgentOrchestrator:
 
     def begin_shutdown(self) -> None:
         """Fence reloads and wake API waiters before waiting for listeners to drain."""
+        self._stopping = True
+        for bot in self.agent_bots.values():
+            bot.begin_call_shutdown()
         self.reactive_triggers.begin_shutdown()
         self.config_reload.begin_shutdown()
         self.workflow_engine.begin_shutdown()
@@ -2040,7 +2053,6 @@ class _MultiAgentOrchestrator:
     async def stop(self) -> None:  # noqa: C901, PLR0912, PLR0915 - one ordered shutdown sequence
         """Stop all agent bots."""
         self.running = False
-        self._stopping = True
         if self._plugin_generation is not None and self._plugin_generation.memory is not None:
             self._plugin_generation.memory.stopping = True
         self._runtime_ready_event.clear()
@@ -2067,6 +2079,8 @@ class _MultiAgentOrchestrator:
         # Runners borrow bots' clients, so they end before any bot stops.
         await run_shutdown_step("scheduled_tasks", self.scheduled_tasks.stop())
         await run_shutdown_step("call_transcripts", self._call_transcripts_runtime.stop())
+        # Join the maintenance producer before workflow close snapshots its tasks, even without an API to unbind.
+        await run_shutdown_step("script_runtime_maintenance", self._script_runtime.cancel_maintenance())
         await run_shutdown_step("workflow_runtime", self._workflow_runtime.shutdown())
         await run_shutdown_step(
             "reactive_triggers_script_checks",

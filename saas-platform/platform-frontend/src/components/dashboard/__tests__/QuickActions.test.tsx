@@ -25,15 +25,15 @@ function subscription(tier: Subscription['tier']): Subscription {
 }
 
 describe('QuickActions', () => {
-  it('asks an account without a plan to choose one and lists no plan limits', () => {
+  it('explains the subscription requirement without offering plans', () => {
     render(<QuickActions subscription={subscription('free')} subscriptionLoading={false} />)
 
-    expect(screen.getByText('Choose a plan to run a hosted instance')).toBeInTheDocument()
+    expect(screen.getByText('A subscription is required to run a hosted instance')).toBeInTheDocument()
     expect(screen.queryByText('Plan Limits')).not.toBeInTheDocument()
     expect(screen.queryByText(/free plan/i)).not.toBeInTheDocument()
   })
 
-  it('asks a lapsed plan holder to restore billing', () => {
+  it('points a lapsed plan holder to recovery options', () => {
     render(
       <QuickActions
         subscription={{ ...subscription('hobby'), status: 'cancelled', can_run_instances: false, stripe_subscription_ended: true }}
@@ -41,7 +41,7 @@ describe('QuickActions', () => {
       />
     )
 
-    expect(screen.getByText('Add or restore billing to run a hosted instance')).toBeInTheDocument()
+    expect(screen.getByText('Check whether you can restore billing to run a hosted instance')).toBeInTheDocument()
   })
 
   it('points a running plan at plan and billing management', () => {

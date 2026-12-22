@@ -22,6 +22,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
 
 __all__ = [
+    "PERSONAL_ROOM_OWNERSHIP_EVENT",
     "PersonalRoomAdoption",
     "PersonalRoomRecord",
     "is_personal_room",
@@ -29,11 +30,20 @@ __all__ = [
     "personal_room_create_lock",
     "personal_room_digest",
     "personal_room_ids",
+    "personal_room_ownership",
     "personal_room_record_path",
     "read_personal_room",
     "retained_personal_rooms",
     "write_personal_room",
 ]
+
+
+PERSONAL_ROOM_OWNERSHIP_EVENT = "org.mindroom.personal_room"
+
+
+def personal_room_ownership(user_id: str, agent_user_id: str) -> dict[str, str]:
+    """Return the exact Matrix ownership marker for one requester and assistant account."""
+    return {"user_id": user_id, "agent_user_id": agent_user_id}
 
 
 class PersonalRoomAdoption(BaseModel):

@@ -237,7 +237,7 @@ async def _call_transcript(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> P
         paths,
     )
     _transcription_reply(monkeypatch)
-    await SpeechTranscriber(lambda: config, paths).transcribe(b"audio", call_id="call", user_id="@a:x", seconds=1.0)
+    await SpeechTranscriber(paths).transcribe(b"audio", config=config, call_id="call", user_id="@a:x", seconds=1.0)
     notes = {"summary": "A call.", "decisions": [], "action_items": [], "open_questions": []}
     _scripted(monkeypatch, json.dumps(notes))
     transcript = CallTranscript(
@@ -310,7 +310,7 @@ async def _claude_agent(tmp_path: Path, _monkeypatch: pytest.MonkeyPatch) -> Pat
     _config, paths, owner, _context = _conversation(tmp_path)
     response = AssistantMessage(
         content=[TextBlock(text="Fixed it")],
-        model="claude-sonnet-5-5",
+        model="claude-sonnet-5-6",
         usage={"input_tokens": 40, "output_tokens": 1, "cache_read_input_tokens": 5, "cache_creation_input_tokens": 2},
         message_id="msg-1",
     )

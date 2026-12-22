@@ -11,13 +11,15 @@
 
 Open source under Apache 2.0 · Any model, local or cloud · Self-host the whole stack
 
-[Website](https://mindroom.chat) · [Docs](https://docs.mindroom.chat) · [Showcase](https://docs.mindroom.chat/showcase/) · [MindRoom Chat](https://chat.mindroom.chat) · [Hosted](https://mindroom.chat/#hosted) · [Quick start](#quick-start)
+[Website](https://mindroom.chat) · [Docs](https://docs.mindroom.chat) · [Showcase](https://docs.mindroom.chat/showcase/) · [MindRoom Chat](https://chat.mindroom.chat) · [Quick start](#quick-start)
 
 [![PyPI](https://img.shields.io/pypi/v/mindroom)](https://pypi.org/project/mindroom/)
 [![Tests](https://img.shields.io/github/actions/workflow/status/mindroom-ai/mindroom/pytest.yml?label=tests)](https://github.com/mindroom-ai/mindroom/actions/workflows/pytest.yml)
 [![Docs](https://img.shields.io/badge/docs-mindroom.chat-blue)](https://docs.mindroom.chat)
 [![License](https://img.shields.io/github/license/mindroom-ai/mindroom)](https://github.com/mindroom-ai/mindroom/blob/main/LICENSE)
 [![Downloads](https://img.shields.io/pypi/dm/mindroom)](https://pypi.org/project/mindroom/)
+
+Supported by&ensp;<a href="https://allpurpose.com/"><picture><source media="(prefers-color-scheme: dark)" srcset="https://allpurpose.com/brand/wordmark-light.svg" /><img src="https://allpurpose.com/brand/wordmark-primary-green-xtrabold.svg" alt="All Purpose" width="144" align="top" /></picture></a>
 
 </div>
 
@@ -45,8 +47,7 @@ brew install --cask mindroom-ai/tap/mindroom
 A native app that runs your agents on your Mac in the background, with one-click local models.
 Needs an Apple silicon Mac with macOS 14 or later.
 
-Chat with your agents on the [web](https://chat.mindroom.chat), on the [Mac](https://docs.mindroom.chat/installation/macos-app/), on [iPhone and iPad](https://apps.apple.com/us/app/mindroom-ai/id6760272172), and on Android (in beta).
-Rather not run it yourself? [Try hosted MindRoom](https://mindroom.chat/#hosted).
+Chat with your agents on the [web](https://chat.mindroom.chat), on the [Mac](https://docs.mindroom.chat/installation/macos-app/), on [iPhone and iPad](https://apps.apple.com/us/app/mindroom-ai/id6760272172), and on [Android](https://play.google.com/store/apps/details?id=com.mindroom_ai.app).
 See [Quick start](#quick-start) for every way to run it.
 
 ## See it in action
@@ -152,7 +153,7 @@ One-tap approval for the actions you choose, sandboxed code execution (on by def
 <td valign="top">
 
 **💬 [A chat app built for agents](https://docs.mindroom.chat/#a-chat-app-built-for-agents)**<br />
-MindRoom builds its own client for the web, Mac, iPhone, iPad, and Android (in beta), so agents can show live tool traces, ask for approval, open interactive canvases, join voice calls, and work in a real browser you can take over.
+MindRoom builds its own client for the web, Mac, iPhone, iPad, and Android, so agents can show live tool traces, ask for approval, open interactive canvases, join voice calls, and work in a real browser you can take over.
 
 </td>
 <td valign="top">
@@ -435,7 +436,7 @@ agents:
 models:
   default:
     provider: anthropic
-    id: claude-sonnet-5-5
+    id: claude-sonnet-5-6
 
 knowledge_bases:
   engineering_docs:

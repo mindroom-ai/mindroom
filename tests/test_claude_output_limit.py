@@ -41,7 +41,7 @@ def _message(content: list[dict[str, Any]], *, stop_reason: str, output_tokens: 
         "id": "msg_test",
         "type": "message",
         "role": "assistant",
-        "model": "claude-sonnet-5-5",
+        "model": "claude-sonnet-5-6",
         "content": content,
         "stop_reason": stop_reason,
         "stop_sequence": None,
@@ -131,7 +131,7 @@ def _coder_config(
             models={
                 "claude": ModelConfig(
                     provider="anthropic",
-                    id="claude-sonnet-5-5",
+                    id="claude-sonnet-5-6",
                     context_window=context_window,
                     extra_kwargs={"api_key": "dummy", "max_tokens": _OUTPUT_LIMIT},
                 ),
@@ -378,7 +378,7 @@ async def test_cut_off_text_is_delivered_as_is_and_logged(
         {
             "event": "claude_output_limit_reached",
             "log_level": "warning",
-            "model_id": "claude-sonnet-5-5",
+            "model_id": "claude-sonnet-5-6",
             "stop_reason": "max_tokens",
             "tool_calls": 0,
         },

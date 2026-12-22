@@ -26,13 +26,13 @@ uv run --extra code_mode pytest tests/evals/test_code_mode.py
 
 # Paid OpenRouter evaluation; the key must be explicitly supplied in the environment.
 OPENROUTER_API_KEY=... uv run --extra code_mode python -m evals.code_mode.run \
-  --models anthropic/claude-sonnet-5.5,openai/gpt-6.2-sol \
+  --models anthropic/claude-sonnet-5.6,openai/gpt-6.2-sol \
   --tasks catalog_discovery,partial_failure_batch --seeds 2 \
   --json-out /tmp/code-mode-eval.json --md-out /tmp/code-mode-eval.md
 
 # Optional comparison with the Pi 1.7.0 (earendil-works) binary; otherwise Pi is not used.
 OPENROUTER_API_KEY=... uv run --extra code_mode python -m evals.code_mode.run \
-  --models anthropic/claude-sonnet-5.5 --arms pi_codemode,mindroom_monty --pi-bin /path/to/pi
+  --models anthropic/claude-sonnet-5.6 --arms pi_codemode,mindroom_monty --pi-bin /path/to/pi
 ```
 
 Markdown is printed to stdout and progress goes to stderr. Files are written only when `--json-out` or `--md-out` is passed. Keep raw JSON reports and call traces out of git. The MCP server can also be run directly with `python -B -m evals.code_mode.ops_mcp_server --state-file /tmp/ops-state.json`.

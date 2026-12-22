@@ -28,10 +28,11 @@ from mindroom.ai_run_metadata import (
 )
 from mindroom.ai_runtime import EMPTY_RESPONSE_NOTICE, reply_ended_for_follow_up
 from mindroom.approval.resume import resume_from_session
-from mindroom.config.resolution import memory_backend as agent_memory_backend
+from mindroom.config.models import split_model_reference
 from mindroom.constants import CLAUDE_CODE_PARKED_TTL_SECONDS
 from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost
 from mindroom.delegation.execution import delegation_call_job, drive_delegation_stream
+from mindroom.delegation.fork_policy import FORK_POLICY, executed_fork_policy, validate_fork_policy
 from mindroom.delegation.lifecycle import (
     child_terminal_answer,
     child_tool_runtime_context,
@@ -80,6 +81,7 @@ from mindroom.memory.functions import (
     build_memory_prompt_parts,
     conversation_entrypoint_preamble,
     memory_capabilities,
+    prompt_memory_overlap,
 )
 from mindroom.memory.prompting import strip_user_turn_time_prefix
 from mindroom.metadata_merge import deep_merge_metadata
@@ -137,6 +139,7 @@ from mindroom.tool_system.events import (
     CollectedStreamPresentation,
     FailedReply,
     StreamingToolTracker,
+    StructuredStreamChunk,
     append_stream_text,
 )
 from mindroom.tool_system.runtime_context import current_plugins, detached_tool_scope, tool_runtime_context
@@ -183,7 +186,15 @@ __all__ = [
     "stream_agent_response",
 ]
 AIStreamChunk = (
-    TextDelta | ReasoningDelta | ReasoningReset | ToolStarted | ToolProgress | ToolCompleted | RunFinished | FailedReply
+    TextDelta
+    | ReasoningDelta
+    | ReasoningReset
+    | ToolStarted
+    | ToolProgress
+    | ToolCompleted
+    | RunFinished
+    | FailedReply
+    | StructuredStreamChunk
 )
 
 
@@ -355,7 +366,7 @@ def _agent_turn_adapter(
     return TurnAdapter[AIStreamChunk](
         load_scope=_load_scope,
         run_attempt=run_attempt,
-        make_text_chunk=TextDelta,
+        make_text_chunk=lambda text: TextDelta(text) if text else StructuredStreamChunk("", terminal_only=True),
         user_message=user_message,
         unexpected_error_text=error_text,
     )
@@ -688,6 +699,9 @@ async def _start_agent_run(
         on_usage_updated=on_usage_updated,
         on_login_fallback=on_login_fallback,
     )
+    vision = run_context.turn.live_vision
+    if vision is not None and prepared.runtime_model_name == run_context.turn.active_model_name:
+        hooks = replace(hooks, live_vision=vision)
     minimal = build.surface.mode == "minimal"
     cli = not turn_disallows_tools() and (minimal or build.surface.cli_shell)
     if cli and minimal:
@@ -860,9 +874,7 @@ def _memory_conversation(
         policy = PromptCachePolicy(warm_ttl_seconds=240.0, cold_ttl_seconds=CLAUDE_CODE_PARKED_TTL_SECONDS)
     if (
         policy is None
-        or ctx.worker_sandbox is not None
-        or ctx.persona is not None
-        or ctx.agent_mode == "minimal"
+        or _skips_turn_memory(ctx)
         or ctx.scheduled_history_budget is not None
         or ctx.usage_kind is not None
         or scope_context is None
@@ -910,6 +922,10 @@ def _with_prompt_hold(
     return replace(build, request_template=replace(build.request_template, prompt_hold=path))
 
 
+def _skips_turn_memory(ctx: ResponseTurnContext) -> bool:
+    return ctx.worker_sandbox is not None or ctx.persona is not None or ctx.agent_mode == "minimal"
+
+
 async def _prepare_turn_memory(
     ctx: ResponseTurnContext,
     config: Config,
@@ -917,7 +933,7 @@ async def _prepare_turn_memory(
     conversation: ConversationRef | None,
 ) -> MemoryPromptParts:
     """Recall memories for a configured agent turn; personas and minimal turns recall none automatically."""
-    if ctx.worker_sandbox is not None or ctx.persona is not None or ctx.agent_mode == "minimal":
+    if _skips_turn_memory(ctx):
         return MemoryPromptParts()
     return await build_memory_prompt_parts(
         ctx.prompt,
@@ -1068,11 +1084,11 @@ async def _prepare_agent_and_prompt(
             )
         return runtime_model, _with_prompt_hold(ctx, build, scope_context)
 
-    memory_backend = agent_memory_backend(config, agent_name)
+    memory_backend, overlap = prompt_memory_overlap(config, agent_name)
     memory_conversation = _memory_conversation(ctx, config, runtime_paths, scope_context, provider=provider)
-    parallel_branches = memory_backend == "mem0"
+    parallel_branches = overlap.is_parallel
     serial_reason: str | None = None
-    if memory_backend == "file":
+    if overlap.needs_workspace_check and not _skips_turn_memory(ctx):
         parallel_branches = reusable_build is not None or await asyncio.to_thread(
             agent_build_can_overlap_file_memory,
             agent_name,
@@ -1253,6 +1269,9 @@ async def _prepare_agent_run_context(
         ctx,
         prompt=continuation.active_prompt,
         runtime_context_messages=(*ctx.runtime_context_messages, *retry_messages),
+        live_vision=ctx.live_vision
+        if not continuation_count and not ctx.delegation_depth and model_name == ctx.active_model_name
+        else None,
         prompt_meta=EMPTY_META if turn_recorder.prompt_folded else ctx.prompt_meta,
         model_prompt=continuation.active_model_prompt,
         current_timestamp_ms=continuation.active_current_timestamp_ms,
@@ -1303,6 +1322,14 @@ async def _prepare_agent_run_context(
     )
     if build.surface.mode == "minimal":
         metadata = dict(metadata or {}) | {"agent_mode": "minimal"}
+    if ctx.workflow_run_id is not None and (observation := running_child_run()) is not None:
+        child = observation.child
+        if child.workflow_fork_policy is None:
+            allowed = config.get_agent(child.caller_agent_name).allowed_subagent_models
+            requested = continuation.requested_model_name
+            # An ordinary immediate switch may use a live grant this attempt's snapshot did not authorize.
+            if allowed is None or requested is None or split_model_reference(requested)[0] in allowed:
+                metadata[FORK_POLICY] = executed_fork_policy(child, config)
     metadata.pop(GOAL_START_INVOCATION_METADATA_KEY, None)
     if proposal and is_goal_start(build.spec.model_functions.get("start_goal")):
         metadata[GOAL_START_INVOCATION_METADATA_KEY] = ctx.goal_start_invocation
@@ -1351,10 +1378,13 @@ async def run_delegated_child_response(
         runtime_paths=runtime_paths,
         execution_identity=replace(identity, agent_name=child.caller_agent_name),
     )
+    validate_fork_policy(child, authorized_config)
     if isinstance(authorized_config, str):
         return authorized_config
     # A caller's pre-approval overlay replaces the live config for the child's run.
     active_config = approval_config if approval_config is not None else authorized_config
+    if active_config is not authorized_config:
+        validate_fork_policy(child, active_config)
     knowledge = (
         None
         if child.worker_sandbox is not None

@@ -310,24 +310,36 @@ describe("connected clients", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("does not claim empty when an unloaded page remains after refresh failure", async () => {
+  it("can reload after a disconnect interrupts pagination and refresh fails", async () => {
+    const remainingClient = {
+      ...client,
+      id: "grant-two",
+      client_name: "Mobile tools",
+    };
     let revoked = false;
-    installApi(async (_path, options) => {
+    let failRefresh = true;
+    installApi(async (path, options) => {
+      if (path.includes("?cursor=")) return new Promise(() => {});
       if (options?.method === "POST") {
         revoked = true;
         return json({ success: true });
       }
-      if (revoked) return json({ detail: "Refresh failed" }, 500);
+      if (revoked && failRefresh) {
+        failRefresh = false;
+        return json({ detail: "Refresh failed" }, 500);
+      }
       return json({
         enabled: true,
-        clients: [client],
+        clients: [revoked ? remainingClient : client],
         next_cursor: "more-clients",
       });
     });
     render(<ConnectedClients />);
 
+    fireEvent.click(await screen.findByRole("button", { name: "Load more" }));
+    expect(screen.getByRole("button", { name: "Loading…" })).toBeDisabled();
     fireEvent.click(
-      await screen.findByRole("button", {
+      screen.getByRole("button", {
         name: "Disconnect Desktop tools from desktop.example.test",
       }),
     );
@@ -341,6 +353,14 @@ describe("connected clients", () => {
     expect(
       screen.queryByText("No clients are connected."),
     ).not.toBeInTheDocument();
+
+    const reload = screen.getByRole("button", { name: "Reload clients" });
+    await waitFor(() => expect(reload).toBeEnabled());
+    fireEvent.click(reload);
+    expect(
+      await screen.findByRole("heading", { name: "Mobile tools" }),
+    ).toBeVisible();
+    expect(screen.getByRole("button", { name: "Load more" })).toBeEnabled();
   });
 
   it("requires confirmation before disconnecting all clients", async () => {

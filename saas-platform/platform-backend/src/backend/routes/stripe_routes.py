@@ -1,21 +1,34 @@
 """Stripe payment and subscription routes."""
 
 from dataclasses import dataclass
-from typing import Annotated, Any
+from typing import TYPE_CHECKING, Annotated, Any
 
-import anyio
 from backend.config import PLATFORM_DOMAIN, logger, stripe
 from backend.deps import ensure_supabase, limiter, verify_user
-from backend.entitlements import ENDED_STRIPE_STATUSES
+from backend.entitlements import ENDED_STRIPE_STATUSES, PAID_TIERS
 from backend.models import UrlResponse
 from backend.pricing import get_plan_details, get_stripe_price_id, get_trial_days, is_trial_enabled_for_plan
 from backend.services import provisioner_service
-from backend.services.instance_lifecycle import PENDING_DELETION_BILLING_DETAIL
+from backend.services.instance_lifecycle import (
+    HOSTED_CHECKOUT_GENERATION_KEY,
+    PENDING_DELETION_BILLING_DETAIL,
+    expire_hosted_checkout_session,
+)
 from backend.services.subscription_projection import PermanentEventError, plan_from_price
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 
+if TYPE_CHECKING:
+    from supabase import Client
+
 router = APIRouter()
+_HOSTED_PRICE = "mindroom_hosted_checkout_price"
+_CHECKOUT_CHANGED = "Checkout changed while you were opening it; please try again"
+_NEW_HOSTED_PURCHASES_PAUSED = True
+_PURCHASE_PAUSED_DETAIL = {
+    "code": "hosted_purchases_paused",
+    "message": "New hosted subscriptions are temporarily paused. You can self-host MindRoom or try again later.",
+}
 
 
 @dataclass(frozen=True)
@@ -24,18 +37,76 @@ class _CustomerSubscriptions:
 
     unended_subscription: Any | None
     had_trial: bool
+    ended_ids: frozenset[str]
 
 
-def _subscription_history(customer_id: str) -> _CustomerSubscriptions:
+def _subscription_history(
+    customer_id: str, predecessor: stripe.checkout.Session | None = None
+) -> _CustomerSubscriptions:
     unended_subscription = None
     had_trial = False
+    ended_ids = set()
+    completion_seen = predecessor is None or predecessor.status != "complete"
     for sub in stripe.Subscription.list(customer=customer_id, status="all", limit=100).auto_paging_iter():
         had_trial = had_trial or sub.trial_start is not None
+        if not completion_seen and predecessor is not None and sub.id == predecessor.subscription:
+            completion_seen = True
         # A past_due, unpaid, paused, or incomplete subscription can still be paid or resumed, so checkout
         # would start a second one; only canceled and incomplete_expired subscriptions are over.
-        if unended_subscription is None and sub.status not in ENDED_STRIPE_STATUSES:
+        if sub.status in ENDED_STRIPE_STATUSES:
+            ended_ids.add(sub.id)
+        elif unended_subscription is None:
             unended_subscription = sub
-    return _CustomerSubscriptions(unended_subscription, had_trial)
+    # A completed session is not proof that its subscription already appears in the history.
+    if not completion_seen and unended_subscription is None:
+        raise HTTPException(status_code=409, detail=_CHECKOUT_CHANGED)
+    return _CustomerSubscriptions(unended_subscription, had_trial, frozenset(ended_ids))
+
+
+def _can_recover_workspace(sb: "Client", account_id: str, ended_ids: frozenset[str]) -> bool:
+    """Only owners of a workspace still held for an ended Stripe plan can resubscribe during the pause."""
+    if not ended_ids:
+        return False
+    # The lifecycle records the hold before scale-down can fail and leaves it in place after teardown.
+    instances = (
+        sb.table("instances")
+        .select("subscription:subscriptions(account_id,tier,stripe_subscription_id)")
+        .eq("account_id", account_id)
+        .neq("status", "deprovisioned")
+        .not_.is_("lifecycle_stopped_at", "null")
+        .execute()
+        .data
+    )
+    return any(
+        (sub := row["subscription"])
+        and sub["account_id"] == account_id
+        and sub["tier"] in PAID_TIERS
+        and sub["stripe_subscription_id"] in ended_ids
+        for row in instances
+    )
+
+
+def _hosted_checkout_predecessor(customer_id: str, price_id: str) -> tuple[int, stripe.checkout.Session | None]:
+    sessions = stripe.checkout.Session.list(customer=customer_id, limit=100).auto_paging_iter()
+    # Do not order by created time or Stripe ID: replacements can be issued in the same second.
+    generation, predecessor = max(
+        (
+            (int(s.metadata[HOSTED_CHECKOUT_GENERATION_KEY]), s)
+            for s in sessions
+            if s.metadata and HOSTED_CHECKOUT_GENERATION_KEY in s.metadata
+        ),
+        key=lambda entry: entry[0],
+        default=(0, None),
+    )
+    if predecessor is not None and predecessor.status == "open":
+        if (predecessor.metadata or {}).get(_HOSTED_PRICE) != price_id:
+            try:
+                return generation, stripe.checkout.Session.expire(predecessor.id)
+            except stripe.InvalidRequestError:
+                # Expiration may have lost to completion or expiration by another request.
+                pass
+        predecessor = stripe.checkout.Session.retrieve(predecessor.id)
+    return generation, predecessor
 
 
 # Identifies the portal configuration created for one plan's prices.
@@ -133,7 +204,7 @@ class CheckoutRequest(BaseModel):
 
 @router.post("/stripe/checkout", response_model=UrlResponse)
 @limiter.limit("5/minute")
-async def create_checkout_session(
+def create_checkout_session(
     request: Request,  # noqa: ARG001
     payload: CheckoutRequest,
     user: Annotated[dict, Depends(verify_user)],
@@ -147,18 +218,65 @@ async def create_checkout_session(
     if not price_id:
         raise HTTPException(status_code=400, detail=f"No price found for {payload.tier} ({payload.billing_cycle})")
 
-    sb = ensure_supabase()
-    provisioner_service.refuse_pending_deletion(sb, user["account_id"], PENDING_DELETION_BILLING_DETAIL)
-    result = sb.table("accounts").select("stripe_customer_id").eq("id", user["account_id"]).single().execute()
-    if result.data and result.data.get("stripe_customer_id"):
-        customer_id = result.data["stripe_customer_id"]
-    else:
-        customer = stripe.Customer.create(email=user["email"], metadata={"supabase_user_id": user["account_id"]})
-        customer_id = customer.id
-        sb.table("accounts").update({"stripe_customer_id": customer_id}).eq("id", user["account_id"]).execute()
+    try:
+        return {"url": _checkout_url(user, payload, price_id)}
+    except stripe.StripeError as e:
+        if e.http_status == 409 or isinstance(e, stripe.IdempotencyError):
+            raise HTTPException(status_code=409, detail=_CHECKOUT_CHANGED) from e
+        logger.exception("Error opening checkout")
+        raise HTTPException(status_code=500, detail="Failed to create checkout session") from e
 
-    # Check if customer already has a subscription Stripe has not ended, and whether any past one had a trial
-    history = await anyio.to_thread.run_sync(_subscription_history, customer_id)
+
+def _checkout_customer_id(sb: "Client", account_id: str, expected_customer_id: str | None = None) -> str | None:
+    rows = sb.table("accounts").select("stripe_customer_id,deleted_at").eq("id", account_id).limit(1).execute().data
+    if not rows or rows[0].get("deleted_at") is not None:
+        raise HTTPException(status_code=409, detail=PENDING_DELETION_BILLING_DETAIL)
+    customer_id = rows[0].get("stripe_customer_id")
+    if expected_customer_id is not None and customer_id != expected_customer_id:
+        raise HTTPException(status_code=409, detail=_CHECKOUT_CHANGED)
+    return customer_id
+
+
+def _open_checkout_url(sb: "Client", account_id: str, customer_id: str, session: stripe.checkout.Session) -> str:
+    if session.status != "open" or not session.url:
+        raise HTTPException(status_code=409, detail=_CHECKOUT_CHANGED)
+    try:
+        _checkout_customer_id(sb, account_id, expected_customer_id=customer_id)
+    except HTTPException:
+        # The deletion may have drained Stripe before this request published its session.
+        expire_hosted_checkout_session(session.id)
+        raise
+    return session.url
+
+
+def _checkout_url(user: dict, payload: CheckoutRequest, price_id: str) -> str:
+    sb = ensure_supabase()
+    account_id = user["account_id"]
+    customer_id = _checkout_customer_id(sb, account_id)
+    if not customer_id:
+        if _NEW_HOSTED_PURCHASES_PAUSED:
+            raise HTTPException(status_code=403, detail=_PURCHASE_PAUSED_DETAIL)
+        customer = stripe.Customer.create(
+            email=user["email"],
+            metadata={"supabase_user_id": account_id},
+            idempotency_key=f"mindroom-customer:{account_id}",
+        )
+        sb.table("accounts").update({"stripe_customer_id": customer.id}).eq("id", account_id).is_(
+            "stripe_customer_id", "null"
+        ).is_("deleted_at", "null").execute()
+        customer_id = _checkout_customer_id(sb, account_id)
+        if not customer_id:
+            raise HTTPException(status_code=409, detail=_CHECKOUT_CHANGED)
+
+    history = _subscription_history(customer_id)
+    generation, predecessor = 0, None
+    if history.unended_subscription is None:
+        if _NEW_HOSTED_PURCHASES_PAUSED and not _can_recover_workspace(sb, account_id, history.ended_ids):
+            raise HTTPException(status_code=403, detail=_PURCHASE_PAUSED_DETAIL)
+        generation, predecessor = _hosted_checkout_predecessor(customer_id, price_id)
+        if predecessor is not None:
+            # The customer could have paid or entered payment processing since the first history check.
+            history = _subscription_history(customer_id, predecessor)
     if history.unended_subscription is not None:
         # A second checkout would start a second subscription, so the portal changes the existing one instead.
         logger.info(
@@ -166,26 +284,33 @@ async def create_checkout_session(
             customer_id,
             history.unended_subscription.id,
         )
-        options = await anyio.to_thread.run_sync(
-            _plan_change_portal_options, history.unended_subscription, payload.tier, price_id
-        )
+        options = _plan_change_portal_options(history.unended_subscription, payload.tier, price_id)
         portal_session = stripe.billing_portal.Session.create(
             customer=customer_id, return_url=f"https://app.{PLATFORM_DOMAIN}/dashboard/billing", **options
         )
-        return {"url": portal_session.url}
+        return portal_session.url
 
-    checkout_params = {
+    if predecessor is not None and predecessor.status not in {"expired", "complete"}:
+        if (predecessor.metadata or {}).get(_HOSTED_PRICE) == price_id:
+            return _open_checkout_url(sb, account_id, customer_id, predecessor)
+        raise HTTPException(status_code=409, detail=_CHECKOUT_CHANGED)
+
+    generation += 1
+    checkout_params: stripe.checkout.Session.CreateParams = {
+        # All workers observing this generation share the key, even for different prices.
+        "idempotency_key": f"mindroom-hosted-checkout:{customer_id}:{generation}",
+        "customer": customer_id,
+        "metadata": {HOSTED_CHECKOUT_GENERATION_KEY: str(generation), _HOSTED_PRICE: price_id},
         "line_items": [{"price": price_id, "quantity": 1}],
         "mode": "subscription",
         "success_url": f"https://app.{PLATFORM_DOMAIN}/dashboard?success=true&session_id={{CHECKOUT_SESSION_ID}}",
         "cancel_url": f"https://app.{PLATFORM_DOMAIN}/dashboard/billing/upgrade?cancelled=true",
-        "allow_promotion_codes": True,
         "billing_address_collection": "required",
         "subscription_data": {
             "metadata": {
                 "tier": payload.tier,
                 "billing_cycle": payload.billing_cycle,
-                "supabase_user_id": user["account_id"],
+                "supabase_user_id": account_id,
             }
         },
     }
@@ -194,15 +319,9 @@ async def create_checkout_session(
     if is_trial_enabled_for_plan(payload.tier) and not history.had_trial:
         checkout_params["subscription_data"]["trial_period_days"] = get_trial_days()
 
-    checkout_params["customer"] = customer_id
-
-    try:
-        session = stripe.checkout.Session.create(**checkout_params)
-    except Exception as e:
-        logger.exception("Error creating checkout session")
-        raise HTTPException(status_code=500, detail="Failed to create checkout session") from e
-
-    return {"url": session.url}
+    created = stripe.checkout.Session.create(**checkout_params)
+    # An idempotent replay returns the original POST body even if the session has since closed.
+    return _open_checkout_url(sb, account_id, customer_id, stripe.checkout.Session.retrieve(created.id))
 
 
 @router.post("/stripe/portal", response_model=UrlResponse)

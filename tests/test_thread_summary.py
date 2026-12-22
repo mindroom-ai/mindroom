@@ -4370,8 +4370,8 @@ class TestGenerateSummary:
                     "anthropic/claude-fable-5.1",
                     "anthropic/claude-fable-5.2@preset/review",
                     "anthropic/claude-fable-5",
-                    "anthropic/claude-opus-5.5",
-                    "anthropic/claude-sonnet-5.5",
+                    "anthropic/claude-opus-5.6",
+                    "anthropic/claude-sonnet-5.6",
                     "anthropic/claude-haiku-5.5",
                 )
             ),
@@ -4387,8 +4387,8 @@ class TestGenerateSummary:
                 pytest.param({"provider": "anthropic", "id": model_id}, False, id=f"anthropic-{model_id}")
                 for model_id in (
                     "claude-fable-5-1",
-                    "claude-opus-5-5",
-                    "claude-sonnet-5-5",
+                    "claude-opus-5-6",
+                    "claude-sonnet-5-6",
                     "claude-opus-5",
                     "claude-sonnet-5",
                     "claude-haiku-5-5",

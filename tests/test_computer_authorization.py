@@ -19,6 +19,7 @@ from mindroom.config.main import Config
 from mindroom.constants import RuntimePaths, resolve_runtime_paths
 from mindroom.matrix_openid import MatrixOpenIDError, MatrixOpenIDToken, verify_matrix_openid
 from mindroom.orchestration.computer_runtime import _authorize_computer
+from mindroom.orchestration.server_state import server_state_content
 from mindroom.runtime_env_policy import WORKER_COMPUTER_ENABLED_ENV
 from mindroom.tool_system.worker_routing import build_agent_toolkit_worker_target, build_tool_execution_identity
 from mindroom.worker_computer.provider import computer_browser_provider
@@ -261,6 +262,30 @@ def test_computer_browser_provider_matches_api_checks(
         with pytest.raises(ComputerError) as error:
             computer_browser_provider("writer", config, paths)
         assert error.value.status_code == status
+
+
+@pytest.mark.parametrize("scratch", [False, True], ids=["ordinary", "scratch"])
+def test_server_state_advertises_only_an_available_worker_computer(tmp_path: Path, *, scratch: bool) -> None:
+    """An explicitly worker-routed browser cannot offer Computer on a scratch-only backend."""
+    env = {"MINDROOM_WORKER_BACKEND": "kubernetes", "MINDROOM_PUBLIC_URL": "https://chat.example.org"}
+    env[WORKER_COMPUTER_ENABLED_ENV] = "true"
+    if scratch:
+        env["MINDROOM_KUBERNETES_SCRATCH_WORKER_URL_TEMPLATE"] = "https://workers.example.org/{worker}"
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path, process_env=env)
+    config = Config(
+        agents={
+            "writer": AgentConfig(
+                display_name="Writer",
+                tools=["browser"],
+                worker_tools=["browser"],
+                worker_scope="user_agent",
+            ),
+        },
+    )
+    assert server_state_content("writer", config, paths, api_enabled=True) == {
+        "api_origin": "https://chat.example.org",
+        "computer": not scratch,
+    }
 
 
 ROOM = "!room:example.org"

@@ -10,6 +10,7 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 from mindroom.agent_loop.tools import PlannedCall, decline_planned_call
+from mindroom.approval.placement import approval_arguments
 from mindroom.approval.tool_approval import approval_policy_names, evaluate_tool_approval, toolkit_approval_alias
 from mindroom.background_tasks import wait_for_future_until_complete
 from mindroom.logging_config import get_logger
@@ -80,6 +81,7 @@ class InlineApprovals:
         name, toolkit = execution.tool_name, call.function.registered_toolkit
         timeout = self.timeout if self.timeout is not None else self.config.tool_approval.timeout_days * 86400
         required = False
+        arguments = approval_arguments(name, execution.tool_args, self.paths, toolkit_name=toolkit)
         try:
             if approval_policy_names(self.config, self.tools, toolkit, name):
                 required, rule_timeout = await evaluate_tool_approval(
@@ -107,7 +109,7 @@ class InlineApprovals:
                 tool_call_id=execution.tool_call_id,
                 tool_name=name,
                 toolkit_name=call.function.toolkit,
-                arguments=deepcopy(execution.tool_args or {}),
+                arguments=deepcopy(arguments),
                 agent=agent,
                 session_id=state.run.session_id,
                 run_id=state.run.run_id,

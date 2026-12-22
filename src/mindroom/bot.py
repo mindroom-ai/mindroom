@@ -135,7 +135,7 @@ from .voice.readiness import VoiceReadiness
 from .voice.visible_voice_echo import VisibleVoiceEchoLifecycle
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Coroutine
+    from collections.abc import Awaitable, Callable, Coroutine, Iterable
     from contextlib import AbstractAsyncContextManager
     from datetime import datetime
     from pathlib import Path
@@ -299,7 +299,7 @@ class AgentBot:
     _request_payload_preparer: ResponsePayloadPreparer
     _hook_context_support: HookContextSupport
     _knowledge_access_support: KnowledgeAccessSupport
-    _call_manager: CallManager | None
+    _call_manager: CallManager | None = None
     _calls_full_reconcile_pending: bool
     _call_rooms_reconcile_pending: set[str]
     steward_duties: StewardDuties
@@ -363,7 +363,7 @@ class AgentBot:
         self._hook_registry_state = orchestrator.hook_registry_state.lifetime(self.agent_name)
         self._runtime_view = BotRuntimeState(orchestrator=orchestrator)
         self._sync_continuity_store = SyncContinuityStore(self.storage_path, self.agent_name)
-        self._call_manager: CallManager | None = None
+        self._calls_shutting_down = False
         self._calls_full_reconcile_pending = False
         self._call_rooms_reconcile_pending = set()
         self._local_membership_lock = asyncio.Lock()
@@ -1169,21 +1169,24 @@ class AgentBot:
         follow_up_id: str,
         *,
         subagent_update: bool = False,
+        workflow_control: str | None = None,
         turn_restrictions: TurnRestrictions | None = None,
-    ) -> None:
-        """Admit a follow-up for ended jobs or subagent blockers, and wake the journal worker."""
+    ) -> AdmissionResult:
+        """Admit a follow-up, returning its durable admission result to the caller."""
         now_ms = int(time.time() * 1000)
-        await self.journal_principal().admit(
+        result = await self.journal_principal().admit(
             follow_up_event(
                 key,
                 follow_up_id,
                 sender_id=self.matrix_id.full_id,
                 now_ms=now_ms,
                 subagent_update=subagent_update,
+                workflow_control=workflow_control,
                 turn_restrictions=turn_restrictions,
             ),
         )
         self._journal_dispatcher.wake()
+        return result
 
     async def after_goal_stop(self, stopped: AppliedTransition) -> None:
         """Wake the local span or approval after the goal command committed its Stop."""
@@ -1291,9 +1294,17 @@ class AgentBot:
 
     async def _restore_joined_room(self, room_id: str) -> None:
         """Hand a joined room's schedules this bot owns and the room's thread snoozes to the runtime."""
-        await self.orchestrator.scheduled_tasks.restore_room(self, room_id)
-        await self.orchestrator.thread_snooze.restore_room(self, room_id)
+        schedules = self.orchestrator.scheduled_tasks
+        full_state: nio.RoomGetStateResponse | None = None
+
+        def remember_full_state(snapshot: nio.RoomGetStateResponse) -> None:
+            nonlocal full_state
+            full_state = snapshot
+
+        await schedules.restore_room(self, room_id, on_full_state=remember_full_state)
+        tag_snapshot = await self.orchestrator.thread_snooze.restore_room(self, room_id)
         await self.orchestrator.reactive_triggers.restore_room(self, room_id)
+        schedules.queue_thread_tag_upgrade(self, room_id, snapshot=tag_snapshot or full_state)
 
     async def _in_room(self, room_id: str) -> bool:
         """Return whether this bot is in the room: its client lists the room and its journal has no leave of it.
@@ -1450,14 +1461,43 @@ class AgentBot:
         self._sync_shutdown_budget = None
         self._deferred_stop_required = False
         self._deferred_stop_phase = None
-        self._request_call_reconciliation()
+        self._revoke_call_screens(None)
         self.orchestrator.agent_reply_membership_sync.observer_loop_started(self.config, self.matrix_id.full_id)
         mark_matrix_sync_loop_started(self.agent_name)
 
     def invalidate_agent_reply_memberships(self, *, reason: str) -> None:
         """End this account's observation of room members; the grants of the rooms it observed fail closed."""
+        self._revoke_call_screens(None)
         membership_sync = self.orchestrator.agent_reply_membership_sync
         membership_sync.observer_closed(self.config, self.matrix_id.full_id, reason=reason)
+
+    def _revoke_call_screens(self, room_id: str | None) -> None:
+        if (manager := self._call_manager) is not None:
+            self._request_call_reconciliation(room_id)
+            manager.revoke_screens(room_id)
+
+    def _on_sync_room_evidence(
+        self,
+        client: MindRoomAsyncClient,
+        room_id: str,
+        boundary: bool,
+        state: Iterable[object],
+        timeline: Iterable[object],
+    ) -> None:
+        if (
+            client is self.client
+            and self._ingestion_session is not None
+            and (manager := self._call_manager) is not None
+            and manager.sync_evidence_revokes_screen(room_id, boundary=boundary, state=state, timeline=timeline)
+        ):
+            self._revoke_call_screens(room_id)
+
+    def _observes_call_room(self, room_id: str) -> bool:
+        return (
+            self.observes_room_members
+            and not self._calls_full_reconcile_pending
+            and room_id not in self._call_rooms_reconcile_pending
+        )
 
     @property
     def observes_room_members(self) -> bool:
@@ -1727,6 +1767,7 @@ class AgentBot:
             admission,
             timeline_provenance,
             observer_user_id=self.matrix_id.full_id,
+            on_observer_uncertainty=self._revoke_call_screens,
         )
 
     async def _after_ingestion_admission(
@@ -1864,8 +1905,10 @@ class AgentBot:
 
         await subscribe_sliding_rooms(session, self.config, current_rooms)
 
-    async def _register_call_manager_callbacks(self, client: nio.AsyncClient) -> None:
+    async def _register_call_manager_callbacks(self, client: MindRoomAsyncClient) -> None:  # noqa: C901 - keep registration after the same reload checks
         """Build the optional call manager and wire its Matrix callbacks."""
+        if self._calls_shutting_down:
+            return
         initial_config = self.config
         call_manager = await maybe_build_call_manager(
             agent_name=self.agent_name,
@@ -1879,6 +1922,7 @@ class AgentBot:
             response_admission_gate=self._runtime_view.response_admission_gate,
             admission_fence=self._runtime_view.admission_fence,
             is_accepting_work=lambda: self.accepting_work,
+            observes_call_room=self._observes_call_room,
             policy_config_provider=self.orchestrator.effective_policy_config,
             retitle_thread=lambda room_id, thread_id, event_id, body: (
                 self._post_response_effects_support.retitle_thread(
@@ -1893,6 +1937,9 @@ class AgentBot:
 
         if call_manager is None:
             return
+        if self._calls_shutting_down:
+            await call_manager.shutdown()
+            return
 
         # Installing the call extra may have yielded while a new config was published.
         config = self.config
@@ -1900,15 +1947,26 @@ class AgentBot:
             if not config.calls.enabled or self.agent_name not in config.calls.agents:
                 await call_manager.shutdown()
                 return
+            profile = config.calls.resolve_agent_config(self.agent_name)
+            if profile.backend == "live" and profile.native_video:
+                initial_profile = initial_config.calls.resolve_agent_config(self.agent_name)
+                if initial_profile.backend != "live" or not initial_profile.native_video:
+                    # This build did not check the native transport's dependency.
+                    await call_manager.shutdown()
+                    return
             call_manager.update_config(config)
         self._call_manager = call_manager
-        client.add_to_device_callback(
-            _create_best_effort_task_wrapper(
-                call_manager.on_to_device_event,
-                owner=self._runtime_view,
-            ),
-            AuthenticatedToDeviceEvent,
-        )
+        if client is self.client and self._ingestion_session is not None:
+            client.on_sync_room_evidence = self._on_sync_room_evidence
+
+        async def on_call_to_device(event: AuthenticatedToDeviceEvent) -> None:
+            # Apply consent in the delivering frame; the manager already schedules any I/O.
+            try:
+                await call_manager.on_to_device_event(event)
+            except Exception:
+                self.logger.exception("call_to_device_callback_failed")
+
+        client.add_to_device_callback(on_call_to_device, AuthenticatedToDeviceEvent)
 
     def _invited_call_rooms_by_agent(self) -> dict[str, frozenset[str]]:
         """Return the accepted-invite rooms of each configured call agent the runtime runs."""
@@ -1923,7 +1981,7 @@ class AgentBot:
     async def _on_rtc_event(
         self,
         room: nio.MatrixRoom,
-        event: nio.UnknownEvent,
+        event: nio.UnknownEvent | nio.RoomJoinRulesEvent,
     ) -> None:
         """Apply an admitted RTC event through the current call runtime."""
         call_manager = self._call_manager
@@ -1949,6 +2007,8 @@ class AgentBot:
         if (
             call_manager is None
             or not self._accepting_work
+            # A replay can settle without reopening the membership observer.
+            or (self._calls_full_reconcile_pending and not self.observes_room_members)
             or (not self._calls_full_reconcile_pending and not self._call_rooms_reconcile_pending)
         ):
             return
@@ -2175,6 +2235,7 @@ class AgentBot:
         shutdown_intent: RuntimeShutdownIntent = GENERIC_SHUTDOWN,
     ) -> None:
         """Stop the agent bot."""
+        self.begin_call_shutdown()
         self.invalidate_agent_reply_memberships(reason="observer_stopping")
         if shutdown_intent.stop_reason == "shutdown":
             self.begin_process_shutdown()
@@ -2332,8 +2393,15 @@ class AgentBot:
                 )
             failures.append(error)
 
+    def begin_call_shutdown(self) -> None:
+        """Signal terminal call shutdown and refuse late installation for this bot generation."""
+        self._calls_shutting_down = True
+        if self._call_manager is not None:
+            self._call_manager.begin_shutdown()
+
     def begin_process_shutdown(self) -> None:
         """Close response and callback admission, and this account's observation, before any teardown yields."""
+        self.begin_call_shutdown()
         self.invalidate_agent_reply_memberships(reason="observer_stopping")
         self._runtime_view.begin_process_shutdown()
         self._delivery_recovery_wake.set()
@@ -2491,6 +2559,9 @@ class AgentBot:
                     return_when=asyncio.FIRST_COMPLETED,
                 )
             finally:
+                # Poison is terminal even while the other ingestion child is still unwinding.
+                if self.matrix_session_poisoned:
+                    self.begin_call_shutdown()
                 # A child ended or this loop was cancelled: its account stops observing before any cleanup is awaited.
                 self.invalidate_agent_reply_memberships(reason="receive_loop_ended")
             for task in pending:

@@ -9,12 +9,15 @@ import httpx
 import pytest
 from structlog.testing import capture_logs
 
+from mindroom.call_transcripts.segments import SpeechResult
+from mindroom.call_transcripts.transcriber import SpeechTranscriber
 from mindroom.config.main import Config
 from mindroom.config.voice import VoiceConfig, VoiceSTTConfig
 from mindroom.credentials import sync as credential_keys
 from mindroom.llm.usage import TokenCounts
 from mindroom.model_defaults import LOCAL_OPENAI_API_KEY_DEFAULT, OPENAI_BASE_URL_DEFAULT
 from mindroom.voice import handler as voice_handler
+from tests.call_transcripts.test_ogg_opus import SPEECH_OGG
 from tests.runtime_fixture_helpers import test_runtime_paths
 
 if TYPE_CHECKING:
@@ -129,6 +132,35 @@ async def test_transcribe_speech_sends_the_declared_audio_type(
     await voice_handler.transcribe_speech(b"audio", _config(), test_runtime_paths(tmp_path), mime_type="audio/ogg")
 
     assert b'name="file"; filename="audio.ogg"\r\nContent-Type: audio/ogg' in requests[0].read()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hints", [True, False])
+async def test_call_transcriber_forwards_the_format_and_merges_only_opted_in_name_hints(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    *,
+    hints: bool,
+) -> None:
+    """The call adapter uses the shared voice STT prompt machinery and canonical content type."""
+    requests = _patch_stt(monkeypatch, lambda _: httpx.Response(200, json={"text": "hello"}))
+    config = _config(extra_kwargs={"prompt": "MindRoom, Tuwunel"})
+    config.calls.transcripts.languages = ["nl", "en"]
+    config.calls.transcripts.participant_name_hints = hints
+    transcriber = SpeechTranscriber(test_runtime_paths(tmp_path))
+    assert await transcriber.transcribe(
+        SPEECH_OGG.read_bytes(),
+        config=config,
+        call_id="call",
+        user_id="@ann:example.org",
+        seconds=3.9,
+        mime_type="audio/ogg",
+        prompt="Ann, Jura",
+    ) == SpeechResult("hello")
+    [request] = requests
+    assert b'name="file"; filename="audio.ogg"\r\nContent-Type: audio/ogg' in request.read()
+    assert _form_fields(request)["prompt"] == ("MindRoom, Tuwunel Ann, Jura" if hints else "MindRoom, Tuwunel")
+    assert _form_fields(request)["language"] == "nl"
 
 
 def _refused(_request: httpx.Request) -> httpx.Response:

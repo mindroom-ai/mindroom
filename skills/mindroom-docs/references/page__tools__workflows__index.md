@@ -5,10 +5,10 @@ Public page: https://docs.mindroom.chat/tools/workflows/
 Choose a task or match the URL fragment:
 
 - Enable, start & manage runs: `page__tools__workflows__enable-start-manage-runs.md`
-  `#workflows` `#enable-the-tool` `#headless-turns` `#functions`
+  `#workflows` `#enable-the-tool` `#headless-turns` `#functions` `#steer-or-amend-a-live-run` `#skip-a-running-reviewer`
 
 - Script calls, agents & sessions: `page__tools__workflows__script-calls-agents-sessions.md`
-  `#what-the-script-can-call` `#agents` `#structured-output` `#sessions`
+  `#what-the-script-can-call` `#agents` `#structured-output` `#sessions` `#branch-a-conversation`
 
 - Questions, peers & shared state: `page__tools__workflows__questions-peers-shared-state.md`
   `#questions` `#peer-messages-and-shared-state` `#updating-a-key-that-peers-can-also-write`

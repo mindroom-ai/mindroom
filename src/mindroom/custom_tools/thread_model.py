@@ -80,12 +80,21 @@ class ThreadModelTools(Toolkit):
         )
 
     @staticmethod
-    def _child_allowed_models(context: ToolRuntimeContext) -> frozenset[str] | None:
+    def _child_allowed_models(context: ToolRuntimeContext, *, immediate: bool = False) -> frozenset[str] | None:
         if (observation := running_child_run()) is None:
             return None
         caller_name = observation.child.caller_agent_name
-        caller = context.current_config.agents.get(caller_name) or context.config.agents.get(caller_name)
+        snapshot = context.config.agents.get(caller_name)
+        caller = context.current_config.agents.get(caller_name) or snapshot
         allowed = caller.allowed_subagent_models if caller is not None else None
+        # Only a pinned fork must exclude newly granted destinations for the current reply.
+        if (
+            immediate
+            and observation.child.workflow_fork_policy is not None
+            and snapshot is not None
+            and (original := snapshot.allowed_subagent_models) is not None
+        ):
+            return frozenset(original) if allowed is None else frozenset(original).intersection(allowed)
         return None if allowed is None else frozenset(allowed)
 
     async def thread_model(  # noqa: PLR0911
@@ -183,7 +192,7 @@ class ThreadModelTools(Toolkit):
         # later turns, and this turn cannot continue on one added since.
         current = context.current_config
         switchable = context.config.models.keys() & current.models.keys()
-        allowed = self._child_allowed_models(context)
+        allowed = self._child_allowed_models(context, immediate=when == "after-toolcall")
         if allowed is not None:
             switchable &= allowed
         available = sorted(switchable)

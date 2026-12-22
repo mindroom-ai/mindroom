@@ -18,7 +18,7 @@ from mindroom.ai import run_delegated_child_response
 from mindroom.ai_policy import team_ai_policy_scope, with_ai_policy_scope
 from mindroom.ai_runtime import reply_ended_for_follow_up
 from mindroom.approval.receipt_readers import add_approval_receipt_reader
-from mindroom.approval.resume import approval_decisions, with_resumed_turn_log_context
+from mindroom.approval.resume import with_resumed_turn_log_context
 from mindroom.approval.tool_owners import require_original_toolkit, required_approval_tool_names
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.config.resolution import entity_timezone
@@ -240,15 +240,12 @@ def drive_team_delegations(
 def continued_team_pause(
     presentation: TeamStreamPresentation,
     paused: PausedAttempt,
-    *,
-    quiet: bool,
 ) -> PausedAttempt:
     """Render the pending calls into their slots and freeze the document the pause shows.
 
     Each call waits in the slot ``pending_call_slot`` names, the rule the approval card anchors by too. The approval
     card of a member's own delegation call adds no marker: the member's slot already shows that call pending under
-    its own id, and the resume finishes it there. Every other call waits under its own id. A quiet check still
-    keeps its hidden no-report lines in the frozen document for the resume.
+    its own id, and the resume finishes it there. Every other call waits under its own id.
     """
     member_ids = presentation.member_ids
     for requirement in paused.requirements:
@@ -258,13 +255,9 @@ def continued_team_pause(
         if member_id is not None:
             member_id = presentation.resolve_member_id(member_id, requirement.member_display_name)
         presentation.start_tool(requirement.tool_execution.call, member_id=member_id)
-    shown = presentation
-    if quiet:
-        shown = replace(presentation)
-        _strip_no_report_lines(shown)
     return replace(
         paused,
-        response_text=shown.render_body(finished=False),
+        response_text=presentation.render_body(finished=False),
         tool_trace=tuple(presentation.tool_trace),
         response_presentation_state=presentation.to_state(),
     )
@@ -284,11 +277,15 @@ def settle_team_no_report(
     """
     answer = (record.handover_content or "").strip()
     if quiet:
-        if is_silent_schedule_no_report_response(answer) and all(
-            is_silent_schedule_no_report_response(run.handover_content or "") for run in member_runs
+        if (
+            record.status is RunStatus.completed
+            and is_silent_schedule_no_report_response(answer)
+            and all(
+                run.status is RunStatus.completed and is_silent_schedule_no_report_response(run.handover_content or "")
+                for run in member_runs
+            )
         ):
             return answer
-        _strip_no_report_lines(presentation)
     elif (
         record.status is RunStatus.completed
         and answer
@@ -303,24 +300,17 @@ def settle_team_no_report(
     return None
 
 
-def _strip_no_report_lines(presentation: TeamStreamPresentation) -> None:
-    """Keep the quiet schedule's line-based no-report rule."""
-    presentation.consensus = without_no_report_lines(presentation.consensus)
-    presentation.per_member = {
-        member_id: without_no_report_lines(text) for member_id, text in presentation.per_member.items()
-    }
-
-
 async def _build_paused_members(team: TeamSpec, paused: TeamRunRecord) -> None:
     """Build the members whose paused runs a saved approval's resume continues, before it checks its decisions.
 
     The resume checks each member's decisions against the member's tools before anything runs; every other member
     builds on its first delegation, as in a turn.
     """
-    paused_members = {member.agent_id for member in paused.member_responses}
-    for member in team.members:
-        if member.id in paused_members:
-            await member.ensure_built()
+    for record in paused.member_responses:
+        member = next((item for item in team.members if item.id == record.agent_id), None)
+        if member is not None:
+            build = await member.ensure_built()
+            record.check_thread_worker_key(build.spec.thread_worker_key)
 
 
 def hydrate_team_member_runs(
@@ -422,14 +412,13 @@ async def continue_paused_team_run(  # noqa: PLR0915 - rebuild, resume, and sett
             telemetry=telemetry,
             model_name=model_name,
         )
-        decided = approval_decisions(approval_calls)
         tools = current_plugins(config, runtime_paths).tools
         async with asyncio.TaskGroup() as recovery:
             required_tool_tasks = {
                 name: recovery.create_task(
                     required_approval_tool_names(
                         name,
-                        tuple(call for call in decided.approved if call.invoking_agent == name),
+                        tuple(call for call in approval_calls if call.approved and call.invoking_agent == name),
                         config=config,
                         runtime_paths=runtime_paths,
                         tools=tools,
@@ -513,6 +502,7 @@ async def continue_paused_team_run(  # noqa: PLR0915 - rebuild, resume, and sett
             runtime_model_name=model_name,
             prepared_history=None,
             hold_no_reply=allow_standalone_no_report and not quiet,
+            silent=quiet,
         )
         attempt.restore_paused_text(persisted)
         # The resumed turn goes on from what its subagents had cost before the pause, and its reply reports it.
@@ -560,7 +550,7 @@ async def continue_paused_team_run(  # noqa: PLR0915 - rebuild, resume, and sett
             plan=plan,
             user_id=user_id,
         )
-        resumed, driver_calls = resume_from_approval(persisted, approval_calls, resume)
+        resumed, driver_calls = resume_from_approval(persisted, approval_calls, resume, runtime_paths)
         events = drive_team_delegations(
             resumed,
             resume,
@@ -583,7 +573,7 @@ async def continue_paused_team_run(  # noqa: PLR0915 - rebuild, resume, and sett
         continued = attempt.terminal_record()
         paused = paused_attempt_from_response(continued, toolkit_owners=built.spec.tool_owners())
         if paused is not None:
-            return continued_team_pause(attempt.pause_document(continued, baseline=baseline), paused, quiet=quiet)
+            return continued_team_pause(attempt.pause_document(continued, baseline=baseline), paused)
         if continued.status is not RunStatus.completed:
             # Paused on a call no approval asks about and no delegation answers, as the agent resume fails on it.
             raise pause_without_approval_error(continued, entity_label="team")

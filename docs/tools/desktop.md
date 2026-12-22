@@ -178,7 +178,11 @@ mdls -name kMDItemCFBundleIdentifier /System/Applications/TextEdit.app
 ```
 
 Add only the applications needed for the current task.
-The special app ID `primary-screen` exposes the whole primary display without semantic elements; on Linux and Windows it is the only usable target.
+The special app ID `primary-screen` exposes the primary display without semantic elements; on Linux and Windows it is the only usable target.
+On a Mac with multiple displays, only active whole-computer control permits `desktop_read` to show an overview or select a `display_id` for `get_app_state` or `screenshot`.
+The overview shows the cursor display (otherwise the primary) on the left, plus up to six numbered previews; use the ID from `coordinates.displays` or `status` to inspect one display at full configured width.
+Normalize points against the entire image and stay inside `coordinates.active_view_normalized`; the thumbnail rail is not clickable.
+If displays move, disconnect, or change scale, request fresh state before continuing.
 Controlling `primary-screen`, a terminal emulator, a scripting or automation app, or a browser or Matrix client signed in as you hands the agent your own authority, as the [Security Model](#security-model) warning explains.
 
 ### Choose Folders and Shell Access from the Terminal
@@ -298,6 +302,38 @@ If you disconnect the last paired computer, Browser returns `setup_required` ins
 To allow loopback destinations (`localhost`, `*.localhost`, `127.0.0.1`, `[::1]`) in the [desktop browser network checks](#security-model) without also allowing other private destinations, turn on **Allow localhost and loopback sites** in **Settings → This Mac → Browser Control** or set `browser.allow_loopback: true` in the desktop native config and restart the desktop bridge.
 For app-level control of the browser window, or for Safari and other browsers, allowlist the browser as an application.
 
+### Live Window Assistance in a Private Call
+
+Screen sharing by itself is read-only.
+For live actions, use a supported [private GPT-Live call](../voice-calls.md#showing-the-agent-a-screen) in MindRoom Chat on your Mac with one caller device, one agent device, one active local account, and one computer already paired with that agent.
+The agent must already be allowed to use both Desktop tools in the call.
+A native view can work without an image-capable delegate, but paired actions require a delegate that meets the [image eligibility requirements for stills](../voice-calls.md#stills-for-delegated-questions).
+A policy requiring approval in Matrix cannot be satisfied by voice or by a local click.
+
+1. Grant local control of the application as usual, then share **one application window** with the agent.
+   A shared display cannot be controlled this way.
+2. Separately request live actions and confirm at the Mac within ten seconds.
+   This does not grant Full Access or extend an existing lease.
+   If the local prompt or either encrypted route is unavailable, continue by voice.
+3. Ask for one action using the [spoken request format for your call profile](../voice-calls.md#spoken-requests-for-paired-window-actions).
+   With native video disabled, ask naturally, for example “Point out the Save button” or “Click Save”.
+   Each delegated response can use at most one action against a fresh image of that exact window from the paired helper, never a frame from the speech model's live view.
+   Clicks and drags require an additional physical confirmation.
+   The image must still be less than three seconds old when input is delivered, so a slow response or confirmation can fail.
+   Check the window before giving a new instruction; an interrupted action may already have started.
+
+Speaking over a pending action interrupts it and dismisses its prompt.
+Press **Escape**, revoke control, or stop sharing to end live actions without hanging up.
+Losing the participant, share, helper, or grant requires a fresh opt-in.
+Once authenticated sharing or live-control negotiation starts, ordinary Desktop commands (including desktop browser, file, and shell commands) stay unavailable for the rest of that call, even if you decline live control or stop sharing.
+A separate text chat is not affected.
+
+For live actions, the paired devices exchange ephemeral public keys through encrypted Matrix messages.
+Even when the media server can read or alter call audio and screen video, the paired devices separately authenticate and end-to-end encrypt commands, replies, cancellations and fresh window images sent through LiveKit.
+The delegated model provider receives the image, not a Matrix attachment.
+MindRoom does not save the live image in the desktop journal, call transcript, or tool history.
+The model may describe what it sees in ordinary responses, and tool arguments and outcomes may appear in history; do not share secrets.
+
 ## Security Model
 
 - **Control is local**: Applications are observe-only until a person at the computer grants timed control in MindRoom Chat or the local terminal, or grants [Full Access](#full-control) in MindRoom Chat.
@@ -315,6 +351,12 @@ For app-level control of the browser window, or for Safari and other browsers, a
 - **No remote authority**: Cloud configuration, chat messages, and model output cannot enable control or full control, extend a lease, change local allowlists or folders, enable shell commands, or approve one.
 - **Ending or interrupting control**: Revoking access in MindRoom Chat or stopping the terminal bridge ends a control lease; the pointer position never does.
   On macOS, when Accessibility event-tap monitoring is available, pressing physical `Esc` during an active desktop control action or batch immediately aborts in-flight control and returns `interrupted_by_user` with `requires_requery` so the agent stops and re-observes before resuming, without revoking idle leases or triggering on MindRoom's own synthetic `Esc` keypresses.
+  Mac `primary-screen` input requires verified keyboard monitoring. If unavailable, the helper refuses foreground input rather than delivering it without Escape protection. Check Input Monitoring and Accessibility under System Settings > Privacy & Security, then restart the helper and re-observe.
+  With this monitoring, `primary-screen` input briefly yields when you move the pointer, click, scroll, or type.
+  Continued activity for up to 2.5 seconds, held modifiers or buttons, or a change of focus during the pause or an explicit batch wait can stop the action with `user_takeover`; the agent must re-observe rather than replaying the action.
+  Delayed keyboard input must still target the same focused app, window, and control. If the helper cannot verify the recipient, it refuses the input.
+  Input targeted at a background app does not wait for the pointer or keyboard to go quiet.
+  A pointer action cannot click through an interactive MindRoom control such as **Stop**. Make the target visible and request a fresh observation.
 - **Local audit log**: The bridge logs each completed or rejected command without its parameters, values, or typed text.
 - **One bridge per session**: While a shell command waits for local approval, the bridge refuses GUI input, app launches, and browser control so its own agents cannot interfere with the approval.
   Another bridge's agents could, so run at most one bridge in each logged-in graphical session.
@@ -380,7 +422,7 @@ While macOS Secure Event Input is active, MindRoom refuses foreground keystrokes
 It also refuses background keystrokes and any clipboard-backed paste to the app macOS identifies as the owner, even if its Paste menu item is enabled.
 For app-targeted plain-text paste, MindRoom tries direct Accessibility insertion first when supported.
 To retry after a Secure Event Input refusal, leave the password or other secure input field first.
-If a foreground action is refused because a physical modifier or mouse button is held, release it and retry.
+If you take over with the mouse or keyboard, the agent must stop. Release any held buttons or modifiers, check what happened, and ask the agent to observe the current state before giving a new instruction. Do not replay the interrupted action.
 
 If paste is sent but the bridge cannot verify that it changed the target editor, it reports `action_outcome: unknown` instead of completion. This can happen on the primary screen or in a web area that does not expose an editable value through Accessibility.
 If a receipt reports `refusal_reason: blocking_sheet`, use `get_app_state` to re-observe the window and sheet before retrying an action marked `not_sent`.
@@ -395,11 +437,26 @@ With `return_attachment=true`, `screenshot` also returns an `att_*` handle that 
 - `launch_app` launches one allowlisted app in the background (or unhides it if hidden) without stealing foreground focus.
 - `click_element`, `perform_action`, `scroll_element`, and `set_value` act on an element from the latest state; `set_value` works only on elements that report they are writable.
 - `click`, `double_click`, `hover`, and `drag` use coordinates from `0` to `1000` inside the app window, not raw screen pixels, and `scroll` scrolls a bounded number of pages.
+  On macOS, `drag` can follow up to 16 intermediate `waypoints` such as `[{"x": 800, "y": 200}]` without releasing the button.
+  For finer macOS scrolling, supply `direction` and `pixels` (1–2,000) instead of `pages` (default 1); the app determines how far the content moves.
+  On MindRoom Chat for macOS, `confirm=true` on a standalone `click`, `double_click`, or `drag` additionally requires a physical click on the local approval button for that action.
+  Confirmed drags must be straight: omit `waypoints` so the approval shows the entire path.
+  This does not replace any configured Matrix approval, and it cannot be requested inside a batch.
+  If the HUD is unavailable, the target changes, the countdown expires, or you press `Esc`, the action is not sent.
+- On MindRoom Chat for macOS, `annotate` uses `app` and a fresh `state_id` to draw up to ten rectangles, circles, arrows, or plain-text labels without clicking.
+  For example, `primitives=[{"kind":"label","x":500,"y":500,"text":"Start here"}]` places a label at the center of the observed image.
+  Keep secrets out of labels.
+  Drawings last 10 seconds by default (`ttl_ms` from `1000` to `60000`), or until dismissed, interrupted, or control ends.
+  Reuse an `annotation_id` to replace a group, or pass it to `clear_annotations` to remove that group without an `app` or `state_id`.
+  Omitting the ID on `clear_annotations` removes only this caller's groups in the current session.
+  Both actions require control, return a receipt without a follow-up observation, and do not accept `settle_ms`.
 - `type_text` types up to 2,000 characters; line breaks and tabs need an element target, otherwise send Enter or Tab with `keypress`.
 - `keypress` supports navigation keys and Shift plus navigation, Tab, Enter, or Return.
   Use Cmd or Ctrl with A, C, X, V, Z, F, S, L, K, Enter, or Return, or with Shift+Z or Shift+F.
   Cmd+L and Ctrl+L are subject to the same window, focus, and secure-input checks as other app-targeted chords.
-  App-switching, quit, and launch shortcuts are rejected because they could reach apps outside the allowlist.
+  App-local input rejects app-switching, quit, and launch shortcuts because they could reach apps outside the allowlist.
+  With whole-computer control on macOS, `keypress` on `primary-screen` accepts `symbolic_hotkey` instead of `keys` for `next_window`, `input_source_prev`, `input_source_next`, or `spotlight`.
+  If the shortcut is disabled, missing or mapped to an unsupported chord, check System Settings → Keyboard → Keyboard Shortcuts; the helper never guesses a default.
 
 Pass `observation="tree"` to skip the screenshot when semantic state is enough, `observation="screenshot"` to omit the element list, or `observation="none"` on intermediate `desktop_control` actions (reusing `state_id`) to skip follow-up capture altogether; `action="screenshot"` defaults to `observation="screenshot"` and other app actions default to `both`. On `desktop_control` actions that capture a follow-up observation, optional `settle_ms` (`0`–`2000`) waits after input before taking the fresh observation. If the paired desktop helper is an older version without `observation="none"` or `settle_ms`, MindRoom transparently downgrades those optimization flags with a non-fatal notice rather than failing the action; `desktop_read(action="status")` reports `bridge.version`, `observation_modes`, and `max_settle_ms`.
 
@@ -584,4 +641,9 @@ The agent can report setup status, but it cannot start, confirm, rotate, or disc
 
 ## Current Limits
 
-There is no live screen stream, multi-monitor selector, or unattended service installer.
+Ordinary Desktop requests return individual observations, not a continuous screen stream.
+On a Mac, `desktop_read` can select a display only while whole-computer control is active.
+Live screen sharing requires a supported private GPT-Live call in MindRoom Chat and a separate sharing decision.
+Sharing alone never grants control.
+
+There is no unattended service installer.

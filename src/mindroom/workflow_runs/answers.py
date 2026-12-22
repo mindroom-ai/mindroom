@@ -13,12 +13,16 @@ import hashlib
 import re
 from typing import TYPE_CHECKING, Any, Literal
 
+from aiohttp import ClientError
+from nio import ProtocolError
+
 from mindroom.budgets.pricing import format_cost_usd
 from mindroom.matrix.client_delivery import build_edit_event_content, edit_message_result, send_message_result
 from mindroom.matrix.event_types import WORKFLOW_ANSWER_REJECTED_EVENT_TYPE, WORKFLOW_QUESTION_CONTENT_KEY
 from mindroom.matrix.large_messages import fits_one_event
-from mindroom.matrix.message_builder import build_message_content
+from mindroom.matrix.message_builder import build_message_content, build_thread_relation
 from mindroom.matrix.provenance import TurnOutput, stamped
+from mindroom.matrix.room_history_reads import recent_sender_messages
 from mindroom.workflow_runs.models import WorkflowNodeState, validated_workflow_run_id
 from mindroom.workflow_runs.store import WorkflowRunNotFoundError
 
@@ -33,10 +37,10 @@ if TYPE_CHECKING:
 __all__ = [
     "MAX_OPTIONS",
     "MAX_OPTION_BYTES",
-    "RETRY_SECONDS",
     "answer_command",
     "answer_question",
     "clip",
+    "find_question_cards",
     "handle_workflow_answer",
     "notice",
     "notice_fits",
@@ -56,7 +60,7 @@ type _AnswerOutcome = Literal[
 ]
 
 # How long a send that failed waits before each further try: a homeserver that restarts, or a rate limit.
-RETRY_SECONDS = (0.5, 2.0)
+_RETRY_SECONDS = (0.5, 2.0)
 # What a question may offer, so that its card always is one event: a card cannot cut an option short, since the
 # answer is the option's own text.
 MAX_OPTIONS, MAX_OPTION_BYTES = 20, 200
@@ -143,7 +147,7 @@ async def send_notice(
     *,
     event_id: str | None = None,
     transaction_id: str | None = None,
-    retries: tuple[float, ...] = RETRY_SECONDS,
+    retries: tuple[float, ...] = _RETRY_SECONDS,
 ) -> str | None:
     """Post *message*, or edit the notice at *event_id* to say it, and return the notice's event.
 
@@ -246,7 +250,6 @@ async def show_question(
     node: WorkflowNode,
     status: Literal["open", "answered", "cancelled"] = "open",
     answer: str | None = None,
-    retries: tuple[float, ...] = (),
 ) -> str | None:
     """Post the card of a question, or edit it to say how the question ended; return its event, None when not sent.
 
@@ -272,7 +275,51 @@ async def show_question(
         if notice_fits(client, run, message, event_id, as_edit=as_edit):
             break
     txn_id = f"wfq-{run.run_id}-{node.seq}-{node.generation}"
+    retries = _RETRY_SECONDS if status == "answered" else ()
     return await send_notice(client, run, message, event_id=event_id, transaction_id=txn_id, retries=retries)
+
+
+async def find_question_cards(
+    client: nio.AsyncClient,
+    run: WorkflowRun,
+    nodes: list[WorkflowNode],
+) -> dict[tuple[str, int], str]:
+    """Identify original open cards without using a PUT that might create them.
+
+    A failed scan cannot prove a match unique: another page could hold a second card.
+    """
+    if not client.user_id:
+        return {}
+    root = run.thread_root_event_id
+    relation = build_thread_relation(root, latest_thread_event_id=root) if root else None
+    by_id = {f"n{node.seq}": node for node in nodes}
+    matches: dict[tuple[str, int], set[str]] = {}
+    try:
+        async with asyncio.timeout(2):
+            async for event in recent_sender_messages(
+                client,
+                run.room_id,
+                sender=client.user_id,
+                after_event_id=root,
+            ):
+                content = event.source.get("content")
+                if (
+                    not isinstance(content, dict)
+                    or content.get("msgtype") != "m.notice"
+                    or content.get("m.relates_to") != relation
+                    or "m.new_content" in content
+                ):
+                    continue
+                card = content.get(WORKFLOW_QUESTION_CONTENT_KEY)
+                node_id = card.get("node") if isinstance(card, dict) else None
+                node = by_id.get(node_id) if isinstance(node_id, str) else None
+                if node is not None and any(
+                    card == _question_content(run, node, chars=chars) for chars, *_ in _OPEN_FITS
+                ):
+                    matches.setdefault((node.key, node.generation), set()).add(event.event_id)
+    except (ClientError, ProtocolError, RuntimeError, TimeoutError):
+        return {}
+    return {key: next(iter(ids)) for key, ids in matches.items() if len(ids) == 1}
 
 
 def _open(node: WorkflowNode | None) -> bool:

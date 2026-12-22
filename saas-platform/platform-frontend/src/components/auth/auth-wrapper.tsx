@@ -1,7 +1,6 @@
 'use client'
 
-import { Auth } from '@supabase/auth-ui-react'
-import { ThemeSupa } from '@supabase/auth-ui-shared'
+import { HostedAuthForm, type AuthView } from './hosted-auth-form'
 import { createClient } from '@/lib/supabase/client'
 import {
   getBrowserRuntimeConfig,
@@ -12,7 +11,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { useRouter } from 'next/navigation'
 
 interface AuthWrapperProps {
-  view?: 'sign_in' | 'sign_up'
+  view?: AuthView
   redirectTo?: string
 }
 
@@ -37,7 +36,7 @@ function LoadingAuth() {
 }
 
 function UnavailableAuth({ view }: Pick<AuthWrapperProps, 'view'>) {
-  const label = view === 'sign_up' ? 'Account signup' : 'Sign in'
+  const label = view === 'sign_up' ? 'Account signup' : view === 'update_password' ? 'Password reset' : 'Sign in'
 
   return (
     <div className="rounded-lg border border-[#f4b47e]/25 bg-[#f4b47e]/10 px-4 py-3 text-sm text-[#ffe4cc]">
@@ -55,6 +54,7 @@ function ConfiguredAuthWrapper({
   runtimeConfig,
 }: AuthWrapperProps & { runtimeConfig: RuntimeConfig }) {
   const [checkingSession, setCheckingSession] = useState(true)
+  const [canUpdatePassword, setCanUpdatePassword] = useState(false)
   const hasRedirected = useRef(false)
   const router = useRouter()
   const supabase = useMemo(() => createClient(runtimeConfig), [runtimeConfig])
@@ -73,13 +73,15 @@ function ConfiguredAuthWrapper({
       router.replace(computedRedirect)
     }
 
-    function verifyAndRedirect() {
+    function verifySession() {
       if (!active || hasRedirected.current) return
       return pendingVerification ??= Promise.resolve()
         .then(() => auth.getUser())
         .catch(() => null)
         .then((result) => {
-          if (result && !result.error && result.data.user) redirect()
+          if (!active || !result || result.error || !result.data.user) return
+          if (view === 'update_password') setCanUpdatePassword(true)
+          else redirect()
         })
         .finally(() => { pendingVerification = null })
     }
@@ -87,13 +89,13 @@ function ConfiguredAuthWrapper({
     // SIGNED_IN can be emitted for a restored local session, not just a new sign-in.
     // Do not await in the listener: getUser() can need the same auth lock.
     const { data: { subscription } } = auth.onAuthStateChange((event, session) => {
-      if (event === 'SIGNED_IN' && session) void verifyAndRedirect()
+      if (event === 'SIGNED_IN' && session) void verifySession()
     })
 
     async function checkInitialSession() {
       try {
         const { data: { session }, error } = await auth.getSession()
-        if (!error && session) await verifyAndRedirect()
+        if (!error && session) await verifySession()
       } catch {
         // Let visitors sign in if the local session cannot be read.
       }
@@ -105,50 +107,21 @@ function ConfiguredAuthWrapper({
       active = false
       subscription.unsubscribe()
     }
-  }, [auth, computedRedirect, router])
+  }, [auth, computedRedirect, router, view])
 
   if (checkingSession) return <LoadingAuth />
 
+  if (view === 'update_password' && !canUpdatePassword) {
+    return <p role="alert" className="text-sm text-red-200">Open a password reset link to set a new password.</p>
+  }
+
   return (
-    <Auth
-      supabaseClient={supabase}
+    <HostedAuthForm
+      key={view}
+      auth={auth}
       view={view}
-      appearance={{
-        theme: ThemeSupa,
-        variables: {
-          default: {
-            colors: {
-              brand: '#f4b47e',
-              brandAccent: '#ffd6b0',
-              inputBackground: 'rgba(8, 10, 22, 0.46)',
-              inputBorder: 'rgba(255, 255, 255, 0.18)',
-              inputBorderHover: 'rgba(255, 255, 255, 0.3)',
-              inputBorderFocus: '#f4b47e',
-              inputText: '#f8f5ff',
-              inputPlaceholder: 'rgba(248, 245, 255, 0.56)',
-              messageText: '#fecaca',
-            },
-            radii: {
-              borderRadiusButton: '0.625rem',
-              buttonBorderRadius: '0.625rem',
-              inputBorderRadius: '0.625rem',
-            },
-          },
-        },
-        className: {
-          button: 'w-full rounded-lg border border-white/20 bg-white/12 px-4 py-3 font-semibold text-white shadow-none transition-colors hover:bg-white/18',
-          input: 'w-full rounded-lg border border-white/16 bg-black/25 px-4 py-3 text-white placeholder:text-white/45 transition-colors focus:border-[#f4b47e] focus:outline-none focus:ring-2 focus:ring-[#f4b47e]/35',
-          label: 'mb-2 block text-sm font-medium text-white/72',
-          anchor: 'font-medium text-[#f4b47e] transition-colors hover:text-[#ffd6b0]',
-          message: 'text-sm text-red-200',
-          container: 'space-y-4',
-        },
-      }}
       redirectTo={computedRedirect}
-      providers={['google', 'github']}
-      showLinks={view === 'sign_in'}
-      magicLink={false}
-      onlyThirdPartyProviders={false}
+      siteKey={runtimeConfig.turnstileSiteKey}
     />
   )
 }

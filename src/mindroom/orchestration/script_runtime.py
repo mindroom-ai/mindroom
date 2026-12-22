@@ -7,6 +7,7 @@ import ipaddress
 import math
 import socket
 import threading
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Literal, Protocol
@@ -21,6 +22,7 @@ from mindroom.approval.tool_approval import (
 )
 from mindroom.authorization import accessed_entities, is_sender_allowed_for_agent_reply_in_room
 from mindroom.background_tasks import run_coroutine_until_complete
+from mindroom.config.worker_backend import WorkerBackendError, WorkerBackendKind, worker_backend_kind
 from mindroom.delegation.lifecycle import bot_in_room
 from mindroom.logging_config import get_logger
 from mindroom.origins import configured_public_url
@@ -60,8 +62,6 @@ from mindroom.tool_system.worker_routing import (
     parse_tool_execution_identity_payload,
     worker_log_id,
 )
-from mindroom.workers.backend import WorkerBackendError
-from mindroom.workers.backend_kinds import WorkerBackendKind, worker_backend_kind
 from mindroom.workers.backends.docker_config import DOCKER_HOST_ALIAS
 
 from .runtime import cancel_task, create_logged_task
@@ -405,6 +405,9 @@ class ScriptRuntimeLifecycle:
     reconcile_interval_seconds: float = 30.0
     # Runs after each pass has recorded which runs ended; the workflow engine ends its runs from it.
     after_reconcile: Callable[[], Awaitable[None]] | None = None
+    # Workflow decisions wake this same loop without reconciling every script attempt again.
+    reconcile_workflow_controls: Callable[[], Awaitable[None]] | None = None
+    workflow_control_changed: asyncio.Event = field(default_factory=asyncio.Event, init=False, repr=False)
     _api_ready: asyncio.Event = field(default_factory=asyncio.Event, init=False, repr=False)
     _started: bool = field(default=False, init=False, repr=False)
     _start_requested: bool = field(default=False, init=False, repr=False)
@@ -478,21 +481,38 @@ class ScriptRuntimeLifecycle:
         self.broker.close_call_admission()
         self._api_ready.clear()
         self.manager.gateway_url = ""
+        await self.cancel_maintenance()
+        self._started = False
+
+    async def cancel_maintenance(self) -> None:
+        """Cancel and join startup first, since it can create the maintenance task."""
         startup_task, self._startup_task = self._startup_task, None
         await cancel_task(startup_task)
         maintenance_task, self._maintenance_task = self._maintenance_task, None
         await cancel_task(maintenance_task)
-        self._started = False
 
     async def _maintenance_loop(self) -> None:
+        loop = asyncio.get_running_loop()
+        next_pass = loop.time() + self.reconcile_interval_seconds
         while self._started:
-            await asyncio.sleep(self.reconcile_interval_seconds)
+            with suppress(TimeoutError):
+                async with asyncio.timeout_at(next_pass):
+                    await self.workflow_control_changed.wait()
             if not self._started:
                 return
+            self.workflow_control_changed.clear()
+            due = loop.time() >= next_pass
             try:
-                await self._run_complete_pass()
+                if due:
+                    await self._run_complete_pass()
+                elif self.reconcile_workflow_controls is not None:
+                    async with asyncio.timeout(self.pass_timeout_seconds / 2):
+                        await self.reconcile_workflow_controls()
             except Exception:
                 logger.exception("script_maintenance_cycle_failed")
+            finally:
+                if due:
+                    next_pass = loop.time() + self.reconcile_interval_seconds
 
     async def _refresh_worker_backend(
         self,
@@ -1280,10 +1300,7 @@ class ScriptRuntimeLifecycle:
         self.broker.close_call_admission()
         shutdown_deadline = asyncio.get_running_loop().time() + timeout_seconds
         self._start_requested = False
-        startup_task, self._startup_task = self._startup_task, None
-        await cancel_task(startup_task)
-        maintenance_task, self._maintenance_task = self._maintenance_task, None
-        await cancel_task(maintenance_task)
+        await self.cancel_maintenance()
 
         try:
             await run_coroutine_until_complete(self.manager.begin_shutdown())

@@ -21,7 +21,9 @@ import {
   storedLimit,
 } from "@/test/egressServiceTestKit";
 import { mockOAuthBroadcast } from "@/test/oauthBroadcast";
-import { EgressCredentials } from "./EgressCredentials";
+import { ConnectionsHostContext } from "./connectionsHost";
+import { EgressCredentialsPanel } from "./EgressCredentialsPanel";
+import { popupConnections } from "./oauthPopup";
 import type {
   AuthoredEgressService,
   EgressCredentialAgent,
@@ -70,19 +72,9 @@ const agents: EgressCredentialAgent[] = [
 const json = (value: unknown, status = 200) =>
   new Response(JSON.stringify(value), { status });
 
-const identity = {
-  matrix_user_id: "@bob:example.org",
-  display_name: "Bob Builder",
-  email: "bob@example.org",
-  is_administrator: false,
-  egress_enabled: true,
-  dashboard_url: "/",
-};
-
 beforeEach(() => {
   vi.mocked(fetch).mockImplementation(async (input) => {
     if (String(input) === "/api/connections/egress") return json({ agents });
-    if (String(input) === "/api/connections/me") return json(identity);
     throw new Error(`Unexpected request: ${String(input)}`);
   });
 });
@@ -92,9 +84,16 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+const renderKeys = (agentName?: string) =>
+  render(
+    <ConnectionsHostContext value={popupConnections}>
+      <EgressCredentialsPanel agentName={agentName} />
+    </ConnectionsHostContext>,
+  );
+
 /** The page with every agent opened, as their rows start closed. */
 async function renderPage() {
-  render(<EgressCredentials />);
+  renderKeys();
   for (const button of await screen.findAllByRole("button", {
     name: /^Expand /,
   }))
@@ -128,8 +127,7 @@ describe("egress credentials page", () => {
 
   it("lists the agents closed, with their type and how many keys and accounts are set", async () => {
     const limit = { ...service, name: "limit", restrict_only: true };
-    vi.mocked(fetch).mockImplementation(async (input) => {
-      if (String(input) === "/api/connections/me") return json(identity);
+    vi.mocked(fetch).mockImplementation(async () => {
       return json({
         agents: [
           {
@@ -145,7 +143,7 @@ describe("egress credentials page", () => {
         ],
       });
     });
-    render(<EgressCredentials />);
+    renderKeys();
     const table = await screen.findByRole("table", { name: "Agents" });
     expect(
       within(table)
@@ -188,40 +186,20 @@ describe("egress credentials page", () => {
     expect(screen.queryByRole("region")).toBeNull();
   });
 
-  it("opens the agent a link names, such as Manage services on the Agents tab", async () => {
-    window.location.hash = "#egress-agent-shared_dev";
-    const scroll = vi.spyOn(Element.prototype, "scrollIntoView");
-    try {
-      render(<EgressCredentials />);
-      expect(
-        await screen.findByRole("region", { name: "Shared Dev" }),
-      ).toBeInTheDocument();
-      expect(screen.getAllByRole("region")).toHaveLength(1);
-      // Its row is scrolled to once the listing is in.
-      expect(scroll.mock.contexts).toEqual([
-        document.getElementById("egress-agent-shared_dev"),
-      ]);
-    } finally {
-      window.location.hash = "";
-    }
-  });
-
-  it("opens nothing for a link that names no agent, even a malformed one", async () => {
-    window.location.hash = "#egress-agent-%E0%A4%A";
-    try {
-      render(<EgressCredentials />);
-      expect(
-        await screen.findByRole("table", { name: "Agents" }),
-      ).toBeInTheDocument();
-      expect(screen.queryByRole("region")).toBeNull();
-    } finally {
-      window.location.hash = "";
-    }
+  it("opens and scrolls to the requested agent once the listing arrives", async () => {
+    renderKeys("shared_dev");
+    expect(
+      await screen.findByRole("region", { name: "Shared Dev" }),
+    ).toBeInTheDocument();
+    expect(screen.getAllByRole("region")).toHaveLength(1);
+    expect(vi.mocked(Element.prototype.scrollIntoView).mock.contexts).toEqual([
+      document.getElementById("egress-agent-shared_dev"),
+    ]);
   });
 
   it("explains when no agent is available", async () => {
     vi.mocked(fetch).mockImplementation(async () => json({ agents: [] }));
-    render(<EgressCredentials />);
+    renderKeys();
     expect(
       await screen.findByText(
         "None of the agents available to you use Agent Keys.",
@@ -231,7 +209,7 @@ describe("egress credentials page", () => {
 
   it("shows an error when the listing cannot be loaded", async () => {
     vi.mocked(fetch).mockImplementation(async () => json({}, 500));
-    render(<EgressCredentials />);
+    renderKeys();
     expect(await screen.findByRole("alert")).toHaveTextContent(
       "Could not complete the request",
     );
@@ -535,6 +513,33 @@ describe("egress services on the personal page", () => {
     await waitFor(() => expect(putHeaders()).toHaveLength(1));
     expect(putHeaders()[0]).toMatchObject({ "If-None-Match": "*" });
   });
+
+  it.each(["Add service", "Limit to repositories"])(
+    "%s keeps its draft when an earlier Edit finishes",
+    async (action) => {
+      let finish: (response: Response) => void = () => {};
+      const read = new Promise<Response>((resolve) => {
+        finish = resolve;
+      });
+      const respond = vi.mocked(fetch).getMockImplementation()!;
+      vi.mocked(fetch).mockImplementation((input, options) =>
+        String(input) === `${SERVICES}/mine` && options?.method === "GET"
+          ? read
+          : respond(input, options),
+      );
+      await renderPage();
+      fireEvent.click(await rowAction("Edit service for My API"));
+      if (action === "Add service") await openAdd();
+      else fireEvent.click(await rowAction("Limit to repositories for GitHub"));
+      const form = await screen.findByRole("form", { name: action });
+      const input = within(form).getByLabelText("Name");
+      fireEvent.change(input, { target: { value: "draft" } });
+
+      await act(async () => finish(json(authored.mine)));
+      expect(input).toBeVisible();
+      expect(input).toHaveValue("draft");
+    },
+  );
 
   it("keeps the editor and what is typed when the agent is closed and opened again", async () => {
     await renderPage();
@@ -852,6 +857,87 @@ describe("egress services on the personal page", () => {
     ]);
   });
 
+  it("disables a service across its scope and enables it from the refreshed listing", async () => {
+    const mine = { ...userService, configured: true, key_configured: true };
+    listing[0].services = [configService, mine];
+    listing[0].scope = "user";
+    listing[0].scope_agents = ["Personal Mind", "Research Mind"];
+    await renderPage();
+    fireEvent.click(await rowAction("Disable service for My API"));
+    const dialog = await screen.findByRole("dialog", {
+      name: "Disable My API?",
+    });
+    expect(dialog).toHaveTextContent("Personal Mind, Research Mind");
+    expect(dialog).toHaveTextContent("path limits");
+    expect(dialog).toHaveTextContent("Other services may still apply");
+    expect(dialog).toHaveTextContent("key and rules stay saved");
+    expect(writes()).toEqual([]);
+
+    listing[0].services = [configService];
+    listing[0].inactive_services = [{ name: "mine", reason: "disabled" }];
+    await pressInDialog("Disable service");
+    const row = await screen.findByLabelText("Inactive service mine");
+    expect(row).toHaveTextContent("Disabled");
+    expect(screen.queryByLabelText("My API")).toBeNull();
+    const path = `${SERVICES}/mine/enabled`;
+    expect(writes()).toEqual([
+      { method: "PUT", path, body: { enabled: false } },
+    ]);
+
+    listing[0].services = [configService, mine];
+    listing[0].inactive_services = [];
+    fireEvent.click(
+      within(row).getByRole("button", { name: "Enable service mine" }),
+    );
+    expect(await screen.findByLabelText("My API")).toHaveTextContent(
+      "Key saved",
+    );
+    expect(row).not.toBeInTheDocument();
+    expect(writes()[1]).toEqual({
+      method: "PUT",
+      path,
+      body: { enabled: true },
+    });
+  });
+
+  it("keeps Disable off while editing the service or typing its key", async () => {
+    await renderPage();
+    fireEvent.click(await rowAction("Edit service for My API"));
+    const form = await screen.findByRole("form", { name: "Edit mine" });
+    fireEvent.change(within(form).getByLabelText("Display name"), {
+      target: { value: "Unsaved" },
+    });
+    expect(await rowAction("Disable service for My API")).toHaveAttribute(
+      "aria-disabled",
+      "true",
+    );
+    fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+    fireEvent.click(within(form).getByRole("button", { name: "Cancel" }));
+    fireEvent.click(screen.getByRole("button", { name: "Set key for My API" }));
+    fireEvent.change(screen.getByLabelText("My API API key"), {
+      target: { value: "unsaved" },
+    });
+    expect(await rowAction("Disable service for My API")).toHaveAttribute(
+      "aria-disabled",
+      "true",
+    );
+  });
+
+  it("keeps a disabled service available for retry if enabling fails", async () => {
+    listing[0].services = [];
+    listing[0].inactive_services = [{ name: "mine", reason: "disabled" }];
+    mutation = () => json({ detail: "Rules conflict" }, 409);
+    await renderPage();
+    const enable = await screen.findByRole("button", {
+      name: "Enable service mine",
+    });
+    fireEvent.click(enable);
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Rules conflict",
+    );
+    expect(enable).toBeEnabled();
+  });
+
   it("deletes a user service after confirmation", async () => {
     await renderPage();
     fireEvent.click(await rowAction("Delete service for My API"));
@@ -893,7 +979,7 @@ describe("egress services on the personal page", () => {
     await renderPage();
     const row = await screen.findByLabelText("GitHub");
     expect(within(row).queryByText(/administrator/)).toBeNull();
-    await expectNoAction(/Edit|Delete/, row);
+    await expectNoAction(/Edit|Delete|Disable/, row);
     // The key can still be set on it, as before.
     expect(
       within(row).getByRole("button", { name: "Set key for GitHub" }),
@@ -1605,7 +1691,7 @@ describe("inactive services on the personal page", () => {
     ).toBeEnabled();
   });
 
-  it("lists the entries without Delete when the caller cannot manage the agent", async () => {
+  it("lists the entries without actions when the caller cannot manage the agent", async () => {
     listing = [
       {
         agent_name: "personal",
@@ -1616,7 +1702,7 @@ describe("inactive services on the personal page", () => {
         managers: [],
         can_manage: false,
         services: [{ ...configService, is_shared: true, can_manage: false }],
-        inactive_services: inactive,
+        inactive_services: [...inactive, { name: "mine", reason: "disabled" }],
       },
     ];
     await renderPage();
@@ -2063,42 +2149,18 @@ describe("recent requests on the personal page", () => {
   });
 });
 
-describe("the page's header and intro", () => {
-  it("says who is signed in and links Agents and Agent Keys", async () => {
-    await renderPage();
-    expect(
-      await screen.findByText("Signed in as Bob Builder"),
-    ).toBeInTheDocument();
-    const nav = screen.getByRole("navigation", { name: "Connections pages" });
-    expect(within(nav).getByRole("link", { name: "Agents" })).toHaveAttribute(
-      "href",
-      "/connections",
-    );
-    expect(
-      within(nav).getByRole("link", { name: "Agent Keys" }),
-    ).toHaveAttribute("aria-current", "page");
-    expect(within(nav).queryByRole("link", { name: "Dashboard" })).toBeNull();
+it("warns about keys in responses in the Agent Keys explanation", async () => {
+  await renderPage();
+  const toggle = screen.getByText("How Agent Keys works", {
+    selector: "summary",
   });
-
-  it("says in one line what the page does and holds the full explanation behind How this works", async () => {
-    await renderPage();
-    expect(
-      await screen.findByText(
-        "Connect accounts or add API keys; MindRoom adds them to your agents' requests and your agents never get the keys themselves.",
-      ),
-    ).toBeInTheDocument();
-    const full =
-      "Connect an account or paste an API key for the services below, or add a service of your own. MindRoom stores them and adds them to your agents' requests to the matching websites. Your agents never get the keys themselves, but a website can send a key back in its response (an echo service does), so only add keys for sites you trust. Saved keys cannot be read back.";
-    expect(screen.queryByText(full)).toBeNull();
-    const toggle = screen.getByRole("button", { name: "How this works" });
-    expect(toggle).toHaveAttribute("aria-expanded", "false");
-    fireEvent.click(toggle);
-    expect(toggle).toHaveAttribute("aria-expanded", "true");
-    expect(screen.getByText(full)).toBeVisible();
-    expect(screen.queryByText(/never see them/)).toBeNull();
-    fireEvent.click(toggle);
-    expect(screen.queryByText(full)).toBeNull();
-  });
+  const disclosure = toggle.closest("details")!;
+  expect(disclosure).not.toHaveAttribute("open");
+  fireEvent.click(toggle);
+  expect(disclosure).toHaveAttribute("open");
+  expect(
+    within(disclosure).getByText(/A website can return a key in its response/),
+  ).toBeVisible();
 });
 
 describe("rows grouped by who added them", () => {
@@ -2121,8 +2183,7 @@ describe("rows grouped by who added them", () => {
     ...changes,
   });
   const show = async (listing: EgressCredentialAgent[]) => {
-    vi.mocked(fetch).mockImplementation(async (input) => {
-      if (String(input) === "/api/connections/me") return json(identity);
+    vi.mocked(fetch).mockImplementation(async () => {
       return json({ agents: listing });
     });
     await renderPage();
@@ -2218,11 +2279,7 @@ describe("who can change a shared agent's keys", () => {
     ...changes,
   });
   const show = async (listing: EgressCredentialAgent[]) => {
-    vi.mocked(fetch).mockImplementation(async (input) =>
-      String(input) === "/api/connections/me"
-        ? json(identity)
-        : json({ agents: listing }),
-    );
+    vi.mocked(fetch).mockImplementation(async () => json({ agents: listing }));
     await renderPage();
   };
 
@@ -2381,7 +2438,6 @@ describe("limiting a GitHub service to repositories", () => {
         path,
         body: options?.body ? JSON.parse(String(options.body)) : undefined,
       });
-      if (path === "/api/connections/me") return json(identity);
       if (path === "/api/connections/egress") return json({ agents: listing });
       if (path === PRESETS) return json(egressPresets);
       if (path.startsWith(SERVICES)) {
@@ -2602,6 +2658,34 @@ describe("limiting a GitHub service to repositories", () => {
     });
   });
 
+  it("disables a limit without changing the administrator's service", async () => {
+    listing[0].services.push(limited("github-limited", "a/b"));
+    await renderPage();
+    fireEvent.click(await rowAction("Disable service for GitHub (a/b)"));
+    const dialog = await screen.findByRole("dialog");
+    expect(dialog).toHaveTextContent("path limits");
+    expect(dialog).toHaveTextContent("Personal Mind");
+    listing[0].services = [github()];
+    listing[0].inactive_services = [
+      { name: "github-limited", reason: "disabled" },
+    ];
+    await pressInDialog("Disable service");
+    await screen.findByRole("button", {
+      name: "Enable service github-limited",
+    });
+    fireEvent.click(await rowAction("Limit to repositories for GitHub"));
+    expect(await screen.findByLabelText("Name")).toHaveValue(
+      "github-limited-2",
+    );
+    expect(writes()).toEqual([
+      {
+        method: "PUT",
+        path: `${SERVICES}/github-limited/enabled`,
+        body: { enabled: false },
+      },
+    ]);
+  });
+
   it("removes the limit after asking, and nothing else", async () => {
     listing[0].services.push(limited("github-limited", "a/b"));
     await renderPage();
@@ -2639,7 +2723,6 @@ describe("limiting a GitHub service to repositories", () => {
     listing[0].services.push(limited("github-limited", "a/b"));
     vi.mocked(fetch).mockImplementation(async (input, options) => {
       const path = String(input);
-      if (path === "/api/connections/me") return json(identity);
       if (path === "/api/connections/egress") return json({ agents: listing });
       if (options?.method === "DELETE")
         return json({ detail: "Not allowed" }, 403);
@@ -2700,8 +2783,7 @@ describe("limiting a GitHub service to repositories", () => {
 
 describe("who uses a personal agent's keys", () => {
   const show = async (changes: Partial<EgressCredentialAgent>) => {
-    vi.mocked(fetch).mockImplementation(async (input) => {
-      if (String(input) === "/api/connections/me") return json(identity);
+    vi.mocked(fetch).mockImplementation(async () => {
       return json({ agents: [{ ...agents[0], ...changes }] });
     });
     await renderPage();
@@ -2789,7 +2871,11 @@ describe("adding another account", () => {
   const OWN_ACCOUNT = `${KEYS}/google_gmail-2`;
   let listing: EgressCredentialAgent[];
   let calls: { method: string; path: string; body: unknown }[];
-  let savePut: () => Response | Promise<Response>;
+  let savePut: (
+    path: string,
+    headers?: HeadersInit,
+    signal?: AbortSignal | null,
+  ) => Response | Promise<Response>;
 
   const writes = () => calls.filter((call) => call.method !== "GET");
   // The new service has no display name, so its row is Gmail too; only the administrator's has the link.
@@ -2829,10 +2915,10 @@ describe("adding another account", () => {
         path,
         body: options?.body ? JSON.parse(String(options.body)) : undefined,
       });
-      if (path === "/api/connections/me") return json(identity);
       if (path === "/api/connections/egress") return json({ agents: listing });
       if (path === PRESETS) return json(egressPresets);
-      if (method === "PUT" && path === OWN) return savePut();
+      if (method === "PUT" && path.startsWith(`${SERVICES}/`))
+        return savePut(path, options?.headers, options?.signal);
       if (method === "PUT" && path === `${OWN_ACCOUNT}/oauth-reuse`)
         return new Response(null, { status: 204 });
       if (method === "POST" && path === `${OWN_ACCOUNT}/connect`)
@@ -2879,6 +2965,40 @@ describe("adding another account", () => {
       body: { preset: "google_gmail", oauth_separate_account: true },
     });
     expect(screen.queryByRole("form", { name: "Add service" })).toBeNull();
+  });
+
+  it("reports a stale name collision and uses a fresh name on retry", async () => {
+    const replace = savePut;
+    savePut = (path, headers) => {
+      if (new Headers(headers).get("If-None-Match") !== "*")
+        return replace(path, headers);
+      if (path === OWN)
+        return json(
+          { detail: "You already have a service with this name" },
+          412,
+        );
+      listing[0].services.push({ ...ownGmail, name: "google_gmail-3" });
+      return new Response(null, { status: 204 });
+    };
+    await renderPage();
+    const addAccount = await link();
+    listing[0].services.push({ ...userService, name: ownGmail.name });
+    await act(async () => fireEvent.click(addAccount));
+
+    expect(screen.queryByRole("alert")).toHaveTextContent(
+      "You already have a service with this name",
+    );
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(writes().map(({ path }) => path)).toEqual([OWN]);
+
+    await act(async () => fireEvent.click(await link()));
+    expect(writes().map(({ path }) => path)).toEqual([
+      OWN,
+      `${SERVICES}/google_gmail-3`,
+    ]);
+    expect(await screen.findByRole("dialog")).toHaveAccessibleName(
+      "Sign in to another Gmail account?",
+    );
   });
 
   it("Save and sign in opens the new row's allow dialog", async () => {
@@ -3061,7 +3181,6 @@ describe("adding another account", () => {
         path,
         body: options?.body ? JSON.parse(String(options.body)) : undefined,
       });
-      if (path === "/api/connections/me") return json(identity);
       if (path === PRESETS) return json(egressPresets);
       if (path === "/api/connections/egress") {
         // The reload after the save comes late, so the old row shows meanwhile.
@@ -3147,6 +3266,27 @@ describe("adding another account", () => {
     await waitFor(() => expect(button).toBeEnabled());
   });
 
+  it("does not reload Agent Keys after leaving during an account add", async () => {
+    let writeSignal: AbortSignal | null | undefined;
+    savePut = (_path, _headers, signal) => {
+      writeSignal = signal;
+      return new Promise<Response>((_, reject) => {
+        signal?.addEventListener("abort", () => reject(signal.reason), {
+          once: true,
+        });
+      });
+    };
+    await renderPage();
+    fireEvent.click(await link());
+    expect(writes()).toHaveLength(1);
+
+    await act(async () => cleanup());
+    expect(writeSignal?.aborted).toBe(true);
+    expect(
+      calls.filter(({ path }) => path === "/api/connections/egress"),
+    ).toHaveLength(1);
+  });
+
   it("a failed save shows the error and opens nothing", async () => {
     savePut = () => json({ detail: "Too many services for this agent." }, 422);
     await renderPage();
@@ -3171,7 +3311,6 @@ describe("adding another account", () => {
       const path = String(input);
       const method = options?.method ?? "GET";
       calls.push({ method, path, body: undefined });
-      if (path === "/api/connections/me") return json(identity);
       if (path === "/api/connections/egress") return json({ agents: listing });
       if (path === PRESETS) return json(egressPresets);
       return new Response(null, { status: 204 });
@@ -3309,7 +3448,6 @@ describe("using the connected account", () => {
         path,
         body: options?.body ? JSON.parse(String(options.body)) : undefined,
       });
-      if (path === "/api/connections/me") return json(identity);
       if (path === "/api/connections/egress") return json({ agents: listing });
       if (path === PRESETS) return json(egressPresets);
       const answer = answers[`${method} ${path}`];

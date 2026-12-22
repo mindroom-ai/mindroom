@@ -99,8 +99,8 @@ async def request_child_approvals(
     return tuple(
         replace(
             call,
-            decision=ApprovalDecision.APPROVED if approved else ApprovalDecision.DENIED,
-            reason=None if approved else reason,
+            decision=ApprovalDecision.APPROVED if decision.status == "approved" else ApprovalDecision.DENIED,
+            reason=None if decision.status == "approved" else decision.reason,
         )
-        for call, (approved, reason) in zip(plan.calls, decided, strict=True)
+        for call, decision in zip(plan.calls, decided, strict=True)
     )

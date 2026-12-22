@@ -444,10 +444,10 @@ models:
     id: claude-fable-5-2
     provider: anthropic
   opus:
-    id: claude-opus-5-5
+    id: claude-opus-5-6
     provider: anthropic
   sonnet:
-    id: claude-sonnet-5-5
+    id: claude-sonnet-5-6
     provider: anthropic
   # --- OpenAI ---
   astra:

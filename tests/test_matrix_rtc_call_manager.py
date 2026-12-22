@@ -5,19 +5,23 @@ from __future__ import annotations
 import asyncio
 import base64
 import gc
+import importlib.metadata
 import importlib.util
 import json
 import os
 import sys
 import threading
 import time
-from contextlib import nullcontext, suppress
+from contextlib import asynccontextmanager, nullcontext, suppress
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from functools import partial
+from pathlib import Path
 from types import MethodType, ModuleType, SimpleNamespace
 from typing import TYPE_CHECKING, Any, Literal, cast
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
+from urllib.parse import parse_qs, urlparse
+from uuid import uuid4
 
 import aiohttp
 import httpx
@@ -26,6 +30,7 @@ import pytest
 from fastapi import FastAPI
 from nio import AuthenticatedDevice, AuthenticatedToDeviceEvent
 from nio.crypto import DeviceStore, OlmDevice
+from nio.durable import DurableSyncConfig, SlidingSyncConfig
 from pydantic import ValidationError
 from starlette.websockets import WebSocket
 from structlog.testing import capture_logs
@@ -37,6 +42,7 @@ from mindroom.ai_policy import AIPolicyError
 from mindroom.api import client_sessions, config_lifecycle
 from mindroom.api.app_state import ensure_app_state
 from mindroom.authorization import is_sender_allowed_for_agent_reply_in_room
+from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.bot import AgentBot
 from mindroom.bot_runtime_view import BotRuntimeState
 from mindroom.config.access import ResponderAccessConfig
@@ -56,10 +62,13 @@ from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.config.voice import SpeechServiceConfig
 from mindroom.constants import resolve_runtime_paths
 from mindroom.contacts.store import ContactParty, ContactRecord, ContactSide, update_contacts
+from mindroom.desktop.client import screen_call
 from mindroom.event_journal.models import ConversationPage, IngestionRecordAdmission, IngestionRecordDisposition
 from mindroom.helper_usage import HelperUsageOwner, get_helper_usage_owner
 from mindroom.llm.usage import TokenCounts
+from mindroom.matrix._owned_session import MatrixCredentials, open_owned_matrix_session
 from mindroom.matrix.event_types import (
+    AGENT_CALL_STATE_EVENT_TYPE,
     CALL_ENCRYPTION_KEYS_EVENT_TYPE,
     CALL_MEMBER_EVENT_TYPE,
     RTC_NOTIFICATION_EVENT_TYPE,
@@ -90,12 +99,12 @@ from mindroom.matrix_rtc.call_manager import (
     _PendingFrameKey,
     _queue_pending_key,
     _RoomCall,
+    _StartingCall,
     _stop_session,
     maybe_build_call_manager,
     preload_matrix_call_dependencies,
 )
 from mindroom.matrix_rtc.call_origin import (
-    AGENT_CALL_STATE_EVENT_TYPE,
     CallOrigin,
     CallOriginContext,
     _CallBriefMessage,
@@ -114,6 +123,8 @@ from mindroom.matrix_rtc.events import (
 )
 from mindroom.matrix_rtc.focus import SfuGrant
 from mindroom.matrix_rtc.frame_keys import _SharedWith
+from mindroom.matrix_rtc.screen_share import NATIVE_SCREEN_SHARE_EVENT, SCREEN_SHARE_EVENT, ScreenShare
+from mindroom.matrix_rtc.screen_track import LatestScreenFrame
 from mindroom.matrix_rtc.transcript import CallTranscript
 from mindroom.matrix_rtc.voice_agent import (
     CallAgentResponse,
@@ -126,6 +137,7 @@ from mindroom.matrix_rtc.voice_agent import (
     RealtimeVoiceBridge,
     VoiceAgentOptions,
     _RealtimeResponseUsage,
+    matrix_calls_dependencies_available,
 )
 from mindroom.matrix_rtc.ws_bridge import WebSocketVoiceBridge
 from mindroom.model_defaults import LOCAL_OPENAI_API_KEY_DEFAULT
@@ -143,6 +155,7 @@ from mindroom.tool_system.worker_routing import ToolExecutionIdentity, build_too
 from mindroom.turn_restrictions import TurnRestrictions
 from mindroom.usage.stats import collect_admin_usage
 from tests.access_schema_support import joined_members_response, refresh_memberships
+from tests.durable_sync_helpers import skip_crypto_maintenance
 from tests.fakes.token_counter import fake_token_counter
 from tests.identity_helpers import entity_ids
 from tests.matrix_state_helpers import save_matrix_state
@@ -151,14 +164,16 @@ from tests.providers.bare_adapter import bare_adapter
 from tests.runtime_fixture_helpers import test_runtime_paths
 from tests.support.common import TEST_PASSWORD
 from tests.support.delivery import delivered_matrix_event
+from tests.test_matrix_rtc_audio_process import FakeLiveBridge, _until, proxy_bridge
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Coroutine
-    from pathlib import Path
+    from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
+    from collections.abc import Set as AbstractSet
 
     from starlette.types import Message
 
     from mindroom.constants import RuntimePaths
+    from mindroom.matrix_rtc.call_tools import _CallAuthorizationGuard
 
 BOT_USER = "@helper:example.org"
 BOT_DEVICE = "BOTDEV"
@@ -184,6 +199,7 @@ class FakeBridge:
         self.agent_options: CallVoiceAgentOptions | None = None
         self.speaking_rates: list[float] = []
         self.closed = False
+        self.close_count = 0
         self.roster_vacated = False
 
     def set_participant_identities(self, participant_identities: frozenset[str]) -> None:
@@ -214,6 +230,7 @@ class FakeBridge:
     async def aclose(self) -> None:
         """Record the close."""
         self.closed = True
+        self.close_count += 1
 
 
 class FakeKeyTransport:
@@ -577,7 +594,7 @@ def _manager(
     )
 
 
-def _live_config(*, agent_model: str | None = None) -> Config:
+def _live_config(*, agent_model: str | None = None, native_video: bool = False) -> Config:
     """Configure Live credentials independently from the normal agent model."""
     config = _config()
     if agent_model is not None:
@@ -588,7 +605,8 @@ def _live_config(*, agent_model: str | None = None) -> Config:
             "profiles": {
                 "live": {
                     "backend": "live",
-                    "model": "gpt-live-1",
+                    "model": "gpt-live-1.2" if native_video else "gpt-live-1",
+                    "native_video": native_video,
                     "credentials_service": "openai_live",
                     "voice": "marin",
                     "agent_model": agent_model,
@@ -623,7 +641,10 @@ async def _deliver(manager: CallManager, delivery: Awaitable[None]) -> None:
 
 async def _reconcile_roster(manager: CallManager, client: AsyncMock, room: nio.MatrixRoom, *call_events: dict) -> None:
     """Serve one call roster as the room's state and reconcile it."""
-    client.room_get_state.return_value = _state_response(*call_events)
+    events = [{"type": "m.room.create", "state_key": "", "content": {}}, *call_events]
+    if room.encrypted:
+        events.append({"type": "m.room.encryption", "state_key": "", "content": {"algorithm": "m.megolm.v1.aes-sha2"}})
+    client.room_get_state.return_value = _state_response(*events)
     await _deliver(manager, manager.on_room_event(room, _member_unknown_event()))
 
 
@@ -775,6 +796,36 @@ async def test_manager_joins_call_when_remote_member_appears(tmp_path: Path) -> 
     assert args[1] == CALL_MEMBER_EVENT_TYPE
     assert args[2]["device_id"] == BOT_DEVICE
     assert kwargs["state_key"] == membership_state_key(BOT_USER, BOT_DEVICE)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("profile", ["live-video", "live-audio", "realtime"])
+async def test_matrixrtc_membership_advertises_native_video_from_join_profile(tmp_path: Path, profile: str) -> None:
+    """Only the opted-in profile at join time advertises native video, even after a config reload."""
+    client = _client()
+    config = _config() if profile == "realtime" else _live_config(native_video=True)
+    if profile == "live-audio":
+        live = config.calls.profiles["live"]
+        assert live.backend == "live"
+        live.native_video = False
+    manager = _manager(client, FakeBridge(), tmp_path, config)
+
+    try:
+        await _reconcile_roster(manager, client, _room(), _remote_member_event())
+        session = _call_state(manager).session
+        assert session is not None
+        manager.update_config(_live_config(native_video=profile != "live-video"))
+        assert await session._publish_membership(initial=False, expires_iteration=2)
+
+        writes = client.room_put_state.await_args_list
+        assert [write.args[1] for write in writes] == [CALL_MEMBER_EVENT_TYPE, CALL_MEMBER_EVENT_TYPE]
+        for hint in ("io.mindroom.native_video", "io.mindroom.native_camera", "io.mindroom.native_ios_screen"):
+            if profile == "live-video":
+                assert all(write.args[2][hint] is True for write in writes)
+            else:
+                assert all(hint not in write.args[2] for write in writes)
+    finally:
+        await manager.shutdown()
 
 
 @pytest.mark.asyncio
@@ -1114,6 +1165,64 @@ async def test_leaving_a_call_room_ends_its_call_and_forgets_its_state(tmp_path:
 
 
 @pytest.mark.asyncio
+async def test_admitted_leaves_fence_active_and_starting_calls_before_room_locks(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A batch of own departures stops media in every affected room before joining any reconcile."""
+    active_room, starting_room = _room(), _room(room_id="!other:example.org")
+    rooms = {room.room_id: room for room in (active_room, starting_room)}
+    client, active_bridge, starting_bridge = _client(), FakeBridge(), FakeBridge()
+    client.rooms = rooms
+    config = _config()
+    config.agents["helper"].rooms = list(rooms)
+    bridges = iter((active_bridge, starting_bridge))
+    manager = _manager(client, active_bridge, tmp_path, config, bridge_factory=lambda *_args: next(bridges))
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def hold_start(options: CallVoiceAgentOptions) -> None:
+        starting_bridge.agent_options = options
+        entered.set()
+        await release.wait()
+
+    monkeypatch.setattr(starting_bridge, "start_agent", hold_start)
+    await _reconcile_roster(manager, client, active_room, _remote_member_event())
+    joining = asyncio.create_task(_reconcile_roster(manager, client, starting_room, _remote_member_event()))
+    leaving: asyncio.Task[None] | None = None
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        active, starting = (_call_state(manager, room_id) for room_id in rooms)
+        assert active.session is not None
+        assert starting.starting_call is not None
+        active_fence, starting_fence = MagicMock(), MagicMock()
+        active.session.deps.begin_bridge_close = active_fence
+        starting.starting_call.session.deps.begin_bridge_close = starting_fence
+        revisions = active.screen_revision, starting.screen_revision
+        async with manager._locks.setdefault(active_room.room_id, asyncio.Lock()):
+            leaving = asyncio.create_task(
+                manager.on_sync_room_membership(joined_room_ids=set(), left_room_ids=rooms.keys()),
+            )
+            await _wait_until(lambda: (active.screen_revision, starting.screen_revision) != revisions)
+            active_fence.assert_called_once_with()
+            starting_fence.assert_called_once_with()
+            assert manager._departed_rooms == set(rooms)
+            assert not leaving.done()
+            assert not active_bridge.closed
+            assert not starting_bridge.closed
+    finally:
+        release.set()
+        async with asyncio.timeout(5):
+            await joining
+            if leaving is not None:
+                await leaving
+
+    assert active_bridge.closed
+    assert starting_bridge.closed
+    assert manager._rooms == {}
+    await manager.shutdown()
+
+
+@pytest.mark.asyncio
 @pytest.mark.usefixtures("deliver_frame_keys")
 async def test_call_room_joins_a_new_call_after_the_bot_rejoins(tmp_path: Path) -> None:
     """After a leave and rejoin, the next call gets a fresh session without the keys queued before the leave."""
@@ -1185,6 +1294,81 @@ async def test_shutdown_awaits_a_pending_reconcile_retry(tmp_path: Path) -> None
     await manager.shutdown()
 
     assert retry_task.cancelled()
+
+
+@pytest.mark.asyncio
+async def test_shutdown_signals_active_and_starting_process_bridges_before_waiting(tmp_path: Path) -> None:
+    """The process bridge fence must not wait behind direct-call or pending startup cleanup."""
+    client = _client()
+    manager = _manager(client, FakeBridge(), tmp_path)
+    active, starting = (_plain_session(client, FakeBridge()) for _ in range(2))
+    first, second = MagicMock(), MagicMock()
+    active.deps.begin_bridge_close = first
+    starting.deps.begin_bridge_close = second
+    task = asyncio.create_task(asyncio.Event().wait())
+    manager._rooms[ROOM_ID] = _RoomCall(_room(), session=active)
+    other = "!other:example.org"
+    manager._rooms[other] = _RoomCall(_room(room_id=other), starting_call=_StartingCall(starting, task))
+    waiting, release = asyncio.Event(), asyncio.Event()
+
+    async def close_direct(*_args: object, **_kwargs: object) -> None:
+        waiting.set()
+        await release.wait()
+
+    manager._ws_calls[ROOM_ID] = MagicMock()
+    with patch.object(manager, "_close_ws_call", close_direct):
+        stopping = asyncio.create_task(manager.shutdown())
+        try:
+            await asyncio.wait_for(waiting.wait(), 5)
+            first.assert_called_once_with()
+            second.assert_called_once_with()
+        finally:
+            release.set()
+            await asyncio.wait_for(stopping, 5)
+
+
+@pytest.mark.asyncio
+async def test_late_service_discovery_cannot_create_a_bridge_during_shutdown(tmp_path: Path) -> None:
+    """A join not yet tracked when shutdown signals rooms must not allocate a new bridge afterward."""
+    manager = _manager(_client(), FakeBridge(), tmp_path)
+    room = _room()
+    room_call = manager._rooms[ROOM_ID] = _RoomCall(room)
+    caller = _member("@alice:example.org", "ALICE")
+    logical_call = room_call.start_logical_call(caller.user_id)
+    discovering, shutdown_waiting = asyncio.Event(), asyncio.Event()
+    discovered, release_shutdown = asyncio.Event(), asyncio.Event()
+    factory = MagicMock(return_value=FakeBridge())
+
+    async def discover(*_args: object, **_kwargs: object) -> str:
+        discovering.set()
+        await discovered.wait()
+        return SERVICE_URL
+
+    async def close_direct(*_args: object, **_kwargs: object) -> None:
+        shutdown_waiting.set()
+        await release_shutdown.wait()
+
+    manager._ws_calls[ROOM_ID] = MagicMock()
+    async with asyncio.timeout(5):
+        with (
+            patch("mindroom.matrix_rtc.call_manager.resolve_livekit_service", discover),
+            patch.object(manager, "_bridge_factory", factory),
+            patch.object(manager, "_close_ws_call", close_direct),
+            patch.object(manager, "_resolve_voice_backend", return_value=MagicMock()),
+        ):
+            awaiting_join = asyncio.create_task(
+                manager._join(room, room_call, logical_call, [caller], agent_call_events=()),
+            )
+            await discovering.wait()
+            stopping = asyncio.create_task(manager.shutdown())
+            try:
+                await shutdown_waiting.wait()
+                discovered.set()
+                await awaiting_join
+                factory.assert_not_called()
+            finally:
+                release_shutdown.set()
+                await stopping
 
 
 @pytest.mark.asyncio
@@ -2289,6 +2473,73 @@ async def test_reply_revocation_stops_call_while_admission_is_closed(
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("enforce_turn_authorization")
+@pytest.mark.parametrize("replace_call", [False, True], ids=["same-call", "replacement"])
+async def test_reply_denial_fences_before_room_lock_without_revoking_a_replacement(
+    tmp_path: Path,
+    replace_call: bool,
+) -> None:
+    """Only a denied call is fenced, and its waiting cleanup cannot touch the next authorized call."""
+    client, room, bridge, successor = _client(), _room(), FakeBridge(), FakeBridge()
+    config = _config()
+    memberships = await _grant_room_memberships(config, client, tmp_path)
+    bridges = iter((bridge, successor))
+    manager = _manager(
+        client,
+        bridge,
+        tmp_path,
+        config,
+        agent_reply_memberships=memberships,
+        bridge_factory=lambda *_args: next(bridges),
+    )
+    await _reconcile_roster(manager, client, room, _remote_member_event())
+    watched = _call_state(manager)
+    original, session = watched.logical_call, watched.session
+    assert original is not None
+    assert session is not None
+    fence = MagicMock()
+    session.deps.begin_bridge_close = fence
+    revoking: asyncio.Task[None] | None = None
+    try:
+        async with manager._locks.setdefault(ROOM_ID, asyncio.Lock()):
+            await asyncio.wait_for(manager.revoke_reply_authorization(), 3)
+            fence.assert_not_called()
+            _leave_grant_room(memberships, config)
+            assert not manager.is_authorized_call_member(original.requester_id, ROOM_ID)
+            revoking = asyncio.create_task(manager.revoke_reply_authorization())
+            await _wait_until(lambda: original.join_block == "terminal")
+            assert not bridge.closed
+            assert not revoking.done()
+            if replace_call:
+                requester = "@bob:example.org"
+                _set_helper_access(config, users=[requester])
+                await manager._apply_reconciled_members(
+                    room,
+                    watched,
+                    [_member(requester, "BOB")],
+                    agent_call_events=(),
+                    joined_user_ids={BOT_USER, requester},
+                )
+                assert watched.logical_call is not original
+                assert watched.session is not None
+                assert watched.session.deps.bridge is successor
+            else:
+                fence.assert_called_once_with()
+    finally:
+        if revoking is not None:
+            await asyncio.wait_for(revoking, 5)
+
+    assert bridge.closed
+    if replace_call:
+        assert watched.session is not None
+        assert watched.session.deps.bridge is successor
+        assert not successor.closed
+    else:
+        assert watched.session is None
+    await manager.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
 async def test_reply_revocation_cancels_an_inflight_call_start(tmp_path: Path) -> None:
     """A grant-room departure must not wait for voice-agent startup to finish."""
 
@@ -3338,6 +3589,209 @@ async def test_generation_shutdown_refuses_new_call_joins_but_allows_teardown(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("backend", ["realtime", "cascaded"])
+async def test_bot_departure_ends_active_rtc_call_during_early_shutdown(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    backend: str,
+) -> None:
+    """A durable bot departure drains the legacy bridge before the owner's final shutdown."""
+    post, _ = _patch_call_writeback(monkeypatch)
+    client, room, bridge = _client(), _room(), FakeBridge()
+    client.rooms[ROOM_ID] = room
+    config = _config() if backend == "realtime" else _cascaded_config()
+    manager = _manager(client, bridge, tmp_path, config, tool_support=_origin_tool_support())
+    await _reconcile_roster(manager, client, room, _remote_member_event(), _agent_call_state_event())
+    _record_two_minute_exchange(bridge)
+    assert manager.live_call(ROOM_ID) is not None
+    client.room_put_state.reset_mock()
+    client.room_get_state.reset_mock()
+
+    try:
+        manager.begin_shutdown()
+        assert not bridge.closed
+        await manager.on_sync_room_membership(joined_room_ids=set(), left_room_ids={ROOM_ID})
+        assert bridge.closed
+        assert manager.live_call(ROOM_ID) is None
+        assert not manager.watches(ROOM_ID)
+
+        await manager.on_sync_room_membership(joined_room_ids={ROOM_ID}, left_room_ids=set())
+        await _deliver(manager, manager.on_room_event(room, _member_unknown_event()))
+        client.room_get_state.assert_not_awaited()
+        assert not manager.watches(ROOM_ID)
+        await _drain_background_tasks(manager)
+        post.assert_not_awaited()
+    finally:
+        await manager.shutdown()
+
+    assert bridge.close_count == 1
+    assert [write.args[2] for write in client.room_put_state.await_args_list] == [{}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("terminal", [True, False], ids=["shutdown", "same-room-rejoin"])
+async def test_cancelled_departure_keeps_call_stop_owned(  # noqa: PLR0915 - one detach, shutdown and rejoin lifecycle
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    *,
+    terminal: bool,
+) -> None:
+    """A cancelled departure cannot strand cleanup or let an old clear clobber a new session."""
+    client, room = _client(), _room()
+    client.rooms[ROOM_ID] = room
+    old_bridge, replacement = FakeBridge(), FakeBridge()
+    bridges = iter((old_bridge, replacement))
+    manager = _manager(client, old_bridge, tmp_path, bridge_factory=lambda *_: next(bridges))
+    await _reconcile_roster(manager, client, room, _remote_member_event(), _agent_call_state_event())
+    old = _call_state(manager).session
+    assert old is not None
+    finalizing, release_finalize = asyncio.Event(), asyncio.Event()
+    on_stopped = old.deps.on_stopped
+    assert on_stopped is not None
+
+    async def finish() -> None:
+        finalizing.set()
+        await release_finalize.wait()
+        await on_stopped()
+
+    finalize = AsyncMock(side_effect=finish)
+    monkeypatch.setattr(old.deps, "on_stopped", finalize)
+    entered, release = asyncio.Event(), asyncio.Event()
+    writes: list[dict] = []
+
+    async def room_put_state(_room: str, _kind: str, content: dict, **_kwargs: object) -> nio.RoomPutStateResponse:
+        if not content:
+            entered.set()
+            await release.wait()
+        writes.append(content)
+        return nio.RoomPutStateResponse("$put", ROOM_ID)
+
+    client.room_put_state.side_effect = room_put_state
+    if terminal:
+        manager.begin_shutdown()
+    departure = asyncio.create_task(manager.on_sync_room_membership(joined_room_ids=set(), left_room_ids={ROOM_ID}))
+    shutdown: asyncio.Task[None] | None = None
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=2)
+        await _until(lambda: not manager.watches(ROOM_ID))
+        departure.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await departure
+        assert old_bridge.closed
+        finalize.assert_not_awaited()
+        if terminal:
+            shutdown = asyncio.create_task(manager.shutdown())
+            done, _ = await asyncio.wait({shutdown}, timeout=0.05)
+            assert not done, "shutdown returned while detached cleanup still owned the client"
+        else:
+            await manager.on_sync_room_membership(joined_room_ids={ROOM_ID}, left_room_ids=set())
+            await _reconcile_roster(manager, client, room, _remote_member_event(), _agent_call_state_event())
+            assert replacement.connected_grant is None
+            assert writes == []
+        release.set()
+        await asyncio.wait_for(finalizing.wait(), timeout=2)
+        if shutdown is not None:
+            assert not shutdown.done()
+        release_finalize.set()
+        if shutdown is not None:
+            await asyncio.wait_for(shutdown, timeout=2)
+        else:
+            await _until(lambda: replacement.connected_grant is GRANT and len(writes) >= 2)
+            assert not writes[0]
+            assert writes[1]
+        finalize.assert_awaited_once()
+        assert old_bridge.close_count == 1
+    finally:
+        release.set()
+        release_finalize.set()
+        await asyncio.gather(departure, return_exceptions=True)
+        await old.stop()
+        if shutdown is not None:
+            await shutdown
+        await manager.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_caller_ban_during_api_drain_cannot_leave_legacy_rtc_media_running(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Terminal RTC closes before final owner shutdown even if Matrix cannot clear our membership yet."""
+    post, _ = _patch_call_writeback(monkeypatch)
+    client, room, bridge = _client(), _room(), FakeBridge()
+    client.rooms[ROOM_ID] = room
+    caller = "@alice:example.org"
+    room.add_member(caller, "Alice", None)
+    manager = _manager(client, bridge, tmp_path, tool_support=_origin_tool_support())
+    await _reconcile_roster(manager, client, room, _remote_member_event(), _agent_call_state_event())
+    transcript = _record_two_minute_exchange(bridge)
+    finalize = AsyncMock(wraps=transcript.finalize)
+    monkeypatch.setattr(transcript, "finalize", finalize)
+    client.room_get_state.reset_mock()
+    client.room_put_state.reset_mock()
+    release_clear = asyncio.Event()
+
+    async def stalled_clear(*_args: object, **_kwargs: object) -> None:
+        await release_clear.wait()
+
+    client.room_put_state.side_effect = stalled_clear
+    ban = nio.RoomMemberEvent.from_dict(
+        {
+            **_room_member_event(caller, "ban"),
+            "event_id": "$ban",
+            "sender": BOT_USER,
+            "unsigned": {"prev_content": {"membership": "join"}},
+        },
+    )
+    assert isinstance(ban, nio.RoomMemberEvent)
+    shutdown = None
+    try:
+        manager.begin_shutdown()  # The owner has fenced calls, but the API is still draining.
+        room.remove_member(caller)
+        await manager.on_room_membership_event(room, ban)
+        await manager.on_room_event(room, _member_unknown_event())
+        await _wait_until(lambda: bridge.closed and client.room_put_state.await_count == 1)
+        assert manager.watches(ROOM_ID)
+        finalize.assert_not_awaited()
+
+        shutdown = asyncio.create_task(manager.shutdown())
+        await _wait_until(lambda: not manager.watches(ROOM_ID))
+        assert not shutdown.done()
+    finally:
+        release_clear.set()
+        await asyncio.wait_for(shutdown if shutdown is not None else manager.shutdown(), 2)
+
+    finalize.assert_awaited_once()
+    assert bridge.close_count == 1
+    assert [write.args[2] for write in client.room_put_state.await_args_list] == [{}]
+    client.room_get_state.assert_not_awaited()
+    post.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_terminal_fence_closes_a_bridge_whose_start_never_entered(tmp_path: Path) -> None:
+    """A tracked start cancelled before its first step still owns an allocated bridge."""
+    client, room, bridge = _client(), _room(), FakeBridge()
+
+    def allocate_bridge(_identity: str, _e2ee: bool) -> FakeBridge:
+        asyncio.get_running_loop().call_soon(manager.begin_shutdown)
+        return bridge
+
+    manager = _manager(client, bridge, tmp_path, bridge_factory=allocate_bridge)
+    try:
+        await _reconcile_roster(manager, client, room, _remote_member_event())
+        assert bridge.closed
+        assert bridge.participant_rosters == []  # The start coroutine never entered.
+        assert bridge.agent_options is None
+        assert _call_state(manager).current_session is None
+    finally:
+        await manager.shutdown()
+
+    assert bridge.close_count == 1
+    assert [write.args[2] for write in client.room_put_state.await_args_list] == [{}]
+
+
+@pytest.mark.asyncio
 async def test_manager_shutdown_continues_after_a_session_stop_failure(tmp_path: Path) -> None:
     """One broken call teardown cannot leak another active call."""
     client = _client()
@@ -3412,26 +3866,80 @@ async def test_maybe_build_call_manager_respects_configuration(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("outcome", ["installed", "auto_install_disabled", "install_failed"])
-async def test_maybe_build_call_manager_auto_installs_missing_livekit_package(
+@pytest.mark.parametrize("backend", ["realtime", "cascaded", "live", "native"])
+@pytest.mark.parametrize("aiortc_version", [None, "1.16.0"], ids=["absent", "incompatible"])
+async def test_older_matrix_calls_extra_only_needs_compatible_aiortc_for_native(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    backend: str,
+    aiortc_version: str | None,
+) -> None:
+    """Manual legacy call installs work even when an unrelated incompatible aiortc is present."""
+    real_find_spec = importlib.util.find_spec
+    real_version = importlib.metadata.version
+
+    def find_spec(name: str) -> object:
+        if name == "aiortc":
+            return object() if aiortc_version else None
+        return real_find_spec(name)
+
+    def version(name: str) -> str:
+        if name == "aiortc":
+            if aiortc_version is None:
+                raise importlib.metadata.PackageNotFoundError(name)
+            return aiortc_version
+        return real_version(name)
+
+    monkeypatch.setattr(importlib.util, "find_spec", find_spec)
+    monkeypatch.setattr(importlib.metadata, "version", version)
+    paths = replace(test_runtime_paths(tmp_path), process_env={"MINDROOM_NO_AUTO_INSTALL_TOOLS": "1"})
+    config = {"realtime": _config, "cascaded": _cascaded_config, "live": _live_config}.get(backend)
+    manager = await maybe_build_call_manager(
+        agent_name="helper",
+        config=config() if config else _live_config(native_video=True),
+        client=_client(),
+        runtime_paths=paths,
+        ssl_verify=True,
+        tool_support=object(),
+        get_invited_rooms_by_agent=dict,
+        agent_reply_memberships=AgentReplyMembershipIndex(),
+        **_admission(ResponseAdmissionGate(), _admission_available),
+    )
+
+    assert isinstance(manager, CallManager) is (backend != "native")
+    assert matrix_calls_dependencies_available()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("package", "outcome"),
+    [
+        ("livekit", "installed"),
+        ("livekit", "auto_install_disabled"),
+        ("livekit", "install_failed"),
+        ("aiortc", "installed"),
+    ],
+)
+async def test_maybe_build_call_manager_auto_installs_missing_extra(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    package: str,
     outcome: str,
 ) -> None:
-    """A missing matrix_calls extra is installed before building; when it cannot be, calls stay off without crashing."""
-    livekit_installed = False
+    """Install the profile's missing extra before building; unavailable dependencies keep calls off."""
+    installed = False
     real_find_spec = importlib.util.find_spec
 
     def find_spec(name: str, *args: object) -> object:
-        if name.startswith("livekit") and not livekit_installed:
-            msg = "No module named 'livekit'"
+        if name.split(".", 1)[0] == package and not installed:
+            msg = f"No module named {package!r}"
             raise ModuleNotFoundError(msg)
         return real_find_spec(name, *args)
 
     def install(_extras: list[str]) -> bool:
-        nonlocal livekit_installed
-        livekit_installed = outcome == "installed"
-        return livekit_installed
+        nonlocal installed
+        installed = outcome == "installed"
+        return installed
 
     install_extras = MagicMock(side_effect=install)
     monkeypatch.setattr("importlib.util.find_spec", find_spec)
@@ -3443,7 +3951,7 @@ async def test_maybe_build_call_manager_auto_installs_missing_livekit_package(
     with capture_logs() as logs:
         manager = await maybe_build_call_manager(
             agent_name="helper",
-            config=_config(),
+            config=_live_config(native_video=True) if package == "aiortc" else _config(),
             client=_client(),
             runtime_paths=resolve_runtime_paths(
                 config_path=config_path,
@@ -3461,7 +3969,7 @@ async def test_maybe_build_call_manager_auto_installs_missing_livekit_package(
     if outcome == "auto_install_disabled":
         install_extras.assert_not_called()
     else:
-        install_extras.assert_called_once_with(["matrix_calls"])
+        install_extras.assert_called_once_with(["matrix_live_video" if package == "aiortc" else "matrix_calls"])
     if outcome == "installed":
         assert isinstance(manager, CallManager)
         assert "calls_optional_dependencies_auto_installed" in events
@@ -3927,9 +4435,11 @@ async def test_cascaded_delegate_receives_origin_brief(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("native_video", [False, True])
 async def test_live_call_instructions_and_delegate_include_origin_brief(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    native_video: bool,
 ) -> None:
     """Live calls brief both the speaking model and its delegate agent."""
     tooling_kwargs: dict[str, object] = {}
@@ -3952,7 +4462,13 @@ async def test_live_call_instructions_and_delegate_include_origin_brief(
     client = _client()
     client.room_get_state.return_value = _state_response(_remote_member_event(), _agent_call_state_event())
     bridge = FakeBridge()
-    manager = _manager(client, bridge, tmp_path, _live_config(), tool_support=_origin_tool_support())
+    manager = _manager(
+        client,
+        bridge,
+        tmp_path,
+        _live_config(native_video=native_video),
+        tool_support=_origin_tool_support(),
+    )
 
     await _deliver(manager, manager.on_room_event(_room(), _member_unknown_event()))
 
@@ -3961,7 +4477,10 @@ async def test_live_call_instructions_and_delegate_include_origin_brief(
     live_instructions = await options.get_instructions()
     assert live_instructions.startswith("You are Helper.\n\n")
     assert "Book the 9am train" in live_instructions
-    assert live_instructions.endswith(_LIVE_VOICE_INSTRUCTIONS)
+    if native_video:
+        assert "For paired window control only" in live_instructions
+    else:
+        assert live_instructions.endswith(_LIVE_VOICE_INSTRUCTIONS)
     assert "Book the 9am train" in tooling_kwargs["origin_brief"](fake_token_counter())
     assert 'thread_id "$root"' in str(tooling_kwargs["handoff_note"])
     await manager.shutdown()
@@ -4309,16 +4828,18 @@ def _incoming_mem0_call_config(config: Config, reload: str) -> Config | None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("reload", ["deny-speech", "disable-calls", "unassign-agent"])
+@pytest.mark.parametrize("reload", ["deny-speech", "disable-calls", "unassign-agent", "native-video"])
 async def test_bot_reconciles_call_manager_before_registering_callbacks(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     reload: str,
 ) -> None:
-    """A manager built before a reload is exposed only if still configured, and only with live speech policy."""
-    config = _config()
+    """A pending build can publish only under the updated policy and without new dependency requirements."""
+    config = _live_config() if reload == "native-video" else _config()
     incoming = config.model_copy(deep=True)
-    if reload == "deny-speech":
+    if reload == "native-video":
+        incoming.calls = _live_config(native_video=True).calls
+    elif reload == "deny-speech":
         incoming.ai_policy = AIPolicyConfig(default="any", purposes={"speech": []})
     elif reload == "disable-calls":
         incoming.calls.enabled = False
@@ -5920,31 +6441,45 @@ async def test_staggered_call_member_expiries_share_the_reconcile_interval(
 
 @pytest.mark.asyncio
 async def test_shutdown_during_join_stops_the_new_session(tmp_path: Path) -> None:
-    """A join that completes while shutdown runs must not leak a live session."""
+    """The terminal fence cancels startup without clearing membership over an in-flight publish."""
     client = _client()
     bridge = FakeBridge()
     manager = _manager(client, bridge, tmp_path)
     client.room_get_state.return_value = _state_response(_remote_member_event())
 
+    publishing, cancelled = asyncio.Event(), asyncio.Event()
     release = asyncio.Event()
-    original_connect = bridge.connect
 
-    async def blocking_connect(grant: SfuGrant) -> None:
-        await release.wait()
-        await original_connect(grant)
+    async def publish(_room_id: str, _event_type: str, content: dict, **_kwargs: object) -> None:
+        if content:
+            publishing.set()
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                await release.wait()
+                raise
 
-    bridge.connect = blocking_connect  # type: ignore[method-assign]
+    client.room_put_state.side_effect = publish
+    join = asyncio.create_task(_deliver(manager, manager.on_room_event(_room(), _member_unknown_event())))
+    try:
+        await asyncio.wait_for(publishing.wait(), 2)
+        manager.begin_shutdown()
+        await _wait_until(cancelled.is_set)
+        assert not bridge.closed
+        assert client.room_put_state.await_count == 1
+    finally:
+        release.set()
+        try:
+            await asyncio.wait_for(join, 2)
+        finally:
+            await asyncio.wait_for(manager.shutdown(), 2)
 
-    join_task = asyncio.create_task(_deliver(manager, manager.on_room_event(_room(), _member_unknown_event())))
-    for _ in range(20):
-        await asyncio.sleep(0)
-    shutdown_task = asyncio.create_task(manager.shutdown())
-    for _ in range(5):
-        await asyncio.sleep(0)
-    release.set()
-    await join_task
-    await shutdown_task
-    assert bridge.closed
+    assert bridge.close_count == 1
+    assert bridge.agent_options is None
+    joined, cleared = client.room_put_state.await_args_list
+    assert joined.args[2]
+    assert cleared.args[2] == {}
 
 
 @pytest.mark.asyncio
@@ -6357,37 +6892,46 @@ async def test_nonretryable_terminal_close_stays_quarantined_until_next_call(tmp
 
 
 @pytest.mark.asyncio
-async def test_nonretryable_terminal_close_reopens_when_the_caller_rejoins(tmp_path: Path) -> None:
+@pytest.mark.usefixtures("deliver_frame_keys")
+@pytest.mark.parametrize("upgrade", [False, True])
+async def test_nonretryable_terminal_close_reopens_when_the_caller_rejoins(tmp_path: Path, upgrade: bool) -> None:
     """A rejoin replaces the membership a closed client left behind, so the agent joins without the call emptying first."""
     created_ts = int(time.time() * 1000)
     client = _client()
-    client.room_get_state.return_value = _state_response(_remote_member_event(created_ts=created_ts))
     bridge = FakeBridge()
     manager = _manager(client, bridge, tmp_path)
-    await _deliver(manager, manager.on_room_event(_room(), _member_unknown_event()))
+    await _reconcile_roster(manager, client, _room(), _remote_member_event(created_ts=created_ts))
     abandoned_call = _call_state(manager).logical_call
+    assert abandoned_call is not None
     assert bridge.agent_options is not None
     assert bridge.agent_options.on_session_terminated is not None
 
+    if upgrade:
+        abandoned_call.screen_device_id = "ALICEDEV"
     bridge.agent_options.on_session_terminated(False)
     await asyncio.gather(*list(manager._background_tasks))
+    room = _room(encrypted=upgrade)
+    if upgrade:
+        await _reconcile_roster(manager, client, room, _remote_member_event(device="ALICESECOND"))
+        assert _call_state(manager).logical_call is abandoned_call
+        assert _call_state(manager).session is None
+
     # The left-behind membership refreshed with a later expiry is the same membership.
-    client.room_get_state.return_value = _state_response(
-        _remote_member_event(created_ts=created_ts, expires_ms=20_000_000),
-    )
-    await _deliver(manager, manager.on_room_event(_room(), _member_unknown_event()))
+    refresh = _remote_member_event(created_ts=created_ts, expires_ms=20_000_000)
+    await _reconcile_roster(manager, client, room, refresh)
 
     assert _call_state(manager).session is None
     assert _call_state(manager).logical_call is abandoned_call
 
-    client.room_get_state.return_value = _state_response(_remote_member_event(created_ts=created_ts + 1_000))
-    await _deliver(manager, manager.on_room_event(_room(), _member_unknown_event()))
+    await _reconcile_roster(manager, client, room, _remote_member_event(created_ts=created_ts + 1_000))
 
     assert _call_state(manager).session is not None
     rejoined_call = _call_state(manager).logical_call
     assert rejoined_call is not None
     assert rejoined_call is not abandoned_call
     assert rejoined_call.join_block is None
+    assert rejoined_call.screen_device_id is None
+    assert rejoined_call.media_e2ee is upgrade
     await manager.shutdown()
 
 
@@ -6536,20 +7080,24 @@ async def test_stop_still_tears_down_on_unexpected_clear_error() -> None:
 async def test_stop_drains_cancelled_background_tasks() -> None:
     """Session shutdown waits until cancelled background work has unwound."""
     session = _plain_session(_client(), FakeBridge())
-    cancelled = asyncio.Event()
+    started = asyncio.Event()
+    order: list[str] = []
+    session.deps.begin_bridge_close = lambda: order.append("fence")
 
     async def background() -> None:
+        started.set()
         try:
             await asyncio.Event().wait()
         finally:
-            cancelled.set()
+            order.append("background_cancelled")
 
     session._spawn(background())
-    await asyncio.sleep(0)
+    await started.wait()
 
     await session.stop()
+    await session.stop()
 
-    assert cancelled.is_set()
+    assert order == ["fence", "background_cancelled"]
     assert session._tasks == set()
 
 
@@ -8381,6 +8929,9 @@ async def test_manager_reconnect_preserves_mid_call_speaking_rate(
     assert bridges[0].agent_options is not None
     assert bridges[0].agent_options.speed == expected_first_speed
     assert tool_calls[0]["initial_speaking_rate"] == expected_first_initial_rate
+    logical = _call_state(manager).logical_call
+    assert logical
+    logical.screen_call.set()
 
     # Mid-call change updates both the active bridge and the logical call state.
     callback = tool_calls[0]["set_speaking_rate"]
@@ -8394,6 +8945,14 @@ async def test_manager_reconnect_preserves_mid_call_speaking_rate(
     assert bridges[1].agent_options is not None
     assert bridges[1].agent_options.speed == 0.8
     assert tool_calls[1]["initial_speaking_rate"] == 0.8
+    # Both guards keep the original call's fence, even after a different call takes the room.
+    replacement = _call_state(manager).start_logical_call(logical.requester_id)
+    for kwargs in tool_calls:
+        guard = cast("_CallAuthorizationGuard", kwargs["authorize_operation"])
+        async with guard():
+            assert screen_call.get() is logical.screen_call
+        assert screen_call.get() is None
+    assert not replacement.screen_call.is_set()
     await manager.shutdown()
 
 
@@ -8479,6 +9038,61 @@ async def test_direct_call_reserves_slot_and_releases_it_on_revocation(
         assert manager.live_call(room.room_id) is None
         assert not manager.active_call_requesters
     bridge.aclose.assert_awaited_once()
+
+
+@pytest.mark.usefixtures("enforce_turn_authorization")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("departure", ["leave", "ban", "bot_leave"])
+async def test_departure_ends_direct_call_during_early_shutdown(
+    direct_call: tuple[CallManager, nio.MatrixRoom, AsyncMock],
+    departure: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A membership loss revokes a direct call even when the requester still passes the reply policy."""
+    manager, room, client = direct_call
+    caller = "@alice:example.org"
+    bridge, end = AsyncMock(spec=WebSocketVoiceBridge), WsCallEnd()
+    send = AsyncMock(return_value=delivered_matrix_event("$posted"))
+    monkeypatch.setattr("mindroom.matrix_rtc.call_writeback.send_message_result", send)
+    call = partial(manager.open_ws_call, room_id=room.room_id, requester_id=caller, thread_id="$root", bridge=bridge)
+
+    async with call(end=end) as active:
+        active.transcript._started_monotonic -= 11
+        active.transcript.record("user", "Book the train", active.transcript.started_at.timestamp())
+        manager.begin_shutdown()
+        bridge.aclose.assert_not_awaited()
+        if departure == "bot_leave":
+            await manager.on_sync_room_membership(joined_room_ids=set(), left_room_ids={room.room_id})
+        else:
+            event = nio.RoomMemberEvent.from_dict(
+                {
+                    "type": "m.room.member",
+                    "event_id": "$departure",
+                    "origin_server_ts": 1,
+                    "sender": caller,
+                    "state_key": caller,
+                    "content": {"membership": departure},
+                    "unsigned": {"prev_content": {"membership": "join"}},
+                },
+            )
+            assert isinstance(event, nio.RoomMemberEvent)
+            room.remove_member(caller)
+            assert manager.is_authorized_call_member(caller, room.room_id)
+            await manager.on_room_membership_event(room, event)
+        assert end.reason == "revoked"
+        bridge.aclose.assert_awaited_once()
+        assert not manager.active_call_requesters
+        assert not active.will_writeback
+
+    with pytest.raises(CallUnavailableError):
+        async with call(end=WsCallEnd()):
+            pytest.fail("A new direct call started after the shutdown fence")
+    await _drain_background_tasks(manager)
+    await manager.shutdown()
+    bridge.aclose.assert_awaited_once()
+    bridge.start_agent.assert_awaited_once()
+    client.room_get_state.assert_not_awaited()
+    send.assert_not_awaited()
 
 
 @pytest.mark.usefixtures("enforce_turn_authorization")
@@ -8852,3 +9466,1083 @@ async def test_direct_startup_is_cancelled_before_the_slot_is_released(
     assert manager.live_call(room.room_id) is None
     assert not manager.active_call_requesters
     bridge.aclose.assert_awaited_once()
+
+
+async def _admit_private_turn(child: FakeLiveBridge, share: str, stamp: int) -> None:
+    options = child.options
+    assert options is not None
+    assert options.on_conversation_turn is not None
+    assert options.speech_responder is not None
+    options.on_conversation_turn("user", "Public question", time.time())
+    child.latest = LatestScreenFrame(
+        b"\xff\xd8\xffsynthetic\xff\xd9",
+        32,
+        24,
+        stamp,
+        "@alice:example.org:ALICEDEV",
+        0,
+        share,
+        "TR_test",
+    )
+    respond = options.speech_responder()
+    assert respond is not None
+    await respond("What do you see?", None)
+    options.on_conversation_turn("assistant", "Private screen detail", time.time())
+
+
+def _join_rule_event(rule: str = "invite") -> dict:
+    return {
+        "type": "m.room.join_rules",
+        "state_key": "",
+        "sender": "@alice:example.org",
+        "event_id": "$joinrule",
+        "origin_server_ts": int(time.time() * 1000),
+        "content": {"join_rule": rule},
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "rules",
+    [
+        (),
+        (_join_rule_event("public"),),
+        (_join_rule_event("knock"),),
+        ({**_join_rule_event(), "state_key": "other"},),
+        ({**_join_rule_event(), "content": {}},),
+        ({**_join_rule_event(), "content": None},),
+        (_join_rule_event(), _join_rule_event("public")),
+    ],
+)
+async def test_screen_only_requires_positive_invite_rule(tmp_path: Path, rules: tuple[dict, ...]) -> None:
+    """A private-looking roster without an invite-only policy is still an ordinary voice roster."""
+    client = _client()
+    manager = _manager(client, FakeBridge(), tmp_path)
+    caller = _remote_member_event()
+    client.room_get_state.return_value = _state_response(
+        {"type": "m.room.create", "state_key": "", "content": {}},
+        caller,
+        _remote_member_event(BOT_USER, BOT_DEVICE),
+        _agent_call_state_event(),
+        *rules,
+    )
+    state = await manager._fetch_room_call_state(_room())
+    assert state is not None
+    assert [member.user_id for member in state.members] == [caller["sender"]]
+    assert state.screen_pair is None
+
+
+def _screen_event(
+    share: str,
+    *,
+    active: bool = True,
+    encrypted: bool = True,
+    device: str = "ALICEDEV",
+    authenticated: str = "ALICEDEV",
+    native: bool = False,
+) -> AuthenticatedToDeviceEvent:
+    user = "@alice:example.org"
+    kind = NATIVE_SCREEN_SHARE_EVENT if native else SCREEN_SHARE_EVENT
+    content = {
+        "v": 2 if native else 1,
+        **({"mode": "openai_live_video"} if native else {}),
+        "room_id": ROOM_ID,
+        "device_id": device,
+        "active": active,
+        "share_id": share,
+        "track_sid": "TR_test",
+        **({} if encrypted else {"media_e2ee": False}),
+    }
+    return AuthenticatedToDeviceEvent(
+        source={"type": kind, "sender": user, "content": content},
+        sender=user,
+        type=kind,
+        authenticated_sender=AuthenticatedDevice(user, authenticated, "curve", "signing"),
+    )
+
+
+async def _screen_tools(**kwargs: object) -> CallAgentTooling:
+    return CallAgentTooling(
+        tools=(),
+        instructions="",
+        get_system_prompt=AsyncMock(return_value="Hello"),
+        execution_identity=_call_execution_identity_from_tool_kwargs(kwargs),
+        responder=AsyncMock(return_value=CallAgentResponse("Private screen detail")),
+        screen_available=lambda: True,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("deliver_frame_keys")
+@pytest.mark.parametrize("encrypted", [True, False])
+async def test_screen_consent_requires_agreement_with_room_state_and_original_session(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    encrypted: bool,
+) -> None:
+    """A missing snapshot, stale sync or encryption change cannot authorize screen media."""
+    client, room = _client(), _room(encrypted=encrypted)
+    roster = (
+        _remote_member_event(),
+        _remote_member_event(BOT_USER, BOT_DEVICE),
+        _agent_call_state_event(),
+        _join_rule_event(),
+    )
+    monkeypatch.setattr("mindroom.matrix_rtc.call_manager.build_call_tools", _screen_tools)
+    monkeypatch.setattr("mindroom.matrix_rtc.call_manager.send_encrypted_to_device", AsyncMock())
+    async with proxy_bridge(encrypted=encrypted) as (bridge, media, _):
+        manager = _manager(client, bridge, tmp_path, _live_config())
+        try:
+            client.room_get_state.return_value = _state_response(*roster)
+            await _deliver(manager, manager.on_room_event(room, _member_unknown_event()))
+            call = _call_state(manager)
+            assert call.session
+            assert call.screen_pair is None
+            malformed = {"type": "m.room.encryption", "state_key": "", "content": {}}
+            await _reconcile_roster(manager, client, room, *roster, malformed)
+            assert call.screen_pair is None
+            await _reconcile_roster(manager, client, room, *roster)
+            assert _call_state(manager).screen_pair
+            room.encrypted = not encrypted
+            for mode in (True, False):
+                await manager.on_to_device_event(_screen_event(str(uuid4()), encrypted=mode))
+            await bridge.connect(GRANT)
+            assert not any(call[0] == "screen" for call in media[0].calls)
+            room.encrypted = encrypted
+            nonce = str(uuid4())
+            await manager.on_to_device_event(_screen_event(nonce, encrypted=encrypted))
+            await _until(lambda: media[0].matched is not None)
+            assert media[0].matched
+            media[0].matched(nonce, time.monotonic_ns() // 1_000_000)
+            await _until(lambda: bridge.current_screen_share() is not None)
+            room.encrypted = not encrypted
+            assert bridge.current_screen_share() is None
+        finally:
+            await manager.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("deliver_frame_keys")
+@pytest.mark.parametrize("encrypted", [True, False])
+@pytest.mark.parametrize("revocation", ["marker", "join_rule"])
+async def test_olm_consent_binds_the_full_call_roster_and_pinned_device(  # noqa: PLR0915 - one publication lifecycle
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    revocation: str,
+    encrypted: bool,
+) -> None:
+    """Run a real call manager and both sides of the socket, using only fake media and Matrix."""
+    client = _client()
+    room = _room(encrypted=encrypted)
+    own = _remote_member_event(BOT_USER, BOT_DEVICE)
+    remote = _remote_member_event()
+
+    nonce = str(uuid4())
+
+    event = partial(_screen_event, share=nonce, encrypted=encrypted)
+    send = AsyncMock()
+    monkeypatch.setattr("mindroom.matrix_rtc.call_manager.send_encrypted_to_device", send, raising=False)
+    monkeypatch.setattr("mindroom.matrix_rtc.call_manager.build_call_tools", _screen_tools)
+    monkeypatch.setattr("mindroom.credentials.sync.get_api_key_for_service", lambda *_: "synthetic")
+    async with proxy_bridge(encrypted=encrypted) as (bridge, media, _):
+        manager = _manager(client, bridge, tmp_path, _live_config())
+        try:
+            rule = _join_rule_event()
+            marker = _agent_call_state_event()
+            del marker["content"]["origin"]  # A private agent call need not have an originating thread.
+            # Start can precede the agent publishing its own membership. Only a later retry may bind.
+            await _reconcile_roster(manager, client, room, remote, marker, rule)
+            child = media[0]
+            await manager.on_to_device_event(event())
+            for extra in ((), (_agent_call_state_event(sender="@other:x"),), (marker, _room_member_event("@other:x"))):
+                await _reconcile_roster(manager, client, room, remote, own, rule, *extra)
+                await manager.on_to_device_event(event())
+                await bridge.connect(GRANT)
+                assert child.matched is None
+            await _reconcile_roster(
+                manager,
+                client,
+                room,
+                remote,
+                own,
+                marker,
+                rule,
+                _room_member_event("@invited:x", "invite"),
+            )
+            await manager.on_to_device_event(nio.UnknownToDeviceEvent.from_dict(event().source))
+            await manager.on_to_device_event(event(device="ALICESECOND"))
+            # A different real pinned device is not the caller. Its Stop cannot poison this share.
+            other = {"device": "ALICESECOND", "authenticated": "ALICESECOND"}
+            await manager.on_to_device_event(event(active=False, **other))
+            logical = _call_state(manager).logical_call
+            assert logical
+            await manager.on_to_device_event(event(encrypted=not encrypted))
+            assert not logical.screen_call.is_set()
+            await manager.on_to_device_event(event())
+            await _until(lambda: child.matched is not None)
+            assert len([c for c in child.calls if c[0] == "screen"]) == 1
+            assert child.matched is not None
+            assert not send.called
+            await manager.on_to_device_event(event(share=str(uuid4()), **other))
+            await manager.on_to_device_event(event())
+            stamp = time.monotonic_ns() // 1_000_000
+            child.matched(nonce, stamp)
+            await _until(lambda: bridge.current_screen_share() is not None)
+            await _until(lambda: send.await_count == 1)
+            target = send.await_args.args[1]
+            assert (target.user_id, target.device_id, target.ed25519) == (remote["sender"], "ALICEDEV", "signing")
+            ack = send.await_args.kwargs
+            assert ack["event_type"] == "io.mindroom.screen_share_ack.v1"
+            assert ack["content"] == {**_screen_event(nonce).source["content"], "device_id": BOT_DEVICE}
+            assert ack["authorize"]()
+            await manager.on_to_device_event(event(active=False, encrypted=not encrypted))
+            assert ack["authorize"]()
+            await _admit_private_turn(child, nonce, stamp)
+            await manager.on_to_device_event(event(active=False))
+            await manager.on_to_device_event(event())
+            assert bridge.current_screen_share() is None
+            assert not ack["authorize"]()
+            assert child.options is not None
+            assert child.options.on_conversation_turn is not None
+            child.options.on_conversation_turn("assistant", "Private detail after Stop", time.time())
+            await bridge.connect(GRANT)
+            transcript = manager.live_call(ROOM_ID)
+            assert transcript is not None
+            assert [text for _, text, _ in transcript.spoken] == ["Public question"]
+            await _until(lambda: send.await_count == 2)
+            assert send.await_args.kwargs["content"] == {**ack["content"], "active": False}
+            await manager.on_to_device_event(event(share=str(uuid4())))
+            await _until(lambda: len([c for c in child.calls if c[0] == "screen"]) == 2)
+            changed = nio.Event.parse_event(
+                _join_rule_event("public")
+                if revocation == "join_rule"
+                else {**marker, "event_id": "$marker", "content": {}},
+            )
+            assert isinstance(changed, nio.UnknownEvent | nio.RoomJoinRulesEvent)
+            await manager.on_room_event(room, changed)
+            assert manager._rooms[ROOM_ID].screen_pair is None
+            assert send.await_count == 2  # The negative acknowledgement runs off the sync callback.
+            await _until(lambda: send.await_count == 3)
+            assert send.await_args.kwargs["content"]["active"] is False
+            await _reconcile_roster(manager, client, room, own, _room_member_event(remote["sender"]))
+            assert bridge.current_screen_share() is None
+            assert not child.closed
+            await manager.on_to_device_event(event(share=str(uuid4())))
+            other_agent = _remote_member_event(BOT_USER, "OTHER")
+            await _reconcile_roster(manager, client, room, remote, own, marker, rule, other_agent)
+            await manager.on_to_device_event(event(share=str(uuid4())))
+            await bridge.connect(GRANT)  # flush prior IPC before checking admission
+            assert len([c for c in child.calls if c[0] == "screen"]) == 2
+        finally:
+            await manager.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("encrypted", [True, False])
+@pytest.mark.parametrize("delegate", [True, False], ids=["private", "pending"])
+async def test_screen_answers_never_widen_their_voice_or_key_audience(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    sent_frame_keys: list[tuple[str, bytes]],
+    delegate: bool,
+    encrypted: bool,
+) -> None:
+    """A second device can join ordinary voice, but not an admitted image's answer or history."""
+    monkeypatch.setattr("mindroom.matrix_rtc.call_manager.build_call_tools", _screen_tools)
+    monkeypatch.setattr("mindroom.matrix_rtc.call_manager.send_encrypted_to_device", AsyncMock())
+    client, room = _client(), _room(encrypted=encrypted)
+    remote, second = _remote_member_event(), _remote_member_event(device="ALICESECOND")
+    own = _remote_member_event(BOT_USER, BOT_DEVICE)
+    share = ScreenShare(ROOM_ID, remote["sender"], "ALICEDEV", str(uuid4()), "TR_test")
+    async with proxy_bridge(encrypted=encrypted) as (bridge, media, _):
+        manager = _manager(client, bridge, tmp_path, _live_config())
+        try:
+            await _reconcile_roster(manager, client, room, remote, own, _agent_call_state_event(), _join_rule_event())
+            child = media[0]
+            await manager.on_to_device_event(_screen_event(share.share_id, encrypted=encrypted))
+            await _until(lambda: child.matched is not None)
+            assert child.matched
+            stamp = time.monotonic_ns() // 1_000_000
+            child.matched(share.share_id, stamp)
+            await _until(lambda: bridge.current_screen_share() == share)
+            if delegate:
+                await _admit_private_turn(child, share.share_id, stamp)
+                await manager.on_to_device_event(_screen_event(share.share_id, active=False, encrypted=encrypted))
+            await _reconcile_roster(manager, client, room, second, remote, own)
+            await bridge.connect(GRANT)  # Flush the real IPC permission updates.
+            rosters = [call[1] for call in child.calls if call[0] == "roster"]
+            if not delegate:
+                assert rosters[-1] == {share.identity, f"{share.user_id}:ALICESECOND"}
+                expected_devices = {share.device_id, "ALICESECOND"} if encrypted else set()
+                assert {device for device, _ in sent_frame_keys} == expected_devices
+                return
+            assert not child.closed
+            assert all(roster == {share.identity} for roster in rosters)
+            await _check_private_reconnect(manager, client, room, child, remote, second)
+            assert {device for device, _ in sent_frame_keys} == ({share.device_id} if encrypted else set())
+        finally:
+            await manager.shutdown()
+
+
+async def _check_private_reconnect(
+    manager: CallManager,
+    client: AsyncMock,
+    room: nio.MatrixRoom,
+    child: FakeLiveBridge,
+    remote: dict,
+    second: dict,
+) -> None:
+    logical = _call_state(manager).logical_call
+    rejoins: list[FakeBridge] = []
+    manager._bridge_factory = _bridge_per_session(rejoins)
+    _record_retry_delays(manager)
+    assert child.options is not None
+    assert child.options.on_session_terminated is not None
+    child.options.on_session_terminated(True)
+    await _until(lambda: bool(rejoins and rejoins[0].agent_options))
+    assert rejoins[0].participant_rosters == [{"@alice:example.org:ALICEDEV"}]
+    # Neither a second state read nor a new membership on B may inherit this private call.
+    await _reconcile_roster(manager, client, room, second)
+    assert rejoins[0].closed
+    await _reconcile_roster(manager, client, room, _remote_member_event(device="ALICESECOND"))
+    assert len(rejoins) == 1
+    # A reconnect is not a fresh call: even the pinned device cannot change modes.
+    await _reconcile_roster(manager, client, _room(encrypted=not room.encrypted), _remote_member_event())
+    assert len(rejoins) == 1
+    assert _call_state(manager).logical_call is logical
+    await _reconcile_roster(manager, client, room, remote, second)
+    assert rejoins[1].participant_rosters == [{"@alice:example.org:ALICEDEV"}]
+    assert _call_state(manager).logical_call is logical
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("deliver_frame_keys")
+async def test_private_screen_waits_for_the_exclusive_sender_key_to_be_active(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Once a second device leaves, state alone cannot retire the voice key it already knows."""
+    send = AsyncMock()
+    monkeypatch.setattr("mindroom.matrix_rtc.call_manager.send_encrypted_to_device", send)
+    monkeypatch.setattr("mindroom.matrix_rtc.call_manager.build_call_tools", _screen_tools)
+    rotate = asyncio.Event()
+
+    async def hold_rotation(session: CallSession, _deadline: int, key: bytes, index: int, generation: int) -> None:
+        await rotate.wait()
+        session._apply_own_key(key, index, generation)
+
+    monkeypatch.setattr(CallSession, "_apply_own_key_at", hold_rotation)
+    client, room = _client(), _room(encrypted=True)
+    remote, second = _remote_member_event(), _remote_member_event(device="ALICESECOND")
+    own = _remote_member_event(BOT_USER, BOT_DEVICE)
+    nonce = str(uuid4())
+    offer = _screen_event(nonce)
+    stopped = str(uuid4())
+    async with proxy_bridge() as (bridge, media, _):
+        manager = _manager(client, bridge, tmp_path, _live_config())
+        try:
+            await _reconcile_roster(manager, client, room, remote, second, own)
+            await _reconcile_roster(manager, client, room, remote, own, _agent_call_state_event(), _join_rule_event())
+            await manager.on_to_device_event(offer)
+            await manager.on_to_device_event(_screen_event(stopped, active=False))
+            await bridge.connect(GRANT)
+            child = media[0]
+            assert not any(c[0] == "screen" for c in child.calls)
+            logical = _call_state(manager).logical_call
+            assert logical
+            assert logical.screen_call.is_set()
+            assert not send.called
+            rotate.set()
+            await _until(lambda: any(c[0] == "key" and c[-1] == 1 for c in child.calls))
+            await manager.on_to_device_event(_screen_event(stopped))  # Stop still won during rotation.
+            await manager.on_to_device_event(offer)
+            await _until(lambda: child.matched is not None)
+            assert [c[2] for c in child.calls if c[0] == "screen"] == [nonce]
+            assert child.matched
+            child.matched(nonce, time.monotonic_ns() // 1_000_000)
+            await _until(lambda: send.await_count == 1)
+            assert send.await_args.kwargs["content"]["active"] is True
+        finally:
+            await manager.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("deliver_frame_keys")
+@pytest.mark.parametrize("native", [False, True])
+async def test_only_current_private_intent_fences_desktop_even_on_unsupported_voice_delegate(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    native: bool,
+) -> None:
+    """An authenticated but unserviceable Start ends ordinary Desktop, not public voice."""
+    send = AsyncMock()
+    monkeypatch.setattr("mindroom.matrix_rtc.call_manager.send_encrypted_to_device", send)
+    client, room = _client(), _room(encrypted=True)
+    own, remote = _remote_member_event(BOT_USER, BOT_DEVICE), _remote_member_event()
+    nonce, stopped = str(uuid4()), str(uuid4())
+    share_event = partial(_screen_event, native=native)
+    offer = share_event(nonce)
+    async with proxy_bridge() as (bridge, media, _):
+        manager = _manager(client, bridge, tmp_path, _live_config())
+        try:
+            await _reconcile_roster(manager, client, room, remote, own, _agent_call_state_event(), _join_rule_event())
+            logical = _call_state(manager).logical_call
+            assert logical is not None
+            fence = logical.screen_call
+            wrong_room = share_event(nonce)
+            wrong_room.source["content"]["room_id"] = "!other:example.org"
+            stale = replace(offer, authenticated_sender=AuthenticatedDevice(remote["sender"], "ALICEDEV", "old", "old"))
+            for event in (
+                wrong_room,
+                stale,
+                share_event("bad"),
+                share_event(nonce, device="ALICESECOND", authenticated="ALICESECOND"),
+                share_event(stopped, active=False),
+            ):
+                await manager.on_to_device_event(event)
+            await bridge.connect(GRANT)
+            assert not fence.is_set()
+            send.assert_not_called()
+            await manager.on_to_device_event(offer)
+            assert fence.is_set()
+            await _until(lambda: send.await_count == 1)
+            assert send.await_args.args[1].device_id == "ALICEDEV"
+            expected = {**offer.source["content"], "active": False, "device_id": BOT_DEVICE}
+            assert send.await_args.kwargs["content"] == expected
+            assert send.await_args.kwargs["event_type"] == f"io.mindroom.screen_share_ack.v{2 if native else 1}"
+            await manager.on_to_device_event(share_event(stopped))
+            await manager.on_to_device_event(offer)
+            await manager.on_to_device_event(share_event(nonce, active=False))
+            await bridge.connect(GRANT)
+            assert media[0].matched is None
+            assert logical.screen_device_id is None
+            assert fence.is_set()
+            send.assert_awaited_once()
+        finally:
+            await manager.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("deliver_frame_keys")
+@pytest.mark.parametrize("backend", ["realtime", "cascaded"])
+async def test_unsupported_call_denies_only_authenticated_private_share_at_startup(
+    backend: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A screen intent cannot grant media, poison a future share or escape a reconnect."""
+    send = AsyncMock()
+    monkeypatch.setattr("mindroom.matrix_rtc.call_manager.send_encrypted_to_device", send)
+    client, room, bridge = _client(), _room(encrypted=True), _BlockingConnectBridge()
+    client.rooms[ROOM_ID] = room
+    config = _config() if backend == "realtime" else _cascaded_config()
+    manager = _manager(client, bridge, tmp_path, config)
+    remote, own = _remote_member_event(), _remote_member_event(BOT_USER, BOT_DEVICE)
+    roster = remote, own, _agent_call_state_event(), _join_rule_event()
+    starting = asyncio.create_task(_reconcile_roster(manager, client, room, *roster))
+    nonce, stopped = str(uuid4()), str(uuid4())
+    try:
+        await asyncio.wait_for(bridge.connect_started.wait(), 2)
+        logical = _call_state(manager).logical_call
+        assert logical is not None
+        await manager.on_to_device_event(_screen_event(stopped, active=False))
+        await manager.on_to_device_event(_screen_event(nonce, authenticated="ALICESECOND"))
+        await manager.on_to_device_event(_screen_event(nonce, device="ALICESECOND", authenticated="ALICESECOND"))
+        await manager.on_to_device_event(nio.UnknownToDeviceEvent.from_dict(_screen_event(nonce).source))
+        assert not logical.screen_call.is_set()
+        send.assert_not_called()
+        offer = _screen_event(nonce)
+        await manager.on_to_device_event(offer)
+        assert logical.screen_call.is_set()
+        await _wait_until(lambda: send.await_count == 1)
+        assert send.await_args.args[1].device_id == "ALICEDEV"
+        expected = {**offer.source["content"], "active": False, "device_id": BOT_DEVICE}
+        assert send.await_args.kwargs["content"] == expected
+        await manager.on_to_device_event(_screen_event(stopped))
+        bridge.release_connect.set()
+        await starting
+        await manager.on_to_device_event(_screen_event(nonce, active=False))
+        manager._bridge_factory = _bridge_per_session([])
+        _record_retry_delays(manager)
+        await _fail_active_session(manager, bridge, "test")
+        assert _call_state(manager).session
+        assert _call_state(manager).logical_call is logical
+        await manager.on_to_device_event(offer)
+        assert logical.screen_call.is_set()
+        assert logical.screen_device_id is None
+        send.assert_awaited_once()
+    finally:
+        bridge.release_connect.set()
+        await starting
+        await manager.shutdown()
+
+
+@asynccontextmanager
+async def _receive_failure_while_cleanup_waits(bot: AgentBot) -> AsyncIterator[None]:
+    pumping, cleaning, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def receive() -> None:
+        await pumping.wait()
+        msg = "recoverable receive failure"
+        raise ConnectionError(msg)
+
+    async def next_batch() -> None:
+        pumping.set()
+        try:
+            await asyncio.Future()
+        finally:
+            cleaning.set()
+            await release.wait()
+
+    source = SimpleNamespace(run=receive, next_batch=next_batch, wait_for_work=AsyncMock())
+    with patch.object(bot, "_ingestion_session", source):
+        sync = asyncio.create_task(bot.sync_forever())
+        try:
+            await _wait_until(cleaning.is_set)
+            assert not sync.done()
+            yield
+        finally:
+            release.set()
+            with pytest.raises(ConnectionError, match="recoverable receive failure"):
+                await asyncio.wait_for(sync, timeout=2)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("deliver_frame_keys")
+@pytest.mark.parametrize("read_during_gap", [False, True], ids=["before-loss", "during-loss"])
+async def test_receive_loss_revokes_native_view_until_a_fresh_roster(  # noqa: PLR0915 - one recovery lifecycle
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    read_during_gap: bool,
+) -> None:
+    """Explicitly allowed voice survives, but neither a stale read nor a replayed grant restores video."""
+    config = _live_config(native_video=True)
+    runtime = _MultiAgentOrchestrator(test_runtime_paths(tmp_path), config=config)
+    bot = _install_call_bot(runtime)
+    client, room = _client(), _room()
+    bot.client = client
+    monkeypatch.setattr(runtime, "handle_bot_ready", AsyncMock())
+    send = AsyncMock()
+    monkeypatch.setattr("mindroom.matrix_rtc.call_manager.send_encrypted_to_device", send)
+    monkeypatch.setattr("mindroom.matrix_rtc.call_manager.build_call_tools", _screen_tools)
+    stale_started, stale_release = asyncio.Event(), asyncio.Event()
+    fresh_started, fresh_release = asyncio.Event(), asyncio.Event()
+    stale: asyncio.Task[None] | None = None
+    event = partial(_screen_event, native=True, encrypted=False)
+    old_id, new_id = str(uuid4()), str(uuid4())
+    async with proxy_bridge(encrypted=False) as (bridge, media, _):
+        monkeypatch.setattr("mindroom.matrix_rtc.call_manager._default_live_bridge_factory", lambda *_: bridge)
+        await bot._register_call_manager_callbacks(client)
+        manager = bot.call_manager
+        assert manager is not None
+        deliver = client.add_to_device_callback.call_args.args[0]
+        try:
+            bot.mark_sync_loop_started()
+            await bot._on_ingestion_frame_completion(True)
+            assert await wait_for_background_tasks(timeout=2, owner=bot._runtime_view)
+            client.rooms[ROOM_ID] = room
+            await _reconcile_roster(
+                manager,
+                client,
+                room,
+                _remote_member_event(),
+                _remote_member_event(BOT_USER, BOT_DEVICE),
+                _agent_call_state_event(),
+                _join_rule_event(),
+            )
+            child = media[0]
+            watched = _call_state(manager)
+            logical, session = watched.logical_call, watched.session
+            assert logical is not None
+            assert session is not None
+            assert manager.is_authorized_call_member(logical.requester_id, ROOM_ID)
+
+            async def approve(share_id: str) -> None:
+                await deliver(event(share_id))
+                assert await wait_for_background_tasks(timeout=2, owner=bot._runtime_view)
+                await _until(lambda: any(call[0] == "native_screen" and call[2] == share_id for call in child.calls))
+                assert child.native_ready is not None
+                assert child.matched is not None
+                sent = send.await_count
+                admitted = sum(call[0] == "admit_native" for call in child.calls)
+                child.native_ready()
+                await _until(lambda: send.await_count > sent)
+                child.matched(share_id, time.monotonic_ns() // 1_000_000)
+                await _until(
+                    lambda: (share := bridge.current_screen_share()) is not None and share.share_id == share_id,
+                )
+                await _until(lambda: sum(call[0] == "admit_native" for call in child.calls) > admitted)
+
+            await approve(old_id)
+            clear = MagicMock(wraps=child.clear_screen)
+            monkeypatch.setattr(child, "clear_screen", clear)
+
+            async def read_roster(*_args: object, **_kwargs: object) -> nio.RoomGetStateResponse:
+                entered, release = (
+                    (fresh_started, fresh_release) if stale_started.is_set() else (stale_started, stale_release)
+                )
+                entered.set()
+                await release.wait()
+                return client.room_get_state.return_value
+
+            client.room_get_state.side_effect = read_roster
+            if not read_during_gap:
+                stale = asyncio.create_task(manager.reconcile_joined_rooms())
+                await _wait_until(stale_started.is_set)
+            async with _receive_failure_while_cleanup_waits(bot):
+                assert not bot.observes_room_members
+                assert watched.screen_pair is None
+                assert bridge._screen._share is None
+                await _until(lambda: clear.call_count == 1)
+                assert not child.closed
+                assert watched.session is session
+                assert child.options is not None
+                assert child.options.respond is not None
+                assert (await child.options.respond("Keep talking", None)).text == "Private screen detail"
+                assert manager.is_authorized_call_member(logical.requester_id, ROOM_ID)
+                await deliver(event(str(uuid4())))  # A callback during the gap cannot grant capture.
+                if read_during_gap:
+                    stale = asyncio.create_task(manager.reconcile_joined_rooms())
+                    await _wait_until(stale_started.is_set)
+            bot.mark_sync_loop_started()
+            frame_task = asyncio.current_task()
+            reconcile_joined_rooms = manager.reconcile_joined_rooms
+            frame_reconciliations: list[AbstractSet[str] | None] = []
+
+            def reconcile(room_ids: AbstractSet[str] | None = None) -> Coroutine[Any, Any, None]:
+                # The frame schedules its coroutine directly; grant refresh can also reconcile from another task.
+                if asyncio.current_task() is frame_task:
+                    frame_reconciliations.append(room_ids)
+                return reconcile_joined_rooms(room_ids)
+
+            with patch.object(manager, "reconcile_joined_rooms", new=reconcile):
+                await bot._on_ingestion_frame_completion(False)
+                assert not bot.observes_room_members
+                assert watched.screen_pair is None
+                assert not frame_reconciliations
+                await bot._on_ingestion_frame_completion(True)
+                assert bot.observes_room_members
+                assert frame_reconciliations == [None]
+            stale_release.set()
+            assert stale is not None
+            await asyncio.wait_for(stale, timeout=2)
+            await _wait_until(fresh_started.is_set)
+            assert watched.screen_pair is None  # Even a successful older read is not new authority.
+            fresh_release.set()
+            await _wait_until(lambda: watched.screen_pair is not None)
+            await deliver(event(old_id))
+            assert bridge._screen._share is None
+            assert watched.logical_call is logical
+            assert watched.session is session
+            assert logical.screen_device_id == "ALICEDEV"
+            assert logical.screen_call.is_set()
+            await approve(new_id)
+            assert not child.closed
+        finally:
+            stale_release.set()
+            fresh_release.set()
+            if stale is not None:
+                await asyncio.gather(stale, return_exceptions=True)
+            await manager.shutdown()
+
+
+def _recovery_frame(sliding: bool, cursor: str, rooms: dict, to_device: list | None = None) -> bytes:
+    """Encode the same timeline boundaries using the two public sync protocols."""
+    if sliding:
+        return json.dumps(
+            {
+                "pos": cursor,
+                "rooms": rooms,
+                "extensions": {"to_device": {"next_batch": cursor, "events": to_device or []}},
+            },
+        ).encode()
+    joined, left = {}, {}
+    for room_id, change in rooms.items():
+        section = left if change.get("membership") == "leave" else joined
+        section[room_id] = {
+            "state": {"events": change.get("required_state", [])},
+            "timeline": {
+                "events": change.get("timeline", []),
+                "limited": change.get("limited", False),
+                "prev_batch": change.get("prev_batch", "prior"),
+            },
+        }
+    return json.dumps(
+        {
+            "next_batch": cursor,
+            "rooms": {"join": joined, "leave": left},
+            "to_device": {"events": to_device or []},
+        },
+    ).encode()
+
+
+def _encrypt_screen_starts(
+    sender: nio.AsyncClient,
+    client: nio.AsyncClient,
+    *ids: str,
+) -> list[dict[str, object]]:
+    """Prepare real Olm envelopes so recovery must authenticate and durably dispatch a Start."""
+    alice = "@alice:example.org"
+    assert sender.olm is not None
+    assert client.olm is not None
+    assert client.store is not None
+    client.olm.account.generate_one_time_keys(1)
+    client.olm.save_account()
+    alice_device = OlmDevice(alice, "ALICEDEV", sender.olm.account.identity_keys)
+    client.olm.device_store.add(alice_device)
+    client.store.save_device_keys({alice: {"ALICEDEV": alice_device}})
+    recipient = OlmDevice(BOT_USER, BOT_DEVICE, client.olm.account.identity_keys)
+    key = next(iter(client.olm.account.one_time_keys["curve25519"].values()))
+    session = sender.olm.create_session(key, recipient.curve25519)
+    return [
+        {
+            "type": "m.room.encrypted",
+            "sender": alice,
+            "content": sender.olm._olm_encrypt(
+                session,
+                recipient,
+                NATIVE_SCREEN_SHARE_EVENT,
+                _screen_event(share, native=True, encrypted=False).source["content"],
+            ),
+        }
+        for share in ids
+    ]
+
+
+def _held_room_change(scenario: str, *, sliding: bool, leave: dict, caller_rtc: dict) -> dict:
+    join = {
+        **_room_member_event("@charlie:example.org"),
+        "event_id": "$third",
+        "unsigned": {"prev_content": {"membership": "join"}},
+    }
+    old_join = {
+        **_room_member_event(),
+        "event_id": "$old-invited-join",
+        "origin_server_ts": 1,
+        "unsigned": {"prev_content": {"membership": "invite"}},
+    }
+    if scenario == "healthy-snapshot":
+        return {"required_state": [old_join]}
+    if scenario == "healthy-expanded":
+        return {"unstable_expanded_timeline": True, "timeline": [join]}
+    if scenario != "healthy":
+        return {
+            "leave": {"membership": "leave", "timeline": [leave]},
+            "required-leave": {"required_state": [leave]},
+            "live-ban": {"timeline": [{**leave, "content": {"membership": "ban"}}], "num_live": 1},
+            "join": {"timeline": [join], "num_live": 1} if sliding else {"required_state": [join]},
+            "live-transition": {"timeline": [old_join]},
+            "rtc": {"timeline": [{**_remote_member_event(expires_ms=9_000_000), "event_id": "$changed-rtc"}]},
+            "deleted-marker": {"required_state": [{"type": AGENT_CALL_STATE_EVENT_TYPE, "state_key": ""}]},
+            "policy": {
+                "timeline": [
+                    {
+                        **_join_rule_event(),
+                        "sender": BOT_USER,
+                        "event_id": "$changed-policy",
+                        "origin_server_ts": 2,
+                        "content": {"join_rule": "public"},
+                    },
+                ],
+            },
+        }[scenario]
+    message = {
+        "type": "m.room.message",
+        "event_id": "$ordinary",
+        "sender": BOT_USER,
+        "origin_server_ts": 2,
+        "content": {"msgtype": "m.text", "body": "still healthy"},
+    }
+    profile = {
+        **_room_member_event(),
+        "event_id": "$profile",
+        "unsigned": {"prev_content": {"membership": "join"}},
+        "content": {"membership": "join", "displayname": "Alice"},
+    }
+    live = [message, profile, {**caller_rtc, "event_id": "$rtc-echo"}]
+    return {"timeline": [join, *live], "num_live": len(live)} if sliding else {"timeline": live}
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("deliver_frame_keys")
+@pytest.mark.parametrize(
+    ("sliding", "scenario"),
+    [
+        (False, "active"),
+        (True, "active"),
+        (False, "start"),
+        (True, "start"),
+        (False, "leave"),
+        (True, "leave"),
+        (False, "join"),
+        (True, "join"),
+        (True, "required-leave"),
+        (True, "live-ban"),
+        (False, "rtc"),
+        (True, "deleted-marker"),
+        (False, "policy"),
+        (False, "healthy"),
+        (True, "healthy"),
+        (False, "healthy-snapshot"),
+        (True, "healthy-snapshot"),
+        (True, "healthy-expanded"),
+        (False, "live-transition"),
+    ],
+)
+async def test_limited_sync_fences_screen_before_history_page(  # noqa: C901, PLR0915 - one real recovery lifecycle
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    scenario: str,
+    *,
+    sliding: bool,
+) -> None:
+    """Only affected rooms lose screen authority while Nio holds a mixed response for recovery."""
+    config = _live_config(native_video=True)
+    runtime = _MultiAgentOrchestrator(test_runtime_paths(tmp_path), config=config)
+    bot = _install_call_bot(runtime)
+    monkeypatch.setattr(runtime, "handle_bot_ready", AsyncMock())
+    monkeypatch.setattr(bot.steward_duties, "publish_joined_room_state", Mock())
+    monkeypatch.setattr("mindroom.bot.revoke_orphaned_sends", AsyncMock())
+    monkeypatch.setattr("mindroom.matrix_rtc.call_manager.send_encrypted_to_device", AsyncMock())
+    monkeypatch.setattr("mindroom.matrix_rtc.call_manager.build_call_tools", _screen_tools)
+    opened = await open_owned_matrix_session(
+        "https://localhost",
+        MatrixCredentials(BOT_USER, BOT_DEVICE, "test"),
+        bot.runtime_paths,
+        consumer_store=bot.journal_principal(),
+        new_consumer_generation=uuid4(),
+        config=DurableSyncConfig(sliding=SlidingSyncConfig() if sliding else None),
+    )
+    monkeypatch.setattr(opened.client, "send", AsyncMock(side_effect=AssertionError("unexpected Matrix HTTP")))
+    monkeypatch.setattr(opened.client, "get_openid_token", _client().get_openid_token)
+    bot.client, durable = opened.client, opened.session
+    bot._ingestion_session = durable
+    skip_crypto_maintenance(durable)
+    sender = nio.AsyncClient("https://localhost", "@alice:example.org", device_id="ALICEDEV", store_path=str(tmp_path))
+    sender.restore_login("@alice:example.org", "ALICEDEV", "test")
+    own_join = {**_room_member_event(BOT_USER), "event_id": "$join", "origin_server_ts": 1}
+    leave = {**own_join, "event_id": "$left", "origin_server_ts": 3, "content": {"membership": "leave"}}
+    tail = {
+        "type": "m.room.message",
+        "event_id": "$tail",
+        "sender": BOT_USER,
+        "origin_server_ts": 2,
+        "content": {"msgtype": "m.text", "body": "hello"},
+    }
+    gap_room = ROOM_ID if scenario in {"active", "start"} else "!other:example.org"
+    caller_rtc = _remote_member_event()
+    frames: asyncio.Queue[bytes] = asyncio.Queue()
+    paging, release = asyncio.Event(), asyncio.Event()
+    original_id, new_id = str(uuid4()), str(uuid4())
+    starts = _encrypt_screen_starts(sender, opened.client, original_id, new_id)
+    alice_join = {**_room_member_event(), "event_id": "$alice", "origin_server_ts": 1}
+    marker = {**_agent_call_state_event(), "event_id": "$call", "origin_server_ts": 1}
+    joined = {
+        "membership": "join",
+        "initial": True,
+        "prev_batch": "room-start",
+        "required_state": [own_join, alice_join, marker],
+    }
+    baselines = {ROOM_ID: joined}
+    if gap_room != ROOM_ID:
+        baselines[gap_room] = {**joined, "required_state": [{**own_join, "event_id": "$other-join"}]}
+    frames.put_nowait(_recovery_frame(sliding, "base", baselines))
+
+    async def request(_method: str, path: str, *_args: object, **_kwargs: object) -> bytes:
+        if "/messages" in path:
+            paging.set()
+            await release.wait()
+            start = parse_qs(urlparse(path).query)["from"][0]
+            return json.dumps({"start": start, "end": None, "chunk": [tail]}).encode()
+        assert "/sync" in path, path
+        return await frames.get()
+
+    durable._transport.request = request
+    roster = AsyncMock(
+        return_value=_state_response(
+            {"type": "m.room.create", "state_key": "", "content": {}},
+            caller_rtc,
+            _remote_member_event(BOT_USER, BOT_DEVICE),
+            _agent_call_state_event(),
+            _join_rule_event(),
+        ),
+    )
+    monkeypatch.setattr("mindroom.matrix_rtc.call_manager.read_filtered_room_state", roster)
+    monkeypatch.setattr(
+        opened.client,
+        "room_put_state",
+        AsyncMock(return_value=nio.RoomPutStateResponse("$put", ROOM_ID)),
+    )
+    async with proxy_bridge(encrypted=False) as (bridge, media, _):
+        monkeypatch.setattr("mindroom.matrix_rtc.call_manager._default_live_bridge_factory", lambda *_: bridge)
+        await bot._register_call_manager_callbacks(opened.client)
+        manager = bot.call_manager
+        assert manager is not None
+        bot.mark_sync_loop_started()
+        sync = asyncio.create_task(bot.sync_forever())
+        try:
+            await _until(lambda: sync.done() or bot.observes_room_members)
+            if sync.done():
+                await sync
+            assert ROOM_ID in opened.client.rooms
+            await _until(lambda: sync.done() or (manager.watches(ROOM_ID) and _call_state(manager).session is not None))
+            if sync.done():
+                await sync
+            watched = _call_state(manager)
+            assert watched.screen_pair is not None
+            child = media[0]
+            if scenario != "start":
+                frames.put_nowait(_recovery_frame(sliding, "ordinary", {ROOM_ID: {"membership": "join"}}, starts[:1]))
+                await _until(lambda: child.native_ready is not None)
+                assert child.native_ready is not None
+                assert child.matched is not None
+                child.native_ready()
+                child.matched(original_id, time.monotonic_ns() // 1_000_000)
+                await _until(lambda: bridge.current_screen_share() is not None)
+
+            changes = {gap_room: {"membership": "join", "limited": True, "prev_batch": "boundary", "timeline": [tail]}}
+            if gap_room != ROOM_ID:
+                changes[ROOM_ID] = _held_room_change(scenario, sliding=sliding, leave=leave, caller_rtc=caller_rtc)
+            frames.put_nowait(_recovery_frame(sliding, "recovered", changes, starts[:1] if scenario == "start" else []))
+            await _until(paging.is_set)
+            if scenario.startswith("healthy"):
+                assert bridge.current_screen_share() is not None
+                assert watched.screen_pair is not None
+                assert not bot._call_rooms_reconcile_pending
+                return
+            assert bridge._screen._share is None
+            assert watched.screen_pair is None
+            assert bot._call_rooms_reconcile_pending == {ROOM_ID}
+            assert not child.closed
+            if scenario == "start":
+                assert child.native_ready is None
+            release.set()
+            if scenario in {"leave", "required-leave", "live-ban"}:
+                await _until(lambda: not manager.watches(ROOM_ID) or not bot._call_rooms_reconcile_pending)
+                assert bridge._screen._share is None
+            else:
+                await _until(lambda: watched.screen_pair is not None)
+                assert bridge._screen._share is None
+                assert not child.closed
+                assert watched.logical_call is not None
+                assert watched.logical_call.screen_seen == (set() if scenario == "start" else {original_id})
+                frames.put_nowait(_recovery_frame(sliding, "next", {}, starts[1:]))
+                await _until(lambda: any(call[0] == "native_screen" and call[2] == new_id for call in child.calls))
+        finally:
+            release.set()
+            sync.cancel()
+            await asyncio.gather(sync, return_exceptions=True)
+            await manager.shutdown()
+            await durable.close()
+            await opened.client.close()
+            await sender.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("deliver_frame_keys")
+@pytest.mark.parametrize("encrypted", [True, False])
+@pytest.mark.parametrize("source", ["screen", "camera"])
+async def test_native_ready_and_first_sample_pin_call_without_delegation(  # noqa: PLR0915 - one consent lifecycle
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    encrypted: bool,
+    source: str,
+) -> None:
+    """Drive authenticated Matrix Start/Stop through both IPC endpoints without calling the provider."""
+    send = AsyncMock()
+    turns = MagicMock()
+    monkeypatch.setattr("mindroom.matrix_rtc.call_manager.send_encrypted_to_device", send)
+    monkeypatch.setattr("mindroom.matrix_rtc.call_manager.build_call_tools", _screen_tools)
+    monkeypatch.setattr("mindroom.matrix_rtc.call_manager.CallTranscript.record", turns)
+    client, room = _client(), _room(encrypted=encrypted)
+    fixture = json.loads(Path(__file__).with_name("fixtures").joinpath("matrix_rtc_visual_share_v2.json").read_text())
+    wire = fixture["cases"][f"{source}_{'encrypted' if encrypted else 'plain'}"]
+    share = wire["start"]["share_id"]
+
+    def consent(phase: str, **overrides: str) -> AuthenticatedToDeviceEvent:
+        content = {**wire[phase], **overrides}
+        user, device = fixture["caller_user_id"], content["device_id"]
+        kind = fixture["event_types"][phase]
+        return AuthenticatedToDeviceEvent(
+            source={"type": kind, "sender": user, "content": content},
+            sender=user,
+            type=kind,
+            authenticated_sender=AuthenticatedDevice(user, device, "curve", "signing"),
+        )
+
+    async with proxy_bridge(encrypted=encrypted) as (bridge, media, _):
+        manager = _manager(client, bridge, tmp_path, _live_config(native_video=True))
+        try:
+            await _reconcile_roster(
+                manager,
+                client,
+                room,
+                _remote_member_event(),
+                _remote_member_event(BOT_USER, BOT_DEVICE),
+                _agent_call_state_event(),
+                _join_rule_event(),
+            )
+            logical = _call_state(manager).logical_call
+            child = media[0]
+            assert logical is not None
+            assert child.options is not None
+            assert child.options.native_video
+            assert child.options.on_conversation_turn is not None
+            child.options.on_conversation_turn("user", "Before screen", time.time())
+            await _until(lambda: turns.call_count == 1)
+            stopped = str(uuid4())
+            await manager.on_to_device_event(consent("stop", share_id=stopped))
+            await manager.on_to_device_event(consent("start", share_id=str(uuid4()), device_id="ALICESECOND"))
+            assert not logical.screen_call.is_set()  # Stop and a non-caller Start do not fence Desktop.
+            await manager.on_to_device_event(consent("start", share_id=stopped))
+            assert logical.screen_call.is_set()  # Authenticated intent fences Desktop even if Stop won.
+            await bridge.connect(GRANT)
+            assert child.native_ready is None
+            assert bridge.current_screen_share() is None
+            assert logical.screen_device_id is None
+            send.assert_not_called()
+            await manager.on_to_device_event(consent("start"))
+            await _until(lambda: child.native_ready is not None)
+            assert child.native_ready is not None
+            assert child.matched is not None
+            ipc = next(call for call in child.calls if call[0] == "native_screen")
+            identity = f"{fixture['caller_user_id']}:{wire['start']['device_id']}"
+            assert ipc[1:4] == (identity, share, wire["start"]["track_sid"])
+            assert ipc[-1] == source
+            assert logical.screen_call.is_set()
+            assert bridge.current_screen_share() is None
+            assert send.await_count == 0
+            child.native_ready()
+            await _until(lambda: send.await_count == 1)
+            assert send.await_args.kwargs["event_type"] == fixture["event_types"]["ready"]
+            assert send.await_args.kwargs["content"] == wire["ready"]
+            assert send.await_args.kwargs["authorize"]()
+            assert logical.screen_device_id is None  # READY must not imply exposure or a public-transcript change.
+            stop = consent("stop")
+            wrong_source = {k: v for k, v in wire["stop"].items() if k != "source"}
+            if source == "screen":
+                await manager.on_to_device_event(_screen_event(share, active=False, encrypted=encrypted))
+                wrong_source["source"] = "camera"
+            await manager.on_to_device_event(replace(stop, source={**stop.source, "content": wrong_source}))
+            child.matched(share, time.monotonic_ns() // 1_000_000)
+            await _until(lambda: send.await_count == 2)
+            assert send.await_args.kwargs["event_type"] == fixture["event_types"]["ack"]
+            assert send.await_args.kwargs["content"] == wire["ack"]
+            assert logical.screen_device_id == "ALICEDEV"
+            if source == "camera":
+                with pytest.raises(RuntimeError, match="Live desktop transport unavailable"):
+                    bridge.bind_desktop(Mock(), identity=identity, share_id=share)
+            child.options.on_conversation_turn("assistant", "A private value", time.time())
+            await manager.on_to_device_event(stop)
+            child.matched(share, time.monotonic_ns() // 1_000_000)
+            child.options.on_conversation_turn("assistant", "Historical private value", time.time())
+            await _until(lambda: send.await_count == 3)
+            assert send.await_args.kwargs["content"] == wire["nack"]
+            assert bridge.current_screen_share() is None
+            assert logical.screen_device_id == "ALICEDEV"
+            assert logical.screen_call.is_set()
+            assert not child.closed
+            turns.assert_called_once()
+        finally:
+            await manager.shutdown()

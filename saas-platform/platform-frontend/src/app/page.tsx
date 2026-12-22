@@ -17,7 +17,6 @@ import {
   ArrowRight,
   BookOpen,
   Check,
-  Cloud,
   Copy,
   GitBranch,
   Globe,
@@ -32,28 +31,12 @@ import {
   type LucideIcon,
 } from 'lucide-react'
 
-type IconItem = {
-  title: string
-  body: string
-  icon: LucideIcon
-  href: string
-}
-
 type UseCase = { text: string; avatar: AvatarName }
 
 type Reason = {
   title: string
   body: string
   avatar: AvatarName
-  href: string
-}
-
-type PricePlan = {
-  name: string
-  price: string
-  description: string
-  features: string[]
-  cta: string
   href: string
 }
 
@@ -106,17 +89,16 @@ const installOptions: InstallOption[] = [
   },
 ]
 
-const chatApps: { label: string; href?: string; icon: LucideIcon; beta?: boolean }[] = [
+const chatApps: { label: string; href: string; icon: LucideIcon }[] = [
   { label: 'Web', href: chatUrl, icon: Globe },
   { label: 'Mac', href: macAppUrl, icon: Laptop },
   { label: 'iPhone & iPad', href: 'https://apps.apple.com/us/app/mindroom-ai/id6760272172', icon: TabletSmartphone },
-  { label: 'Android', icon: Smartphone, beta: true },
+  { label: 'Android', href: 'https://play.google.com/store/apps/details?id=com.mindroom_ai.app', icon: Smartphone },
 ]
 
 const navLinks = [
   { href: '#why', label: 'Why MindRoom' },
   { href: '#self-host', label: 'Self-host' },
-  { href: '#hosted', label: 'Hosted' },
 ]
 
 const menuLinks: { href: string; label: string; external?: boolean; newTab?: boolean }[] = [
@@ -175,7 +157,7 @@ const reasons: Reason[] = [
   },
   {
     title: 'A chat app built for agents',
-    body: 'MindRoom builds its own client for the web, Mac, iPhone, iPad, and Android (in beta), so agents can show live tool traces, ask for approval, open interactive canvases, join voice calls, and work in a real browser you can take over.',
+    body: 'MindRoom builds its own client for the web, Mac, iPhone, iPad, and Android, so agents can show live tool traces, ask for approval, open interactive canvases, join voice calls, and work in a real browser you can take over.',
     avatar: 'computer',
     href: `${docsUrl}#a-chat-app-built-for-agents`,
   },
@@ -184,59 +166,6 @@ const reasons: Reason[] = [
     body: 'Bridges bring the same agents to Slack, Telegram, WhatsApp, and Discord, and an MCP gateway brings them to Claude Code and Codex.',
     avatar: 'phone',
     href: `${docsUrl}#works-where-you-already-are`,
-  },
-]
-
-const setups: (IconItem & { cta: string })[] = [
-  {
-    title: 'Your computer + MindRoom Chat',
-    body: 'Run the backend on your machine with one command and pair it with MindRoom Chat. Your agents, memory, and keys live on your machine, and there is no server to run.',
-    icon: Laptop,
-    href: installGuideUrl,
-    cta: 'Install guide',
-  },
-  {
-    title: 'Everything on your servers',
-    body: 'Run the Matrix server, the chat app, and MindRoom yourself with Docker Compose, or on Kubernetes with the Helm charts.',
-    icon: Server,
-    href: `${docsUrl}deployment/`,
-    cta: 'Deployment guide',
-  },
-  {
-    title: 'Hosted MindRoom',
-    body: 'Let us run it for you, from your own keys to a larger workspace.',
-    icon: Cloud,
-    href: '#hosted',
-    cta: 'See hosted plans',
-  },
-]
-
-const [localSetup, ...otherSetups] = setups
-
-const plans: PricePlan[] = [
-  {
-    name: 'Your own keys',
-    price: '$10',
-    description: 'Hosted MindRoom that uses your model API keys, so AI usage is billed by your provider.',
-    features: ['Hosted instance', 'Your own model API keys', '10 GB storage', 'Single user'],
-    cta: 'Create account',
-    href: '/auth/signup?plan=byok',
-  },
-  {
-    name: 'Hobby',
-    price: '$20',
-    description: 'Hosted MindRoom with AI usage included, so no API keys needed.',
-    features: ['Hosted instance', '$15 of AI credit every month', '10 GB storage', 'Up to 5 members'],
-    cta: 'Create account',
-    href: '/auth/signup?plan=hobby',
-  },
-  {
-    name: 'Pro',
-    price: '$200',
-    description: 'Larger hosted workspace with ten times the included AI usage.',
-    features: ['Larger instance with 25 GB storage', '$150 of AI credit every month', 'Priority support', 'Up to 20 members'],
-    cta: 'Create account',
-    href: '/auth/signup?plan=pro',
   },
 ]
 
@@ -329,54 +258,38 @@ function CopyCommand({ command, large = false }: { command: string; large?: bool
 }
 
 function ChatAppLinks() {
-  const chipClass = 'inline-flex items-center gap-1.5 rounded-md border border-gray-950/10 bg-white/50 px-2.5 py-1 text-xs font-medium text-gray-700 dark:border-white/12 dark:bg-white/5 dark:text-gray-200'
-
   return (
     <ul className="mt-3 flex flex-wrap gap-2" aria-label="MindRoom Chat apps">
-      {chatApps.map(({ label, href, icon: Icon, beta }) => {
-        const content = (
-          <>
+      {chatApps.map(({ label, href, icon: Icon }) => (
+        <li key={label}>
+          <a
+            href={href}
+            className="inline-flex items-center gap-1.5 rounded-md border border-gray-950/10 bg-white/50 px-2.5 py-1 text-xs font-medium text-gray-700 transition-colors hover:border-gray-950/20 hover:text-gray-950 dark:border-white/12 dark:bg-white/5 dark:text-gray-200 dark:hover:border-white/24 dark:hover:text-white"
+          >
             <Icon className="h-3.5 w-3.5" />
             {label}
-            {beta && (
-              <span className="rounded bg-brand-100 px-1 text-[11px] font-semibold uppercase text-brand-700 dark:bg-brand-400/15 dark:text-brand-300">
-                Beta
-              </span>
-            )}
-          </>
-        )
-        return (
-          <li key={label}>
-            {href ? (
-              <a href={href} className={`${chipClass} transition-colors hover:border-gray-950/20 hover:text-gray-950 dark:hover:border-white/24 dark:hover:text-white`}>
-                {content}
-              </a>
-            ) : (
-              <span className={chipClass}>{content}</span>
-            )}
-          </li>
-        )
-      })}
+          </a>
+        </li>
+      ))}
     </ul>
   )
 }
 
-function RunItYourself({ setup }: { setup: IconItem }) {
+function RunItYourself() {
   const [option, setOption] = useState(installOptions[0])
   const steps = [...option.steps, ['Talk to your agents', 'In MindRoom Chat on the web or in the native apps.']]
   const glass = useLiquidGlass<HTMLDivElement>()
-  const Icon = setup.icon
 
   return (
     <div ref={glass} className="liquid-glass relative overflow-hidden rounded-2xl">
       <div className="border-b border-gray-950/8 px-5 py-5 dark:border-white/10 sm:px-6">
         <div className="flex items-center gap-3">
           <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-brand-100 text-brand-700 dark:bg-brand-400/15 dark:text-brand-300">
-            <Icon className="h-5 w-5" />
+            <Laptop className="h-5 w-5" />
           </span>
-          <h3 className="text-lg font-semibold text-gray-950 dark:text-white">{setup.title}</h3>
+          <h3 className="text-lg font-semibold text-gray-950 dark:text-white">Your computer + MindRoom Chat</h3>
         </div>
-        <p className="mt-3 text-sm leading-6 text-gray-600 dark:text-gray-300">{setup.body}</p>
+        <p className="mt-3 text-sm leading-6 text-gray-600 dark:text-gray-300">Run the backend on your machine with one command and pair it with MindRoom Chat. Your agents, memory, and keys live on your machine, and there is no server to run.</p>
       </div>
       <div className="p-5 sm:p-6">
         <div role="group" aria-label="Install with" className="mb-4 inline-flex rounded-lg bg-gray-950/5 p-1 dark:bg-white/8">
@@ -628,21 +541,12 @@ export default function LandingPage() {
                 View on GitHub
               </a>
             </div>
-            <div className="mt-6 flex flex-col items-center gap-1 text-sm text-gray-600 dark:text-gray-400 sm:flex-row sm:justify-center sm:gap-5">
-              <p>
-                Already have agents?{' '}
-                <a href={chatHref} className="font-semibold text-brand-700 hover:text-brand-800 dark:text-brand-300 dark:hover:text-brand-200">
-                  Open MindRoom Chat
-                </a>
-              </p>
-              <span className="hidden h-1 w-1 rounded-full bg-gray-300 dark:bg-gray-700 sm:block" />
-              <p>
-                Rather not run it yourself?{' '}
-                <Link href="#hosted" className="font-semibold text-brand-700 hover:text-brand-800 dark:text-brand-300 dark:hover:text-brand-200">
-                  Try hosted MindRoom
-                </Link>
-              </p>
-            </div>
+            <p className="mt-6 text-sm text-gray-600 dark:text-gray-400">
+              Already have agents?{' '}
+              <a href={chatHref} className="font-semibold text-brand-700 hover:text-brand-800 dark:text-brand-300 dark:hover:text-brand-200">
+                Open MindRoom Chat
+              </a>
+            </p>
           </div>
           <div className="relative mx-auto mt-14 max-w-6xl sm:mt-16">
             <ProductPreview />
@@ -694,67 +598,31 @@ export default function LandingPage() {
             body="MindRoom is open source under the Apache 2.0 license, and every option runs the same software."
           />
           <div className="mt-12 grid gap-10 lg:grid-cols-[minmax(0,7fr)_minmax(0,5fr)] lg:items-start">
-            <RunItYourself setup={localSetup} />
-            <div className="divide-y divide-gray-950/8 border-y border-gray-950/8 dark:divide-white/8 dark:border-white/8">
-              {otherSetups.map((setup) => {
-                const Icon = setup.icon
-                return (
-                  <article key={setup.title} className="py-7">
-                    <div className="flex items-center gap-3">
-                      <Icon className="h-5 w-5 shrink-0 text-brand-600 dark:text-brand-300" />
-                      <h3 className="text-lg font-semibold text-gray-950 dark:text-white">{setup.title}</h3>
-                    </div>
-                    <p className="mt-2 text-sm leading-6 text-gray-600 dark:text-gray-300">{setup.body}</p>
-                    <a href={setup.href} className={`mt-4 ${textLinkClass}`}>
-                      {setup.cta}
-                      <ArrowRight className="h-4 w-4" />
-                    </a>
-                  </article>
-                )
-              })}
+            <RunItYourself />
+            <div>
+              <article className="border-y border-gray-950/8 py-7 dark:border-white/8">
+                <div className="flex items-center gap-3">
+                  <Server className="h-5 w-5 shrink-0 text-brand-600 dark:text-brand-300" />
+                  <h3 className="text-lg font-semibold text-gray-950 dark:text-white">Everything on your servers</h3>
+                </div>
+                <p className="mt-2 text-sm leading-6 text-gray-600 dark:text-gray-300">
+                  Run the Matrix server, the chat app, and MindRoom yourself with Docker Compose, or on Kubernetes with the Helm charts.
+                </p>
+                <a href={`${docsUrl}deployment/`} className={`mt-4 ${textLinkClass}`}>
+                  Deployment guide
+                  <ArrowRight className="h-4 w-4" />
+                </a>
+                <p className="mt-6 text-sm text-gray-600 dark:text-gray-300">
+                  Need help with an on-premises deployment?{' '}
+                  <a href="mailto:sales@mindroom.chat" className={textLinkClass}>Email sales@mindroom.chat</a>
+                </p>
+              </article>
+              <p id="hosted" className="mt-7 scroll-mt-24 text-sm leading-6 text-gray-600 dark:text-gray-300">
+                Hosted MindRoom isn’t accepting new customers.{' '}
+                <Link href="/auth/login" className={textLinkClass}>Sign in</Link> to your existing workspace.
+              </p>
             </div>
           </div>
-        </div>
-      </section>
-
-      <section id="hosted" className="bg-brand-50 py-20 dark:bg-gray-900/40 sm:py-24">
-        <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8">
-          <SectionHeading
-            title={<>Prefer us to <Em>host it?</Em></>}
-            body="Nothing to install: bring your own model keys or include AI usage in your plan, and try MindRoom free for 3 days."
-          />
-          <div className="mt-12 grid divide-y divide-gray-950/8 overflow-hidden rounded-2xl bg-white shadow-[0_24px_60px_-28px_rgba(47,33,97,0.25)] dark:divide-white/8 dark:bg-gray-950 dark:shadow-none dark:outline dark:outline-1 dark:outline-white/10 lg:grid-cols-3 lg:divide-x lg:divide-y-0">
-            {plans.map((plan) => (
-              <article key={plan.name} className="flex flex-col p-7 sm:p-8">
-                <h3 className="text-lg font-semibold text-gray-950 dark:text-white">{plan.name}</h3>
-                <p className="mt-1.5 text-sm leading-6 text-gray-600 dark:text-gray-300 lg:min-h-12">{plan.description}</p>
-                <div className="mt-6 flex items-baseline gap-2">
-                  <span className="font-display text-5xl font-semibold tracking-[-0.03em] text-gray-950 dark:text-white">{plan.price}</span>
-                  <span className="text-sm text-gray-500 dark:text-gray-400">monthly</span>
-                </div>
-                <ul className="mt-6 flex-1 space-y-2.5">
-                  {plan.features.map((feature) => (
-                    <li key={feature} className="flex gap-2.5 text-sm text-gray-700 dark:text-gray-300">
-                      <Check className="mt-0.5 h-4 w-4 shrink-0 text-brand-600 dark:text-brand-300" />
-                      {feature}
-                    </li>
-                  ))}
-                </ul>
-                <Link
-                  href={plan.href}
-                  className="mt-8 inline-flex items-center justify-center rounded-lg border border-gray-300 px-4 py-2.5 text-sm font-semibold text-gray-800 transition-colors hover:border-brand-600 hover:bg-brand-50 hover:text-brand-800 dark:border-white/14 dark:text-gray-100 dark:hover:border-brand-400 dark:hover:bg-brand-400/10 dark:hover:text-white"
-                >
-                  {plan.cta}
-                </Link>
-              </article>
-            ))}
-          </div>
-          <p className="mt-6 text-sm text-gray-600 dark:text-gray-300">
-            Need custom limits, dedicated infrastructure, or an on-premises deployment?{' '}
-            <a href="mailto:sales@mindroom.chat" className="font-semibold text-gray-950 underline decoration-gray-400 underline-offset-2 hover:decoration-gray-950 dark:text-white dark:hover:decoration-white">
-              Email sales@mindroom.chat
-            </a>
-          </p>
         </div>
       </section>
 
@@ -765,7 +633,7 @@ export default function LandingPage() {
               Run MindRoom <em className="not-italic text-brand-200">today.</em>
             </h2>
             <p className="mt-4 max-w-2xl text-base leading-7 text-white/85">
-              Install it with one command, read the docs, or let us host it for you.
+              Install it on your computer with one command.
             </p>
           </div>
           <div className="flex flex-col gap-3 sm:flex-row">
@@ -777,9 +645,6 @@ export default function LandingPage() {
               <GitBranch className="h-4 w-4" />
               View on GitHub
             </a>
-            <Link href="/auth/signup" className={darkSecondaryCtaClass}>
-              Try hosted
-            </Link>
           </div>
         </div>
       </section>

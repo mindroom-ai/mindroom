@@ -14,6 +14,7 @@ from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, cast
 
 from mindroom import yaml_io
+from mindroom.config.worker_backend import WorkerBackendError
 from mindroom.constants import config_relative_path, resolve_config_relative_path
 from mindroom.logging_config import get_logger
 from mindroom.path_confinement import open_directory_within_root, open_regular_file_at, open_regular_file_within_root
@@ -25,7 +26,6 @@ from mindroom.tool_system.worker_routing import (
     worker_log_id,
     written_by_other_workers,
 )
-from mindroom.workers.backend import WorkerBackendError
 from mindroom.workers.backends._dedicated_worker_common import stable_json_digest
 from mindroom.workers.worker_retirement import open_worker_state_root
 from mindroom.workspaces import (

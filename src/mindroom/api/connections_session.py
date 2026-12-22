@@ -44,11 +44,14 @@ from mindroom.origins import (
 if TYPE_CHECKING:
     from collections.abc import Callable, Coroutine
 
+    from mindroom.api.connection_agents import ConnectionUserContext
+
 __all__ = [
     "SIGN_IN_NOT_ALLOWED",
     "SignInRoute",
     "current_session",
     "hand_off",
+    "require_visible_connections_user",
     "router",
     "set_portal_cookie",
     "sign_in",
@@ -61,7 +64,10 @@ SIGN_IN_NOT_ALLOWED = "Connections sign-in is not allowed from this client"
 
 
 class SignInRoute(APIRoute):
-    """Connections sign-in route that never echoes invalid request bodies."""
+    """A secret-bearing Connections route that never echoes invalid request bodies."""
+
+    validation_detail = "Invalid sign-in request"
+    validation_status = 401
 
     def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
         """Wrap the default handler to redact validation failures."""
@@ -73,8 +79,8 @@ class SignInRoute(APIRoute):
             except RequestValidationError:
                 # FastAPI's default validation response echoes the submitted input, including the token.
                 return JSONResponse(
-                    {"detail": "Invalid sign-in request"},
-                    status_code=401,
+                    {"detail": self.validation_detail},
+                    status_code=self.validation_status,
                     headers=CONNECTIONS_HEADERS,
                 )
 
@@ -137,13 +143,18 @@ async def verified_connections_user(openid_token: MatrixOpenIDToken, request: Re
         matrix_user_id = await verify_matrix_openid(openid_token, paths, request_origin=str(request.base_url))
     except MatrixOpenIDError as error:
         raise HTTPException(error.status_code, error.detail, headers=CONNECTIONS_HEADERS) from error
-    # Any homeserver user can obtain a valid token, so only users with portal access get a session.
+    require_visible_connections_user(request, matrix_user_id)
+    return matrix_user_id
+
+
+def require_visible_connections_user(request: Request, matrix_user_id: str) -> ConnectionUserContext:
+    """Resolve the current Connections user and require at least one visible agent."""
     app_state = get_app_state(request.app)
     snapshot = config_lifecycle.bind_current_request_snapshot(request)
     user = resolve_connection_user(snapshot, matrix_user_id, membership_index=app_state.runtime.agent_reply_memberships)
     if not user.visible_agent_names:
         raise HTTPException(403, "No connections are available for this account", headers=CONNECTIONS_HEADERS)
-    return matrix_user_id
+    return user
 
 
 def set_portal_cookie(response: Response, name: str, value: str, *, max_age: int) -> None:
@@ -229,7 +240,7 @@ async def current_session(request: Request, response: Response) -> _SignedIn | J
     that Chat opened but that got no answer from Chat signs in there rather than trusting an existing session.
     """
     paths = config_lifecycle.bind_current_request_snapshot(request).runtime_paths
-    sign_in_url = connections_sign_in_page(paths)
+    sign_in_url = connections_sign_in_page(paths, str(request.base_url))
     try:
         auth_user = await require_connections_user(request)
     except HTTPException as error:

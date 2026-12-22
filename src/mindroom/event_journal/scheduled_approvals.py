@@ -59,6 +59,7 @@ ScheduledCallRefusal = Literal[
     "used",
     "late",
     "arguments",
+    "placement",
     "left_room",
 ]
 # Completed means the call ran and returned; failed means it raised or the tool-call policy declined it before it ran.
@@ -92,6 +93,7 @@ class ScheduledCallClaim:
     tool_name: str
     arguments_json: str
     provenance: dict[str, object]
+    placement_digest: str | None = None
 
 
 def scheduled_call_run_id(task_id: str) -> str:
@@ -109,6 +111,7 @@ def _binding(transaction: Transaction, principal_id: str, task_id: str) -> Row |
     return transaction.fetchone(
         """
         SELECT scheduled.*, calls.decision, calls.resolved_by, calls.resolved_at_ns, calls.approved_scope,
+               calls.arguments_digest,
                (SELECT MIN(events.card_event_id)
                 FROM approval_cards AS cards
                 JOIN approval_card_events AS events
@@ -320,6 +323,8 @@ def claim(
     refusal = _refusal(row, call, arguments_json, now_ns)
     if refusal is not None:
         return refusal
+    if row["arguments_digest"] != receipt.arguments_digest:
+        return "placement"
     if receipt.tool_call_id != call.task_id or receipt.payload.get("tool_name") != call.tool_name:
         msg = f"Scheduled call receipt {receipt.delivery_id!r} names another call"
         raise ValueError(msg)
@@ -379,6 +384,7 @@ def claim(
         tool_name=call.tool_name,
         arguments_json=arguments_json,
         provenance=provenance,
+        placement_digest=receipt.arguments_digest,
     )
 
 

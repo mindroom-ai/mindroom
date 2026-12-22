@@ -216,6 +216,7 @@ class RefusedCall:
     execution: ToolExecution
     answer: Message
     counts: bool
+    malformed_arguments: bool = False
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -315,6 +316,11 @@ def _service_refusal(
     return None
 
 
+def clear_tool_call_arguments(call: Mapping[str, Any]) -> dict[str, Any]:
+    """Copy a call for replay with empty arguments, keeping its identity and provider metadata."""
+    return {**call, "function": {**(call.get("function") or {}), "arguments": "{}"}}
+
+
 def plan_tool_batch(
     tool_calls: Sequence[Mapping[str, Any]],
     functions: Mapping[str, ToolFunction],
@@ -352,7 +358,8 @@ def plan_tool_batch(
         arguments = parse_tool_arguments(function_data.get("arguments"), function)
         if isinstance(arguments, ToolArgumentError):
             logger.warning("invalid_tool_arguments", entity=entity, tool_name=name, reason=arguments.reason)
-            calls.append(_refused(call_id, function.name, arguments.error_text, None, counts=False))
+            refused = _refused(call_id, function.name, arguments.error_text, None, counts=False)
+            calls.append(replace(refused, malformed_arguments=True))
             continue
         if service_error := _service_refusal(function, arguments, definitions):
             calls.append(_refused(call_id, function.name, service_error, arguments, counts=False))
@@ -390,10 +397,20 @@ def plan_tool_batch(
         if is_goal_start(function) and (refusal := _goal_start_refusal(function, arguments or {}, len(tool_calls))):
             calls.append(_refused(call_id, function.name, refusal, arguments, counts=True))
             continue
-        calls.append(
-            PlannedCall(function=function, execution=function.planned_execution(call_id, arguments), index=index),
-        )
+        calls.append(_plan_call(function, call_id, arguments, index))
     return ToolBatch(calls=tuple(calls), refused_for_failures=tuple(refused_for_failures))
+
+
+def _plan_call(
+    function: ToolFunction,
+    call_id: str,
+    arguments: dict[str, Any] | None,
+    index: int,
+) -> PlannedCall | RefusedCall:
+    execution = function.planned_execution(call_id, arguments)
+    if execution.is_error:
+        return RefusedCall(execution=execution, answer=tool_result_message(execution), counts=True)
+    return PlannedCall(function=function, execution=execution, index=index)
 
 
 def answered_tool_batch(answers: Sequence[Message]) -> ToolBatch:
@@ -522,7 +539,7 @@ async def _run_call(
 ) -> None:
     """Run one call, hand over its progress while it runs, record its outcome, and hand it over with its result."""
     execution = call.execution
-    context = run.call_context(execution.tool_call_id, human_approved=execution.human_approved)
+    context = run.call_context(execution.tool_call_id, execution=execution)
     read_only = call.function.is_read_only_call(execution.tool_args)
     async with display_progress(
         lambda text: emit(ToolProgress(execution.tool_call_id, text)),
@@ -614,6 +631,7 @@ __all__ = [
     "RefusedCall",
     "ToolBatch",
     "answered_tool_batch",
+    "clear_tool_call_arguments",
     "count_tool_failures",
     "count_tool_refusals",
     "decline_planned_call",

@@ -19,9 +19,9 @@ from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.approval import inbound as approval_inbound
 from mindroom.approval import manager as approval_manager
 from mindroom.approval import plugin_decisions
+from mindroom.approval.card_actions import handle_matrix_approval_action
 from mindroom.approval.hook_events import ApprovalHookEvents
 from mindroom.approval.plugin_decisions import bind_tool_approval_decisions
-from mindroom.approval.tool_approval import handle_matrix_approval_action
 from mindroom.config.main import Config
 from mindroom.event_journal import approval_calls
 from mindroom.event_journal.approval_calls import ApprovalDecision
@@ -63,8 +63,8 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable
     from pathlib import Path
 
+    from mindroom.approval.card_actions import MatrixApprovalAction
     from mindroom.approval.manager import ApprovalActionResult, ApprovalManager
-    from mindroom.approval.tool_approval import MatrixApprovalAction
     from mindroom.event_journal.approval_calls import BackgroundApprovalDecision, CallKey
     from mindroom.event_journal.approval_cards import ApprovalCardView
     from mindroom.event_journal.store import EventJournalStore

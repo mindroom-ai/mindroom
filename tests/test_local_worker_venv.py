@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 
 from mindroom.api.sandbox_exec import resolve_subprocess_worker_context
-from mindroom.workers.backend import WorkerBackendError
+from mindroom.config.worker_backend import WorkerBackendError
 from mindroom.workers.backends import local as local_workers
 from tests.support.common import requires_linux
 

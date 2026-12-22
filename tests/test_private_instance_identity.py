@@ -118,7 +118,7 @@ def test_ensure_uses_no_lock_for_an_existing_matching_identity(
         msg = "steady-state identity lookup took the creation lock"
         raise AssertionError(msg)
 
-    monkeypatch.setattr(private_instance_identity_store, "advisory_file_lock", unexpected_lock)
+    monkeypatch.setattr(private_instance_identity_store, "private_instance_lock", unexpected_lock)
 
     assert ensure_private_instance_identity(tmp_path, worker_key=worker_key, requester_id="requester-a") == identity
 

@@ -32,6 +32,7 @@ from mindroom import ai_runtime
 from mindroom.agent_cli.lifetime import CliTurnLifetime
 from mindroom.agent_cli.session import reload_stop_text
 from mindroom.ai_run_metadata import build_terminal_note_ai_run_metadata_content
+from mindroom.approval.placement import worker_approval_digest
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.cancellation import current_task_is_process_shutdown
 from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost
@@ -89,6 +90,7 @@ if TYPE_CHECKING:
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
     from mindroom.knowledge.search import AgentKnowledge
     from mindroom.llm.events import ReportedCall
+    from mindroom.llm.live_vision import LiveVision
     from mindroom.llm.messages import Message
     from mindroom.llm.request_context import RequestAttribution
     from mindroom.llm.runs import AnyRunRecord, ProviderCalls
@@ -171,7 +173,10 @@ def apply_exact_approval_decisions(
     for requirement, tool_call_id in zip(pending, call_ids, strict=True):
         call = decided[tool_call_id]
         if call.approved:
-            requirement.confirm(human_approved=call.human_approval_required is True)
+            requirement.confirm(
+                human_approved=call.human_approval_required is True,
+                approved_worker_digest=worker_approval_digest(call),
+            )
         else:
             requirement.reject(call.reason)
     return pending
@@ -396,6 +401,7 @@ class ResponseTurnContext:
     active_event_ids: frozenset[str] = frozenset()
     transient_enrichment_items: tuple[EnrichmentItem, ...] = ()
     runtime_context_messages: tuple[Message, ...] = ()
+    live_vision: LiveVision | None = field(default=None, repr=False, compare=False)
     system_enrichment_items: tuple[EnrichmentItem, ...] = ()
     allow_no_report_response: bool = False
     background_tool_jobs: bool = False
@@ -1298,7 +1304,12 @@ def _settle_completed_attempt(
         return settled
     if resolution.is_empty:
         if followup.quiet_empty:
-            return _CompletionSettle(keep_going=False, continuation=continuation)
+            # An explicit empty terminal result overrides the progress of a spent attempt.
+            return _CompletionSettle(
+                keep_going=False,
+                continuation=continuation,
+                reports_nothing=ctx.allow_no_report_response,
+            )
         _settle_empty_run(ctx, run, resolution, retry=followup.retry_empty)
         if followup.retry_empty:
             return _CompletionSettle(keep_going=True, continuation=continuation._next_attempt())

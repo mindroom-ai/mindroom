@@ -577,8 +577,14 @@ A user service routes only that scope's keys and accounts, so it cannot reach an
 **Names and overlap.** Config names win: saving a name that a config service already uses returns 409.
 On a host that both a config service and a user service name, the usual matching order applies, with config services before user services on a tie, so a longer user prefix takes those paths for that user only.
 
+**Disable without deleting.** User services start enabled.
+Choose **Disable service** in a service's menu to stop using its credentials, rules, and placeholders without deleting them.
+Disabling a path limit can let previously blocked requests through, possibly with another service's credentials.
+Choose **Enable service** on the disabled row to use the saved rules, key, and account permissions again.
+The API accepts `PUT /api/connections/egress/agents/{agent_name}/services/{name}/enabled` with `{"enabled": false}` to disable or `{"enabled": true}` to enable a user service.
+
 **Inactive entries.** An entry that a config service later shadows, or that no longer validates (for example after an upgrade tightened a rule), is ignored but kept, and the personal page lists it as **Inactive** with the reason and a **Delete** button.
-A shadowed entry becomes active again if the config service is removed.
+If the administrator removes the conflicting service, your entry becomes active again unless it is disabled or invalid.
 
 **Caps.** A scope can hold at most 50 user services, counting inactive ones, and a service at most 50 rules and 16 KiB.
 
@@ -649,7 +655,7 @@ Another service of the user's own (or, on a shared agent, its credential manager
 
 ## Connections pages
 
-Users see two pages: the Connections portal at `/connections` (their agents, tools, and account cards) and the personal egress page at `/connections/egress` (titled "Agent Keys").
+From the Connections workspace at `/connections`, choose **Agent Keys** or open `/connections/egress` directly.
 Both need trusted upstream auth or Matrix sign-in from MindRoom Chat.
 The portal shows how many of each agent's keys and accounts are set and links to the agent's section on the personal page, where keys are set and services are added, edited, and deleted.
 The personal page lists each agent with how many of its keys and accounts are set; expand an agent to see its services.

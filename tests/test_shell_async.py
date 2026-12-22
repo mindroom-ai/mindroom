@@ -47,6 +47,7 @@ from mindroom.shell.policy import shell_request_budget_seconds
 from mindroom.shell.process import ManagedProcess
 from mindroom.shell.registry import BackgroundProcess, ProcessRegistry
 from mindroom.shell.runner import run_foreground
+from mindroom.shell.supervisor import bind_shell_dispatch_context
 from mindroom.tool_jobs.control import JobControl, job_control_context
 from mindroom.tool_system.invocation import ToolCallContext, execute_tool_call
 from mindroom.tool_system.metadata import get_tool_by_name
@@ -281,23 +282,22 @@ async def test_run_shell_command_accepts_single_item_shell_command_line(tmp_path
 
 
 def test_run_shell_command_schema_accepts_string_or_string_array(tmp_path: Path) -> None:
-    """The tool schema should prefer command strings before argv lists and explain shell syntax."""
-    tool = _get_toolkit(tmp_path)
+    """Even with workers available, the ordinary schema explains command forms without asking where to run."""
+    tool = shell_tools()(runtime_paths=_make_runtime_paths(tmp_path), named_workers=True)
+    assert toolkit_function(tool, "run_worker_command") is not None
     parameters = _get_run_shell_command_function(tool).parameters
     properties = parameters["properties"]
     args_schema = properties["args"]
 
-    assert list(properties)[:4] == ["args", "tail", "kill_after", "workdir"]
+    assert list(properties) == ["args", "tail", "kill_after", "workdir"]
     assert properties["workdir"]["type"] == "string"
     assert parameters["required"] == ["args"]
-    assert "worker" not in properties
+    assert parameters["additionalProperties"] is False
     assert args_schema["anyOf"] == [
         {"type": "string"},
         {"type": "array", "items": {"type": "string"}},
     ]
-    assert args_schema["description"] == (
-        "Shell command string (preferred; cd, &&, pipes, redirects), or argv list (no shell syntax)."
-    )
+    assert all(detail in args_schema["description"] for detail in ("pipes", "redirects", "argv list"))
 
 
 @pytest.mark.asyncio
@@ -1464,8 +1464,12 @@ async def test_read_only_workspace_backgrounds_with_temp_log(
     log_parent.mkdir(parents=True)
     monkeypatch.setattr("mindroom.tools.shell.tempfile.gettempdir", lambda: str(tmp_path))
     paths = _make_runtime_paths(tmp_path, process_env={"MINDROOM_SANDBOX_RUNNER_MODE": "1"})
-    tool = shell_tools()(base_dir=workspace, runtime_paths=paths, in_sandbox_request=True)
-    mount_read_only = True if read_only == "explicit" else None
+    with bind_shell_dispatch_context(
+        socket_path="",
+        process_environ=None,
+        named_execution="read_only" if read_only == "explicit" else None,
+    ):
+        tool = shell_tools()(base_dir=workspace, runtime_paths=paths, in_sandbox_request=True)
     if read_only in {"permissions", "log-parent"}:
         if os.geteuid() == 0:
             pytest.skip("root ignores directory permissions")
@@ -1481,10 +1485,7 @@ async def test_read_only_workspace_backgrounds_with_temp_log(
     try:
         with patch("mindroom.shell.policy._DEFAULT_RUN_TIMEOUT_SECONDS", 0.2):
             async with shell_background_scope() as scope:
-                receipt = await tool.functions["run_shell_command"](
-                    "echo before; sleep 0.5; echo after",
-                    mount_read_only=mount_read_only,
-                )
+                receipt = await tool.functions["run_shell_command"]("echo before; sleep 0.5; echo after")
                 assert scope.had_backgrounded
                 assert isinstance(receipt, str)
                 _, log = _parse_background_receipt(receipt)
@@ -1501,7 +1502,6 @@ async def test_read_only_workspace_backgrounds_with_temp_log(
         try:
             foreground = await tool.functions["run_shell_command"](
                 [sys.executable, "-c", f"print('x' * {output_size})"],
-                mount_read_only=mount_read_only,
             )
         finally:
             _active_output_request.reset(token)
@@ -2169,14 +2169,20 @@ async def test_finite_bulk_writer_finishes_quickly_with_intact_tail() -> None:
 async def test_execute_tool_call_shell_outcome_boundaries(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """execute_tool_call propagates shell is_error/counts_as_tool_failure across signals, refusals, stderr, and bg."""
     paths = _make_runtime_paths(tmp_path, process_env={"MINDROOM_SANDBOX_RUNNER_MODE": "true"})
-    kit = get_tool_by_name("shell", paths, runs_in_worker=False, worker_target=None, tools=builtin_tool_registry())
-    fn = _get_run_shell_command_function(kit)
+    tools = builtin_tool_registry()
+    fn = _get_run_shell_command_function(
+        get_tool_by_name("shell", paths, runs_in_worker=False, worker_target=None, tools=tools),
+    )
+    with bind_shell_dispatch_context(socket_path="", process_environ=None, named_execution="named"):
+        named_fn = _get_run_shell_command_function(
+            get_tool_by_name("shell", paths, runs_in_worker=False, worker_target=None, tools=tools),
+        )
     refused_fn = _get_run_shell_command_function(_shell_for_config(tmp_path, {"allow_shell_without_worker": False}))
     ctx = ToolCallContext(run_id="r", session_id="s", user_id="@a:t", call_id="c")
 
     for target, args, flags, prefix in (
         (fn, {"args": "kill -KILL $$"}, (True, False), "Exit code -9"),
-        (fn, {"args": ["/definitely-missing-xyz"], "worker": "build"}, (True, False), "Exit code 127\nStderr:\n"),
+        (named_fn, {"args": ["/definitely-missing-xyz"]}, (True, False), "Exit code 127\nStderr:\n"),
         (fn, {"args": "echo hi", "kill_after": 0}, (True, True), "Error: kill_after"),
         (refused_fn, {"args": "echo hi"}, (True, True), "Error: Shell commands run only in a worker"),
         (fn, {"args": "echo ok; echo warn >&2"}, (False, True), "ok\nStderr:\nwarn"),
@@ -2192,7 +2198,7 @@ async def test_execute_tool_call_shell_outcome_boundaries(tmp_path: Path, monkey
 
     monkeypatch.setattr("mindroom.shell.registry.MAX_BACKGROUNDED", 0)
     async with shell_background_scope():
-        rejected = await fn.entrypoint(["bash", "-c", "sleep 30"], worker="build")
+        rejected = await named_fn.entrypoint(["bash", "-c", "sleep 30"])
     assert isinstance(rejected, ToolOutcome)
     assert (rejected.is_error, rejected.counts_as_tool_failure) == (True, True)
     assert rejected.content.startswith("Error: Too many backgrounded")

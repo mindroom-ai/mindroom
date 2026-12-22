@@ -10,6 +10,7 @@ import ssl as ssl_module
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
+from itertools import chain, islice
 from time import monotonic
 from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
 from urllib.parse import parse_qs, quote
@@ -18,6 +19,7 @@ from uuid import uuid4
 import aiohttp
 import nio
 from nio.client.base_client import _SyncItem, logged_in_async
+from nio.client.sliding_sync import live_event_count
 from nio.durable.codec import freeze_event
 from nio.store.database import DefaultStore, SqliteStore
 from yarl import URL
@@ -39,7 +41,16 @@ from mindroom.startup_errors import PermanentStartupError
 from mindroom.tls_trust import verifying_ssl_context
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, AsyncIterator, Callable, Collection, Iterator, Mapping
+    from collections.abc import (
+        AsyncGenerator,
+        AsyncIterator,
+        Awaitable,
+        Callable,
+        Collection,
+        Iterable,
+        Iterator,
+        Mapping,
+    )
     from pathlib import Path
 
     from nio.client.async_client import AsyncDataT
@@ -72,6 +83,7 @@ class _ScopedRoomSend:
     tx_id: str
     authorize: Callable[[], bool] | None
     wire_event_type: str | None
+    validate_send: Callable[[], Awaitable[None]] | None
     active: bool = True
 
 
@@ -269,6 +281,34 @@ def _same_origin_redirect(url: URL, location: str | None) -> URL | None:
     return None
 
 
+@runtime_checkable
+class _SyncWithRooms(Protocol):
+    """The room section the durable to-device hook can inspect."""
+
+    @property
+    def rooms(self) -> nio.Rooms | Mapping[str, nio.SlidingSyncRoom]:
+        """The already parsed room section."""
+        ...
+
+
+def _sync_room_evidence(
+    rooms: nio.Rooms | Mapping[str, nio.SlidingSyncRoom],
+) -> Iterator[tuple[str, bool, Iterable[object], Iterable[object]]]:
+    """Project room boundaries, state snapshots and live timeline evidence."""
+    if isinstance(rooms, nio.Rooms):
+        for room_id in chain(rooms.invite, rooms.leave):
+            yield room_id, True, (), ()
+        for room_id, room in rooms.join.items():
+            yield room_id, room.timeline.limited, room.state, room.timeline.events
+    else:
+        for room_id, room in rooms.items():
+            boundary = (
+                room.initial or room.limited or bool(room.stripped_state) or room.membership not in (None, "join")
+            )
+            start = len(room.timeline) - live_event_count(room)
+            yield room_id, boundary, room.required_state, islice(room.timeline, start, None)
+
+
 class MindRoomAsyncClient(nio.AsyncClient):
     """Matrix client for MindRoom-specific encrypted event behavior."""
 
@@ -277,6 +317,9 @@ class MindRoomAsyncClient(nio.AsyncClient):
     _transport_failure_logged = False
     cross_signed_device_id: str | None = None
     on_matrix_http_event: Callable[[nio.AuthenticatedToDeviceEvent], asyncio.Task[None] | None] | None = None
+    on_sync_room_evidence: (
+        Callable[[MindRoomAsyncClient, str, bool, Iterable[object], Iterable[object]], None] | None
+    ) = None
     _matrix_http_pending: list[nio.AuthenticatedToDeviceEvent] | None = None
     _matrix_http_delivery: asyncio.Task[None] | None = None
     _matrix_http_closes = 0
@@ -286,6 +329,11 @@ class MindRoomAsyncClient(nio.AsyncClient):
         # transaction. Never yield a clear RPC to the record freezer (even for
         # malformed or unauthenticated RPCs). Deliver best-effort after commit.
         durable = self._durable_session
+        if durable is not None and (inspect_room := self.on_sync_room_evidence) is not None:
+            # The durable hook gives us the parsed room section before recovery can page missing history.
+            assert isinstance(response, _SyncWithRooms)
+            for room_id, boundary, state, timeline in _sync_room_evidence(response.rooms):
+                inspect_room(self, room_id, boundary, state, timeline)
         # Nio calls this hook only with its sync response variants.
         for item in super()._iter_to_device(response):  # ty: ignore[invalid-argument-type]
             event = item.event
@@ -366,14 +414,16 @@ class MindRoomAsyncClient(nio.AsyncClient):
         authorize: Callable[[], bool] | None,
         *,
         wire_event_type: str | None = None,
+        validate_send: Callable[[], Awaitable[None]] | None = None,
     ) -> Iterator[None]:
-        """Fence the room-event PUT, not nio's preceding member reads or key sharing."""
+        """Fence each room-event PUT, not nio's preceding member reads or key sharing."""
         scope = _ScopedRoomSend(
             self,
             f"/rooms/{quote(room_id, safe='')}/send",
             quote(tx_id, safe=""),
             authorize,
             wire_event_type,
+            validate_send,
         )
         token = _SCOPED_ROOM_SEND.set(scope)
         try:
@@ -382,7 +432,7 @@ class MindRoomAsyncClient(nio.AsyncClient):
             scope.active = False
             _SCOPED_ROOM_SEND.reset(token)
 
-    def _room_send_authorization(self, endpoint: str, tx_id: str) -> Callable[[], bool] | None:
+    def _room_send_authorization(self, endpoint: str, tx_id: str) -> Callable[[], Awaitable[bool]] | None:
         scope = _SCOPED_ROOM_SEND.get()
         if scope is None or scope.client is not self or scope.tx_id != tx_id:
             return None
@@ -391,9 +441,25 @@ class MindRoomAsyncClient(nio.AsyncClient):
             return None
         if scope.wire_event_type is not None and event_type != quote(scope.wire_event_type, safe=""):
             raise MatrixRoomSendAbortedError
-        if (authorize := scope.authorize) is None:
+        authorize, validate_send = scope.authorize, scope.validate_send
+        if authorize is None and validate_send is None:
             return None
-        return lambda: scope.active and authorize()
+
+        def allowed() -> bool:
+            return scope.active and (authorize is None or authorize())
+
+        async def check() -> bool:
+            if not allowed():
+                return False
+            if validate_send is None:
+                return True
+            try:
+                await validate_send()
+            except Exception as error:
+                raise MatrixRoomSendAbortedError from error
+            return allowed()
+
+        return check
 
     @contextmanager
     def scoped_to_device_send(
@@ -536,7 +602,7 @@ class MindRoomAsyncClient(nio.AsyncClient):
         allow_redirects: bool,
         reject_redirects: bool,
         scoped_tx_id: str | None,
-        room_send_authorize: Callable[[], bool] | None,
+        room_send_authorize: Callable[[], Awaitable[bool]] | None,
     ) -> aiohttp.ClientResponse:
         """Send with explicit timeout and redirect policy rather than nio defaults."""
         session = await self._http_session()
@@ -558,8 +624,10 @@ class MindRoomAsyncClient(nio.AsyncClient):
         ) -> aiohttp.ClientResponse:
             # Recheck live policy after the durability wait, including aiohttp's own redirects and retries.
             self._assert_transport_open()
-            if room_send_authorize is not None and not room_send_authorize():
-                raise MatrixRoomSendAbortedError
+            if room_send_authorize is not None:
+                if not await room_send_authorize():
+                    raise MatrixRoomSendAbortedError
+                self._assert_transport_open()
             if scoped_tx_id is not None:
                 scope = self._scoped_to_device(scoped_tx_id)
                 if scope is None or not scope.authorize():

@@ -62,6 +62,7 @@ from mindroom.llm.errors import (
     MALFORMED_TOOL_CALL,
     QUOTA_EXHAUSTED,
     AuthenticationFailed,
+    CodexIncludedUsageExhausted,
     ContextWindowExceeded,
     ModelSafeguardRefusal,
     ProviderError,
@@ -843,11 +844,11 @@ async def test_wire_anthropic_direct_fork_preserves_prefix_tools_thinking_and_la
         ("openai/gpt-6.2-sol", {"extra_body": {"route": "fallback"}}, "model_not_pinned"),
         ("openai/gpt-6.2-sol", {"preset": "@preset/fast"}, "model_not_pinned"),
         (
-            "anthropic/claude-opus-5.5",
+            "anthropic/claude-opus-5.6",
             {"tools": [{"type": "function", "function": {"name": "search"}, "cache_control": {"type": "ephemeral"}}]},
             "authored_cache_markers",
         ),
-        ("anthropic/claude-opus-5.5", {}, "cache_cold"),
+        ("anthropic/claude-opus-5.6", {}, "cache_cold"),
     ],
 )
 async def test_wire_idle_fork_skips_when_model_or_cache_at_dispatch_is_unproven(
@@ -907,9 +908,9 @@ async def test_wire_idle_fork_skips_when_model_or_cache_at_dispatch_is_unproven(
 @pytest.mark.parametrize(
     ("model_id", "cache_details", "idle_sends"),
     [
-        ("~anthropic/claude-opus-5.5", {"cached_tokens": 0, "cache_write_tokens": 0}, 0),
-        ("anthropic/claude-opus-5.5", {"cached_tokens": 0}, 1),
-        ("anthropic/claude-opus-5.5", {"cached_tokens": 0, "cache_write_tokens": 400}, 1),
+        ("~anthropic/claude-opus-5.6", {"cached_tokens": 0, "cache_write_tokens": 0}, 0),
+        ("anthropic/claude-opus-5.6", {"cached_tokens": 0}, 1),
+        ("anthropic/claude-opus-5.6", {"cached_tokens": 0, "cache_write_tokens": 400}, 1),
         ("openai/gpt-6.2-sol", {"cached_tokens": 0}, 1),
         ("openai/gpt-6.2-sol", {"cached_tokens": 0, "cache_write_tokens": 0}, 1),
     ],
@@ -965,7 +966,7 @@ async def test_wire_idle_fork_checks_openrouter_breakpoint_cache_usage(
 @pytest.mark.asyncio
 async def test_wire_openrouter_claude_prompt_hold_fork_is_read_only(tmp_path: Path) -> None:
     bodies: list[dict[str, Any]] = []
-    model_id = "anthropic/claude-opus-5.5"
+    model_id = "anthropic/claude-opus-5.6"
 
     def respond(request: Any) -> httpx.Response:  # noqa: ANN401
         bodies.append(json.loads(request.content))
@@ -1903,10 +1904,11 @@ async def test_fork_fallback_refusal_and_timeout_budget() -> None:
     "error",
     [
         AuthenticationFailed("bad key", provider="openai"),
+        CodexIncludedUsageExhausted("Included usage exhausted", provider="codex"),
         ProviderError("no quota", provider="openai", code=QUOTA_EXHAUSTED),
         ModelSafeguardRefusal(provider="openai"),
     ],
-    ids=["auth", "quota", "refusal"],
+    ids=["auth", "codex-exhausted", "quota", "refusal"],
 )
 async def test_warm_fork_pins_the_primary_and_uses_fallback_only_for_cold_xml(error: ProviderError) -> None:
     primary = summary_model(error, error, model_id=_ID.id, provider=_ID.provider, default=None)
@@ -1955,13 +1957,24 @@ async def test_warm_fork_auth_failure_does_not_retry_cold_without_an_eligible_fa
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", ["dispatch", "load"])
-async def test_warm_fork_auth_failure_does_not_retry_cold_after_backup_fails(failure: str) -> None:
-    auth = AuthenticationFailed("bad key", provider="openai")
+@pytest.mark.parametrize(
+    "error",
+    [
+        AuthenticationFailed("bad key", provider="openai"),
+        CodexIncludedUsageExhausted("Included usage exhausted", provider="codex"),
+    ],
+    ids=["auth", "codex-exhausted"],
+)
+@pytest.mark.parametrize("failure", ["dispatch", "load", "no-backup"])
+async def test_warm_fork_skips_primary_xml_when_backup_cannot_serve(error: ProviderError, failure: str) -> None:
     quota = ProviderError("Backup quota exhausted", provider="openai", code=QUOTA_EXHAUSTED)
     primary = summary_model("Unexpected cold retry", model_id=_ID.id, provider=_ID.provider)
     backup = summary_model(quota, default=None)
-    warm, summarizer, fork, runs = _fork_case([_raise_step(auth)], primary, xml_fallback=backup)
+    warm, summarizer, fork, runs = _fork_case(
+        [_raise_step(error)],
+        primary,
+        xml_fallback=None if failure == "no-backup" else backup,
+    )
     if failure == "load":
 
         def fail_to_load() -> Never:
@@ -1973,10 +1986,25 @@ async def test_warm_fork_auth_failure_does_not_retry_cold_after_backup_fails(fai
     with pytest.raises(ProviderError) as raised:
         await summarize_runs(summarizer, None, runs, fork=fork)
 
-    assert raised.value is (auth if failure == "load" else quota)
+    assert raised.value is (quota if failure == "dispatch" else error)
     assert len(warm.requests) == 1
     assert not primary.requests
     assert len(backup.requests) == int(failure == "dispatch")
+
+
+@pytest.mark.asyncio
+async def test_warm_fork_codex_exhaustion_skips_the_bound_active_provider() -> None:
+    error = CodexIncludedUsageExhausted("Included usage exhausted", provider="codex")
+    primary = summary_model("Unexpected cold retry", model_id=_ID.id, provider=_ID.provider)
+    warm, summarizer, fork, runs = _fork_case([_raise_step(error)], primary)
+    summarizer = replace(summarizer, fallbacks=(SummaryModel(warm, "active", 50_000),))
+
+    with pytest.raises(CodexIncludedUsageExhausted) as raised:
+        await summarize_runs(summarizer, None, runs, fork=fork)
+
+    assert raised.value is error
+    assert len(warm.requests) == 1
+    assert not primary.requests
 
 
 @pytest.mark.parametrize("backup_fails", [False, True], ids=["backup-serves", "primary-xml-last"])

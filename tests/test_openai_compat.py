@@ -65,7 +65,7 @@ from mindroom.api.openai_request_parsing import (
     openai_incompatible_agents,
 )
 from mindroom.api.openai_streaming_protocol import OpenAIJSONResponse, OpenAIStreamingResponse, error_response
-from mindroom.approval.tool_approval import shutdown_approval_runtime
+from mindroom.approval.card_actions import shutdown_approval_runtime
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.budgets.monitor import BudgetMonitor
 from mindroom.config.access import ResponderAccessConfig
@@ -952,12 +952,12 @@ class TestChatCompletions:
                     build_ai_run_metadata_content,
                     Config(
                         agents={},
-                        models={"default": ModelConfig(provider="anthropic", id="claude-sonnet-5-5")},
+                        models={"default": ModelConfig(provider="anthropic", id="claude-sonnet-5-6")},
                         router=RouterConfig(model="default"),
                     ),
                     RunRecord(
                         run_id="run-1",
-                        model="claude-sonnet-5-5",
+                        model="claude-sonnet-5-6",
                         model_provider="Anthropic",
                         metrics=RunMetrics(
                             tokens=TokenCounts(
@@ -4162,7 +4162,7 @@ class TestTeamCompletion:
             ),
             answer("Team consensus result", usage(100, 20, cache_read_tokens=1000, cache_write_tokens=200)),
             members=[("general", "GeneralAgent", member)],
-            leader_identity=ModelIdentity(id="claude-sonnet-5-5", provider="Anthropic"),
+            leader_identity=ModelIdentity(id="claude-sonnet-5-6", provider="Anthropic"),
         )
 
         with (

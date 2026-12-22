@@ -39,6 +39,12 @@ from mindroom.approval.tool_approval import (
 from mindroom.config.judgment_resolution import participation
 from mindroom.config.models import EffectiveToolConfig
 from mindroom.config.resolution import memory_backend
+from mindroom.config.worker_backend import (
+    WorkerBackendKind,
+    auxiliary_scratch_selected,
+    scratch_workers_enabled,
+    worker_backend_kind,
+)
 from mindroom.custom_tools.attachments import AttachmentTools
 from mindroom.custom_tools.code_mode import code_mode_callable
 from mindroom.custom_tools.computer_announcement import computer_announcement_middleware
@@ -108,9 +114,10 @@ from mindroom.tool_system.owner_tools import (
 )
 from mindroom.tool_system.placement import tool_placement
 from mindroom.tool_system.skills import SKILL_FUNCTION_NAMES, build_skills_toolkit
+from mindroom.tool_system.sync_entrypoint import run_sync_tool_entrypoint
 from mindroom.tool_system.tool_environment import current_shell_scratch
 from mindroom.tool_system.tool_function import OUTPUT_PATH_ARGUMENT, AdaptedToolkit, ToolGate, ToolOutcome
-from mindroom.tool_system.tool_hooks import build_tool_hook_middleware, run_sync_tool_entrypoint
+from mindroom.tool_system.tool_hooks import build_tool_hook_middleware
 from mindroom.tool_system.toolkit_connections import run_connection
 from mindroom.tool_system.toolkits import (
     adapt_toolkit,
@@ -122,9 +129,7 @@ from mindroom.tool_system.worker_routing import (
     resolve_agent_owned_path,
 )
 from mindroom.tools.filesystem import with_view_file_hint
-from mindroom.workers.backend_kinds import WorkerBackendKind, worker_backend_kind, worker_mounts_agent_workspace
-from mindroom.workers.models import SANDBOX_ALLOWED_TOOLKITS
-from mindroom.workers.named import named_workers_refusal
+from mindroom.workers.backend_kinds import worker_mounts_agent_workspace
 from mindroom.workspaces import MIND_TEMPLATE_CONTEXT_FILES, MIND_WORKSPACE_TEMPLATE, ensure_workspace_template
 
 if TYPE_CHECKING:
@@ -1325,23 +1330,27 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
         disabled_tool_names |= {name for name, tool in agent_tools.tools.entries.items() if tool.requires_native_run}
     placement = tool_placement(runtime_paths, agent_tools.tools)
     if sandboxed:
-        allowed = frozenset({"shell"}) if minimal_mode else SANDBOX_ALLOWED_TOOLKITS
         complete = agent_tools.candidates(depth=delegation_depth, room_tools=room_tools)
         resolved_tool_configs = {
             entry.name: entry
             for entry in complete
-            if entry.name in allowed
+            if (not minimal_mode or entry.name == "shell")
             and entry.name not in disabled_tool_names
-            and agent_tools.runs_in_worker(entry.name, placement)
+            and agent_tools.runs_in_sandbox(entry.name, placement)
         }
         deferred_configs: dict[str, EffectiveToolConfig] = {}
     else:
+        if scratch_workers_enabled(runtime_paths):
+            disabled_tool_names |= {
+                name for name in agent_tools.tool_names if agent_tools.ordinary_tool_route(name, placement) is None
+            }
         selected = agent_tools.candidates(
             depth=delegation_depth,
             room_tools=room_tools,
             headless_workflow=headless_workflow,
             deferred=required_tool_names if minimal_mode and not eager_deferred_tools else None,
             portable_search=portable_deferred_tools,
+            runtime_paths=runtime_paths,
         )
         resolved_tool_configs = {entry.name: entry for entry in selected if entry.name not in disabled_tool_names}
         deferred_configs = {}
@@ -1517,8 +1526,26 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
             )
             return None
 
+    implicit_shell_deferral: ToolDeferral | None = None
     for tool_name, tool_entry in resolved_tool_configs.items():
         if (entry := try_build_entry(tool_entry)) is not None:
+            if (
+                wire_deferred_tools
+                and not minimal_mode
+                and tool_name == "shell"
+                and not tool_entry.initial
+                and entry.adapted.model_visible
+                and entry.deferral is None
+            ):
+                worker = _keep_functions(entry.adapted, lambda fn: fn.name == "run_worker_command")
+                if worker.functions:
+                    ordinary = _keep_functions(entry.adapted, lambda fn: fn.name != "run_worker_command")
+                    if ordinary.functions:
+                        entries.append(replace(entry, adapted=ordinary))
+                        # Both entries share the same toolkit connection and registered identity.
+                        worker = replace(worker, connect=None, instructions=None)
+                    implicit_shell_deferral, worker = defer_entry(entry.adapted.name, worker)
+                    entry = replace(entry, adapted=worker, deferral=implicit_shell_deferral)
             entries.append(entry)
             if auto_injected_skill_manage and tool_name == "skill_manage":
                 auto_skill_manage_toolkit = entry.toolkit
@@ -1678,6 +1705,12 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
             )
             for entry in offered
         )
+        if portable_deferred_tools and not can_use_portable_search and implicit_shell_deferral is not None:
+            # The ordinary shell was eager, so keep its worker command reachable if search is disabled or filtered.
+            offered = tuple(
+                replace(entry, deferral=None) if entry.deferral is implicit_shell_deferral else entry
+                for entry in offered
+            )
         if not portable_deferred_tools or can_use_portable_search:
             deferred_offered: list[_ToolkitEntry] = []
             for entry in offered:
@@ -1724,7 +1757,7 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
         and (name := entry.adapted.functions[0].registered_toolkit) is not None
     )
     configured_routes = {
-        name: agent_tools.runs_in_worker(name, placement)
+        name: sandboxed or agent_tools.runs_in_worker(name, placement)
         for name in (*configured_names, *(name for name in deferred_configs if not config.is_tool_preset(name)))
     }
     # Keep surviving parent and peer tools local, after configured and CLI-lazy tools.
@@ -1806,16 +1839,19 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
         if sandboxed
         else (
             any(
-                function.registered_toolkit == "shell" and "worker" in function.parameters.get("properties", {})
+                (function.registered_toolkit, function.name) == ("shell", "run_worker_command")
                 for entry in offered
                 for function in entry.adapted.functions
             )
             or (
                 # A deferred shell is not built yet; use the same routing and policy checks as its schema.
-                "shell" in deferred_configs
-                and agent_tools.runs_in_worker("shell", placement)
-                and (target := agent_runtime.execution.worker_target) is not None
-                and named_workers_refusal(target.routing_agent_name, config, runtime_paths) is None
+                (deferred_shell := deferred_configs.get("shell")) is not None
+                and (narrowed_tools is None or persona_allows(narrowed_tools, "shell", "run_worker_command"))
+                and agent_tools.offers_named_worker_command(
+                    deferred_shell,
+                    runtime_paths,
+                    agent_runtime.execution.worker_target,
+                )
             )
         ),
         prompt_tools=prompt_tools,
@@ -2282,7 +2318,6 @@ def _create_sandbox_agent(
         toolkit_names=(),
         memory_root=None,
         runtime_context="",
-        named_workers=False,
         minimal_instructions=(),
         interactive_prompt="",
         output_file_policy=None,
@@ -2524,6 +2559,7 @@ def create_agent(
             runtime_paths,
             execution_identity=execution_identity,
             create=True,
+            for_tools=True,
         )
 
     agent_config = config.get_agent(agent_name)
@@ -2664,6 +2700,7 @@ def create_agent(
         model=provider,
         system_messages=(),
         toolkits=tool_assembly.toolkits,
+        thread_worker_key=agent_runtime.execution.worker_target.thread_worker_key,
         max_tool_calls_per_turn=agent.max_tool_calls_per_turn,
         max_model_calls_per_turn=agent.max_model_calls_per_turn,
     )
@@ -2757,8 +2794,14 @@ def create_agent(
                 else None
             ),
             runtime_context=_get_mind_runtime_context(agent_name, config, runtime_paths),
-            # Minimal Bash has no `worker` argument, so its prompt names the CLI command where the shell offers one.
-            named_workers=tool_assembly.named_workers,
+            # Minimal Bash stays ordinary; its prompt names the explicit worker CLI when available.
+            named_worker_mode=(
+                "scratch"
+                if scratch_workers_enabled(runtime_paths) or auxiliary_scratch_selected(runtime_paths)
+                else "workspace"
+            )
+            if tool_assembly.named_workers
+            else None,
             minimal_instructions=tuple(agent_config.minimal_instructions) if persona is None else (),
             interactive_prompt=config.get_prompt("INTERACTIVE_QUESTION_PROMPT")
             if include_interactive_questions
@@ -2772,23 +2815,27 @@ def create_agent(
         display_name=agent_config.display_name,
         tool_count=sum(entry.toolkit is not None for entry in tool_assembly.entries),
     )
-    # The agent's calls can run as jobs whenever the instance runs them, granted as the agent is now.
+    # Explicit worker calls still need exact authority for workspace transfers when jobs are disabled.
+    jobs_enabled = background_tool_jobs_enabled(config, runtime_paths)
     tool_jobs = (
         JobActor(
             name=agent_name,
             team=False,
             depth=delegation_depth,
             tools=assembled_job_tools(tool_assembly.job_sources(), authority_snapshot(config, agent_name)),
-            inline_only=execution_identity is not None
-            and execution_identity.channel == "headless"
-            and (
-                inline_tools
-                or agent_mode == "minimal"
-                or narrowed_tools is not None
-                or tool_function_filter is not None
+            inline_only=not jobs_enabled
+            or (
+                execution_identity is not None
+                and execution_identity.channel == "headless"
+                and (
+                    inline_tools
+                    or agent_mode == "minimal"
+                    or narrowed_tools is not None
+                    or tool_function_filter is not None
+                )
             ),
         )
-        if background_tool_jobs_enabled(config, runtime_paths)
+        if jobs_enabled or tool_assembly.named_workers
         else None
     )
     # A minimal CLI scheduler may not be materialized yet. Neither CLI route adds scheduling targets.
@@ -2811,6 +2858,13 @@ def create_agent(
             spec.model_functions,
             tool_assembly.tool_middleware,
             has_reader=cli_scheduler,
+            target_authority=bind_inline_call_authority({"run_worker_command": worker_tool})
+            if (
+                tool_jobs is not None
+                and (worker_tool := tool_jobs.tools.get("run_worker_command")) is not None
+                and worker_tool.function.registered_toolkit == "shell"
+            )
+            else None,
         ),
         tool_jobs=tool_jobs,
         surface=surface,

@@ -7,9 +7,10 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from mindroom.agent_cli.approval import CliApprovalCall
-from mindroom.delegation.execution import advance_hidden_delegation_call
+from mindroom.approval.placement import approval_tool_digest
+from mindroom.delegation.execution import advance_hidden_delegation_call, refuse_hidden_delegation_call
 from mindroom.delegation.state import DELEGATION_FUNCTIONS
-from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision, approval_arguments_digest
+from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision
 from mindroom.llm.runs import RunStatus
 from mindroom.response_turn import PausedAttempt, paused_attempt_from_response
 from mindroom.tool_system.tool_function import ToolGate
@@ -17,18 +18,20 @@ from mindroom.tool_system.tool_function import ToolGate
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
+    from mindroom.constants import RuntimePaths
     from mindroom.delegation.state import ChildResponseRunner
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
     from mindroom.llm.runs import RunRequirement, ToolExecution
     from mindroom.tool_system.agent_tool_calls import PreparedAgentToolBinding
 
-__all__ = ["advance_cli_delegation", "approval_calls_for_cli_pause"]
+__all__ = ["advance_cli_delegation", "approval_calls_for_cli_pause", "refuse_cli_delegation"]
 
 
 def approval_calls_for_cli_pause(
     paused: PausedAttempt,
     agent_name: str,
     resolved: Sequence[RunRequirement],
+    runtime_paths: RuntimePaths,
 ) -> tuple[ApprovalCall, ...]:
     """Return the calls of ``paused`` that a CLI approval decided, each with its ``resolved`` requirement's decision.
 
@@ -38,13 +41,15 @@ def approval_calls_for_cli_pause(
     calls: list[ApprovalCall] = []
     for requirement in resolved:
         tool = requirement.tool_execution
+        toolkit = paused.toolkit_owners.get((invoking_agent, tool.tool_name))
         calls.append(
             ApprovalCall(
                 tool_call_id=tool.tool_call_id,
                 tool_name=tool.tool_name,
                 invoking_agent=invoking_agent,
-                toolkit_name=paused.toolkit_owners.get((invoking_agent, tool.tool_name)),
-                arguments_digest=approval_arguments_digest(tool.tool_args),
+                toolkit_name=toolkit,
+                arguments_digest=tool.approved_worker_digest
+                or approval_tool_digest(tool.tool_name, tool.tool_args, runtime_paths, toolkit_name=toolkit),
                 expires_at_ns=0,
                 decision=ApprovalDecision.APPROVED if requirement.confirmation else ApprovalDecision.DENIED,
                 reason=tool.confirmation_note,
@@ -123,3 +128,30 @@ async def advance_cli_delegation(
             delegation_depth=delegation_depth,
         ).to_dict(),
     )
+
+
+async def refuse_cli_delegation(
+    binding: PreparedAgentToolBinding,
+    requirement: RunRequirement,
+    *,
+    reason: str,
+    on_event: Callable[[object], None],
+) -> bool:
+    """Close a live child wait without granting dispatch from a refused catalog."""
+    catalog = binding.catalog
+    response, pause_id = catalog.record, requirement.tool_execution.pause_id
+    if response is None or pause_id is None:
+        return False
+    context = catalog.runtime_context
+    with catalog.tool_scope():
+        return await refuse_hidden_delegation_call(
+            pause_id,
+            response=response,
+            store=catalog.store,
+            session=catalog.session,
+            config=context.current_config if context is not None else catalog.config,
+            runtime_paths=catalog.runtime_paths,
+            execution_identity=catalog.effective_execution_identity,
+            reason=reason,
+            on_event=on_event,
+        )

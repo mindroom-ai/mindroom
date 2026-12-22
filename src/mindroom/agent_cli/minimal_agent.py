@@ -188,7 +188,7 @@ def minimal_turn(
         skill_names=[skill.name for skill in surface.skill_toolkit.skills] if surface.skill_toolkit is not None else (),
         memory_root=surface.memory_root,
         runtime_context=surface.runtime_context,
-        named_workers=surface.named_workers,
+        named_worker_mode=surface.named_worker_mode,
         subagent_context=surface.subagent_context,
     )
     required = [item for item in system_enrichment if item.minimal_required]

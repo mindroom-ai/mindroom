@@ -7,6 +7,8 @@ of them added.
 
 from __future__ import annotations
 
+import base64
+import binascii
 import operator
 from dataclasses import fields
 from typing import Annotated, Any, Literal
@@ -17,12 +19,15 @@ from pydantic import (
     ConfigDict,
     Field,
     field_validator,
+    model_validator,
 )
 
 from mindroom.config.tool_aliases import canonical_tool_name
+from mindroom.inline_byte_limits import MAX_MEDIA_BYTES, MAX_MEDIA_COUNT, MAX_TOTAL_MEDIA_BYTES
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, WorkerScope
 
 __all__ = [
+    "MAX_FILE_RESPONSE_LINE",
     "WORKER_PROTOCOL_VERSION",
     "CallEnvironment",
     "CancelRequest",
@@ -41,6 +46,10 @@ __all__ = [
     "ViewFileRequest",
     "ViewFileResponse",
     "WorkerFailure",
+    "WorkerFile",
+    "WorkerFileBatch",
+    "WorkerFileRequest",
+    "WorkerFileSelection",
     "WorkerRoute",
 ]
 
@@ -63,15 +72,17 @@ __all__ = [
 # 16: ExecuteRequest config_snapshot may carry ai_policy for worker-side AI-service tool enforcement.
 # 17: agent CLI tools list accepts toolkit filtering and tools describe supports multi-function toolkits.
 # 18: /execute progress lines carry intact unclipped reports within the redaction budget, never a raw tail.
+# 19: runners recognize `thread=` keys and resolve workspace and credential scope from their normal worker key.
 # A wire model change bumps this, except an opt-in field declared with ``exclude_if``;
 # `tests/test_worker_protocol_schema.py` pins each version's schema.
-WORKER_PROTOCOL_VERSION = 18
+# 20: explicit named shell dispatch and bounded inline file transfer on /execute.
+WORKER_PROTOCOL_VERSION = 20
 
 FailureKind = Literal["tool", "worker"]
 
 
 class _WireModel(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
 
 _EXECUTION_IDENTITY_FIELDS = frozenset(field.name for field in fields(ToolExecutionIdentity))
@@ -121,6 +132,95 @@ class CallEnvironment(_WireModel):
     path_prepend: list[str] = Field(default_factory=list)
 
 
+# JSON framing, the largest base64 file set, and the ordinary shell result envelope.
+MAX_FILE_RESPONSE_LINE = 4 * ((MAX_TOTAL_MEDIA_BYTES + 2 * MAX_MEDIA_COUNT) // 3) + 8 * 1024 * 1024
+
+
+def _file_path(value: str) -> str:
+    parts = value.split("/")
+    if (
+        not value.isprintable()
+        or "\\" in value
+        or ":" in value
+        or any(not part or part.startswith(".") or len(part.encode()) > 255 for part in parts)
+        or len(value.encode()) > 1024
+    ):
+        msg = "Transfer paths must be literal non-hidden workspace-relative file paths."
+        raise ValueError(msg)
+    return value
+
+
+_WorkerFilePath = Annotated[str, Field(min_length=1, max_length=1024), AfterValidator(_file_path)]
+
+
+def _distinct_files(paths: list[str]) -> list[str]:
+    seen: set[str] = set()
+    for path in sorted(paths):
+        if path in seen or any(path[:index] in seen for index, char in enumerate(path) if char == "/"):
+            msg = "Transfer paths must not repeat or contain another file path."
+            raise ValueError(msg)
+        seen.add(path)
+    return paths
+
+
+_WorkerFilePaths = Annotated[list[_WorkerFilePath], Field(max_length=MAX_MEDIA_COUNT), AfterValidator(_distinct_files)]
+
+
+class WorkerFileSelection(_WireModel):
+    """Names in the authorized workspace, with the same names in the worker workspace."""
+
+    inputs: _WorkerFilePaths = Field(default_factory=list)
+    outputs: _WorkerFilePaths = Field(default_factory=list)
+
+
+class WorkerFile(_WireModel):
+    """One bounded inline file; bytes are never part of a tool's arguments or result."""
+
+    path: _WorkerFilePath
+    data: str = Field(max_length=4 * ((MAX_MEDIA_BYTES + 2) // 3), repr=False)
+
+
+class WorkerFileBatch(_WireModel):
+    """An entire direction of the transfer, validated before making any file visible."""
+
+    files: list[WorkerFile] = Field(max_length=MAX_MEDIA_COUNT, repr=False)
+
+    @model_validator(mode="after")
+    def _validate_batch(self) -> WorkerFileBatch:
+        _distinct_files([file.path for file in self.files])
+        if sum(len(file.data) for file in self.files) > 4 * ((MAX_TOTAL_MEDIA_BYTES + 2 * MAX_MEDIA_COUNT) // 3):
+            msg = "Worker files exceed the aggregate transfer limit."
+            raise ValueError(msg)
+        return self
+
+    def decode(self) -> dict[str, bytes]:
+        """Check base64 and exact decoded size in both directions, including zero-byte files."""
+        result = {}
+        remaining = MAX_TOTAL_MEDIA_BYTES
+        for file in self.files:
+            limit = min(remaining, MAX_MEDIA_BYTES)
+            if len(file.data) > 4 * ((limit + 2) // 3):
+                msg = "Worker files exceed the transfer size limit."
+                raise ValueError(msg)
+            try:
+                data = base64.b64decode(file.data, validate=True)
+            except (ValueError, binascii.Error):
+                data = None
+            if data is None or len(data) > limit or base64.b64encode(data).decode("ascii") != file.data:
+                msg = "Invalid or oversized worker file data."
+                raise ValueError(msg)
+            result[file.path] = data
+            remaining -= len(data)
+        return result
+
+
+class WorkerFileRequest(_WireModel):
+    """Inline inputs and the exact output set to read after successful execution."""
+
+    inputs: WorkerFileBatch = Field(repr=False)
+    outputs: _WorkerFilePaths
+
+
 class ExecuteRequest(WorkerRoute):
     """One tool call, with credentials by lease and the environment execution tools receive."""
 
@@ -140,6 +240,9 @@ class ExecuteRequest(WorkerRoute):
     run_as_job: bool = False
     # A shell call whose command's stdout and stderr stream as raw bytes while it runs, for `workers run`.
     stream_io: bool = False
+    # Internal dispatch information, never a model-facing shell argument.
+    named_shell: Literal["named", "read_only"] | None = Field(default=None, exclude_if=lambda value: value is None)
+    files: WorkerFileRequest | None = Field(default=None, exclude_if=lambda value: value is None, repr=False)
     # A sandboxed named-worker call: strips call env, workspace env hook, and shared credentials, with writable HOME.
     sandbox: bool = False
     # Turn-scoped shell background owner ID for auto-backgrounding non-job shell calls.
@@ -220,6 +323,8 @@ class ExecuteResponse(_WireModel):
     shell_backgrounded: bool = False
     # What the tool reported about a structured result, such as a command's exit status.
     metadata: dict[str, Any] | None = Field(default=None, exclude_if=operator.not_)
+
+    files: WorkerFileBatch | None = Field(default=None, exclude_if=lambda value: value is None, repr=False)
 
 
 class SaveAttachmentResponse(_WireModel):

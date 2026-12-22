@@ -21,7 +21,7 @@ from mindroom.api.agent_cli import bind_agent_cli_registry
 from mindroom.api.agent_cli import router as agent_cli_router
 from mindroom.api.app_state import EmbeddedRuntime, ExternalTriggerRuntime, ensure_app_state
 from mindroom.api.app_state import app_state as get_app_state
-from mindroom.api.auth import dashboard_cors_origins, verify_user
+from mindroom.api.auth import CONNECTIONS_USER_HEADER, dashboard_cors_origins, verify_user
 from mindroom.api.auth import router as auth_router
 from mindroom.api.auth_user import AuthUser  # noqa: TC001 - FastAPI resolves route annotations.
 from mindroom.api.budgets import router as budgets_router
@@ -33,6 +33,13 @@ from mindroom.api.config_lifecycle import ApiSnapshot, ApiState
 from mindroom.api.config_reload import router as config_reload_router
 from mindroom.api.config_schema import router as config_schema_router
 from mindroom.api.connections import router as connections_router
+from mindroom.api.connections_api_session import (
+    connections_api_cors_origins,
+    is_connections_data_path,
+)
+from mindroom.api.connections_api_session import (
+    router as connections_api_session_router,
+)
 from mindroom.api.connections_contacts import router as connections_contacts_router
 from mindroom.api.connections_model_accounts import router as connections_model_accounts_router
 from mindroom.api.connections_native import router as connections_native_router
@@ -87,10 +94,11 @@ from mindroom.logging_config import get_logger
 from mindroom.matrix.decrypt_failure import e2ee_stats
 from mindroom.matrix.health import get_matrix_sync_health_snapshot
 from mindroom.orchestration.runtime import matrix_ingestion_grace_seconds, matrix_sync_startup_timeout_seconds
-from mindroom.origins import allowed_client_origins
+from mindroom.origins import BUNDLED_CONNECTIONS_ORIGIN, allowed_client_origins
 from mindroom.personal_agents import read_personal_agent_user_ids
 from mindroom.runtime_env_policy import COMPUTER_ALLOWED_ORIGINS_ENV
 from mindroom.runtime_state import get_runtime_state
+from mindroom.tool_system.dedicated_threads import WORKER_PROXY_CALL_EXECUTOR
 from mindroom.usage.codex_connections import CodexUsageReader
 from mindroom.workers.runtime import (
     idle_worker_cleanup_owner,
@@ -154,7 +162,6 @@ _CLIENT_ORIGIN_PATHS = (
 )
 # The trailing slash keeps a sibling such as /api/pluginsX out.
 _CLIENT_ORIGIN_PREFIXES = tuple(f"{path}/" for path in _CLIENT_ORIGIN_PATHS)
-_IOS_APP_ORIGIN = "capacitor://localhost"
 _DASHBOARD_CORS_EXPOSE_HEADERS = (
     config_lifecycle.CONFIG_GENERATION_HEADER,
     config_lifecycle.CONFIG_USES_INCLUDES_HEADER,
@@ -219,7 +226,17 @@ class _RuntimeDashboardCorsMiddleware:
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         # Under a proxy's root path ``path`` starts with it, so classify the path routes match, as Starlette does.
         path = scope.get("path", "").removeprefix(scope.get("root_path", ""))
-        middleware = self._middleware_for_current_runtime(path)
+        if scope["type"] == "http" and is_connections_data_path(path):
+            # Default local-origin policy can allow arbitrarily many origins; don't cache per-Origin middleware.
+            middleware = CORSMiddleware(
+                self.app,
+                allow_origins=connections_api_cors_origins(Request(scope), self._current_runtime_paths()),
+                allow_methods=["GET", "HEAD", "POST", "PUT", "DELETE"],
+                allow_headers=["Authorization", "Content-Type", "If-None-Match", CONNECTIONS_USER_HEADER],
+                expose_headers=["WWW-Authenticate"],
+            )
+        else:
+            middleware = self._middleware_for_current_runtime(path)
         forced = _forced_response_headers(path)
         if not forced:
             await middleware(scope, receive, send)
@@ -240,7 +257,7 @@ class _RuntimeDashboardCorsMiddleware:
         paths = self._current_runtime_paths()
         if path.startswith(_NATIVE_SIGN_IN_PATH):
             # Only MindRoom Chat's iOS app calls these routes from a page, and it sends no cookies.
-            settings = _DashboardCorsSettings((_IOS_APP_ORIGIN,), allow_credentials=False)
+            settings = _DashboardCorsSettings((BUNDLED_CONNECTIONS_ORIGIN,), allow_credentials=False)
         else:
             origins = (
                 allowed_client_origins(paths, COMPUTER_ALLOWED_ORIGINS_ENV)
@@ -316,12 +333,19 @@ def _cleanup_workers_once(
     *,
     touch_live_workers: Callable[[WorkerBackend], None],
     held_worker_keys: frozenset[str] = frozenset(),
+    auxiliary_scratch: bool = False,
+    cancelled: threading.Event | None = None,
 ) -> int:
     """Run one worker maintenance pass when a backend is configured; return how many idle workers it cleaned."""
-    worker_lease = lease_configured_primary_worker_manager(runtime_paths)
+    if cancelled is not None and cancelled.is_set():
+        return 0
+    worker_lease = lease_configured_primary_worker_manager(runtime_paths, auxiliary_scratch=auxiliary_scratch)
     if worker_lease is None:
         return 0
     with worker_lease as worker_manager:
+        # First use can block in Kubernetes startup fencing, even before there is a manager to maintain.
+        if cancelled is not None and cancelled.is_set():
+            return 0
         maintenance = maintain_leased_workers(
             worker_manager,
             touch_live_workers=touch_live_workers,
@@ -348,31 +372,72 @@ async def _worker_cleanup_loop(
     *,
     touch_live_workers: Callable[[WorkerBackend], None],
     idle_poll_interval_seconds: float = 1.0,
+    auxiliary_scratch: bool = False,
 ) -> None:
     """Periodically clean idle workers using the app's current runtime paths, owning this process's cleanup meanwhile."""
-    with idle_worker_cleanup_owner():
+
+    def run_pass(
+        runtime_paths: constants.RuntimePaths,
+        held_worker_keys: frozenset[str],
+        cancelled: threading.Event | None = None,
+    ) -> None:
+        try:
+            _cleanup_workers_once(
+                runtime_paths,
+                touch_live_workers=touch_live_workers,
+                held_worker_keys=held_worker_keys,
+                auxiliary_scratch=auxiliary_scratch,
+                cancelled=cancelled,
+            )
+        except Exception:
+            # Log even if the auxiliary daemon thread finishes after its async waiter was cancelled.
+            logger.exception("Background worker cleanup failed", auxiliary_scratch=auxiliary_scratch)
+
+    with idle_worker_cleanup_owner(auxiliary_scratch=auxiliary_scratch):
         while not stop_event.is_set():
             runtime_paths = _app_runtime_paths(api_app)
-            interval_seconds = worker_cleanup_interval_seconds(runtime_paths)
-            if interval_seconds <= 0:
-                try:
-                    await asyncio.wait_for(stop_event.wait(), timeout=idle_poll_interval_seconds)
-                    break
-                except TimeoutError:
-                    continue
+            interval = worker_cleanup_interval_seconds(runtime_paths, auxiliary_scratch=auxiliary_scratch)
             try:
-                await asyncio.wait_for(stop_event.wait(), timeout=interval_seconds)
-                break
+                await asyncio.wait_for(stop_event.wait(), timeout=interval or idle_poll_interval_seconds)
             except TimeoutError:
+                if not interval:
+                    continue
+            else:
+                break
+
+            if stop_event.is_set():
+                break
+            runtime_paths = _app_runtime_paths(api_app)
+            if not worker_cleanup_interval_seconds(runtime_paths, auxiliary_scratch=auxiliary_scratch):
+                continue
+            held_worker_keys = (
+                frozenset()
+                if auxiliary_scratch
+                else active_computer_worker_keys(api_app) | active_tailnet_ssh_worker_keys(api_app)
+            )
+            if auxiliary_scratch:
+                # Await each pass, but do not make Docker's executor shutdown join stalled Kubernetes I/O.
+                cancelled = threading.Event()
                 try:
-                    await asyncio.to_thread(
-                        _cleanup_workers_once,
-                        _app_runtime_paths(api_app),
-                        touch_live_workers=touch_live_workers,
-                        held_worker_keys=active_computer_worker_keys(api_app) | active_tailnet_ssh_worker_keys(api_app),
+                    await asyncio.get_running_loop().run_in_executor(
+                        WORKER_PROXY_CALL_EXECUTOR,
+                        run_pass,
+                        runtime_paths,
+                        held_worker_keys,
+                        cancelled,
                     )
-                except Exception:
-                    logger.exception("Background worker cleanup failed")
+                finally:
+                    cancelled.set()
+            else:
+                await asyncio.to_thread(run_pass, runtime_paths, held_worker_keys)
+
+
+async def _auxiliary_scratch_cleanup_loop(stop_event: asyncio.Event, api_app: FastAPI) -> None:
+    """Report a stopped scratch loop without taking Docker and the dashboard down with it."""
+    try:
+        await _worker_cleanup_loop(stop_event, api_app, touch_live_workers=lambda _: None, auxiliary_scratch=True)
+    except Exception:
+        logger.exception("Auxiliary scratch cleanup loop stopped unexpectedly")
 
 
 def _app_context(api_app: FastAPI) -> ApiSnapshot:
@@ -394,6 +459,7 @@ def initialize_api_app(api_app: FastAPI, runtime_paths: constants.RuntimePaths) 
             snapshot=ApiSnapshot(generation=0, runtime_paths=runtime_paths),
         )
     elif config_lifecycle.publish_runtime_paths(app_state.api_state, runtime_paths):
+        app_state.connections_sessions = None
         app_state.external_trigger_runtime = None
         app_state.dictation_limiter = None
         app_state.composer_limiter = None
@@ -417,6 +483,7 @@ def unbind_embedded_runtime(api_app: FastAPI) -> None:
     bind_script_tool_broker(api_app, None)
     bind_agent_cli_registry(api_app, None)
     state = ensure_app_state(api_app)
+    state.connections_sessions = None
     state.codex_usage = None
     state.embedded = None
 
@@ -438,17 +505,24 @@ async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
     worker_cleanup = asyncio.create_task(
         _worker_cleanup_loop(stop_event, _app, touch_live_workers=runtime.script_worker_keepalive),
     )
-
-    async with gateway_lifespan(_app):
-        yield
-
-    withdraw_computer_runtime(_app)
-    stop_event.set()
-    worker_cleanup.cancel()
-    with suppress(asyncio.CancelledError):
-        await worker_cleanup
-    close_usage_export_runner(_app)
-    await close_dictation_http_client(_app)
+    scratch_cleanup = asyncio.create_task(_auxiliary_scratch_cleanup_loop(stop_event, _app))
+    try:
+        async with gateway_lifespan(_app):
+            yield
+    finally:
+        app_state.connections_sessions = None
+        withdraw_computer_runtime(_app)
+        stop_event.set()
+        worker_cleanup.cancel()
+        scratch_cleanup.cancel()
+        try:
+            # Drain the isolated scratch task before surfacing any unexpected failure from ordinary cleanup.
+            for cleanup in (scratch_cleanup, worker_cleanup):
+                with suppress(asyncio.CancelledError):
+                    await cleanup
+        finally:
+            close_usage_export_runner(_app)
+            await close_dictation_http_client(_app)
 
 
 def bind_external_trigger_runtime(
@@ -554,6 +628,7 @@ async def _commit_dashboard_save(
 # Include routers
 app.include_router(auth_router)
 app.include_router(connections_session_router)
+app.include_router(connections_api_session_router)
 app.include_router(connections_native_router)
 app.include_router(connections_router)
 app.include_router(connections_contacts_router)

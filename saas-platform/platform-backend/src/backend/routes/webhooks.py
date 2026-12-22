@@ -12,10 +12,13 @@ from backend.models import WebhookResponse
 from backend.services.instance_lifecycle import reconcile_account_instances
 from backend.services.subscription_projection import (
     PermanentEventError,
+    account_id_for_stripe_subscription,
+    invoice_subscription_id,
     maybe_timestamp_to_iso,
+    payment_row,
     subscription_fields,
     subscription_status,
-    timestamp_to_iso,
+    upsert_payment,
 )
 
 router = APIRouter()
@@ -44,19 +47,6 @@ _REDELIVERED_EVENT_TYPES = frozenset(
 )
 
 
-def _account_id_for_stripe_subscription(sb: Any, stripe_subscription_id: str) -> str | None:
-    """Return the account bound to a Stripe subscription, or None when no row uses it (for example a superseded one)."""
-    rows = (
-        sb.table("subscriptions")
-        .select("account_id")
-        .eq("stripe_subscription_id", stripe_subscription_id)
-        .limit(1)
-        .execute()
-        .data
-    )
-    return rows[0]["account_id"] if rows else None
-
-
 def _without_repeated_trial(subscription: dict) -> dict | None:
     """Return the subscription to store, or None when it duplicates an earlier trial and was cancelled.
 
@@ -71,12 +61,11 @@ def _without_repeated_trial(subscription: dict) -> dict | None:
     earlier = [other for other in history if other.trial_start is not None and (other.created, other.id) < order]
     if not earlier:
         return subscription
-    current = stripe.Subscription.retrieve(subscription["id"])
-    if current["status"] in ENDED_STRIPE_STATUSES:
+    if subscription["status"] in ENDED_STRIPE_STATUSES:
         # A redelivered event for a duplicate this handler already cancelled; the account keeps its binding.
         return None
-    if current["status"] != "trialing":
-        return current
+    if subscription["status"] != "trialing":
+        return subscription
     if any(other.status not in ENDED_STRIPE_STATUSES for other in earlier):
         logger.warning("Cancelling Stripe subscription %s: it duplicates an earlier trial", subscription["id"])
         stripe.Subscription.cancel(subscription["id"])
@@ -121,7 +110,8 @@ def handle_subscription_created(subscription: dict) -> tuple[bool, str | None]:
             )
             return True, account_id
 
-    stored = _without_repeated_trial(subscription)
+    # Creation may be delivered after the first invoice settles or an existing trial has ended.
+    stored = _without_repeated_trial(stripe.Subscription.retrieve(subscription["id"]))
     if stored is None:
         return True, account_id
     subscription_data = subscription_fields(sb, stored)
@@ -167,13 +157,13 @@ def handle_subscription_updated(subscription: dict) -> tuple[bool, str | None]:
     if current_stripe_id and current_stripe_id != subscription["id"]:
         logger.info("Ignoring update for superseded Stripe subscription %s", subscription["id"])
         return True, account_id
+    live = stripe.Subscription.retrieve(subscription["id"])
     # An update can arrive before the creation event, so it must not bind a duplicate trial either.
-    if not current_stripe_id and _without_repeated_trial(subscription) is None:
+    stored = live if current_stripe_id else _without_repeated_trial(live)
+    if stored is None:
         return True, account_id
-
-    subscription = stripe.Subscription.retrieve(subscription["id"])
-    subscription_data = subscription_fields(sb, subscription)
-    subscription_data["cancelled_at"] = maybe_timestamp_to_iso(subscription.get("canceled_at"))
+    subscription_data = subscription_fields(sb, stored)
+    subscription_data["cancelled_at"] = maybe_timestamp_to_iso(stored.get("canceled_at"))
 
     # Update subscription with tenant validation
     query = sb.table("subscriptions").update(subscription_data).eq("account_id", account_id)
@@ -200,7 +190,7 @@ def handle_subscription_deleted(subscription: dict) -> tuple[bool, str | None]:
     logger.info("Subscription deleted: %s", subscription["id"])
     sb = ensure_supabase()
 
-    account_id = _account_id_for_stripe_subscription(sb, subscription["id"])
+    account_id = account_id_for_stripe_subscription(sb, subscription["id"])
     if account_id is None:
         logger.info("Ignoring deletion of Stripe subscription %s that no account uses", subscription["id"])
         return True, None
@@ -218,52 +208,6 @@ def handle_subscription_deleted(subscription: dict) -> tuple[bool, str | None]:
     ).execute()
 
     return True, account_id
-
-
-def _invoice_subscription_id(invoice: dict) -> str | None:
-    """Return the Stripe subscription an invoice bills, or None for a one-off invoice.
-
-    Since Stripe API version 2025-03-31.basil the subscription lives under ``parent.subscription_details``;
-    the top-level ``invoice.subscription`` field no longer exists.
-    """
-    details = (invoice.get("parent") or {}).get("subscription_details") or {}
-    return details.get("subscription")
-
-
-def payment_row(sb: Any, invoice: dict) -> dict[str, Any] | None:
-    """Build the ``payments`` row for a paid invoice, or None for a one-off invoice or one no account owns.
-
-    Shared by the ``invoice.payment_succeeded`` webhook and ``backend.scripts.backfill_payments``.
-    """
-    # Skip if no subscription (one-time payments)
-    subscription_id = _invoice_subscription_id(invoice)
-    if not subscription_id:
-        return None
-
-    # Get account from customer, falling back to the account bound to the subscription
-    customer_id = invoice["customer"]
-    accounts = sb.table("accounts").select("id").eq("stripe_customer_id", customer_id).limit(1).execute().data
-    account_id = accounts[0]["id"] if accounts else _account_id_for_stripe_subscription(sb, subscription_id)
-    if account_id is None:
-        logger.warning("No account found for customer %s in payment %s", customer_id, invoice["id"])
-        return None
-
-    paid_at = (invoice.get("status_transitions") or {}).get("paid_at") or invoice["created"]
-    return {
-        "invoice_id": invoice["id"],
-        "subscription_id": subscription_id,
-        "customer_id": customer_id,
-        "account_id": account_id,  # Tenant isolation
-        "amount": invoice["amount_paid"] / 100,
-        "currency": invoice["currency"],
-        "status": "succeeded",
-        "created_at": timestamp_to_iso(paid_at),
-    }
-
-
-def upsert_payment(sb: Any, row: dict[str, Any]) -> None:
-    """Write a payment row; upserting on ``invoice_id`` keeps one row per invoice however often it is written."""
-    sb.table("payments").upsert(row, on_conflict="invoice_id").execute()
 
 
 def handle_payment_succeeded(invoice: dict) -> tuple[bool, str | None]:
@@ -292,13 +236,13 @@ def handle_payment_failed(invoice: dict) -> tuple[bool, str | None]:
     logger.info("Payment failed: %s", invoice["id"])
 
     # Skip if no subscription
-    subscription_id = _invoice_subscription_id(invoice)
+    subscription_id = invoice_subscription_id(invoice)
     if not subscription_id:
         return False, None
 
     sb = ensure_supabase()
 
-    account_id = _account_id_for_stripe_subscription(sb, subscription_id)
+    account_id = account_id_for_stripe_subscription(sb, subscription_id)
     if account_id is None:
         logger.info("Ignoring payment failure for Stripe subscription %s that no account uses", subscription_id)
         return True, None

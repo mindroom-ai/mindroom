@@ -136,7 +136,7 @@ def test_message_metrics_add_counters_and_duration_and_keep_the_first_time_to_fi
 def test_run_metrics_count_each_request_in_the_totals_and_under_its_model() -> None:
     reports = [
         (
-            "claude-opus-5-5",
+            "claude-opus-5-6",
             "Anthropic",
             MessageMetrics(
                 tokens=TokenCounts(input_tokens=10, output_tokens=2, total_tokens=12),
@@ -146,7 +146,7 @@ def test_run_metrics_count_each_request_in_the_totals_and_under_its_model() -> N
             ),
         ),
         (
-            "claude-opus-5-5",
+            "claude-opus-5-6",
             "Anthropic",
             MessageMetrics(tokens=TokenCounts(input_tokens=5, output_tokens=1, total_tokens=6, cache_read_tokens=4)),
         ),
@@ -175,7 +175,7 @@ def test_run_metrics_count_each_request_in_the_totals_and_under_its_model() -> N
                     "output_tokens": 3,
                     "total_tokens": 18,
                     "cache_read_tokens": 4,
-                    "id": "claude-opus-5-5",
+                    "id": "claude-opus-5-6",
                     "provider": "Anthropic",
                 },
                 {
@@ -195,7 +195,7 @@ def test_run_metrics_count_each_request_in_the_totals_and_under_its_model() -> N
 def test_run_metrics_add_their_totals_and_each_model_s_entry_and_keep_the_earliest_first_token() -> None:
     def opus(input_tokens: int, **counters: int) -> ModelMetrics:
         tokens = TokenCounts(input_tokens=input_tokens, **counters)
-        return ModelMetrics(tokens=tokens, id="claude-opus-5-5", provider="Anthropic")
+        return ModelMetrics(tokens=tokens, id="claude-opus-5-6", provider="Anthropic")
 
     luna = ModelMetrics(tokens=TokenCounts(input_tokens=100), id="gpt-6-luna", provider="OpenAI Chat")
     first = RunMetrics(

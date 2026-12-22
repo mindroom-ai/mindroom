@@ -491,7 +491,7 @@ async def test_a_demoted_primary_still_answers_if_the_fallback_is_skipped(skip: 
             model_name="primary",
             chain=chain,
             cooldown_key="primary",
-            allow_fallback=lambda _, **_checks: skip != "ineligible",
+            allow_fallback=lambda _: skip != "ineligible",
         ),
     )
     refused = {"primary"}
@@ -694,7 +694,7 @@ async def test_failed_primary_and_answering_fallback_keep_separate_usage_and_cos
         models={
             "paid": ModelConfig(
                 provider="anthropic",
-                id="claude-opus-5-5",
+                id="claude-opus-5-6",
                 pricing=ModelPricing(input=5, output=25),
                 fallbacks=["cheap"],
             ),
@@ -717,7 +717,7 @@ async def test_failed_primary_and_answering_fallback_keep_separate_usage_and_cos
             ],
         ],
     )
-    primary.identity = ModelIdentity(id="claude-opus-5-5", provider="Anthropic")
+    primary.identity = ModelIdentity(id="claude-opus-5-6", provider="Anthropic")
     answer = Message(
         role="assistant",
         content="hi",
@@ -749,7 +749,7 @@ async def test_failed_primary_and_answering_fallback_keep_separate_usage_and_cos
     assert [
         (entry.provider, entry.id, entry.tokens.input_tokens) for entry in (record.metrics.details or {})["model"]
     ] == [
-        ("Anthropic", "claude-opus-5-5", 1_000_000),
+        ("Anthropic", "claude-opus-5-6", 1_000_000),
         ("OpenAI", "gpt-6-mini", 500_000),
     ]
     # Primary billed $5 (1M * $5/M) + fallback billed $0.50 (500k * $1/M) = $5.50.
@@ -1518,13 +1518,13 @@ async def test_same_id_backup_account_and_level_metadata() -> None:
             ),
             "opus": ModelConfig(
                 provider="anthropic",
-                id="claude-opus-5-5",
+                id="claude-opus-5-6",
                 reasoning=ReasoningConfig(levels=["medium", "xhigh"], default="medium"),
                 fallbacks=["backup"],
             ),
             "backup": ModelConfig(
                 provider="anthropic",
-                id="claude-opus-5-5",
+                id="claude-opus-5-6",
                 display_name="Backup",
                 reasoning=ReasoningConfig(levels=["medium", "xhigh"], default="medium"),
             ),
@@ -1575,7 +1575,7 @@ async def test_same_id_backup_account_and_level_metadata() -> None:
 
     # 2. @level preserved on fallback metadata.
     level_meta = build_ai_run_metadata_content(
-        record=RunRecord(run_id="r2", model="claude-opus-5-5", model_provider="Anthropic", model_name="backup@xhigh"),
+        record=RunRecord(run_id="r2", model="claude-opus-5-6", model_provider="Anthropic", model_name="backup@xhigh"),
         config=config,
         model_name="opus@xhigh",
         session_id="s1",
@@ -1584,7 +1584,7 @@ async def test_same_id_backup_account_and_level_metadata() -> None:
     assert level_meta["model"] == {
         "config": "backup@xhigh",
         "display_name": "Backup (xhigh)",
-        "id": "claude-opus-5-5",
+        "id": "claude-opus-5-6",
         "provider": "Anthropic",
         "fallback_from": "opus@xhigh",
     }
@@ -1709,7 +1709,7 @@ async def test_build_model_provider_enforces_exact_level_on_budget_fallback(
     assert calls == ["paid@low"]
 
 
-def test_named_codex_fallbacks_keep_the_requested_connection_across_api_hops() -> None:
+def test_named_codex_fallbacks_traverse_all_configured_routes_across_api_hops() -> None:
     named = {"provider": "codex", "id": "one-upstream", "extra_kwargs": {"auth_scope": "user", "connection": "work"}}
     config = Config(
         models={
@@ -1721,23 +1721,5 @@ def test_named_codex_fallbacks_keep_the_requested_connection_across_api_hops() -
             "api": ModelConfig(provider="openai", id="approved", fallbacks=["personal", "default", "shared"]),
         },
     )
-    assert config.fallback_references("work") == ["api", "work_alias"]
-    assert config.fallback_references("api") == ["default", "shared"]
-
-
-@pytest.mark.parametrize("fallback", ["work", "shared", "api_with_shared_chain"])
-def test_budget_substitution_cannot_change_codex_connections(fallback: str) -> None:
-    models = {
-        "work": ModelConfig(
-            provider="codex",
-            id="same",
-            pricing=ModelPricing(input=1, output=1),
-            extra_kwargs={"auth_scope": "user", "connection": "work"},
-        ),
-        "shared": ModelConfig(provider="codex", id="same"),
-        "api_with_shared_chain": ModelConfig(provider="openai", id="approved", fallbacks=["shared"]),
-        "api": ModelConfig(provider="openai", id="approved"),
-    }
-    with pytest.raises(ValidationError, match="cannot switch Codex connections"):
-        Config(models=models, budgets=BudgetsConfig(fallback_model=fallback))
-    assert Config(models=models, budgets=BudgetsConfig(fallback_model="api")).budgets is not None
+    assert config.fallback_references("work") == ["api", "personal", "default", "shared", "work_alias"]
+    assert config.fallback_references("api") == ["personal", "default", "shared"]

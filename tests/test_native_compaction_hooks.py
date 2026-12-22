@@ -20,6 +20,7 @@ from mindroom.hooks.context import CompactionHookContext, TranscriptLine
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.registry import HookRegistry
 from mindroom.hooks.types import EVENT_COMPACTION_AFTER, EVENT_COMPACTION_BEFORE
+from mindroom.llm.live_vision import LiveVision
 from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import Capabilities, ModelIdentity, ModelRequest, NativeCompactionReplay, TurnCompleted
@@ -548,3 +549,24 @@ async def test_native_hook_fast_path_error_isolation_and_cancellation(tmp_path: 
         pytest.raises(asyncio.CancelledError),
     ):
         await _run_native(config, full_ctx, [ckpt], [Message(role="user", content="Hi")])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("supported", [False, True])
+async def test_live_image_does_not_expand_a_sized_native_checkpoint(*, supported: bool) -> None:
+    """The loop never swaps out a sized checkpoint just to append an ephemeral frame."""
+    checkpoint = _ckpt_msg(items=[{"type": "compaction", "id": "cmp_1", "encrypted_content": "opaque-bytes"}])
+    model = ScriptedModel(
+        turns=[[TurnCompleted(message=Message(role="assistant", content="Done."))]],
+        capabilities=Capabilities(live_screen=supported),
+    )
+    await run_loop(
+        spec(model),
+        [Message(role="user", content="Earlier"), checkpoint, Message(role="user", content="Read this")],
+        hooks=LoopHooks(live_vision=LiveVision("turn", lambda: None)),
+        request_template=_TEMPLATE,
+    )
+    [request] = model.requests
+    assert request.live_vision is None
+    assert request.native_compaction == _NATIVE
+    assert not request.portable_replay

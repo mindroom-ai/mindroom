@@ -55,6 +55,7 @@ from mindroom.providers.openai.chat_wire import (
     ChatWire,
     configured_chat_native_tool_kind,
     deepseek_request_thinks,
+    preload_sdk_endpoint,
 )
 from mindroom.providers.openai.codex_auth import (
     CodexAuthError,
@@ -68,6 +69,7 @@ from mindroom.providers.openai.codex_auth import (
     without_codex_auth_headers,
 )
 from mindroom.providers.openai.kimi_auth import KIMI_BASE_URL, KimiAuthError, borrow_kimi_token
+from mindroom.providers.openai.live_image import supports_live_image
 from mindroom.providers.openai.responses import CodexClientAuth, ResponsesAdapter, recover_sticky_replay
 from mindroom.providers.openai.responses_wire import ResponsesWire
 from mindroom.providers.openai.settings import (
@@ -105,7 +107,6 @@ __all__ = [
     "check_extra_kwargs_values",
     "configured_openai_local_tokenizer",
     "supports_tool_free_requests",
-    "validate_paid_overflow_endpoint",
 ]
 
 logger = get_logger(__name__)
@@ -322,24 +323,6 @@ def _route_base_url(
     return configured or route.base_url or ""
 
 
-def validate_paid_overflow_endpoint(model: ModelConfig, runtime_paths: RuntimePaths) -> None:
-    """Reject a paid route redirected by a runtime endpoint override."""
-    route = provider_route(model.provider)
-    extra = model.extra_kwargs or {}
-    if (
-        route not in {"openai", "openrouter"}
-        or _route_base_url(
-            route,
-            extra.get("client_params"),
-            extra.get("base_url"),
-            runtime_paths,
-        ).rstrip("/")
-        != _CHAT_ROUTES[route].base_url
-    ):
-        msg = "paid_overflow targets must use the official OpenAI or OpenRouter endpoint"
-        raise ValueError(msg)
-
-
 def configured_openai_local_tokenizer(model: ModelConfig, model_id: str, runtime_paths: RuntimePaths) -> bool:
     """Make the same tokenizer decision for a model whose adapter has not been built."""
     route = provider_route(model.provider)
@@ -495,6 +478,12 @@ def check_extra_kwargs_values(extra_kwargs: Mapping[str, object]) -> None:
         raise ValueError(msg)
 
 
+def _preload_sdk_endpoint(endpoint: Literal["chat", "responses"]) -> None:
+    from mindroom.providers.openai import sdk_client  # noqa: F401, PLC0415 - load the client at model build time
+
+    preload_sdk_endpoint(endpoint)
+
+
 def _build_chat(route_key: str, model_config: ModelConfig, runtime: ProviderRuntime) -> ChatAdapter:
     route = _CHAT_ROUTES[route_key]
     extra_kwargs = dict(model_config.extra_kwargs or {})
@@ -510,6 +499,7 @@ def _build_chat(route_key: str, model_config: ModelConfig, runtime: ProviderRunt
         accepted=route.accepted,
     )
     check_extra_kwargs_values(extra_kwargs)
+    _preload_sdk_endpoint("chat")
     api_key = _configured_key(route_key, model_config, runtime)
     if route_key in {"openrouter", "zai"} and not api_key:
         logger.warning("No API key found in environment or CredentialsManager", provider=route_key)
@@ -739,6 +729,7 @@ def _build_responses(
         provider=model_config.provider,
         accepted=_RESPONSES_ACCEPTED[route_key],
     )
+    _preload_sdk_endpoint("responses")
     # One storage setting drives both request building and history replay.
     store = settings.effective_body_field("store", settings.store)
     if route_key == "codex":
@@ -776,6 +767,7 @@ def _build_responses(
         structured_output="native",
         omitted_media=frozenset({"audio"}) if openrouter else frozenset({"audio", "video"}),
         url_media=frozenset({"file", "image"}),
+        live_screen=supports_live_image(identity, settings),
         native_tool_search=openai_native_tool_search_supported(wire_route, fixed_model_id, base_url=base_url),
         native_compaction=native_compaction,
         native_compaction_on_demand=on_demand,
@@ -891,9 +883,6 @@ def build_provider(model_config: ModelConfig, runtime: ProviderRuntime) -> ChatA
     The SDK loads here, with the model, so the model's first request does not import it.
     Raises ``ValueError`` for providers outside the family and for ``extra_kwargs`` the route does not accept.
     """
-    # The registry reads this module's route tables when it is imported, so the SDK cannot load with the module.
-    import openai  # noqa: F401, PLC0415 - keep the SDK out of module import time
-
     route_key = provider_route(model_config.provider)
     if route_key not in OPENAI_FAMILY_PROVIDERS:
         msg = f"Provider {model_config.provider!r} is not an OpenAI-family provider"

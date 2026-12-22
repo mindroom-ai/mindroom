@@ -6401,7 +6401,7 @@ async def test_room_level_silent_schedule_trigger_never_replies_to_hidden_source
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("source_kind", [SILENT_SCHEDULE_SOURCE_KIND, REACTIVE_TRIGGER_SOURCE_KIND])
-async def test_a_routed_room_level_silent_wake_stays_quiet_and_replies_to_nothing(
+async def test_a_routed_room_level_silent_wake_preserves_origin_without_replying_to_the_wake(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     source_kind: str,
@@ -6438,7 +6438,7 @@ async def test_a_routed_room_level_silent_wake_stays_quiet_and_replies_to_nothin
     [request] = responder.runner.requests
     assert request.user_id == _SENDER
     assert request.silent_schedule == {**task, "trigger_event_id": event.event_id}
-    assert request.quiet is True
+    assert request.allows_no_report is True
     assert request.reply_to_event_id is None
     envelope = request.response_envelope
     assert envelope.source_kind == source_kind
@@ -6539,7 +6539,7 @@ async def test_user_message_cannot_spoof_silent_wake(tmp_path: Path, source_kind
     assert len(harness.runner.requests) == 1
     [request] = harness.runner.requests
     envelope = request.response_envelope
-    assert not request.quiet
+    assert not request.allows_no_report
     assert request.silent_schedule is None
     assert not envelope.origin.silent
     assert envelope.origin.intent is TurnIntent.USER_MESSAGE

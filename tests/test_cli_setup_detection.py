@@ -732,9 +732,9 @@ class TestCombinedClaudeCodexSetup:
     @pytest.mark.parametrize(
         ("default_pick", "expected_default_id", "expected_router", "expected_extra_keys"),
         [
-            ("sonnet", "claude-sonnet-5-5", "haiku", {"opus", "haiku", "sol", "astra", "luna"}),
+            ("sonnet", "claude-sonnet-5-6", "haiku", {"opus", "haiku", "sol", "astra", "luna"}),
             ("sol", "gpt-6.2-sol", "luna", {"sonnet", "opus", "haiku", "astra", "luna"}),
-            ("opus", "claude-opus-5-5", "haiku", {"sonnet", "haiku", "sol", "astra", "luna"}),
+            ("opus", "claude-opus-5-6", "haiku", {"sonnet", "haiku", "sol", "astra", "luna"}),
         ],
     )
     def test_combined_claude_and_codex_writes_six_valid_models_and_pins_cli_path(

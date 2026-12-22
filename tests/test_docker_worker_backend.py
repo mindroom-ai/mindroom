@@ -31,6 +31,7 @@ from mindroom.config.models import DefaultsConfig
 from mindroom.config.personal_agents import CreatedAgentEntry, GeneratedAgentEdits, PersonalAgentRoster
 from mindroom.config.plugin import PluginEntryConfig
 from mindroom.config.runtime import load_config
+from mindroom.config.worker_backend import WorkerBackendError, WorkerBackendKind, worker_backend_kind
 from mindroom.config.worker_projection import worker_config_data
 from mindroom.constants import (
     RuntimePaths,
@@ -59,14 +60,14 @@ from mindroom.tool_system.worker_routing import (
     resolve_unscoped_worker_key,
     resolve_worker_key,
     subagent_worker_key,
+    thread_worker_key,
     worker_dir_name,
     worker_log_id,
     worker_root_path,
 )
 from mindroom.workers import progress as progress_module
 from mindroom.workers import runtime as workers_runtime_module
-from mindroom.workers.backend import WorkerBackendError, WorkerBackendShuttingDownError, WorkerStartTimeoutError
-from mindroom.workers.backend_kinds import WorkerBackendKind, worker_backend_kind
+from mindroom.workers.backend import WorkerBackendShuttingDownError, WorkerStartTimeoutError
 from mindroom.workers.backends import docker as docker_backend_module
 from mindroom.workers.backends import docker_projection as docker_projection_module
 from mindroom.workers.backends.docker import (
@@ -3428,31 +3429,69 @@ def _expire_docker_worker(tmp_path: Path, worker_key: str) -> None:
     metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
 
 
-def test_docker_cleanup_removes_an_expired_subagent_worker(
+def test_docker_cleanup_caps_only_subagent_worker_idle_timeout(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """A subagent's own worker idle past the timeout is removed with its state, while its normal worker is stopped."""
-    backend, fake_client, _sync_calls = _backend(monkeypatch, tmp_path, idle_timeout_seconds=60.0)
+    """With a 24-hour general timeout, only the subagent worker expires after 30 minutes."""
+    backend, fake_client, _sync_calls = _backend(monkeypatch, tmp_path, idle_timeout_seconds=24 * 60 * 60)
     base_key = "v1:t:user_agent:alice:watcher"
     subagent_key = subagent_worker_key(base_key, "d" * 32)
+    thread_key = thread_worker_key(base_key, "!room:example.test", "$thread")
+    handles = {
+        key: backend.ensure_worker(
+            _spec(
+                backend,
+                key,
+                private_agent_names=frozenset(),
+                state_scope_worker_key=None if key == base_key else base_key,
+            ),
+            now=0.0,
+        )
+        for key in (base_key, subagent_key, thread_key)
+    }
+
+    assert backend.cleanup_idle_workers(now=29 * 60) == []
+    assert [worker.worker_key for worker in backend.cleanup_idle_workers(now=31 * 60)] == [subagent_key]
+    subagent = fake_client.containers.by_name[handles[subagent_key].worker_id]
+    assert (subagent.stopped, subagent.removed) == (1, 0)
+    assert [worker.worker_key for worker in backend.cleanup_idle_workers(now=31 * 60 + 1)] == [subagent_key]
+    assert subagent.removed == 1
+    assert worker_root_path(tmp_path, subagent_key).exists() is False
+    assert all(fake_client.containers.by_name[handles[key].worker_id].stopped == 0 for key in (base_key, thread_key))
+
+
+@pytest.mark.parametrize("thread", [False, True], ids=["subagent", "thread"])
+def test_docker_cleanup_removes_an_expired_pinned_worker(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    thread: bool,
+) -> None:
+    """A pinned worker idle past the timeout is removed with its state, while its normal worker is stopped."""
+    backend, fake_client, _sync_calls = _backend(monkeypatch, tmp_path, idle_timeout_seconds=60.0)
+    base_key = "v1:t:user_agent:alice:watcher"
+    pinned_key = (
+        thread_worker_key(base_key, "!room:example.test", "$thread")
+        if thread
+        else subagent_worker_key(base_key, "d" * 32)
+    )
     ordinary = backend.ensure_worker(_spec(backend, base_key, private_agent_names=frozenset()), now=0.0)
-    subagent = backend.ensure_worker(
-        _spec(backend, subagent_key, private_agent_names=frozenset(), state_scope_worker_key=base_key),
+    pinned = backend.ensure_worker(
+        _spec(backend, pinned_key, private_agent_names=frozenset(), state_scope_worker_key=base_key),
         now=0.0,
     )
-    for key in (base_key, subagent_key):
+    for key in (base_key, pinned_key):
         _expire_docker_worker(tmp_path, key)
 
     cleaned = backend.cleanup_idle_workers(now=100.0)
 
     # A running one is stopped like any idle worker first, and removed on the next pass.
-    assert {worker.worker_key for worker in cleaned} == {base_key, subagent_key}
-    assert fake_client.containers.by_name[subagent.worker_id].stopped == 1
-    assert fake_client.containers.by_name[subagent.worker_id].removed == 0
-    assert [worker.worker_key for worker in backend.cleanup_idle_workers(now=101.0)] == [subagent_key]
-    assert fake_client.containers.by_name[subagent.worker_id].removed == 1
-    assert worker_root_path(tmp_path, subagent_key).exists() is False
+    assert {worker.worker_key for worker in cleaned} == {base_key, pinned_key}
+    assert fake_client.containers.by_name[pinned.worker_id].stopped == 1
+    assert fake_client.containers.by_name[pinned.worker_id].removed == 0
+    assert [worker.worker_key for worker in backend.cleanup_idle_workers(now=101.0)] == [pinned_key]
+    assert fake_client.containers.by_name[pinned.worker_id].removed == 1
+    assert worker_root_path(tmp_path, pinned_key).exists() is False
     assert fake_client.containers.by_name[ordinary.worker_id].removed == 0
     assert fake_client.containers.by_name[ordinary.worker_id].stopped == 1
     assert [handle.worker_key for handle in backend.list_workers()] == [base_key]

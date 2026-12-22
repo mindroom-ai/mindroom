@@ -6,7 +6,7 @@ import asyncio
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from typing import TYPE_CHECKING
-from unittest.mock import AsyncMock, create_autospec, patch
+from unittest.mock import ANY, AsyncMock, create_autospec, patch
 
 import nio
 import pytest
@@ -92,7 +92,7 @@ async def test_configured_join_restores_schedules_for_every_bot(tmp_path: Path, 
             await bot._room_lifecycle.join_configured_rooms()
 
         mock_join.assert_awaited_once_with(bot.client, "lobby")
-        restore_room.assert_awaited_once_with(bot, "lobby")
+        restore_room.assert_awaited_once_with(bot, "lobby", on_full_state=ANY)
         assert mock_welcome.await_count == int(agent_name == ROUTER_AGENT_NAME)
 
 
@@ -119,7 +119,7 @@ async def test_router_restores_tasks_without_rejoining_existing_room(tmp_path: P
         assert leftovers == {"!unlisted:localhost"}
         joined_rooms.assert_awaited_once()
         mock_join.assert_not_awaited()
-        restore_room.assert_awaited_once_with(bot, "lobby")
+        restore_room.assert_awaited_once_with(bot, "lobby", on_full_state=ANY)
         mock_welcome.assert_awaited_once_with("lobby")
 
 

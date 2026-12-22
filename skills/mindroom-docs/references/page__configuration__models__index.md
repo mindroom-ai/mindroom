@@ -5,7 +5,7 @@ Public page: https://docs.mindroom.chat/configuration/models/
 Choose a task or match the URL fragment:
 
 - Providers, model fields & examples: `page__configuration__models__providers-model-fields-examples.md`
-  `#model-configuration` `#supported-providers` `#model-config-fields` `#long-context-pricing` `#configuration-examples` `#claude-55-fable-and-mythos-limits`
+  `#model-configuration` `#supported-providers` `#model-config-fields` `#long-context-pricing` `#configuration-examples` `#claude-56-fable-and-mythos-limits`
 
 - Environment variables & file-based secrets: `page__configuration__models__environment-variables-file-based-secrets.md`
   `#environment-variables` `#file-based-secrets`
@@ -14,7 +14,7 @@ Choose a task or match the URL fragment:
   `#openai-api-models` `#orcarouter-via-the-openai-compatible-endpoint`
 
 - Codex with ChatGPT login: `page__configuration__models__codex-with-chatgpt-login.md`
-  `#codex-models-with-chatgpt-login` `#separate-work-and-personal-codex-sign-ins` `#stop-codex-before-continuing-on-paid-credits` `#use-a-paid-api-after-verified-codex-exhaustion`
+  `#codex-models-with-chatgpt-login` `#separate-work-and-personal-codex-sign-ins` `#stop-codex-before-continuing-on-paid-credits`
 
 - Kimi with Kimi Code login: `page__configuration__models__kimi-with-kimi-code-login.md`
   `#kimi-models-with-kimi-code-login`

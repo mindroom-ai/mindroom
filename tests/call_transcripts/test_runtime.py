@@ -6,24 +6,36 @@ import asyncio
 import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import nio
 import pytest
 
-from mindroom.call_transcripts.service import (
-    CallRefusedError,
-    CallTranscript,
-    CallTranscriptService,
-    TranscriptMessage,
-)
+from mindroom.call_transcripts.access import CallRefusedError
+from mindroom.call_transcripts.service import CallTranscript, CallTranscriptService, TranscriptMessage
 from mindroom.call_transcripts.store import CallTranscriptStore
 from mindroom.config.calls import CallsConfig, CallTranscriptsConfig
 from mindroom.config.main import Config
+from mindroom.config.personal_agents import (
+    PersonalAgentRoster,
+    PersonalAgentRosterEntry,
+    personal_agent_roster_path,
+    read_personal_agent_roster,
+)
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import ROUTER_AGENT_NAME
+from mindroom.matrix.personal_room_store import (
+    PERSONAL_ROOM_OWNERSHIP_EVENT,
+    PersonalRoomRecord,
+    personal_room_ownership,
+    personal_room_record_path,
+    write_personal_room,
+)
+from mindroom.matrix_content_keys import CALL_TRANSCRIPT_CONTENT_KEY
 from mindroom.orchestration.call_transcripts_runtime import CallTranscriptsRuntimeCoordinator
 from mindroom.orchestrator import _MultiAgentOrchestrator
-from tests.call_transcripts.test_service import FakeAgentCall
+from mindroom.startup_errors import PermanentStartupError
+from tests.call_transcripts.test_service import FakeAgentCall, FakeClock, FakeTranscriber, _wav
 from tests.runtime_fixture_helpers import test_runtime_paths
 
 if TYPE_CHECKING:
@@ -671,3 +683,415 @@ def test_the_api_finds_agent_calls_among_the_runtimes_current_bots(
     agent_room = lent.agent_call_room(ROOM)
     assert agent_room is not None
     assert agent_room.call is None
+
+
+def _private_capture(
+    tmp_path: Path,
+    *,
+    template: bool = False,
+) -> tuple[RuntimePaths, Config, MagicMock, list[dict[str, object]]]:
+    """Configure an existing private assistant DM with its authoritative record and fresh Matrix state."""
+    paths = test_runtime_paths(tmp_path)
+    data: dict[str, object] = {
+        "calls": {"transcripts": {"enabled": True}},
+        "models": {"default": {"provider": "openai", "id": "placeholder"}},
+        "rooms": {"lobby": {}},
+        "agents": {"assistant": {"display_name": "Assistant"}},
+        "personal_rooms": {"agent": "assistant", "onboarding_rooms": ["lobby"]},
+    }
+    if template:
+        entry = PersonalAgentRosterEntry(
+            template="per_user",
+            user_id=ANN,
+            username="ann",
+            agent_name="assistant",
+            matrix_username=None,
+            user_display_name="Ann",
+            source_room_id=OTHER_ROOM,
+        )
+        roster_path = personal_agent_roster_path(paths)
+        roster_path.parent.mkdir(parents=True, exist_ok=True)
+        roster_path.write_text(PersonalAgentRoster(entries=[entry]).model_dump_json())
+        data["agents"] = {}
+        data["personal_agents"] = {"per_user": {"agent": {"display_name": "Assistant"}}}
+        data["personal_rooms"] = {"agent": "per_user", "onboarding_rooms": ["lobby"]}
+    config = validate_config_with_runtime(data, paths)
+    record = PersonalRoomRecord(user_id=ANN, alias="#dm:example.org", source_room_id=OTHER_ROOM, room_id=ROOM)
+    write_personal_room(personal_room_record_path(paths, "assistant", ANN), record)
+    assistant = "@mindroom_assistant:example.org"
+    agent = _router(user_id=assistant)
+    agent.agent_name = "assistant"
+    agent.runtime_paths = paths
+    agent.client.room_get_visibility.return_value = nio.RoomGetVisibilityResponse(ROOM, "private")
+    agent.client.room_send.return_value = nio.RoomSendResponse("$row", ROOM)
+
+    def event(kind: str, content: dict[str, object], *, key: str = "") -> dict[str, object]:
+        return {"type": kind, "state_key": key, "sender": assistant, "content": content}
+
+    events = [
+        event("m.room.create", {"room_version": "12"}),
+        event(PERSONAL_ROOM_OWNERSHIP_EVENT, personal_room_ownership(ANN, assistant)),
+        event("m.room.member", {"membership": "join"}, key=ANN),
+        event("m.room.member", {"membership": "join"}, key=assistant),
+        event("m.room.join_rules", {"join_rule": "invite"}),
+        event("m.room.history_visibility", {"history_visibility": "invited"}),
+        event("m.room.power_levels", {}),
+    ]
+    agent.client.room_get_state.side_effect = lambda room_id: nio.RoomGetStateResponse(
+        events=list(events),
+        room_id=room_id,
+    )
+    return paths, config, agent, events
+
+
+@pytest.mark.asyncio
+async def test_external_capture_can_start_in_a_personal_assistant_dm_without_an_owner_bot(tmp_path: Path) -> None:
+    """No MatrixRTC configuration or owner in the DM is needed; the joined assistant posts the call."""
+    paths, config, agent, events = _private_capture(tmp_path)
+    coordinator = _coordinator(paths, lambda: config, _Sleeps())
+    service = coordinator.service()
+    assert service is not None
+    _bind(coordinator, config, {"assistant": agent})
+    try:
+        assert await service.destination(ROOM, ANN) is True
+        marker = events.pop(1)
+        with pytest.raises(CallRefusedError, match="no longer your private"):
+            await service.destination(ROOM, ANN)
+        # The ownership record still governs this room when another bot is running in it instead.
+        _bind(coordinator, config, {"other": agent})
+        with pytest.raises(CallRefusedError, match="requires private consent"):
+            await service.join(ROOM, ANN, source_kind="external")
+        _bind(coordinator, config, {"assistant": agent})
+        events.insert(1, marker)
+
+        call = await service.join(ROOM, ANN, source_kind="external", personal_only=True)
+        await asyncio.gather(*service._settling.values())
+        live = (await service.live(ROOM, ANN)).call
+        assert live is not None
+        assert (live.row_event_id, live.source_kind, live.members) == ("$row", "external", (ANN,))
+        assert agent.client.room_send.call_args.kwargs["content"]["body"] == "External call"
+
+        # Only the second (private proof) read needs history visibility.
+        events.append(next(event for event in events if event["type"] == "m.room.history_visibility"))
+        with pytest.raises(CallRefusedError) as ambiguous:
+            await service.heartbeat_external(ROOM, ANN, call.id)
+        assert ambiguous.value.code == "unavailable"
+        events.pop()
+        assert (await service.heartbeat_external(ROOM, ANN, call.id)).id == call.id
+
+        # Verify against current Matrix state, not the full state cached while posting the row.
+        events.append(
+            {
+                "type": "m.room.member",
+                "state_key": "@guest:example.org",
+                "sender": agent.client.user_id,
+                "content": {"membership": "invite"},
+            },
+        )
+        with pytest.raises(CallRefusedError, match="no longer your private"):
+            await service.destination(ROOM, ANN)
+        with pytest.raises(CallRefusedError, match="no longer your private"):
+            await service.heartbeat_external(ROOM, ANN, call.id)
+        assert (await service.live(ROOM, ANN)).call is None
+    finally:
+        await coordinator.stop()
+
+
+def _capture_runtime(
+    paths: RuntimePaths,
+    config: Config,
+    bots: Mapping[str, AgentBot],
+    clock: FakeClock,
+) -> CallTranscriptsRuntimeCoordinator:
+    runtime = CallTranscriptsRuntimeCoordinator(
+        paths,
+        lambda: config,
+        lambda: bots,
+        sleep=lambda _: asyncio.Event().wait(),
+        clock=clock,
+    )
+    runtime.bind_if_ready(config, bots)
+    return runtime
+
+
+async def _stop_capture_with_speech(
+    runtime: CallTranscriptsRuntimeCoordinator,
+    clock: FakeClock,
+    *,
+    personal_only: bool = False,
+) -> str:
+    with patch("mindroom.orchestration.call_transcripts_runtime.SpeechTranscriber", return_value=FakeTranscriber()):
+        try:
+            service = runtime.service()
+            assert service is not None
+            call = await service.join(ROOM, ANN, source_kind="external", personal_only=personal_only)
+            await asyncio.gather(*service._settling.values())
+            clock.advance(3)
+            assert await service.speech(call.id, ANN, audio=_wav(), started_at=call.started_at) is not None
+            await service.leave(call.id, ANN)
+            return call.id
+        finally:
+            await runtime.stop()
+
+
+async def _settle_capture(service: CallTranscriptService) -> None:
+    await service.tick()
+    await asyncio.gather(*service._settling.values())
+
+
+@pytest.mark.asyncio
+async def test_stopped_private_capture_survives_partial_restart_until_assistant_rejoins(tmp_path: Path) -> None:
+    """An already synced bot in another room does not establish that the assistant left the recording destination."""
+    paths, config, agent, _ = _private_capture(tmp_path)
+    clock = FakeClock()
+    store = CallTranscriptStore(paths.storage_root)
+    before = _capture_runtime(paths, config, {"assistant": agent}, clock)
+    call_id = await _stop_capture_with_speech(before, clock, personal_only=True)
+    clock.advance(31)
+    other = _router()
+    other.client.rooms = {OTHER_ROOM: nio.MatrixRoom(OTHER_ROOM, other.client.user_id)}
+    agent.running = False
+    agent.client.rooms.clear()
+    after = _capture_runtime(paths, config, {"assistant": agent, "router": other}, clock)
+    try:
+        service = after.service()
+        assert service is not None
+        assert service._room.poster_joined(ROOM) is False
+        await service.tick()
+        pending = store.call(call_id)
+        assert pending is not None
+        assert pending.transcript_done_at is None
+        assert [line.text for line in store.lines(call_id)] == ["Hello there"]
+        other.client.room_send.assert_not_called()
+
+        agent.client.rooms[ROOM] = nio.MatrixRoom(ROOM, agent.client.user_id)
+        agent.running = True
+        agent.client.room_send.return_value = nio.RoomSendResponse("$saved-transcript", ROOM)
+        await _settle_capture(service)
+        delivered = store.call(call_id)
+        assert delivered is not None
+        assert delivered.transcript_event_id == "$saved-transcript"
+    finally:
+        await after.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("template", "drift"),
+    [
+        (False, None),
+        (True, None),
+        (False, "audience"),
+        (False, "router-joined"),
+        (True, "roster"),
+        (False, "assignment"),
+    ],
+    ids=["retained", "retained-template", "guest-invited", "router-joined", "owner-changed", "reassigned"],
+)
+async def test_stopped_private_capture_revalidates_without_onboarding(
+    tmp_path: Path,
+    *,
+    template: bool,
+    drift: str | None,
+) -> None:
+    """Turning off onboarding alone preserves an admitted recording, never a new admission or a changed audience."""
+    paths, config, agent, events = _private_capture(tmp_path, template=template)
+    bots = {"assistant": agent}
+    clock = FakeClock()
+    call_id = await _stop_capture_with_speech(_capture_runtime(paths, config, bots, clock), clock, personal_only=True)
+    if drift == "assignment":
+        assert config.personal_rooms is not None
+        reassigned_settings = config.personal_rooms.model_copy(update={"agent": "other"})
+        config = config.model_copy(update={"personal_rooms": reassigned_settings})
+    else:
+        config = config.model_copy(update={"personal_rooms": None})
+    if drift == "audience":
+        events.append(
+            {
+                "type": "m.room.member",
+                "state_key": "@guest:example.org",
+                "sender": agent.client.user_id,
+                "content": {"membership": "invite"},
+            },
+        )
+    elif drift == "router-joined":
+        router = _router()
+        bots[ROUTER_AGENT_NAME] = router
+        router.client.room_get_state.side_effect = agent.client.room_get_state.side_effect
+        events.append(
+            {
+                "type": "m.room.member",
+                "state_key": router.client.user_id,
+                "sender": router.client.user_id,
+                "content": {"membership": "join"},
+            },
+        )
+    elif drift == "roster":
+        [entry] = read_personal_agent_roster(paths)
+        reassigned = PersonalAgentRoster(entries=[entry.model_copy(update={"user_id": "@another:example.org"})])
+        personal_agent_roster_path(paths).write_text(reassigned.model_dump_json())
+
+    clock.advance(31)
+    agent.client.room_send.return_value = nio.RoomSendResponse("$after-restart", ROOM)
+    runtime = _capture_runtime(paths, config, bots, clock)
+    try:
+        service = runtime.service()
+        assert service is not None
+        if drift == "router-joined":
+            assert service._room.poster(ROOM) is bots[ROUTER_AGENT_NAME].client
+        if drift is None:
+            with pytest.raises(CallRefusedError, match="no longer your private"):
+                await service.join(ROOM, ANN, source_kind="external", personal_only=True)
+        await _settle_capture(service)
+        store = CallTranscriptStore(paths.storage_root)
+        assert (stored := store.call(call_id)) is not None
+        assert stored.privacy_revoked is (drift is not None)
+        assert stored.transcript_event_id == ("$after-restart" if drift is None else None)
+        if drift == "router-joined":
+            bots.pop(ROUTER_AGENT_NAME).client.room_send.assert_not_called()
+            events.pop()
+            clock.advance(61)
+            await _settle_capture(service)
+            assert store.lines(call_id) == []
+            assert (after_departure := store.call(call_id)) is not None
+            assert after_departure.transcript_event_id is None
+    finally:
+        await runtime.stop()
+
+
+async def _restart_shared_capture(
+    paths: RuntimePaths,
+    config: Config,
+    clock: FakeClock,
+    preferred_name: str,
+    preferred: MagicMock,
+    fallback: MagicMock,
+    startup: str,
+) -> CallTranscriptsRuntimeCoordinator:
+    orchestrator = _MultiAgentOrchestrator(runtime_paths=paths, config=config)
+    orchestrator.fleet.add(preferred_name, preferred)
+    orchestrator.fleet.add("reader", fallback)
+    preferred.client.rooms.clear()
+    if startup != "syncing":
+        preferred.running = False
+        preferred.start = AsyncMock(
+            side_effect=PermanentStartupError("bad config") if startup == "disabled" else RuntimeError("busy"),
+        )
+        await orchestrator.fleet.try_start({preferred_name})
+        assert orchestrator.fleet.is_disabled(preferred_name) is (startup == "disabled")
+    runtime = orchestrator._call_transcripts_runtime
+    runtime.clock = clock
+    runtime.sleep = lambda _: asyncio.Event().wait()
+    runtime.bind_if_ready(config, orchestrator.agent_bots)
+    return runtime
+
+
+def _assert_capture_posted_once(store: CallTranscriptStore, call_id: str, poster: MagicMock) -> None:
+    assert (delivered := store.call(call_id)) is not None
+    assert delivered.transcript_event_id == "$sent"
+    assert (
+        sum(CALL_TRANSCRIPT_CONTENT_KEY in send.kwargs["content"] for send in poster.client.room_send.await_args_list)
+        == 1
+    )
+
+
+def _assert_capture_revoked_without_post(store: CallTranscriptStore, call_id: str, poster: MagicMock) -> None:
+    revoked = store.call(call_id)
+    assert revoked is not None
+    assert revoked.privacy_revoked
+    assert store.lines(call_id) == []
+    poster.client.room_send.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("lost_power", "fallback_power", "startup"),
+    [
+        (False, 0, "syncing"),
+        (True, 0, "syncing"),
+        (True, 50, "syncing"),
+        (False, 50, "syncing"),
+        (False, 50, "retryable"),
+        (False, 50, "disabled"),
+    ],
+    ids=[
+        "read-only-fallback",
+        "power-loss-read-only-fallback",
+        "power-loss-writable-fallback",
+        "writable-fallback",
+        "retryable",
+        "disabled",
+    ],
+)
+@pytest.mark.parametrize("has_router", [True, False], ids=["owner-precedence", "matrix-id-precedence"])
+async def test_stopped_shared_capture_rechecks_preferred_poster_during_partial_restart(
+    tmp_path: Path,
+    *,
+    lost_power: bool,
+    fallback_power: int,
+    startup: str,
+    has_router: bool,
+) -> None:
+    """Verify the preferred poster's power after election settles, not the fallback's power during sync."""
+    paths, config, clock = test_runtime_paths(tmp_path), _config(enabled=True), FakeClock()
+    preferred_name = ROUTER_AGENT_NAME if has_router else "agent"
+    preferred_id = "@mindroom_z:example.org" if has_router else "@mindroom_a:example.org"
+    fallback_id = "@mindroom_reader:example.org"
+    levels = {ANN: 50, preferred_id: 100, fallback_id: fallback_power}
+    events = [
+        {"type": kind, "state_key": key, "sender": preferred_id, "content": content}
+        for kind, key, content in [
+            ("m.room.create", "", {"room_version": "11"}),
+            ("m.room.power_levels", "", {"events_default": 50, "users": levels}),
+            *(("m.room.member", member, {"membership": "join"}) for member in levels),
+        ]
+    ]
+
+    def bot(user_id: str, *, synced: bool = True) -> MagicMock:
+        agent = _router(user_id=user_id, synced=synced)
+        agent.agent_user.user_id = user_id
+        agent.client.room_get_state.side_effect = lambda room_id: nio.RoomGetStateResponse(
+            events=events,
+            room_id=room_id,
+        )
+        agent.client.room_send.return_value = nio.RoomSendResponse("$sent", ROOM)
+        return agent
+
+    before = _capture_runtime(paths, config, {preferred_name: bot(preferred_id), "reader": bot(fallback_id)}, clock)
+    call_id = await _stop_capture_with_speech(before, clock)
+    if lost_power:
+        levels[preferred_id] = 0
+    clock.advance(31)
+    preferred, fallback = bot(preferred_id, synced=False), bot(fallback_id)
+    after = await _restart_shared_capture(paths, config, clock, preferred_name, preferred, fallback, startup)
+    store = CallTranscriptStore(paths.storage_root)
+    try:
+        service = after.service()
+        assert service is not None
+        assert service._room.poster(ROOM) is fallback.client
+        if fallback_power and startup != "disabled":
+            with pytest.raises(CallRefusedError) as refusal:
+                await service.join(ROOM, ANN, source_kind="external")
+            assert refusal.value.code == "unavailable"
+        await _settle_capture(service)
+        if startup == "disabled":
+            _assert_capture_posted_once(store, call_id, fallback)
+            return
+        pending = store.call(call_id)
+        assert pending is not None
+        fallback.client.room_send.assert_not_called()
+        assert not pending.privacy_revoked
+        assert [line.text for line in store.lines(call_id)] == ["Hello there"]
+        assert pending.retry_at is not None
+        clock.advance(pending.retry_at - clock())
+        preferred.client.rooms[ROOM] = nio.MatrixRoom(ROOM, preferred_id)
+        preferred.running = preferred.first_sync_complete = True
+        assert service._room.poster(ROOM) is preferred.client
+        await _settle_capture(service)
+        fallback.client.room_send.assert_not_called()
+        if lost_power:
+            _assert_capture_revoked_without_post(store, call_id, preferred)
+        else:
+            _assert_capture_posted_once(store, call_id, preferred)
+    finally:
+        await after.stop()

@@ -536,10 +536,22 @@ class AgentConfig(BaseModel):
             "Let authorized users SSH from the operator's tailnet to the dedicated worker this agent's shell uses"
         ),
     )
+    # Keep existing timed grant hashes unchanged when thread workers are disabled.
+    thread_workers: bool = Field(
+        default=False,
+        exclude_if=lambda value: value is False,
+        description=(
+            "Use separate compute per conversation thread and normal worker key on Docker or Kubernetes, "
+            "without changing workspace or credential scope; requires idle worker cleanup"
+        ),
+    )
     named_workers: int = Field(
         default=0,
         ge=0,
-        description="How many named workers this agent's shell calls may have at once for one requester on the kubernetes worker backend, for an agent whose workers are per requester and agent; 0 turns them off",
+        description=(
+            "Maximum named shell workers per requester (0 disables them). "
+            "Primary Kubernetes requires user_agent worker scope; auxiliary scratch beside Docker keeps the existing scope."
+        ),
     )
 
     @property

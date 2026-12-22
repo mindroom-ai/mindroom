@@ -310,6 +310,7 @@ async def test_client_codex_usage_accounts_for_owned_attempts_and_keeps_quota_se
             "windows",
             "limits_observed_at",
             "incomplete",
+            "stale",
         }
 
         limit_store._clear()

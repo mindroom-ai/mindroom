@@ -98,6 +98,7 @@ from mindroom.tool_system.worker_routing import (
     resolve_worker_key,
     resolve_worker_target,
     subagent_worker_key,
+    thread_worker_key,
     visible_workspace_roots,
     worker_dir_name,
     worker_log_id,
@@ -5545,10 +5546,12 @@ def test_dedicated_worker_reports_an_agent_workspace_its_pod_does_not_mount(
     assert "not mounted" in result["error"]
 
 
+@pytest.mark.parametrize("thread", [False, True], ids=["normal", "thread"])
 def test_dedicated_user_agent_worker_shell_uses_private_base_dir(
     runner_client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    thread: bool,
 ) -> None:
     """Dedicated user-agent workers should preserve private requester base_dir for shell tools."""
     _set_sandbox_token(monkeypatch)
@@ -5562,12 +5565,13 @@ def test_dedicated_user_agent_worker_shell_uses_private_base_dir(
         session_id="session-1",
         tenant_id="tenant-123",
     )
-    worker_key = resolve_worker_key("user_agent", identity, agent_name="alpha")
-    assert worker_key is not None
+    normal_key = resolve_worker_key("user_agent", identity, agent_name="alpha")
+    assert normal_key is not None
+    worker_key = thread_worker_key(normal_key, "!room:example.org", "$thread") if thread else normal_key
 
     shared_root = tmp_path / "shared-storage"
     worker_root = shared_root / "workers" / worker_dir_name(worker_key)
-    private_workspace = shared_root / "private_instances" / worker_dir_name(worker_key) / "alpha" / "alpha_data"
+    private_workspace = shared_root / "private_instances" / worker_dir_name(normal_key) / "alpha" / "alpha_data"
     private_workspace.mkdir(parents=True, exist_ok=True)
     (private_workspace / "OWNER.txt").write_text("alice\n", encoding="utf-8")
 
@@ -5601,7 +5605,7 @@ def test_dedicated_user_agent_worker_shell_uses_private_base_dir(
             "routing_agent_name": "alpha",
             "execution_identity": asdict(identity),
             "private_agent_names": ["alpha"],
-            "base_dir": f"private_instances/{worker_dir_name(worker_key)}/alpha/alpha_data",
+            "base_dir": private_workspace.relative_to(shared_root).as_posix(),
         },
     )
 

@@ -49,6 +49,7 @@ from mindroom.agent_cli.shell_contract import (
 )
 from mindroom.api.agent_cli import bind_agent_cli_registry, router
 from mindroom.cancellation import current_task_is_process_shutdown, request_task_cancel
+from mindroom.config.main import Config
 from mindroom.custom_tools.calculator import CalculatorTools
 from mindroom.custom_tools.sleep import SleepTools
 from mindroom.history.storage import remove_history_of_redacted_events
@@ -80,6 +81,7 @@ from mindroom.tool_system.progress import report_tool_progress
 from mindroom.tool_system.tool_access import ToolKey
 from mindroom.tool_system.tool_function import ToolGate, ToolOutcome, ToolReceiptText, ToolValue
 from mindroom.tool_system.toolkits import adapt_toolkit, configure_toolkit_functions
+from mindroom.workers.runtime import idle_worker_cleanup_owner
 from tests.agent_tool_helpers import detached_policy, pause_final_progress
 from tests.history_helpers import seed_folded_tool_output
 from tests.minimal_agent_fixtures import capture_bash_batch, cli_window, run_bash_batch, settled_receipt
@@ -456,6 +458,7 @@ async def test_cli_keyword_hint_preserves_job_and_output_arguments(tmp_path: Pat
             typo = await _start_call(owner, "calls", "room_info", roomd="room", raw_result=raw_result)
             failed = await owner.get_call(str(typo["call_id"]), wait=SETTLE_TIMEOUT_SECONDS, window=cli_window())
             assert failed["status"] == "failed"
+            assert failed["error_kind"] is None
             assert (
                 failed["outcome"] == 'Invalid tool arguments: Unexpected property "roomd" at $; did you mean "room_id"?'
             )
@@ -1890,6 +1893,88 @@ async def test_cursor_discovery_and_deferred_describe_require_window(
     assert loaded == [12, 3]
     assert ToolKey("tool12", "selected") in authorized
     await owner.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scratch_configured", [False, True], ids=["refused", "filtered"])
+async def test_missing_worker_command_reports_only_a_real_auxiliary_scratch_refusal(
+    tmp_path: Path,
+    scratch_configured: bool,
+) -> None:
+    """A catalog miss cannot authorize a filtered worker command or invent a refusal from the wrong backend."""
+
+    async def run_shell_command(args: str) -> str:
+        pytest.fail(f"The ordinary shell must not receive this worker call: {args}")
+
+    async def run_worker_command(worker: str, args: str) -> str:
+        pytest.fail(f"The filtered worker command must not run: {worker}, {args}")
+
+    catalog = await _catalog(
+        tmp_path,
+        [_toolkit("shell", run_shell_command, run_worker_command)],
+        include=lambda function: function.name != "run_worker_command",
+    )
+    context = catalog.runtime_context
+    assert context is not None
+    config = Config.model_validate(
+        {
+            "defaults": {"allow_shell_without_worker": True},
+            "agents": {
+                "helper": {"display_name": "Helper", "tools": ["shell"], "worker_tools": [], "named_workers": 1},
+            },
+        },
+    )
+    worker_env = {
+        "MINDROOM_WORKER_BACKEND": "docker",
+        "MINDROOM_SCRATCH_WORKER_BACKEND": "kubernetes",
+        "MINDROOM_SANDBOX_PROXY_TOKEN": "test-docker-token",
+        "MINDROOM_SCRATCH_WORKER_AUTH_TOKEN": "test-scratch-token",
+    }
+    if scratch_configured:
+        worker_env["MINDROOM_KUBERNETES_SCRATCH_WORKER_URL_TEMPLATE"] = "https://workers.example.org/{worker}"
+    catalog.authority = replace(
+        context,
+        config=config,
+        runtime_paths=replace(context.runtime_paths, process_env=worker_env),
+        turn_id="turn",
+        _matrix_reply_available=True,
+        _interactive_reply_author=(context.requester_id, context.requester_id),
+    )
+
+    async def authorize(key, arguments):
+        await catalog.bind(key)
+
+    owner = live_turn_tools_for_test(
+        CliTurnOwner(context.execution_identity, "turn", "run"),
+        catalog=catalog,
+        authorize=authorize,
+        output_file_policy=None,
+    )
+    try:
+        with idle_worker_cleanup_owner(auxiliary_scratch=True):
+            async with owner._window("worker-bash") as window:
+                queued = await owner.operation(
+                    window=window,
+                    operation=ToolCallOperation(
+                        operation="tools.call",
+                        call_id=uuid4(),
+                        toolkit="shell",
+                        function="run_worker_command",
+                        arguments={"worker": "build", "args": "true"},
+                    ),
+                )
+                receipt = await settled_receipt(owner, queued["call_id"])
+        assert receipt["status"] == "failed"
+        if scratch_configured:
+            assert receipt.get("error_kind") is None
+            assert receipt["outcome"] == (
+                "Toolkit 'shell' has no function 'run_worker_command'; its functions: run_shell_command"
+            )
+        else:
+            assert receipt["error_kind"] == "named_worker_refusal"
+            assert receipt["outcome"] == "Auxiliary scratch requires MINDROOM_KUBERNETES_SCRATCH_WORKER_URL_TEMPLATE."
+    finally:
+        await owner.close()
 
 
 @pytest.mark.asyncio
