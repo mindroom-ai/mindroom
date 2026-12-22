@@ -1713,7 +1713,7 @@ async def test_over_budget_next_turn_switch_says_replies_use_the_fallback(
 
     A resumed team reply cannot change models, so a switch for it is saved for the next message like any other.
     """
-    context = replace(_make_tool_context(tmp_path), resumed_team_reply=resumed_team_reply)
+    context = replace(_make_tool_context(tmp_path), _resumed_team_reply=resumed_team_reply)
     context.config.models["large"].pricing = ModelPricing(input=5, output=30)
     context.config.models["cheap"] = ModelConfig(provider="openai", id="cheap-model")
     context.config.budgets = BudgetsConfig(fallback_model="cheap", monthly_limit_usd=0)

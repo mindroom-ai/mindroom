@@ -323,7 +323,7 @@ async def test_a_child_of_a_resumed_team_reply_continues_on_the_model_it_switche
     entity_ids(config, paths)
     context = replace(
         _delegate_runtime_context(config, paths, execution_identity=identity),
-        resumed_team_reply=True,
+        _resumed_team_reply=True,
     )
     switch = tool_call("thread_model", "switch", action="switch", model_name="fast", when="after-toolcall")
     providers = ScriptedAgents({"worker": ScriptedModel([calls(switch), answer("Switched")])})

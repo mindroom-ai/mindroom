@@ -207,7 +207,7 @@ class ToolRuntimeContext:
     tool_calls_shown: bool = False
     # Whether an approval resumed this team reply, which then ends on the models it paused with. Its delegated children
     # inherit the flag, but can still continue on another model.
-    resumed_team_reply: bool = field(default=False, kw_only=True)
+    _resumed_team_reply: bool = field(default=False, kw_only=True, repr=False, compare=False)
     # Quiet turns can send explicitly without a final reply; detached tool calls have no reply at all.
     _matrix_reply_available: bool = field(default=False, kw_only=True, repr=False, compare=False)
     # The authenticated human from interactive ingress, never inferred from a tool's execution identity.

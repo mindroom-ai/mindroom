@@ -188,7 +188,7 @@ class ThreadModelTools(Toolkit):
         if isinstance(resolved, str):
             return resolved
         context, thread_id = resolved
-        fixed_model = when == "after-toolcall" and context.resumed_team_reply and running_child_run() is None
+        fixed_model = when == "after-toolcall" and context._resumed_team_reply and running_child_run() is None
         if fixed_model:
             when = "next-turn"
         # The turn runs on its own config while live reloads move on: a model removed since must not be saved for
