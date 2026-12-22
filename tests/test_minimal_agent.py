@@ -792,10 +792,12 @@ async def test_prepared_minimal_prompt_moves_optional_enrichment_to_context(
         config=runtime.config,
         execution_identity=runtime.execution_identity,
     )
-    assert "actual current user request" in prepared.prompt_text
-    turn_context = next(message for message in prepared.turn.in_request_order() if note.text in str(message.content))
+    assert "actual current user request" in prepared.execution.prompt_text
+    turn_context = next(
+        message for message in prepared.execution.turn.in_request_order() if note.text in str(message.content)
+    )
     assert is_transient_context(turn_context.get_content_string())
-    assert "optional plugin" not in prepared.prompt_text
+    assert "optional plugin" not in prepared.execution.prompt_text
     assert prepared.spec.system_messages
     assert "optional system" not in system_text(prepared.spec.system_messages)
     assert "memory" not in prepared.cli_context
