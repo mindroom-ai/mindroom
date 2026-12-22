@@ -4899,7 +4899,6 @@ from = ["mindroom.workflow_runs.answers"]
 expose = [
     "MAX_OPTIONS",
     "MAX_OPTION_BYTES",
-    "RETRY_SECONDS",
     "answer_command",
     "answer_question",
     "clip",
