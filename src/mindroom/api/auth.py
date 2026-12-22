@@ -1,4 +1,5 @@
-# ruff: noqa: D100
+"""Authenticate API requests and manage browser sign-in and sessions."""
+
 from __future__ import annotations
 
 import asyncio

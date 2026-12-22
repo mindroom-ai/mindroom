@@ -1,4 +1,5 @@
-# ruff: noqa: D100
+"""Assemble the HTTP API and manage its application lifecycle."""
+
 from __future__ import annotations
 
 import asyncio
