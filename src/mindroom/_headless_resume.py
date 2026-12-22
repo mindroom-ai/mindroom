@@ -8,7 +8,7 @@ from dataclasses import dataclass, replace
 from functools import partial
 from typing import TYPE_CHECKING
 
-from mindroom._headless_approvals import PAUSE_RECORD_KEY, PauseRecord, normalized_decision
+from mindroom._headless_approvals import PAUSE_RECORD_KEY, PauseRecord, normalized_decision, waiting_requests
 from mindroom.agent_loop.build import tool_owners_by_agent
 from mindroom.agents import create_agent
 from mindroom.ai import TurnResult, ai_response, run_delegated_child_response
@@ -45,6 +45,7 @@ from mindroom.tool_jobs.execution_scope import owned_tool_execution
 from mindroom.tool_jobs.settings import background_tool_jobs_enabled
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.events import CollectedStreamPresentation, FailedReply, append_stream_text
+from mindroom.tool_system.output_files import current_tool_workdir
 from mindroom.tool_system.runtime_context import current_plugins
 from mindroom.usage.turn_storage import prior_approval_provider_calls
 
@@ -78,11 +79,12 @@ class PausedReply:
     scope: ScopeSessionContext
     run: RunRecord
     record: PauseRecord
+    requests: tuple[HeadlessApprovalRequest, ...]
 
     @property
     def pending_approvals(self) -> tuple[HeadlessApprovalRequest, ...]:
         """The calls that still wait for a person."""
-        return self.record.requests if self.run.status is RunStatus.paused else ()
+        return self.requests if self.run.status is RunStatus.paused else ()
 
     async def claim(self) -> None:
         """Take the reply's one resume in storage before any effect; whatever happens next, its calls never run again."""
@@ -104,7 +106,7 @@ def load_paused_reply(
         if isinstance(run, RunRecord) and (record := PauseRecord.of(run)) is not None:
             owner = HistoryScope(kind="agent", scope_id=identity.agent_name)
             scope = load_scope_session_from_storage(owner, session_id, open_store, execution_identity=identity)
-            return PausedReply(scope, run, record)
+            return PausedReply(scope, run, record, waiting_requests(run, record.calls, paths))
     return None
 
 
@@ -183,6 +185,11 @@ async def _checked_resume(
     run, calls, identity = paused.run, paused.record.calls, ctx.execution_identity
     assert identity is not None
     approved = tuple(call for call in calls if call.approved)
+    workdir = current_tool_workdir()
+    if approved and paused.record.workdir != (None if workdir is None else str(workdir)):
+        there, here = paused.record.workdir or "the agent's workspace", workdir or "the agent's workspace"
+        msg = f"The call was approved to run in {there}, but this session works in {here}; reopen it with that workdir"
+        raise RuntimeError(msg)
     plugins = current_plugins(config, paths)
     owner_effects = await resume_owner_run(run)
     run.prior_provider_calls = await prior_approval_provider_calls(run, paused.scope.storage)

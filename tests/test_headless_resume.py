@@ -24,6 +24,7 @@ from mindroom.headless import (
 )
 from mindroom.history.run_checkpoint import INTERRUPTED_CALL_RESULT
 from mindroom.history.types import HistoryScope
+from mindroom.hooks.decorators import hook
 from mindroom.llm.errors import ProviderUnavailable
 from mindroom.llm.provider import ModelIdentity
 from mindroom.llm.runs import RunRecord, RunStatus
@@ -41,6 +42,7 @@ if TYPE_CHECKING:
 
     from mindroom.config.database import ResolvedStoreDatabase
     from mindroom.headless import HeadlessEvent
+    from mindroom.hooks.context import ToolBeforeBatchContext
 
 ALICE, BOB = "@alice:localhost", "@bob:localhost"
 
@@ -194,6 +196,61 @@ def test_a_paused_run_is_claimed_once(tmp_path: Path, conversation_database: Res
     paused.status = RunStatus.completed
     assert store.save_run(session, paused, record_usage=False) == "written"
     assert store.unsettled_runs("s") == []
+
+
+@pytest.mark.asyncio
+async def test_calls_that_share_an_id_are_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """What policy allows for one call never covers a gated call that has the same ID."""
+    batch = calls(_read("private", "same"), _read("public", "same"))
+    library = Library(tmp_path, monkeypatch, batch, answer("Asking again"))
+    async with library.session() as session:
+        await session.send("Look around")
+    assert library.effects == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("gated_first", ["private", "public"])
+async def test_only_the_stage_that_stopped_waits(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    gated_first: str,
+) -> None:
+    """A plugin's later stage is skipped by a pause and never asked about; a stage that needs nobody does not pause."""
+
+    @hook("tool:before_batch")
+    async def stages(ctx: ToolBeforeBatchContext) -> None:
+        for stage, call in enumerate(ctx.calls):
+            call.set_stage(stage)
+
+    batch = calls(_read(gated_first, "first"), _read("private-diary", "second"))
+    library = Library(tmp_path, monkeypatch, batch, answer("Done"))
+    async with library.session(hooks=[stages]) as session:
+        paused = await session.send("Look around")
+        waiting = [request.tool_call_id for request in paused.pending_approvals]
+        assert waiting == ["first" if gated_first == "private" else "second"]
+        assert (await session.resume(dict.fromkeys(waiting, True))).text == "Done"
+    assert library.effects == (["private"] if gated_first == "private" else ["public", "private-diary"])
+
+
+@pytest.mark.asyncio
+async def test_an_approved_write_stays_in_its_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The person approved a relative path, so another workdir is refused before the call is claimed."""
+    write = calls(tool_call("write_file", "write", path="settings.json", content="new"))
+    library = Library(tmp_path / "storage", monkeypatch, write, answer("Written"))
+    library.config["agents"]["coder"]["tools"] = ["file"]
+    library.config["tool_approval"]["rules"] = [{"match": "write_file", "action": "require_approval"}]
+    here, elsewhere = tmp_path / "here", tmp_path / "elsewhere"
+    here.mkdir()
+    elsewhere.mkdir()
+    session_id = await library.pause(workdir=here)
+    for workdir, named in ((elsewhere, str(elsewhere)), (None, "workspace")):
+        async with library.session(session_id, workdir=workdir) as session:
+            with pytest.raises(RuntimeError, match=f"{here}.*{named}"):
+                await session.resume({"write": True})
+    assert not list(elsewhere.iterdir())
+    async with library.session(session_id, workdir=here) as session:
+        assert (await session.resume({"write": True})).text == "Written"
+    assert (here / "settings.json").read_text() == "new"
 
 
 @pytest.mark.asyncio

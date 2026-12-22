@@ -22333,6 +22333,7 @@ depends_on = [
     "mindroom.redaction",
     "mindroom.tool_system.tool_function",
     "mindroom.event_journal",
+    "mindroom.tool_system.output_files",
 ]
 visibility = ["mindroom.headless", "mindroom._headless_resume"]
 
@@ -22369,6 +22370,7 @@ depends_on = [
     "mindroom.tool_system.runtime_context",
     "mindroom.usage.turn_storage",
     "mindroom.agent_loop.build",
+    "mindroom.tool_system.output_files",
 ]
 visibility = ["mindroom.headless"]
 

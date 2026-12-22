@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import time
+from collections import Counter
 from collections.abc import Awaitable, Callable
 from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
@@ -19,14 +20,21 @@ from mindroom.background_tasks import wait_for_future_until_complete
 from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision
 from mindroom.logging_config import get_logger
 from mindroom.redaction import redact_sensitive_text
-from mindroom.tool_system.tool_function import EXPLICIT_CONFIRMATION_APPROVAL_TYPE, ToolGate
+from mindroom.tool_system.output_files import current_tool_workdir
+from mindroom.tool_system.tool_function import (
+    EXPLICIT_CONFIRMATION_APPROVAL_TYPE,
+    POLICY_CONFIRMATION_APPROVAL_TYPE,
+    ToolGate,
+)
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
+
     from mindroom.agent_loop.model_loop import LoopState
     from mindroom.agent_loop.tools import RefusedCall, ToolBatch
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.llm.runs import AnyRunRecord
+    from mindroom.llm.runs import AnyRunRecord, RunRecord
     from mindroom.tool_system.registry import ToolRegistry
 
 __all__ = [
@@ -38,10 +46,13 @@ __all__ = [
     "PauseRecord",
     "PausingApprovals",
     "normalized_decision",
+    "waiting_requests",
 ]
 
 logger = get_logger(__name__)
 _DECLINED = "Tool approval declined."
+_BY_TOOL, _BY_POLICY = "The tool requires confirmation.", "Tool approval policy requires confirmation."
+_SHARED_ID = "Tool call not executed: calls in this batch share a call ID, so an approval could not name one."
 PAUSE_RECORD_KEY = "headless_approval"
 
 
@@ -108,6 +119,21 @@ def _settled(call: PlannedCall, decision: bool | str) -> PlannedCall | RefusedCa
     return call
 
 
+def _settle(batch: ToolBatch, decisions: Mapping[str, bool | str]) -> ToolBatch:
+    """Settle the gated calls that ``decisions`` name by call ID, and leave every other call as it is."""
+    return replace(
+        batch,
+        calls=tuple(
+            _settled(call, decisions[call.execution.tool_call_id])
+            if isinstance(call, PlannedCall)
+            and call.execution.requires_confirmation
+            and call.execution.tool_call_id in decisions
+            else call
+            for call in batch.calls
+        ),
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class _Approvals:
     config: Config
@@ -155,7 +181,7 @@ class _Approvals:
                 run_id=state.run.run_id,
                 requester=requester,
                 approval_type=execution.approval_type or EXPLICIT_CONFIRMATION_APPROVAL_TYPE,
-                reason="The tool requires confirmation." if authored else "Tool approval policy requires confirmation.",
+                reason=_BY_TOOL if authored else _BY_POLICY,
             ),
             timeout,
         )
@@ -232,11 +258,12 @@ class InlineApprovals(_Approvals):
 class PauseRecord:
     """What a paused run stores for its resume, in the same write as the pause."""
 
-    requests: tuple[HeadlessApprovalRequest, ...]
-    # Every gated call of the batch; one that policy settled is decided already and is answered with the resume.
+    # Every gated call of the stage that stopped; one that policy settled is decided already and is answered with the resume.
     calls: tuple[ApprovalCall, ...]
     prompt: str
     model_name: str | None
+    # Where the turn's tools resolve relative paths; None for the agent's own workspace.
+    workdir: str | None
     max_model_calls: int | None
     max_cost_usd: float | None
     # Under that cap, without the subagent receipts the run stores: earlier sends count too.
@@ -257,30 +284,36 @@ class PausingApprovals(_Approvals):
     spend_under_cap: Callable[[AnyRunRecord], tuple[float | None, float]]
 
     async def plan(self, agent: str, state: LoopState, batch: ToolBatch) -> ToolBatch:
-        """Settle a batch that needs nobody; otherwise change nothing and record what a resume must check."""
-        gated = [call for call in batch.planned if call.execution.requires_confirmation]
-        answers = {call.execution.tool_call_id: await self._judge(agent, state, call) for call in gated}
-        settled = {call_id: answer for call_id, answer in answers.items() if not isinstance(answer, tuple)}
-        if len(settled) == len(answers):
-            calls = tuple(
-                _settled(call, settled[call.execution.tool_call_id])
-                if isinstance(call, PlannedCall) and call.execution.requires_confirmation
-                else call
-                for call in batch.calls
-            )
-            return replace(batch, calls=calls)
+        """Settle each stage that needs nobody, and record what a resume must check of the first one that does.
+
+        The loop stops at that stage and skips the later ones, so nobody is asked about their calls.
+        """
+        uses = Counter(call.execution.tool_call_id for call in batch.calls)
+        batch = _settle(batch, {call_id: _SHARED_ID for call_id, count in uses.items() if count > 1})
+        for stage in sorted({call.stage for call in batch.planned if call.execution.requires_confirmation}):
+            gated = [c for c in batch.planned if c.stage == stage and c.execution.requires_confirmation]
+            answers = {call.execution.tool_call_id: await self._judge(agent, state, call) for call in gated}
+            settled = {call_id: answer for call_id, answer in answers.items() if not isinstance(answer, tuple)}
+            if len(settled) < len(answers):
+                calls = tuple(self._stored(agent, call, answers[call.execution.tool_call_id]) for call in gated)
+                self._record(state, calls)
+                return batch
+            batch = _settle(batch, settled)
+        return batch
+
+    def _record(self, state: LoopState, calls: tuple[ApprovalCall, ...]) -> None:
         max_cost_usd, spent_usd = self.spend_under_cap(state.record)
+        workdir = current_tool_workdir()
         record = PauseRecord(
-            requests=tuple(answer[0] for answer in answers.values() if isinstance(answer, tuple)),
-            calls=tuple(self._stored(agent, call, answers[call.execution.tool_call_id]) for call in gated),
+            calls=calls,
             prompt=self.prompt,
             model_name=state.run.model_name,
+            workdir=None if workdir is None else str(workdir),
             max_model_calls=None if state.model_call_budget is None else state.model_call_budget.limit,
             max_cost_usd=max_cost_usd,
             spent_usd=spent_usd,
         )
         state.record.metadata = {**(state.record.metadata or {}), PAUSE_RECORD_KEY: asdict(record)}
-        return batch
 
     def _stored(self, agent: str, call: PlannedCall, answer: bool | str | _Question) -> ApprovalCall:
         tool, toolkit = call.execution, call.function.toolkit
@@ -304,3 +337,35 @@ class PausingApprovals(_Approvals):
         if isinstance(answer, str):
             return replace(stored, decision=ApprovalDecision.DENIED, reason=answer)
         return replace(stored, decision=ApprovalDecision.APPROVED)
+
+
+def waiting_requests(
+    run: RunRecord,
+    calls: Sequence[ApprovalCall],
+    paths: RuntimePaths,
+) -> tuple[HeadlessApprovalRequest, ...]:
+    """Describe the undecided ``calls`` from what the paused run would execute, as ``on_approval`` describes a call."""
+    undecided = {call.tool_call_id: call for call in calls if call.decision is None}
+    requests = []
+    for requirement in run.requirements:
+        tool = requirement.tool_execution
+        if (call := undecided.get(tool.tool_call_id)) is None:
+            continue
+        assert run.session_id is not None
+        assert run.user_id is not None
+        arguments = approval_arguments(tool.tool_name, tool.tool_args, paths, toolkit_name=call.toolkit_name)
+        requests.append(
+            HeadlessApprovalRequest(
+                tool_call_id=tool.tool_call_id,
+                tool_name=tool.tool_name,
+                toolkit_name=call.toolkit_name,
+                arguments=deepcopy(arguments),
+                agent=call.invoking_agent,
+                session_id=run.session_id,
+                run_id=run.run_id,
+                requester=run.user_id,
+                approval_type=tool.approval_type or EXPLICIT_CONFIRMATION_APPROVAL_TYPE,
+                reason=_BY_POLICY if tool.approval_type == POLICY_CONFIRMATION_APPROVAL_TYPE else _BY_TOOL,
+            ),
+        )
+    return tuple(requests)
