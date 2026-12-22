@@ -184,11 +184,13 @@ def test_a_paused_run_is_claimed_once(tmp_path: Path, conversation_database: Res
     assert not store.claim_paused_run("another", "paused")
     assert store.claim_paused_run("s", "paused")
     assert not store.claim_paused_run("s", "paused")
+    assert [run.run_id for run in store.unsettled_runs("s")] == ["paused"]
     claimed = store.get_run("paused")
     assert claimed is not None
     assert claimed.status is RunStatus.cancelled
     paused.status = RunStatus.completed
     assert store.save_run(session, paused, record_usage=False) == "written"
+    assert store.unsettled_runs("s") == []
 
 
 @pytest.mark.asyncio
