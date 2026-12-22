@@ -10952,7 +10952,6 @@ depends_on = [
     "mindroom.tool_system.progress",
     "mindroom.tool_system.tool_function",
     "mindroom.logging_config",
-    "mindroom.workspaces",
 ]
 
 [[modules]]

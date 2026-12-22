@@ -298,7 +298,7 @@ def test_slim_entry_point_import_contract(module: str) -> None:
 
 
 def test_bare_loop_resumes_sync_tool_without_matrix() -> None:
-    """Neither loading the bare driver nor running a confirmed tool needs Matrix delivery."""
+    """Neither loading the bare driver nor running a confirmed tool needs the host or Matrix delivery."""
     probe = """
 import asyncio
 import sys
@@ -307,13 +307,13 @@ from dataclasses import replace
 
 blocked_imports = []
 
-class BlockMatrix:
+class BlockHost:
     def find_spec(self, fullname, path, target=None):
-        if fullname in ("mindroom.matrix", "nio"):
+        if fullname in ("mindroom.config", "mindroom.matrix", "nio"):
             blocked_imports.append(fullname)
             raise AssertionError(f"Unexpected import: {fullname}")
 
-sys.meta_path.insert(0, BlockMatrix())
+sys.meta_path.insert(0, BlockHost())
 from mindroom.agent_loop.run import resume_agent, run_agent
 from mindroom.agent_loop.model_loop import EMPTY_REQUEST, NO_HOOKS
 from mindroom.history.request_messages import build_resume_request
