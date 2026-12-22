@@ -734,6 +734,7 @@ visibility = [
     "mindroom.workflow_runs.agent_nodes",
     "mindroom.tool_jobs.detached",
     "mindroom.workers.named",
+    "mindroom._headless_approvals",
 ]
 
 [[modules]]
@@ -1995,6 +1996,7 @@ visibility = [
     "mindroom.delegation.job_approvals",
     "mindroom.response_runner",
     "mindroom.tool_jobs.approvals",
+    "mindroom._headless_approvals",
 ]
 
 [[modules]]
@@ -12975,6 +12977,7 @@ visibility = ["mindroom.session_storage.agent_storage"]
 [[interfaces]]
 expose = [
     "AIStreamChunk",
+    "TurnResult",
     "ai_response",
     "stream_agent_response",
     "run_delegated_child_response",
@@ -15009,6 +15012,7 @@ visibility = [
     "mindroom.delegation.storage",
     "mindroom.response_turn",
     "mindroom.turn_store",
+    "mindroom._headless_resume",
 ]
 
 [[modules]]
@@ -22298,6 +22302,7 @@ depends_on = [
     "mindroom.tool_jobs.detached",
     "mindroom.hooks.enrichment",
     "mindroom.usage.turn",
+    "mindroom._headless_resume",
 ]
 
 [[modules]]
@@ -22310,6 +22315,20 @@ depends_on = [
     "mindroom.logging_config",
     "mindroom.redaction",
     "mindroom.tool_system.tool_function",
+    "mindroom.approval.response",
+    "mindroom.event_journal",
+    "mindroom.llm",
+]
+visibility = ["mindroom.headless", "mindroom._headless_resume"]
+
+[[modules]]
+path = "mindroom._headless_resume"
+depends_on = [
+    "mindroom._headless_approvals",
+    "mindroom.background_tasks",
+    "mindroom.history.session_context",
+    "mindroom.history.types",
+    "mindroom.llm",
 ]
 visibility = ["mindroom.headless"]
 

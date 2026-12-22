@@ -23,9 +23,12 @@ from pydantic import BaseModel, PydanticUserError, ValidationError
 
 from mindroom._headless_approvals import (
     ApprovalHandler,
+    CarriedBudget,
     HeadlessApprovalDecision,
     HeadlessApprovalRequest,
     InlineApprovals,
+    PausingApprovals,
+    pending_requests,
 )
 from mindroom._headless_config import (
     HeadlessConfigError,
@@ -37,6 +40,7 @@ from mindroom._headless_config import (
     validated_config,
 )
 from mindroom._headless_gateway import agent_cli_scope, take_turn_readiness, take_turn_result_callback
+from mindroom._headless_resume import load_paused_reply, settle_unanswered
 from mindroom._headless_team import run_detached_team
 from mindroom._headless_workflow import (
     execute_tool_workflow,
@@ -55,8 +59,8 @@ from mindroom.agent_loop.model_loop import (
     StreamSteerHook,
 )
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
-from mindroom.ai import ai_response
-from mindroom.ai_run_metadata import ai_run_error_from_metadata
+from mindroom.ai import TurnResult, ai_response
+from mindroom.ai_run_metadata import ai_run_error_from_metadata, build_ai_run_metadata_content
 from mindroom.background_tasks import (
     run_blocking_until_complete,
     run_coroutine_until_complete,
@@ -91,6 +95,7 @@ from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ReasoningDelta, ReasoningReset, TextDelta
 from mindroom.llm.request_context import bind_request_headers
+from mindroom.llm.runs import RunStatus
 from mindroom.logging_config import get_logger
 from mindroom.mcp.errors import MCPConnectionError, MCPError
 from mindroom.mcp.toolkit import mcp_server_manager_scope
@@ -105,7 +110,7 @@ from mindroom.private_storage.legacy_private_storage import migrate_private_stor
 from mindroom.providers.live_sessions import temporary_storage_live_sessions
 from mindroom.providers.model_http_client import aclose_model_http_client
 from mindroom.redaction import redact_sensitive_text
-from mindroom.response_turn import TurnSinks, detached_turn_context
+from mindroom.response_turn import CompletedAttempt, ResponsePausedForApproval, TurnSinks, detached_turn_context
 from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.script_runs.manager import ScriptRunManagerError
 from mindroom.session_storage.agent_storage import session_database_settings
@@ -141,6 +146,7 @@ if TYPE_CHECKING:
     from pydantic import JsonValue
 
     from mindroom._headless_config import ValidatedConfig
+    from mindroom._headless_resume import PausedReply
     from mindroom.agent_loop.build import InlineToolApproval
     from mindroom.agent_loop.model_loop import LoopState, TextContinuation
     from mindroom.config.main import Config
@@ -201,6 +207,7 @@ type HeadlessStopReason = Literal[
     "max_tool_calls",
     "max_cost_usd",
     "interrupted",
+    "pending_approval",
     "error",
 ]
 
@@ -375,6 +382,8 @@ class HeadlessResult[ParsedT = Any]:
     error: HeadlessError | None = None
     undelivered_steers: tuple[str, ...] = ()
     parsed: ParsedT | None = None
+    # The calls that wait for their requester's decision; the turn has neither completed nor failed yet.
+    pending_approvals: tuple[HeadlessApprovalRequest, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -604,6 +613,18 @@ def _validate_approval(handler: ApprovalHandler | None, timeout: float | None, *
         raise HeadlessConfigError(["approval_timeout must be positive and finite"])
 
 
+def _validate_pausing(storage: str | Path | None, handler: ApprovalHandler | None, *, minimal: bool) -> None:
+    problems = []
+    if storage is None:
+        problems.append("pause_for_approval needs a storage path to reopen the session from")
+    if handler is not None:
+        problems.append("pause_for_approval cannot be used with on_approval")
+    if minimal:
+        problems.append("pause_for_approval cannot be used with minimal=True")
+    if problems:
+        raise HeadlessConfigError(problems)
+
+
 @dataclass(frozen=True, slots=True)
 class _OpenSession:
     stack: AsyncExitStack
@@ -668,6 +689,19 @@ class _TurnControl:
                 child_spend_usd=budget.child_spend_usd,
             )
         return self.budget_stopped
+
+    def carried_budget(self, record: AnyRunRecord) -> CarriedBudget | None:
+        """Return the spend a resume must count besides the run's own cost and its subagents' receipts, which it stores."""
+        if (budget := self.cost_budget) is None:
+            return None
+        self.record_spend(record)
+        meter = budget.meter_snapshot()
+        return CarriedBudget(
+            max_cost_usd=meter.limit_usd,
+            child_budget_fraction=budget.child_budget_fraction,
+            spent_usd=(meter.spent_usd or 0.0) - meter.subagents_usd,
+            subagents_usd=meter.subagents_usd - (self.subagent_cost.usd or 0.0),
+        )
 
     @staticmethod
     def _stage(state: LoopState, message: Message) -> tuple[LoopState, str]:
@@ -1045,14 +1079,19 @@ class HeadlessSession:
         session_id: str | None = None,
         on_approval: ApprovalHandler | None = None,
         approval_timeout: float | None = None,
+        pause_for_approval: bool = False,
     ) -> None:
         _validate_goal(goal)
         _validate_model_call_limit(max_model_calls)
         _validate_approval(on_approval, approval_timeout, minimal=minimal)
+        if pause_for_approval:
+            _validate_pausing(storage, on_approval, minimal=minimal)
         self._session_id = _session_id(session_id)
         self._storage = storage
         self._on_approval = on_approval
         self._approval_timeout = approval_timeout
+        self._pause_for_approval = pause_for_approval
+        self._paused: PausedReply | None = None
         self._validate = partial(
             validated_config,
             config,
@@ -1111,6 +1150,7 @@ class HeadlessSession:
         wall_budget: WallTimeBudget | None = None,
         on_approval: ApprovalHandler | None = None,
         approval_timeout: float | None = None,
+        pause_for_approval: bool = False,
     ) -> Self:
         """Create a single-agent session without authoring config; model IDs are passed through verbatim."""
         return cls(
@@ -1133,6 +1173,7 @@ class HeadlessSession:
             wall_budget=wall_budget,
             on_approval=on_approval,
             approval_timeout=approval_timeout,
+            pause_for_approval=pause_for_approval,
         )
 
     @property
@@ -1156,6 +1197,12 @@ class HeadlessSession:
             )
         finally:
             self._entering = False
+        if self._pause_for_approval:
+            try:
+                await self._load_paused(self._open)
+            except BaseException:
+                await self.close()
+                raise
         return self
 
     async def __aexit__(
@@ -1211,6 +1258,16 @@ class HeadlessSession:
             raise RuntimeError(msg)
         self._check_loop()
         return self._open
+
+    async def _load_paused(self, opened: _OpenSession) -> PausedReply | None:
+        config, paths = opened.authority.config, opened.authority.runtime_paths
+        self._paused = await load_paused_reply(config, paths, opened.identity, self.session_id)
+        return self._paused
+
+    def pending_approvals(self) -> tuple[HeadlessApprovalRequest, ...]:
+        """Return the calls that wait for a decision, as this session last read them: on opening or its last send."""
+        paths = self._require_open().authority.runtime_paths
+        return () if self._paused is None else pending_requests(self._paused.run, paths)
 
     @overload
     async def send[ModelT: BaseModel](
@@ -1286,7 +1343,7 @@ class HeadlessSession:
             structured=structured,
         )
 
-    async def _send(  # noqa: PLR0915 - One send owns the model loop, turn scopes, and result finalization.
+    async def _send(  # noqa: C901, PLR0915 - One send owns the model loop, turn scopes, and result finalization.
         self,
         opened: _OpenSession,
         prompt: str,
@@ -1315,6 +1372,8 @@ class HeadlessSession:
         token = _ACTIVE_SENDS.set((*_ACTIVE_SENDS.get(), control))
         undelivered: tuple[str, ...] | None = None
         try:
+            if self._storage is not None and (paused := await self._load_paused(opened)) is not None:
+                await settle_unanswered(paused)
             model = resolve_turn_model(config, paths, ModelScope(entity=agent), TurnBudget(None, identity.requester_id))
             if cost_budget is not None:
                 _warn_if_unpriced(config, model.model_name, cost_budget)
@@ -1358,7 +1417,10 @@ class HeadlessSession:
             with run_cost_budget_scope(cost_budget), wall_time_budget_scope(self._wall_budget):
                 async with _turn_scope(opened, authority, effective_headers, minimal=self._minimal):
                     async with control.job_lifetime(paths, self.session_id):
-                        result = await ai_response(
+                        result = await self._answer(
+                            opened,
+                            control,
+                            ai_response,
                             replace(
                                 turn,
                                 show_tool_calls=False,
@@ -1375,7 +1437,15 @@ class HeadlessSession:
                                 subagent_cost=control.subagent_cost,
                                 model_call_budget=budget,
                                 loop_control=control,
-                                inline_tool_approval=opened.approval_plan(
+                                inline_tool_approval=PausingApprovals(
+                                    config,
+                                    paths,
+                                    self._approval_timeout,
+                                    prompt,
+                                    control.carried_budget,
+                                ).plan
+                                if self._pause_for_approval
+                                else opened.approval_plan(
                                     self._on_approval,
                                     self._approval_timeout,
                                     control.interrupted,
@@ -1391,18 +1461,24 @@ class HeadlessSession:
                         result.failed.error_info if result.failed is not None else None
                     )
                     failed = result.stop_reason == "error"
+                    pending = self.pending_approvals()
                     reply = HeadlessResult(
                         text=result.text,
-                        completed=not failed,
+                        completed=not failed and not pending,
                         failed=failed,
                         tool_calls=metadata.get(AI_RUN_METADATA_KEY, {}).get("tools", {}).get("count", 0),
                         run_metadata=metadata
                         if cost_budget is None
                         else {**metadata, "run_cost_budget": cost_budget.format_budget_status()},
-                        stop_reason="max_cost_usd" if control.budget_stopped and not failed else result.stop_reason,
+                        stop_reason="pending_approval"
+                        if pending
+                        else "max_cost_usd"
+                        if control.budget_stopped and not failed
+                        else result.stop_reason,
                         model_calls=result.model_calls,
                         error=HeadlessError(type=error["kind"], message=error["summary"]) if error else None,
                         undelivered_steers=undelivered,
+                        pending_approvals=pending,
                     )
                     if structured is not None:
                         reply = structured.validate(reply, final_text_at_cost_limit=control.final_text_at_cost_limit)
@@ -1417,6 +1493,37 @@ class HeadlessSession:
                 control.steering.close()
                 control.record_spend(control.record)
         return reply
+
+    async def _answer[**P](
+        self,
+        opened: _OpenSession,
+        control: _TurnControl,
+        answer: Callable[P, Awaitable[TurnResult]],
+        *args: P.args,
+        **kwargs: P.kwargs,
+    ) -> TurnResult:
+        """Await one turn's answer, which for a session that can resume it includes a pause for approval."""
+        try:
+            return await answer(*args, **kwargs)
+        except ResponsePausedForApproval as pause:
+            if not self._pause_for_approval or (paused := await self._load_paused(opened)) is None:
+                raise
+            # Jobs that end with this send add their cost to the paused run, which the resume counts.
+            control.turn_recorder.run_id = paused.run.run_id
+            build_metadata = partial(
+                build_ai_run_metadata_content,
+                opened.authority.config,
+                paused.run,
+                model_name=pause.paused.runtime_model_name or "default",
+                session_id=self.session_id,
+                status=RunStatus.paused,
+            )
+            return TurnResult(
+                text="" if pause.presentation is None else pause.presentation.response_text,
+                completed=CompletedAttempt(status=RunStatus.paused, build_run_metadata=build_metadata),
+                subagent_cost=control.subagent_cost,
+                model_calls=paused.run.model_calls or 0,
+            )
 
     def steer(self, message: str) -> None:
         """Queue a note for the active send's next model request."""
