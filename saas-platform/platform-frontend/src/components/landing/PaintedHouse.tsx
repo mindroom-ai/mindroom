@@ -83,7 +83,7 @@ export function PaintedHouse() {
 
   return (
     <div className="house-scene">
-      <div className="pointer-events-none absolute inset-0 [mask-image:linear-gradient(transparent,#000_9%)]">
+      <div className="house-art pointer-events-none absolute inset-0">
         <picture>
           <source media="(min-width: 640px)" srcSet="/house/day.avif" />
           <img

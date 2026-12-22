@@ -181,7 +181,13 @@ describe('LandingPage', () => {
   it('gives every use case a painted agent avatar', () => {
     render(<LandingPage />)
 
-    expect(document.querySelectorAll('#use-cases img[src^="/avatars/"]')).toHaveLength(12)
+    for (const name of ['Personal', 'Work']) {
+      const items = within(screen.getByRole('list', { name })).getAllByRole('listitem')
+      expect(items).toHaveLength(6)
+      for (const item of items) {
+        expect(item.querySelector('img[src^="/avatars/"]')).toBeInTheDocument()
+      }
+    }
   })
 
   it('gives every reason its room painting and a docs link, in floor order', () => {

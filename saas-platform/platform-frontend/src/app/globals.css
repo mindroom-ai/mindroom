@@ -111,6 +111,10 @@ body {
   text-wrap: balance;
 }
 
+.landing {
+  --landing-side: max(32px, (100vw - 1280px) / 2 + 32px);
+}
+
 .landing-nav {
   --nav-paper: color-mix(in srgb, var(--color-brand-50) 84%, transparent);
   --nav-border: color-mix(in srgb, var(--color-brand-950) 12%, transparent);
@@ -119,7 +123,11 @@ body {
   backdrop-filter: blur(16px);
 }
 
-.dark .landing-nav {
+.dark .landing {
+  --landing-side: max(32px, (100vw - 1280px) / 2 + 32px);
+}
+
+.landing-nav {
   --nav-paper: color-mix(in srgb, var(--color-night) 84%, transparent);
   --nav-border: #ffffff24;
 }
@@ -149,6 +157,14 @@ body {
   width: 100%;
   aspect-ratio: 1284 / 1610;
   margin-top: -40px;
+}
+
+.house-art {
+  mask-image: linear-gradient(transparent, #000 9%);
+}
+
+.hero-ground {
+  padding-top: 5.5rem;
 }
 
 .house-plan {
@@ -184,6 +200,10 @@ body {
     margin-top: -24px;
   }
 
+  .hero-ground {
+    padding-top: 42px;
+  }
+
   .house-plan,
   .house-bubble-plan {
     inset: 15.2% auto auto 60.5%;
@@ -214,18 +234,52 @@ body {
 }
 
 @media (width >= 1024px) {
+  .landing-hero {
+    --hero-copy-width: min(590px, 42vw);
+    --hero-stage-height: max(49.5vw, min(100svh - 62px, 72vw));
+    --hero-scene-limit: 64vw;
+    --copy-edge-from-right: calc(100vw - var(--landing-side) - var(--hero-copy-width));
+  }
+
+  .house-art {
+    /* Keep ink legible where the clouds and garden pass behind the copy. */
+    mask-image: linear-gradient(transparent, #000 9%),
+      linear-gradient(to left, #000 calc(var(--copy-edge-from-right) - 64px), #0003 var(--copy-edge-from-right));
+    mask-composite: intersect;
+  }
+
+  .hero-ground {
+    /* The bottom row's bubble has only 15.6% of the painting below its room. */
+    padding-top: max(18px, 136px - min(var(--hero-stage-height), var(--hero-scene-limit)) * 0.156);
+  }
+
   .house-scene {
     position: absolute;
     float: none;
     right: 0;
     bottom: 0;
     margin: 0;
-    height: min(100%, 64vw);
+    height: min(100%, var(--hero-scene-limit));
   }
 }
 
 @media (width >= 1280px) {
-  .house-scene {
-    height: 100%;
+  .landing-hero {
+    /* On tall viewports, stop the right-aligned house before it reaches the copy. */
+    --hero-scene-limit: calc((var(--copy-edge-from-right) - 24px) / 0.8);
+  }
+}
+
+.closing-copy::before {
+  content: '';
+  position: absolute;
+  inset: 0 0 -6rem;
+  pointer-events: none;
+  background: linear-gradient(color-mix(in srgb, var(--color-dusk-ground) 70%, transparent) calc(100% - 6rem), transparent);
+}
+
+@media (width >= 1024px) {
+  .closing-copy::before {
+    mask-image: linear-gradient(to right, #000 calc(var(--landing-side) + 460px), transparent calc(var(--landing-side) + 760px));
   }
 }

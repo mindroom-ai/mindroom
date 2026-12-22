@@ -252,8 +252,8 @@ function CopyCommand({ command, large = false }: { command: string; large?: bool
         onClick={copy}
         aria-label={copied ? 'Copied' : 'Copy command'}
         className={`inline-flex shrink-0 cursor-pointer items-center gap-1.5 font-semibold transition active:scale-95 ${
-          large ? 'h-10 rounded-[11px] bg-white/10 px-3.5 text-sm' : 'h-8 rounded-md px-2.5 text-xs'
-        } ${copied ? 'bg-emerald-400/15 text-emerald-300' : 'text-white hover:bg-white/20'}`}
+          large ? 'h-10 rounded-[11px] px-3.5 text-sm' : 'h-8 rounded-md px-2.5 text-xs'
+        } ${copied ? 'bg-emerald-400/15 text-emerald-300' : `text-white hover:bg-white/20 ${large ? 'bg-white/10' : ''}`}`}
       >
         {copied ? <Check className="h-4 w-4" /> : <Copy className="h-4 w-4" />}
         <span aria-live="polite">{copied ? 'Copied' : 'Copy'}</span>
@@ -346,7 +346,7 @@ function UseCaseList({ title, items }: { title: string; items: UseCase[] }) {
   return (
     <div className="mt-[72px]">
       <h3 className="landing-title text-[26px] tracking-[-0.02em]">{title}</h3>
-      <ul className="mt-[22px] grid grid-cols-2 gap-x-[18px] gap-y-6 sm:grid-cols-3 sm:gap-[22px] lg:grid-cols-6">
+      <ul aria-label={title} className="mt-[22px] grid grid-cols-2 gap-x-[18px] gap-y-6 sm:grid-cols-3 sm:gap-[22px] lg:grid-cols-6">
         {items.map((item) => (
           <li key={item.text}>
             <AgentAvatar name={item.avatar} size={160} className="aspect-square h-auto! w-full! rounded-[22%]!" />
@@ -478,7 +478,7 @@ export default function LandingPage() {
   const chatHref = useChatUrl()
 
   return (
-    <main className="min-h-screen bg-brand-50 text-brand-950 dark:bg-night dark:text-brand-50">
+    <main className="landing min-h-screen bg-brand-50 text-brand-950 dark:bg-night dark:text-brand-50">
       <PlausibleAnalytics />
       <nav className="landing-nav sticky top-0 z-50 flex h-[72px] items-center">
         <div className="landing-wrap flex w-full items-center gap-2 sm:gap-6">
@@ -528,10 +528,10 @@ export default function LandingPage() {
         </div>
       </nav>
 
-      <section className="paint relative -mt-[72px] overflow-hidden bg-[#b99ed4] dark:bg-[#10102e]">
-        <div className="relative flow-root lg:min-h-[max(49.5vw,min(100svh_-_62px,72vw))]">
+      <section className="landing-hero paint relative -mt-[72px] overflow-hidden bg-[#b99ed4] dark:bg-[#10102e]">
+        <div className="relative flow-root lg:min-h-(--hero-stage-height)">
           <div className="landing-wrap pointer-events-none relative z-10">
-            <div className="pointer-events-auto pt-28 lg:w-[min(590px,42vw)]">
+            <div className="pointer-events-auto pt-28 lg:w-(--hero-copy-width)">
               <h1 className="landing-title text-[clamp(2.6rem,4.45vw,4.35rem)]">
                 AI agents that know you and your work, in a chat app anyone can use.
               </h1>
@@ -557,7 +557,7 @@ export default function LandingPage() {
           <PaintedHouse />
         </div>
         <div className="paint bg-[#382c26] text-[15px] font-[550] text-cream [--focus-ring:var(--color-cream)] dark:bg-[#251e1c]">
-          <div className="landing-wrap flex flex-wrap items-center justify-between gap-x-7 gap-y-2 pt-[5.5rem] pb-[22px] sm:pt-[18px]">
+          <div className="landing-wrap hero-ground flex flex-wrap items-center justify-between gap-x-7 gap-y-2 pb-[22px]">
             <ul className="flex flex-wrap gap-x-7 gap-y-2">
               {heroFacts.map((fact) => <li key={fact}>{fact}</li>)}
             </ul>
@@ -637,10 +637,10 @@ export default function LandingPage() {
         </div>
       </section>
 
-      <section className="relative bg-dusk-ground text-cream [--focus-ring:var(--color-cream)]">
-        <img src="/house/dusk.avif" alt="" width={2560} height={1097} loading="lazy" decoding="async" className="h-[680px] w-full object-cover object-[77%_100%] [mask-image:linear-gradient(#000_88%,transparent)] lg:aspect-[3024/1296] lg:h-auto" />
-        <div className="absolute inset-0">
-          <div className="landing-wrap pt-[clamp(56px,9vw,140px)]">
+      <section className="grid overflow-hidden bg-dusk-ground text-cream [--focus-ring:var(--color-cream)]">
+        <img src="/house/dusk.avif" alt="" width={2560} height={1097} loading="lazy" decoding="async" className="col-start-1 row-start-1 h-[680px] w-full object-cover object-[77%_100%] [mask-image:linear-gradient(#000_88%,transparent)] lg:aspect-[3024/1296] lg:h-auto" />
+        <div className="closing-copy relative col-start-1 row-start-1 self-start">
+          <div className="landing-wrap relative pt-[clamp(56px,9vw,140px)]">
             <h2 className="landing-title text-[clamp(2.6rem,5.4vw,5rem)]">
               Run MindRoom<br />today.
             </h2>
