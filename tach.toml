@@ -11525,6 +11525,7 @@ depends_on = [
     "mindroom.workers.protocol",
     "mindroom.logging_config",
     "mindroom.runtime_env_policy",
+    "mindroom.tls_trust",
 ]
 visibility = [
     "mindroom.agent_cli.turn",
@@ -14218,6 +14219,7 @@ depends_on = [
     "mindroom.logging_config",
     "mindroom.redaction",
     "mindroom.runtime_env_policy",
+    "mindroom.tls_trust",
 ]
 
 [[modules]]
