@@ -27,7 +27,6 @@ from functools import partial
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 from mindroom.failure_text import failure_text
-from mindroom.oauth.providers import is_oauth_connection_required_result
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.context_scope import bind_current_tool_call, get_tool_runtime_context
 from mindroom.tool_system.output_files import saved_output_envelope
@@ -38,6 +37,7 @@ from mindroom.tool_system.tool_function import (
     ToolOutcome,
     ToolReceiptText,
     ToolValue,
+    is_oauth_connection_required_result,
     is_output_error_receipt,
     media_reference,
     normalize_output_path_argument,

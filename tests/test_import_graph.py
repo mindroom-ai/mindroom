@@ -309,7 +309,14 @@ blocked_imports = []
 
 class BlockHost:
     def find_spec(self, fullname, path, target=None):
-        if fullname in ("mindroom.config", "mindroom.matrix", "nio"):
+        if fullname in (
+            "mindroom.config",
+            "mindroom.credentials",
+            "mindroom.matrix",
+            "mindroom.oauth",
+            "mindroom.workers",
+            "nio",
+        ):
             blocked_imports.append(fullname)
             raise AssertionError(f"Unexpected import: {fullname}")
 

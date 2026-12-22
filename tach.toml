@@ -2650,6 +2650,7 @@ depends_on = [
     "mindroom.server_fetch_httpx2",
     "mindroom.server_fetch_url",
     "mindroom.credentials.service_names",
+    "mindroom.tool_system.tool_function",
 ]
 visibility = [
     "mindroom.api.connections",
@@ -2689,7 +2690,6 @@ visibility = [
     "mindroom.reactive_triggers.github_pr",
     "mindroom.slack.oauth",
     "mindroom.tool_system.google_workspaces",
-    "mindroom.tool_system.invocation",
     "mindroom.tool_system.tool_hooks",
     "mindroom.mcp.oauth",
     "mindroom.oauth.registry",
@@ -2721,7 +2721,6 @@ expose = [
     "OAuthTokenResponseBodyError",
     "OAuthTokenResult",
     "OAuthUserFacingError",
-    "is_oauth_connection_required_result",
     "is_oauth_loopback_hostname",
     "is_terminal_oauth_refresh_error_code",
     "is_valid_hosted_oauth_callback_for_request",
@@ -11432,7 +11431,6 @@ depends_on = [
     "mindroom.failure_text",
     "mindroom.tool_system.runtime_context",
     "mindroom.tool_system.sync_entrypoint",
-    "mindroom.oauth.providers",
 ]
 
 [[modules]]

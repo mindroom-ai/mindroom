@@ -2,19 +2,21 @@
 
 from __future__ import annotations
 
+import json
+from collections.abc import Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from mindroom.llm.media import File, named_by_resource
 from mindroom.llm.provider import ToolSpec
 from mindroom.turn_restrictions import NO_TOOLS_DENIAL_MESSAGE, default_capability_denial_message
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
+    from collections.abc import Awaitable, Callable, Iterable, Iterator
 
     from mindroom.agent_loop.tools import NestedToolHost
     from mindroom.llm.media import Audio, Image, Video
@@ -31,6 +33,7 @@ __all__ = [
     "EXPLICIT_CONFIRMATION_APPROVAL_TYPE",
     "NATIVE_TOOL_FAILURE",
     "NATIVE_TOOL_FAILURE_METADATA",
+    "OAUTH_CONNECTION_REQUIRED_KEY",
     "OUTPUT_PATH_ARGUMENT",
     "POLICY_CONFIRMATION_APPROVAL_TYPE",
     "SERVICE_ARGUMENT",
@@ -48,6 +51,7 @@ __all__ = [
     "check_turn_restrictions",
     "close_toolkits",
     "connect_toolkits",
+    "is_oauth_connection_required_result",
     "is_output_error_receipt",
     "media_reference",
     "normalize_output_path_argument",
@@ -64,6 +68,7 @@ type ToolkitClose = Callable[[], Awaitable[None]]
 type ToolkitConnect = Callable[[], Awaitable[ToolkitClose | None]]
 type ToolRunBind = Callable[[NestedToolHost], BoundToolRun]
 
+OAUTH_CONNECTION_REQUIRED_KEY = "oauth_connection_required"
 OUTPUT_PATH_ARGUMENT = "mindroom_output_path"
 SERVICE_ARGUMENT = "service"
 SERVICE_REQUIRES_MANAGED_CALL = "service=True requires a managed top-level run_shell_command call"
@@ -91,6 +96,21 @@ def note_native_tool_failure() -> None:
     """Notify the audit observer when a worker saved a native failure instead of returning it."""
     if (observe := _RAW_RESULT_OBSERVER.get()) is not None:
         observe(NATIVE_TOOL_FAILURE)
+
+
+def is_oauth_connection_required_result(result: object) -> bool:
+    """Return whether a tool answered with an OAuth connection prompt: the payload, or its JSON as a tool returns it."""
+    if isinstance(result, str):
+        # Most tool text is not a prompt; parse only text that could be one.
+        if OAUTH_CONNECTION_REQUIRED_KEY not in result:
+            return False
+        try:
+            result = json.loads(result)
+        except ValueError:
+            return False
+    return (
+        isinstance(result, Mapping) and cast("Mapping[str, object]", result).get(OAUTH_CONNECTION_REQUIRED_KEY) is True
+    )
 
 
 def is_output_error_receipt(result: object) -> bool:
