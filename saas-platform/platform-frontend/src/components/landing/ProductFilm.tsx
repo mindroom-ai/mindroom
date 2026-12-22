@@ -59,8 +59,8 @@ export function ProductFilm({ cover }: { cover: ReactNode }) {
             }}
             className="group absolute inset-0 flex cursor-pointer items-end justify-center rounded-3xl focus-visible:outline-offset-4"
           >
-            <span className="flex h-12 translate-y-1/2 items-center gap-2 rounded-full bg-brand-600 px-4 text-sm font-semibold whitespace-nowrap text-white shadow-[0_12px_30px_-10px_rgba(17,24,39,0.55)] motion-safe:transition-transform motion-safe:group-hover:scale-105 sm:h-[60px] sm:gap-3 sm:px-7 sm:text-base dark:bg-brand-400 dark:text-brand-950">
-              <Play className="h-4 w-4 fill-current" />
+            <span className="flex min-h-12 max-w-full translate-y-1/2 items-center gap-2 rounded-full bg-brand-600 px-4 py-2 text-center text-sm font-semibold text-white shadow-[0_12px_30px_-10px_rgba(17,24,39,0.55)] motion-safe:transition-transform motion-safe:group-hover:scale-105 sm:min-h-[60px] sm:gap-3 sm:px-7 sm:text-base dark:bg-brand-400 dark:text-brand-950">
+              <Play className="h-4 w-4 shrink-0 fill-current" />
               Play the MindRoom film
               <span aria-hidden="true" className="font-normal tabular-nums">{FILM_LENGTH}</span>
             </span>
