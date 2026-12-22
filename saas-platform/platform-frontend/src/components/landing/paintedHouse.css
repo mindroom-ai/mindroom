@@ -1,9 +1,12 @@
 /* Room hit areas use percentages so they track the artwork as it scales.
    The wide crop changes only the plan's position and width. */
-.house-scene {
+.house {
   position: relative;
-  aspect-ratio: 1284 / 1610;
   margin-top: -40px;
+}
+
+.house-scene {
+  aspect-ratio: 1284 / 1610;
 }
 
 .house-plan {
@@ -12,52 +15,93 @@
   height: 81.7%;
 }
 
+.house-panel {
+  display: flow-root;
+  padding-inline: 20px;
+}
+
 .house-bubble {
-  top: calc(104% - 28px);
-  inset-inline: calc(20px - 9.6vw);
+  position: relative;
+  margin-top: -28px;
+}
+
+.house-tail {
+  display: none;
 }
 
 @media (hover: hover) {
-  .house-plan:hover button:not([aria-pressed='true'], :focus-visible) {
+  .house:has(.house-plan:hover, .house-bubble:hover) [role='tab']:not([aria-selected='true'], :focus-visible) {
     background-color: #0f0c2a80;
   }
 
-  .dark .house-plan:hover button:not([aria-pressed='true'], :focus-visible) {
+  .dark .house:has(.house-plan:hover, .house-bubble:hover) [role='tab']:not([aria-selected='true'], :focus-visible) {
     background-color: #07061ab8;
   }
 }
 
 @media (width >= 640px) {
-  .house-scene {
+  .house {
     float: right;
     height: 600px;
     aspect-ratio: 3260 / 1610;
     margin-top: -24px;
   }
 
-  .house-plan {
-    left: 60.5%;
+  .house-scene {
+    position: absolute;
+    inset: 0;
+    aspect-ratio: auto;
+  }
+
+  .house-plan,
+  .house-panel {
+    inset: 15.2% auto auto 60.5%;
     width: 31.83%;
+    height: 81.7%;
+  }
+
+  .house-panel {
+    position: absolute;
+    padding: 0;
+    pointer-events: none;
+    background: none;
   }
 
   .house-bubble {
-    inset: var(--by) auto auto clamp(-8px, calc(var(--bx) - 143px), calc(100% - 262px));
+    --bubble-left: clamp(-8px, calc(var(--bx) - 143px), calc(100% - 262px));
+    position: absolute;
+    top: var(--by);
+    left: var(--bubble-left);
     width: 286px;
+    margin: 0;
     translate: 0 12px;
+    pointer-events: auto;
+  }
+
+  /* Keep the route from the room into its reply interactive across the gap. */
+  .house-bubble::before {
+    content: '';
+    position: absolute;
+    bottom: 100%;
+    left: calc(var(--bx) - var(--bubble-left) - 60px);
+    width: 120px;
+    height: 12px;
   }
 
   .house-tail {
+    display: block;
     left: var(--bx);
     top: var(--by);
     translate: -50% 5px;
   }
 
-  [data-above] > .house-bubble { translate: 0 calc(-100% - 12px); }
-  [data-above] > .house-tail { translate: -50% -23px; }
+  .house-panel[data-above] .house-bubble { translate: 0 calc(-100% - 12px); }
+  .house-panel[data-above] .house-bubble::before { top: 100%; bottom: auto; }
+  .house-panel[data-above] .house-tail { translate: -50% -23px; }
 }
 
 @media (width >= 1024px) {
-  .house-scene {
+  .house {
     position: absolute;
     inset: auto 0 0 auto;
     margin: 0;
