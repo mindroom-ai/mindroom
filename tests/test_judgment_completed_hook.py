@@ -393,6 +393,7 @@ async def test_capacity_and_cancellation(
         wire=OPENAI_DECISIONS,
         transport=httpx.MockTransport(hold),
         capacity=capacity,
+        timeout_seconds=SETTLE_TIMEOUT_SECONDS,
     )
     request = build_judgment_request(_QUESTION, _MESSAGES, instructions="")
     with _observe(tmp_path, bindings):
@@ -424,6 +425,7 @@ async def test_detached_scope_backpressure_and_recursion(tmp_path: Path, monkeyp
         api_key="fake",
         wire=OPENAI_DECISIONS,
         transport=httpx.MockTransport(lambda _: _reply({"type": "predicate", "probability": 0.9})),
+        timeout_seconds=SETTLE_TIMEOUT_SECONDS,
     )
     request = build_judgment_request(_QUESTION, _MESSAGES, instructions="")
 
