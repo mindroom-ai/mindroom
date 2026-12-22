@@ -283,9 +283,21 @@ class PausingApprovals(_Approvals):
         return batch
 
     def _stored(self, agent: str, call: PlannedCall, answer: bool | str | _Question) -> ApprovalCall:
-        tool, name, toolkit = call.execution, call.execution.tool_name, call.function.toolkit
-        digest = approval_tool_digest(name, tool.tool_args, self.paths, toolkit_name=toolkit, agent_name=agent)
-        stored = ApprovalCall(tool.tool_call_id, name, agent, 0, toolkit_name=toolkit, arguments_digest=digest)
+        tool, toolkit = call.execution, call.function.toolkit
+        stored = ApprovalCall(
+            tool_call_id=tool.tool_call_id,
+            tool_name=tool.tool_name,
+            invoking_agent=agent,
+            expires_at_ns=0,
+            toolkit_name=toolkit,
+            arguments_digest=approval_tool_digest(
+                tool.tool_name,
+                tool.tool_args,
+                self.paths,
+                toolkit_name=toolkit,
+                agent_name=agent,
+            ),
+        )
         if isinstance(answer, tuple):
             deadline = time.time_ns() + int(answer[1] * 1e9)
             return replace(stored, expires_at_ns=deadline, human_approval_required=True)

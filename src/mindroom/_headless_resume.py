@@ -20,7 +20,7 @@ from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.delegation.cost import receiving_subagent_cost
 from mindroom.delegation.execution import delegation_call_job
 from mindroom.delegation.state import DelegationExecutor
-from mindroom.error_handling import describe_reply_error
+from mindroom.error_handling import log_reply_error
 from mindroom.event_journal.approval_calls import ApprovalDecision
 from mindroom.event_journal.approval_cards import TIMEOUT_REASON
 from mindroom.helper_usage import helper_usage_context
@@ -132,13 +132,14 @@ def decided_reply(
         msg = f"Only {paused.run.user_id} can decide the calls of the reply they asked for"
         raise PermissionError(msg)
     if paused.run.status is not RunStatus.paused:
-        msg = "This approval was already decided. Its calls may have run, so they never run again; send() goes on"
+        msg = "This approval was already decided. Its calls may have run, so they never run again; continue with send()"
         raise RuntimeError(msg)
     waiting = {request.tool_call_id for request in paused.pending_approvals}
     if waiting != set(decisions):
         msg = f"Decide exactly the pending calls {sorted(waiting)}, not {sorted(decisions)}"
         raise ValueError(msg)
-    calls, now = {call.tool_call_id: call for call in paused.record.calls}, time.time_ns()
+    calls = {call.tool_call_id: call for call in paused.record.calls}
+    now = time.time_ns()
     for call_id, decision in decisions.items():
         late = now >= calls[call_id].expires_at_ns
         answer = TIMEOUT_REASON if late else normalized_decision(decision)
@@ -150,7 +151,72 @@ def decided_reply(
     return replace(paused, record=replace(paused.record, calls=tuple(calls.values())))
 
 
-@owned_tool_execution(enabled=lambda *args, **_: background_tool_jobs_enabled(args[4], args[3]))
+async def _checked_resume(
+    paused: PausedReply,
+    model: TurnModel,
+    ctx: ResponseTurnContext,
+    paths: RuntimePaths,
+    config: Config,
+    sinks: TurnSinks,
+) -> AsyncIterator[RunEvent]:
+    """Rebuild the agent, refuse decided calls that no longer match it, and return the resume, which runs once read."""
+    run, calls, identity = paused.run, paused.record.calls, ctx.execution_identity
+    assert identity is not None
+    approved = tuple(call for call in calls if call.approved)
+    plugins = current_plugins(config, paths)
+    owner_effects = await resume_owner_run(run)
+    run.prior_provider_calls = await prior_approval_provider_calls(run, paused.scope.storage)
+    required_tool_names = await required_approval_tool_names(
+        ctx.entity_label,
+        approved,
+        config=config,
+        runtime_paths=paths,
+        tools=plugins.tools,
+        execution_identity=identity,
+        delegation_depth=0,
+    )
+    build = await asyncio.to_thread(
+        create_agent,
+        ctx.entity_label,
+        config,
+        paths,
+        identity,
+        knowledge=None,
+        model=model,
+        plugins=plugins,
+        include_interactive_questions=False,
+        inline_tool_approval=sinks.inline_tool_approval,
+        required_tool_names=required_tool_names,
+        owner_tool_offers=owner_effects.owner_tool_offers,
+        delegation_executor=DelegationExecutor(
+            run_child=run_delegated_child_response,
+            run_direct_child=run_delegated_child_response,
+            build_job=delegation_call_job,
+        ),
+    )
+    validate_approval_tool_owners(tool_owners_by_agent(build), approved, run.requirements, paths)
+    runner = ResumeRunner(
+        build=build,
+        config=config,
+        runtime_paths=paths,
+        model_name=model.model_name,
+        storage=scope_run_storage(paused.scope),
+        user_id=run.user_id,
+        execution_identity=identity,
+        turn_recorder=sinks.turn_recorder,
+        steering=True,
+        continue_after_text=owner_effects.continue_after_text,
+        # A resume that dies after a call returned then leaves the call's result, not only its start.
+        checkpoints=True,
+        model_call_budget=sinks.model_call_budget,
+        loop_control=sinks.loop_control,
+    )
+    return runner.events(run, approval_decisions(calls, run.requirements, paths))
+
+
+@owned_tool_execution(
+    enabled=lambda _paused, _model, _ctx, paths, config, **_: background_tool_jobs_enabled(config, paths),
+)
 async def continue_reply(
     paused: PausedReply,
     model: TurnModel,
@@ -161,95 +227,57 @@ async def continue_reply(
     sinks: TurnSinks,
     on_update: Callable[[AIStreamChunk], Awaitable[None]] | None,
 ) -> TurnResult:
-    """Rebuild the agent, run the decided calls, and settle the reply through the turn driver as any other's.
+    """Run the decided calls, continue the paused run, and settle the reply through the turn driver as any other's.
 
     A refusal raises before the claim. A failure after it is the reply's result, as the calls may have run.
     """
-    run, scope, calls, identity = paused.run, paused.scope, paused.record.calls, ctx.execution_identity
-    assert identity is not None
+    run, scope = paused.run, paused.scope
     assert sinks.subagent_cost is not None
     sinks.subagent_cost.add_stored(run.metadata)
     set_consumption_storage(scope.storage_factory)
-    finished, status, failure = TerminalRecord(RunRecord), RunStatus.completed, None
-    presentation = CollectedStreamPresentation(False, run.content or "", track_hidden_tools=True)
+    finished, error = TerminalRecord(RunRecord), None
+    presentation = CollectedStreamPresentation(
+        show_tool_calls=False,
+        response_text=run.content or "",
+        track_hidden_tools=True,
+        preview_limits=config.defaults.tool_trace_preview.to_limits(),
+    )
 
     async def stream(events: AsyncIterator[RunEvent]) -> AsyncIterator[AIStreamChunk]:
-        async with closing_async_stream(events):
-            async for event in events:
-                if not finished.collect(event):
-                    yield event
+        nonlocal error
+        try:
+            async with closing_async_stream(events):
+                async for event in events:
+                    if not finished.collect(event):
+                        yield event
+        except Exception as raised:
+            # Only the run's own failure is the reply's result; an observer's error propagates to the caller.
+            error = raised
+            return
         if (again := paused_attempt_from_response(finished.terminal(run.run_id), toolkit_owners={})) is not None:
             raise ResponsePausedForApproval(again)
 
-    approved = tuple(call for call in calls if call.approved)
-    plugins, owner_effects = current_plugins(config, paths), await resume_owner_run(run)
-    run.prior_provider_calls = await prior_approval_provider_calls(run, scope.storage)
     with (
         agent_ai_policy_scope(config, ctx.entity_label),
         helper_usage_context(scope),
         receiving_subagent_cost(sinks.subagent_cost),
     ):
-        required_tool_names = await required_approval_tool_names(
-            ctx.entity_label,
-            approved,
-            config=config,
-            runtime_paths=paths,
-            tools=plugins.tools,
-            execution_identity=identity,
-            delegation_depth=0,
-        )
-        build = await asyncio.to_thread(
-            create_agent,
-            ctx.entity_label,
-            config,
-            paths,
-            identity,
-            knowledge=None,
-            model=model,
-            plugins=plugins,
-            include_interactive_questions=False,
-            inline_tool_approval=sinks.inline_tool_approval,
-            required_tool_names=required_tool_names,
-            owner_tool_offers=owner_effects.owner_tool_offers,
-            delegation_executor=DelegationExecutor(
-                run_child=run_delegated_child_response,
-                run_direct_child=run_delegated_child_response,
-                build_job=delegation_call_job,
-            ),
-        )
-        validate_approval_tool_owners(tool_owners_by_agent(build), approved, run.requirements, paths)
-        runner = ResumeRunner(
-            build=build,
-            config=config,
-            runtime_paths=paths,
-            model_name=model.model_name,
-            storage=scope_run_storage(scope),
-            user_id=run.user_id,
-            execution_identity=identity,
-            turn_recorder=sinks.turn_recorder,
-            steering=True,
-            continue_after_text=owner_effects.continue_after_text,
-            checkpoints=True,
-            model_call_budget=sinks.model_call_budget,
-            loop_control=sinks.loop_control,
-        )
-        events = runner.events(run, approval_decisions(calls, run.requirements, paths))
+        events = await _checked_resume(paused, model, ctx, paths, config, sinks)
         await paused.claim()
-        try:
-            await collect_streamed_response_content(stream(events), presentation=presentation, on_update=on_update)
-        except ResponsePausedForApproval:
-            raise
-        except Exception as error:
-            status, failure = RunStatus.error, describe_reply_error(error, runtime_paths=paths)
-            if is_recoverable_failure_error(error):
-                session = scope.stored_or_first_session()
-                await run_blocking_until_complete(recover_failed_run, scope.storage, session, run.run_id, None)
+        await collect_streamed_response_content(stream(events), presentation=presentation, on_update=on_update)
+    status, failure = RunStatus.completed, None
+    if error is not None:
+        status, failure = RunStatus.error, log_reply_error(error, ctx.entity_label, runtime_paths=paths)
+        if is_recoverable_failure_error(error):
+            session = scope.stored_or_first_session()
+            await run_blocking_until_complete(recover_failed_run, scope.storage, session, run.run_id, None)
     record, text = finished.record or run, presentation.final_text()
     attempt = CompletedAttempt(
         response_text="" if failure is None else failure.plain_text,
         replayable_text=text,
         has_visible_content=bool(text),
         run_id=run.run_id,
+        attempt_run_id=run.run_id,
         record=record,
         tool_executions=tuple(record.tools or ()) if failure is None else (),
         owner_run=restore_owner_run(record),

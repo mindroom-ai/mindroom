@@ -14,7 +14,13 @@ from typing import TYPE_CHECKING
 import pytest
 
 from mindroom import logging_config
-from mindroom.headless import HeadlessApprovalDecision, HeadlessApprovalRequest, HeadlessResult, HeadlessSession
+from mindroom.headless import (
+    HeadlessApprovalDecision,
+    HeadlessApprovalRequest,
+    HeadlessResult,
+    HeadlessSession,
+    HeadlessToolCompleted,
+)
 from mindroom.history.run_checkpoint import INTERRUPTED_CALL_RESULT
 from mindroom.history.types import HistoryScope
 from mindroom.llm.errors import ProviderUnavailable
@@ -33,6 +39,7 @@ if TYPE_CHECKING:
     from typing import Any
 
     from mindroom.config.database import ResolvedStoreDatabase
+    from mindroom.headless import HeadlessEvent
 
 ALICE, BOB = "@alice:localhost", "@bob:localhost"
 
@@ -310,6 +317,24 @@ async def test_a_provider_failure_after_the_call_fails_the_reply(
         assert failed.error.type == "provider_unavailable"
         with pytest.raises(RuntimeError, match="No tool call"):
             await session.resume({"read": True})
+        assert (await session.send("Try again")).text == "Back"
+    assert library.effects == ["private"]
+    assert "books on private" in _sent(library.model.requests[-1], "tool")
+
+
+@pytest.mark.asyncio
+async def test_an_observer_error_stops_a_resume_and_propagates(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The caller's own error is not a failed reply, as in a send; the next message knows what the call returned."""
+
+    def observe(event: HeadlessEvent) -> None:
+        if isinstance(event, HeadlessToolCompleted):
+            msg = "observer failed"
+            raise LookupError(msg)  # noqa: TRY004
+
+    library = Library(tmp_path, monkeypatch, calls(_read()), answer("Back"))
+    async with library.session(await library.pause()) as session:
+        with pytest.raises(LookupError, match="observer failed"):
+            await session.resume({"read": True}, on_event=observe)
         assert (await session.send("Try again")).text == "Back"
     assert library.effects == ["private"]
     assert "books on private" in _sent(library.model.requests[-1], "tool")

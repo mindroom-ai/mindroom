@@ -807,7 +807,11 @@ class ConversationStore:
             return _read_runs(connection, self.names, condition, (session_id, *statuses))
 
     def claim_paused_run(self, session_id: str, run_id: str) -> bool:
-        """Take a paused run for its one resume, leaving the row as a run that dies would; False if it is not paused."""
+        """Take a paused run for its one resume; return False if it is not paused, or another process took it.
+
+        The row becomes cancelled, as a run that dies leaves it: a crash before the resume stores its own ending can
+        never make the call runnable again, and ``recover_interrupted_run`` can put the run into history.
+        """
 
         def write(connection: Connection) -> bool:
             rev = ", rev = rev + 1" if isinstance(connection, PostgresSession) else ""

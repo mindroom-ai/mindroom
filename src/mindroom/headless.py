@@ -1042,8 +1042,8 @@ class HeadlessSession:
 
     Omit storage for invocation-local SQLite history and workflow runs in a temporary directory. Configured PostgreSQL
     stores are used only with an explicit storage path. An optional approval callback decides only the foreground call
-    it receives; it cannot pause a run for approval in another process. A cost limit counts known spend across sends
-    and their descendants. It is checked between requests, so in-flight calls can overshoot it. A supplied
+    it receives; ``pause_for_approval`` ends the reply there for a later ``resume()``. A cost limit counts known spend
+    across sends and their descendants. It is checked between requests, so in-flight calls can overshoot it. A supplied
     ``cost_budget`` replaces the configured cap and child fraction; ``wall_budget`` only supplies telemetry.
     """
 
