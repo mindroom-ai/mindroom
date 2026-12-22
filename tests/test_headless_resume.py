@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from mindroom import logging_config
-from mindroom.headless import HeadlessApprovalDecision, HeadlessApprovalRequest, HeadlessSession
+from mindroom.headless import HeadlessApprovalDecision, HeadlessApprovalRequest, HeadlessResult, HeadlessSession
 from mindroom.history.run_checkpoint import INTERRUPTED_CALL_RESULT
 from mindroom.history.types import HistoryScope
 from mindroom.llm.errors import ProviderUnavailable
@@ -252,7 +252,11 @@ async def test_a_changed_call_is_refused_before_it_is_claimed(
     session_id = await library.pause()
     options: dict[str, Any] = {}
     if changed == "toolkit":
-        options["toolkits"] = [Toolkit(name="archive", tools=[library.library_read])]
+        # The library is still granted; only the function of that name now comes from elsewhere.
+        options["toolkits"] = [
+            Toolkit(name="library", tools=[library.library_ping]),
+            Toolkit(name="archive", tools=[library.library_read]),
+        ]
     else:
         store = _store(tmp_path)
         session = store.load_session(session_id)
@@ -342,44 +346,55 @@ async def test_a_private_agent_keeps_a_pause_to_its_requester(tmp_path: Path, mo
         assert await session.pending_approvals()
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("reopened", [False, True])
-async def test_a_resumed_reply_keeps_its_dollar_cap(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    reopened: bool,
-) -> None:
-    """An earlier send, the paused run, and its subagent all count, once each, whoever resumes with whatever cap."""
-    spend = {"earlier": 100_000, "paused": 300_000, "child": 200_000, "resumed": 200_000}
+def _spending_library(storage: Path, monkeypatch: pytest.MonkeyPatch) -> Library:
+    """Script a $0.10 send, a paused reply that costs $0.30 and $0.20 for its subagent, and $0.20 per later request."""
     ask = tool_call("run_subagent", "ask", task="Count the shelves", agent_name="helper", title="Count")
-    ping = [calls(tool_call("library_ping", f"ping-{n}"), metrics=usage(spend["resumed"], 0)) for n in range(3)]
     library = Library(
-        tmp_path,
+        storage,
         monkeypatch,
-        answer("Hello", usage(spend["earlier"], 0)),
-        calls(ask, _read(), metrics=usage(spend["paused"], 0)),
-        *ping,
+        answer("Hello", usage(100_000, 0)),
+        calls(ask, _read(), metrics=usage(300_000, 0)),
+        *(calls(tool_call("library_ping", f"ping-{n}"), metrics=usage(200_000, 0)) for n in range(2)),
+        answer("Free"),
     )
     child = ScriptedModel(
-        [answer("Four", usage(spend["child"], 0))],
+        [answer("Four", usage(200_000, 0))],
         identity=ModelIdentity(id="child", provider="OpenAI"),
     )
     install_model_providers(monkeypatch, {"default": library.model, "child": child})
     library.config["models"]["child"] = priced_model("child")
     library.config["agents"]["coder"] |= {"tools": ["delegate"], "delegate_to": ["helper"]}
     library.config["agents"]["helper"] = {"display_name": "Helper", "model": "child", "include_default_tools": False}
+    return library
+
+
+def _spent(result: HeadlessResult) -> float:
+    return round(result.run_metadata["run_cost_budget"]["run_spend_usd"], 6)
+
+
+@pytest.mark.asyncio
+async def test_reopening_does_not_raise_a_dollar_cap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An earlier send, the paused run, and its subagent count against the $1 the session started with."""
+    library = _spending_library(tmp_path, monkeypatch)
     async with library.session(max_cost_usd=1) as session:
         await session.send("Hello")
-        paused = await session.send("Count, then read")
-        assert paused.run_metadata["run_cost_budget"]["run_spend_usd"] == pytest.approx(0.6)
-        result = None if reopened else await session.resume({"read": True})
-    if reopened:
-        async with library.session(session.session_id, max_cost_usd=5) as session:
-            result = await session.resume({"read": True})
-    assert result is not None
-    assert (result.stop_reason, result.model_calls) == ("max_cost_usd", 3)
-    assert result.run_metadata["run_cost_budget"]["run_spend_usd"] == pytest.approx(1.0)
+        assert _spent(await session.send("Count, then read")) == 0.6
+    async with library.session(session.session_id, max_cost_usd=5) as reopened:
+        result = await reopened.resume({"read": True})
+    assert (result.stop_reason, result.model_calls, _spent(result)) == ("max_cost_usd", 3, 1.0)
     assert library.effects == ["private", "ping", "ping"]
+
+
+@pytest.mark.asyncio
+async def test_resuming_in_the_open_session_counts_spend_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The reply keeps the cap of its own send, and the session's cap is charged once for all of it."""
+    library = _spending_library(tmp_path, monkeypatch)
+    async with library.session(max_cost_usd=5) as session:
+        await session.send("Hello")
+        assert _spent(await session.send("Count, then read", max_cost_usd=0.9)) == 0.5
+        result = await session.resume({"read": True})
+        assert (result.stop_reason, result.model_calls, _spent(result)) == ("max_cost_usd", 3, 0.9)
+        assert _spent(await session.send("Anything else?")) == 1.0
 
 
 @pytest.mark.asyncio
