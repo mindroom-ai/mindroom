@@ -68,10 +68,9 @@
   }
 
   .house-bubble {
-    --bubble-left: clamp(-8px, calc(var(--bx) - 143px), calc(100% - 262px));
     position: absolute;
     top: var(--by);
-    left: var(--bubble-left);
+    left: clamp(-8px, calc(var(--bx) - 143px), calc(100% - 262px));
     width: 286px;
     margin: 0;
     translate: 0 12px;
@@ -83,8 +82,7 @@
     content: '';
     position: absolute;
     bottom: 100%;
-    left: calc(var(--bx) - var(--bubble-left) - 60px);
-    width: 120px;
+    inset-inline: 0;
     height: 12px;
   }
 

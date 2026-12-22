@@ -204,6 +204,8 @@ const ctaClass = 'items-center justify-center gap-2 whitespace-nowrap font-[650]
 const primaryCtaClass = 'bg-brand-600 text-white hover:bg-brand-700 dark:bg-brand-400 dark:text-brand-950 dark:hover:bg-brand-300'
 const secondaryCtaClass = 'bg-white/55 hover:bg-white/75 dark:bg-white/10 dark:ring-1 dark:ring-white/20 dark:ring-inset dark:hover:bg-white/15'
 const heroCtaClass = `inline-flex ${ctaClass} h-[50px] rounded-[14px] px-[22px]`
+// Pixel spacing keeps the nav within a phone viewport when browser text is enlarged.
+const navContainerClass = 'mx-auto max-w-7xl px-[20px] lg:px-8'
 const navCtaClass = `${ctaClass} h-10 rounded-xl px-[12px] text-[0.9375rem] sm:px-4`
 const textLinkClass = 'inline-flex items-center gap-1 text-sm font-semibold text-brand-300 hover:text-brand-200'
 
@@ -465,7 +467,7 @@ function MobileMenu({ chatHref }: { chatHref: string }) {
         aria-expanded={open}
         aria-controls={open ? 'mobile-menu' : undefined}
         onClick={() => setOpen(!open)}
-        className="flex size-9 items-center justify-center rounded-md transition-colors max-[639px]:size-[36px] hover:bg-white/55 dark:hover:bg-white/10"
+        className="flex size-[36px] items-center justify-center rounded-md transition-colors hover:bg-white/55 dark:hover:bg-white/10"
       >
         {open ? <X className="h-5 w-5" /> : <Menu className="h-5 w-5" />}
       </button>
@@ -492,7 +494,7 @@ export default function LandingPage() {
     <main className="min-h-screen bg-brand-50 text-brand-950 [--focus-ring:var(--color-brand-950)] dark:bg-night dark:text-brand-50 dark:[--focus-ring:var(--color-brand-300)]">
       <PlausibleAnalytics />
       <nav className="landing-nav sticky top-0 z-50 flex h-[72px] items-center border-b border-brand-950/12 bg-brand-50/85 backdrop-blur-lg dark:border-white/14 dark:bg-night/85">
-        <div className={`${containerClass} flex w-full items-center gap-2 max-[639px]:px-[20px] sm:gap-6`}>
+        <div className={`${navContainerClass} flex w-full items-center gap-2 sm:gap-6`}>
           <div className="flex min-w-0 flex-1 items-center">
             <Link href="/" className="group flex min-w-0 items-center gap-2 sm:gap-3" aria-label="MindRoom home">
               <MindRoomLogo className="transition-transform duration-200 group-hover:scale-105" size={38} />

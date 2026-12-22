@@ -92,23 +92,22 @@ function roomBox({ bounds: [left, top, width, height] }: Room): CSSProperties {
   return { left: `${left}%`, top: `${top}%`, width: `${width}%`, height: `${height}%` }
 }
 
+const arrowDirections: Partial<Record<string, -1 | 1>> = { ArrowLeft: -1, ArrowUp: -1, ArrowRight: 1, ArrowDown: 1 }
 const imageClass = 'absolute inset-0 size-full object-cover'
 
 export function PaintedHouse() {
   const [active, setActive] = useState<Room>(rooms.kitchen)
-  const [answered, setAnswered] = useState<ReadonlySet<Room>>(() => new Set())
+  const [answered, setAnswered] = useState<Room[]>([])
   const panelId = useId()
-  const isAnswered = answered.has(active)
+  const isAnswered = answered.includes(active)
   const [left, top, width, height] = active.bounds
   const above = top + height / 2 > 50
 
   function moveFocus(event: KeyboardEvent<HTMLDivElement>) {
-    const direction = event.key === 'ArrowLeft' || event.key === 'ArrowUp' ? -1
-      : event.key === 'ArrowRight' || event.key === 'ArrowDown' ? 1 : 0
+    const direction = arrowDirections[event.key]
     if (!direction) return
-    const tabs = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('[role=tab]'))
-    const index = tabs.findIndex((tab) => tab === event.target)
-    if (index < 0) return
+    const tabs = Array.from(event.currentTarget.querySelectorAll('button'))
+    const index = tabs.indexOf(event.target as HTMLButtonElement)
     event.preventDefault()
     tabs[(index + direction + tabs.length) % tabs.length].focus()
   }
@@ -174,9 +173,9 @@ export function PaintedHouse() {
         data-above={above || undefined}
         style={{ '--bx': `${left + width / 2}%`, '--by': `${above ? top : top + height}%` } as CSSProperties}
       >
-        <div className="house-bubble flex gap-3 rounded-[18px] bg-(--bubble-card) pt-3.5 pr-[18px] pb-[15px] pl-3.5 text-[0.9375rem] leading-[1.42] shadow-[0_18px_40px_-12px_#0f0c2a80,0_3px_10px_-4px_#0f0c2a55] dark:ring-1 dark:ring-white/15">
+        <div key={active.agent} className="house-bubble flex gap-3 rounded-[18px] bg-(--bubble-card) pt-3.5 pr-[18px] pb-[15px] pl-3.5 text-[0.9375rem] leading-[1.42] shadow-[0_18px_40px_-12px_#0f0c2a80,0_3px_10px_-4px_#0f0c2a55] motion-safe:animate-rise dark:ring-1 dark:ring-white/15">
           <AgentAvatar name={active.avatar} size={44} />
-          <div key={active.agent} className="flex min-w-0 flex-1 flex-col items-start">
+          <div className="flex min-w-0 flex-1 flex-col items-start text-pretty">
             <strong className="text-[0.90625rem] text-brand-700 dark:text-brand-300">
               {active.agent}{' '}
               <span className="ml-0.5 font-[450] text-brand-950/80 dark:text-brand-100/75">{active.place}</span>
@@ -185,7 +184,7 @@ export function PaintedHouse() {
             <button
               type="button"
               aria-disabled={isAnswered || undefined}
-              onClick={() => setAnswered((previous) => previous.has(active) ? previous : new Set(previous).add(active))}
+              onClick={() => !isAnswered && setAnswered([...answered, active])}
               className={`mt-2 max-w-full rounded-xl px-3 py-2 text-left text-sm font-semibold leading-tight ${isAnswered
                 ? 'cursor-default self-end rounded-br-sm bg-brand-100 text-brand-950 dark:bg-brand-400/20 dark:text-brand-50'
                 : 'min-h-11 cursor-pointer bg-brand-600 text-white hover:bg-brand-700 sm:min-h-9 dark:bg-brand-400 dark:text-brand-950 dark:hover:bg-brand-300'}`}
