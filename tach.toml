@@ -3785,7 +3785,6 @@ depends_on = [
     "mindroom.api.workflow_gateway",
     "mindroom.api.secret_requests",
     "mindroom.api.skills",
-    "mindroom.api.tailnet_ssh_gateway",
     "mindroom.api.tools",
     "mindroom.api.budgets",
     "mindroom.integrations",
@@ -3805,6 +3804,7 @@ depends_on = [
     "mindroom.runtime_env_policy",
     "mindroom.runtime_state",
     "mindroom.tool_system.dedicated_threads",
+    "mindroom.workers.in_use",
     "mindroom.workers.runtime",
     "mindroom.embeddings.health_state",
 ]
@@ -5144,8 +5144,7 @@ depends_on = [
     "mindroom.api.config_lifecycle",
     "mindroom.api.tailnet_ssh_gateway",
     "mindroom.api.worker_responses",
-    "mindroom.workers.backend",
-    "mindroom.workers.in_flight",
+    "mindroom.workers.in_use",
     "mindroom.workers.runtime",
     "mindroom.api.app_state",
 ]
@@ -11551,7 +11550,7 @@ depends_on = [
     "mindroom.tool_system.progress",
     "mindroom.tool_system.tool_function",
     "mindroom.workers.backend",
-    "mindroom.workers.in_flight",
+    "mindroom.workers.in_use",
     "mindroom.workers.models",
     "mindroom.workers.protocol",
     "mindroom.logging_config",
@@ -14407,8 +14406,8 @@ path = "mindroom.workers.compatibility"
 depends_on = ["mindroom.workers.protocol"]
 
 [[modules]]
-path = "mindroom.workers.in_flight"
-depends_on = ["mindroom.config.worker_backend", "mindroom.tool_system.worker_routing", "mindroom.logging_config"]
+path = "mindroom.workers.in_use"
+depends_on = ["mindroom.workers.backend"]
 
 [[modules]]
 path = "mindroom.workers.models"
@@ -15760,7 +15759,7 @@ depends_on = [
     "mindroom.tailnet_ssh.links",
     "mindroom.api.app_state",
 ]
-visibility = ["mindroom.api.main", "mindroom.api.workers", "mindroom.orchestrator"]
+visibility = ["mindroom.api.workers", "mindroom.orchestrator"]
 
 # Public: plugin routes and tools import it, and its `__all__` lists what they may use.
 [[modules]]
@@ -15913,7 +15912,7 @@ depends_on = [
     "mindroom.tool_system.sandbox_proxy",
     "mindroom.tool_system.worker_proxy_client",
     "mindroom.config.worker_backend",
-    "mindroom.workers.in_flight",
+    "mindroom.workers.in_use",
     "mindroom.workers.models",
 ]
 

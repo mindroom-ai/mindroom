@@ -69,8 +69,9 @@ from mindroom.tool_system import dependencies as tool_dependencies
 from mindroom.tool_system.plugins import ConfigPlugins, config_plugins
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, resolve_worker_key, resolve_worker_target
+from mindroom.workers import in_use
 from mindroom.workers.backend import WorkerBackend
-from mindroom.workers.in_flight import worker_call_in_flight
+from mindroom.workers.in_use import worker_call_in_flight
 from mindroom.workers.models import WorkerHandle, WorkerMaintenanceResult
 from mindroom.workers.runtime import idle_worker_cleanup_runs, worker_cleanup_interval_seconds
 from tests.api.conftest import (
@@ -856,7 +857,7 @@ def test_worker_cleanup_touches_live_script_workers_before_maintenance(
         lambda *_args, **_kwargs: nullcontext(worker_manager),
     )
     monkeypatch.setattr(
-        workers_api,
+        in_use,
         "maintain_workers",
         lambda _backend: actions.append("maintain") or WorkerMaintenanceResult(cleaned=(), reconciled=()),
     )
@@ -878,18 +879,18 @@ def test_worker_cleanup_touches_workers_with_a_call_in_flight_before_maintenance
     worker_manager.cleanup_locator = "local:test"
     worker_manager.touch_worker.side_effect = lambda key: actions.append(f"touch {key}")
     monkeypatch.setattr(
-        workers_api,
+        in_use,
         "maintain_workers",
         lambda _backend: actions.append("maintain") or WorkerMaintenanceResult(cleaned=(), reconciled=()),
     )
 
     with worker_call_in_flight(worker_manager, "agent:busy"):
-        workers_api.maintain_leased_workers(
+        in_use.maintain_leased_workers(
             worker_manager,
             touch_live_workers=lambda _backend: None,
             held_worker_keys=frozenset(),
         )
-    workers_api.maintain_leased_workers(
+    in_use.maintain_leased_workers(
         worker_manager,
         touch_live_workers=lambda _backend: None,
         held_worker_keys=frozenset(),
@@ -1285,7 +1286,7 @@ def test_cleanup_workers_endpoint(
     )
     api_app = cast("FastAPI", test_client.app)
     bind_test_embedded_runtime(api_app, script_worker_keepalive=lambda manager: actions.append(("touch", manager)))
-    on_event_loop = calls_on_event_loop(workers_api, "maintain_workers")
+    on_event_loop = calls_on_event_loop(in_use, "maintain_workers")
 
     response = test_client.post("/api/workers/cleanup")
 

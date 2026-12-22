@@ -48,7 +48,7 @@ from mindroom.tool_system.tool_function import (
     tool_outcome,
 )
 from mindroom.workers.backend import AuxiliaryWorkerTouchError
-from mindroom.workers.in_flight import acquire_worker_in_flight
+from mindroom.workers.in_use import acquire_worker_in_flight
 from mindroom.workers.models import WorkerHandle, normalize_sandbox_runner_api_root, worker_api_endpoint
 from mindroom.workers.protocol import (
     MAX_FILE_RESPONSE_LINE,
