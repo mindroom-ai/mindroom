@@ -268,16 +268,21 @@ async def test_an_approved_resume_completes_the_reply_it_paused(tmp_path: Path) 
 
 
 @pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("limit", [1, 3], ids=["resumed-run", "fresh-attempt"])
 async def test_an_empty_model_budget_stop_completes_the_approved_reply(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     streaming: bool,
+    limit: int,
 ) -> None:
-    """A resumed turn with hidden tool calls and no prose ends the paused reply with the budget notice."""
+    """A resumed turn with hidden tool calls and no prose ends the paused reply with the budget notice.
+
+    The limit ends the resumed run itself, or the fresh attempt its model switch starts.
+    """
     async with _approval_bot(tmp_path, requires_human=False) as bot:
         agent = bot.config.agents[bot.agent_name]
         agent.tools = ["calculator", "thread_model", "sleep"]
-        agent.max_model_calls_per_turn = 3
+        agent.max_model_calls_per_turn = limit
         bot.config.models["alternate"] = ModelConfig(provider="openai", id="alternate-model")
         bot.config.background_tool_jobs.enabled = False
         bot.config.tool_approval = ToolApprovalConfig(
@@ -296,7 +301,7 @@ async def test_an_empty_model_budget_stop_completes_the_approved_reply(
         with patch_response_runner_module(should_use_streaming=AsyncMock(return_value=streaming)):
             await bot._response_runner.generate_response(_plain_request(_target(thread_id="$thread")))
 
-        assert len(model.requests) == 3
+        assert len(model.requests) == limit
         assert (await _reply(bot)).state is rl.ReplyState.COMPLETED
         assert await _span_kinds(bot) == [
             (rl.SpanKind.TURN, rl.SpanOutcome.PAUSED),

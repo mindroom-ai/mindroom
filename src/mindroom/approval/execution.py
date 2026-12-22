@@ -495,8 +495,10 @@ async def _continue_persisted_agent(  # noqa: C901, PLR0912, PLR0915 - settle th
     goal_started = proposal is not None and owner is not None and owner.invocation == proposal[0].invocation
     stopped = reload_stop_text(controls)
     text = append_stream_text(collected.terminal_content, stopped, separate=True)
+    # The delivery has its own notice for a run its model-call limit left without text.
+    at_limit = response.loop_stop_reason == "max_model_calls"
     attempt = CompletedAttempt(
-        response_text=text or ("" if presentation.final_text() else "Tool approval continuation completed"),
+        response_text=text or ("" if presentation.final_text() or at_limit else "Tool approval continuation completed"),
         # Text the run handed over whole is its answer too, which a quiet turn must not read as reporting nothing.
         replayable_text=append_stream_text(presentation.final_text(), text, separate=True),
         has_visible_content=collected.has_visible_content or bool(stopped),

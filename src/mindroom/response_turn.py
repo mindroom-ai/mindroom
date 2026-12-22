@@ -1182,15 +1182,17 @@ def _record_completed_turn(
     """Publish the reply's run metadata, which the turn-ending attempt builds, record the turn, and hand the attempt over."""
     _publish_run_metadata(sinks, resolution.build_run_metadata)
     metadata = run.run_metadata
-    if resolution.record is not None and (reason := resolution.record.loop_stop_reason):
+    reason = resolution.record.loop_stop_reason if resolution.record is not None else None
+    if reason:
         metadata = {**(metadata or {}), RUN_LOOP_STOP_REASON: reason}
     run.record.record_completed(
         run_id=resolution.attempt_run_id or resolution.run_id,
         run_metadata=metadata,
         assistant_text=settle.recorded_text,
         completed_tools=(*run.prior_completed_tools, *settle.recorded_tools),
-        model_call_limit_reached=run.model_call_budget is not None
-        and run.model_call_budget.stop_reason == "max_model_calls",
+        # A resumed run counts against a budget of its own, so only its record says it reached the limit.
+        model_call_limit_reached=reason == "max_model_calls"
+        or (run.model_call_budget is not None and run.model_call_budget.stop_reason == "max_model_calls"),
     )
     if sinks.on_completed is not None:
         if resolution.login_fallback is None and run.prior_login_fallback is not None:
