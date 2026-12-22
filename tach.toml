@@ -6809,6 +6809,7 @@ depends_on = [
     "mindroom.reply_lifecycle",
     "mindroom.teams.presentation",
     "mindroom.tool_system.events",
+    "mindroom.turn_origin",
     "mindroom.user_turn_time",
     "mindroom.memory.prompting",
     "mindroom.hooks.enrichment",

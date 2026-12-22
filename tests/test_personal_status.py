@@ -31,6 +31,7 @@ from mindroom.response_sources import Owned
 from mindroom.tool_system.invocation import ToolCallContext, run_tool_call
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_hooks import build_tool_hook_middleware
+from mindroom.turn_origin import TurnIntent
 from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, TurnRestrictions
 from tests.agent_tool_helpers import toolkit_offers
 from tests.api.conftest import publish_api_config
@@ -200,7 +201,7 @@ async def test_an_agent_reads_the_status_of_the_person_it_answers(tmp_path: Path
     [item] = [i for i in model.await_args.args[0].transient_enrichment_items if i.key == "personal_status"]
     end = f"{status.expires_at + timedelta(hours=9):%Y-%m-%d %H:%M} JST"
     assert item.text == (
-        f'Current status of the person you are answering, until {end}: "Focus mode". This is background, not a request.'
+        f'Status of {USER}, who wrote this message, until {end}: "Focus mode". This is background, not a request.'
     )
     assert (item.persist, item.minimal_required) == (False, True)
 
@@ -243,23 +244,23 @@ async def test_an_ended_status_is_not_read(tmp_path: Path, later: Callable[[time
     assert await _agent_lines(bot, _message_turn()) == []
 
 
+_RELAYED = message_origin(
+    sender_id=BOT,
+    sender_entity_name="other",
+    requester_id=USER,
+    original_sender=USER,
+    trusted_user_relay=True,
+)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("origin", "lines"),
     [
         pytest.param(message_origin(sender_id=USER), 1, id="the-person"),
         pytest.param(message_origin(sender_id=BOB), 0, id="another-person"),
-        pytest.param(
-            message_origin(
-                sender_id=BOT,
-                sender_entity_name="router",
-                requester_id=USER,
-                original_sender=USER,
-                trusted_user_relay=True,
-            ),
-            1,
-            id="the-person-relayed",
-        ),
+        pytest.param(replace(_RELAYED, intent=TurnIntent.ROUTER_HANDOFF), 1, id="the-person-routed"),
+        pytest.param(_RELAYED, 0, id="an-agent-writing-for-the-person"),
         pytest.param(message_origin(sender_id=USER, source_kind=SCHEDULED_SOURCE_KIND), 0, id="scheduled"),
         pytest.param(message_origin(sender_id=USER, source_kind=HOOK_SOURCE_KIND), 0, id="hook"),
         pytest.param(

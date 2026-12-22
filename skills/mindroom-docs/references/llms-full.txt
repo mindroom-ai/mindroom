@@ -15602,6 +15602,7 @@ Tell your agents "on my way", "tired" or "focus mode" once, and every agent and 
 
 You have one status everywhere, of at most 200 characters on one line.
 It is not secret: agents see it with your own messages and may mention it in a shared room.
+A conversation keeps it with the messages it came with, so clearing it only affects your next messages.
 Scheduled runs and voice calls do not get it.
 
 ## [`matrix_room`]

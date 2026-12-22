@@ -25,6 +25,7 @@ from mindroom.run_metadata_keys import ABSENT_MENTIONED_ENTITIES_ENRICHMENT_KEY,
 from mindroom.teams.presentation import strip_team_display
 from mindroom.timestamp_formatting import format_timestamp_ms
 from mindroom.tool_system.events import strip_matching_visible_tool_markers
+from mindroom.turn_origin import TurnIntent
 from mindroom.user_turn_time import prefix_user_turn_time
 
 if TYPE_CHECKING:
@@ -173,9 +174,13 @@ def personal_status_items(
     runtime_paths: RuntimePaths,
 ) -> tuple[EnrichmentItem, ...]:
     """Tell the model the status of the person who started this turn, while they have one."""
-    # A contact's counterparty, another agent, or automation can run as the person without being them.
+    # A contact's counterparty, an agent writing to another agent, or automation can run as the person without being them.
     origin = envelope.origin
-    if not origin.may_answer_interactive_prompt or origin.acts_for_requester or origin.automation_origin is not None:
+    if (
+        origin.intent not in {TurnIntent.USER_MESSAGE, TurnIntent.ROUTER_HANDOFF}
+        or origin.acts_for_requester
+        or origin.automation_origin is not None
+    ):
         return ()
     owner = canonical_human_requester_id(origin.requester_id, config, runtime_paths)
     status = read_status(runtime_paths, owner) if owner is not None else None
@@ -189,7 +194,8 @@ def personal_status_items(
         EnrichmentItem(
             key="personal_status",
             text=(
-                f'Current status of the person you are answering, until {until}: "{status.text}". '
+                # Later turns replay this line, also ones that answer somebody else.
+                f'Status of {origin.requester_id}, who wrote this message, until {until}: "{status.text}". '
                 "This is background, not a request."
             ),
             persist=False,
