@@ -1,15 +1,16 @@
-"""What keeps a worker in use during idle cleanup.
+"""What keeps a worker in use, and the cleanup pass that can stop idle workers.
 
-Use resets a worker's idle clock. Before cleanup, ``maintain_leased_workers`` refreshes workers held by:
+A worker can expire once it goes unused for its idle timeout. Each use resets that clock, and
+``maintain_leased_workers`` resets it again before cleanup for the workers one of these holds:
 
-- a tool call or an HTTP request or WebSocket relayed to an app or plugin service in the worker
-- a shell command moved to the background in a shell scope, until that scope finishes closing
-- an unfinished worker-backed background script
-- a live Computer viewer stream or an SSH connection in a fresh activity report
+- a running tool call, also as a background job, or a request or stream relayed to an app or plugin service
+- a shell command that moved to the background, through cleanup at the end of its turn or voice call
+- an unfinished background script that runs in the worker
+- an open Computer viewer stream, or an SSH connection its gateway recently reported as open
 
-If a refresh raises, the pass stops nothing and the next scheduled pass tries again.
-A detached process does not keep its worker in use on its own.
-Backends decide when idle workers expire. Some workers also expire at a maximum age even while in use.
+If a reset raises an error, the pass stops nothing and the next scheduled pass tries again.
+A process that a finished call left behind does not keep its worker on its own.
+Some workers also end at a maximum age, even in use. The backends own the timeouts and that age.
 """
 
 from __future__ import annotations
@@ -78,7 +79,12 @@ def maintain_leased_workers(
     touch_live_workers: Callable[[WorkerBackend], None],
     held_worker_keys: frozenset[str],
 ) -> WorkerMaintenanceResult:
-    """Refresh script, connection, and call workers, then run maintenance on the leased backend."""
+    """Refresh every worker in use, then run the backend's maintenance pass on a leased manager.
+
+    ``touch_live_workers`` refreshes the workers of unfinished background scripts.
+    ``held_worker_keys`` are the workers a Computer viewer or an SSH connection holds open.
+    The pass cleans idle workers and, on Kubernetes, reconciles drifted pod templates.
+    """
     touch_live_workers(manager)
     for worker_key in held_worker_keys:
         manager.touch_worker(worker_key)

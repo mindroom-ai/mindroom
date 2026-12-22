@@ -54,7 +54,10 @@ async def list_workers(request: Request, include_idle: bool = True) -> SandboxWo
 
 
 def workers_held_open(app: FastAPI) -> frozenset[str]:
-    """Snapshot workers with live viewers or SSH activity on the app's event loop."""
+    """Return the workers a Computer viewer or an SSH connection holds open.
+
+    Call it on the app's event loop, where the Computer sessions live.
+    """
     return active_computer_worker_keys(app) | active_tailnet_ssh_worker_keys(app)
 
 
