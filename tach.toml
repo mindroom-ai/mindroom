@@ -1236,6 +1236,7 @@ depends_on = [
     "mindroom.tool_system.placement",
     "mindroom.tool_system.skills",
     "mindroom.tool_system.tool_environment",
+    "mindroom.tool_system.sync_entrypoint",
     "mindroom.tool_system.tool_hooks",
     "mindroom.tool_system.worker_routing",
     "mindroom.workers.backend_kinds",
@@ -11178,7 +11179,7 @@ depends_on = [
     "mindroom.secret_requests",
     "mindroom.tool_jobs.approvals",
     "mindroom.tool_jobs.control",
-    "mindroom.tool_system.tool_hooks",
+    "mindroom.tool_system.sync_entrypoint",
     "mindroom.tool_system.context_scope",
 ]
 
@@ -11279,6 +11280,18 @@ visibility = [
 ]
 
 [[modules]]
+path = "mindroom.tool_system.sync_entrypoint"
+depends_on = []
+visibility = [
+    "mindroom.agents",
+    "mindroom.custom_tools.egress_credentials",
+    "mindroom.tool_system.invocation",
+    "mindroom.tool_system.sandbox_proxy",
+    "mindroom.tool_system.tool_hooks",
+    "mindroom.tool_system.toolkit_connections",
+]
+
+[[modules]]
 path = "mindroom.tool_system.tool_hooks"
 depends_on = [
     "mindroom.agent_activity.classify",
@@ -11297,6 +11310,7 @@ depends_on = [
     "mindroom.tool_system.plugins",
     "mindroom.tool_system.registry",
     "mindroom.tool_system.runtime_context",
+    "mindroom.tool_system.sync_entrypoint",
     "mindroom.tool_system.tool_calls",
     "mindroom.tool_system.tool_environment",
     "mindroom.tool_system.tool_function",
@@ -11380,7 +11394,7 @@ depends_on = ["mindroom.llm", "mindroom.turn_restrictions"]
 path = "mindroom.tool_system.toolkit_connections"
 depends_on = [
     "mindroom.tool_system.toolkits",
-    "mindroom.tool_system.tool_hooks",
+    "mindroom.tool_system.sync_entrypoint",
     "mindroom.background_tasks",
     "mindroom.logging_config",
 ]
@@ -11418,7 +11432,7 @@ depends_on = [
     "mindroom.tool_system.context_bound_streams",
     "mindroom.failure_text",
     "mindroom.tool_system.runtime_context",
-    "mindroom.tool_system.tool_hooks",
+    "mindroom.tool_system.sync_entrypoint",
     "mindroom.oauth.providers",
 ]
 
@@ -11461,6 +11475,7 @@ depends_on = [
     "mindroom.tool_system.runtime_context",
     "mindroom.tool_system.tool_environment",
     "mindroom.tool_system.tool_function",
+    "mindroom.tool_system.sync_entrypoint",
     "mindroom.tool_system.tool_hooks",
     "mindroom.tool_system.worker_routing",
     "mindroom.tool_system.worker_proxy_client",
@@ -13749,7 +13764,28 @@ from = ["mindroom.tool_system.events"]
 visibility = ["mindroom.matrix.large_messages"]
 
 [[interfaces]]
-expose = ["build_tool_hook_middleware", "dispatch_external_tool_hooks", "owned_sync_tool_completion", "run_async_entrypoint_blocking_call", "run_sync_tool_entrypoint", "SyncToolCompletionTracker", "track_sync_tool_completion"]
+expose = ["run_sync_tool_entrypoint"]
+from = ["mindroom.tool_system.sync_entrypoint"]
+visibility = [
+    "mindroom.agents",
+    "mindroom.custom_tools.egress_credentials",
+    "mindroom.tool_system.invocation",
+    "mindroom.tool_system.sandbox_proxy",
+    "mindroom.tool_system.tool_hooks",
+]
+
+[[interfaces]]
+expose = ["SyncToolCompletionTracker", "track_sync_tool_completion"]
+from = ["mindroom.tool_system.sync_entrypoint"]
+visibility = ["mindroom.tool_system.tool_hooks", "mindroom.tool_system.toolkit_connections"]
+
+[[interfaces]]
+expose = ["current_sync_tool_completion"]
+from = ["mindroom.tool_system.sync_entrypoint"]
+visibility = ["mindroom.tool_system.tool_hooks"]
+
+[[interfaces]]
+expose = ["build_tool_hook_middleware", "dispatch_external_tool_hooks", "owned_sync_tool_completion", "run_async_entrypoint_blocking_call"]
 from = ["mindroom.tool_system.tool_hooks"]
 
 [[interfaces]]

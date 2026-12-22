@@ -91,15 +91,14 @@ from mindroom.tool_system.runtime_context import (
     worker_progress_pump_scope,
 )
 from mindroom.tool_system.settings import ToolInitOverrideError
-from mindroom.tool_system.tool_environment import ToolEnvironment, collected_tool_environment
-from mindroom.tool_system.tool_function import OUTPUT_PATH_ARGUMENT, ToolOutcome, ToolReceiptText, ToolValue
-from mindroom.tool_system.tool_hooks import (
+from mindroom.tool_system.sync_entrypoint import (
     SyncToolCompletionTracker,
-    build_tool_hook_middleware,
-    owned_sync_tool_completion,
     run_sync_tool_entrypoint,
     track_sync_tool_completion,
 )
+from mindroom.tool_system.tool_environment import ToolEnvironment, collected_tool_environment
+from mindroom.tool_system.tool_function import OUTPUT_PATH_ARGUMENT, ToolOutcome, ToolReceiptText, ToolValue
+from mindroom.tool_system.tool_hooks import build_tool_hook_middleware, owned_sync_tool_completion
 from mindroom.tool_system.toolkits import (
     adapt_toolkit,
     configure_toolkit_functions,

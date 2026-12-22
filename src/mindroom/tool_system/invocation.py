@@ -21,6 +21,7 @@ import ast
 import inspect
 import json
 from collections.abc import AsyncIterator, Iterator
+from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, Literal, cast
@@ -30,7 +31,7 @@ from mindroom.oauth.providers import is_oauth_connection_required_result
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.context_scope import bind_current_tool_call, get_tool_runtime_context
 from mindroom.tool_system.output_files import saved_output_envelope
-from mindroom.tool_system.runtime_context import tool_runtime_model_context
+from mindroom.tool_system.sync_entrypoint import run_sync_tool_entrypoint
 from mindroom.tool_system.tool_function import (
     OUTPUT_PATH_ARGUMENT,
     SERVICE_ARGUMENT,
@@ -44,7 +45,6 @@ from mindroom.tool_system.tool_function import (
     read_tool_value,
     tool_outcome,
 )
-from mindroom.tool_system.tool_hooks import run_sync_tool_entrypoint
 from mindroom.tool_system.toolkits import StreamCollector, model_arguments
 
 if TYPE_CHECKING:
@@ -355,7 +355,13 @@ async def run_tool_call(
         # Identity wrappers can precede job admission. With no admission, refuse service intent before policy runs.
         has_job_admission = any(isinstance(step, JobAdmission) for step in middleware)
         read_service(function, call.arguments, allow=has_job_admission)
-        with bind_current_tool_call(call), tool_runtime_model_context(context.model_name):
+        if runtime is None or context.model_name is None:
+            model_scope = nullcontext()
+        else:
+            from mindroom.tool_system.runtime_context import tool_runtime_model_context  # noqa: PLC0415 - loads Matrix
+
+            model_scope = tool_runtime_model_context(context.model_name)
+        with bind_current_tool_call(call), model_scope:
             value = await _run_chain(call, middleware)
     except Exception as error:
         return CallResult("failed", error=error)

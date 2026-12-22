@@ -114,9 +114,10 @@ from mindroom.tool_system.owner_tools import (
 )
 from mindroom.tool_system.placement import tool_placement
 from mindroom.tool_system.skills import SKILL_FUNCTION_NAMES, build_skills_toolkit
+from mindroom.tool_system.sync_entrypoint import run_sync_tool_entrypoint
 from mindroom.tool_system.tool_environment import current_shell_scratch
 from mindroom.tool_system.tool_function import OUTPUT_PATH_ARGUMENT, AdaptedToolkit, ToolGate, ToolOutcome
-from mindroom.tool_system.tool_hooks import build_tool_hook_middleware, run_sync_tool_entrypoint
+from mindroom.tool_system.tool_hooks import build_tool_hook_middleware
 from mindroom.tool_system.toolkit_connections import run_connection
 from mindroom.tool_system.toolkits import (
     adapt_toolkit,
