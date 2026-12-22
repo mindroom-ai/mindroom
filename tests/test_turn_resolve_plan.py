@@ -26,13 +26,16 @@ from mindroom.script_runs import manager
 from mindroom.thread_models import resolve_thread_model_override
 from mindroom.turn_model import TurnModel
 from mindroom.turn_plan import resolve_turn_plan
-from mindroom.workflow_runs.saved import save_source
+from mindroom.turn_record import SourceDisposition
+from mindroom.workflow_runs.saved import list_saved, save_source
+from tests import test_direct_workflow_reply as direct_reply
 from tests.bot_helpers import _hook_plugin
 from tests.fakes.scripted_model import answer
 from tests.response_runner_helpers import _config, _envelope, _plain_request, _target, streamed_answer
 from tests.runtime_fixture_helpers import test_runtime_paths
 from tests.test_reply_endings_characterization import _silent_schedule, _turn
 from tests.test_turn_lifecycle_events import _publish_hooks
+from tests.test_workflow_direct_accounting import _SOURCE, _planner
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -403,71 +406,134 @@ async def test_entire_invalid_proposal_falls_through_and_args_are_snapshotted(tm
     assert accepted == (TurnPlan(workflow=WorkflowPlan(name="good", args={"nested": [1]})), "plans")
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "gate",
-    ["model", "mode", "media", "edit", "rerun", "contact", "quiet", "participation", "fulfilled_owner", "eligible"],
+_MODEL_PLAN = TurnPlan(
+    model_name="default",
+    agent_mode="standard",
+    routing_metadata={"turn-events": {"route": "model"}},
 )
-async def test_ineligible_turn_does_not_discover_or_accept_workflow(  # noqa: C901 - one gate per test parameter
+_WORKFLOW_PLAN = TurnPlan(
+    workflow=WorkflowPlan(name="report", args={"text": "Saved answer"}),
+    routing_metadata={"turn-events": {}},
+)
+
+
+async def _resolve_workflow_plan(  # noqa: C901 - one gate per test parameter
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     gate: str,
-) -> None:
-    """Workflow plans never bypass explicit pins, lose media, or replay side effects on an edit or rerun."""
+) -> tuple[list[TurnPlanContext], TurnPlan | None]:
     monkeypatch.setattr(manager, "background_script_supervision_supported", lambda: True)
     turn = await _turn(tmp_path, monkeypatch, streaming=False, scripts={}, tools=("workflow",))
-    turn.bot.config.defaults.allow_shell_without_worker = True
-    turn.bot.config.background_tool_jobs.enabled = True
-    plan_contexts: list[TurnPlanContext] = []
-
-    @hook(EVENT_TURN_RESOLVE_PLAN, priority=100)
-    async def first(ctx: TurnPlanContext) -> TurnPlan:
-        plan_contexts.append(ctx)
-        return TurnPlan(workflow=WorkflowPlan(name="report"))
+    config, paths = turn.bot.config, turn.bot.runtime_paths
+    config.defaults.allow_shell_without_worker = True
+    config.background_tool_jobs.enabled = True
 
     @hook(EVENT_TURN_RESOLVE_PLAN, priority=200)
-    async def second(_ctx: TurnPlanContext) -> TurnPlan:
-        return TurnPlan(model_name="default", routing_metadata={"normal": True})
+    async def fallback(_ctx: TurnPlanContext) -> TurnPlan:
+        return TurnPlan(model_name="default", agent_mode="standard", routing_metadata={"route": "model"})
 
-    _publish_hooks(turn.bot, [first, second])
-    runtime = turn.runner.deps.tool_runtime
-    request = _plain_request(_target())
-    target = request.response_envelope.target
+    contexts, _ = _planner(turn, fallback)
+    runtime = turn.bot.tool_runtime_support
+    target = _target()
+    request = _plain_request(target)
     identity = runtime.build_execution_identity(target=target, user_id=request.user_id)
-    config, paths = turn.bot.config, turn.bot.runtime_paths
-    storage = resolve_agent_storage("general", config, paths, identity)
-    save_source(storage.workspace(config, paths, create=True).root, "report", "def main(args): return 'done'")
-    if gate == "mode":
-        set_agent_mode(paths, storage.state_root, "general", request.response_envelope.target.session_id, "standard")
+    storage = resolve_agent_storage(runtime.agent_name, config, paths, identity)
+    save_source(storage.workspace(config, paths, create=True).root, "report", _SOURCE)
+
+    participation = None
+    if gate in {"pending", "approved"}:
+        participation = ParticipationGate(instructions="Decide.")
+        if gate == "approved":
+            participation.approve_existing_response()
+    elif gate == "mode-pin":
+        set_agent_mode(paths, storage.state_root, runtime.agent_name, target.session_id, "standard")
+    elif gate == "model-loop":
+        request = replace(request, disposition=SourceDisposition.GOAL)
     elif gate == "media":
-        request = replace(request, attachment_ids=["attachment"])
-    elif gate == "edit":
+        request = replace(request, attachment_ids=("attachment",))
+    elif gate == "regeneration":
         request = replace(request, edit_regeneration=True)
     elif gate == "rerun":
         request = replace(request, rerun_of_event_id="$earlier")
     elif gate == "contact":
-        request = replace(request, contact=(object(), "general"))  # type: ignore[arg-type]
-    elif gate == "quiet":
+        request = replace(request, contact=(object(), runtime.agent_name))  # type: ignore[arg-type]
+    elif gate == "no-report":
         request = _silent_schedule(request)
-    elif gate == "fulfilled_owner":
+    elif gate == "fulfilled-owner":
         request = replace(
             request,
             recovered_owner_run=OwnerRun(OwnerRunOption.GOAL, request.owner_run_invocation, True, "Check the report"),
         )
-    participation = ParticipationGate(instructions="Decide.") if gate == "participation" else None
+    elif gate == "no-tools":
+        request = direct_reply._draft_request(request)
+        monkeypatch.setattr("mindroom.turn_plan.resolve_agent_tools", lambda *_: pytest.fail("resolved tools"))
+        monkeypatch.setattr("mindroom.turn_plan.minimal_mode_problems", lambda *_: pytest.fail("ran preflight"))
+
     plan = await resolve_turn_plan(
         runtime,
         request,
-        TurnModel("default", "default", None, gate == "model"),
+        TurnModel("default", "default", None, gate == "model-pin"),
         identity,
         participation=participation,
+        replay=gate == "replay",
     )
+    return contexts, plan
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("gate", "reads", "expected"),
+    [
+        ("ordinary", 1, _WORKFLOW_PLAN),
+        ("approved", 1, _WORKFLOW_PLAN),
+        ("replay", 0, _MODEL_PLAN),
+        ("pending", 0, _MODEL_PLAN),
+        ("model-loop", 0, _MODEL_PLAN),
+        ("fulfilled-owner", 0, _MODEL_PLAN),
+        ("model-pin", 0, replace(_MODEL_PLAN, model_name=None)),
+        ("mode-pin", 0, replace(_MODEL_PLAN, agent_mode=None)),
+        ("media", 0, _MODEL_PLAN),
+        ("regeneration", 0, _MODEL_PLAN),
+        ("rerun", 0, _MODEL_PLAN),
+        ("no-report", 0, _MODEL_PLAN),
+        ("no-tools", 0, _MODEL_PLAN),
+        ("contact", 0, None),
+    ],
+)
+async def test_workflow_discovery_is_lazy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    gate: str,
+    reads: int,
+    expected: TurnPlan | None,
+) -> None:
+    """Only eligible turns read saved workflows; otherwise a model plan can still win unless planning is skipped."""
+    with patch("mindroom.turn_plan.list_saved", wraps=list_saved) as listing:
+        contexts, plan = await _resolve_workflow_plan(tmp_path, monkeypatch, gate)
+    assert listing.call_count == reads
+    assert plan == expected
     if gate == "contact":
-        assert plan is None
-        assert plan_contexts == []
+        assert contexts == []
         return
-    assert plan is not None
-    expected = WorkflowPlan(name="report") if gate == "eligible" else None
-    assert plan.workflow == expected
-    assert [ctx.available_workflows for ctx in plan_contexts] == [("report",) if expected else ()]
-    assert plan.routing_metadata == {"turn-events": {} if expected else {"normal": True}}
+    [context] = contexts
+    assert context.available_workflows == (("report",) if reads else ())
+    if gate == "no-tools":
+        assert context.available_tools == ()
+        assert not context.minimal_mode_available
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("step", "error"), [("require_workflow_placement", ValueError), ("list_saved", OSError)])
+async def test_discovery_error_preserves_model_plan(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    step: str,
+    error: type[Exception],
+) -> None:
+    """Unavailable placement or storage removes workflows, not ordinary proposals."""
+    with patch(f"mindroom.turn_plan.{step}", side_effect=error) as failed:
+        contexts, plan = await _resolve_workflow_plan(tmp_path, monkeypatch, "ordinary")
+    failed.assert_called_once()
+    [context] = contexts
+    assert context.available_workflows == ()
+    assert plan == _MODEL_PLAN
