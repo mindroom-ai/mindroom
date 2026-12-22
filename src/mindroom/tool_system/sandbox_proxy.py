@@ -61,6 +61,7 @@ from mindroom.tool_system.runtime_context import (
     note_call_cancelled_never_ran,
     note_call_refusal,
 )
+from mindroom.tool_system.sync_entrypoint import run_sync_tool_entrypoint
 from mindroom.tool_system.tool_environment import ToolEnvironment, current_tool_environment
 from mindroom.tool_system.tool_function import (
     OUTPUT_PATH_ARGUMENT,
@@ -137,7 +138,6 @@ from mindroom.workers.runtime import idle_worker_cleanup_runs, lease_primary_wor
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterator
-    from concurrent.futures import Executor
     from contextlib import AbstractAsyncContextManager
 
     from mindroom.config.main import Config
@@ -1488,14 +1488,6 @@ def _worker_output_completion() -> AbstractAsyncContextManager[None]:
     return owned_sync_tool_completion(reuse_existing=True)
 
 
-async def _run_sync_tool_call(call: Callable[[], object], *, executor: Executor | None = None) -> object:
-    """Run one call of a synchronous tool function exactly as its sync entrypoint would run, completion owners included."""
-    # Deferred: the tool hook bridge loads OAuth and the job runtime, which the slim tool registry must not import.
-    from mindroom.tool_system.tool_hooks import run_sync_tool_entrypoint  # noqa: PLC0415
-
-    return await run_sync_tool_entrypoint(call, executor=executor)
-
-
 async def _run_in_worker_proxy_executor(
     call: Callable[[], object],
     *,
@@ -1612,7 +1604,7 @@ class WorkerStandIns:
                 self._forbid_primary_if_sandboxed()
                 if local_is_async:
                     return await cast("Callable[..., Awaitable[object]]", local)(*args, **kwargs)
-                return await _run_sync_tool_call(functools.partial(local, *args, **kwargs))
+                return await run_sync_tool_entrypoint(functools.partial(local, *args, **kwargs))
             # Explicit sandbox requirements fail before interpreting named-worker arguments or offloading.
             required_placement = None
             if self._requires_sandbox:
@@ -1642,7 +1634,7 @@ class WorkerStandIns:
                     )
                     if publishes_outputs or not local_is_async:
                         executor = WORKER_PROXY_CALL_EXECUTOR if publishes_outputs else None
-                        return await _run_sync_tool_call(call, executor=executor)
+                        return await run_sync_tool_entrypoint(call, executor=executor)
                     return await _run_in_worker_proxy_executor(
                         call,
                         cancellation_boundary=cancellation.runner_completion_after_cancel

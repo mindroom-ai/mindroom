@@ -61,7 +61,7 @@ from mindroom.tool_jobs.approvals import ask_tool_call_review
 from mindroom.tool_jobs.control import job_checkpoint
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.context_scope import get_tool_runtime_context
-from mindroom.tool_system.tool_hooks import run_sync_tool_entrypoint
+from mindroom.tool_system.sync_entrypoint import run_sync_tool_entrypoint
 
 if TYPE_CHECKING:
     from pathlib import Path
