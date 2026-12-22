@@ -253,8 +253,8 @@ async def test_restart_adopts_a_visible_question_read_only(stack: WorkflowStack,
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("error", [nio.ProtocolError, ClientError, TimeoutError])
-async def test_incomplete_history_does_not_adopt_question(stack: WorkflowStack, error: type[Exception]) -> None:
-    """A page with a matching card proves nothing if the next page could hide a duplicate."""
+async def test_failed_history_page_does_not_adopt_question(stack: WorkflowStack, error: type[Exception]) -> None:
+    """Recovery does not adopt a single matching card if the next page fails to load."""
     card = await _restart_after_question_ack_loss(stack)
     room = _room(stack)
     page = _visible_card_page(stack)
@@ -393,21 +393,19 @@ async def test_restart_requires_positive_proof_of_the_original_question(stack: W
 async def test_slow_question_history_does_not_block_another_runs_card(stack: WorkflowStack) -> None:
     """The live view loop can show another run before the first run's Matrix history read returns."""
     await _restart_after_question_ack_loss(stack)
-    reading = asyncio.Event()
     pending = asyncio.Future[nio.RoomMessagesResponse]()
     recovery = None
 
     async def read_history(*_args: object, **_kwargs: object) -> nio.RoomMessagesResponse:
         nonlocal recovery
         recovery = asyncio.current_task()
-        reading.set()
         return await pending
 
     room = _room(stack)
     room.client.room_messages = AsyncMock(side_effect=read_history)
     await stack.views.start()
     try:
-        await stack.until(reading.is_set)
+        await stack.until(lambda: recovery is not None)
         other = await stack.start(title="Another run")
         await stack.until(lambda: any(card["run"] == other.run_id for card in room.carried(WORKFLOW_RUN_CONTENT_KEY)))
         assert not pending.done()
