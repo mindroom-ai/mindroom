@@ -2,27 +2,33 @@
 
 import { createContext, useContext, useEffect, useState } from 'react'
 
+type Mode = 'light' | 'dark' | 'system'
+
 type DarkModeContextType = {
   isDarkMode: boolean
-  mode: 'light' | 'dark' | 'system'
-  setMode: (mode: 'light' | 'dark' | 'system') => void
+  mode: Mode
+  setMode: (mode: Mode) => void
 }
 
 const DarkModeContext = createContext<DarkModeContextType | undefined>(undefined)
 
 export function DarkModeProvider({ children }: { children: React.ReactNode }) {
-  const [mode, setMode] = useState<'light' | 'dark' | 'system'>('system')
+  const [mode, setMode] = useState<Mode | null>(null)
   const [isDarkMode, setIsDarkMode] = useState(false)
 
   useEffect(() => {
-    // Get saved preference or default to system
-    const savedMode = localStorage.getItem('darkMode') as 'light' | 'dark' | 'system' | null
-    if (savedMode) {
-      setMode(savedMode)
+    let savedMode
+    try {
+      savedMode = localStorage.getItem('darkMode')
+    } catch {
+      // Storage can be unavailable in private or restricted browsing contexts.
     }
+    setMode(savedMode === 'light' || savedMode === 'dark' ? savedMode : 'system')
   }, [])
 
   useEffect(() => {
+    if (mode === null) return
+
     const updateDarkMode = () => {
       let shouldBeDark = false
 
@@ -55,13 +61,17 @@ export function DarkModeProvider({ children }: { children: React.ReactNode }) {
     }
   }, [mode])
 
-  const handleSetMode = (newMode: 'light' | 'dark' | 'system') => {
+  const handleSetMode = (newMode: Mode) => {
     setMode(newMode)
-    localStorage.setItem('darkMode', newMode)
+    try {
+      localStorage.setItem('darkMode', newMode)
+    } catch {
+      // The choice still applies for this visit.
+    }
   }
 
   return (
-    <DarkModeContext.Provider value={{ isDarkMode, mode, setMode: handleSetMode }}>
+    <DarkModeContext.Provider value={{ isDarkMode, mode: mode ?? 'system', setMode: handleSetMode }}>
       {children}
     </DarkModeContext.Provider>
   )

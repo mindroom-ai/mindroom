@@ -567,7 +567,7 @@ export default function LandingPage() {
             body="Personal agents for your own life and shared agents for your team, each with its own model, memory, and access."
           />
           <div className="mt-12">
-            <ProductFilm />
+            <ProductFilm cover={<ProductPreview />} />
           </div>
           <div className="mt-16 grid gap-12 lg:grid-cols-2 lg:gap-16">
             <UseCaseList title="Personal" items={personalUses} />
