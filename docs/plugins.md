@@ -2616,8 +2616,9 @@ async def on_button(approval_id: str, user_id: str, choice: str) -> None:
 ```
 
 Before offering an approve button, check `ctx.approval.approvable` and `ctx.approval.arguments_truncated`.
-If the preview is truncated but the card is approvable, show the requester the full arguments before they approve: `await tool_approval_arguments(approval_id, *, acting_user_id)` returns them as the card shows them, read from the card, or link to the Matrix card.
-It raises `ToolApprovalDecisionRefusedError` unless `acting_user_id` is the approval's requester, `LookupError` for an unknown or finished approval, and `RuntimeError` when MindRoom is not running, the card cannot be read, or it is called during a tool call.
+If the preview is truncated but the card is approvable, show the requester the full arguments before they approve: `await tool_approval_arguments(approval_id, *, acting_user_id)` returns them as the card shows them, or you can link to the Matrix card.
+Reading uses the same access rules as deciding and raises `ToolApprovalDecisionRefusedError` if access is refused or the card is not approvable.
+It raises `LookupError` for an unknown or finished approval and `RuntimeError` when MindRoom is not running, the card cannot be read, or it is called during a tool call.
 If the card is not approvable, offer only a deny button: approving raises `ToolApprovalDecisionRefusedError` without deciding the card, while denying still works.
 
 `await decide_tool_approval(approval_id, *, acting_user_id, approve, auto_approve_minutes=None, reason=None)` records the requester's decision and edits the card.

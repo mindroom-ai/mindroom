@@ -22,11 +22,13 @@ from mindroom.approval import plugin_decisions
 from mindroom.approval.card_actions import handle_matrix_approval_action
 from mindroom.approval.hook_events import ApprovalHookEvents
 from mindroom.approval.plugin_decisions import bind_tool_approval_decisions
+from mindroom.approval.transport import _offload_oversized_full_arguments
 from mindroom.config.main import Config
 from mindroom.event_journal import approval_calls
 from mindroom.event_journal.approval_calls import ApprovalDecision
 from mindroom.event_journal.approval_signals import ApprovalSignals, ShownCard
 from mindroom.hooks.registry import HookRegistry, HookRegistryState
+from mindroom.matrix import large_messages
 from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.plugin_api import (
     EVENT_APPROVAL_DECIDED,
@@ -380,65 +382,101 @@ async def test_a_tool_call_cannot_decide_an_approval(approvals: _Approvals) -> N
         assert await _job_decision(journal, card.call) is None
 
 
-async def test_the_requester_reads_a_long_cards_full_arguments(
+@pytest.mark.parametrize("truncated", [False, True], ids=["short", "inline"])
+async def test_the_requester_reads_an_encrypted_rooms_frozen_card(
     approvals: _Approvals,
     approval_client: SimpleNamespace,
+    *,
+    truncated: bool,
 ) -> None:
-    """A truncated preview still lets the requester read every argument from the card; nobody else may."""
+    """Both an untruncated preview and inline full arguments come from the frozen card, not the encrypted event."""
     journal, manager, heard = approvals
-    posted: dict[str, Any] = {}
-
-    async def keep_card(_room: str, _thread: str | None, content: dict, _sender: str) -> dict:
-        posted.update(content)
-        return content
-
-    manager.transport.prepare_approval_event = keep_card
-    command = "echo " * 400
-    await _card(journal, manager, "long", command=command)
+    command = "echo " * 400 if truncated else "echo hello"
+    await _card(journal, manager, "arguments", command=command)
     await heard.wait_for(1)
     [requested] = heard.requested()
-    assert requested.approval.arguments_truncated is True
-    approval_client.room_get_event = AsyncMock(
-        return_value=nio.RoomGetEventResponse.from_dict(
-            {
-                "event_id": "$card-long",
-                "sender": "@mindroom_code:localhost",
-                "origin_server_ts": 1,
-                "room_id": "!room:test",
-                "type": "io.mindroom.tool_approval",
-                "content": posted,
-            },
-        ),
+    assert requested.approval.arguments_truncated is truncated
+    approval_client.rooms["!room:test"].encrypted = True
+    event = Mock(spec=nio.MegolmEvent, source={"content": {"ciphertext": "encrypted"}})
+    response = nio.RoomGetEventResponse()
+    response.event = event
+    approval_client.room_get_event = AsyncMock(return_value=response)
+
+    assert await tool_approval_arguments("card-arguments", acting_user_id=_REQUESTER) == {"command": command}
+    approval_client.room_get_event.assert_not_awaited()
+
+
+@pytest.mark.usefixtures("enforce_turn_authorization")
+@pytest.mark.parametrize("refusal", ["someone-else", "left-room", "lost-access", "decided", "expired", "missing"])
+async def test_only_the_authorized_requester_can_read_a_pending_card(
+    approvals: _Approvals,
+    approval_client: SimpleNamespace,
+    approval_runtime: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    refusal: str,
+) -> None:
+    """The same requester, membership and responder checks protect reading as deciding."""
+    journal, manager, _heard = approvals
+    event_id = await _card(journal, manager, "first")
+    who, delivery_id = _REQUESTER, "card-first"
+    if refusal == "someone-else":
+        who = "@mallory:test"
+    elif refusal == "left-room":
+        approval_client.joined_members.return_value = joined_members_response("!room:test", "@someone:test")
+    elif refusal == "lost-access":
+        access = approval_runtime.config.agents["code"].access
+        assert access is not None
+        access.users = ["@someone:test"]
+    elif refusal == "decided":
+        assert (await _approve(manager, event_id, seconds=None)).consumed
+    elif refusal == "expired":
+        monkeypatch.setattr(plugin_decisions, "time", SimpleNamespace(time_ns=lambda: _CARD_DEADLINE_NS))
+    else:
+        delivery_id = "unknown"
+
+    error = ToolApprovalDecisionRefusedError if refusal in {"someone-else", "left-room", "lost-access"} else LookupError
+    with pytest.raises(error):
+        await tool_approval_arguments(delivery_id, acting_user_id=who)
+
+
+@pytest.mark.parametrize("download_status", ["ok", "damaged", "missing", "failed"])
+async def test_the_requester_reads_the_frozen_encrypted_sidecar(
+    approvals: _Approvals,
+    approval_client: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    download_status: str,
+) -> None:
+    """Read the real card's encrypted argument file, and never settle for a damaged or missing payload."""
+    journal, manager, heard = approvals
+    client = cast("nio.AsyncClient", approval_client)
+    upload = AsyncMock(return_value=(nio.UploadResponse.from_dict({"content_uri": "mxc://test/args"}), None))
+    monkeypatch.setattr(large_messages, "upload_media_bytes", upload)
+
+    async def prepare(room: str, _thread: str | None, content: dict, _sender: str) -> dict:
+        return await _offload_oversized_full_arguments(client, room, content)
+
+    manager.transport.prepare_approval_event = prepare
+    command = "echo " * 400
+    await _card(journal, manager, "sidecar", command=command)
+    await heard.wait_for(1)
+    [requested] = heard.requested()
+    assert requested.approval.approvable
+    assert requested.approval.arguments_truncated
+    upload.assert_awaited_once()
+    ciphertext = upload.await_args.args[1]
+    assert command.encode() not in ciphertext
+    download = AsyncMock(
+        return_value={"ok": ciphertext, "damaged": ciphertext[:-1], "missing": None}.get(download_status),
     )
-
-    arguments = await tool_approval_arguments("card-long", acting_user_id=_REQUESTER)
-
-    assert arguments["command"] == command
-    with pytest.raises(ToolApprovalDecisionRefusedError, match="Only the person who asked"):
-        await tool_approval_arguments("card-long", acting_user_id="@mallory:test")
-    with pytest.raises(LookupError):
-        await tool_approval_arguments("no-such-approval", acting_user_id=_REQUESTER)
-
-
-async def test_full_arguments_are_read_from_the_cards_encrypted_file(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A card whose arguments were too large for the event carries them in an encrypted file."""
-    from nio.crypto.attachments import encrypt_attachment  # noqa: PLC0415
-
-    ciphertext, keys = encrypt_attachment(b'{"command": "long"}')
-    download = AsyncMock(return_value=ciphertext)
+    if download_status == "failed":
+        download.side_effect = OSError("Matrix download failed")
     monkeypatch.setattr(plugin_decisions, "download_mxc_bytes", download)
-    file_info = {"url": "mxc://test/args", "key": keys["key"], "iv": keys["iv"], "hashes": keys["hashes"]}
-    client = cast("nio.AsyncClient", object())
-
-    content = {"arguments_truncated": True, "full_arguments_file": file_info}
-    assert await plugin_decisions._card_arguments(client, content) == {"command": "long"}
-    assert download.await_args.args[1] == "mxc://test/args"
-    download.return_value = ciphertext[:-1] + b"!"
-    with pytest.raises(RuntimeError, match="could not be read"):
-        await plugin_decisions._card_arguments(client, content)
-    download.return_value = None
-    with pytest.raises(RuntimeError, match="could not be read"):
-        await plugin_decisions._card_arguments(client, content)
+    if download_status == "ok":
+        assert await tool_approval_arguments("card-sidecar", acting_user_id=_REQUESTER) == {"command": command}
+    else:
+        with pytest.raises(RuntimeError, match="could not be read"):
+            await tool_approval_arguments("card-sidecar", acting_user_id=_REQUESTER)
+    download.assert_awaited_once_with(client, "mxc://test/args", max_bytes=2 * 1024 * 1024)
 
 
 async def test_a_plugin_can_only_deny_a_card_with_unreviewable_arguments(
@@ -461,6 +499,8 @@ async def test_a_plugin_can_only_deny_a_card_with_unreviewable_arguments(
     assert requested.approval.approvable is False
     assert requested.approval.auto_approve_minutes == ()
 
+    with pytest.raises(ToolApprovalDecisionRefusedError, match="full arguments could not be shown"):
+        await tool_approval_arguments("card-long", acting_user_id=_REQUESTER)
     with pytest.raises(ToolApprovalDecisionRefusedError, match="full arguments could not be shown"):
         await decide_tool_approval("card-long", acting_user_id=_REQUESTER, approve=True)
     card = await journal.principal("router@shared").approvals.approval_card_for_delivery(delivery_id="card-long")

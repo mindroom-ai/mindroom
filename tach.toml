@@ -2080,6 +2080,8 @@ visibility = [
 [[modules]]
 path = "mindroom.approval.plugin_decisions"
 depends_on = [
+    "mindroom.authorization",
+    "mindroom.reply_lifecycle",
     "mindroom.approval.inbound",
     "mindroom.approval.manager",
     "mindroom.logging_config",
