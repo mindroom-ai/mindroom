@@ -18,7 +18,6 @@ from mindroom.api import main
 from mindroom.api.app_state import ensure_app_state
 from mindroom.api.client_sessions import client_session_store
 from mindroom.commands.handler import handle_command
-from mindroom.commands.now_command import split_length
 from mindroom.commands.parsing import CommandType, command_parser
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
@@ -385,24 +384,6 @@ async def test_the_tool_needs_a_person_and_an_unrestricted_turn(tool_context: To
 # The command
 
 
-@pytest.mark.parametrize(
-    ("args", "expected"),
-    [
-        ("on my way", ("on my way", 2 * HOUR)),
-        ("on my way 45m", ("on my way", timedelta(minutes=45))),
-        ("focus mode 2H", ("focus mode", 2 * HOUR)),
-        ("gym 1h30m", ("gym", timedelta(minutes=90))),
-        ("travelling 1d", ("travelling", timedelta(days=1))),
-        ("in room 12", ("in room 12", 2 * HOUR)),
-        ("reading 5m papers", ("reading 5m papers", 2 * HOUR)),
-        ("45m", ("", timedelta(minutes=45))),
-    ],
-)
-def test_a_trailing_length_is_split_from_the_text(args: str, expected: tuple[str, timedelta]) -> None:
-    """Only a last word such as 45m, 2h, 1h30m or 1d is a length."""
-    assert split_length(args) == expected
-
-
 async def _now(paths: RuntimePaths, text: str, *, sender: str = ALICE, **flags: bool) -> str:
     command = command_parser.parse(text)
     assert command is not None
@@ -450,6 +431,29 @@ def _tokyo(paths: RuntimePaths) -> str:
     status = read_status(paths, ALICE)
     assert status is not None
     return f"{status.expires_at + timedelta(hours=9):%Y-%m-%d %H:%M} JST"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("args", "text", "length"),
+    [
+        ("on my way", "on my way", 2 * HOUR),
+        ("on my way 45m", "on my way", timedelta(minutes=45)),
+        ("focus mode 2H", "focus mode", 2 * HOUR),
+        ("gym 1h30m", "gym", timedelta(minutes=90)),
+        ("travelling 1d", "travelling", timedelta(days=1)),
+        ("in room 12", "in room 12", 2 * HOUR),
+        ("reading 5m papers", "reading 5m papers", 2 * HOUR),
+        ("clear desk 1h", "clear desk", HOUR),
+    ],
+)
+async def test_now_reads_a_trailing_length(paths: RuntimePaths, args: str, text: str, length: timedelta) -> None:
+    """Only a last word such as 45m, 2h, 1h30m or 1d is a length."""
+    await _now(paths, f"/now {args}")
+    status = read_status(paths, ALICE)
+    assert status is not None
+    assert status.text == text
+    assert length - timedelta(minutes=1) < status.expires_at - datetime.now(UTC) <= length
 
 
 @pytest.mark.asyncio

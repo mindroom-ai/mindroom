@@ -14,7 +14,7 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
-__all__ = ["handle_now_command", "split_length"]
+__all__ = ["handle_now_command"]
 
 _USAGE = (
     "Use `/now on my way 45m` to set your status (`2h`, `1h30m` and `1d` work too, 2 hours when left out), "
@@ -23,7 +23,7 @@ _USAGE = (
 _LENGTH = re.compile(r"(?:^|\s+)(?=\d)(?:(\d{1,5})d)?(?:(\d{1,5})h)?(?:(\d{1,5})m)?$", re.IGNORECASE)
 
 
-def split_length(text: str) -> tuple[str, timedelta]:
+def _split_length(text: str) -> tuple[str, timedelta]:
     """Split a trailing length such as `45m`, `2h`, `1h30m` or `1d` from the status text before it."""
     match = _LENGTH.search(text)
     if match is None:
@@ -42,7 +42,7 @@ def handle_now_command(args_text: str, *, config: Config, runtime_paths: Runtime
             save_status(runtime_paths, owner, None, by_agent=False)
             return "✅ Your status is cleared."
         if args_text:
-            save_status(runtime_paths, owner, new_status(*split_length(args_text)), by_agent=False)
+            save_status(runtime_paths, owner, new_status(*_split_length(args_text)), by_agent=False)
     except ValueError as exc:
         return f"❌ {exc}\n\n{_USAGE}"
     except OSError:
