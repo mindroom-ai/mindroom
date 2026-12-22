@@ -128,7 +128,7 @@ export function PaintedHouse() {
           />
         </svg>
         <div
-          className="pointer-events-none absolute inset-0 z-[3] [--bubble-card:#fff] dark:[--bubble-card:#211e40]"
+          className="pointer-events-none absolute inset-0 [--bubble-card:#fff] dark:[--bubble-card:#211e40]"
           aria-live="polite"
           aria-atomic="true"
           style={{ '--bx': `${left + width / 2}%`, '--by': `${above ? top : top + height}%` } as CSSProperties}

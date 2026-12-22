@@ -97,17 +97,21 @@ const chatApps: { label: string; href: string; icon: LucideIcon }[] = [
   { label: 'Android', href: 'https://play.google.com/store/apps/details?id=com.mindroom_ai.app', icon: Smartphone },
 ]
 
-const navLinks = [
+type NavigationLink = { href: string; label: string; newTab?: boolean }
+
+const docsLink = { href: docsUrl, label: 'Docs' }
+const githubLink = { href: githubUrl, label: 'GitHub', newTab: true }
+const navLinks: NavigationLink[] = [
   { href: '#why', label: 'Why MindRoom' },
   { href: '#self-host', label: 'Self-host' },
+  { href: showcaseUrl, label: 'Showcase' },
+  docsLink,
+  githubLink,
 ]
 
-const menuLinks: { href: string; label: string; external?: boolean; newTab?: boolean }[] = [
-  { href: chatUrl, label: 'Open MindRoom Chat', external: true },
+const menuLinks = [
+  { href: chatUrl, label: 'Open MindRoom Chat' },
   ...navLinks,
-  { href: showcaseUrl, label: 'Showcase', external: true },
-  { href: docsUrl, label: 'Docs', external: true },
-  { href: githubUrl, label: 'GitHub', external: true, newTab: true },
   { href: '/auth/login', label: 'Sign in' },
 ]
 
@@ -193,13 +197,15 @@ const footerLinks = [
   { href: 'https://pypi.org/project/mindroom/', label: 'PyPI' },
 ]
 
+const containerClass = 'mx-auto max-w-7xl px-5 lg:px-8'
+const navLinkClass = 'text-[15px] font-[550] whitespace-nowrap hover:underline hover:underline-offset-4'
 const titleClass = 'font-display font-bold leading-[1.02] tracking-[-0.035em] text-balance'
 const ctaClass = 'items-center justify-center gap-2 whitespace-nowrap font-[650] transition-colors'
 const primaryCtaClass = 'bg-brand-600 text-white hover:bg-brand-700 dark:bg-brand-400 dark:text-brand-950 dark:hover:bg-brand-300'
 const secondaryCtaClass = 'bg-white/55 hover:bg-white/75 dark:bg-white/10 dark:ring-1 dark:ring-white/20 dark:ring-inset dark:hover:bg-white/15'
 const heroCtaClass = `inline-flex ${ctaClass} h-[50px] rounded-[14px] px-[22px]`
 const navCtaClass = `${ctaClass} h-10 rounded-xl px-3 text-[15px] sm:px-4`
-const textLinkClass = 'inline-flex items-center gap-1 text-sm font-semibold text-brand-700 hover:text-brand-800 dark:text-brand-300 dark:hover:text-brand-200'
+const textLinkClass = 'inline-flex items-center gap-1 text-sm font-semibold text-brand-300 hover:text-brand-200'
 
 function SectionHeading({ title, body, className }: { title: string; body: string; className: string }) {
   return (
@@ -270,7 +276,7 @@ function ChatAppLinks() {
         <li key={label}>
           <a
             href={href}
-            className="inline-flex items-center gap-1.5 rounded-md border border-gray-950/10 bg-white/50 px-2.5 py-1 text-xs font-medium text-gray-700 transition-colors hover:border-gray-950/20 hover:text-gray-950 dark:border-white/12 dark:bg-white/5 dark:text-gray-200 dark:hover:border-white/24 dark:hover:text-white"
+            className="inline-flex items-center gap-1.5 rounded-md border border-white/12 bg-white/5 px-2.5 py-1 text-xs font-medium text-gray-200 transition-colors hover:border-white/24 hover:text-white"
           >
             <Icon className="h-3.5 w-3.5" />
             {label}
@@ -288,17 +294,17 @@ function RunItYourself() {
 
   return (
     <div ref={glass} className="liquid-glass relative overflow-hidden rounded-2xl" style={{ '--glass-container': '#1d2d45' } as CSSProperties}>
-      <div className="border-b border-gray-950/8 px-5 py-5 dark:border-white/10 sm:px-6">
+      <div className="border-b border-white/10 px-5 py-5 sm:px-6">
         <div className="flex items-center gap-3">
-          <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-brand-100 text-brand-700 dark:bg-brand-400/15 dark:text-brand-300">
+          <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-brand-400/15 text-brand-300">
             <Laptop className="h-5 w-5" />
           </span>
-          <h3 className="text-lg font-semibold text-gray-950 dark:text-white">Your computer + MindRoom Chat</h3>
+          <h3 className="text-lg font-semibold text-white">Your computer + MindRoom Chat</h3>
         </div>
-        <p className="text-pretty mt-3 text-sm leading-6 text-gray-600 dark:text-gray-300">Run the backend on your machine with one command and pair it with MindRoom Chat. Your agents, memory, and keys live on your machine, and there is no server to run.</p>
+        <p className="text-pretty mt-3 text-sm leading-6 text-gray-300">Run the backend on your machine with one command and pair it with MindRoom Chat. Your agents, memory, and keys live on your machine, and there is no server to run.</p>
       </div>
       <div className="p-5 sm:p-6">
-        <div role="group" aria-label="Install with" className="mb-4 inline-flex rounded-lg bg-gray-950/5 p-1 dark:bg-white/8">
+        <div role="group" aria-label="Install with" className="mb-4 inline-flex rounded-lg bg-white/8 p-1">
           {installOptions.map((item) => {
             const ItemIcon = item.icon
             const selected = item === option
@@ -309,7 +315,7 @@ function RunItYourself() {
                 aria-pressed={selected}
                 onClick={() => setOption(item)}
                 className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-semibold transition-colors ${
-                  selected ? 'bg-white text-gray-950 shadow-sm dark:bg-white/14 dark:text-white' : 'text-gray-600 hover:text-gray-950 dark:text-gray-300 dark:hover:text-white'
+                  selected ? 'bg-white/14 text-white shadow-sm' : 'text-gray-300 hover:text-white'
                 }`}
               >
                 <ItemIcon className="h-3.5 w-3.5" />
@@ -319,16 +325,16 @@ function RunItYourself() {
           })}
         </div>
         <CopyCommand key={option.label} command={option.command} />
-        <p className="text-pretty mt-2 text-xs leading-5 text-gray-500 dark:text-gray-400">{option.note}</p>
+        <p className="text-pretty mt-2 text-xs leading-5 text-gray-400">{option.note}</p>
         <ol className="mt-6 space-y-5">
           {steps.map(([title, body], index) => (
             <li key={title} className="flex gap-4">
-              <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-brand-100 font-mono text-xs font-semibold text-brand-700 dark:bg-brand-400/15 dark:text-brand-300">
+              <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-brand-400/15 font-mono text-xs font-semibold text-brand-300">
                 {index + 1}
               </span>
               <div>
-                <div className="text-sm font-semibold text-gray-950 dark:text-white">{title}</div>
-                <p className="text-pretty mt-1 text-sm leading-6 text-gray-600 dark:text-gray-300">{body}</p>
+                <div className="text-sm font-semibold text-white">{title}</div>
+                <p className="text-pretty mt-1 text-sm leading-6 text-gray-300">{body}</p>
                 {index === steps.length - 1 && <ChatAppLinks />}
               </div>
             </li>
@@ -359,11 +365,13 @@ function UseCaseList({ title, items }: { title: string; items: UseCase[] }) {
   )
 }
 
+const roomLayouts = { wide: 'lg:grid-cols-[7fr_5fr]', flip: 'lg:grid-cols-[5fr_7fr]' }
+
 function PaintedRoom({ reason }: { reason: Reason }) {
   const { title, body, image, wall, ink, layout, href } = reason
 
   return (
-    <article className={`group relative flex flex-col ${layout ? 'lg:col-span-2 lg:grid' : ''} ${layout === 'wide' ? 'lg:grid-cols-[7fr_5fr]' : layout === 'flip' ? 'lg:grid-cols-[5fr_7fr]' : ''} ${ink === 'dark' ? 'text-brand-950 [--focus-ring:var(--color-brand-950)]' : 'text-cream [--focus-ring:var(--color-cream)]'}`}>
+    <article className={`group relative flex flex-col ${layout ? `lg:col-span-2 lg:grid ${roomLayouts[layout]}` : ''} ${ink === 'dark' ? 'text-brand-950 [--focus-ring:var(--color-brand-950)]' : 'text-cream [--focus-ring:var(--color-cream)]'}`}>
       <div className={`overflow-hidden ${layout === 'flip' ? 'lg:order-2' : ''}`}>
         <img
           src={image}
@@ -409,6 +417,17 @@ function useChatUrl(): string {
   return url
 }
 
+function NavLink({ link, className, onClick }: { link: NavigationLink; className: string; onClick?: () => void }) {
+  const { href, label, newTab } = link
+  const Anchor = href.startsWith('/') || href.startsWith('#') ? Link : 'a'
+
+  return (
+    <Anchor href={href} className={className} onClick={onClick} {...(newTab ? { target: '_blank', rel: 'noopener noreferrer' } : {})}>
+      {label}
+    </Anchor>
+  )
+}
+
 function MobileMenu({ chatHref }: { chatHref: string }) {
   const [open, setOpen] = useState(false)
   const containerRef = useRef<HTMLDivElement>(null)
@@ -452,23 +471,14 @@ function MobileMenu({ chatHref }: { chatHref: string }) {
       </button>
       {open && (
         <div id="mobile-menu" className="absolute inset-x-0 top-full max-h-[calc(100dvh-72px)] overflow-y-auto overscroll-contain border-b border-brand-950/12 bg-brand-50 px-4 py-3 shadow-lg dark:border-white/15 dark:bg-night">
-          {menuLinks.map((link) =>
-            link.external ? (
-              <a
-                key={link.label}
-                href={link.href === chatUrl ? chatHref : link.href}
-                onClick={() => setOpen(false)}
-                className={linkClass}
-                {...(link.newTab ? { target: '_blank', rel: 'noopener noreferrer' } : {})}
-              >
-                {link.label}
-              </a>
-            ) : (
-              <Link key={link.label} href={link.href} onClick={() => setOpen(false)} className={linkClass}>
-                {link.label}
-              </Link>
-            ),
-          )}
+          {menuLinks.map((link) => (
+            <NavLink
+              key={link.href}
+              link={link.href === chatUrl ? { ...link, href: chatHref } : link}
+              className={linkClass}
+              onClick={() => setOpen(false)}
+            />
+          ))}
         </div>
       )}
     </div>
@@ -482,7 +492,7 @@ export default function LandingPage() {
     <main className="min-h-screen bg-brand-50 text-brand-950 [--focus-ring:var(--color-brand-950)] dark:bg-night dark:text-brand-50 dark:[--focus-ring:var(--color-brand-300)]">
       <PlausibleAnalytics />
       <nav className="landing-nav sticky top-0 z-50 flex h-[72px] items-center border-b border-brand-950/12 bg-brand-50/85 backdrop-blur-lg dark:border-white/14 dark:bg-night/85">
-        <div className="mx-auto max-w-7xl px-5 lg:px-8 flex w-full items-center gap-2 sm:gap-6">
+        <div className={`${containerClass} flex w-full items-center gap-2 sm:gap-6`}>
           <div className="flex flex-1 items-center">
             <Link href="/" className="group flex items-center gap-2 sm:gap-3" aria-label="MindRoom home">
               <MindRoomLogo className="transition-transform duration-200 group-hover:scale-105" size={38} />
@@ -490,28 +500,11 @@ export default function LandingPage() {
             </Link>
           </div>
           <div className="hidden items-center gap-6 xl:flex">
-            {navLinks.map((link) => (
-              <Link key={link.href} href={link.href} className="text-[15px] font-[550] whitespace-nowrap hover:underline hover:underline-offset-4">
-                {link.label}
-              </Link>
-            ))}
-            <a href={showcaseUrl} className="text-[15px] font-[550] whitespace-nowrap hover:underline hover:underline-offset-4">
-              Showcase
-            </a>
-            <a href={docsUrl} className="text-[15px] font-[550] whitespace-nowrap hover:underline hover:underline-offset-4">
-              Docs
-            </a>
-            <a href={githubUrl} target="_blank" rel="noopener noreferrer" className="text-[15px] font-[550] whitespace-nowrap hover:underline hover:underline-offset-4">
-              GitHub
-            </a>
+            {navLinks.map((link) => <NavLink key={link.href} link={link} className={navLinkClass} />)}
           </div>
           <div className="flex flex-1 items-center justify-end gap-1 sm:gap-3">
-            <a href={docsUrl} className="hidden rounded-md px-3 py-2 text-[15px] font-[550] whitespace-nowrap hover:underline hover:underline-offset-4 sm:inline-flex xl:hidden">
-              Docs
-            </a>
-            <a href={githubUrl} target="_blank" rel="noopener noreferrer" className="hidden rounded-md px-3 py-2 text-[15px] font-[550] whitespace-nowrap hover:underline hover:underline-offset-4 lg:inline-flex xl:hidden">
-              GitHub
-            </a>
+            <NavLink link={docsLink} className={`hidden rounded-md px-3 py-2 sm:inline-flex xl:hidden ${navLinkClass}`} />
+            <NavLink link={githubLink} className={`hidden rounded-md px-3 py-2 lg:inline-flex xl:hidden ${navLinkClass}`} />
             <DarkModeToggle />
             <Link href="/auth/login" className="hidden whitespace-nowrap rounded-md px-3 py-2 text-[15px] font-[550] hover:bg-white/55 dark:hover:bg-white/10 md:inline-flex">
               Sign in
@@ -531,7 +524,7 @@ export default function LandingPage() {
 
       <section className="paint relative -mt-[72px] overflow-hidden bg-[#b99ed4] dark:bg-[#10102e]">
         <div className="relative flow-root lg:min-h-[max(49.5vw,min(100svh_-_62px,72vw))]">
-          <div className="mx-auto max-w-7xl px-5 lg:px-8 pointer-events-none relative z-10">
+          <div className={`${containerClass} pointer-events-none relative z-10`}>
             <div className="pointer-events-auto pt-28 lg:w-[min(590px,42vw)] lg:pb-10">
               <h1 className={`${titleClass} text-[clamp(2.6rem,4.45vw,4.35rem)]`}>
                 AI agents that know you and your work, in a chat app anyone can use.
@@ -558,7 +551,7 @@ export default function LandingPage() {
           <PaintedHouse />
         </div>
         <div className="paint bg-[#382c26] text-[15px] font-[550] text-cream [--focus-ring:var(--color-cream)] dark:bg-[#251e1c]">
-          <div className="mx-auto max-w-7xl px-5 lg:px-8 flex flex-wrap items-center justify-between gap-x-7 gap-y-2 pt-[5.5rem] pb-[22px] sm:pt-[18px]">
+          <div className={`${containerClass} flex flex-wrap items-center justify-between gap-x-7 gap-y-2 pt-[5.5rem] pb-[22px] sm:pt-[18px]`}>
             <ul className="flex flex-wrap gap-x-7 gap-y-2">
               {heroFacts.map((fact) => <li key={fact}>{fact}</li>)}
             </ul>
@@ -573,7 +566,7 @@ export default function LandingPage() {
       </section>
 
       <section id="use-cases" className="scroll-mt-[72px] py-20 lg:pt-32 lg:pb-[136px]">
-        <div className="mx-auto max-w-7xl px-5 lg:px-8">
+        <div className={containerClass}>
           <SectionHeading
             title="Your assistant at home, your team's memory at work."
             body="Personal agents for your own life and shared agents for your team, each with its own model, memory, and access."
@@ -588,7 +581,7 @@ export default function LandingPage() {
       </section>
 
       <section id="why" className="scroll-mt-[72px]">
-        <div className="mx-auto max-w-7xl px-5 lg:px-8 pb-14">
+        <div className={`${containerClass} pb-14`}>
           <SectionHeading
             title="Agents that remember and stay yours."
             body="MindRoom builds the whole stack, from the chat app to the server to the AI backend, so it can be private, extensible, and built for agents from end to end."
@@ -601,14 +594,15 @@ export default function LandingPage() {
       </section>
 
       <section id="self-host" className="dark relative scroll-mt-[72px] overflow-hidden bg-[#0a1a2b] text-cream [--focus-ring:var(--color-cream)]">
-        <div className="mx-auto max-w-7xl px-5 lg:px-8 relative z-10 pt-[104px]">
-          <h2 className={`${titleClass} max-w-[21ch] text-[clamp(2.2rem,4vw,3.6rem)]`}>Start on your laptop, grow to your own servers.</h2>
-          <p className="text-pretty mt-5 max-w-[620px] text-[19px] leading-[1.55] text-cream/80">
-            MindRoom is open source under the Apache 2.0 license, and every option runs the same software.
-          </p>
+        <div className={`${containerClass} relative z-10 pt-[104px]`}>
+          <SectionHeading
+            title="Start on your laptop, grow to your own servers."
+            body="MindRoom is open source under the Apache 2.0 license, and every option runs the same software."
+            className="max-w-[21ch]"
+          />
         </div>
         <img src="/house/cellar.avif" alt="" width={2560} height={989} loading="lazy" decoding="async" className="-mt-6 w-[max(100%,900px)] max-w-none [mask-image:linear-gradient(transparent,#000_34%,#000_82%,transparent)]" />
-        <div className="mx-auto max-w-7xl px-5 lg:px-8 relative -mt-[76px] pb-32">
+        <div className={`${containerClass} relative -mt-[76px] pb-32`}>
           <div className="grid gap-7 lg:grid-cols-[minmax(0,7fr)_minmax(0,5fr)] lg:items-start lg:gap-14">
             <RunItYourself />
             <div className="lg:pt-[104px]">
@@ -641,7 +635,7 @@ export default function LandingPage() {
       <section className="grid overflow-hidden bg-dusk-ground text-cream [--focus-ring:var(--color-cream)]">
         <img src="/house/dusk.avif" alt="" width={2560} height={1097} loading="lazy" decoding="async" className="col-start-1 row-start-1 h-[680px] w-full object-cover object-[77%_100%] [mask-image:linear-gradient(transparent,#000_16%,#000_88%,transparent)] lg:aspect-[3024/1296] lg:h-auto" />
         <div className="relative col-start-1 row-start-1 self-start">
-          <div className="mx-auto max-w-7xl px-5 lg:px-8 pt-14 lg:pt-[4vw]">
+          <div className={`${containerClass} pt-14 lg:pt-[4vw]`}>
             <h2 className={`${titleClass} text-[clamp(2.6rem,5.4vw,5rem)]`}>
               Run MindRoom<br />today.
             </h2>
@@ -659,7 +653,7 @@ export default function LandingPage() {
       </section>
 
       <footer className="paint bg-dusk-ground pt-7 pb-12 text-[15px] text-cream/75 [--focus-ring:var(--color-cream)]">
-        <div className="mx-auto max-w-7xl px-5 lg:px-8 flex flex-wrap items-center justify-between gap-6">
+        <div className={`${containerClass} flex flex-wrap items-center justify-between gap-6`}>
           <div className="flex items-center gap-3">
             <MindRoomLogo size={24} />
             <span>MindRoom is open source under the Apache 2.0 license.</span>

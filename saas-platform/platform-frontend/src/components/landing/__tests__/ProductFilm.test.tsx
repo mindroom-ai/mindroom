@@ -9,9 +9,19 @@ jest.mock('@/hooks/useDarkMode', () => ({
 const cover = <div role="img" aria-label="MindRoom Chat cover" />
 const film = () => screen.getByLabelText('MindRoom product film')
 
+const mockTheme = useDarkMode as jest.Mock
+
+let play: jest.SpiedFunction<HTMLMediaElement['play']>
+
+beforeEach(() => {
+  mockTheme.mockReturnValue({ isDarkMode: false })
+  play = jest.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue(undefined)
+})
+
+afterEach(() => jest.restoreAllMocks())
+
 describe('ProductFilm', () => {
   it('shows the supplied cover and keeps the video and poster out of view until playback', () => {
-    ;(useDarkMode as jest.Mock).mockReturnValue({ isDarkMode: false })
     render(<ProductFilm cover={cover} />)
 
     expect(film().tagName).toBe('VIDEO')
@@ -25,30 +35,23 @@ describe('ProductFilm', () => {
   })
 
   it('starts playback when the play button is pressed', () => {
-    ;(useDarkMode as jest.Mock).mockReturnValue({ isDarkMode: false })
-    const play = jest.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue(undefined)
     render(<ProductFilm cover={cover} />)
 
     fireEvent.click(screen.getByRole('button', { name: 'Play the MindRoom film' }))
 
     expect(play).toHaveBeenCalledTimes(1)
-    play.mockRestore()
   })
 
   it('falls back to the player controls when the browser refuses to play', async () => {
-    ;(useDarkMode as jest.Mock).mockReturnValue({ isDarkMode: false })
-    const play = jest.spyOn(HTMLMediaElement.prototype, 'play').mockRejectedValue(new DOMException('Blocked', 'NotAllowedError'))
+    play.mockRejectedValueOnce(new DOMException('Blocked', 'NotAllowedError'))
     render(<ProductFilm cover={cover} />)
 
     fireEvent.click(screen.getByRole('button', { name: 'Play the MindRoom film' }))
 
     await waitFor(() => expect(film()).toHaveAttribute('controls'))
-    play.mockRestore()
   })
 
   it('moves keyboard focus to the player when the play button is pressed', () => {
-    ;(useDarkMode as jest.Mock).mockReturnValue({ isDarkMode: false })
-    const play = jest.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue(undefined)
     render(<ProductFilm cover={cover} />)
     const button = screen.getByRole('button', { name: 'Play the MindRoom film' })
     button.focus()
@@ -57,11 +60,9 @@ describe('ProductFilm', () => {
     fireEvent.play(film())
 
     expect(film()).toHaveFocus()
-    play.mockRestore()
   })
 
   it('shows the player controls once the film plays', () => {
-    ;(useDarkMode as jest.Mock).mockReturnValue({ isDarkMode: false })
     render(<ProductFilm cover={cover} />)
 
     fireEvent.play(film())
@@ -73,10 +74,9 @@ describe('ProductFilm', () => {
   })
 
   it('switches to the dark film when the page turns dark', () => {
-    ;(useDarkMode as jest.Mock).mockReturnValue({ isDarkMode: false })
     const { rerender } = render(<ProductFilm cover={cover} />)
 
-    ;(useDarkMode as jest.Mock).mockReturnValue({ isDarkMode: true })
+    mockTheme.mockReturnValue({ isDarkMode: true })
     rerender(<ProductFilm cover={cover} />)
 
     expect(film()).toHaveAttribute('src', 'https://github.com/user-attachments/assets/67ca35c1-e66c-40c7-8295-740d57ceec92')
@@ -86,12 +86,11 @@ describe('ProductFilm', () => {
   })
 
   it('keeps the film the reader started when the page turns dark', () => {
-    ;(useDarkMode as jest.Mock).mockReturnValue({ isDarkMode: false })
     const { rerender } = render(<ProductFilm cover={cover} />)
     const started = film()
     fireEvent.play(started)
 
-    ;(useDarkMode as jest.Mock).mockReturnValue({ isDarkMode: true })
+    mockTheme.mockReturnValue({ isDarkMode: true })
     rerender(<ProductFilm cover={cover} />)
 
     expect(film()).toBe(started)

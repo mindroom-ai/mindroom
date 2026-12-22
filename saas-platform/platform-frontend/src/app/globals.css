@@ -77,7 +77,7 @@ body {
     color: #ffffff;
   }
 
-  /* Sections on a violet field set --focus-ring to a light tone so the ring stays visible. */
+  /* Coloured or dark surfaces set --focus-ring so it stays visible. */
   :focus-visible {
     outline: 2px solid var(--focus-ring, var(--color-brand-600));
     outline-offset: 2px;

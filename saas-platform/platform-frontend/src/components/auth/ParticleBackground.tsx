@@ -14,7 +14,7 @@ function resolveParticleCount() {
     return BALANCED_PARTICLE_COUNT
   }
 
-  const coarsePointer = window.matchMedia?.('(hover: none), (pointer: coarse)')?.matches ?? false
+  const coarsePointer = window.matchMedia?.('(hover: none), (pointer: coarse)').matches ?? false
   const hardwareConcurrency = window.navigator.hardwareConcurrency ?? 4
   const devicePixelRatio = window.devicePixelRatio || 1
   const effectivePixelArea = window.innerWidth * window.innerHeight * devicePixelRatio ** 2
@@ -29,7 +29,6 @@ function resolveParticleCount() {
 }
 
 export function ParticleBackground() {
-  const particleCount = useMemo(resolveParticleCount, [])
   const options = useMemo<ParticularDriftUserOptions>(
     () => ({
       imageFit: 'contain',
@@ -39,7 +38,7 @@ export function ParticleBackground() {
       cursorStrength: 1.1,
       backgroundColor: '#0f0d2e',
       particleColor: '#dda290',
-      particleCount,
+      particleCount: resolveParticleCount(),
       particleOpacity: 0.46,
       particleSize: 1.1,
       particleSpeed: 9,
@@ -48,13 +47,13 @@ export function ParticleBackground() {
       flowFieldScale: 4,
       maxDevicePixelRatio: 1.15,
     }),
-    [particleCount],
+    [],
   )
 
   return (
     <div
       aria-hidden="true"
-      className="pointer-events-none fixed inset-0 z-0 block overflow-hidden bg-[#0f0d2e] motion-reduce:hidden"
+      className="pointer-events-none fixed inset-0 z-0 overflow-hidden bg-[#0f0d2e] motion-reduce:hidden"
     >
       <ParticularDriftCanvas
         className="relative h-full w-full opacity-90"

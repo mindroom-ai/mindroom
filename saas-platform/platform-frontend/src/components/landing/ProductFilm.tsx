@@ -45,7 +45,7 @@ export function ProductFilm({ cover }: { cover: ReactNode }) {
         preload="none"
         aria-label="MindRoom product film"
         onPlay={() => setStartedFilm(film)}
-        className="aspect-video w-full rounded-3xl bg-black [--focus-ring:var(--color-brand-200)] focus-visible:outline-offset-[-6px]"
+        className="aspect-video w-full rounded-3xl bg-black [--focus-ring:var(--color-brand-200)] focus-visible:-outline-offset-6"
       />
       {!started && (
         <>

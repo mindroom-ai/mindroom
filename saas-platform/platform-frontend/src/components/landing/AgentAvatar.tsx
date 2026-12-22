@@ -1,9 +1,7 @@
 // Painted stock avatars from mindroom-ai/assets, resized to 160px WebP in public/avatars.
 export type AvatarName =
-  | 'analyst'
   | 'builder'
   | 'code'
-  | 'computer'
   | 'data'
   | 'email'
   | 'general'
@@ -15,7 +13,6 @@ export type AvatarName =
   | 'planner'
   | 'research'
   | 'router'
-  | 'security'
   | 'summary'
   | 'writer'
 
