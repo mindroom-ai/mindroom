@@ -1340,8 +1340,9 @@ async def test_a_stopped_attempt_after_an_approved_run_is_stored_as_its_own_mess
     async def redacted(event_ids: Collection[str]) -> dict[str, None]:
         return {"$reply": None} if "$reply" in event_ids else {}
 
+    # The approved run began the reply the stopped attempt continued, so deleting the reply removes both.
     assert await remove_history_of_redacted_events(storage, session, redacted) == ["$reply"]
-    assert [run.run_id for run in stored_runs(config, paths, identity.session_id)] == [paused.run_id]
+    assert stored_runs(config, paths, identity.session_id) == []
 
 
 @pytest.mark.asyncio
