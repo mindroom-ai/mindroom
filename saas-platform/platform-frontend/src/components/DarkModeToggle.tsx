@@ -36,7 +36,7 @@ export function DarkModeToggle() {
       </button>
 
       {showDropdown && (
-        <div className="absolute right-0 mt-2 w-36 rounded-md bg-white dark:bg-gray-800 shadow-lg ring-1 ring-black ring-opacity-5 z-50">
+        <div className="absolute right-0 mt-2 w-36 rounded-md bg-white dark:bg-gray-800 shadow-lg ring-1 ring-black/5 z-50">
           <div className="py-1">
             <button
               onClick={() => {

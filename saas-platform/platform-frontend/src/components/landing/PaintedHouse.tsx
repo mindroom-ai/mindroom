@@ -90,7 +90,7 @@ export function PaintedHouse() {
             src="/house/day-tall.avif"
             alt="A painted house cut open to show its rooms: attic, study, hall, kitchen, living room, mail room, workshop, and cellar"
             fetchPriority="high"
-            className={imageClass}
+            className={`${imageClass} dark:opacity-0 motion-safe:dark:transition-opacity motion-safe:dark:delay-1200 motion-safe:dark:duration-0`}
           />
         </picture>
         <picture>

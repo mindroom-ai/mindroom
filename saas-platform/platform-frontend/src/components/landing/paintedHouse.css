@@ -18,11 +18,11 @@
 }
 
 @media (hover: hover) {
-  .house-plan:hover button:not([aria-pressed='true']) {
+  .house-plan:hover button:not([aria-pressed='true'], :focus-visible) {
     background-color: #0f0c2a80;
   }
 
-  .dark .house-plan:hover button:not([aria-pressed='true']) {
+  .dark .house-plan:hover button:not([aria-pressed='true'], :focus-visible) {
     background-color: #07061ab8;
   }
 }

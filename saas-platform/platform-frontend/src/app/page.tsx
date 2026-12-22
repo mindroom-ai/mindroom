@@ -377,7 +377,7 @@ function PaintedRoom({ reason }: { reason: Reason }) {
       </div>
       <div style={{ backgroundColor: wall }} className={`paint flex flex-1 flex-col px-6 pt-7 pb-9 ${layout ? 'justify-center lg:px-14 lg:py-12' : 'lg:px-11 lg:pt-9 lg:pb-[46px]'}`}>
         <h3 className={`${titleClass} text-[28px] leading-[1.06] ${layout ? 'lg:text-[42px]' : 'lg:text-[32px]'}`}>
-          <a href={href} className="after:absolute after:inset-0 focus-visible:after:outline-2 focus-visible:after:-outline-offset-4 focus-visible:after:outline-(--focus-ring)">
+          <a href={href} className="after:absolute after:inset-0 focus-visible:outline-none focus-visible:after:outline-2 focus-visible:after:-outline-offset-4 focus-visible:after:outline-(--focus-ring)">
             {title}
             <ArrowRight aria-hidden="true" className="ml-[0.25em] inline size-[0.7em] align-baseline opacity-75 motion-safe:transition-transform motion-safe:group-hover:translate-x-1" />
           </a>
@@ -451,7 +451,7 @@ function MobileMenu({ chatHref }: { chatHref: string }) {
         {open ? <X className="h-5 w-5" /> : <Menu className="h-5 w-5" />}
       </button>
       {open && (
-        <div id="mobile-menu" className="absolute inset-x-0 top-full max-h-[calc(100dvh-4rem)] overflow-y-auto overscroll-contain border-b border-brand-950/12 bg-brand-50 px-4 py-3 shadow-lg dark:border-white/15 dark:bg-night">
+        <div id="mobile-menu" className="absolute inset-x-0 top-full max-h-[calc(100dvh-72px)] overflow-y-auto overscroll-contain border-b border-brand-950/12 bg-brand-50 px-4 py-3 shadow-lg dark:border-white/15 dark:bg-night">
           {menuLinks.map((link) =>
             link.external ? (
               <a
@@ -479,7 +479,7 @@ export default function LandingPage() {
   const chatHref = useChatUrl()
 
   return (
-    <main className="min-h-screen bg-brand-50 text-brand-950 dark:bg-night dark:text-brand-50">
+    <main className="min-h-screen bg-brand-50 text-brand-950 [--focus-ring:var(--color-brand-950)] dark:bg-night dark:text-brand-50 dark:[--focus-ring:var(--color-brand-300)]">
       <PlausibleAnalytics />
       <nav className="landing-nav sticky top-0 z-50 flex h-[72px] items-center border-b border-brand-950/12 bg-brand-50/85 backdrop-blur-lg dark:border-white/14 dark:bg-night/85">
         <div className="mx-auto max-w-7xl px-5 lg:px-8 flex w-full items-center gap-2 sm:gap-6">
@@ -641,7 +641,7 @@ export default function LandingPage() {
       <section className="grid overflow-hidden bg-dusk-ground text-cream [--focus-ring:var(--color-cream)]">
         <img src="/house/dusk.avif" alt="" width={2560} height={1097} loading="lazy" decoding="async" className="col-start-1 row-start-1 h-[680px] w-full object-cover object-[77%_100%] [mask-image:linear-gradient(transparent,#000_16%,#000_88%,transparent)] lg:aspect-[3024/1296] lg:h-auto" />
         <div className="relative col-start-1 row-start-1 self-start">
-          <div className="mx-auto max-w-7xl px-5 lg:px-8 pt-14 lg:pt-[5.5vw]">
+          <div className="mx-auto max-w-7xl px-5 lg:px-8 pt-14 lg:pt-[4vw]">
             <h2 className={`${titleClass} text-[clamp(2.6rem,5.4vw,5rem)]`}>
               Run MindRoom<br />today.
             </h2>
