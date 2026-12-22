@@ -134,6 +134,69 @@ async def test_private_agent_silent_run_uses_requester_scoped_workspace(tmp_path
     assert not (runtime_paths.storage_root / "agents" / "private" / "workspace" / ".mindroom").exists()
 
 
+async def test_repeated_start_leaves_started_receipt_untouched(tmp_path: Path) -> None:
+    """A repeated start must not rewrite the receipt of the run that is already recorded as started."""
+    config = _config(agents={"watcher": AgentConfig(display_name="Watcher")})
+    runtime_paths = test_runtime_paths(tmp_path)
+    envelope = request_envelope(
+        room_id="!room:localhost",
+        reply_to_event_id="$repeated-start",
+        prompt="Check for changes",
+        agent_name="watcher",
+        source_kind=SILENT_SCHEDULE_SOURCE_KIND,
+    )
+    runs_dir = runtime_paths.storage_root / "agents" / "watcher" / "workspace" / ".mindroom" / "scheduled_runs"
+
+    observed: list[tuple[int, bytes]] = []
+    for _ in range(2):
+        await record_silent_schedule_started_if_needed(
+            entity_name="watcher",
+            agent_names=("watcher",),
+            envelope=envelope,
+            config=config,
+            runtime_paths=runtime_paths,
+        )
+        [receipt_path] = list(runs_dir.glob("*.json"))
+        observed.append((receipt_path.stat().st_ino, receipt_path.read_bytes()))
+
+    assert observed[0] == observed[1]
+
+
+async def test_completion_without_recorded_start_uses_its_own_time(tmp_path: Path) -> None:
+    """A completion whose start was never recorded still leaves a complete, valid receipt."""
+    config = _config(agents={"watcher": AgentConfig(display_name="Watcher")})
+    runtime_paths = test_runtime_paths(tmp_path)
+    envelope = request_envelope(
+        room_id="!room:localhost",
+        reply_to_event_id="$missing-start",
+        prompt="Check for changes",
+        agent_name="watcher",
+        source_kind=SILENT_SCHEDULE_SOURCE_KIND,
+    )
+
+    await record_silent_schedule_result_if_needed(
+        entity_name="watcher",
+        agent_names=("watcher",),
+        envelope=envelope,
+        config=config,
+        runtime_paths=runtime_paths,
+        suppression_reason=None,
+        response_text="A change was found",
+    )
+
+    [receipt_path] = list(
+        (runtime_paths.storage_root / "agents" / "watcher" / "workspace" / ".mindroom" / "scheduled_runs").glob(
+            "*.json",
+        ),
+    )
+    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    assert receipt["status"] == "completed"
+    assert receipt["result"] == "reported"
+    assert receipt["response_text"] == "A change was found"
+    assert receipt["completed_at"] is not None
+    assert receipt["started_at"] == receipt["completed_at"]
+
+
 async def test_replayed_completed_silent_run_reenters_started_state(tmp_path: Path) -> None:
     """A replay must not leave the previous completion visible while its new attempt is running."""
     config = _config(agents={"watcher": AgentConfig(display_name="Watcher")})
