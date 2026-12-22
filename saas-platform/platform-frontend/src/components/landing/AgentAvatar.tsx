@@ -1,4 +1,4 @@
-// Painted stock avatars from mindroom-ai/assets, resized to 160px WebP in public/avatars.
+// Painted stock avatars from mindroom-ai/assets, resized to 400px WebP in public/avatars.
 export type AvatarName =
   | 'builder'
   | 'code'
@@ -25,6 +25,7 @@ export function AgentAvatar({ name, size = 32, className = '' }: { name: AvatarN
       alt=""
       width={pixels}
       height={pixels}
+      loading="lazy"
       decoding="async"
       style={{ width: size, height: size }}
       className={`shrink-0 rounded-[24%] object-cover ${className}`}

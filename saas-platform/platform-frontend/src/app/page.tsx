@@ -198,20 +198,20 @@ const footerLinks = [
 ]
 
 const containerClass = 'mx-auto max-w-7xl px-5 lg:px-8'
-const navLinkClass = 'text-[15px] font-[550] whitespace-nowrap hover:underline hover:underline-offset-4'
+const navLinkClass = 'text-[0.9375rem] font-[550] whitespace-nowrap hover:underline hover:underline-offset-4'
 const titleClass = 'font-display font-bold leading-[1.02] tracking-[-0.035em] text-balance'
 const ctaClass = 'items-center justify-center gap-2 whitespace-nowrap font-[650] transition-colors'
 const primaryCtaClass = 'bg-brand-600 text-white hover:bg-brand-700 dark:bg-brand-400 dark:text-brand-950 dark:hover:bg-brand-300'
 const secondaryCtaClass = 'bg-white/55 hover:bg-white/75 dark:bg-white/10 dark:ring-1 dark:ring-white/20 dark:ring-inset dark:hover:bg-white/15'
 const heroCtaClass = `inline-flex ${ctaClass} h-[50px] rounded-[14px] px-[22px]`
-const navCtaClass = `${ctaClass} h-10 rounded-xl px-3 text-[15px] sm:px-4`
+const navCtaClass = `${ctaClass} h-10 rounded-xl px-3 text-[0.9375rem] sm:px-4`
 const textLinkClass = 'inline-flex items-center gap-1 text-sm font-semibold text-brand-300 hover:text-brand-200'
 
 function SectionHeading({ title, body, className }: { title: string; body: string; className: string }) {
   return (
     <>
       <h2 className={`${titleClass} text-[clamp(2.2rem,4vw,3.6rem)] ${className}`}>{title}</h2>
-      <p className="text-pretty mt-5 max-w-[620px] text-[19px] leading-[1.55] text-brand-950/75 dark:text-brand-100/75">{body}</p>
+      <p className="text-pretty mt-5 max-w-[620px] text-[1.1875rem] leading-[1.55] text-brand-950/75 dark:text-brand-100/75">{body}</p>
     </>
   )
 }
@@ -240,7 +240,7 @@ function CopyCommand({ command, large = false }: { command: string; large?: bool
     <div
       className={`flex items-center justify-between gap-3 ${large ? '' : 'rounded-md bg-[#07111d] py-2 pr-2 pl-4'}`}
     >
-      <pre className={`min-w-0 overflow-x-auto whitespace-pre-wrap font-mono text-gray-100 ${large ? 'text-[17px]' : 'text-sm'}`}>
+      <pre className={`min-w-0 overflow-x-auto whitespace-pre-wrap font-mono text-gray-100 ${large ? 'text-[1.0625rem]' : 'text-sm'}`}>
         <code>
           <span className="select-none text-brand-300">$ </span>
           <span ref={commandRef}>
@@ -352,12 +352,12 @@ function RunItYourself() {
 function UseCaseList({ title, items }: { title: string; items: UseCase[] }) {
   return (
     <div className="mt-[72px]">
-      <h3 className={`${titleClass} text-[26px]`}>{title}</h3>
+      <h3 className={`${titleClass} text-[1.625rem]`}>{title}</h3>
       <ul aria-label={title} className="mt-[22px] grid grid-cols-2 items-start gap-x-[18px] gap-y-6 sm:grid-cols-3 sm:gap-[22px] lg:grid-cols-6">
         {items.map((item) => (
           <li key={item.text}>
             <AgentAvatar name={item.avatar} size="100%" className="aspect-square" />
-            <p className="text-pretty mt-3.5 text-[15.5px] leading-[1.45] text-brand-950/75 dark:text-brand-100/75">{item.text}</p>
+            <p className="text-pretty mt-3.5 text-[0.96875rem] leading-[1.45] text-brand-950/75 dark:text-brand-100/75">{item.text}</p>
           </li>
         ))}
       </ul>
@@ -384,13 +384,13 @@ function PaintedRoom({ reason }: { reason: Reason }) {
         />
       </div>
       <div style={{ backgroundColor: wall }} className={`paint flex flex-1 flex-col px-6 pt-7 pb-9 ${layout ? 'justify-center lg:px-14 lg:py-12' : 'lg:px-11 lg:pt-9 lg:pb-[46px]'}`}>
-        <h3 className={`${titleClass} text-[28px] leading-[1.06] ${layout ? 'lg:text-[42px]' : 'lg:text-[32px]'}`}>
+        <h3 className={`${titleClass} text-[1.75rem] leading-[1.06] ${layout ? 'lg:text-[2.625rem]' : 'lg:text-[2rem]'}`}>
           <a href={href} className="after:absolute after:inset-0 focus-visible:outline-none focus-visible:after:outline-2 focus-visible:after:-outline-offset-4 focus-visible:after:outline-(--focus-ring)">
             {title}
             <ArrowRight aria-hidden="true" className="ml-[0.25em] inline size-[0.7em] align-baseline opacity-75 motion-safe:transition-transform motion-safe:group-hover:translate-x-1" />
           </a>
         </h3>
-        <p className={`text-pretty mt-3 max-w-[56ch] text-[17px] leading-[1.58] ${layout ? 'lg:text-lg' : ''}`}>{body}</p>
+        <p className={`text-pretty mt-3 max-w-[56ch] text-[1.0625rem] leading-[1.58] ${layout ? 'lg:text-lg' : ''}`}>{body}</p>
       </div>
     </article>
   )
@@ -506,7 +506,7 @@ export default function LandingPage() {
             <NavLink link={docsLink} className={`hidden rounded-md px-3 py-2 sm:inline-flex xl:hidden ${navLinkClass}`} />
             <NavLink link={githubLink} className={`hidden rounded-md px-3 py-2 lg:inline-flex xl:hidden ${navLinkClass}`} />
             <DarkModeToggle />
-            <Link href="/auth/login" className="hidden whitespace-nowrap rounded-md px-3 py-2 text-[15px] font-[550] hover:bg-white/55 dark:hover:bg-white/10 md:inline-flex">
+            <Link href="/auth/login" className="hidden whitespace-nowrap rounded-md px-3 py-2 text-[0.9375rem] font-[550] hover:bg-white/55 dark:hover:bg-white/10 md:inline-flex">
               Sign in
             </Link>
             <a href={chatHref} className={`hidden sm:inline-flex ${navCtaClass} ${secondaryCtaClass}`}>
@@ -550,8 +550,8 @@ export default function LandingPage() {
           </div>
           <PaintedHouse />
         </div>
-        <div className="paint bg-[#382c26] text-[15px] font-[550] text-cream [--focus-ring:var(--color-cream)] dark:bg-[#251e1c]">
-          <div className={`${containerClass} flex flex-wrap items-center justify-between gap-x-7 gap-y-2 pt-[5.5rem] pb-[22px] sm:pt-[18px]`}>
+        <div className="paint bg-[#382c26] text-[0.9375rem] font-[550] text-cream [--focus-ring:var(--color-cream)] dark:bg-[#251e1c]">
+          <div className={`${containerClass} flex flex-wrap items-center justify-between gap-x-7 gap-y-2 pt-28 pb-[22px] sm:pt-[18px]`}>
             <ul className="flex flex-wrap gap-x-7 gap-y-2">
               {heroFacts.map((fact) => <li key={fact}>{fact}</li>)}
             </ul>
@@ -609,9 +609,9 @@ export default function LandingPage() {
               <article>
                 <div className="flex items-center gap-3">
                   <Server className="h-5 w-5 shrink-0 text-brand-300" />
-                  <h3 className={`${titleClass} text-[26px]`}>Everything on your servers</h3>
+                  <h3 className={`${titleClass} text-[1.625rem]`}>Everything on your servers</h3>
                 </div>
-                <p className="text-pretty mt-3 text-[17px] leading-[1.58] text-cream/80">
+                <p className="text-pretty mt-3 text-[1.0625rem] leading-[1.58] text-cream/80">
                   Run the Matrix server, the chat app, and MindRoom yourself with Docker Compose, or on Kubernetes with the Helm charts.
                 </p>
                 <a href={`${docsUrl}deployment/`} className={`mt-4 ${textLinkClass}`}>
@@ -652,7 +652,7 @@ export default function LandingPage() {
         </div>
       </section>
 
-      <footer className="paint bg-dusk-ground pt-7 pb-12 text-[15px] text-cream/75 [--focus-ring:var(--color-cream)]">
+      <footer className="paint bg-dusk-ground pt-7 pb-12 text-[0.9375rem] text-cream/75 [--focus-ring:var(--color-cream)]">
         <div className={`${containerClass} flex flex-wrap items-center justify-between gap-6`}>
           <div className="flex items-center gap-3">
             <MindRoomLogo size={24} />

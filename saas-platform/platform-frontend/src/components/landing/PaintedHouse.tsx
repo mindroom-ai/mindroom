@@ -105,11 +105,11 @@ export function PaintedHouse() {
             type="button"
             aria-label={`${room.agent}, ${room.place}`}
             aria-pressed={room === active}
-            onPointerEnter={() => setActive(room)}
+            onPointerEnter={(event) => event.pointerType !== 'touch' && setActive(room)}
             onFocus={() => setActive(room)}
             onClick={() => setActive(room)}
             style={roomBox(room)}
-            className={`absolute cursor-pointer rounded-xs [-webkit-tap-highlight-color:transparent] focus-visible:bg-white/15 motion-safe:transition-colors motion-safe:duration-300 ${room === rooms.attic ? '[clip-path:polygon(49.4%_0,100%_100%,0_100%)]' : ''}`}
+            className={`absolute cursor-pointer rounded-xs [-webkit-tap-highlight-color:transparent] focus-visible:bg-white/25 motion-safe:transition-colors motion-safe:duration-300 ${room === rooms.attic ? '[clip-path:polygon(49.4%_0,100%_100%,0_100%)]' : ''}`}
           />
         ))}
         <svg
@@ -134,10 +134,10 @@ export function PaintedHouse() {
           style={{ '--bx': `${left + width / 2}%`, '--by': `${above ? top : top + height}%` } as CSSProperties}
         >
           <div key={active.agent} data-above={above || undefined} className="absolute inset-0 motion-safe:animate-rise">
-            <div className="house-bubble absolute flex gap-3 rounded-[18px] bg-(--bubble-card) pt-3.5 pr-[18px] pb-[15px] pl-3.5 text-[15px] leading-[1.42] shadow-[0_18px_40px_-12px_#0f0c2a80,0_3px_10px_-4px_#0f0c2a55] dark:ring-1 dark:ring-white/15">
+            <div className="house-bubble absolute flex gap-3 rounded-[18px] bg-(--bubble-card) pt-3.5 pr-[18px] pb-[15px] pl-3.5 text-[0.9375rem] leading-[1.42] shadow-[0_18px_40px_-12px_#0f0c2a80,0_3px_10px_-4px_#0f0c2a55] dark:ring-1 dark:ring-white/15">
               <AgentAvatar name={active.avatar} size={44} />
               <div>
-                <strong className="block text-[14.5px] text-brand-700 dark:text-brand-300">
+                <strong className="block text-[0.90625rem] text-brand-700 dark:text-brand-300">
                   {active.agent}{' '}
                   <span className="ml-0.5 font-[450] text-brand-950/80 dark:text-brand-100/75">{active.place}</span>
                 </strong>

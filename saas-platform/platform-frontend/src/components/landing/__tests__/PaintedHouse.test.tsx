@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, within } from '@testing-library/react'
+import { createEvent, fireEvent, render, screen, within } from '@testing-library/react'
 import { PaintedHouse } from '../PaintedHouse'
 
 const planner = 'Planner, in the kitchen'
@@ -27,6 +27,23 @@ describe('PaintedHouse', () => {
     expect(roomButton(planner)).toHaveAttribute('aria-pressed', 'false')
     expect(screen.getByText(line).closest('[aria-live]')).toHaveAttribute('aria-live', 'polite')
     expect(screen.queryByText(plannerLine)).not.toBeInTheDocument()
+  })
+
+  it('ignores touch pointer entry but still lets a tap select the room', () => {
+    render(<PaintedHouse />)
+    const study = roomButton('Research, in the study')
+    const event = createEvent.pointerOver(study)
+    Object.defineProperty(event, 'pointerType', { value: 'touch' })
+
+    fireEvent(study, event)
+
+    expect(roomButton(planner)).toHaveAttribute('aria-pressed', 'true')
+    expect(study).toHaveAttribute('aria-pressed', 'false')
+    expect(screen.getByText(plannerLine)).toBeInTheDocument()
+
+    fireEvent.click(study)
+
+    expect(study).toHaveAttribute('aria-pressed', 'true')
   })
 
   it('places the workshop message above its room on the wide crop', () => {
