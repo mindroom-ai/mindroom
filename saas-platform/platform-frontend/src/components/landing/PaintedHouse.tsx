@@ -78,12 +78,12 @@ const imageClass = 'absolute inset-0 size-full object-cover'
 
 export function PaintedHouse() {
   const [active, setActive] = useState<Room>(rooms.kitchen)
-  const above = active === rooms.cellar
   const [left, top, width, height] = active.bounds
+  const above = top > 60
 
   return (
     <div className="house-scene">
-      <div className="house-art pointer-events-none absolute inset-0">
+      <div className="pointer-events-none absolute inset-0 [mask-image:linear-gradient(transparent,#000_9%)]">
         <picture>
           <source media="(min-width: 640px)" srcSet="/house/day.avif" />
           <img
@@ -98,7 +98,7 @@ export function PaintedHouse() {
           <img src="/house/night-tall.avif" alt="" fetchPriority="low" className={`${imageClass} opacity-0 motion-safe:transition-opacity motion-safe:duration-1200 dark:opacity-100`} />
         </picture>
       </div>
-      <div className="house-plan [--focus-ring:var(--color-cream)]">
+      <div className="house-plan absolute [--focus-ring:var(--color-cream)]" role="group" aria-label="Rooms in the house">
         {Object.values(rooms).map((room) => (
           <button
             key={room.agent}
@@ -127,25 +127,25 @@ export function PaintedHouse() {
             fill="none"
           />
         </svg>
-      </div>
-      <div
-        className="house-bubble-plan pointer-events-none absolute inset-0 z-[3] [--bubble-card:#fff] dark:[--bubble-card:#211e40]"
-        aria-live="polite"
-        aria-atomic="true"
-        style={{ '--bx': `${left + width / 2}%`, '--by': `${above ? top : top + height}%` } as CSSProperties}
-      >
-        <div key={active.agent} className="absolute inset-0 motion-safe:animate-rise">
-          <div className={`house-bubble flex gap-3 rounded-[18px] bg-(--bubble-card) pt-3.5 pr-[18px] pb-[15px] pl-3.5 text-[15px] leading-[1.42] shadow-[0_18px_40px_-12px_#0f0c2a80,0_3px_10px_-4px_#0f0c2a55] dark:ring-1 dark:ring-white/15 ${above ? 'house-bubble-above' : ''}`}>
-            <AgentAvatar name={active.avatar} size={44} />
-            <div>
-              <strong className="block text-[14.5px] text-brand-700 dark:text-brand-300">
-                {active.agent}{' '}
-                <span className="ml-0.5 font-[450] text-brand-950/80 dark:text-brand-100/75">{active.place}</span>
-              </strong>
-              {active.line}
+        <div
+          className="pointer-events-none absolute inset-0 z-[3] [--bubble-card:#fff] dark:[--bubble-card:#211e40]"
+          aria-live="polite"
+          aria-atomic="true"
+          style={{ '--bx': `${left + width / 2}%`, '--by': `${above ? top : top + height}%` } as CSSProperties}
+        >
+          <div key={active.agent} data-above={above || undefined} className="absolute inset-0 motion-safe:animate-rise">
+            <div className="house-bubble absolute flex gap-3 rounded-[18px] bg-(--bubble-card) pt-3.5 pr-[18px] pb-[15px] pl-3.5 text-[15px] leading-[1.42] shadow-[0_18px_40px_-12px_#0f0c2a80,0_3px_10px_-4px_#0f0c2a55] dark:ring-1 dark:ring-white/15">
+              <AgentAvatar name={active.avatar} size={44} />
+              <div>
+                <strong className="block text-[14.5px] text-brand-700 dark:text-brand-300">
+                  {active.agent}{' '}
+                  <span className="ml-0.5 font-[450] text-brand-950/80 dark:text-brand-100/75">{active.place}</span>
+                </strong>
+                {active.line}
+              </div>
             </div>
+            <span aria-hidden="true" className={`house-tail absolute hidden size-[18px] rotate-45 bg-(--bubble-card) sm:block ${above ? 'rounded-br-sm dark:border-r dark:border-b' : 'rounded-tl-sm dark:border-t dark:border-l'} dark:border-white/15`} />
           </div>
-          <span aria-hidden="true" className={`house-tail hidden size-[18px] rotate-45 bg-(--bubble-card) sm:block ${above ? 'house-tail-down rounded-br-sm dark:border-r dark:border-b' : 'rounded-tl-sm dark:border-t dark:border-l'} dark:border-white/15`} />
         </div>
       </div>
     </div>

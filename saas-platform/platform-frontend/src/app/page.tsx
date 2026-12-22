@@ -193,6 +193,7 @@ const footerLinks = [
   { href: 'https://pypi.org/project/mindroom/', label: 'PyPI' },
 ]
 
+const titleClass = 'font-display font-bold leading-[1.02] tracking-[-0.035em] text-balance'
 const ctaClass = 'items-center justify-center gap-2 whitespace-nowrap font-[650] transition-colors'
 const primaryCtaClass = 'bg-brand-600 text-white hover:bg-brand-700 dark:bg-brand-400 dark:text-brand-950 dark:hover:bg-brand-300'
 const secondaryCtaClass = 'bg-white/55 hover:bg-white/75 dark:bg-white/10 dark:ring-1 dark:ring-white/20 dark:ring-inset dark:hover:bg-white/15'
@@ -203,7 +204,7 @@ const textLinkClass = 'inline-flex items-center gap-1 text-sm font-semibold text
 function SectionHeading({ title, body, className }: { title: string; body: string; className: string }) {
   return (
     <>
-      <h2 className={`landing-title text-[clamp(2.2rem,4vw,3.6rem)] ${className}`}>{title}</h2>
+      <h2 className={`${titleClass} text-[clamp(2.2rem,4vw,3.6rem)] ${className}`}>{title}</h2>
       <p className="mt-5 max-w-[620px] text-[19px] leading-[1.55] text-brand-950/75 dark:text-brand-100/75">{body}</p>
     </>
   )
@@ -345,11 +346,11 @@ function RunItYourself() {
 function UseCaseList({ title, items }: { title: string; items: UseCase[] }) {
   return (
     <div className="mt-[72px]">
-      <h3 className="landing-title text-[26px] tracking-[-0.02em]">{title}</h3>
+      <h3 className={`${titleClass} text-[26px]`}>{title}</h3>
       <ul aria-label={title} className="mt-[22px] grid grid-cols-2 gap-x-[18px] gap-y-6 sm:grid-cols-3 sm:gap-[22px] lg:grid-cols-6">
         {items.map((item) => (
           <li key={item.text}>
-            <AgentAvatar name={item.avatar} size={160} className="aspect-square h-auto! w-full! rounded-[22%]!" />
+            <AgentAvatar name={item.avatar} size={160} className="w-full" />
             <p className="mt-3.5 text-[15.5px] leading-[1.45] text-brand-950/75 dark:text-brand-100/75">{item.text}</p>
           </li>
         ))}
@@ -375,7 +376,7 @@ function PaintedRoom({ reason }: { reason: Reason }) {
         />
       </div>
       <div style={{ backgroundColor: wall }} className={`paint flex flex-1 flex-col px-6 pt-7 pb-9 ${layout ? 'justify-center lg:px-14 lg:py-12' : 'lg:px-11 lg:pt-9 lg:pb-[46px]'}`}>
-        <h3 className={`landing-title text-[28px] leading-[1.06] ${layout ? 'lg:text-[42px]' : 'lg:text-[32px]'}`}>
+        <h3 className={`${titleClass} text-[28px] leading-[1.06] ${layout ? 'lg:text-[42px]' : 'lg:text-[32px]'}`}>
           <a href={href} className="after:absolute after:inset-0 focus-visible:after:outline-2 focus-visible:after:-outline-offset-4 focus-visible:after:outline-(--focus-ring)">
             {title}
             <ArrowRight aria-hidden="true" className="ml-[0.25em] inline size-[0.7em] align-baseline opacity-75 motion-safe:transition-transform motion-safe:group-hover:translate-x-1" />
@@ -478,10 +479,10 @@ export default function LandingPage() {
   const chatHref = useChatUrl()
 
   return (
-    <main className="landing min-h-screen bg-brand-50 text-brand-950 dark:bg-night dark:text-brand-50">
+    <main className="min-h-screen bg-brand-50 text-brand-950 dark:bg-night dark:text-brand-50">
       <PlausibleAnalytics />
-      <nav className="landing-nav sticky top-0 z-50 flex h-[72px] items-center">
-        <div className="landing-wrap flex w-full items-center gap-2 sm:gap-6">
+      <nav className="landing-nav sticky top-0 z-50 flex h-[72px] items-center border-b border-brand-950/12 bg-brand-50/85 backdrop-blur-lg dark:border-white/14 dark:bg-night/85">
+        <div className="mx-auto max-w-7xl px-5 lg:px-8 flex w-full items-center gap-2 sm:gap-6">
           <div className="flex flex-1 items-center">
             <Link href="/" className="group flex items-center gap-2 sm:gap-3" aria-label="MindRoom home">
               <MindRoomLogo className="transition-transform duration-200 group-hover:scale-105" size={38} />
@@ -528,11 +529,11 @@ export default function LandingPage() {
         </div>
       </nav>
 
-      <section className="landing-hero paint relative -mt-[72px] overflow-hidden bg-[#b99ed4] dark:bg-[#10102e]">
-        <div className="relative flow-root lg:min-h-(--hero-stage-height)">
-          <div className="landing-wrap pointer-events-none relative z-10">
-            <div className="pointer-events-auto pt-28 lg:w-(--hero-copy-width)">
-              <h1 className="landing-title text-[clamp(2.6rem,4.45vw,4.35rem)]">
+      <section className="paint relative -mt-[72px] overflow-hidden bg-[#b99ed4] dark:bg-[#10102e]">
+        <div className="relative flow-root lg:min-h-[max(49.5vw,min(100svh_-_62px,72vw))]">
+          <div className="mx-auto max-w-7xl px-5 lg:px-8 pointer-events-none relative z-10">
+            <div className="pointer-events-auto pt-28 lg:w-[min(590px,42vw)] lg:pb-10">
+              <h1 className={`${titleClass} text-[clamp(2.6rem,4.45vw,4.35rem)]`}>
                 AI agents that know you and your work, in a chat app anyone can use.
               </h1>
               <p className="mt-5 max-w-[530px] text-lg leading-[1.55]">
@@ -557,7 +558,7 @@ export default function LandingPage() {
           <PaintedHouse />
         </div>
         <div className="paint bg-[#382c26] text-[15px] font-[550] text-cream [--focus-ring:var(--color-cream)] dark:bg-[#251e1c]">
-          <div className="landing-wrap hero-ground flex flex-wrap items-center justify-between gap-x-7 gap-y-2 pb-[22px]">
+          <div className="mx-auto max-w-7xl px-5 lg:px-8 flex flex-wrap items-center justify-between gap-x-7 gap-y-2 pt-[5.5rem] pb-[22px] sm:pt-[18px]">
             <ul className="flex flex-wrap gap-x-7 gap-y-2">
               {heroFacts.map((fact) => <li key={fact}>{fact}</li>)}
             </ul>
@@ -572,7 +573,7 @@ export default function LandingPage() {
       </section>
 
       <section id="use-cases" className="scroll-mt-[72px] py-20 lg:pt-32 lg:pb-[136px]">
-        <div className="landing-wrap">
+        <div className="mx-auto max-w-7xl px-5 lg:px-8">
           <SectionHeading
             title="Your assistant at home, your team's memory at work."
             body="Personal agents for your own life and shared agents for your team, each with its own model, memory, and access."
@@ -587,7 +588,7 @@ export default function LandingPage() {
       </section>
 
       <section id="why" className="scroll-mt-[72px]">
-        <div className="landing-wrap pb-14">
+        <div className="mx-auto max-w-7xl px-5 lg:px-8 pb-14">
           <SectionHeading
             title="Agents that remember and stay yours."
             body="MindRoom builds the whole stack, from the chat app to the server to the AI backend, so it can be private, extensible, and built for agents from end to end."
@@ -600,21 +601,21 @@ export default function LandingPage() {
       </section>
 
       <section id="self-host" className="dark relative scroll-mt-[72px] overflow-hidden bg-[#0a1a2b] text-cream [--focus-ring:var(--color-cream)]">
-        <div className="landing-wrap relative z-10 pt-[104px]">
-          <h2 className="landing-title max-w-[21ch] text-[clamp(2.2rem,4vw,3.6rem)]">Start on your laptop, grow to your own servers.</h2>
+        <div className="mx-auto max-w-7xl px-5 lg:px-8 relative z-10 pt-[104px]">
+          <h2 className={`${titleClass} max-w-[21ch] text-[clamp(2.2rem,4vw,3.6rem)]`}>Start on your laptop, grow to your own servers.</h2>
           <p className="mt-5 max-w-[620px] text-[19px] leading-[1.55] text-cream/80">
             MindRoom is open source under the Apache 2.0 license, and every option runs the same software.
           </p>
         </div>
         <img src="/house/cellar.avif" alt="" width={2560} height={989} loading="lazy" decoding="async" className="-mt-6 w-[max(100%,900px)] max-w-none [mask-image:linear-gradient(transparent,#000_34%,#000_82%,transparent)]" />
-        <div className="landing-wrap relative -mt-[76px] pb-32">
+        <div className="mx-auto max-w-7xl px-5 lg:px-8 relative -mt-[76px] pb-32">
           <div className="grid gap-7 lg:grid-cols-[minmax(0,7fr)_minmax(0,5fr)] lg:items-start lg:gap-14">
             <RunItYourself />
             <div className="lg:pt-[104px]">
               <article>
                 <div className="flex items-center gap-3">
                   <Server className="h-5 w-5 shrink-0 text-brand-300" />
-                  <h3 className="landing-title text-[26px] tracking-[-0.02em]">Everything on your servers</h3>
+                  <h3 className={`${titleClass} text-[26px]`}>Everything on your servers</h3>
                 </div>
                 <p className="mt-3 text-[17px] leading-[1.58] text-cream/80">
                   Run the Matrix server, the chat app, and MindRoom yourself with Docker Compose, or on Kubernetes with the Helm charts.
@@ -639,9 +640,9 @@ export default function LandingPage() {
 
       <section className="grid overflow-hidden bg-dusk-ground text-cream [--focus-ring:var(--color-cream)]">
         <img src="/house/dusk.avif" alt="" width={2560} height={1097} loading="lazy" decoding="async" className="col-start-1 row-start-1 h-[680px] w-full object-cover object-[77%_100%] [mask-image:linear-gradient(#000_88%,transparent)] lg:aspect-[3024/1296] lg:h-auto" />
-        <div className="closing-copy relative col-start-1 row-start-1 self-start">
-          <div className="landing-wrap relative pt-[clamp(56px,9vw,140px)]">
-            <h2 className="landing-title text-[clamp(2.6rem,5.4vw,5rem)]">
+        <div className="relative col-start-1 row-start-1 self-start">
+          <div className="mx-auto max-w-7xl px-5 lg:px-8 pt-14 lg:pt-[5.5vw]">
+            <h2 className={`${titleClass} text-[clamp(2.6rem,5.4vw,5rem)]`}>
               Run MindRoom<br />today.
             </h2>
             <p className="mt-4 text-xl">Install it on your computer with one command.</p>
@@ -658,7 +659,7 @@ export default function LandingPage() {
       </section>
 
       <footer className="paint bg-dusk-ground pt-7 pb-12 text-[15px] text-cream/75 [--focus-ring:var(--color-cream)]">
-        <div className="landing-wrap flex flex-wrap items-center justify-between gap-6">
+        <div className="mx-auto max-w-7xl px-5 lg:px-8 flex flex-wrap items-center justify-between gap-6">
           <div className="flex items-center gap-3">
             <MindRoomLogo size={24} />
             <span>MindRoom is open source under the Apache 2.0 license.</span>

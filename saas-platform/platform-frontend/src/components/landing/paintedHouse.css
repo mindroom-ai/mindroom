@@ -1,0 +1,67 @@
+/* Room hit areas use percentages so they track the artwork as it scales.
+   The wide crop changes only the plan's position and width. */
+.house-scene {
+  position: relative;
+  aspect-ratio: 1284 / 1610;
+  margin-top: -40px;
+}
+
+.house-plan {
+  inset: 15.2% auto auto 9.6%;
+  width: 80.8%;
+  height: 81.7%;
+}
+
+.house-bubble {
+  top: calc(104% - 28px);
+  inset-inline: calc(20px - 9.6vw);
+}
+
+@media (hover: hover) {
+  .house-plan:hover button:not([aria-pressed='true']) {
+    background-color: #0f0c2a80;
+  }
+
+  .dark .house-plan:hover button:not([aria-pressed='true']) {
+    background-color: #07061ab8;
+  }
+}
+
+@media (width >= 640px) {
+  .house-scene {
+    float: right;
+    height: 600px;
+    aspect-ratio: 3260 / 1610;
+    margin-top: -24px;
+  }
+
+  .house-plan {
+    left: 60.5%;
+    width: 31.83%;
+  }
+
+  .house-bubble {
+    inset: var(--by) auto auto clamp(-8px, calc(var(--bx) - 143px), calc(100% - 262px));
+    width: 286px;
+    translate: 0 12px;
+  }
+
+  .house-tail {
+    left: var(--bx);
+    top: var(--by);
+    translate: -50% 5px;
+  }
+
+  [data-above] > .house-bubble { translate: 0 calc(-100% - 12px); }
+  [data-above] > .house-tail { translate: -50% -23px; }
+}
+
+@media (width >= 1024px) {
+  .house-scene {
+    position: absolute;
+    float: none;
+    inset: auto 0 0 auto;
+    margin: 0;
+    height: min(100%, 60vw);
+  }
+}

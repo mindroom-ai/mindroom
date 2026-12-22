@@ -27,7 +27,6 @@ export function AgentAvatar({ name, size = 32, className = '' }: { name: AvatarN
       width={size}
       height={size}
       decoding="async"
-      style={{ width: size, height: size }}
       className={`shrink-0 rounded-[28%] object-cover ${className}`}
     />
   )

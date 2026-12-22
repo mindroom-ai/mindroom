@@ -23,7 +23,7 @@ export function ProductPreview() {
     <div
       role="img"
       aria-label="MindRoom Chat: Mind asks before booking a meeting, with the approval in the thread"
-      className="overflow-hidden rounded-2xl bg-white text-left shadow-[0_24px_60px_-18px_rgba(47,33,97,0.28),0_6px_16px_-8px_rgba(47,33,97,0.18)] dark:bg-gray-900 dark:shadow-none dark:outline dark:outline-1 dark:outline-white/10"
+      className="bg-white text-left dark:bg-gray-900"
     >
       <div className="flex items-center gap-3 border-b border-gray-950/8 bg-gray-50/80 px-4 py-2.5 dark:border-white/8 dark:bg-white/[0.03]">
         <div className="flex gap-1.5">

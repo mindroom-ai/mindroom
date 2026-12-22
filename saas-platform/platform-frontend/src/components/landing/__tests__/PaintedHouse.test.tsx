@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from '@testing-library/react'
+import { fireEvent, render, screen, within } from '@testing-library/react'
 import { PaintedHouse } from '../PaintedHouse'
 
 const planner = 'Planner, in the kitchen'
@@ -27,6 +27,16 @@ describe('PaintedHouse', () => {
     expect(roomButton(planner)).toHaveAttribute('aria-pressed', 'false')
     expect(screen.getByText(line).closest('[aria-live]')).toHaveAttribute('aria-live', 'polite')
     expect(screen.queryByText(plannerLine)).not.toBeInTheDocument()
+  })
+
+  it('places the workshop message above its room on the wide crop', () => {
+    render(<PaintedHouse />)
+
+    const plan = screen.getByRole('group', { name: 'Rooms in the house' })
+    expect(screen.getByText(plannerLine).closest('[data-above]')).toBeNull()
+    fireEvent.click(within(plan).getByRole('button', { name: 'Code, in the workshop' }))
+
+    expect(screen.getByText('The backup failed on a full disk. The fix is ready for your approval.').closest('[data-above]')).toHaveAttribute('data-above', 'true')
   })
 
   it.each([
