@@ -1081,7 +1081,8 @@ class ApprovalContinuationRunner:
                     ),
                     extra_content=merge_response_extra_content(result.metadata_content, claimed.attachment_ids),
                     progress=progress,
-                    empty_reply_text=model_call_limit_notice(recorder, quiet=request.allows_no_report),
+                    empty_reply_text=model_call_limit_notice(recorder, quiet=request.allows_no_report)
+                    or ("" if request.allows_no_report else "Tool approval continuation completed"),
                     run_succeeded=True,
                 ),
             )

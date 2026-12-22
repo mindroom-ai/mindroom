@@ -268,7 +268,7 @@ async def test_an_approved_resume_completes_the_reply_it_paused(tmp_path: Path) 
 
 
 @pytest.mark.parametrize("streaming", [False, True])
-@pytest.mark.parametrize("limit", [1, 3], ids=["resumed-run", "fresh-attempt"])
+@pytest.mark.parametrize("limit", [1, 2, 3], ids=["resumed-run", "model-switch", "fresh-attempt"])
 async def test_an_empty_model_budget_stop_completes_the_approved_reply(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -277,7 +277,7 @@ async def test_an_empty_model_budget_stop_completes_the_approved_reply(
 ) -> None:
     """A resumed turn with hidden tool calls and no prose ends the paused reply with the budget notice.
 
-    The limit ends the resumed run itself, or the fresh attempt its model switch starts.
+    The limit ends the resumed run itself, stops the attempt its model switch asks for, or ends that attempt.
     """
     async with _approval_bot(tmp_path, requires_human=False) as bot:
         agent = bot.config.agents[bot.agent_name]

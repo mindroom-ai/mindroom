@@ -585,12 +585,8 @@ async def continue_paused_team_run(  # noqa: PLR0915 - rebuild, resume, and sett
             else None
         )
         ended_for_follow_up = reply_ended_for_follow_up()
-        # Keep the document if it has content. An empty steered resume still needs an acknowledged completion.
-        fallback = (
-            "Tool approval continuation completed"
-            if ended_for_follow_up
-            else format_team_header(members.display_names) + NO_TEAM_RESPONSE
-        )
+        # Keep the document if it has content. The delivery words an empty steered resume, as it does an agent's.
+        fallback = "" if ended_for_follow_up else format_team_header(members.display_names) + NO_TEAM_RESPONSE
         response_text = (
             no_report_answer if no_report_answer is not None else presentation.render_body(finished=True) or fallback
         )

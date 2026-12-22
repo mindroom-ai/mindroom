@@ -1180,7 +1180,7 @@ def _approved_add_continuation(
     ("before", "reply"),
     [
         pytest.param("Adding first.", "Adding first.", id="wrote-before-the-pause"),
-        pytest.param(None, "Tool approval continuation completed", id="paused-without-text"),
+        pytest.param(None, "", id="paused-without-text"),
     ],
 )
 async def test_an_approved_run_that_answers_without_text_shows_its_earlier_text_once(
@@ -1193,7 +1193,7 @@ async def test_an_approved_run_that_answers_without_text_shows_its_earlier_text_
 
     Its run still holds what it carried over from the pause: the text it wrote before it, which the pause's saved
     reply already shows, or the paused notice, which no pause shows. A run that paused without text shows nothing,
-    so its reply ends with the completion note instead of the paused notice, which no longer holds once the call ran.
+    so its delivery ends the reply with the completion note, not the paused notice, which no longer holds.
     """
     paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "storage")
     config = bind_runtime_paths(
