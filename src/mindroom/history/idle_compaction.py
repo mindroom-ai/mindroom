@@ -21,6 +21,7 @@ from mindroom.history.storage import read_scope_state, record_summary_usage, set
 from mindroom.history.summarizer import Summarizer, SummaryModel
 from mindroom.history.tool_pruning import tier1_min_headroom
 from mindroom.history.types import PendingIdleCompaction, owner_scope
+from mindroom.history.warm_frames import warm_activity_window, warm_frame_key
 from mindroom.llm.prompt_cache import prompt_activity_window
 from mindroom.llm.provider import answering_identity
 from mindroom.llm.runs import RunStatus
@@ -33,13 +34,18 @@ from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.session_storage.lanes import run_session_storage_operation
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
     from mindroom.config.main import Config
     from mindroom.config.models import IdleCompactionConfig, ModelConfig
     from mindroom.history.session_context import ScopeSessionContext
     from mindroom.history.summary_fork import SummaryFork
-    from mindroom.history.types import CompactionOutcome, HistoryPreparationInputs, ResolvedHistoryExecutionPlan
+    from mindroom.history.types import (
+        CompactionOutcome,
+        HistoryPreparationInputs,
+        ResolvedHistoryExecutionPlan,
+    )
+    from mindroom.history.warm_frames import WarmFrameKey
     from mindroom.llm.messages import Message
     from mindroom.llm.prompt_cache import PromptCachePolicy
     from mindroom.llm.provider import ModelIdentity, ModelProvider
@@ -49,10 +55,9 @@ if TYPE_CHECKING:
     from mindroom.session_storage.types import ConversationSession
 
 __all__ = [
+    "IDLE_PROVIDER_MAX_TIMEOUT_SECONDS",
     "compact_idle_scope",
     "fast_below_idle_threshold",
-    "idle_compaction_window",
-    "idle_policy_eligible",
     "idle_session_blocked",
     "latest_idle_answer",
     "resolve_idle_compaction_threshold",
@@ -61,7 +66,7 @@ __all__ = [
 
 logger = get_logger(__name__)
 _PLAIN_ANSWER_WRAPPER_BYTES = 128  # Heuristic allowance for the serialized reply envelope.
-_IDLE_COMPACTION_MAX_TIMEOUT_SECONDS = 60.0
+IDLE_PROVIDER_MAX_TIMEOUT_SECONDS = 60.0
 
 
 def idle_session_blocked(session: ConversationSession) -> bool:
@@ -111,48 +116,21 @@ def _idle_timing(
     updated_at: float,
     answer: Message,
     now: float,
+    key: WarmFrameKey,
+    model: ModelProvider,
 ) -> tuple[float | None, float | None]:
-    if (window := prompt_activity_window(answer)) is None:
+    if (activity := prompt_activity_window(answer)) is None:
         return None, None
-    earliest, latest = window
-    return round(max(0.0, now - max(float(updated_at), latest)), 1), round(max(0.0, now - earliest), 1)
-
-
-def idle_policy_eligible(policy: PromptCachePolicy | None, idle_seconds_override: int | None) -> bool:
-    """Allow automatic idle timing only for fixed TTLs, or an explicit opt-in for elastic caches."""
-    return policy is not None and (policy.fixed_ttl or idle_seconds_override is not None)
-
-
-def idle_compaction_window(
-    updated_at: float,
-    visible_runs: Sequence[AnyRunRecord],
-    *,
-    policy: PromptCachePolicy | None,
-    idle_seconds_override: int | None,
-    now: float,
-) -> tuple[float, float] | None:
-    """Return the planned fire time and conservative cache expiry, if there is room for a warm attempt."""
-    if not idle_policy_eligible(policy, idle_seconds_override):
-        return None
-    assert policy is not None
-    anchor = latest_idle_answer(visible_runs)
-    if anchor is None or (window := prompt_activity_window(anchor[2])) is None:
-        return None
-    earliest, latest = window
-    ttl = policy.warm_ttl_seconds
-    quiet_since = max(float(updated_at), latest)
-    expires = earliest + ttl
-    lead = min(300, ttl * 0.15)
-    min_quiet = min(30, ttl * 0.2)
-    headroom = min(15, ttl * 0.1)
-    fire_at = (
-        quiet_since + idle_seconds_override
-        if idle_seconds_override is not None
-        else max(quiet_since + min_quiet, expires - lead)
+    cache_start, _ = (
+        warm_activity_window(
+            key,
+            answer,
+            credential_version=model.capabilities.prompt_cache_credential_version,
+        )
+        or activity
     )
-    if fire_at >= expires - headroom or now >= expires:
-        return None
-    return fire_at, expires
+    idle_since = max(updated_at, activity[1])
+    return round(max(0.0, now - idle_since), 1), round(max(0.0, now - cache_start), 1)
 
 
 def _latest_usage_anchor(
@@ -277,6 +255,26 @@ def _idle_replay_budget(
     return None
 
 
+def _observe_idle_dispatch(
+    fork: SummaryFork,
+    before_request: Callable[[], None] | None,
+    on_dispatch: Callable[[], None] | None,
+) -> SummaryFork:
+    """Mark dispatch only after the earlier send checks and the idle gate have succeeded."""
+    if before_request is not None or on_dispatch is not None:
+        on_send = fork.request.on_send
+
+        async def dispatch(body: Mapping[str, object]) -> None:
+            await on_send(body)
+            if before_request is not None:
+                before_request()
+            if on_dispatch is not None:
+                on_dispatch()
+
+        return replace(fork, request=replace(fork.request, on_send=dispatch))
+    return fork
+
+
 async def compact_idle_scope(  # noqa: C901 - share completion for native checkpoints and text summaries
     context: ScopeSessionContext,
     inputs: HistoryPreparationInputs,
@@ -285,6 +283,7 @@ async def compact_idle_scope(  # noqa: C901 - share completion for native checkp
     *,
     idle_threshold: int,
     before_request: Callable[[], None] | None = None,
+    on_dispatch: Callable[[], None] | None = None,
     clock: Callable[[], float] = time.time,
 ) -> CompactionOutcome | None:
     """Compact one eligible snapshot through the warm conversation model, never an XML summary provider."""
@@ -296,7 +295,8 @@ async def compact_idle_scope(  # noqa: C901 - share completion for native checkp
         return None
     _, requester_id, answer = anchor
     started_wall, started_mono = clock(), time.monotonic()
-    timing = _idle_timing(session.updated_at, answer, started_wall)
+    key = warm_frame_key(storage.identity_key, context.scope, context.session_id)
+    timing = _idle_timing(session.updated_at, answer, started_wall, key, model)
     idle_elapsed_s, cache_age_s = timing
     fork = await scope_fork_from_warm_frame(context, inputs, model=model, config=config, runs=runs, fork_only=True)
     if fork is None:
@@ -314,6 +314,7 @@ async def compact_idle_scope(  # noqa: C901 - share completion for native checkp
     if budget is None:
         return None
     before, cap, request_tokens, static_tokens, history_budget = budget
+    fork = _observe_idle_dispatch(fork, before_request, on_dispatch)
     last_usage: MessageMetrics | None = None
 
     async def on_usage(
@@ -387,7 +388,7 @@ async def compact_idle_scope(  # noqa: C901 - share completion for native checkp
         )
         return outcome
 
-    timeout = min(plan.compaction_timeout_seconds, _IDLE_COMPACTION_MAX_TIMEOUT_SECONDS)
+    timeout = min(plan.compaction_timeout_seconds, IDLE_PROVIDER_MAX_TIMEOUT_SECONDS)
     native = fork.request.native_compaction is not None and model.capabilities.native_compaction_on_demand
     if native:
         outcome = await compact_native_scope(

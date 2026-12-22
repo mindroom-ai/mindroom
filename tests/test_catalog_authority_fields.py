@@ -31,6 +31,8 @@ from mindroom.config.models import (
     CompactionOverrideConfig,
     DefaultsConfig,
     ModelConfig,
+    PromptCacheKeepWarmConfig,
+    PromptCacheKeepWarmOverrideConfig,
     RouterConfig,
     ToolTracePreviewConfig,
 )
@@ -133,6 +135,11 @@ _NON_CATALOG_EDITS: dict[str, Callable[[Config], object]] = {
     "defaults.num_history_messages": lambda c: setattr(c.defaults, "num_history_messages", 20),
     "defaults.num_history_runs": lambda c: setattr(c.defaults, "num_history_runs", 5),
     "defaults.participation": lambda c: setattr(c.defaults, "participation", ParticipationConfig(enabled=True)),
+    "defaults.prompt_cache_keep_warm": lambda c: setattr(
+        c.defaults,
+        "prompt_cache_keep_warm",
+        PromptCacheKeepWarmConfig(enabled=False),
+    ),
     "defaults.room_activity": lambda c: setattr(c.defaults, "room_activity", RoomActivityConfig(enabled=True)),
     "defaults.show_reasoning": lambda c: setattr(c.defaults, "show_reasoning", False),
     "defaults.show_stop_button": lambda c: setattr(c.defaults, "show_stop_button", False),
@@ -163,6 +170,11 @@ _NON_CATALOG_EDITS: dict[str, Callable[[Config], object]] = {
     "agent.num_history_messages": lambda c: setattr(c.agents["helper"], "num_history_messages", 10),
     "agent.num_history_runs": lambda c: setattr(c.agents["helper"], "num_history_runs", 4),
     "agent.participation": lambda c: setattr(c.agents["helper"], "participation", ParticipationConfig(enabled=True)),
+    "agent.prompt_cache_keep_warm": lambda c: setattr(
+        c.agents["helper"],
+        "prompt_cache_keep_warm",
+        PromptCacheKeepWarmOverrideConfig(enabled=False),
+    ),
     "agent.room_activity": lambda c: setattr(
         c.agents["helper"],
         "room_activity",

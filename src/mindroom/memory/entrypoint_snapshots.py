@@ -27,6 +27,8 @@ from mindroom.yaml_io import write_text_atomic
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from mindroom.llm.provider import EntrypointSnapshot
+
 __all__ = ["ConversationRef", "entrypoint_snapshot_path", "stable_entrypoint_preamble", "stamp_entrypoint_snapshot"]
 
 # Retain idle copies for at least a day, or the route's cold bound if it is longer.
@@ -131,7 +133,7 @@ def stable_entrypoint_preamble(
     frame: list[str],
     lines: tuple[str, ...] | None,
     now: float,
-) -> str:
+) -> tuple[str, EntrypointSnapshot | None]:
     """Return the preamble this conversation last sent for the file, or ``fresh_preamble`` when reuse would mislead.
 
     ``fresh_body`` is this turn's preamble without the cut marker. Every prompt and setting in ``frame`` (its header,
@@ -168,6 +170,7 @@ def stable_entrypoint_preamble(
                 ]
                 write_text_atomic(path, json.dumps(row))
                 os.utime(path, (now, now))
+            preamble = fresh_preamble if kept is None else kept
+            return preamble, (path, path.stat().st_ino) if preamble else None
     except OSError:
-        return fresh_preamble
-    return fresh_preamble if kept is None else kept
+        return fresh_preamble, None

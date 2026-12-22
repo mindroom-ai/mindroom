@@ -21,7 +21,7 @@ from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.history.policy import resolve_history_preparation_inputs
 from mindroom.history.summarizer import SummaryModel, summarize_chunk
 from mindroom.history.summary_call import generate_compaction_summary
-from mindroom.history.summary_fork import compaction_fork_request
+from mindroom.history.warm_replay import compaction_fork_request
 from mindroom.llm.errors import (
     CODEX_INCLUDED_USAGE_BLOCKED,
     CODEX_INCLUDED_USAGE_EXHAUSTED,

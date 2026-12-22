@@ -144,7 +144,6 @@ from mindroom.usage.turn import with_prior_usage
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
-    from pathlib import Path
 
     from mindroom.agent_cli.turn import ContextDocument
     from mindroom.agent_loop.build import AgentBuild, InlineToolApproval
@@ -160,7 +159,7 @@ if TYPE_CHECKING:
     from mindroom.history.types import MidTurnCompactionRequest
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
     from mindroom.llm.events import RunEvent
-    from mindroom.llm.provider import ModelProvider, ModelRequest, ModelSelected
+    from mindroom.llm.provider import EntrypointSnapshot, ModelProvider, ModelRequest, ModelSelected
     from mindroom.llm.runs import AnyRunRecord, ProviderCalls, ToolExecution
     from mindroom.llm.usage import Decoded
     from mindroom.owner_run_options import OwnerRunEffects
@@ -246,14 +245,14 @@ class _PreparedAgentRun:
     ``spec`` is the build's spec with this turn's system messages, stable then turn, and ``execution`` what the
     request sends after them.
     ``cli_context`` holds the context documents a minimal turn's Bash reads through `mindroom-agent`.
-    ``memory_copy`` is the file of the MEMORY.md copy the system messages hold, None when they hold none.
+    ``entrypoint_snapshot`` identifies the MEMORY.md copy sent in the system messages, if any.
     """
 
     build: AgentBuild
     spec: AgentSpec
     execution: PreparedExecutionContext
     cli_context: Mapping[str, ContextDocument]
-    memory_copy: Path | None
+    entrypoint_snapshot: EntrypointSnapshot | None
 
 
 @dataclass(frozen=True)
@@ -359,7 +358,7 @@ class _AgentRunContext:
     prepared_run: _PreparedAgentRun
     owner_effects: OwnerRunEffects
     metadata: dict[str, Any] | None
-    # The settings of every request of this run: the build's, with the turn's native history filled in.
+    # The build's request settings with the turn's native history and memory snapshot filled in.
     request_template: ModelRequest
     config: Config
     runtime_paths: RuntimePaths
@@ -604,6 +603,7 @@ def _agent_loop_hooks(
     ctx = run_context.turn
     prepared = run_context.prepared_run
     execution = prepared.execution
+    snapshot = prepared.entrypoint_snapshot
     return agent_loop_hooks(
         prepared.build,
         HookTurn(
@@ -617,7 +617,7 @@ def _agent_loop_hooks(
             turn_recorder=run_context.turn_recorder,
             # A voice call's turn, and a contact's, finishes its calls inside the turn and is never replayed.
             checkpoints=not ctx.inline_tools,
-            memory_copy=prepared.memory_copy,
+            memory_copy=snapshot[0] if snapshot is not None else None,
             history_inputs=execution.prepared_history.resolved_inputs,
             allow_tool_output_pruning=execution.prepared_history.allow_tool_output_pruning,
             pruned_tool_output_version=execution.prepared_history.pruned_tool_output_version,
@@ -929,7 +929,8 @@ async def _system_messages_after_compaction(
     runtime_paths: RuntimePaths,
     scope_context: ScopeSessionContext | None,
     conversation: ConversationRef | None,
-) -> tuple[Message, ...]:
+    snapshot: EntrypointSnapshot | None,
+) -> tuple[tuple[Message, ...], EntrypointSnapshot | None]:
     """Render the system messages again with the current MEMORY.md when this turn's history preparation compacted.
 
     That compaction already changes the request after the system prompt, so reloading here costs nothing, while
@@ -937,7 +938,7 @@ async def _system_messages_after_compaction(
     """
     compacted = _memory_conversation(ctx, config, runtime_paths, scope_context, provider=build.spec.model)
     if compacted is None or compacted == conversation:
-        return system_messages
+        return system_messages, snapshot
     fresh = await conversation_entrypoint_preamble(
         ctx.entity_label,
         config,
@@ -945,7 +946,7 @@ async def _system_messages_after_compaction(
         ctx.execution_identity,
         conversation=compacted,
     )
-    return _turn_system_messages(build, ctx, fresh)
+    return _turn_system_messages(build, ctx, fresh.session_preamble), fresh.entrypoint_snapshot
 
 
 async def _turn_model_and_provider(
@@ -1168,7 +1169,7 @@ async def _prepare_agent_and_prompt(
         timezone=entity_timezone(config, agent_name),
         pruned_tool_output_version=offered_tool_output_version(build.spec) if owns_scoped_replay else 1,
     )
-    system_messages = await _system_messages_after_compaction(
+    system_messages, snapshot = await _system_messages_after_compaction(
         system_messages,
         build,
         ctx,
@@ -1176,6 +1177,7 @@ async def _prepare_agent_and_prompt(
         runtime_paths,
         scope_context,
         memory_conversation,
+        prompt_parts.entrypoint_snapshot,
     )
 
     # Routine logs stay content-safe; detailed prompt text is emitted separately only at DEBUG.
@@ -1196,7 +1198,7 @@ async def _prepare_agent_and_prompt(
         spec=replace(build.spec, system_messages=system_messages),
         execution=execution,
         cli_context=cli_context,
-        memory_copy=memory_conversation.snapshot if memory_conversation is not None else None,
+        entrypoint_snapshot=snapshot,
     )
 
 
@@ -1277,7 +1279,10 @@ async def _prepare_agent_run_context(
         note_prepared_history_timing(pipeline_timing, prepared_history)
 
     build = prepared_run.build
-    request_template = with_native_history(build.request_template, prepared_history.native_history)
+    request_template = with_native_history(
+        replace(build.request_template, entrypoint_snapshot=prepared_run.entrypoint_snapshot),
+        prepared_history.native_history,
+    )
     run_extra_content = build_prepared_history_metadata_content(prepared_history)
     metadata = build_matrix_run_metadata(
         ctx.reply_to_event_id,

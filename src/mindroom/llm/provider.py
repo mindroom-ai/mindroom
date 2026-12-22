@@ -49,6 +49,10 @@ class ModelIdentity:
     endpoint: str | None = None
 
 
+# Configured model alias and non-secret dashboard file metadata; () denotes an absent file.
+type CacheCredentialVersion = tuple[str, tuple[tuple[int, ...], ...]]
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Capabilities:
     """What a provider route supports, so policy code stops probing adapter classes.
@@ -82,6 +86,8 @@ class Capabilities:
     sticky_replay_recovery: Callable[[ModelRequest, ProviderError], ModelRequest | None] | None = None
     replay_reset_scope: str | None = None
     prompt_cache: PromptCachePolicy | None = FIXED_5M_PROMPT_CACHE
+    prompt_cache_prewarm: bool = False
+    prompt_cache_credential_version: CacheCredentialVersion | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -218,6 +224,10 @@ class ProviderCallSink:
     workflow_run_id: str | None = None
 
 
+# An entrypoint sidecar's path and the inode whose preamble was actually rendered.
+type EntrypointSnapshot = tuple[Path, int]
+
+
 @dataclass(slots=True)
 class AttemptDeadlineError:
     """An adapter's pending terminal error, read only when the attempt's owner times out."""
@@ -261,6 +271,7 @@ class ModelRequest:
     portable_replay: bool = False
     native_compaction: NativeCompactionReplay | None = None
     compact_on_demand: bool = False
+    prewarm: bool = False
     strip_encrypted_replay: bool = False
     fallback_model: str | None = None
     # The retry stage's internal budget, typed ``object`` to keep ``providers.pipeline`` out of this module.
@@ -270,6 +281,7 @@ class ModelRequest:
     provider_call_sink: ProviderCallSink | None = field(default=None, compare=False, repr=False)
     deadline_error: AttemptDeadlineError | None = field(default=None, compare=False, repr=False)
     force_fresh_allowance: bool = field(default=False, compare=False, repr=False)
+    entrypoint_snapshot: EntrypointSnapshot | None = None
     refused_routes: set[str] | None = field(default=None, compare=False, repr=False)
     # Model-loop-local inline file omissions, keyed by dispatch route and fallback alias (None for the primary).
     rejected_inline_files: dict[tuple[str, str | None], frozenset[str]] | None = field(
@@ -696,8 +708,10 @@ def count_turn_usage(metrics: RunMetrics, turn: ModelTurn, default: ModelIdentit
 __all__ = [
     "STRUCTURED_OUTPUT_TOOL",
     "AttemptDeadlineError",
+    "CacheCredentialVersion",
     "Capabilities",
     "DeferredTools",
+    "EntrypointSnapshot",
     "MediaKind",
     "ModelIdentity",
     "ModelProvider",

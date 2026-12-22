@@ -1108,6 +1108,7 @@ class _MultiAgentOrchestrator:
             msg = "Cannot publish plugins during shutdown."
             raise RuntimeError(msg)
         result = publish_plugins(staged.generation)
+        self._idle_compaction.on_config_published(self.config, config, plugins_changed=True)
         self._plugin_generation = staged.generation
         self.config = config
         self.hook_registry_state.registry = config_plugins(config, self.runtime_paths).hooks
@@ -1217,6 +1218,7 @@ class _MultiAgentOrchestrator:
             raise RuntimeError(msg)
         new_config = plan.new_config
         if staged is None:
+            self._idle_compaction.on_config_published(self.config, new_config, plugins_changed=False)
             self.config = new_config
             # Equal plugin entries compose the hooks already live.
             self.plugin_watch.sync_roots(new_config)

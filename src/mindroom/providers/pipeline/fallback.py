@@ -291,13 +291,13 @@ async def fallback_stream(  # noqa: C901, PLR0912, PLR0915 - one linear loop ove
     """Stream ``request`` on ``inner`` for ``model_name``, then on eligible ``chain`` members while models fail over.
 
     With ``transient_retries="caller"`` (such as compaction summaries), retryable errors defer to the caller's retry
-    loop. Warm-cache-only and native compaction requests use only the primary, regardless of cooldown or earlier
-    refusals. Other requests can carry loop-local refusal memory, demoting routes until they succeed again without
-    starting a global cooldown. Fallback turns are marked so later requests never reuse foreign continuation or
+    loop. Prewarm and explicitly primary-only requests bypass cooldowns and refusal memory entirely. Warm-cache-only
+    and on-demand compaction requests stay on the primary. Other requests can carry loop-local refusal memory,
+    demoting routes until they succeed again without starting a global cooldown. Fallback turns are marked so later requests never reuse foreign continuation or
     encrypted replay state. A context rejection before output excludes the route for a continuation whose new input
     cannot be omitted.
     """
-    if not request.overrides.allow_fallbacks:
+    if not request.overrides.allow_fallbacks or request.prewarm:
         events = inner.stream(_primary_request(request))
         async with closing_async_stream(events):
             async for event in events:

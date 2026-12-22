@@ -39,7 +39,7 @@ from mindroom.providers import credentials as provider_credentials
 from mindroom.providers.anthropic import messages as claude_messages
 from mindroom.providers.key_checks import _RUNTIME_ENDPOINT_VARIABLES, PROVIDER_KEY_CHECKS, model_uses_probe_endpoint
 from mindroom.providers.key_checks import provider_endpoint_variables as _endpoint_variables
-from mindroom.providers.openai.build import ENDPOINT_VARIABLES
+from mindroom.providers.names import ENDPOINT_VARIABLES
 from tests.memory_plugin_support import write_memory_plugin
 from tests.providers.anthropic_family_support import ROUTE_CONFIGS, provider_for
 from tests.providers.golden_support import Wire
@@ -1118,10 +1118,9 @@ def test_doctor_checks_a_shared_key_at_the_provider_s_own_api_beside_a_custom_en
 
 def test_probe_endpoint_variables_match_provider_builders() -> None:
     """The probe's runtime endpoint inputs track the builders that use those variables."""
-    assert _RUNTIME_ENDPOINT_VARIABLES == ENDPOINT_VARIABLES | {
-        "anthropic": "ANTHROPIC_BASE_URL",
-        "google": "GOOGLE_GEMINI_BASE_URL",
-    }
+    builder_vars = {route: var for route, var in ENDPOINT_VARIABLES.items() if route != "vertexai_claude"}
+    expected = builder_vars | {"google": "GOOGLE_GEMINI_BASE_URL"}
+    assert expected == _RUNTIME_ENDPOINT_VARIABLES
 
 
 _GEMINI_BASE = "https://generativelanguage.googleapis.com"

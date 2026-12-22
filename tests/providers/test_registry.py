@@ -1014,6 +1014,69 @@ async def test_a_blank_openai_compatible_key_never_falls_back_to_the_shared_one(
     assert wire.requests == []
 
 
+@pytest.mark.parametrize("source", ["MODEL_KEY", "ANTHROPIC_API_KEY", "OPENROUTER_API_KEY"])
+def test_file_backed_api_key_cannot_authorize_paid_warmth(tmp_path: Path, source: str) -> None:
+    """Exclude rotating file sources without fingerprinting their contents."""
+    key_file = tmp_path / "model-key"
+    key_file.write_text("test-account-a")
+    paths = resolve_runtime_paths(
+        config_path=tmp_path / "config.yaml",
+        storage_path=tmp_path / "data",
+        process_env={f"{source}_FILE": str(key_file)},
+    )
+    route = "openrouter" if source == "OPENROUTER_API_KEY" else "anthropic"
+    model = ModelConfig(
+        provider=route,
+        id="anthropic/claude-sonnet-5.5" if route == "openrouter" else "claude-sonnet-5-5",
+        api_key="${MODEL_KEY}" if source == "MODEL_KEY" else None,
+        extra_kwargs={"request_params": {"extra_body": {"provider": {"only": ["anthropic"]}}}}
+        if route == "openrouter"
+        else {"extended_cache_time": True},
+    )
+    caps = build_model_provider(Config(models={"default": model}), paths).capabilities
+    assert caps.prompt_cache_prewarm
+    assert caps.prompt_cache_credential_version is None
+
+
+@pytest.mark.parametrize("service", ["model:target", "openrouter", "OPENROUTER_API_KEY"])
+def test_paid_cache_credential_version_tracks_openrouter_dashboard_sources(
+    runtime_paths: RuntimePaths,
+    monkeypatch: pytest.MonkeyPatch,
+    service: str,
+) -> None:
+    """An unchanged dashboard file is stable; rotation, including during build, invalidates it."""
+    config = Config(
+        models={
+            "target": ModelConfig(
+                provider="openrouter",
+                id="anthropic/claude-sonnet-4.6",
+                extra_kwargs={"request_params": {"extra_body": {"provider": {"only": ["anthropic"]}}}},
+            ),
+        },
+    )
+    manager = get_runtime_shared_credentials_manager(runtime_paths)
+    manager.save_credentials(service, {"api_key": "test-account-a"})
+    first = build_model_provider(config, runtime_paths, "target").capabilities
+    assert first.prompt_cache_prewarm
+    assert first.prompt_cache_credential_version is not None
+    unchanged = build_model_provider(config, runtime_paths, "target").capabilities
+    assert unchanged.prompt_cache_credential_version == first.prompt_cache_credential_version
+    manager.save_credentials(service, {"api_key": "test-account-b"})
+    second = build_model_provider(config, runtime_paths, "target").capabilities
+    assert second.prompt_cache_credential_version is not None
+    assert second.prompt_cache_credential_version != first.prompt_cache_credential_version
+
+    configured = registry.configured_model
+
+    def rotate_during_build(config: Config, paths: RuntimePaths, name: str) -> ModelConfig:
+        model = configured(config, paths, name)
+        manager.save_credentials(service, {"api_key": "test-account-c"})
+        return model
+
+    monkeypatch.setattr(registry, "configured_model", rotate_during_build)
+    assert build_model_provider(config, runtime_paths, "target").capabilities.prompt_cache_credential_version is None
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("shared_key_in", ["credentials", "environment"])
 async def test_an_azure_model_with_an_ad_token_never_sends_the_shared_key(

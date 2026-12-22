@@ -35,6 +35,7 @@ from mindroom.history.runtime import (
 )
 from mindroom.history.storage import read_scope_seen_event_ids
 from mindroom.history.types import NO_STORED_HISTORY
+from mindroom.history.warm_frames import warm_frame_key
 from mindroom.llm.message_meta import EMPTY_META, MessageMeta
 from mindroom.llm.messages import Message
 from mindroom.matrix.client_visible_messages import replace_visible_message
@@ -903,7 +904,14 @@ async def prepare_execution_context(
     """
     request = request_template.without_tools() if turn_disallows_tools() else request_template
     frame = partial(RequestFrame, request, tuple(system_messages))
-    sizer = request_sizer(model, config, runtime_model.model_name)
+    sizer = request_sizer(
+        model,
+        config,
+        runtime_model.model_name,
+        frame_key=warm_frame_key(scope_context.storage.identity_key, scope_context.scope, scope_context.session_id)
+        if scope_context is not None
+        else None,
+    )
     resolved_inputs = resolve_history_preparation_inputs(
         config=config,
         history_settings=history_settings,

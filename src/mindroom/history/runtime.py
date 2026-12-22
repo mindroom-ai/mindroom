@@ -674,7 +674,6 @@ async def prepare_scope_history(
         compaction_lifecycle=compaction_lifecycle,
     )
     native_history, request_size, compaction_decision = sized.native_history, sized.size, sized.decision
-    _remember_scope_frame(scope_context, frame, native_history)
     logger.info(
         "History preparation check",
         scope=scope_context.scope.key,
@@ -748,6 +747,8 @@ async def prepare_scope_history(
         if pipeline_timing is not None:
             pipeline_timing.mark("required_compaction_ready")
             pipeline_timing.note(compaction_reply_outcome=compaction_reply_outcome)
+    # A required text fork still needs the previous answer's confirmed warmth.
+    _remember_scope_frame(scope_context, frame, native_history)
     return PreparedScopeHistory(
         session=scope_context.session,
         resolved_inputs=resolved_inputs,
@@ -847,7 +848,8 @@ async def scope_fork_from_warm_frame(
     session = context.session
     if session is None:
         return None
-    frame = lookup_fork_frame(warm_frame_key(context.storage.identity_key, context.scope, session.session_id))
+    key = warm_frame_key(context.storage.identity_key, context.scope, session.session_id)
+    frame = lookup_fork_frame(key)
     if frame is None:
         return None
     template, system_messages = frame
@@ -868,7 +870,7 @@ async def scope_fork_from_warm_frame(
                 inputs,
             )
     return await _build_scope_fork(
-        request_sizer(model, config, plan.active_model_name),
+        request_sizer(model, config, plan.active_model_name, frame_key=key),
         template,
         system_messages,
         plan,

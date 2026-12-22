@@ -7,16 +7,13 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 from mindroom.history.policy import fork_input_limit_tokens
-from mindroom.history.request_messages import request_layout, scope_history_messages
+from mindroom.history.request_messages import scope_history_messages
 from mindroom.history.summary_message import compaction_summary_text, is_scope_summary
 from mindroom.history.types import replayed_summary_text
-from mindroom.llm.errors import WarmCacheUnavailableError
+from mindroom.history.warm_replay import build_scope_replay_request, compaction_fork_request, pin_warm_answer_dispatch
 from mindroom.llm.messages import Message, render_transient_context
-from mindroom.llm.prompt_cache import prompt_activity_window
-from mindroom.llm.provider import ModelRequest, answering_identity
 from mindroom.llm.request_identity import is_v2_stamp, message_digest
 from mindroom.native_compaction import checkpoint_items
-from mindroom.providers.names import is_unpinned_openrouter_route
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
@@ -24,7 +21,7 @@ if TYPE_CHECKING:
     from mindroom.history.request_size import RequestSizer
     from mindroom.history.types import HistoryScope, ScopeSummary
     from mindroom.llm.prompt_cache import PromptCacheReason
-    from mindroom.llm.provider import ModelIdentity
+    from mindroom.llm.provider import ModelIdentity, ModelRequest
     from mindroom.llm.runs import AnyRunRecord
 
 
@@ -60,18 +57,9 @@ def build_scope_fork(
     native_basis: str | None = None,
 ) -> SummaryFork:
     """Build a turn-less whole-history fork candidate covering ``summary`` and ``runs``."""
-    history = scope_history_messages(
-        runs,
-        scope=scope,
-        num_history_runs=None,
-        num_history_messages=None,
-        max_tool_calls_from_history=None,
-        pruned_tool_outputs=pruned_tool_outputs,
-    )
-    messages = (*system_messages, *request_layout(summary=summary, history=history))
     return SummaryFork(
         sizer=sizer,
-        request=replace(template, messages=messages),
+        request=build_scope_replay_request(template, system_messages, scope, summary, runs, pruned_tool_outputs),
         context_window=context_window,
         reserve_tokens=reserve_tokens,
         mid_turn=False,
@@ -218,69 +206,14 @@ def prepare_fork_request(
     return pin_warm_dispatch(fork, fork_request, clock) if fork_only else (fork_request, None)
 
 
-def compaction_fork_request(base: ModelRequest, *, warm_only: bool) -> ModelRequest:
-    """Keep the frame's replay and cache routing, with no retries or writes to the prompt hold."""
-    hold_pin = list(base.prompt_hold_pin or ()) if base.prompt_hold is not None else None
-    return replace(
-        base,
-        messages=tuple(message for message in base.messages if not message.ephemeral),
-        overrides=replace(
-            base.overrides,
-            transient_retries="caller",
-            allow_fallbacks=False,
-            warm_cache_only=base.overrides.warm_cache_only or warm_only,
-        ),
-        prompt_hold_pin=hold_pin,
-        refused_routes=None,
-        rejected_inline_files=None,
-        retry_budget=None,
-    )
-
-
 def pin_warm_dispatch(
     fork: SummaryFork,
     request: ModelRequest,
     clock: Callable[[], float],
 ) -> tuple[ModelRequest | None, str | None]:
-    """Recheck the proven cache's lifetime and routing at send time; refuse gateway model lists."""
-    model = fork.sizer.model
+    """Pin a compaction fork to its assistant anchor's cache route and lifetime."""
     answer = next(message for message in reversed(fork.request.messages) if message.role == "assistant")
-    if answer.meta.fallback_model is not None or answering_identity(answer, model.identity) != model.identity:
-        return None, "different_model"
-    # Aggregate counts cannot size the context, but zero cache activity still rules out a warm fork.
-    usage = answer.metrics
-    cache = usage.tokens if usage.context_unavailable else usage.context
-    if cache is not None and not (cache.cache_read_tokens or cache.cache_write_tokens):
-        return None, "cache_not_populated"
-    policy = model.capabilities.prompt_cache
-    activity = prompt_activity_window(answer)
-    # A warm assessment proved both.
-    assert policy is not None
-    assert activity is not None
-    earliest, latest = activity
-    expires = earliest + policy.warm_ttl_seconds
-    dispatched = False
-
-    async def on_send(body: Mapping[str, object]) -> None:
-        nonlocal dispatched
-        if dispatched:
-            reason = "warm_fork_already_dispatched"
-            raise WarmCacheUnavailableError(reason)
-        if not latest <= clock() < expires:
-            reason = "cache_cold"
-            raise WarmCacheUnavailableError(reason)
-        if answer.meta.cache_routing != model.cache_route_key:
-            reason = "routing_key_mismatch"
-            raise WarmCacheUnavailableError(reason)
-        # OpenRouter can select a different model independently of MindRoom's fallback chain.
-        model_id = model.identity.id
-        if body.get("model", model_id) != model_id or is_unpinned_openrouter_route(model_id, body):
-            reason = "model_not_pinned"
-            raise WarmCacheUnavailableError(reason)
-        await request.on_send(body)
-        dispatched = True
-
-    return replace(request, on_send=on_send), None
+    return pin_warm_answer_dispatch(fork.sizer.model, answer, request, clock, frame_key=fork.sizer.frame_key)
 
 
 def _cache_skip_reason(fork: SummaryFork, reason: PromptCacheReason) -> str:
@@ -303,7 +236,6 @@ def _cache_skip_reason(fork: SummaryFork, reason: PromptCacheReason) -> str:
 __all__ = [
     "SummaryFork",
     "build_scope_fork",
-    "compaction_fork_request",
     "holds_fold_basis",
     "pin_warm_dispatch",
     "prepare_fork_request",

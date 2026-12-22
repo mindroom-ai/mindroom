@@ -83,7 +83,8 @@ async def test_plugin_recall_reads_live_state_and_never_warms_a_dynamic_prefix(t
         ) as read:
             first = await memory.build_memory_prompt_parts("q", *args, conversation=ref)
             second = await memory.build_memory_prompt_parts("q", *args, conversation=ref)
-            assert await memory.conversation_entrypoint_preamble(*args, None, conversation=ref) == ""
+            parts = await memory.conversation_entrypoint_preamble(*args, None, conversation=ref)
+            assert parts.session_preamble == ""
         assert first.session_preamble == second.session_preamble == ""
         assert "first-note" in first.transient_turn_context
         assert "partial results" in first.transient_turn_context
@@ -284,16 +285,16 @@ async def test_plugin_static_snapshot_tracks_selector_and_compaction(tmp_path: P
         assert "safe note" not in first.session_preamble
         path.write_text("old\nnew")
         backend.entrypoint = MemoryEntrypointContext(path, path.read_text())
-        assert (
-            await memory.conversation_entrypoint_preamble("general", *args, None, conversation=ref)
-            == first.session_preamble
-        )
+        general_parts = await memory.conversation_entrypoint_preamble("general", *args, None, conversation=ref)
+        assert general_parts.session_preamble == first.session_preamble
         other = memory_provider(turn.plugins, "other")
         other.entrypoint = backend.entrypoint
-        assert "new" in await memory.conversation_entrypoint_preamble("other", *args, None, conversation=ref)
+        other_parts = await memory.conversation_entrypoint_preamble("other", *args, None, conversation=ref)
+        assert "new" in other_parts.session_preamble
         other.entrypoint = MemoryEntrypointContext(path, "old\nnew\nlatest")
         compacted = replace(ref, compaction=("summary", None))
-        assert "latest" in await memory.conversation_entrypoint_preamble("other", *args, None, conversation=compacted)
+        compacted_parts = await memory.conversation_entrypoint_preamble("other", *args, None, conversation=compacted)
+        assert "latest" in compacted_parts.session_preamble
         other.entrypoint = MemoryEntrypointContext(text="unsafe")
         with pytest.raises(MemoryBackendUnavailableError):
             await memory.build_memory_prompt_parts("q", "other", *args, conversation=ref)
