@@ -149,6 +149,7 @@ __all__ = [
     "skip_unapproved_attempt",
     "stream_response_turn",
     "stream_with_llm_request_log_context",
+    "turn_with_stored_prompt",
 ]
 
 
