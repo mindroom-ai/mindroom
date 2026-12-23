@@ -1553,7 +1553,10 @@ async def test_fork_history_is_durable_when_the_job_first_reserves_its_handle(
     """A crash just after reservation can continue the job, but only with its copied history."""
     conversation = _Conversation(tmp_path, monkeypatch)
     conversation.config.models["default"] = ModelConfig(provider="openai", id="test-source")
-    await conversation.open(answer("Source evidence"), answer("After restart"))
+    conversation.config.models["other"] = ModelConfig(provider="anthropic", id="test-branch")
+    caller = conversation.config.agents["leader"]
+    caller.allowed_subagent_models = ["default"]
+    await conversation.open(answer("Source evidence"), answer("After restart"), answer("Switched"))
     reserved = asyncio.Event()
     copied = []
 
@@ -1595,6 +1598,22 @@ async def test_fork_history_is_durable_when_the_job_first_reserves_its_handle(
         assert job.adapter["restart_continuations"] == 1
         request = conversation.agents.models["code"].requests[-1]
         assert [m.content for m in request.messages if m.role == "assistant"] == ["Source evidence"]
+        follow = calls(
+            tool_call(
+                "continue_subagent",
+                "switch",
+                subagent_id=job.adapter["child"]["subagent_id"],
+                message="Switch",
+                model="other",
+            ),
+        )
+        denied = await conversation.reply(follow, answer("Denied"))
+        assert "model is not allowed" in str(answer_of(denied, "switch").content)
+        assert len(conversation.agents.models["code"].requests) == 2
+        caller.allowed_subagent_models = ["default", "other"]
+        switched = await conversation.reply(follow, answer("Allowed"))
+        assert "Switched" in str(answer_of(switched, "switch").content)
+        assert "other" in conversation.agents.built_models
     finally:
         await conversation.close()
 

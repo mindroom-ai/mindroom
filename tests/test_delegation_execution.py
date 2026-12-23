@@ -1593,6 +1593,58 @@ async def test_continue_subagent_prefix_projects_resolved_id_for_approval_policy
 
 
 @pytest.mark.asyncio
+async def test_fork_waits_for_its_approval_and_resume_does_not_copy_again(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The gate binds the source ID, and a separately gated tool resumes on the same copied history."""
+    paths, identity = _runtime_paths(tmp_path), _leader_identity()
+    base = _config(paths)
+    code = ScriptedModel([answer("Source evidence"), calls(tool_call("write_report", "write")), answer("Branched")])
+    leader = ScriptedModel(
+        [calls(tool_call("run_subagent", "source", task="Research", agent_name="code")), answer("Source ready")],
+    )
+    agents = ScriptedAgents({"leader": leader, "code": code})
+    agents.install(monkeypatch)
+    with registered_report_tool() as report:
+        assert isinstance(
+            await respond("leader", "source", config=base, runtime_paths=paths, identity=identity, run_id="source-run"),
+            str,
+        )
+        [source] = DelegationState.from_metadata(_parent_record(base, paths, identity, "source-run").metadata).children
+        config = _config(paths, gate_delegation=True)
+        leader = ScriptedModel(
+            [
+                calls(tool_call("run_subagent", "fork", task="Branch", fork_of=source.subagent_id[:8])),
+                answer("Done"),
+            ],
+        )
+        ScriptedAgents({"leader": leader, "code": code}).install(monkeypatch)
+        gated = await respond(
+            "leader", "fork", config=config, runtime_paths=paths, identity=identity, run_id="parent-run",
+        )
+        assert isinstance(gated, PausedAttempt)
+        assert gated.tools[0].call.tool_args == {"fork_of": source.subagent_id, "task": "Branch"}
+        assert not DelegationState.from_metadata(
+            _parent_record(config, paths, identity, "parent-run").metadata,
+        ).children
+        assert len(code.requests) == 1
+        paused = await _approve_the_child_s_pending_call(config, paths, gated, "allow-fork")
+        assert isinstance(paused, PausedAttempt)
+        assert isinstance(
+            await _approve_the_child_s_pending_call(config, paths, paused, "allow-write"), CompletedApprovalRun,
+        )
+    assert report.written == ["written"]
+    [fork] = DelegationState.from_metadata(_parent_record(config, paths, identity, "parent-run").metadata).children
+    assert fork.forked_from_subagent_id == source.subagent_id
+    assert fork.result == "Branched"
+    for request in code.requests[1:]:
+        assert [m.content for m in request.messages if m.role == "assistant" and not m.tool_calls] == [
+            "Source evidence",
+        ]
+
+
+@pytest.mark.asyncio
 async def test_member_delegation_gate_and_card_keep_the_member_call_id(tmp_path: Path) -> None:
     """A team member's gated delegation is carded and gated as ``member_id:call_id``, never as the bare call id.
 
