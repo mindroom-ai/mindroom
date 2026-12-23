@@ -558,6 +558,7 @@ async def _run_call(
             execution.owner_run_option = call.function.owner_run_option
         execution.counts_as_tool_failure = outcome.counts_as_tool_failure
         execution.stop_after_call = outcome.stop_after_call
+        execution.turn_disposition = outcome.turn_disposition
         call.answer = tool_result_message(execution, media=outcome)
         # Media cease to be marked on the answer after the batch settles.
         if (

@@ -27,7 +27,14 @@ from mindroom.failure_text import failure_text
 from mindroom.goal_mode import persist_goal_outcome
 from mindroom.llm.events import RunFinished
 from mindroom.llm.messages import is_own_model_message, is_point_in_time_notice
-from mindroom.llm.runs import EMPTY_PROVIDER_CALLS, RUN_LOOP_STOP_REASON, RunRecord, RunStatus, run_tool_executions
+from mindroom.llm.runs import (
+    EMPTY_PROVIDER_CALLS,
+    RUN_LOOP_STOP_REASON,
+    RunRecord,
+    RunStatus,
+    is_parked_turn,
+    run_tool_executions,
+)
 from mindroom.llm.usage import RunMetrics
 from mindroom.logging_config import get_logger
 from mindroom.redaction import redact_sensitive_text
@@ -547,12 +554,15 @@ def _end(record: AnyRunRecord, messages: Sequence[Message], started: float, stat
     Replayed history never stores. The turn context the run's requests sent (``is_turn_context=True``), such as
     memory results and the approval receipt, stores in place: a resume then sends the paused request unchanged, and
     the next turn's request can extend this run's last one whole, which append-only prompt caches such as Codex's
-    need. A run that stopped after a call, or whose team member run did (``run_tool_executions``), drops it instead:
-    such a stop is normally a model switch, whose continuation attempt replays this run and sends the turn context
-    again. A scoped fold's marked standing context stays so replay can put its summary after the same stem.
+    need. A stop that continues the same turn drops this context, since the next attempt sends it again. A parked
+    turn keeps it because there is no next attempt. A scoped fold's marked standing context stays so replay can put
+    its summary after the same stem.
     Context meters and compaction status notices also stay so replay keeps the sent prefix.
     """
-    stopped = status is not RunStatus.paused and any(tool.stop_after_call for tool in run_tool_executions(record))
+    tools = run_tool_executions(record)
+    stopped = (
+        status is not RunStatus.paused and not is_parked_turn(tools) and any(tool.stop_after_call for tool in tools)
+    )
     record.messages = [
         message.for_history()
         for message in messages

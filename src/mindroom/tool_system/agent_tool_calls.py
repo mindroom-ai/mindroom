@@ -56,7 +56,7 @@ if TYPE_CHECKING:
     from mindroom.ai_policy import AIPolicyScope
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.llm.runs import RunRecord
+    from mindroom.llm.runs import RunRecord, TurnDisposition
     from mindroom.session_storage.store import ConversationStore
     from mindroom.session_storage.types import ConversationSession
     from mindroom.tool_system.invocation import ToolMiddleware
@@ -127,6 +127,7 @@ class AgentToolCallStep:
     saved_output: dict[str, object] | None = None
     counts_as_tool_failure: bool = True
     structured: CallResult | None = None
+    turn_disposition: TurnDisposition | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -735,7 +736,7 @@ async def _execute_agent_tool_call(
                         outcome = replace(outcome, content=structured_result_preview(outcome.content))
         if outcome.images or outcome.audios or outcome.videos or outcome.files:
             yield AgentToolCallMedia(replace(outcome, structured_content=None))
-        kind = "continuation_required" if outcome.stop_after_call else "completed"
+        kind = "continuation_required" if outcome.stop_after_call and outcome.turn_disposition is None else "completed"
         yield AgentToolCallStep(
             kind,
             binding.key,
@@ -743,6 +744,7 @@ async def _execute_agent_tool_call(
             outcome.saved_output,
             outcome.counts_as_tool_failure,
             structured,
+            outcome.turn_disposition,
         )
 
 

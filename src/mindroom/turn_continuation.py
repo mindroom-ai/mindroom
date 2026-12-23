@@ -6,6 +6,8 @@ import json
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 
+from mindroom.llm.runs import is_parked_turn
+
 if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
 
@@ -94,9 +96,10 @@ def _model_switch_limit_message(*, model_name: str) -> str:
 def stopped_calls(tools: Iterable[ToolExecution]) -> list[ReportedCall]:
     """Return the calls among a run's ``tools`` that the run stopped after, for ``continuation_decision_from_tools``.
 
-    Only such a call leaves the turn unanswered; any other call was answered in its run, so the model answered after it.
+    A parked turn never continues immediately, even if another call stopped it for a model switch.
     """
-    return [tool.call for tool in tools if tool.stop_after_call]
+    executions = tuple(tools)
+    return [] if is_parked_turn(executions) else [tool.call for tool in executions if tool.stop_after_call]
 
 
 def continuation_decision_from_tools(

@@ -1179,7 +1179,7 @@ visibility = [
 
 [[modules]]
 path = "mindroom.turn_continuation"
-depends_on = []
+depends_on = ["mindroom.llm"]
 visibility = [
     "mindroom.ai",
     "mindroom.agent_cli.cli_approval_recovery",

@@ -23,7 +23,7 @@ from mindroom.llm.usage import Decoded, ProviderCall, RunMetrics
 from mindroom.redaction import redact_sensitive_text
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Iterable, Sequence
 
 CHILD_BUDGET_STOP = "mindroom_child_budget_stop"
 CHILD_CONTEXT_PEAK = "mindroom_child_context_peak"
@@ -93,6 +93,12 @@ def _stored_status(value: str) -> RunStatus:
 _STORED_TOOL_KEYS = {"is_error": "tool_call_error", "stop_after_call": "stop_after_tool_call"}
 
 
+class TurnDisposition(StrEnum):
+    """How a turn ended when a tool stopped its run."""
+
+    PARKED = "parked"
+
+
 @dataclass(kw_only=True)
 class ToolExecution:
     """One tool call the model requested, with its outcome, or its pause state and the decision a resume runs it by.
@@ -112,6 +118,7 @@ class ToolExecution:
     result: str | None = None
     child_run_id: str | None = None
     stop_after_call: bool = False
+    turn_disposition: TurnDisposition | None = None
     requires_confirmation: bool | None = None
     confirmed: bool | None = None
     confirmation_note: str | None = None
@@ -144,7 +151,7 @@ class ToolExecution:
     def to_dict(self) -> dict[str, Any]:
         """Return the stored dict: each field not at its default under its stored key, as ``from_dict`` reads it."""
         return {
-            _STORED_TOOL_KEYS.get(name, name): value
+            _STORED_TOOL_KEYS.get(name, name): value.value if isinstance(value, TurnDisposition) else value
             for name, value in asdict(self).items()
             if name in _TOOL_DEFAULTS and value != _TOOL_DEFAULTS[name]
         }
@@ -196,6 +203,8 @@ class ToolExecution:
             values.pop("read_only", None)
         if values.get("never_started") is not True:
             values.pop("never_started", None)
+        if (disposition := values.get("turn_disposition")) is not None:
+            values["turn_disposition"] = TurnDisposition(disposition)
         return cls(**values)
 
 
@@ -699,14 +708,16 @@ type AnyRunRecord = RunRecord | TeamRunRecord
 def run_tool_executions(record: AnyRunRecord) -> list[ToolExecution]:
     """Return the run's tool executions, then those of every member run a team run ended.
 
-    A run that stopped after one of these calls, or whose member run did, stores no turn context, because such a stop is
-    normally a model switch, whose continuation attempt sends it again (``stopped_calls``). Any member's completed
-    model-switch call surfaces here and drives a whole-fan continuation, even when the team already produced visible
-    output, as it does for an agent: gating on visible output would disable continuation in coordinate mode, where the
-    leader almost always synthesizes text around a member's truncated call.
+    A model switch in any member can continue the team turn, even when the leader already wrote text. A parked
+    call takes precedence: the turn ends and keeps the context that the next turn will extend.
     """
     members = record.ended_member_runs if isinstance(record, TeamRunRecord) else ()
     return [*(record.tools or ()), *(tool for member in members for tool in member.tools or ())]
+
+
+def is_parked_turn(tools: Iterable[ToolExecution]) -> bool:
+    """Return whether a call parked the turn, even if another call stopped it for a model switch."""
+    return any(tool.turn_disposition is TurnDisposition.PARKED for tool in tools)
 
 
 __all__ = [
@@ -725,8 +736,10 @@ __all__ = [
     "TeamRunRecord",
     "ThreadWorkerPlacementChangedError",
     "ToolExecution",
+    "TurnDisposition",
     "decode_provider_calls",
     "denial_note_for",
+    "is_parked_turn",
     "joined_texts",
     "labeled_partial",
     "provider_calls_from_dicts",

@@ -21,7 +21,7 @@ if TYPE_CHECKING:
     from mindroom.agent_loop.tools import NestedToolHost
     from mindroom.llm.media import Audio, Image, Video
     from mindroom.llm.provider import MediaKind
-    from mindroom.llm.runs import ToolExecution
+    from mindroom.llm.runs import ToolExecution, TurnDisposition
     from mindroom.tool_system.authoring import CapabilityRequirement
     from mindroom.tool_system.invocation import ToolMiddleware
     from mindroom.tool_system.output_files import ToolOutputFilePolicy
@@ -394,11 +394,18 @@ class ToolOutcome(ToolValue):
     """
 
     stop_after_call: bool = False
+    turn_disposition: TurnDisposition | None = None
     is_error: bool = False
     counts_as_tool_failure: bool = True
     refused_by: Literal["plugin_hook", "approval", "turn_restrictions"] | None = None
     saved_output: dict[str, object] | None = None
     keep_output_inline: bool = False
+
+    def __post_init__(self) -> None:
+        """Require a disposition to end the run."""
+        if self.turn_disposition is not None and not self.stop_after_call:
+            msg = "A turn disposition requires stop_after_call=True"
+            raise ValueError(msg)
 
 
 def check_turn_restrictions(
@@ -441,6 +448,7 @@ def tool_outcome(
     value: ToolValue,
     *,
     stop_after_call: bool = False,
+    turn_disposition: TurnDisposition | None = None,
     is_error: bool,
     counts_as_tool_failure: bool = True,
     saved_output: dict[str, object] | None = None,
@@ -454,6 +462,7 @@ def tool_outcome(
         videos=value.videos,
         files=value.files,
         stop_after_call=stop_after_call,
+        turn_disposition=turn_disposition,
         is_error=is_error,
         counts_as_tool_failure=counts_as_tool_failure,
         saved_output=saved_output,

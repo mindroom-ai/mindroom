@@ -75,7 +75,14 @@ from mindroom.llm.events import RunFinished, ToolCompleted, ToolProgress, ToolSt
 from mindroom.llm.message_meta import MessageMeta, ModelProvenance
 from mindroom.llm.messages import Message, is_own_model_message
 from mindroom.llm.provider import TextDelta
-from mindroom.llm.runs import CHILD_BUDGET_STOP, CHILD_CONTEXT_PEAK, PROVIDER_CALLS_INCOMPLETE, RunRecord, RunStatus
+from mindroom.llm.runs import (
+    CHILD_BUDGET_STOP,
+    CHILD_CONTEXT_PEAK,
+    PROVIDER_CALLS_INCOMPLETE,
+    RunRecord,
+    RunStatus,
+    TurnDisposition,
+)
 from mindroom.llm.usage import Decoded
 from mindroom.logging_config import get_logger
 from mindroom.model_usage import message_context_tokens
@@ -492,15 +499,18 @@ async def settle_child_response(
     if stopped and response.status != RunStatus.cancelled:
         child.status, child.result = "failed", response.unfinished_handoff(stopped)
     elif response.status == RunStatus.completed:
-        child.status = "completed" if content is not None else "failed"
-        child.result = content if content is not None else response.unfinished_handoff()
+        parked = next((tool for tool in response.tools or () if tool.turn_disposition is TurnDisposition.PARKED), None)
+        if parked is not None:
+            child.status = "completed"
+            child.result = parked.result or "Turn parked awaiting coordination wake."
+            child.runtime_facts["turn_disposition"] = TurnDisposition.PARKED.value
+        else:
+            child.status = "completed" if content is not None else "failed"
+            child.result = content if content is not None else response.unfinished_handoff()
         if undelivered_steers:
             child.runtime_facts["undelivered_steers"] = undelivered_steers
-    elif response.status == RunStatus.cancelled:
-        child.status = "cancelled"
-        child.result = response.unfinished_handoff()
-    elif response.status == RunStatus.error:
-        child.status = "failed"
+    elif response.status in {RunStatus.cancelled, RunStatus.error}:
+        child.status = "cancelled" if response.status is RunStatus.cancelled else "failed"
         child.result = response.unfinished_handoff()
     else:
         child.status = "paused" if response.status == RunStatus.paused else "running"

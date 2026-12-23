@@ -56,7 +56,7 @@ from mindroom.background_tasks import wait_for_future_until_complete
 from mindroom.cancellation import current_task_is_process_shutdown, request_task_cancel, task_is_process_shutdown
 from mindroom.config.tool_aliases import canonical_tool_name
 from mindroom.llm.events import ReportedCall, ToolCallOrigin, ToolCompleted, ToolStarted
-from mindroom.llm.runs import ThreadWorkerPlacementChangedError
+from mindroom.llm.runs import ThreadWorkerPlacementChangedError, TurnDisposition
 from mindroom.response_turn import PausedAttempt
 from mindroom.tool_jobs.resources import defer_execution_cleanup
 from mindroom.tool_system.agent_tool_calls import (
@@ -285,6 +285,7 @@ class LiveTurnTools(TurnToolBridge):
         # Retired attempt catalogs that open shell windows still call through, closed with this owner.
         self._retired_catalogs: list[PreparedAgentToolCatalog] = []
         self.control_calls: list[ReportedCall] = []
+        self._turn_disposition: TurnDisposition | None = None
         self._close_task: asyncio.Task[None] | None = None
         self.close_for_shutdown = False
         self._shutting_down = False
@@ -431,7 +432,7 @@ class LiveTurnTools(TurnToolBridge):
                 "with its Bash command's MINDROOM_AGENT_CLI_WINDOW"
             )
             raise CliBashWindowRequiredError(msg)
-        if self.control_calls:
+        if self._stops_run:
             # The control fence rejects every window, including ones whose command still runs.
             msg = "Call cancelled before dispatch: continuation requires a rebuilt tool catalog"
             raise CliBashWindowRequiredError(msg)
@@ -743,12 +744,17 @@ class LiveTurnTools(TurnToolBridge):
             return _BASH_DISPATCH_CANCELLED
         except CliCatalogReloadedError as exc:
             # The refused call never ran; a minimal turn's run stops at this batch.
-            return ToolOutcome(content=str(exc), stop_after_call=bool(self.control_calls), is_error=True)
+            return ToolOutcome(
+                content=str(exc),
+                stop_after_call=self._stops_run,
+                turn_disposition=self._turn_disposition,
+                is_error=True,
+            )
 
     async def _execute_bash(self, key: ToolKey, arguments: dict[str, object], call_id: str) -> ToolOutcome:
         """Checkpoint exact provider history before any binding, hook or shell IO."""
         self._check_live()
-        if self.control_calls:
+        if self._stops_run:
             return _BASH_DISPATCH_CANCELLED
         if self._binding_retired or key.toolkit != "shell":
             msg = "Bash binding is unavailable"
@@ -784,11 +790,11 @@ class LiveTurnTools(TurnToolBridge):
                 msg = "Canonical shell returned no terminal execution"
                 raise RuntimeError(msg)
             result = terminal.call.result
-            # A control tool this command ran ends the run after its batch, so the next attempt runs with it, and a
-            # failed shell call answers as failed, so Claude and Gemini read it as one.
+            # A control call ends the run after its batch. The shell result still answers the provider's call.
             outcome = tool_outcome(
                 _with_media(ToolValue(content="" if result is None else result), media_results),
-                stop_after_call=bool(self.control_calls),
+                stop_after_call=self._stops_run,
+                turn_disposition=self._turn_disposition,
                 is_error=bool(terminal.call.is_error),
                 counts_as_tool_failure=terminal.counts_as_tool_failure,
                 saved_output=terminal.saved_output,
@@ -1106,21 +1112,27 @@ class LiveTurnTools(TurnToolBridge):
                 self.catalog.runtime_paths,
             )
 
+    @property
+    def _stops_run(self) -> bool:
+        return self._turn_disposition is not None or bool(self.control_calls)
+
     def _check_control(self, event: AgentToolCallEvent) -> None:
-        if isinstance(event, AgentToolCallStep) and event.kind == "continuation_required":
-            # Synchronous fencing happens while the executing call owns the catalog lock:
-            # new calls are rejected, executing lifetimes drain, waiting calls fail at dispatch.
-            self.control_calls.append(event.call)
+        if isinstance(event, AgentToolCallStep):
+            # Fence while the call still owns the catalog lock. Calls already running can drain.
+            if event.turn_disposition is not None:
+                self._turn_disposition = event.turn_disposition
+            elif event.kind == "continuation_required":
+                self.control_calls.append(event.call)
 
     def _check_dispatch(self) -> None:
         self._check_live()
-        if self.control_calls:
+        if self._stops_run:
             msg = "Call cancelled before dispatch: continuation requires a rebuilt tool catalog"
             raise _StaleAttemptError(msg)
 
     async def authorize_prepared_read(self, key: ToolKey) -> None:
         """Recheck an eager read outside Bash without opening a window or executing a tool."""
-        if self._revoked or self._binding_retired or self.control_calls or self.shell_env is None:
+        if self._revoked or self._binding_retired or self._stops_run or self.shell_env is None:
             msg = "The CLI turn no longer authorizes prepared reads"
             raise PermissionError(msg)
         if key not in self.catalog.prepared_keys(key.toolkit):
@@ -1463,6 +1475,7 @@ class LiveTurnTools(TurnToolBridge):
             self._context = dict(context)
         self.checkpoint = BatchCheckpoint(catalog)
         self.control_calls = []
+        self._turn_disposition = None
         self._binding_retired = False
 
     async def close(self) -> None:

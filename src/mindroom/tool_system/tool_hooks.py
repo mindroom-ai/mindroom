@@ -520,7 +520,12 @@ async def _transform_result_with_status(
     transformed, hooks_ran = await emit_tool_result_transform(resolved.hooks.registry, context, rewritable=not control)
     if transformed is None:
         withheld = _WITHHELD_RESULT_TEMPLATE.format(tool_name=tool_name)
-        return ToolOutcome(content=withheld, is_error=True, stop_after_call=stops), True
+        return ToolOutcome(
+            content=withheld,
+            is_error=True,
+            stop_after_call=stops,
+            turn_disposition=result.turn_disposition if isinstance(result, ToolOutcome) else None,
+        ), True
     if hooks_ran and isinstance(result, ToolValue) and result.structured_content is not None:
         result = replace(result, structured_content=None)
     if transformed == text:

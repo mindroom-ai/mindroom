@@ -94,6 +94,8 @@ class BatchCheckpoint:
             tool_args=deepcopy(call.execution.tool_args),
             is_error=outcome.is_error,
             result=outcome.content,
+            stop_after_call=outcome.stop_after_call,
+            turn_disposition=outcome.turn_disposition,
         )
         batch.executions[call_id] = execution
         batch.messages.append(tool_result_message(execution, media=outcome))
