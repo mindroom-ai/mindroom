@@ -421,12 +421,31 @@ async def test_a_command_without_a_timeout_runs_until_it_ends(
 async def test_a_command_and_the_children_it_starts_run_at_the_lowest_cpu_priority(
     registry: ProcessRegistry,
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A busy build an agent starts must not take the CPU from the process that runs MindRoom."""
+    ready = tmp_path / "ready"
+    original_spawn = ManagedProcess.spawn
+
+    async def spawn_then_signal(
+        _cls: type[ManagedProcess],
+        argv: list[str],
+        env: dict[str, str],
+        cwd: str | None,
+        *,
+        stdin: int | None,
+        stderr: int = asyncio.subprocess.PIPE,
+    ) -> ManagedProcess:
+        process = await original_spawn(argv, env, cwd, stdin=stdin, stderr=stderr)
+        ready.touch()
+        return process
+
+    monkeypatch.setattr(ManagedProcess, "spawn", classmethod(spawn_then_signal))
     report = "import os, sys; print(os.nice(0), sys.platform != 'linux' or os.sched_getscheduler(0) == os.SCHED_IDLE)"
     child = shlex.join([sys.executable, "-c", report])
 
-    message = await _run(registry, ["/bin/sh", "-c", f"sleep 0.2; {child}"], tmp_path)
+    script = f"until [ -e ready ]; do sleep 0.01; done; {child}; exit $?"
+    message = await _run(registry, ["/bin/sh", "-c", script], tmp_path)
 
     assert message == "19 True"
 
@@ -919,12 +938,17 @@ async def test_idle_fallback_runs_when_chrt_is_absent_even_if_other_wrappers_pre
     monkeypatch.delenv("MINDROOM_SHELL_SYSTEMD_SLICE", raising=False)
     fallback_pids: list[int] = []
     real_fallback = _schedule_process_tree_idle
+    ready = tmp_path / "ready"
     monkeypatch.setattr(
         "mindroom.shell.process._schedule_process_tree_idle",
-        lambda pid: (fallback_pids.append(pid), real_fallback(pid)),
+        lambda pid: (fallback_pids.append(pid), real_fallback(pid), ready.touch()),
     )
 
-    check = "import os, time; time.sleep(0.1); print(os.sched_getscheduler(0) == os.SCHED_IDLE)"
+    check = (
+        "import os, time\n"
+        "while not os.path.exists('ready'): time.sleep(0.01)\n"
+        "print(os.sched_getscheduler(0) == os.SCHED_IDLE)"
+    )
     assert await _run(registry, [sys.executable, "-c", check], tmp_path) == "True"
     assert len(fallback_pids) == 1
 
