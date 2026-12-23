@@ -116,7 +116,8 @@ def stored_turn_input(messages: Sequence[Message]) -> TurnInput:
     ]
     prompt = before_summary[-1] if before_summary else None
     summary = tuple(message for message in turn_input if is_compaction_summary(message))
-    standing_before_summary = tuple(m for m in turn_input if is_standing_turn_context(m) and summary_follows(m))
+    standing = tuple(m for m in turn_input if is_standing_turn_context(m))
+    standing_before_summary = tuple(m for m in standing if summary_follows(m))
     return TurnInput(
         context=tuple(before_summary[:-1]),
         standing_before_summary=standing_before_summary,
@@ -124,7 +125,7 @@ def stored_turn_input(messages: Sequence[Message]) -> TurnInput:
         scope_summary_follows=prompt is not None and summary_follows(prompt),
         prompt_folded=not before_summary and (bool(standing_before_summary) or bool(summary)),
         prompt=prompt,
-        standing=tuple(m for m in turn_input if is_standing_turn_context(m)),
+        standing=standing,
         prompt_runtime_event=wake_prompt_event(prompt.meta if prompt is not None else None),
         summary_before_prompt=(
             prompt is not None and bool(summary) and turn_input.index(summary[-1]) < turn_input.index(prompt)

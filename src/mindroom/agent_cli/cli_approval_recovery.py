@@ -334,11 +334,11 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
         if entry.tool_call_id not in known_ids:
             (completed_trace if entry.type == "tool_call_completed" else interrupted_trace).append(entry)
     turn_input = stored_turn_input(persisted.messages)
-    wake_folded = turn_input.prompt_folded or (
-        continuation.origin.intent is TurnIntent.JOB_FOLLOW_UP
-        and await wake_was_folded(store, session.session_id, owner_scope(session), continuation.source_event_ids)
+    wake_folded = continuation.origin.intent is TurnIntent.JOB_FOLLOW_UP and (
+        turn_input.prompt_folded
+        or await wake_was_folded(store, session.session_id, owner_scope(session), continuation.source_event_ids)
     )
-    turn = turn_with_stored_prompt(turn, turn_input, folded=wake_folded, fallback_prompt=continuation.request_body)
+    turn = turn_with_stored_prompt(turn, turn_input, folded=wake_folded)
     prompt = turn.prompt
     snapshot = build_interrupted_replay_snapshot(
         user_message=prompt,

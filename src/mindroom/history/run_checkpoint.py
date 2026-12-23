@@ -168,7 +168,6 @@ def _recover_run_tail(
     *,
     ending_note: str | None,
     keep_cut_off_only: bool = False,
-    repeated_prompt: bool = False,
 ) -> bool:
     """Keep the sent prefix, finish its last batch without dispatch, and optionally add an ending."""
     messages = list(run.messages)
@@ -218,17 +217,9 @@ def _recover_run_tail(
     if ending_note is not None:
         shown = "".join(message.meta.cut_off_text or "" for message in reversed(cut_off))
         ending = [Message(role="assistant", content=joined_texts((shown, ending_note)))]
-    replay = [*messages[:end], *results, *messages[end:], *ending]
-    # A spent approval attempt already kept this message. Keep a compaction's marked prefix intact.
-    if (
-        repeated_prompt
-        and (prompt := stored_turn_input(messages).prompt) is not None
-        and not prompt.meta.compaction_summary_follows
-    ):
-        replay = [message for message in replay if message is not prompt]
     recovered = replace(
         run,
-        messages=replay,
+        messages=[*messages[:end], *results, *messages[end:], *ending],
         tools=tools,
         status=RunStatus.completed,
         error=None,
@@ -243,8 +234,6 @@ def recover_stopped_run(
     session: ConversationSession,
     run_id: str,
     response_event_id: str | None,
-    *,
-    repeated_prompt: bool = False,
 ) -> bool:
     """Finish run ``run_id``, of a reply its user stopped, as a turn of its own messages; return whether it is one now.
 
@@ -260,14 +249,7 @@ def recover_stopped_run(
         return False
     if run.status is not RunStatus.completed and (
         run.status is not RunStatus.cancelled
-        or not _recover_run_tail(
-            store,
-            session,
-            run,
-            ending_note=STOPPED_BY_USER_NOTE,
-            keep_cut_off_only=True,
-            repeated_prompt=repeated_prompt,
-        )
+        or not _recover_run_tail(store, session, run, ending_note=STOPPED_BY_USER_NOTE, keep_cut_off_only=True)
     ):
         return False
     if response_event_id is not None:

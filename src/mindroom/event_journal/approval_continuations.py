@@ -301,6 +301,7 @@ class ApprovalContinuation:
     team_member_names: tuple[str, ...] = ()
     team_member_model_names: tuple[tuple[str, str], ...] = ()
     team_mode: str | None = None
+    # Raw envelope text for hooks and memory writes. The paused run owns the model-facing prompt.
     request_body: str = ""
     attachment_ids: tuple[str, ...] = ()
     # Files registered by tools this turn, not incoming attachments or Matrix reply metadata.
@@ -398,11 +399,7 @@ def _context_json(continuation: ApprovalContinuation) -> str:
 
 def _encode(value: object) -> dict[str, object]:
     """Encode the facts of a continuation that are records of their own."""
-    if isinstance(value, TurnOrigin):
-        return _origin_to_dict(value)
-    if isinstance(value, HistoryScope):
-        return dict(value.to_metadata())
-    return asdict(cast("Any", value))
+    return _origin_to_dict(value) if isinstance(value, TurnOrigin) else asdict(cast("Any", value))
 
 
 def _tuples(value: object) -> object:
@@ -504,7 +501,6 @@ def _from_rows(
         "memory_thread_history": tuple(
             ApprovalMemoryTurn(turn["sender"], turn["body"]) for turn in stored["memory_thread_history"]
         ),
-        "participation_turn": stored.get("participation_turn") is True,
         # LEGACY_COMPAT: Approval continuations stored without the event their reply answers.
         # Legacy format: the stored context of an approval continuation had no reply_to_event_id key.
         # Last legacy release: every release before the router-free change ships, v2026.11.459 the newest when written,

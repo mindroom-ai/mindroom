@@ -912,7 +912,7 @@ async def prepare_execution_context(
         active_context_window=runtime_model.context_window,
     )
     attachment_context = _ThreadAttachmentContext(storage_path=runtime_paths.storage_root, room_id=ctx.room_id)
-    # Outside Matrix no message has a sender to name.
+    # Outside Matrix no message has a sender to name; a restored prompt is already rendered.
     current_sender_id = (
         None if ctx.outside_matrix or ctx.stored_turn_context is not None else ctx.current_sender_id or ctx.requester_id
     )

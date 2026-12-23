@@ -654,7 +654,7 @@ class AgentApprovalExecution:
             )
         if folded and turn_recorder is not None:
             turn_recorder.prompt_folded = True
-        ctx = turn_with_stored_prompt(ctx, turn_input, folded=folded, fallback_prompt=continuation.request_body)
+        ctx = turn_with_stored_prompt(ctx, turn_input, folded=folded)
         presentation = CollectedStreamPresentation(
             show_tool_calls=ctx.show_tool_calls,
             response_text=paused_answer.text,

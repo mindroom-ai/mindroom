@@ -952,6 +952,7 @@ async def test_restart_resolves_hidden_call_and_never_replays_parent(
     has_folded_wake = Mock(return_value=True)
     monkeypatch.setattr("mindroom.history.run_checkpoint.has_folded_wake", has_folded_wake)
     store = create_agent_state_storage("helper", tmp_path)
+    prepared_prompt = "Current message:\nHello, with attachment notes."
     persisted, session = _saved(
         store,
         "session",
@@ -962,6 +963,7 @@ async def test_restart_resolves_hidden_call_and_never_replays_parent(
             status=RunStatus.cancelled,
             metadata={"source": "original"},
             messages=[
+                Message(role="user", content=prepared_prompt),
                 Message(
                     role="assistant",
                     tool_calls=[
@@ -1058,11 +1060,11 @@ async def test_restart_resolves_hidden_call_and_never_replays_parent(
         assert follow_up.ctx.reusable_build is None
         assert follow_up.ctx.active_model_name == "new-model"
         assert "SYSTEM NOTICE" in follow_up.ctx.prompt
-        assert continuation.request_body in follow_up.ctx.prompt
+        assert follow_up.ctx.prompt.startswith(f"{prepared_prompt}\n\n")
     else:
         # Any other call's result reaches the follow-up turn on its build through the recovery notice below.
         assert follow_up.ctx.reusable_build is build
-        assert follow_up.ctx.prompt == continuation.request_body
+        assert follow_up.ctx.prompt == prepared_prompt
     has_folded_wake.assert_not_called()
     trace = follow_up.presentation.tool_trace
     assert len(trace) == 1
@@ -1095,7 +1097,7 @@ async def test_restart_resolves_hidden_call_and_never_replays_parent(
     assert saved.metadata["mindroom_replay_state"] == "interrupted"
     assert all(not message.tool_calls for message in saved.messages)
     assert saved.messages[0].role == "user"
-    assert saved.messages[0].content == continuation.request_body
+    assert saved.messages[0].content == prepared_prompt
     replayed = saved.messages[-1].get_content_string()
     assert "turn stopped before completion" in replayed
     # Later turns see the recovered call whole, as the tool got and returned it.

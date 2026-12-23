@@ -480,16 +480,13 @@ def turn_with_stored_prompt(
     stored: TurnInput,
     *,
     folded: bool,
-    fallback_prompt: str,
 ) -> ResponseTurnContext:
     """Give a turn that continues a stored run the prompt, media, and standing context that run was sent.
 
-    A prompt a fold already summarized is not sent again.
+    A missing or folded prompt is not sent again.
     """
-    if folded:
+    if folded or (prompt := stored.prompt) is None:
         return replace(ctx, prompt="", stored_turn_context=())
-    if (prompt := stored.prompt) is None:
-        return replace(ctx, prompt=fallback_prompt)
     return replace(
         ctx,
         prompt=prompt.get_content_string(),
@@ -1040,21 +1037,13 @@ def _persist_interrupted(
             and (delegations := (stored.metadata or {}).get(DELEGATION_STATE_KEY)) is not None
         ):
             record.run_metadata = {**(record.run_metadata or {}), DELEGATION_STATE_KEY: delegations}
-        if record.run_id is not None:
-            if stopped_by_user:
-                repeated_prompt = (
-                    run.paused is None and ctx.stored_turn_context is not None and not record.prompt_folded
-                )
-                if recover_stopped_run(
-                    storage,
-                    session,
-                    record.run_id,
-                    response_event_id,
-                    repeated_prompt=repeated_prompt,
-                ):
-                    return
-            elif recover_failure and recover_failed_run(storage, session, record.run_id, response_event_id):
-                return
+        recover = recover_stopped_run if stopped_by_user else recover_failed_run if recover_failure else None
+        if (
+            recover is not None
+            and record.run_id is not None
+            and recover(storage, session, record.run_id, response_event_id)
+        ):
+            return
         persist_interrupted_replay_snapshot(
             storage=storage,
             session=session,
