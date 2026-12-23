@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, LiteralString
+from uuid import uuid4
 
 from mindroom.coordination.models import (
     OWNER,
@@ -14,20 +15,15 @@ from mindroom.coordination.models import (
     CoordinationError,
     CoordMember,
     CoordScope,
-    Effects,
     MemberNotFoundError,
-    MemberRole,
     MemberStatus,
     ScopeClosedError,
     ScopeStatus,
     StaleActivationError,
     StateEntry,
-    StateWriteResult,
-    WakeClaim,
     WakeCondition,
     WakeDenied,
     addressed_to,
-    calls_owner,
     clean_text,
     wakes,
 )
@@ -47,7 +43,6 @@ def member_from_row(row: dict[str, Any]) -> CoordMember:
     """Read the member record with typed status and role."""
     row.update(
         status=MemberStatus(row["status"]),
-        role=MemberRole(row["role"]),
         request=json.loads(row.pop("request_json")),
     )
     return CoordMember(**row)
@@ -70,10 +65,7 @@ class Transaction:
     execute: Execute
     scope_id: str
     now: str
-    new_id: Callable[[], str]
-    claims: list[WakeClaim] = field(default_factory=list, init=False)
     denials: list[WakeDenied] = field(default_factory=list, init=False)
-    owner_called: bool = field(default=False, init=False)
 
     def sql(self, statement: str, *params: object) -> Rows:
         """Bind the scope as the first parameter."""
@@ -143,23 +135,20 @@ class Transaction:
         self,
         name: str,
         agent: str,
-        role: MemberRole,
         max_cost: float | None,
         request_json: str,
     ) -> CoordMember:
         """Insert an idle member and its cursor together."""
         self.sql(
-            """INSERT INTO coord_members (scope_id, member_name, agent_name, role, max_cost_usd,
-               request_json, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 'idle', ?, ?)""",
+            """INSERT INTO coord_members (scope_id, member_name, agent_name, max_cost_usd,
+               request_json, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'idle', ?, ?)""",
             name,
             agent,
-            role,
             max_cost,
             request_json,
             self.now,
             self.now,
         )
-        self.sql("INSERT INTO coord_cursors (scope_id, member_name, updated_at) VALUES (?, ?, ?)", name, self.now)
         return self.member(name)
 
     def update_member(self, name: str, assignments: LiteralString, *values: object) -> None:
@@ -176,16 +165,20 @@ class Transaction:
             (*values, self.now, self.scope_id),
         )
 
-    def claim(self, member: CoordMember, sender: str) -> None:
+    def claim(self, member: CoordMember, sender: str) -> bool:
         """Enforce ceilings and queue one activation."""
         name = member.member_name
-        assert member.role == MemberRole.WORKER
+        assert name != OWNER
         streak = 0
         if sender not in (SYSTEM, OWNER):
             source = self.member(sender)
             streak = (source.ping_pong_streak if source.last_wake_sender == name else 0) + 1
         scope = self.scope()
-        reason = _denial(scope, member, streak)
+        totals = self.sql(
+            "SELECT COALESCE(SUM(wake_count), 0) AS wakes, COALESCE(SUM(spent_cost_usd), 0) AS cost FROM coord_members WHERE scope_id = ?",
+        ).fetchone()
+        assert totals is not None
+        reason = _denial(scope, member, streak, totals["wakes"], totals["cost"])
         if reason is not None:
             denial = WakeDenied(name, reason)
             if denial not in self.denials:
@@ -193,22 +186,18 @@ class Transaction:
             payload: dict[str, JsonValue] = {"member": name, "reason": reason, "wake_count": member.wake_count}
             if not any(event.payload == payload for event in self.events(kind=CoordEventKind.BUDGET_EXHAUSTED)):
                 self.emit(CoordEventKind.BUDGET_EXHAUSTED, SYSTEM, (OWNER,), body=reason, payload=payload)
-            return
-        activation = self.new_id()
+            return False
+        activation = uuid4().hex
         self.update_member(
             name,
-            "status = 'queued', active_activation_id = ?, wake_count = wake_count + 1, last_wake_sender = ?, ping_pong_streak = ?",
+            "status = 'queued', active_activation_id = ?, wake_count = wake_count + 1, staged_seq = last_read_seq, last_wake_sender = ?, ping_pong_streak = ?",
             activation,
             sender,
             streak,
         )
-        self.update_scope("total_wakes = total_wakes + 1, quiescence_notified_seq = 0")
-        self.execute(
-            "UPDATE coord_cursors SET staged_seq = last_read_seq, updated_at = ? WHERE scope_id = ? AND member_name = ?",
-            (self.now, self.scope_id, name),
-        )
+        self.update_scope("quiescence_notified_seq = 0")
         self.unsubscribe(name)
-        self.claims.append(WakeClaim(self.scope_id, name, activation))
+        return True
 
     def unsubscribe(self, name: str) -> None:
         """Remove the member's wait, if any."""
@@ -263,11 +252,8 @@ class Transaction:
             self.now,
         )
         self.update_scope("quiescence_notified_seq = 0")
-        self.owner_called |= calls_owner(event)
         if kind not in (CoordEventKind.SCOPE_CLOSED, CoordEventKind.BUDGET_EXHAUSTED, CoordEventKind.SCOPE_QUIESCENT):
             for member in self.members():
-                if member.role != MemberRole.WORKER:
-                    continue
                 if (member.status == MemberStatus.PARKED and self._matches(event, member.member_name)) or (
                     member.status in (MemberStatus.COMPLETED, MemberStatus.FAILED)
                     and addressed_to(event, member.member_name)
@@ -283,9 +269,8 @@ class Transaction:
 
     def _matches(self, event: CoordEvent, name: str) -> bool:
         row = self.sql(
-            "SELECT conditions_json FROM coord_subscriptions WHERE scope_id = ? AND member_name = ? AND after_seq < ?",
+            "SELECT conditions_json FROM coord_subscriptions WHERE scope_id = ? AND member_name = ?",
             name,
-            event.seq,
         ).fetchone()
         return row is not None and wakes(
             tuple(map(WakeCondition.parse, json.loads(row["conditions_json"]))),
@@ -297,7 +282,7 @@ class Transaction:
         """Tell the owner once when there is no turn or timer that can make progress."""
         if self.scope().quiescence_notified_seq:
             return
-        workers = tuple(member for member in self.members() if member.role == MemberRole.WORKER)
+        workers = tuple(member for member in self.members() if member.member_name != OWNER)
         if not workers or any(member.status in ACTIVE for member in workers):
             return
         if self.sql(
@@ -307,34 +292,10 @@ class Transaction:
         event = self.emit(CoordEventKind.SCOPE_QUIESCENT, SYSTEM, (OWNER,))
         self.update_scope("quiescence_notified_seq = ?", event.seq)
 
-    def cursor(self, member: str) -> tuple[int, int]:
-        """Read the committed and staged positions."""
-        row = self.sql(
-            "SELECT last_read_seq, staged_seq FROM coord_cursors WHERE scope_id = ? AND member_name = ?",
-            member,
-        ).fetchone()
-        if row is None:
-            msg = f"Unknown coordination member: {member}"
-            raise MemberNotFoundError(msg)
-        return row["last_read_seq"], row["staged_seq"]
-
-    def stage(self, member: str, events: tuple[CoordEvent, ...]) -> None:
-        """Remember the newest item actually shown to the member."""
-        if events:
-            seq = events[-1].seq
-            self.execute(
-                "UPDATE coord_cursors SET staged_seq = CASE WHEN staged_seq < ? THEN ? ELSE staged_seq END, updated_at = ? WHERE scope_id = ? AND member_name = ?",
-                (seq, seq, self.now, self.scope_id, member),
-            )
-
-    def result[T: Effects](self, result: T) -> T:
-        """Attach the work from this transaction to its result."""
-        return replace(
-            result,
-            wakes=tuple(self.claims),
-            denied_wakes=tuple(self.denials),
-            calls_owner=self.owner_called,
-        )
+    def stage(self, member: CoordMember, events: tuple[CoordEvent, ...]) -> None:
+        """Remember the newest item shown to the member."""
+        if events and events[-1].seq > member.staged_seq:
+            self.update_member(member.member_name, "staged_seq = ?", events[-1].seq)
 
     def state(self, key: str) -> StateEntry | None:
         """Read the current version of one value."""
@@ -347,40 +308,7 @@ class Transaction:
             map(_state_entry, self.sql("SELECT * FROM coord_state WHERE scope_id = ? ORDER BY state_key").fetchall()),
         )
 
-    def set_state(
-        self,
-        member: str,
-        key: str,
-        value_json: str,
-        expected: int | None,
-        activation_id: str | None,
-    ) -> StateWriteResult:
-        """Write a matching version and notify interested members."""
-        self.member(member)
-        entry = self.state(key)
-        version = entry.version if entry else 0
-        if expected is not None and expected != version:
-            return StateWriteResult(False, True, version)
-        version += 1
-        self.sql(
-            """INSERT INTO coord_state (scope_id, state_key, value_json, version, updated_by, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (scope_id, state_key) DO UPDATE SET value_json = excluded.value_json,
-               version = excluded.version, updated_by = excluded.updated_by, updated_at = excluded.updated_at""",
-            key,
-            value_json,
-            version,
-            member,
-            self.now,
-        )
-        self.emit(
-            CoordEventKind.STATE_CHANGED,
-            member,
-            payload={"key": key, "version": version},
-            activation_id=activation_id,
-        )
-        return StateWriteResult(True, False, version)
-
-    def close_scope(self, status: ScopeStatus) -> Effects:
+    def close_scope(self, status: ScopeStatus) -> None:
         """Close the scope and fence all its turns."""
         self.require_open()
         self.update_scope("status = ?, closed_at = ?", status, self.now)
@@ -392,12 +320,11 @@ class Transaction:
         )
         self.sql("DELETE FROM coord_subscriptions WHERE scope_id = ?")
         self.emit(CoordEventKind.SCOPE_CLOSED, SYSTEM, ("*",))
-        return self.result(Effects())
 
-    def fire_timers(self, now_ms: int) -> Effects:
+    def fire_timers(self, now_ms: int) -> None:
         """Fire deadlines still due under the scope lock."""
         if self.scope().status != ScopeStatus.OPEN:
-            return Effects()
+            return
         while row := self.sql(
             "SELECT member_name FROM coord_subscriptions WHERE scope_id = ? AND deadline_ms <= ? ORDER BY member_name LIMIT 1",
             now_ms,
@@ -407,9 +334,8 @@ class Transaction:
             self.emit(CoordEventKind.TIMER_FIRED, SYSTEM, (name,))
         if self.denials:
             self.check_quiescence()
-        return self.result(Effects())
 
-    def operation[T: Effects](
+    def operation[T](
         self,
         member: str,
         activation_id: str | None,
@@ -428,7 +354,7 @@ class Transaction:
                     raise CoordinationError(msg)
                 return adapter.validate_json(row["result_json"])
         self.require_writer(member, activation_id)
-        result = self.result(action(self))
+        result = action(self)
         if op_id is not None:
             self.sql(
                 "INSERT INTO coord_ops (scope_id, op_id, member_name, op_kind, activation_id, result_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -447,11 +373,11 @@ def _state_entry(row: dict[str, Any]) -> StateEntry:
     return StateEntry(**row)
 
 
-def _denial(scope: CoordScope, member: CoordMember, streak: int) -> str | None:
+def _denial(scope: CoordScope, member: CoordMember, streak: int, wakes_used: int, cost: float) -> str | None:
     for hit, reason in (
-        (scope.max_cost_usd is not None and scope.spent_cost_usd >= scope.max_cost_usd, "scope_cost_exhausted"),
+        (scope.max_cost_usd is not None and cost >= scope.max_cost_usd, "scope_cost_exhausted"),
         (member.max_cost_usd is not None and member.spent_cost_usd >= member.max_cost_usd, "member_cost_exhausted"),
-        (scope.total_wakes >= scope.max_total_wakes, "scope_wake_limit"),
+        (wakes_used >= scope.max_total_wakes, "scope_wake_limit"),
         (member.wake_count >= scope.max_wakes_per_member, "member_wake_limit"),
         (streak > scope.max_ping_pong_turns, "ping_pong_limit"),
     ):

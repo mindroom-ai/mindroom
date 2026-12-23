@@ -23,13 +23,6 @@ class ScopeStatus(StrEnum):
     CANCELLED = "cancelled"
 
 
-class MemberRole(StrEnum):
-    """The owner or a worker in a scope."""
-
-    OWNER = "owner"
-    WORKER = "worker"
-
-
 class MemberStatus(StrEnum):
     """The state of a member between and during turns."""
 
@@ -107,7 +100,6 @@ class CoordScope:
     """A scope and its turn ceilings."""
 
     scope_id: str
-    owner_agent: str
     recipient: str
     authority: dict[str, JsonValue]
     room_id: str
@@ -117,9 +109,7 @@ class CoordScope:
     title: str
     status: ScopeStatus
     max_cost_usd: float | None
-    spent_cost_usd: float
     max_total_wakes: int
-    total_wakes: int
     max_wakes_per_member: int
     max_ping_pong_turns: int
     quiescence_notified_seq: int
@@ -138,11 +128,12 @@ class CoordMember:
     subagent_id: str | None
     agent_name: str
     request: dict[str, JsonValue]
-    role: MemberRole
     status: MemberStatus
     active_activation_id: str | None
     settling_activation_id: str | None
     wake_count: int
+    last_read_seq: int
+    staged_seq: int
     spent_cost_usd: float
     max_cost_usd: float | None
     last_wake_sender: str | None
@@ -186,27 +177,12 @@ class WakeDenied:
     reason: str
 
 
-@dataclass(frozen=True, kw_only=True)
-class Effects:
-    """Work for the caller to handle after the transaction commits."""
-
-    wakes: tuple[WakeClaim, ...] = ()
-    denied_wakes: tuple[WakeDenied, ...] = ()
-    calls_owner: bool = False
-
-
 @dataclass(frozen=True)
-class SendResult(Effects):
+class SendResult:
     """The event committed by a send."""
 
     event: CoordEvent
-
-
-@dataclass(frozen=True)
-class ParkResult(Effects):
-    """Whether the member parked or has mail to read."""
-
-    parked: bool
+    denied_wakes: tuple[WakeDenied, ...]
 
 
 @dataclass(frozen=True)
@@ -222,7 +198,7 @@ class StateEntry:
 
 
 @dataclass(frozen=True)
-class StateWriteResult(Effects):
+class StateWriteResult:
     """Whether the expected version matched and the value was saved."""
 
     saved: bool
@@ -277,7 +253,7 @@ def wakes(conditions: tuple[WakeCondition, ...], event: CoordEvent, member: str)
     return any(
         {
             ConditionKind.ANY: True,
-            ConditionKind.DIRECT: kind == CoordEventKind.MESSAGE and member in event.recipients,
+            ConditionKind.DIRECT: addressed_to(event, member),
             ConditionKind.MESSAGE: kind == CoordEventKind.MESSAGE,
             ConditionKind.TOPIC: event.topic == condition.value,
             ConditionKind.FINISHED: kind in _LIFECYCLE and condition.value in ("*", event.sender),

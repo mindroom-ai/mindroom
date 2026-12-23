@@ -9,7 +9,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, LiteralString, cast
 
-from mindroom.coordination.models import CoordinationError, clean_text
+from mindroom.coordination.models import CoordinationError
 from mindroom.postgres_utils import (
     acquire_postgres_pool,
     ensure_postgres_schema,
@@ -26,24 +26,23 @@ if TYPE_CHECKING:
     from psycopg_pool import ConnectionPool
 
     from mindroom.config.database import ResolvedStoreDatabase
-    from mindroom.tool_jobs.conversation_key import ConversationKey
 
 _SCHEMA = """
 CREATE TABLE coord_scopes (
-    scope_id TEXT COLLATE "C" PRIMARY KEY, owner_agent TEXT COLLATE "C" NOT NULL,
+    scope_id TEXT COLLATE "C" PRIMARY KEY,
     recipient TEXT COLLATE "C" NOT NULL, authority_json TEXT NOT NULL, source_event_id TEXT,
     room_id TEXT COLLATE "C" NOT NULL, thread_id TEXT COLLATE "C", requester_user_id TEXT COLLATE "C" NOT NULL,
-    silent INTEGER NOT NULL DEFAULT 0, title TEXT NOT NULL DEFAULT '', status TEXT COLLATE "C" NOT NULL,
-    max_cost_usd DOUBLE PRECISION, spent_cost_usd DOUBLE PRECISION NOT NULL DEFAULT 0,
-    max_total_wakes BIGINT NOT NULL DEFAULT 40, total_wakes BIGINT NOT NULL DEFAULT 0,
-    max_wakes_per_member BIGINT NOT NULL DEFAULT 12, max_ping_pong_turns BIGINT NOT NULL DEFAULT 6,
+    silent INTEGER NOT NULL, title TEXT NOT NULL, status TEXT COLLATE "C" NOT NULL,
+    max_cost_usd DOUBLE PRECISION,
+    max_total_wakes BIGINT NOT NULL,
+    max_wakes_per_member BIGINT NOT NULL, max_ping_pong_turns BIGINT NOT NULL,
     quiescence_notified_seq BIGINT NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, closed_at TEXT
 );
 CREATE INDEX coord_conversation ON coord_scopes (room_id, thread_id, recipient, requester_user_id, silent, status);
 CREATE TABLE coord_members (
     scope_id TEXT COLLATE "C" NOT NULL REFERENCES coord_scopes ON DELETE CASCADE,
     member_name TEXT COLLATE "C" NOT NULL, subagent_id TEXT, agent_name TEXT NOT NULL, request_json TEXT NOT NULL,
-    role TEXT COLLATE "C" NOT NULL DEFAULT 'worker', status TEXT COLLATE "C" NOT NULL,
+    last_read_seq BIGINT NOT NULL DEFAULT 0, staged_seq BIGINT NOT NULL DEFAULT 0, status TEXT COLLATE "C" NOT NULL,
     active_activation_id TEXT COLLATE "C", settling_activation_id TEXT COLLATE "C",
     wake_count BIGINT NOT NULL DEFAULT 0, spent_cost_usd DOUBLE PRECISION NOT NULL DEFAULT 0, max_cost_usd DOUBLE PRECISION,
     last_wake_sender TEXT COLLATE "C", ping_pong_streak BIGINT NOT NULL DEFAULT 0,
@@ -53,22 +52,17 @@ CREATE INDEX coord_queue ON coord_members (scope_id, member_name) WHERE status =
 CREATE TABLE coord_events (
     scope_id TEXT COLLATE "C" NOT NULL REFERENCES coord_scopes ON DELETE CASCADE,
     seq BIGINT NOT NULL, event_kind TEXT COLLATE "C" NOT NULL, sender TEXT COLLATE "C" NOT NULL,
-    recipients_json TEXT NOT NULL, topic TEXT COLLATE "C", body TEXT NOT NULL, payload_json TEXT NOT NULL DEFAULT '{}',
+    recipients_json TEXT NOT NULL, topic TEXT COLLATE "C", body TEXT NOT NULL, payload_json TEXT NOT NULL,
     activation_id TEXT, created_at TEXT NOT NULL, PRIMARY KEY (scope_id, seq)
-);
-CREATE TABLE coord_cursors (
-    scope_id TEXT COLLATE "C" NOT NULL, member_name TEXT COLLATE "C" NOT NULL,
-    last_read_seq BIGINT NOT NULL DEFAULT 0, staged_seq BIGINT NOT NULL DEFAULT 0, updated_at TEXT NOT NULL,
-    PRIMARY KEY (scope_id, member_name), FOREIGN KEY (scope_id, member_name) REFERENCES coord_members ON DELETE CASCADE
 );
 CREATE TABLE coord_state (
     scope_id TEXT COLLATE "C" NOT NULL REFERENCES coord_scopes ON DELETE CASCADE,
-    state_key TEXT COLLATE "C" NOT NULL, value_json TEXT NOT NULL, version BIGINT NOT NULL DEFAULT 1,
+    state_key TEXT COLLATE "C" NOT NULL, value_json TEXT NOT NULL, version BIGINT NOT NULL,
     updated_by TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY (scope_id, state_key)
 );
 CREATE TABLE coord_subscriptions (
     scope_id TEXT COLLATE "C" NOT NULL, member_name TEXT COLLATE "C" NOT NULL,
-    conditions_json TEXT NOT NULL, after_seq BIGINT NOT NULL, deadline_ms BIGINT, created_at TEXT NOT NULL,
+    conditions_json TEXT NOT NULL, deadline_ms BIGINT, created_at TEXT NOT NULL,
     PRIMARY KEY (scope_id, member_name), FOREIGN KEY (scope_id, member_name) REFERENCES coord_members ON DELETE CASCADE
 );
 CREATE INDEX coord_deadline ON coord_subscriptions (deadline_ms) WHERE deadline_ms IS NOT NULL;
@@ -78,7 +72,7 @@ CREATE TABLE coord_ops (
     activation_id TEXT COLLATE "C", result_json TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY (scope_id, op_id)
 )
 """.strip().split(";")
-_TABLE = re.compile(r"\b(?:coord_(?:scopes|members|events|cursors|state|subscriptions|ops|schema)|workflow_schema)\b")
+_TABLE = re.compile(r"\b(?:coord_(?:scopes|members|events|state|subscriptions|ops|schema)|workflow_schema)\b")
 
 
 @lru_cache(maxsize=256)
@@ -170,7 +164,7 @@ class Database:
         return db
 
     @contextmanager
-    def read(self, *, write: bool = False) -> Iterator[Execute]:
+    def connection(self, *, write: bool = False) -> Iterator[Execute]:
         """Borrow a connection only while executing synchronous SQL."""
         if self.pool is None:
             with closing(self._sqlite()) as raw, begun(raw, write=write):
@@ -187,7 +181,7 @@ class Database:
         """Lock the scope before any reads and retry the whole write on PostgreSQL."""
 
         def run() -> T:
-            with self.read(write=True) as execute:
+            with self.connection(write=True) as execute:
                 if self.pool is not None:
                     execute("SELECT scope_id FROM coord_scopes WHERE scope_id = ? FOR UPDATE", (scope_id,))
                 return action(execute)
@@ -196,25 +190,8 @@ class Database:
 
     def rows(self, statement: str, *params: object) -> list[dict[str, Any]]:
         """Read a projection that does not need a scope lock."""
-        with self.read() as execute:
+        with self.connection() as execute:
             return execute(statement, params).fetchall()
-
-    def has_waiting_scope(self, key: ConversationKey) -> bool:
-        """Look up a parked member in the given conversation."""
-        thread = "s.thread_id IS NULL" if key.thread_id is None else "s.thread_id = ?"
-        params = () if key.thread_id is None else (clean_text(key.thread_id),)
-        return bool(
-            self.rows(
-                f"""SELECT 1 FROM coord_scopes s JOIN coord_members m ON s.scope_id = m.scope_id
-                WHERE s.recipient = ? AND s.room_id = ? AND s.requester_user_id = ? AND s.silent = ?
-                AND s.status = 'open' AND m.status = 'parked' AND {thread} LIMIT 1""",  # noqa: S608
-                clean_text(key.recipient),
-                clean_text(key.room_id),
-                clean_text(key.requester_id),
-                int(key.silent),
-                *params,
-            ),
-        )
 
     def close(self) -> None:
         """Release the pool reference."""

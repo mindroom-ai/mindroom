@@ -18,8 +18,8 @@ from mindroom.coordination.models import (
 )
 from mindroom.coordination.store import CoordinationStore
 from mindroom.coordination.wake import WakeEngine
+from tests.test_coordination_kernel import activation_of, new_scope, worker
 from tests.test_coordination_kernel import database as database  # noqa: PLC0414 - Register the shared fixture.
-from tests.test_coordination_kernel import new_scope, worker
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -38,24 +38,27 @@ def test_recover_continuing(database: Path | ResolvedStoreDatabase, *, continue_
         store.mark_awaiting_approval(scope, "approval", approval)
         settling = worker(store, scope, "settling")
         store.check_and_park(scope, "settling", ("direct",), activation_id=settling)
-        (behind,) = store.send(scope, "owner", ("settling",), "wake").wakes
-        (queued,) = store.add_member(scope, "queued", "helper", request={}).wakes
+        store.send(scope, "owner", ("settling",), "wake")
+        behind = activation_of(store, scope, "settling")
+        store.add_member(scope, "queued", "helper", request={})
+        queued = activation_of(store, scope, "queued")
         prior = store.list_members(scope)
     with closing(CoordinationStore(database)) as reopened:
         continuing = {live, approval, queued.activation_id, settling} if continue_work else set()
-        (result,) = reopened.recover(continuing)
-        assert not result.calls_owner
+        reopened.recover(continuing)
+        assert not reopened.owner_calls()
         if continue_work:
-            assert result.wakes == ()
+            assert reopened.queued_claims() == (queued,)
             assert reopened.list_members(scope) == prior
             reopened.send(scope, "live", ("*",), "still active", activation_id=live)
-            assert reopened.check_and_park(scope, "live", ("direct",), activation_id=live).parked
+            assert reopened.check_and_park(scope, "live", ("direct",), activation_id=live)
             reopened.settle_activation(scope, "live", live, outcome="completed")
             with pytest.raises(StaleActivationError):
                 reopened.mark_running(scope, "settling", behind.activation_id, subagent_id="id")
-            assert reopened.settle_activation(scope, "settling", settling, outcome="completed").wakes == (behind,)
+            reopened.settle_activation(scope, "settling", settling, outcome="completed")
+            assert behind in reopened.queued_claims()
         else:
-            assert result.wakes == (queued, behind)
+            assert reopened.queued_claims() == (queued, behind)
             assert reopened.get_member(scope, "settling").settling_activation_id is None
             assert reopened.get_member(scope, "live").last_error == "interrupted by a restart"
             assert reopened.get_member(scope, "approval").status == MemberStatus.FAILED
@@ -69,8 +72,10 @@ async def test_start_recovers_queue_and_deadline(database: Path | ResolvedStoreD
         scope = new_scope(store)
         old = worker(store, scope, "timer")
         store.check_and_park(scope, "timer", ("direct",), activation_id=old, deadline_ms=1_001)
-        (queued,) = store.add_member(scope, "queued", "helper", request={}).wakes
-        (retained,) = store.add_member(scope, "continuing", "helper", request={}).wakes
+        store.add_member(scope, "queued", "helper", request={})
+        queued = activation_of(store, scope, "queued")
+        store.add_member(scope, "continuing", "helper", request={})
+        retained = activation_of(store, scope, "continuing")
     now += 1
     dispatched: asyncio.Queue[WakeClaim] = asyncio.Queue()
     with closing(CoordinationStore(database, clock_ms=lambda: now)) as reopened:
@@ -98,7 +103,8 @@ async def test_worker_retries_and_not_ready_does_not_count(tmp_path: Path) -> No
 
     with closing(CoordinationStore(tmp_path / "coord.sqlite3")) as store:
         scope = new_scope(store)
-        (claim,) = store.add_member(scope, "worker", "helper", request={}).wakes
+        store.add_member(scope, "worker", "helper", request={})
+        claim = activation_of(store, scope, "worker")
 
         async def dispatch(wake: WakeClaim) -> None:
             nonlocal attempts
@@ -221,7 +227,8 @@ async def test_claim_survives_one_database_error(
         engine = WakeEngine(store, dispatch, owner_called, sleep=delay, wait=_retry_poll)
         await engine.start(set())
         try:
-            effects = store.add_member(scope, "w", "helper", request={})
+            store.add_member(scope, "w", "helper", request={})
+            claim = activation_of(store, scope, "w")
             if fail_settlement:
                 monkeypatch.setattr(store, "settle_activation", _fail_once(store.settle_activation))
             else:
@@ -233,7 +240,7 @@ async def test_claim_survives_one_database_error(
                 assert delays[:5] == [1, 2, 4, 8, 16]
                 assert store.get_member(scope, "w").status == MemberStatus.FAILED
             else:
-                assert (await asyncio.wait_for(queue.get(), 5),) == effects.wakes
+                assert await asyncio.wait_for(queue.get(), 5) == claim
                 assert attempts == 1
                 assert not delays
         finally:
@@ -253,7 +260,8 @@ async def test_nothing_is_dispatched_after_stop(database: Path | ResolvedStoreDa
         scope = new_scope(store)
         engine = WakeEngine(store, queue.put, owner_called)
         await engine.start(set())
-        effects = store.add_member(scope, "w", "helper", request={})
+        store.add_member(scope, "w", "helper", request={})
+        claim = activation_of(store, scope, "w")
         engine.notify()
         await engine.stop()
         try:
@@ -264,7 +272,7 @@ async def test_nothing_is_dispatched_after_stop(database: Path | ResolvedStoreDa
             assert asyncio.all_tasks() == before
             assert store.get_member(scope, "w").status == MemberStatus.QUEUED
             await engine.start(set())
-            assert (await asyncio.wait_for(queue.get(), 5),) == effects.wakes
+            assert await asyncio.wait_for(queue.get(), 5) == claim
             await asyncio.wait_for(called.get(), 5)
         finally:
             await engine.stop()
@@ -316,7 +324,9 @@ async def test_start_failure_allows_retry(
     """A startup read failure leaves notifications disabled until recovery succeeds."""
     queue: asyncio.Queue[WakeClaim] = asyncio.Queue()
     with closing(CoordinationStore(database)) as store:
-        effects = store.add_member(new_scope(store), "w", "helper", request={})
+        scope = new_scope(store)
+        store.add_member(scope, "w", "helper", request={})
+        claim = activation_of(store, scope, "w")
         monkeypatch.setattr(store, "recover", _fail_once(store.recover))
         engine = WakeEngine(store, queue.put, _ignore_owner)
         try:
@@ -326,6 +336,6 @@ async def test_start_failure_allows_retry(
             engine.notify()
             assert asyncio.all_tasks() == before
             await engine.start(set())
-            assert (await asyncio.wait_for(queue.get(), 5),) == effects.wakes
+            assert await asyncio.wait_for(queue.get(), 5) == claim
         finally:
             await engine.stop()

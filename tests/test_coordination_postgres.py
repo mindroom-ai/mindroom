@@ -57,13 +57,13 @@ def test_scope_lock_refreshes_repeatable_read_default(postgres_journal_url: str)
                 assert time.monotonic() < until, "park did not reach the locked scope row"
             blocker.execute(
                 sql.SQL(
-                    """INSERT INTO {} (scope_id, seq, event_kind, sender, recipients_json, body, created_at)
-                   VALUES (%s, 1, 'message', 'owner', '["w"]', 'mail', '1970-01-01T00:00:00Z')""",
+                    """INSERT INTO {} (scope_id, seq, event_kind, sender, recipients_json, body, payload_json, created_at)
+                   VALUES (%s, 1, 'message', 'owner', '["w"]', 'mail', '{{}}', '1970-01-01T00:00:00Z')""",
                 ).format(sql.Identifier(target.schema, "coord_events")),
                 (scope,),
             )
         park = pending.result(timeout=10)
-        assert not park.parked
+        assert not park
         assert [event.body for event in store.read_inbox(scope, "w")] == ["mail"]
 
 

@@ -10,12 +10,12 @@ from typing import TYPE_CHECKING, Literal
 import pytest
 
 from mindroom.coordination.models import (
+    OWNER,
     BudgetExhaustedError,
     CoordEventKind,
-    Effects,
-    MemberRole,
     MemberStatus,
     StaleActivationError,
+    WakeClaim,
     WakeCondition,
     addressed_to,
     calls_owner,
@@ -37,13 +37,6 @@ _ENDED = {MemberStatus.COMPLETED, MemberStatus.FAILED, MemberStatus.CANCELLED}
 _CONDITIONS = ("any", "direct", "message", "topic:t", "finished:*", "finished:a", "finished:b", "state:k", "state:*")
 
 
-@dataclass(frozen=True)
-class _Step:
-    effects: tuple[Effects, ...] = ()
-    cancelled: bool = False
-    continuing: set[str] | None = None
-
-
 @dataclass
 class _Walk:
     store: CoordinationStore
@@ -51,7 +44,6 @@ class _Walk:
     rng: random.Random
     conditions: dict[str, tuple[WakeCondition, ...]] = field(default_factory=dict)
     committed: dict[str, int] = field(default_factory=dict)
-    offered_claims: set[str] = field(default_factory=set)
     member_costs: dict[str, float] = field(default_factory=dict)
     scope_cost: float = 0.0
     last_seq: int = 0
@@ -63,19 +55,18 @@ class _Walk:
     def unread(self, name: str, history: tuple[CoordEvent, ...]) -> tuple[CoordEvent, ...]:
         return tuple(event for event in history if event.seq > self.committed.get(name, 0) and visible(event, name))
 
-    def acknowledge(self, name: str, page: tuple[CoordEvent, ...], activation: str | None = None) -> Effects:
+    def acknowledge(self, name: str, page: tuple[CoordEvent, ...], activation: str | None = None) -> None:
         if not page:
-            return Effects()
-        effect = self.store.commit_cursor(self.scope, name, page[-1].seq, activation_id=activation)
+            return
+        self.store.commit_cursor(self.scope, name, page[-1].seq, activation_id=activation)
         self.committed[name] = page[-1].seq
-        return effect
 
-    def read_mail(self, name: str, activation: str, limit: int) -> Effects:
+    def read_mail(self, name: str, activation: str, limit: int) -> None:
         page = self.store.read_inbox(self.scope, name, limit=limit)
         assert page == self.unread(name, self.history())[:limit]
-        return self.acknowledge(name, page, activation)
+        self.acknowledge(name, page, activation)
 
-    def park(self, name: str, activation: str, now: int) -> Effects:
+    def park(self, name: str, activation: str, now: int) -> None:
         choices = self.rng.sample(_CONDITIONS, self.rng.randint(1, 2))
         conditions = tuple(map(WakeCondition.parse, choices))
         unread = self.unread(name, self.history())
@@ -86,12 +77,11 @@ class _Walk:
             activation_id=activation,
             deadline_ms=self.rng.choice((None, None, now + 4)),
         )
-        assert result.parked == (not any(wakes(conditions, event, name) for event in unread))
-        if result.parked:
+        assert result == (not any(wakes(conditions, event, name) for event in unread))
+        if result:
             self.conditions[name] = conditions
         else:
             self.read_mail(name, activation, self.rng.choice((1, 3, 50)))
-        return result
 
     def settle(
         self,
@@ -99,24 +89,23 @@ class _Walk:
         activation: str,
         outcome: Literal["completed", "failed", "cancelled"],
         cost: float = 0,
-    ) -> Effects:
-        result = self.store.settle_activation(self.scope, name, activation, outcome=outcome, cost_usd=cost)
+    ) -> None:
+        self.store.settle_activation(self.scope, name, activation, outcome=outcome, cost_usd=cost)
         self.scope_cost += cost
         self.member_costs[name] = self.member_costs.get(name, 0) + cost
-        return result
 
-    def run_turn(self, name: str, activation: str, recipients: list[str], now: int) -> Effects:
+    def run_turn(self, name: str, activation: str, recipients: list[str], now: int) -> None:
         match self.rng.randrange(9):
             case 0 | 1 | 2:
-                return self.park(name, activation, now)
+                self.park(name, activation, now)
             case 3:
-                return self.read_mail(name, activation, self.rng.choice((1, 50)))
+                self.read_mail(name, activation, self.rng.choice((1, 50)))
             case 4:
-                return self.store.set_state(self.scope, name, self.rng.choice("kj"), 1, activation_id=activation)
+                self.store.set_state(self.scope, name, self.rng.choice("kj"), 1, activation_id=activation)
             case 5:
-                return self.store.mark_awaiting_approval(self.scope, name, activation)
+                self.store.mark_awaiting_approval(self.scope, name, activation)
             case 6:
-                return self.store.send(
+                self.store.send(
                     self.scope,
                     name,
                     self.rng.choice((("*",), (self.rng.choice(recipients),))),
@@ -126,92 +115,80 @@ class _Walk:
                 )
             case _:
                 outcome = self.rng.choice(("completed", "completed", "failed", "cancelled"))
-                return self.settle(name, activation, outcome, self.rng.choice((0.0, 0.02)))
+                self.settle(name, activation, outcome, self.rng.choice((0.0, 0.02)))
 
-    def act(self, member: CoordMember, recipients: list[str], now: int) -> tuple[Effects, ...]:
+    def act(self, member: CoordMember, recipients: list[str], now: int) -> None:
         name = member.member_name
-        if (settling := member.settling_activation_id) is not None and self.rng.random() < 0.6:
-            outcome = self.rng.choice(("completed", "failed"))
-            return (self.settle(name, settling, outcome, self.rng.choice((0.0, 0.01))),)
+        settling = member.settling_activation_id
         activation = member.active_activation_id
+        if settling is not None and self.rng.random() < 0.6:
+            self.settle(name, settling, self.rng.choice(("completed", "failed")), self.rng.choice((0.0, 0.01)))
+            return
         if activation is None:
-            return ()
+            return
         match member.status:
             case MemberStatus.QUEUED if settling is not None:
                 with pytest.raises(StaleActivationError, match="still settling"):
                     self.store.mark_running(self.scope, name, activation, subagent_id=name)
             case MemberStatus.QUEUED:
-                effect = (
+                if self.rng.random() < 0.1:
                     self.settle(name, activation, "failed")
-                    if self.rng.random() < 0.1
-                    else self.store.mark_running(self.scope, name, activation, subagent_id=name)
-                )
-                return (effect,)
+                else:
+                    self.store.mark_running(self.scope, name, activation, subagent_id=name)
             case MemberStatus.AWAITING_APPROVAL:
-                effect = (
+                if self.rng.random() < 0.7:
                     self.store.resume_from_approval(self.scope, name, activation)
-                    if self.rng.random() < 0.7
-                    else self.settle(name, activation, "failed")
-                )
-                return (effect,)
+                else:
+                    self.settle(name, activation, "failed")
             case MemberStatus.RUNNING:
-                return (self.run_turn(name, activation, recipients, now),)
-        return ()
+                self.run_turn(name, activation, recipients, now)
 
-    def add_worker(self, count: int) -> _Step:
-        with suppress(BudgetExhaustedError):
-            return _Step((self.store.add_member(self.scope, "abcd"[count], "helper", request={}),))
-        return _Step()
-
-    def step(self, now: int) -> _Step:
+    def step(self, now: int) -> bool:
         workers = self.workers()
         roll = self.rng.random()
         if len(workers) < 4 and (not workers or roll < 0.06):
-            return self.add_worker(len(workers))
-        if roll < 0.18:
-            return _Step(tuple(map(self.store.fire_timers, self.store.due_scopes())))
-        if roll < 0.22:
-            continuing = {
-                activation
-                for member in workers
-                for activation in (member.active_activation_id, member.settling_activation_id)
-                if activation is not None and self.rng.random() < 0.5
-            }
-            return _Step(self.store.recover(continuing), continuing=continuing)
-        live = [member.member_name for member in workers if member.status != MemberStatus.CANCELLED]
-        if roll < 0.34 and live:
-            targets = (
-                ("*",) if self.rng.random() < 0.4 else tuple(self.rng.sample(live, self.rng.randint(1, len(live))))
+            with suppress(BudgetExhaustedError):
+                self.store.add_member(self.scope, "abcd"[len(workers)], "helper", request={})
+        elif roll < 0.18:
+            for scope in self.store.due_scopes():
+                self.store.fire_timers(scope)
+        elif roll < 0.22:
+            self.store.recover(
+                {
+                    activation
+                    for member in workers
+                    for activation in (member.active_activation_id, member.settling_activation_id)
+                    if activation is not None and self.rng.random() < 0.5
+                }
             )
-            return _Step((self.store.send(self.scope, "owner", targets, "mail", topic=self.rng.choice((None, "t"))),))
-        member = self.rng.choice(workers)
-        if roll < 0.37:
-            return _Step(
-                (self.store.cancel_member(self.scope, member.member_name),),
-                cancelled=member.status not in _ENDED,
-            )
-        return _Step(self.act(member, ["owner", *live], now))
+        else:
+            live = [member.member_name for member in workers if member.status != MemberStatus.CANCELLED]
+            if roll < 0.34 and live:
+                targets = (
+                    ("*",) if self.rng.random() < 0.4 else tuple(self.rng.sample(live, self.rng.randint(1, len(live))))
+                )
+                self.store.send(self.scope, "owner", targets, "mail", topic=self.rng.choice((None, "t")))
+            else:
+                member = self.rng.choice(workers)
+                if roll < 0.37:
+                    self.store.cancel_member(self.scope, member.member_name)
+                    return member.status not in _ENDED
+                self.act(member, ["owner", *live], now)
+        return False
 
     def workers(self) -> tuple[CoordMember, ...]:
-        return tuple(member for member in self.store.list_members(self.scope) if member.role == MemberRole.WORKER)
+        return tuple(member for member in self.store.list_members(self.scope) if member.member_name != OWNER)
 
-    def check_workers(self, workers: tuple[CoordMember, ...], history: tuple[CoordEvent, ...], step: _Step) -> None:
-        members = {member.member_name: member for member in workers}
-        if step.continuing is not None:
-            self.offered_claims = set(step.continuing)
-        for result in step.effects:
-            for claim in result.wakes:
-                member = members[claim.member_name]
-                assert (member.status, member.active_activation_id) == (MemberStatus.QUEUED, claim.activation_id)
-                if member.settling_activation_id is None:
-                    self.offered_claims.add(claim.activation_id)
+    def check_workers(self, workers: tuple[CoordMember, ...], history: tuple[CoordEvent, ...]) -> None:
+        expected = set()
         denials = {
             (event.payload["member"], event.payload["wake_count"])
             for event in history
             if event.event_kind == CoordEventKind.BUDGET_EXHAUSTED
         }
         active = set()
-        for name, member in members.items():
+        for member in workers:
+            name = member.member_name
             activation = member.active_activation_id
             assert (member.status in _ACTIVE) == (activation is not None)
             if activation is not None:
@@ -226,20 +203,21 @@ class _Walk:
             if member.status == MemberStatus.COMPLETED and any(addressed_to(event, name) for event in unread):
                 assert (name, member.wake_count) in denials, "lost mail"
             if member.status == MemberStatus.QUEUED and member.settling_activation_id is None:
-                assert activation in self.offered_claims, "host never told"
+                assert activation is not None
+                expected.add(WakeClaim(self.scope, name, activation))
+        assert set(self.store.queued_claims()) == expected, "dispatchable queue differs from the member rows"
 
-    def check(self, step: _Step) -> None:
+    def check(self, cancelled: bool) -> None:
         history = self.history()
         new = history[self.last_seq :]
         assert [event.seq for event in history] == list(range(1, len(history) + 1))
-        assert self.store.get_scope(self.scope).spent_cost_usd == self.scope_cost
         workers = self.workers()
-        self.check_workers(workers, history, step)
+        assert sum(member.spent_cost_usd for member in workers) == pytest.approx(self.scope_cost, abs=1e-12)
+        self.check_workers(workers, history)
         quiet = not any(member.status in _ACTIVE for member in workers) and self.store.earliest_deadline_ms() is None
-        cancelled_last = step.cancelled and not any(member.status == MemberStatus.PARKED for member in workers)
+        cancelled_last = cancelled and not any(member.status == MemberStatus.PARKED for member in workers)
         if workers and quiet and not self.was_quiet and not cancelled_last:
             assert any(event.event_kind == CoordEventKind.SCOPE_QUIESCENT for event in new), "owner not told"
-        assert any(effect.calls_owner for effect in step.effects) == any(map(calls_owner, new))
         calls = [event.seq for event in self.unread("owner", history) if calls_owner(event)]
         assert self.store.owner_calls() == (((self.scope, calls[-1]),) if calls else ())
         if self.rng.random() < 0.2:

@@ -24,9 +24,6 @@ from mindroom.coordination.models import (
     CoordinationError,
     CoordMember,
     CoordScope,
-    Effects,
-    MemberRole,
-    ParkResult,
     ScopeStatus,
     SendResult,
     StateEntry,
@@ -56,7 +53,7 @@ if TYPE_CHECKING:
     from mindroom.tool_jobs.conversation_key import ConversationKey
 
 _SEND = TypeAdapter(SendResult)
-_PARK = TypeAdapter(ParkResult)
+_PARK = TypeAdapter(bool)
 _STATE = TypeAdapter(StateWriteResult)
 
 
@@ -68,11 +65,9 @@ class CoordinationStore:
         database: Path | ResolvedStoreDatabase,
         *,
         clock_ms: Callable[[], int] = lambda: time.time_ns() // 1_000_000,
-        new_id: Callable[[], str] = lambda: uuid4().hex,
     ) -> None:
         self._db = Database(database)
         self.clock_ms = clock_ms
-        self._new_id = new_id
 
     @classmethod
     def open(cls, runtime_paths: RuntimePaths, config: Config | None = None) -> CoordinationStore:
@@ -97,7 +92,7 @@ class CoordinationStore:
         now = datetime.fromtimestamp(self.clock_ms() / 1000, UTC).isoformat(timespec="milliseconds")
 
         def mutate(execute: Execute) -> T:
-            return action(Transaction(execute, scope_id, now, self._new_id), *args, **kwargs)
+            return action(Transaction(execute, scope_id, now), *args, **kwargs)
 
         return self._db.transaction(scope_id, mutate)
 
@@ -109,8 +104,8 @@ class CoordinationStore:
         *args: P.args,
         **kwargs: P.kwargs,
     ) -> T:
-        with self._db.read() as run:
-            return action(Transaction(run, scope_id, "", self._new_id), *args, **kwargs)
+        with self._db.connection() as run:
+            return action(Transaction(run, scope_id, ""), *args, **kwargs)
 
     def open_scope(
         self,
@@ -130,14 +125,13 @@ class CoordinationStore:
         max_ping_pong_turns: int = 6,
     ) -> CoordScope:
         """Create an empty scope with an idle owner."""
-        scope_id = self._new_id()
+        scope_id = uuid4().hex
 
         def create(tx: Transaction) -> CoordScope:
             tx.sql(
-                """INSERT INTO coord_scopes (scope_id, owner_agent, room_id, requester_user_id, thread_id, silent, recipient, authority_json,
+                """INSERT INTO coord_scopes (scope_id, room_id, requester_user_id, thread_id, silent, recipient, authority_json,
                    title, source_event_id, status, max_cost_usd, max_total_wakes, max_wakes_per_member, max_ping_pong_turns,
-                   created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?)""",
-                clean_text(owner_agent),
+                   created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?)""",
                 clean_text(room_id),
                 clean_text(requester_user_id),
                 clean_text(thread_id),
@@ -153,7 +147,7 @@ class CoordinationStore:
                 tx.now,
                 tx.now,
             )
-            tx.add(OWNER, clean_text(owner_agent), MemberRole.OWNER, None, "{}")
+            tx.add(OWNER, clean_text(owner_agent), None, "{}")
             return tx.scope()
 
         return self._write(scope_id, create)
@@ -171,13 +165,13 @@ class CoordinationStore:
         request: Mapping[str, JsonValue],
         source_event_id: str | None = None,
         max_cost_usd: float | None = None,
-    ) -> Effects:
+    ) -> None:
         """Register a worker and claim its first turn in the same transaction."""
         if name in (OWNER, SYSTEM) or not MEMBER_NAME.fullmatch(name):
             msg = f"Invalid worker name: {name}"
             raise CoordinationError(msg)
 
-        def add(tx: Transaction) -> Effects:
+        def add(tx: Transaction) -> None:
             tx.require_open()
             if tx.sql("SELECT 1 FROM coord_members WHERE scope_id = ? AND member_name = ?", name).fetchone():
                 msg = f"Member already exists: {name}"
@@ -185,7 +179,6 @@ class CoordinationStore:
             member = tx.add(
                 name,
                 clean_text(agent_name),
-                MemberRole.WORKER,
                 max_cost_usd,
                 json.dumps(clean_json(dict(request)), allow_nan=False),
             )
@@ -194,7 +187,6 @@ class CoordinationStore:
                 raise BudgetExhaustedError(tx.denials[0].reason)
             if source_event_id is not None:
                 tx.update_scope("source_event_id = ?", clean_text(source_event_id))
-            return tx.result(Effects())
 
         return self._write(scope_id, add)
 
@@ -206,7 +198,7 @@ class CoordinationStore:
         """Read the scope's members in name order."""
         return self._read(scope_id, Transaction.members)
 
-    def mark_running(self, scope_id: str, member_name: str, activation_id: str, *, subagent_id: str) -> Effects:
+    def mark_running(self, scope_id: str, member_name: str, activation_id: str, *, subagent_id: str) -> None:
         """Start a queued activation or acknowledge an already running turn."""
         return self._write(
             scope_id,
@@ -218,11 +210,11 @@ class CoordinationStore:
             subagent_id=subagent_id,
         )
 
-    def mark_awaiting_approval(self, scope_id: str, member_name: str, activation_id: str) -> Effects:
+    def mark_awaiting_approval(self, scope_id: str, member_name: str, activation_id: str) -> None:
         """Pause a running activation for approval and notify the owner."""
         return self._write(scope_id, transition, member_name, activation_id, Status.RUNNING, Status.AWAITING_APPROVAL)
 
-    def resume_from_approval(self, scope_id: str, member_name: str, activation_id: str) -> Effects:
+    def resume_from_approval(self, scope_id: str, member_name: str, activation_id: str) -> None:
         """Resume the same activation after approval."""
         return self._write(scope_id, transition, member_name, activation_id, Status.AWAITING_APPROVAL, Status.RUNNING)
 
@@ -236,7 +228,7 @@ class CoordinationStore:
         cost_usd: float = 0.0,
         summary: str | None = None,
         error: str | None = None,
-    ) -> Effects:
+    ) -> None:
         """Record turn cost once and release a parked or terminal activation."""
         if not math.isfinite(cost_usd) or cost_usd < 0 or outcome not in TERMINAL:
             msg = "Invalid activation settlement"
@@ -244,11 +236,11 @@ class CoordinationStore:
 
         return self._write(scope_id, settle, member_name, activation_id, outcome, cost_usd, summary, error)
 
-    def cancel_member(self, scope_id: str, member_name: str, *, reason: str = "cancelled") -> Effects:
+    def cancel_member(self, scope_id: str, member_name: str, *, reason: str = "cancelled") -> None:
         """Cancel a live member and notify waiters."""
         return self._write(scope_id, cancel, member_name, reason)
 
-    def close_scope(self, scope_id: str, *, status: ScopeStatus = ScopeStatus.CLOSED) -> Effects:
+    def close_scope(self, scope_id: str, *, status: ScopeStatus = ScopeStatus.CLOSED) -> None:
         """Close the scope and fence all its turns."""
         if status not in (ScopeStatus.CLOSED, ScopeStatus.CANCELLED):
             msg = "A scope must close as closed or cancelled"
@@ -283,16 +275,15 @@ class CoordinationStore:
                     raise CoordinationError(msg)
             if sender == OWNER and source_event_id is not None:
                 tx.update_scope("source_event_id = ?", clean_text(source_event_id))
-            return SendResult(
-                tx.emit(
-                    CoordEventKind.MESSAGE,
-                    sender,
-                    targets,
-                    body=clean_text(body),
-                    topic=clean_text(topic),
-                    activation_id=activation_id,
-                ),
+            event = tx.emit(
+                CoordEventKind.MESSAGE,
+                sender,
+                targets,
+                body=clean_text(body),
+                topic=clean_text(topic),
+                activation_id=activation_id,
             )
+            return SendResult(event, tuple(tx.denials))
 
         return self._write(scope_id, Transaction.operation, sender, activation_id, "send", op_id, _SEND, append)
 
@@ -305,33 +296,32 @@ class CoordinationStore:
         activation_id: str,
         deadline_ms: int | None = None,
         op_id: str | None = None,
-    ) -> ParkResult:
+    ) -> bool:
         """Install a wait only when no visible unread event matches it."""
 
-        def park(tx: Transaction) -> ParkResult:
+        def park(tx: Transaction) -> bool:
             parsed = tuple(WakeCondition.parse(clean_text(condition)) for condition in conditions)
             if not parsed and deadline_ms is None:
                 msg = "A park needs a condition or deadline"
                 raise CoordinationError(msg)
-            after, _ = tx.cursor(member_name)
-            if any(wakes(parsed, event, member_name) for event in tx.events(after)):
-                return ParkResult(False)
+            member = tx.member(member_name)
+            if any(wakes(parsed, event, member_name) for event in tx.events(member.last_read_seq)):
+                return False
             tx.update_member(
                 member_name,
                 "status = 'parked', active_activation_id = NULL, settling_activation_id = ?",
                 activation_id,
             )
             tx.sql(
-                """INSERT INTO coord_subscriptions (scope_id, member_name, conditions_json, after_seq,
-                   deadline_ms, created_at) VALUES (?, ?, ?, ?, ?, ?)""",
+                """INSERT INTO coord_subscriptions (scope_id, member_name, conditions_json,
+                   deadline_ms, created_at) VALUES (?, ?, ?, ?, ?)""",
                 member_name,
                 json.dumps(list(map(str, parsed))),
-                after,
                 deadline_ms,
                 tx.now,
             )
             tx.check_quiescence()
-            return ParkResult(True)
+            return True
 
         if member_name == OWNER:
             msg = "The owner cannot park"
@@ -349,10 +339,12 @@ class CoordinationStore:
         """Read the oldest unread messages and optionally stage their cursor."""
 
         def read(tx: Transaction) -> tuple[CoordEvent, ...]:
-            after, _ = tx.cursor(member_name)
-            events = tuple(islice((event for event in tx.events(after) if visible(event, member_name)), limit))
+            member = tx.member(member_name)
+            events = tuple(
+                islice((event for event in tx.events(member.last_read_seq) if visible(event, member_name)), limit)
+            )
             if stage and tx.scope().status == ScopeStatus.OPEN:
-                tx.stage(member_name, events)
+                tx.stage(member, events)
             return events
 
         return (self._write if stage else self._read)(scope_id, read)
@@ -364,21 +356,17 @@ class CoordinationStore:
         up_to_seq: int,
         *,
         activation_id: str | None = None,
-    ) -> Effects:
+    ) -> None:
         """Commit only a cursor that was staged in this activation."""
 
-        def commit(tx: Transaction) -> Effects:
+        def commit(tx: Transaction) -> None:
             tx.require_writer(member_name, activation_id)
-            last, staged = tx.cursor(member_name)
-            if up_to_seq > staged:
+            member = tx.member(member_name)
+            if up_to_seq > member.staged_seq:
                 msg = "Cannot commit past the staged cursor"
                 raise CoordinationError(msg)
-            if up_to_seq > last:
-                tx.execute(
-                    "UPDATE coord_cursors SET last_read_seq = ?, updated_at = ? WHERE scope_id = ? AND member_name = ?",
-                    (up_to_seq, tx.now, scope_id, member_name),
-                )
-            return Effects()
+            if up_to_seq > member.last_read_seq:
+                tx.update_member(member_name, "last_read_seq = ?", up_to_seq)
 
         return self._write(scope_id, commit)
 
@@ -421,8 +409,30 @@ class CoordinationStore:
         """Update a shared value if its version still matches."""
 
         def save(tx: Transaction) -> StateWriteResult:
-            encoded = json.dumps(clean_json(value), allow_nan=False)
-            return tx.set_state(member_name, clean_text(key), encoded, expected_version, activation_id)
+            tx.member(member_name)
+            state_key = clean_text(key)
+            entry = tx.state(state_key)
+            version = entry.version if entry else 0
+            if expected_version is not None and expected_version != version:
+                return StateWriteResult(False, True, version)
+            version += 1
+            tx.sql(
+                """INSERT INTO coord_state (scope_id, state_key, value_json, version, updated_by, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (scope_id, state_key) DO UPDATE SET value_json = excluded.value_json,
+                   version = excluded.version, updated_by = excluded.updated_by, updated_at = excluded.updated_at""",
+                state_key,
+                json.dumps(clean_json(value), allow_nan=False),
+                version,
+                member_name,
+                tx.now,
+            )
+            tx.emit(
+                CoordEventKind.STATE_CHANGED,
+                member_name,
+                payload={"key": state_key, "version": version},
+                activation_id=activation_id,
+            )
+            return StateWriteResult(True, False, version)
 
         return self._write(scope_id, Transaction.operation, member_name, activation_id, "state", op_id, _STATE, save)
 
@@ -434,8 +444,8 @@ class CoordinationStore:
         )
         return tuple(row["scope_id"] for row in rows)
 
-    def fire_timers(self, scope_id: str) -> Effects:
-        """Fire timers still due in this scope and return its committed work."""
+    def fire_timers(self, scope_id: str) -> None:
+        """Fire timers still due in this scope under the scope lock."""
         return self._write(scope_id, Transaction.fire_timers, self.clock_ms())
 
     def earliest_deadline_ms(self) -> int | None:
@@ -443,10 +453,11 @@ class CoordinationStore:
         (row,) = self._db.rows("SELECT MIN(deadline_ms) AS deadline FROM coord_subscriptions")
         return row["deadline"]
 
-    def recover(self, continuing: Collection[str]) -> tuple[Effects, ...]:
+    def recover(self, continuing: Collection[str]) -> None:
         """Recover open scopes once the host knows which jobs will continue."""
         rows = self._db.rows("SELECT scope_id FROM coord_scopes WHERE status = 'open' ORDER BY scope_id")
-        return tuple(self._write(row["scope_id"], recover, continuing) for row in rows)
+        for row in rows:
+            self._write(row["scope_id"], recover, continuing)
 
     def queued_claims(self) -> tuple[WakeClaim, ...]:
         """Read the activations that can start now."""
@@ -462,15 +473,27 @@ class CoordinationStore:
         """Read the newest pending owner call in each open scope."""
         rows = self._db.rows(
             """SELECT e.* FROM coord_events e JOIN coord_scopes s ON e.scope_id = s.scope_id
-               JOIN coord_cursors c ON c.scope_id = e.scope_id AND c.member_name = 'owner'
-               WHERE s.status = 'open' AND e.seq > c.last_read_seq
-               AND e.event_kind IN ('message', 'scope_quiescent', 'budget_exhausted') ORDER BY e.scope_id, e.seq""",
+               JOIN coord_members c ON c.scope_id = e.scope_id AND c.member_name = 'owner'
+               WHERE s.status = 'open' AND e.seq > c.last_read_seq ORDER BY e.scope_id, e.seq""",
         )
         return tuple({event.scope_id: event.seq for event in map(event_from_row, rows) if calls_owner(event)}.items())
 
     def has_waiting_scope(self, key: ConversationKey) -> bool:
-        """Whether this requester's conversation contains an open, parked scope."""
-        return self._db.has_waiting_scope(key)
+        """Look up a parked member in the given conversation."""
+        thread = "s.thread_id IS NULL" if key.thread_id is None else "s.thread_id = ?"
+        params = () if key.thread_id is None else (clean_text(key.thread_id),)
+        return bool(
+            self._db.rows(
+                f"""SELECT 1 FROM coord_scopes s JOIN coord_members m ON s.scope_id = m.scope_id
+                WHERE s.recipient = ? AND s.room_id = ? AND s.requester_user_id = ? AND s.silent = ?
+                AND s.status = 'open' AND m.status = 'parked' AND {thread} LIMIT 1""",  # noqa: S608
+                clean_text(key.recipient),
+                clean_text(key.room_id),
+                clean_text(key.requester_id),
+                int(key.silent),
+                *params,
+            ),
+        )
 
     def close(self) -> None:
         """Release the database reference."""
