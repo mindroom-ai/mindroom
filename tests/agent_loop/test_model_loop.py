@@ -951,7 +951,7 @@ async def test_no_tools_run_cannot_bind_or_dispatch_tools_even_on_resume(tmp_pat
         turn_restrictions=TurnRestrictions(no_tools=True),
     )
     with detached_requester_context(authority):
-        _, finished = await collect(
+        events, finished = await collect(
             drive_run(
                 spec(model, tools),
                 record,
@@ -976,6 +976,10 @@ async def test_no_tools_run_cannot_bind_or_dispatch_tools_even_on_resume(tmp_pat
     assert len(finished.tools) == 1
     assert finished.tools[0].is_error
     assert finished.tools[0].result == (NO_TOOLS_DENIAL_MESSAGE if resume else MISSING_TOOL_ERROR_TEXT)
+    if resume:
+        assert [event for event in events if isinstance(event, ToolStarted | ToolCompleted)] == [
+            ToolCompleted(finished.tools[0].call),
+        ]
     assert model.requests
     for request in model.requests:
         assert request.tools == ()

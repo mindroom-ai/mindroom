@@ -1632,7 +1632,7 @@ async def test_recovered_hidden_delegation_keeps_a_new_anchor_for_a_reused_call_
     assert written.result_preview is not None
     assert json.loads(written.result_preview)["result"] == "First written"
     assert written.is_error is False
-    assert (denied.result_preview, denied.is_error) == ("Delegation denied by requester; child was not executed.", True)
+    assert (denied.result_preview, denied.is_error) == ("Not approved by requester", True)
     assert len(writer.requests) == 1
 
 
