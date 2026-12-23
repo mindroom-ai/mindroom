@@ -1,0 +1,226 @@
+"""Checks that the engine finds persisted activations without return values."""
+
+from __future__ import annotations
+
+import asyncio
+from contextlib import closing
+from threading import Event
+from typing import TYPE_CHECKING
+
+import pytest
+
+from mindroom.coordination.store import CoordinationStore
+from mindroom.coordination.wake import WakeEngine
+from tests.support.postgres import postgres_schema_target
+from tests.test_coordination_kernel import database as database  # noqa: PLC0414 - Register the fixture.
+from tests.test_coordination_kernel import new_scope, worker
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+    from pathlib import Path
+
+    from mindroom.config.database import ResolvedStoreDatabase
+    from mindroom.coordination.db import Execute
+    from mindroom.coordination.models import WakeClaim
+
+
+class _Poll:
+    """Let a test advance a poll without waiting for the wall clock."""
+
+    def __init__(self) -> None:
+        self.delays: asyncio.Queue[float] = asyncio.Queue()
+        self.tick = asyncio.Event()
+
+    async def wait(self, changed: asyncio.Event, seconds: float) -> None:
+        await self.delays.put(seconds)
+        async with asyncio.TaskGroup() as group:
+            tasks = (group.create_task(changed.wait()), group.create_task(self.tick.wait()))
+            await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            for task in tasks:
+                task.cancel()
+        self.tick.clear()
+
+    async def ready(self) -> float:
+        return await asyncio.wait_for(self.delays.get(), 5)
+
+
+async def _ignore_owner() -> None:
+    pass
+
+
+@pytest.mark.asyncio
+async def test_lost_notification_and_accepted_claim(database: Path | ResolvedStoreDatabase) -> None:
+    """The 30 second poll finds work, but does not re-offer an accepted queued claim."""
+    with closing(CoordinationStore(database)) as store:
+        scope = new_scope(store)
+        queue: asyncio.Queue[WakeClaim] = asyncio.Queue()
+        poll = _Poll()
+        engine = WakeEngine(store, queue.put, _ignore_owner, wait=poll.wait)
+        await engine.start(set())
+        try:
+            assert await poll.ready() == 30
+            store.add_member(scope, "worker", "helper", request={})
+            assert queue.empty()
+            poll.tick.set()
+            claim = await asyncio.wait_for(queue.get(), 5)
+            assert claim.member_name == "worker"
+            await poll.ready()
+            engine.notify()
+            await poll.ready()
+            assert queue.empty()
+        finally:
+            await engine.stop()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_dispatch_is_offered_again(database: Path | ResolvedStoreDatabase) -> None:
+    """If the callback cancels itself, the next pass still sees the claim."""
+    with closing(CoordinationStore(database)) as store:
+        scope = new_scope(store)
+        queue: asyncio.Queue[WakeClaim] = asyncio.Queue()
+        poll = _Poll()
+        cancelled = asyncio.Event()
+
+        async def dispatch(claim: WakeClaim) -> None:
+            if not cancelled.is_set():
+                cancelled.set()
+                raise asyncio.CancelledError
+            await queue.put(claim)
+
+        engine = WakeEngine(store, dispatch, _ignore_owner, wait=poll.wait)
+        await engine.start(set())
+        try:
+            store.add_member(scope, "w", "helper", request={})
+            engine.notify()
+            await asyncio.wait_for(cancelled.wait(), 5)
+            poll.tick.set()
+            assert (await asyncio.wait_for(queue.get(), 5)).member_name == "w"
+        finally:
+            await engine.stop()
+
+
+@pytest.mark.asyncio
+async def test_settlement_after_cancelled_caller_is_found(database: Path | ResolvedStoreDatabase) -> None:
+    """The poll sees a wake released by a settlement whose caller never notified."""
+    with closing(CoordinationStore(database)) as store:
+        scope = new_scope(store)
+        old = worker(store, scope, "w")
+        queue: asyncio.Queue[WakeClaim] = asyncio.Queue()
+        committed, entered, release = asyncio.Event(), asyncio.Event(), Event()
+        poll = _Poll()
+        loop = asyncio.get_running_loop()
+
+        def settle() -> None:
+            loop.call_soon_threadsafe(entered.set)
+            assert release.wait(5)
+            store.settle_activation(scope, "w", old, outcome="completed")
+            loop.call_soon_threadsafe(committed.set)
+
+        engine = WakeEngine(store, queue.put, _ignore_owner, wait=poll.wait)
+        await engine.start({old})
+        try:
+            await poll.ready()
+            store.check_and_park(scope, "w", ("direct",), activation_id=old)
+            store.send(scope, "owner", ("w",), "wake")
+            engine.notify()
+            await poll.ready()
+            assert queue.empty(), "dispatched before the parked turn settled"
+
+            async def caller() -> None:
+                await asyncio.to_thread(settle)
+                engine.notify()
+
+            task = asyncio.create_task(caller())
+            await asyncio.wait_for(entered.wait(), 5)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            release.set()
+            await asyncio.wait_for(committed.wait(), 5)
+            poll.tick.set()
+            assert (await asyncio.wait_for(queue.get(), 5)).member_name == "w"
+        finally:
+            release.set()
+            await engine.stop()
+
+
+@pytest.mark.asyncio
+async def test_stop_and_restart_during_timer_write(
+    database: Path | ResolvedStoreDatabase,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A timer committed by the old loop's thread is picked up by the new loop."""
+    now = 1000
+    with closing(CoordinationStore(database, clock_ms=lambda: now)) as store:
+        scope = new_scope(store)
+        old = worker(store, scope, "w")
+        store.check_and_park(scope, "w", (), activation_id=old, deadline_ms=1001)
+        store.settle_activation(scope, "w", old, outcome="completed")
+        now += 1
+        loop = asyncio.get_running_loop()
+        entered, committed = asyncio.Event(), asyncio.Event()
+        release = Event()
+        fire = store.fire_timers
+        queue: asyncio.Queue[WakeClaim] = asyncio.Queue()
+        poll = _Poll()
+
+        def blocked_fire(scope_id: str) -> None:
+            loop.call_soon_threadsafe(entered.set)
+            assert release.wait(5)
+            fire(scope_id)
+            loop.call_soon_threadsafe(committed.set)
+
+        monkeypatch.setattr(store, "fire_timers", blocked_fire)
+        engine = WakeEngine(store, queue.put, _ignore_owner, wait=poll.wait)
+        await engine.start(set())
+        try:
+            await asyncio.wait_for(entered.wait(), 5)
+            await engine.stop()
+            monkeypatch.setattr(store, "due_scopes", lambda: ())
+            monkeypatch.setattr(store, "earliest_deadline_ms", lambda: None)
+            await engine.start(set())
+            await poll.ready()
+            assert queue.empty()
+            release.set()
+            await asyncio.wait_for(committed.wait(), 5)
+            poll.tick.set()
+            assert (await asyncio.wait_for(queue.get(), 5)).member_name == "w"
+        finally:
+            release.set()
+            await engine.stop()
+
+
+@pytest.mark.asyncio
+async def test_postgres_timer_commit_survives_broken_connection(postgres_journal_url: str) -> None:
+    """The queue remains readable when the PostgreSQL timer connection breaks after commit."""
+    from psycopg import OperationalError  # noqa: PLC0415 - Optional PostgreSQL extra.
+
+    target = postgres_schema_target(postgres_journal_url, prefix="coord_timer_error")
+    now = 1000
+    with closing(CoordinationStore(target.store_database(), clock_ms=lambda: now)) as store:
+        scope = new_scope(store)
+        old = worker(store, scope, "w")
+        store.check_and_park(scope, "w", (), activation_id=old, deadline_ms=1001)
+        store.settle_activation(scope, "w", old, outcome="completed")
+        now += 1
+        queue: asyncio.Queue[WakeClaim] = asyncio.Queue()
+        pool = store._db.pool
+        assert pool is not None
+        raw_transaction = store._db.transaction
+
+        def commit_and_break[T](scope_id: str, action: Callable[[Execute], T]) -> T:
+            raw_transaction(scope_id, action)
+            with pool.connection() as raw:
+                raw.close()
+            msg = "connection failed after commit"
+            raise OperationalError(msg)
+
+        engine = WakeEngine(store, queue.put, _ignore_owner)
+        await engine.start(set())
+        try:
+            store._db.transaction = commit_and_break
+            engine.notify()
+            assert (await asyncio.wait_for(queue.get(), 5)).member_name == "w"
+        finally:
+            store._db.transaction = raw_transaction
+            await engine.stop()

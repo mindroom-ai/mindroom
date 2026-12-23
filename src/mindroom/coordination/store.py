@@ -31,6 +31,7 @@ from mindroom.coordination.models import (
     SendResult,
     StateEntry,
     StateWriteResult,
+    WakeClaim,
     WakeCondition,
     calls_owner,
     clean_json,
@@ -446,6 +447,16 @@ class CoordinationStore:
         """Recover open scopes once the host knows which jobs will continue."""
         rows = self._db.rows("SELECT scope_id FROM coord_scopes WHERE status = 'open' ORDER BY scope_id")
         return tuple(self._write(row["scope_id"], recover, continuing) for row in rows)
+
+    def queued_claims(self) -> tuple[WakeClaim, ...]:
+        """Read the activations that can start now."""
+        rows = self._db.rows(
+            """SELECT m.scope_id, m.member_name, m.active_activation_id AS activation_id
+               FROM coord_members m JOIN coord_scopes s ON m.scope_id = s.scope_id
+               WHERE s.status = 'open' AND m.status = 'queued' AND m.settling_activation_id IS NULL
+               ORDER BY m.scope_id, m.member_name""",
+        )
+        return tuple(WakeClaim(**row) for row in rows)
 
     def owner_calls(self) -> tuple[tuple[str, int], ...]:
         """Read the newest pending owner call in each open scope."""

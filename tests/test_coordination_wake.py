@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import closing
+from contextlib import closing, suppress
 from sqlite3 import OperationalError
-from threading import Event
 from typing import TYPE_CHECKING
 
 import pytest
@@ -13,7 +12,6 @@ import pytest
 from mindroom.coordination.models import (
     CoordEventKind,
     DispatchNotReadyError,
-    Effects,
     MemberStatus,
     StaleActivationError,
     WakeClaim,
@@ -28,7 +26,6 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.config.database import ResolvedStoreDatabase
-    from mindroom.coordination.models import CoordMember
 
 
 @pytest.mark.parametrize("continue_work", [False, True])
@@ -118,7 +115,7 @@ async def test_worker_retries_and_not_ready_does_not_count(tmp_path: Path) -> No
         engine = WakeEngine(store, dispatch, owner_called, sleep=delay)
         await engine.start(set())
         try:
-            engine.notify(Effects(wakes=(claim, claim)))
+            engine.notify()
             await asyncio.wait_for(called.wait(), 10)
             assert attempts == 14
             assert delays == [1, 2, 4, 8, 16, 32, *([60] * 7)]
@@ -128,42 +125,9 @@ async def test_worker_retries_and_not_ready_does_not_count(tmp_path: Path) -> No
             await engine.stop()
 
 
-@pytest.mark.asyncio
-async def test_settle_notification_during_dispatch_read(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A settle notification cannot be swallowed by a dispatch already checking the old state."""
-    started = asyncio.Event()
-    release = Event()
-    dispatched: asyncio.Queue[WakeClaim] = asyncio.Queue()
-    with closing(CoordinationStore(tmp_path / "coord.sqlite3")) as store:
-        scope = new_scope(store)
-        turn = worker(store, scope, "w")
-        engine = WakeEngine(store, dispatched.put, _ignore_owner)
-        await engine.start({turn})
-        loop = asyncio.get_running_loop()
-        original = store.get_member
-
-        def get_member(scope_id: str, name: str) -> CoordMember:
-            member = original(scope_id, name)
-            if member.settling_activation_id is not None:
-                loop.call_soon_threadsafe(started.set)
-                assert release.wait(10)
-            return member
-
-        monkeypatch.setattr(store, "get_member", get_member)
-        try:
-            store.check_and_park(scope, "w", ("direct",), activation_id=turn)
-            sent = store.send(scope, "owner", ("w",), "wake")
-            (claim,) = sent.wakes
-            engine.notify(sent)
-            await asyncio.wait_for(started.wait(), 10)
-            effect = store.settle_activation(scope, "w", turn, outcome="completed")
-            engine.notify(effect)
-            release.set()
-            assert await asyncio.wait_for(dispatched.get(), 10) == claim
-        finally:
-            release.set()
-            await engine.stop()
-    assert dispatched.empty()
+async def _retry_poll(changed: asyncio.Event, _seconds: float) -> None:
+    with suppress(TimeoutError):
+        await asyncio.wait_for(changed.wait(), 0.01)
 
 
 def _fail_once[T, **P](operation: Callable[P, T]) -> Callable[P, T]:
@@ -213,11 +177,11 @@ async def test_timer_loop_survives_one_database_error(
             await asyncio.wait_for(scanned.wait(), 5)
             scope = new_scope(store)
             turn = worker(store, scope, "w")
-            parked = store.check_and_park(scope, "w", (), activation_id=turn, deadline_ms=1_001)
+            store.check_and_park(scope, "w", (), activation_id=turn, deadline_ms=1_001)
             store.settle_activation(scope, "w", turn, outcome="completed")
             now += 1
             monkeypatch.setattr(store, "fire_timers", _fail_once(store.fire_timers))
-            engine.notify(parked)
+            engine.notify()
             assert (await asyncio.wait_for(queue.get(), 5)).member_name == "w"
             assert delays == [1]
         finally:
@@ -254,7 +218,7 @@ async def test_claim_survives_one_database_error(
         async def owner_called() -> None:
             called.set()
 
-        engine = WakeEngine(store, dispatch, owner_called, sleep=delay)
+        engine = WakeEngine(store, dispatch, owner_called, sleep=delay, wait=_retry_poll)
         await engine.start(set())
         try:
             effects = store.add_member(scope, "w", "helper", request={})
@@ -262,16 +226,16 @@ async def test_claim_survives_one_database_error(
                 monkeypatch.setattr(store, "settle_activation", _fail_once(store.settle_activation))
             else:
                 monkeypatch.setattr(store, "get_member", _fail_once(store.get_member))
-            engine.notify(effects)
+            engine.notify()
             if fail_settlement:
                 await asyncio.wait_for(called.wait(), 5)
-                assert attempts == 6
-                assert delays == [1, 2, 4, 8, 16, 32]
+                assert attempts >= 6
+                assert delays[:5] == [1, 2, 4, 8, 16]
                 assert store.get_member(scope, "w").status == MemberStatus.FAILED
             else:
                 assert (await asyncio.wait_for(queue.get(), 5),) == effects.wakes
                 assert attempts == 1
-                assert delays == [1]
+                assert not delays
         finally:
             await engine.stop()
 
@@ -290,13 +254,13 @@ async def test_nothing_is_dispatched_after_stop(database: Path | ResolvedStoreDa
         engine = WakeEngine(store, queue.put, owner_called)
         await engine.start(set())
         effects = store.add_member(scope, "w", "helper", request={})
-        engine.notify(effects)
+        engine.notify()
         await engine.stop()
         try:
-            message = store.send(scope, "system", ("owner",), "question")
+            store.send(scope, "system", ("owner",), "question")
             before = asyncio.all_tasks()
-            engine.notify(effects)
-            engine.notify(message)
+            engine.notify()
+            engine.notify()
             assert asyncio.all_tasks() == before
             assert store.get_member(scope, "w").status == MemberStatus.QUEUED
             await engine.start(set())
@@ -325,8 +289,8 @@ async def test_timer_notifies_before_next_scope_can_fail(
         fire = store.fire_timers
         fail_once = _fail_once(fire)
 
-        def fire_timers(scope: str) -> Effects:
-            return fail_once(scope) if scope == second else fire(scope)
+        def fire_timers(scope: str) -> None:
+            (fail_once if scope == second else fire)(scope)
 
         async def delay(seconds: float) -> None:
             assert seconds == 1
@@ -353,13 +317,13 @@ async def test_start_failure_allows_retry(
     queue: asyncio.Queue[WakeClaim] = asyncio.Queue()
     with closing(CoordinationStore(database)) as store:
         effects = store.add_member(new_scope(store), "w", "helper", request={})
-        monkeypatch.setattr(store, "owner_calls", _fail_once(store.owner_calls))
+        monkeypatch.setattr(store, "recover", _fail_once(store.recover))
         engine = WakeEngine(store, queue.put, _ignore_owner)
         try:
             with pytest.raises(OperationalError, match="transient database error"):
                 await engine.start(set())
             before = asyncio.all_tasks()
-            engine.notify(effects)
+            engine.notify()
             assert asyncio.all_tasks() == before
             await engine.start(set())
             assert (await asyncio.wait_for(queue.get(), 5),) == effects.wakes

@@ -6,7 +6,7 @@ import asyncio
 from contextlib import suppress
 from typing import TYPE_CHECKING
 
-from mindroom.coordination.models import DispatchNotReadyError, Effects, MemberStatus, StaleActivationError
+from mindroom.coordination.models import DispatchNotReadyError, MemberStatus
 from mindroom.logging_config import get_logger
 
 if TYPE_CHECKING:
@@ -19,11 +19,16 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 
+async def _wait(changed: asyncio.Event, seconds: float) -> None:
+    with suppress(TimeoutError):
+        await asyncio.wait_for(changed.wait(), seconds)
+
+
 class WakeEngine:
     """Run timers and deliver claims to the host.
 
-    The host starts the engine before any turn of a scope runs. It must accept
-    that dispatch_wake may be called again for an activation it already accepted.
+    Start the engine before any scope turn runs. Dispatch may be called again
+    for an activation the host already accepted.
     """
 
     def __init__(
@@ -33,130 +38,130 @@ class WakeEngine:
         on_owner_called: Callable[[], Awaitable[None]],
         *,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        wait: Callable[[asyncio.Event, float], Awaitable[None]] = _wait,
     ) -> None:
         self._store = store
         self._dispatch_wake = dispatch_wake
         self._on_owner_called = on_owner_called
         self._sleep = sleep
-        self._timer: asyncio.Future[None] | None = None
-        self._tasks: set[asyncio.Future[None]] = set()
-        self._renotified: dict[WakeClaim, bool] = {}
+        self._wait = wait
+        self._loop: asyncio.Task[None] | None = None
+        self._dispatches: dict[str, asyncio.Task[None]] = {}
+        self._accepted: set[str] = set()
+        self._continuing: set[str] = set()
         self._changed = asyncio.Event()
 
     async def start(self, continuing: Collection[str]) -> None:
-        """Recover interrupted work before accepting notifications."""
-        if self._timer is None:
-            recovered = await asyncio.to_thread(self._store.recover, continuing)
-            pending = await asyncio.to_thread(self._store.owner_calls)
-            self._timer = self._spawn(self._timers())
-            wakes = tuple(claim for result in recovered for claim in result.wakes)
-            self.notify(Effects(wakes=wakes, calls_owner=bool(pending)))
+        """Recover interrupted work before polling for claims."""
+        if self._loop is None:
+            await asyncio.to_thread(self._store.recover, continuing)
+            self._continuing = set(continuing)
+            self._accepted.clear()
+            self._loop = asyncio.create_task(self._run())
 
     async def stop(self) -> None:
-        """Stop watching deadlines and cancel dispatch attempts."""
-        self._timer = None
-        tasks = tuple(self._tasks)
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        self._renotified.clear()
+        """Stop polling and cancel in-flight dispatch tasks."""
+        if self._loop is not None:
+            tasks = (self._loop, *self._dispatches.values())
+            self._loop = None
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            self._dispatches.clear()
+
+    def notify(self) -> None:
+        """Look for persisted work without waiting for the next poll."""
+        if self._loop is not None:
+            self._changed.set()
 
     async def has_waiting_scope(self, key: ConversationKey) -> bool:
         """Check for a parked scope without blocking the job runtime."""
         return await asyncio.to_thread(self._store.has_waiting_scope, key)
 
-    def notify(self, effects: Effects) -> None:
-        """Deliver committed work and refresh the next deadline while running."""
-        if self._timer is None:
-            return
-        self._changed.set()
-        for claim in effects.wakes:
-            if claim in self._renotified:
-                self._renotified[claim] = True
-            else:
-                self._renotified[claim] = False
-                self._spawn(self._dispatch(claim))
-        if effects.calls_owner:
-            self._spawn(self._call_owner())
+    async def _fire_timers(self) -> bool:
+        ok = True
+        for scope in await asyncio.to_thread(self._store.due_scopes):
+            try:
+                await asyncio.to_thread(self._store.fire_timers, scope)
+            except Exception:
+                logger.exception("coordination_timer_failed", scope_id=scope)
+                ok = False
+        return ok
 
-    async def _call_owner(self) -> None:
-        await self._on_owner_called()
+    def _offer(self, claims: tuple[WakeClaim, ...]) -> None:
+        for activation, task in tuple(self._dispatches.items()):
+            if task.done():
+                del self._dispatches[activation]
+                if not task.cancelled() and (error := task.exception()) is not None:
+                    logger.error("coordination_dispatch_task_failed", activation_id=activation, exc_info=error)
+        self._accepted.intersection_update(claim.activation_id for claim in claims)
+        for claim in claims:
+            activation = claim.activation_id
+            if (
+                activation not in self._accepted
+                and activation not in self._continuing
+                and activation not in self._dispatches
+            ):
+                self._dispatches[activation] = asyncio.create_task(self._dispatch(claim))
 
-    def _spawn(self, work: Awaitable[None]) -> asyncio.Future[None]:
-        task = asyncio.ensure_future(work)
-        self._tasks.add(task)
-        task.add_done_callback(self._done)
-        return task
-
-    def _done(self, task: asyncio.Future[None]) -> None:
-        self._tasks.discard(task)
-        if not task.cancelled() and (error := task.exception()) is not None:
-            logger.error("coordination_task_failed", exc_info=error)
-
-    async def _timers(self) -> None:
+    async def _run(self) -> None:
         delay = 1
+        previous: tuple[tuple[str, int], ...] = ()
         while True:
             self._changed.clear()
-            scope_id = None
             try:
-                for scope_id in await asyncio.to_thread(self._store.due_scopes):
-                    self.notify(await asyncio.to_thread(self._store.fire_timers, scope_id))
-                scope_id = None
+                healthy = await self._fire_timers()
+                self._offer(await asyncio.to_thread(self._store.queued_claims))
+                pending = await asyncio.to_thread(self._store.owner_calls)
+                if pending and pending != previous:
+                    await self._on_owner_called()
+                previous = pending
                 deadline = await asyncio.to_thread(self._store.earliest_deadline_ms)
             except Exception:
-                logger.exception("coordination_timer_store_failed", scope_id=scope_id, retry_seconds=delay)
+                logger.exception("coordination_poll_failed", retry_seconds=delay)
+                healthy = False
+            if not healthy:
                 await self._sleep(delay)
                 delay = min(delay * 2, 60)
                 continue
             delay = 1
-            timeout = None if deadline is None else (deadline - self._store.clock_ms()) / 1000
-            if timeout is None or timeout > 0:
-                with suppress(TimeoutError):
-                    await asyncio.wait_for(self._changed.wait(), timeout)
+            seconds = 30.0 if deadline is None else min(30.0, (deadline - self._store.clock_ms()) / 1000)
+            if seconds > 0:
+                await self._wait(self._changed, seconds)
 
-    async def _dispatch(self, claim: WakeClaim) -> None:  # noqa: C901, PLR0912 - Keep retry and notification ordering together.
+    async def _dispatch(self, claim: WakeClaim) -> None:
         failures = 0
         delay = 1
-        log = logger.bind(scope_id=claim.scope_id, member_name=claim.member_name, activation_id=claim.activation_id)
-        try:
-            while True:
-                self._renotified[claim] = False
-                try:
-                    member = await asyncio.to_thread(self._store.get_member, claim.scope_id, claim.member_name)
-                    if member.status != MemberStatus.QUEUED or member.active_activation_id != claim.activation_id:
-                        return
-                    if member.settling_activation_id is not None:
-                        if self._renotified[claim]:
-                            continue
-                        return
-                    if failures == 6:
-                        result = await asyncio.to_thread(
-                            self._store.settle_activation,
-                            claim.scope_id,
-                            claim.member_name,
-                            claim.activation_id,
-                            outcome="failed",
-                            error="wake dispatch failed",
-                        )
-                        self.notify(result)
-                        return
-                except StaleActivationError:
-                    return
-                except Exception:
-                    log.exception("coordination_dispatch_store_failed", retry_seconds=delay)
-                else:
-                    try:
-                        await self._dispatch_wake(claim)
-                    except DispatchNotReadyError:
-                        pass
-                    except Exception:
-                        failures += 1
-                        log.exception("coordination_wake_dispatch_failed", failures=failures)
-                        if failures == 6:
-                            continue
-                    else:
-                        return
-                await self._sleep(delay)
-                delay = min(delay * 2, 60)
-        finally:
-            self._renotified.pop(claim, None)
+        while True:
+            member = await asyncio.to_thread(self._store.get_member, claim.scope_id, claim.member_name)
+            if (
+                member.status != MemberStatus.QUEUED
+                or member.active_activation_id != claim.activation_id
+                or member.settling_activation_id is not None
+            ):
+                return
+            if failures == 6:
+                await asyncio.to_thread(
+                    self._store.settle_activation,
+                    claim.scope_id,
+                    claim.member_name,
+                    claim.activation_id,
+                    outcome="failed",
+                    error="wake dispatch failed",
+                )
+                self.notify()
+                return
+            try:
+                await self._dispatch_wake(claim)
+            except DispatchNotReadyError:
+                pass
+            except Exception:
+                failures += 1
+                logger.exception("coordination_dispatch_failed", activation_id=claim.activation_id, failures=failures)
+                if failures == 6:
+                    continue
+            else:
+                self._accepted.add(claim.activation_id)
+                return
+            await self._sleep(delay)
+            delay = min(delay * 2, 60)

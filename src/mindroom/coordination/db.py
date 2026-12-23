@@ -49,6 +49,7 @@ CREATE TABLE coord_members (
     last_wake_sender TEXT COLLATE "C", ping_pong_streak BIGINT NOT NULL DEFAULT 0,
     last_summary TEXT, last_error TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY (scope_id, member_name)
 );
+CREATE INDEX coord_queue ON coord_members (scope_id, member_name) WHERE status = 'queued';
 CREATE TABLE coord_events (
     scope_id TEXT COLLATE "C" NOT NULL REFERENCES coord_scopes ON DELETE CASCADE,
     seq BIGINT NOT NULL, event_kind TEXT COLLATE "C" NOT NULL, sender TEXT COLLATE "C" NOT NULL,
