@@ -302,6 +302,38 @@ APPROVAL_TABLES = (
 
 _TABLES = (
     """
+    CREATE TABLE IF NOT EXISTS api_runs (
+        id TEXT PRIMARY KEY NOT NULL,
+        caller TEXT NOT NULL,
+        idempotency_key TEXT NOT NULL,
+        requester_id TEXT,
+        agent TEXT NOT NULL,
+        input TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        state TEXT NOT NULL DEFAULT 'running',
+        cancel_requested BOOLEAN NOT NULL DEFAULT FALSE,
+        owner TEXT NOT NULL,
+        restarts INTEGER NOT NULL DEFAULT 0,
+        idle_restarts INTEGER NOT NULL DEFAULT 0,
+        last_event BIGINT NOT NULL DEFAULT 0,
+        output TEXT,
+        error TEXT,
+        cost_usd DOUBLE PRECISION,
+        created_at TEXT NOT NULL,
+        ended_at TEXT,
+        UNIQUE (caller, idempotency_key)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS api_run_events (
+        run_id TEXT NOT NULL REFERENCES api_runs(id) ON DELETE CASCADE,
+        number BIGINT NOT NULL,
+        kind TEXT NOT NULL,
+        data TEXT NOT NULL,
+        PRIMARY KEY (run_id, number)
+    )
+    """,
+    """
     CREATE TABLE IF NOT EXISTS conversation_goals (
         room_id TEXT NOT NULL,
         thread_id TEXT NOT NULL,
