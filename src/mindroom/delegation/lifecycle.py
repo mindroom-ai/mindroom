@@ -49,6 +49,7 @@ from mindroom.delegation.parent_updates import ParentChannelState, scoped_parent
 from mindroom.delegation.personas import caller_toolkit_names
 from mindroom.delegation.records import DelegationRecordLimitError
 from mindroom.delegation.sessions import (
+    SUBAGENT_STORAGE_CHANGED,
     PausedChildTools,
     load_paused_child_tools,
     reserve_subagent_turn,
@@ -1242,8 +1243,8 @@ def reauthorize_child(
     runtime_paths: RuntimePaths,
     execution_identity: ToolExecutionIdentity | None,
 ) -> Config | str:
-    """Recheck a started child's saved model and caller's grant against live policy."""
-    return authorize_delegation(
+    """Recheck a started child's saved model, storage scope, and caller's grant against live policy."""
+    authorized = authorize_delegation(
         child.caller_agent_name,
         child.child_agent_name,
         task,
@@ -1254,6 +1255,13 @@ def reauthorize_child(
         saved_model=child.requested_model_name,
         grant=delegation_grant(child),
     )
+
+    if not isinstance(authorized, str) and (
+        any(name not in authorized.agents for name in child.storage_bindings)
+        or child.storage_bindings != freeze_delegation_storage(authorized, child.storage_bindings)
+    ):
+        return SUBAGENT_STORAGE_CHANGED
+    return authorized
 
 
 def reload_stopped_child_result(child: DelegationChild, response: RunRecord) -> str | None:

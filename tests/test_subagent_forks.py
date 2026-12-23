@@ -25,6 +25,7 @@ from mindroom.run_metadata_keys import CONTINUED_RUNS_METADATA_KEY
 from mindroom.session_storage.types import ConversationSession
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.worker_routing import agent_workspace_root_path
+from mindroom.workers.models import WorkerSandboxConfig
 from mindroom.workers.runtime import idle_worker_cleanup_owner
 from tests.delegation_helpers import (
     ReportTools,
@@ -67,10 +68,17 @@ class _ForkTools:
     async def child(self, subagent_id: str) -> DelegationChild:
         return await load_subagent(subagent_id, owner=self.owner, config=self.config, runtime_paths=self.paths, depth=0)
 
-    async def reserve_source(self, status: DelegationTerminalStatus = "completed") -> DelegationChild:
+    async def reserve_source(
+        self,
+        status: DelegationTerminalStatus = "completed",
+        *,
+        agent_name: str = "worker",
+        dedicated: bool = False,
+        sandbox: WorkerSandboxConfig | None = None,
+    ) -> DelegationChild:
         source = prepare_child_turn(
             "leader",
-            "worker",
+            agent_name,
             "Source",
             owner=self.owner,
             config=self.config,
@@ -81,6 +89,9 @@ class _ForkTools:
             agent_mode="standard",
             previous=None,
             persona=None,
+            dedicated_worker=dedicated,
+            worker_resource_profile="large" if dedicated else None,
+            worker_sandbox=sandbox,
         )
         source.status = status
         await reserve_subagent_turn(source, owner=self.owner, runtime_paths=self.paths)
@@ -146,12 +157,18 @@ async def test_fork_copies_completed_turns_without_running_their_tools(
     leader = DelegatingLeader(f.config, f.paths, f.owner, agents)
 
     async def fork(task: str, turn: int | None) -> str:
-        args = {"task": task, "fork_of": source_id[:8], "model": "other@high", "at_turn": turn}
+        args = {"task": task, "agent_name": "worker", "fork_of": source_id[:8], "model": "other@high", "at_turn": turn}
         if native:
             reply = await leader.reply(calls(tool_call("run_subagent", task, **args)), answer("Parent"), run_id=task)
             return subagent_id_from_result(answer_of(reply, task).content)
         return subagent_id_from_result(
-            await f.tools.run_subagent(task, fork_of=source_id[:8], model="other@high", at_turn=turn),
+            await f.tools.run_subagent(
+                task,
+                agent_name="worker",
+                fork_of=source_id[:8],
+                model="other@high",
+                at_turn=turn,
+            ),
         )
 
     with tool_runtime_context(f.context):
@@ -236,7 +253,9 @@ async def test_fork_refuses_incomplete_history_before_creating_a_child(
                 summary="Short",
             )
     with tool_runtime_context(f.context):
-        assert diagnostic in direct_failure_text(await f.tools.run_subagent("Branch", fork_of=source.subagent_id))
+        assert diagnostic in direct_failure_text(
+            await f.tools.run_subagent("Branch", agent_name="worker", fork_of=source.subagent_id),
+        )
     assert list((f.paths.storage_root / "subagent_sessions").glob("*.json")) == [
         f.paths.storage_root / "subagent_sessions" / f"{source.subagent_id}.json",
     ]
@@ -281,9 +300,15 @@ async def test_fork_of_fork_keeps_multi_run_turn_boundaries_and_model_provenance
     providers.install(monkeypatch)
     with tool_runtime_context(f.context):
         branch = subagent_id_from_result(
-            await f.tools.run_subagent("Branch", fork_of=source.subagent_id, at_turn=2, model="other@high"),
+            await f.tools.run_subagent(
+                "Branch",
+                agent_name="worker",
+                fork_of=source.subagent_id,
+                at_turn=2,
+                model="other@high",
+            ),
         )
-        nested = await f.tools.run_subagent("Nested", fork_of=branch, at_turn=1)
+        nested = await f.tools.run_subagent("Nested", agent_name="worker", fork_of=branch, at_turn=1)
         child = await f.child(subagent_id_from_result(nested))
     assert providers.built_models == ["other@high", "other@high"]
     branched, nested_request = model.requests
@@ -312,9 +337,15 @@ async def test_bad_fork_arguments_and_other_conversations_do_not_start_a_child(
         for result, diagnostic in (
             (await f.tools.run_subagent("Fork", at_turn=1), "requires fork_of"),
             (await f.tools.run_subagent("Fork", fork_of=source, at_turn=0), "positive integer"),
-            (await f.tools.run_subagent("Fork", fork_of=source, at_turn=2), "only 1 completed turn"),
-            (await f.tools.run_subagent("Fork", fork_of=source, model="blocked"), "model is not allowed"),
-            (await f.tools.run_subagent("Fork", fork_of=source, agent_name="leader"), "different agent"),
+            (
+                await f.tools.run_subagent("Fork", agent_name="worker", fork_of=source, at_turn=2),
+                "only 1 completed turn",
+            ),
+            (
+                await f.tools.run_subagent("Fork", agent_name="worker", fork_of=source, model="blocked"),
+                "model is not allowed",
+            ),
+            (await f.tools.run_subagent("Fork", fork_of=source, agent_name="leader"), 'pass agent_name="worker"'),
         ):
             assert diagnostic in direct_failure_text(result)
     elsewhere = _delegate_runtime_context(
@@ -390,11 +421,20 @@ async def test_authored_forks_inherit_options_but_not_permissions(
             ),
         )
         original = await f.child(source)
-        fork = await f.child(subagent_id_from_result(await tools.run_subagent("Fork", fork_of=source)))
+        fork = await f.child(
+            subagent_id_from_result(
+                await tools.run_subagent(
+                    "Fork",
+                    fork_of=source,
+                    dedicated_worker=True,
+                    resource_profile="small",
+                ),
+            ),
+        )
         assert fork.persona == original.persona
         assert fork.persona is not None
         assert fork.persona.kept_skills == ("notes",)
-        assert (fork.agent_mode, fork.dedicated_worker, fork.worker_resource_profile) == ("minimal", True, "large")
+        assert (fork.agent_mode, fork.dedicated_worker, fork.worker_resource_profile) == ("minimal", True, "small")
         override = await f.child(
             subagent_id_from_result(
                 await tools.run_subagent(
@@ -402,6 +442,7 @@ async def test_authored_forks_inherit_options_but_not_permissions(
                     fork_of=source,
                     minimal=False,
                     system_prompt="New role",
+                    dedicated_worker=False,
                 ),
             ),
         )
@@ -417,7 +458,9 @@ async def test_authored_forks_inherit_options_but_not_permissions(
             skills=("notes",),
         )
         narrow = toolkit(cap)
-        assert "calculator" in direct_failure_text(await narrow.run_subagent("Fork", fork_of=source))
+        assert "calculator" in direct_failure_text(
+            await narrow.run_subagent("Fork", fork_of=source, dedicated_worker=False),
+        )
         capped = await f.child(subagent_id_from_result(await narrow.run_subagent("Fork", fork_of=unlimited)))
         assert capped.persona is not None
         assert capped.persona.tools == ("shell",)
@@ -450,3 +493,80 @@ async def test_prompt_only_caller_does_not_author_an_unmodified_fork(
         fork = await f.child(subagent_id_from_result(await tools.run_subagent("Branch", fork_of=source.subagent_id)))
     assert source.persona is None
     assert fork.persona is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("sandboxed", "dedicated", "sandbox", "refused"),
+    [
+        (False, None, None, True),
+        (True, None, None, True),
+        (True, True, None, True),
+        (True, False, None, False),
+        (True, None, False, False),
+    ],
+    ids=["dedicated-omitted", "sandbox-omitted", "worker-only", "leave-worker", "leave-sandbox"],
+)
+async def test_fork_requires_explicit_worker_choices(
+    fork_tools: _ForkTools,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    sandboxed: bool,
+    dedicated: bool | None,
+    sandbox: bool | None,
+    refused: bool,
+) -> None:
+    """A fork never silently inherits or leaves a sandbox or dedicated placement."""
+    caller = fork_tools.config.agents["leader"]
+    caller.tools = caller.worker_tools = ["shell"]
+    caller.worker_scope = "user_agent"
+    caller.named_workers = 2
+    caller.dedicated_subagent_workers = True
+    paths = replace(
+        fork_tools.paths,
+        process_env={
+            "MINDROOM_WORKER_BACKEND": "kubernetes",
+            "MINDROOM_WORKER_CLEANUP_INTERVAL_SECONDS": "30",
+        },
+    )
+    context = _delegate_runtime_context(fork_tools.config, paths, execution_identity=fork_tools.owner)
+    toolkit = DelegateTools(
+        "leader",
+        paths,
+        fork_tools.config,
+        tmp_path,
+        context.execution_identity,
+        delegation_executor=default_delegation_executor(),
+    )
+    f = replace(fork_tools, paths=paths, context=context, tools=toolkit)
+    saved_sandbox = WorkerSandboxConfig("inputs", mount_read_only=True) if sandboxed else None
+    source = await f.reserve_source(agent_name="leader", dedicated=True, sandbox=saved_sandbox)
+    store = f.storage(source)
+    session = ConversationSession(session_id=source.session_id, kind="agent", owner_id="leader")
+    store.save_run(
+        session,
+        RunRecord(
+            run_id=source.run_id,
+            session_id=source.session_id,
+            agent_id="leader",
+            user_id=f.owner.requester_id,
+            status=RunStatus.completed,
+            messages=[Message(role="assistant", content="Evidence")],
+        ),
+        record_usage=False,
+    )
+    model = ScriptedModel([answer("Branch")])
+    ScriptedAgents({"leader": model}).install(monkeypatch)
+    with idle_worker_cleanup_owner(), tool_runtime_context(context):
+        result = await toolkit.run_subagent(
+            "Branch", fork_of=source.subagent_id, dedicated_worker=dedicated, sandbox=sandbox,
+        )
+    if refused:
+        expected = 'dedicated_worker=true, resource_profile="large"'
+        if sandboxed:
+            expected += ', sandbox=true, mount_dir="inputs", mount_read_only=true'
+        assert expected in direct_failure_text(result)
+        assert not model.requests
+    else:
+        child = await f.child(subagent_id_from_result(result))
+        assert (child.dedicated_worker, child.worker_sandbox) == (False, None)

@@ -6,6 +6,7 @@ a call's arguments the same way; authorizing the resolved target stays with each
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, cast
 
@@ -61,9 +62,6 @@ __all__ = [
     "resolve_fresh_target",
     "resolve_run_subagent_target",
 ]
-
-
-_PLACEMENT_OPTIONS = ("dedicated_worker", "resource_profile", "sandbox", "mount_dir", "mount_read_only")
 
 
 @dataclass(frozen=True)
@@ -266,7 +264,7 @@ async def resolve_follow_up_target(
     return lookup.refusal
 
 
-async def resolve_run_subagent_target(  # noqa: PLR0911
+async def resolve_run_subagent_target(  # noqa: C901, PLR0911
     args: Mapping[str, object],
     *,
     retained: DelegationChild | None = None,
@@ -282,12 +280,10 @@ async def resolve_run_subagent_target(  # noqa: PLR0911
     fork_of, at_turn = args.get("fork_of"), args.get("at_turn")
     cut = None
     source = None
-    if retained is not None:
-        source = retained if retained.forked_from_subagent_id is not None else None
-    elif fork_of is None:
+    if fork_of is None:
         if at_turn is not None:
             return "Cannot delegate: at_turn requires fork_of."
-    else:
+    elif retained is None:
         if owner is None:
             return "Cannot fork subagent: requester authorization is unavailable."
         if not isinstance(fork_of, str) or not fork_of.strip():
@@ -307,6 +303,12 @@ async def resolve_run_subagent_target(  # noqa: PLR0911
         assert source is not None
         if source.status not in TERMINAL_CHILD_STATUSES:
             return SUBAGENT_BUSY
+        if (agent := args.get("agent_name")) is None:
+            agent = caller_name
+        if agent != source.child_agent_name:
+            return f"Cannot fork subagent: it runs as '{source.child_agent_name}'; pass agent_name={json.dumps(source.child_agent_name)}."
+        if refusal := _fork_placement_refusal(args, source):
+            return refusal
         try:
             cut = await verify_subagent_fork_history(source, live_delegation_config(config), runtime_paths, at_turn)
         except SessionForkError as exc:
@@ -325,7 +327,26 @@ async def resolve_run_subagent_target(  # noqa: PLR0911
     return target if isinstance(target, str) else replace(target, fork=cut)
 
 
-def resolve_fresh_target(  # noqa: PLR0911
+def _fork_placement_refusal(args: Mapping[str, object], source: DelegationChild) -> str | None:
+    """Do not carry a worker choice that the call and its approval rules cannot see."""
+    dedicated, sandbox = args.get("dedicated_worker"), args.get("sandbox")
+    if sandbox is not None or dedicated is False or not source.dedicated_worker:
+        return None
+    if dedicated is not None and source.worker_sandbox is None:
+        return None
+    options = ["dedicated_worker=true"]
+    if source.worker_resource_profile is not None:
+        options.append(f"resource_profile={json.dumps(source.worker_resource_profile)}")
+    if (saved := source.worker_sandbox) is not None:
+        options.append("sandbox=true")
+        if saved.mount_dir is not None:
+            options.append(f"mount_dir={json.dumps(saved.mount_dir)}")
+        if saved.mount_read_only:
+            options.append("mount_read_only=true")
+    return f"Cannot fork subagent: name its worker options. To keep them, pass {', '.join(options)}."
+
+
+def resolve_fresh_target(
     args: Mapping[str, object],
     *,
     retained: DelegationChild | None = None,
@@ -346,16 +367,10 @@ def resolve_fresh_target(  # noqa: PLR0911
     child_name, task, minimal = args.get("agent_name"), args.get("task"), args.get("minimal")
     model, title = cast("str | None", args.get("model")), args.get("title")
     if child_name is None:
-        child_name = source.child_agent_name if source is not None else caller_name
+        child_name = caller_name
     if (refusal := _option_refusal(minimal, title)) or not isinstance(child_name, str) or not isinstance(task, str):
         return refusal or "Cannot delegate: task must be a string and agent_name must be a string or null."
-    if source is not None and child_name != source.child_agent_name:
-        return f"Cannot fork as a different agent; omit agent_name or use '{source.child_agent_name}'."
-    parsed = (
-        (source.dedicated_worker, source.worker_resource_profile, source.worker_sandbox)
-        if source is not None and all(args.get(key) is None for key in _PLACEMENT_OPTIONS)
-        else parse_delegation_sandbox(args, runtime_paths=runtime_paths)
-    )
+    parsed = parse_delegation_sandbox(args, runtime_paths=runtime_paths)
     if isinstance(parsed, str):
         return parsed
     dedicated_worker, resource_profile, sandbox = parsed

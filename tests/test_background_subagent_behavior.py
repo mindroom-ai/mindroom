@@ -1584,7 +1584,9 @@ async def test_fork_job_does_not_leave_history_if_it_cannot_start(
                 raise OSError(msg)
 
             monkeypatch.setattr(ConversationStore, "save_replay_seed", refuse_save)
-        fork = tool_call("run_subagent", "fork", task="Branch", fork_of=subagent_id, background_after=0)
+        fork = tool_call(
+            "run_subagent", "fork", task="Branch", agent_name="code", fork_of=subagent_id, background_after=0,
+        )
         response = await conversation.reply(calls(fork), answer("Parent done"))
         payload = str(answer_of(response, "fork").content)
         # A fast failure may reach the parent directly rather than releasing its wait with an ID.
