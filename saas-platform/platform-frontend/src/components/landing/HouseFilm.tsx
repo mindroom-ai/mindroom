@@ -3,7 +3,8 @@
 import { useRef } from 'react'
 import { Play, X } from 'lucide-react'
 
-const FILM_SRC = 'https://github.com/user-attachments/assets/00000000-0000-0000-0000-000000000000'
+// Like the product films, this is a GitHub attachment. It runs 55 seconds; update the button's 0:55 with it.
+const FILM_SRC = 'https://github.com/user-attachments/assets/0e1e5a02-80c4-41bb-8cd8-63553eed1a20'
 
 export function HouseFilm({ className }: { className: string }) {
   const dialogRef = useRef<HTMLDialogElement>(null)
@@ -16,9 +17,8 @@ export function HouseFilm({ className }: { className: string }) {
         className={`${className} cursor-pointer`}
         onClick={() => {
           dialogRef.current?.showModal()
-          // If the browser refuses to play, the native controls are still available.
+          // If playback is blocked, leave the native controls available.
           videoRef.current?.play().catch(() => {})
-          videoRef.current?.focus({ preventScroll: true })
         }}
       >
         <Play aria-hidden="true" className="size-4 shrink-0 fill-current" />
@@ -32,8 +32,9 @@ export function HouseFilm({ className }: { className: string }) {
           if (event.target === event.currentTarget) event.currentTarget.close()
         }}
         onClose={() => videoRef.current?.pause()}
-        className="fixed inset-0 size-full max-h-none max-w-none place-items-center overflow-auto overscroll-contain bg-night/95 [--focus-ring:var(--color-brand-200)] backdrop:bg-transparent open:grid sm:px-6"
+        className="size-full max-h-none max-w-none overscroll-contain bg-night/95 [--focus-ring:var(--color-brand-200)] backdrop:bg-transparent open:grid open:place-items-center sm:px-6"
       >
+        {/* The first frame is a CSS background because browsers fetch a poster even in a closed dialog. */}
         <video
           ref={videoRef}
           src={FILM_SRC}
