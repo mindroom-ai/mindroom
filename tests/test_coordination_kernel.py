@@ -327,11 +327,12 @@ def test_cost_and_member_limits(
 def test_ordered_claims_and_no_extra_turns(store: CoordinationStore) -> None:
     """One budget slot goes to the first waiter in name order."""
     scope = new_scope(store, max_total_wakes=4)
-    for name in ("z", "a", "m"):
+    sender = worker(store, scope, "m")
+    for name in ("z", "a"):
         turn = worker(store, scope, name)
         store.check_and_park(scope, name, ("message",), activation_id=turn)
         store.settle_activation(scope, name, turn, outcome="completed")
-    burst = store.send(scope, "m", ("*",), "one")
+    burst = store.send(scope, "m", ("*",), "one", activation_id=sender)
     (claim,) = burst.wakes
     assert claim.member_name == "a"
     assert [(entry.member_name, entry.reason) for entry in burst.denied_wakes] == [("z", "scope_wake_limit")]
@@ -482,3 +483,17 @@ def test_eventless_worker_claim_rearms_quiescence(store: CoordinationStore) -> N
     second = worker(store, scope, "b")
     assert store.check_and_park(scope, "b", ("direct",), activation_id=second).calls_owner
     assert [event.event_kind for event in store.read_history(scope)] == [CoordEventKind.SCOPE_QUIESCENT] * 2
+
+
+def test_worker_cannot_write_without_activation(store: CoordinationStore) -> None:
+    """A worker must present its running activation for every turn write."""
+    scope = new_scope(store)
+    worker(store, scope, "w")
+    for operation in (
+        lambda: store.send(scope, "w", ("owner",), "mail"),
+        lambda: store.set_state(scope, "w", "key", 1),
+        lambda: store.commit_cursor(scope, "w", 0),
+    ):
+        with pytest.raises(StaleActivationError):
+            operation()
+    assert not store.read_history(scope)

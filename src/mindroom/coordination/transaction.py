@@ -131,10 +131,13 @@ class Transaction:
 
     def require_writer(self, name: str, activation_id: str | None) -> None:
         """Require an open scope and, for a worker turn, a running activation."""
-        if activation_id is None:
-            self.require_open()
-        else:
+        if activation_id is not None:
             self.fence(name, activation_id, MemberStatus.RUNNING)
+            return
+        self.require_open()
+        if name not in (OWNER, SYSTEM):
+            msg = f"Missing activation for {name}"
+            raise StaleActivationError(msg)
 
     def add(
         self,
