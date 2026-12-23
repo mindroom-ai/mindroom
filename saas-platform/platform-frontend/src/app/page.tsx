@@ -637,7 +637,7 @@ export default function LandingPage() {
       </section>
 
       <section className="grid overflow-hidden bg-dusk-ground text-cream [--focus-ring:var(--color-cream)]">
-        <img src="/house/dusk.avif" alt="" width={2560} height={1097} loading="lazy" decoding="async" className="col-start-1 row-start-2 -mt-[100px] h-[560px] w-full object-cover object-[89%_100%] [mask-image:linear-gradient(transparent,#000_16%,#000_88%,transparent)] lg:row-start-1 lg:mt-0 lg:aspect-[3024/1296] lg:h-auto" />
+        <img src="/house/dusk.avif" alt="" width={2560} height={1097} loading="lazy" decoding="async" className="col-start-1 row-start-2 -mt-[100px] h-[560px] w-full object-cover object-[86%_100%] [mask-image:linear-gradient(transparent,#000_16%,#000_88%,transparent)] lg:row-start-1 lg:mt-0 lg:aspect-[3024/1296] lg:h-auto" />
         <div className="relative col-start-1 row-start-1 self-start">
           <div className={`${containerClass} pt-14 lg:pt-[4vw]`}>
             <h2 className={`${titleClass} text-[clamp(2.6rem,5.4vw,5rem)]`}>
