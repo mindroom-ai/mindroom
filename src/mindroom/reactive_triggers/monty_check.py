@@ -173,7 +173,7 @@ async def _probe_monty_script_check_source(source: str, *, timeout_seconds: int)
         raise MontyScriptCheckError(msg) from exc
 
 
-async def _probe_monty_auto_compatibility(source: str, *, timeout_seconds: int) -> None:
+async def _prefer_worker_in_auto(source: str, *, timeout_seconds: int) -> bool:
     tree = ast.parse(source)
     state_loads: set[ast.Name] = set()
     supported_state_uses: set[ast.expr] = set()
@@ -192,11 +192,14 @@ async def _probe_monty_auto_compatibility(source: str, *, timeout_seconds: int) 
             case ast.Import() | ast.ImportFrom() if node not in module_statements:
                 nested_imports.append(ast.unparse(node))
     if state_loads - supported_state_uses:
-        msg = "Bare `state` may behave differently in Monty; use `state.keys()` for truth tests, size, or iteration."
-        raise MontyScriptCheckError(msg)
+        return True
     if nested_imports:
         # Probe imports separately so their bindings do not change module loading.
-        await _probe_monty_script_check_source("\n".join(nested_imports), timeout_seconds=timeout_seconds)
+        try:
+            await _probe_monty_script_check_source("\n".join(nested_imports), timeout_seconds=timeout_seconds)
+        except MontyScriptCheckError:
+            return True
+    return False
 
 
 async def resolve_script_check_source(
@@ -213,9 +216,13 @@ async def resolve_script_check_source(
     source, digest = validate_script_check_source(await read_source())
     if selected == "worker":
         return source, digest, "worker"
+    if (
+        selected == "auto"
+        and check_script_check_access(config, runtime_paths, agent_name) is None
+        and await _prefer_worker_in_auto(source, timeout_seconds=policy.script_check_timeout_seconds)
+    ):
+        return source, digest, "worker"
     try:
-        if selected == "auto":
-            await _probe_monty_auto_compatibility(source, timeout_seconds=policy.script_check_timeout_seconds)
         await _probe_monty_script_check_source(source, timeout_seconds=policy.script_check_timeout_seconds)
     except MontyScriptCheckError as exc:
         hint = f"Monty could not load this check:\n{exc}"

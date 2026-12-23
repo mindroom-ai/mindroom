@@ -1328,7 +1328,8 @@ async def test_unsupported_worker_backend_rejected_at_create_and_reenable(tmp_pa
         ("auto", True, False, "def check():\n    if not state:\n        return None\n", "worker"),
         ("auto", True, False, "def check():\n    import socket\n", "worker"),
         ("monty", True, False, "def check():\n    import socket\n", "monty"),
-        ("auto", False, False, "def check():\n    return len(state)\n", "Bare `state`"),
+        ("auto", False, False, "def check():\n    return len(state)\n", "monty"),
+        ("auto", False, False, "def check():\n    state = {}\n    return len(state)\n", "monty"),
         (
             "auto",
             True,
