@@ -65,6 +65,8 @@ _MODEL_DEFAULTED_CHILD_FIELDS: dict[str, object] = {
     "workflow_node_key": None,
     "workflow_generation": None,
     "workflow_fork_policy": None,
+    "forked_from_subagent_id": None,
+    "forked_at_turn": None,
     "max_cost_usd": None,
     "budget_stopped": False,
     "node_timeout_seconds": None,

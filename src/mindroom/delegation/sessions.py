@@ -35,6 +35,7 @@ if TYPE_CHECKING:
 __all__ = [
     "SUBAGENT_BUSY",
     "SUBAGENT_PREFIX_PATTERN",
+    "SUBAGENT_STORAGE_CHANGED",
     "PausedChildTools",
     "SubagentSessionError",
     "load_paused_child_tools",
@@ -48,6 +49,7 @@ __all__ = [
 ]
 
 _UNAVAILABLE = "Subagent ID is not available in this conversation."
+SUBAGENT_STORAGE_CHANGED = "Subagent storage scope changed; start a new subagent."
 SUBAGENT_BUSY = "Subagent is busy or awaiting approval. Finish its current turn before sending a follow-up."
 _SUBAGENT_ID_PATTERN = re.compile(r"[a-f0-9]{32}")
 SUBAGENT_PREFIX_PATTERN = re.compile(r"[a-f0-9]{8,31}")
@@ -208,8 +210,7 @@ async def load_subagent(
         msg = "Subagent target or caller is no longer configured."
         raise SubagentSessionError(msg, unavailable=False)
     if child.storage_bindings != freeze_delegation_storage(config, child.storage_bindings):
-        msg = "Subagent storage scope changed; start a new subagent."
-        raise SubagentSessionError(msg, unavailable=False)
+        raise SubagentSessionError(SUBAGENT_STORAGE_CHANGED, unavailable=False)
     return child
 
 
