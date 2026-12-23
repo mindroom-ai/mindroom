@@ -77,7 +77,10 @@ class WakeEngine:
                 self._renotified[claim] = False
                 self._spawn(self._dispatch(claim))
         if effects.calls_owner:
-            self._spawn(self._on_owner_called())
+            self._spawn(self._call_owner())
+
+    async def _call_owner(self) -> None:
+        await self._on_owner_called()
 
     def _spawn(self, work: Awaitable[None]) -> asyncio.Future[None]:
         task = asyncio.ensure_future(work)

@@ -56,7 +56,7 @@ if TYPE_CHECKING:
 
 _SEND = TypeAdapter(SendResult)
 _PARK = TypeAdapter(ParkResult)
-_STATE_WRITE = TypeAdapter(StateWriteResult)
+_STATE = TypeAdapter(StateWriteResult)
 
 
 class CoordinationStore:
@@ -269,34 +269,31 @@ class CoordinationStore:
     ) -> SendResult:
         """Write a message and claim any wakes it triggers."""
 
-        def send(tx: Transaction) -> SendResult:
-            def append() -> SendResult:
-                if sender != SYSTEM:
-                    tx.member(sender)
-                targets = tuple(dict.fromkeys(map(clean_text, recipients)))
-                if not targets:
-                    msg = "A message needs a recipient"
+        def append(tx: Transaction) -> SendResult:
+            if sender != SYSTEM:
+                tx.member(sender)
+            targets = tuple(dict.fromkeys(map(clean_text, recipients)))
+            if not targets:
+                msg = "A message needs a recipient"
+                raise CoordinationError(msg)
+            for target in targets:
+                if target != "*" and tx.member(target).status == Status.CANCELLED:
+                    msg = f"Member is cancelled: {target}"
                     raise CoordinationError(msg)
-                for target in targets:
-                    if target != "*" and tx.member(target).status == Status.CANCELLED:
-                        msg = f"Member is cancelled: {target}"
-                        raise CoordinationError(msg)
-                if sender == OWNER and source_event_id is not None:
-                    tx.update_scope("source_event_id = ?", clean_text(source_event_id))
-                return SendResult(
-                    tx.emit(
-                        CoordEventKind.MESSAGE,
-                        sender,
-                        targets,
-                        body=clean_text(body),
-                        topic=clean_text(topic),
-                        activation_id=activation_id,
-                    ),
-                )
+            if sender == OWNER and source_event_id is not None:
+                tx.update_scope("source_event_id = ?", clean_text(source_event_id))
+            return SendResult(
+                tx.emit(
+                    CoordEventKind.MESSAGE,
+                    sender,
+                    targets,
+                    body=clean_text(body),
+                    topic=clean_text(topic),
+                    activation_id=activation_id,
+                ),
+            )
 
-            return tx.operation(sender, activation_id, "send", clean_text(op_id), _SEND, append)
-
-        return self._write(scope_id, send)
+        return self._write(scope_id, Transaction.operation, sender, activation_id, "send", op_id, _SEND, append)
 
     def check_and_park(
         self,
@@ -306,51 +303,39 @@ class CoordinationStore:
         *,
         activation_id: str,
         deadline_ms: int | None = None,
-        limit: int = 50,
         op_id: str | None = None,
     ) -> ParkResult:
-        """Read unread mail or install a wait without releasing the scope lock."""
+        """Install a wait only when no visible unread event matches it."""
 
-        def check(tx: Transaction) -> ParkResult:
-            def park() -> ParkResult:
-                parsed = tuple(WakeCondition.parse(clean_text(condition)) for condition in conditions)
-                if not parsed and deadline_ms is None:
-                    msg = "A park needs a condition or deadline"
-                    raise CoordinationError(msg)
-                after, _ = tx.cursor(member_name)
-                unread = (event for event in tx.events(after) if visible(event, member_name))
-                page = tuple(islice(unread, limit))
-                if any(wakes(parsed, event, member_name) for event in page) or any(
-                    wakes(parsed, event, member_name) for event in unread
-                ):
-                    tx.stage(member_name, page)
-                    return ParkResult(False, unread_events=page)
-                tx.update_member(
-                    member_name,
-                    "status = 'parked', active_activation_id = NULL, settling_activation_id = ?",
-                    activation_id,
-                )
-                tx.sql(
-                    """INSERT INTO coord_subscriptions (scope_id, member_name, conditions_json, after_seq,
-                       deadline_ms, created_at) VALUES (?, ?, ?, ?, ?, ?)""",
-                    member_name,
-                    json.dumps(list(map(str, parsed))),
-                    after,
-                    deadline_ms,
-                    tx.now,
-                )
-                tx.check_quiescence()
-                return ParkResult(True)
-
-            return tx.operation(member_name, activation_id, "park", clean_text(op_id), _PARK, park)
+        def park(tx: Transaction) -> ParkResult:
+            parsed = tuple(WakeCondition.parse(clean_text(condition)) for condition in conditions)
+            if not parsed and deadline_ms is None:
+                msg = "A park needs a condition or deadline"
+                raise CoordinationError(msg)
+            after, _ = tx.cursor(member_name)
+            if any(wakes(parsed, event, member_name) for event in tx.events(after)):
+                return ParkResult(False)
+            tx.update_member(
+                member_name,
+                "status = 'parked', active_activation_id = NULL, settling_activation_id = ?",
+                activation_id,
+            )
+            tx.sql(
+                """INSERT INTO coord_subscriptions (scope_id, member_name, conditions_json, after_seq,
+                   deadline_ms, created_at) VALUES (?, ?, ?, ?, ?, ?)""",
+                member_name,
+                json.dumps(list(map(str, parsed))),
+                after,
+                deadline_ms,
+                tx.now,
+            )
+            tx.check_quiescence()
+            return ParkResult(True)
 
         if member_name == OWNER:
             msg = "The owner cannot park"
             raise CoordinationError(msg)
-        if limit < 1:
-            msg = "The inbox limit must be positive"
-            raise CoordinationError(msg)
-        return self._write(scope_id, check)
+        return self._write(scope_id, Transaction.operation, member_name, activation_id, "park", op_id, _PARK, park)
 
     def read_inbox(
         self,
@@ -382,10 +367,7 @@ class CoordinationStore:
         """Commit only a cursor that was staged in this activation."""
 
         def commit(tx: Transaction) -> Effects:
-            if activation_id is None:
-                tx.require_open()
-            else:
-                tx.fence(member_name, activation_id, Status.RUNNING)
+            tx.require_writer(member_name, activation_id)
             last, staged = tx.cursor(member_name)
             if up_to_seq > staged:
                 msg = "Cannot commit past the staged cursor"
@@ -436,23 +418,12 @@ class CoordinationStore:
         op_id: str | None = None,
     ) -> StateWriteResult:
         """Update a shared value if its version still matches."""
-        return self._write(
-            scope_id,
-            lambda tx: tx.operation(
-                member_name,
-                activation_id,
-                "state",
-                clean_text(op_id),
-                _STATE_WRITE,
-                lambda: tx.set_state(
-                    member_name,
-                    clean_text(key),
-                    json.dumps(clean_json(value), allow_nan=False),
-                    expected_version,
-                    activation_id,
-                ),
-            ),
-        )
+
+        def save(tx: Transaction) -> StateWriteResult:
+            encoded = json.dumps(clean_json(value), allow_nan=False)
+            return tx.set_state(member_name, clean_text(key), encoded, expected_version, activation_id)
+
+        return self._write(scope_id, Transaction.operation, member_name, activation_id, "state", op_id, _STATE, save)
 
     def due_scopes(self) -> tuple[str, ...]:
         """Find scopes with a deadline to check under their write lock."""

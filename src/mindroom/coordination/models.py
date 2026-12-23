@@ -204,10 +204,9 @@ class SendResult(Effects):
 
 @dataclass(frozen=True)
 class ParkResult(Effects):
-    """A new subscription or the next page of unread events."""
+    """Whether the member parked or has mail to read."""
 
     parked: bool
-    unread_events: tuple[CoordEvent, ...] = ()
 
 
 @dataclass(frozen=True)

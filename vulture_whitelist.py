@@ -512,5 +512,4 @@ _.mark_running
 _.open_scope
 _.read_history
 _.read_inbox
-_.unread_events
 WakeEngine

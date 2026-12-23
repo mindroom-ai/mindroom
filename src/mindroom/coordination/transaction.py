@@ -28,6 +28,7 @@ from mindroom.coordination.models import (
     WakeDenied,
     addressed_to,
     calls_owner,
+    clean_text,
     wakes,
 )
 
@@ -127,6 +128,13 @@ class Transaction:
             msg = f"Stale activation for {name}"
             raise StaleActivationError(msg)
         return member
+
+    def require_writer(self, name: str, activation_id: str | None) -> None:
+        """Require an open scope and, for a worker turn, a running activation."""
+        if activation_id is None:
+            self.require_open()
+        else:
+            self.fence(name, activation_id, MemberStatus.RUNNING)
 
     def add(
         self,
@@ -405,21 +413,19 @@ class Transaction:
         kind: str,
         op_id: str | None,
         adapter: TypeAdapter[T],
-        action: Callable[[], T],
+        action: Callable[[Transaction], T],
     ) -> T:
         """Replay a recorded result before looking at the activation fence."""
         if op_id is not None:
+            op_id = clean_text(op_id)
             row = self.sql("SELECT * FROM coord_ops WHERE scope_id = ? AND op_id = ?", op_id).fetchone()
             if row is not None:
                 if (row["member_name"], row["op_kind"], row["activation_id"]) != (member, kind, activation_id):
                     msg = f"Coordination op_id is already used: {op_id}"
                     raise CoordinationError(msg)
                 return adapter.validate_json(row["result_json"])
-        if activation_id is None:
-            self.require_open()
-        else:
-            self.fence(member, activation_id, MemberStatus.RUNNING)
-        result = self.result(action())
+        self.require_writer(member, activation_id)
+        result = self.result(action(self))
         if op_id is not None:
             self.sql(
                 "INSERT INTO coord_ops (scope_id, op_id, member_name, op_kind, activation_id, result_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",

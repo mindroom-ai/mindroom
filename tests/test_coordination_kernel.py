@@ -106,11 +106,11 @@ def test_send_park_race(database: Path | ResolvedStoreDatabase, store: Coordinat
             if park.parked:
                 assert store.get_member(scope, "w").status == MemberStatus.QUEUED
             else:
-                assert [event.body for event in park.unread_events] == ["hello"]
+                assert [event.body for event in store.read_inbox(scope, "w")] == ["hello"]
 
 
 def test_visibility_and_full_fast_path(store: CoordinationStore) -> None:
-    """Private topics stay private, and a match beyond the first page stages earlier mail."""
+    """A match beyond the first page leaves the cursor untouched and mail intact."""
     scope = new_scope(store)
     store.add_member(scope, "elsewhere", "helper", request={})
     store.send(scope, "owner", ("elsewhere",), "private", topic="ready")
@@ -118,13 +118,16 @@ def test_visibility_and_full_fast_path(store: CoordinationStore) -> None:
     for index in range(60):
         store.send(scope, "owner", ("*",), str(index))
     awaited = store.send(scope, "owner", ("w",), "match", topic="ready").event
-    assert "after_seq" not in inspect.signature(store.check_and_park).parameters
+    assert not {"after_seq", "limit"} & inspect.signature(store.check_and_park).parameters.keys()
     park = store.check_and_park(scope, "w", ("topic:ready",), activation_id=turn)
     assert not park.parked
-    assert [event.body for event in park.unread_events] == [str(i) for i in range(50)]
-    with pytest.raises(CoordinationError):
+    with pytest.raises(CoordinationError, match="staged cursor"):
+        store.commit_cursor(scope, "w", 2, activation_id=turn)
+    first = store.read_inbox(scope, "w")
+    assert [event.body for event in first] == [str(i) for i in range(50)]
+    with pytest.raises(CoordinationError, match="staged cursor"):
         store.commit_cursor(scope, "w", awaited.seq, activation_id=turn)
-    store.commit_cursor(scope, "w", park.unread_events[-1].seq, activation_id=turn)
+    store.commit_cursor(scope, "w", first[-1].seq, activation_id=turn)
     second = store.read_inbox(scope, "w")
     assert [event.body for event in second] == [*(str(i) for i in range(50, 60)), "match"]
     store.commit_cursor(scope, "w", awaited.seq, activation_id=turn)
