@@ -14992,6 +14992,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.delegation.audit"
 depends_on = [
+    "mindroom.delegation.storage",
     "mindroom.logging_config",
     "mindroom.ai_run_metadata",
     "mindroom.delegation.records",
@@ -15016,6 +15017,7 @@ depends_on = [
     "mindroom.usage.turn",
 ]
 visibility = [
+    "mindroom.delegation.audit",
     "mindroom.custom_tools.delegate",
     "mindroom.delegation.execution",
     "mindroom.delegation.fork_policy",

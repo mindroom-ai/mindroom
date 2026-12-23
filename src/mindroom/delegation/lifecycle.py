@@ -1525,6 +1525,7 @@ def prepare_child_turn(
         subagent_id, previous_delegation_id = delegation_id, None
         forked_from_subagent_id = fork.source_subagent_id if fork is not None else None
         forked_at_turn = fork.at_turn if fork is not None else None
+        bindings = fork.storage_bindings if fork is not None else {}
     else:
         session_id = previous.session_id
         identity = child_execution_identity(previous)
@@ -1537,6 +1538,7 @@ def prepare_child_turn(
             previous.worker_sandbox,
         )
         title = previous.title
+        bindings = previous.storage_bindings
         forked_from_subagent_id, forked_at_turn = previous.forked_from_subagent_id, previous.forked_at_turn
     # Each turn checks the budget against the requested model, so a follow-up recovers once spend is under the cap.
     with team_ai_policy_scope(live_delegation_config(config), (caller_name, agent_name)):
@@ -1567,7 +1569,7 @@ def prepare_child_turn(
         subagent_id=subagent_id,
         previous_delegation_id=previous_delegation_id,
         parent_requirement_id=parent_requirement_id,
-        storage_bindings=freeze_delegation_storage(config, (caller_name, agent_name)),
+        storage_bindings=bindings or freeze_delegation_storage(config, (caller_name, agent_name)),
         agent_mode=agent_mode,
         persona=persona,
         dedicated_worker=dedicated_worker,

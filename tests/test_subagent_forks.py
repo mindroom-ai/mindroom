@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 import pytest
 
+from mindroom.ai import run_delegated_child_response
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.models import ModelConfig, ReasoningConfig
 from mindroom.custom_tools.delegate import DelegateTools
@@ -649,3 +651,56 @@ async def test_delegation_lookup_refuses_a_source_whose_storage_moved_since_buil
         )
     assert len(model.requests) == 1
     assert direct_failure_text(result) == "Subagent storage scope changed; start a new subagent."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("native", [False, True], ids=["direct", "native"])
+@pytest.mark.parametrize("fork", [True, False], ids=["private-fork", "shared-follow-up"])
+async def test_delegated_history_keeps_its_scope_during_lookup(
+    fork_tools: _ForkTools,
+    monkeypatch: pytest.MonkeyPatch,
+    native: bool,
+    fork: bool,
+) -> None:
+    """A reload after lookup begins cannot move history or run without it."""
+    f = fork_tools
+    private = AgentPrivateConfig(per="user", root="private_notes")
+    f.config.agents["worker"].private = private if fork else None
+    live = f.config
+    context = replace(f.context, config_provider=lambda: live)
+    model = ScriptedModel([answer("Source evidence"), answer("Must not run")])
+    other = ScriptedModel([answer("Must not switch")])
+    providers = ScriptedAgents({"worker": model, "other@high": other, "leader": ScriptedModel([])})
+    providers.install(monkeypatch)
+    leader = DelegatingLeader(f.config, f.paths, f.owner, providers)
+
+    def reload() -> None:
+        nonlocal live
+        live = f.config.model_copy(deep=True)
+        live.agents["worker"].private = None if fork else private
+
+    with tool_runtime_context(context):
+        source_id = subagent_id_from_result(await f.tools.run_subagent("Start", agent_name="worker"))
+        source = await f.child(source_id)
+        prefix = source_id[:8]
+        if native:
+            call = (
+                tool_call("run_subagent", "child", task="Branch", agent_name="worker", fork_of=prefix)
+                if fork
+                else tool_call("continue_subagent", "child", subagent_id=prefix, message="Next", model="other@high")
+            )
+            turn = await leader.turn(calls(call), answer("Done"))
+            asyncio.get_running_loop().call_soon(reload)
+            reply = await leader.drive(turn, run_delegated_child_response)
+            result = str(answer_of(reply, "child").content)
+        else:
+            asyncio.get_running_loop().call_soon(reload)
+            outcome = (
+                await f.tools.run_subagent("Branch", agent_name="worker", fork_of=prefix)
+                if fork
+                else await f.tools.continue_subagent(prefix, "Next", model="other@high")
+            )
+            result = outcome if isinstance(outcome, str) else direct_failure_text(outcome)
+    new_store = open_child_storage(live, f.paths, child_execution_identity(source))
+    assert (len(model.requests) + len(other.requests), new_store.list_updated_sessions(since=0)) == (1, [])
+    assert "Subagent storage scope changed; start a new subagent." in result

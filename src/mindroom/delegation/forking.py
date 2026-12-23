@@ -11,7 +11,12 @@ from uuid import uuid4
 
 from mindroom.delegation.fork_policy import SessionForkError
 from mindroom.delegation.state import child_execution_identity
-from mindroom.delegation.storage import delegation_storage_config, open_child_storage, probe_child_storage
+from mindroom.delegation.storage import (
+    delegation_storage_config,
+    freeze_delegation_storage,
+    open_child_storage,
+    probe_child_storage,
+)
 from mindroom.history.run_visibility import replays_in_scope
 from mindroom.history.types import history_scope_state_from_metadata, owner_scope
 from mindroom.llm.message_meta import UNSET
@@ -115,7 +120,7 @@ async def save_fork_seed(
     session = ConversationSession(session_id=child.session_id, kind="agent", owner_id=child.child_agent_name)
     try:
         await run_session_storage_operation(
-            partial(open_child_storage, config, paths, identity),
+            partial(open_child_storage, delegation_storage_config(config, child.storage_bindings), paths, identity),
             lambda store: store.save_replay_seed(session, runs),
             session_id=child.session_id,
         )
@@ -146,6 +151,7 @@ class SubagentForkCut:
     """A verified prefix of one subagent's completed turns."""
 
     source_subagent_id: str
+    storage_bindings: dict[str, dict[str, object]]
     turns: tuple[tuple[RunRecord, ...], ...]
 
     @property
@@ -184,7 +190,11 @@ def _read_subagent_fork_history(
     at_turn: int | None,
 ) -> SubagentForkCut:
     identity = child_execution_identity(source)
-    store = probe_child_storage(delegation_storage_config(config, source.storage_bindings), paths, identity)
+    bindings = source.storage_bindings or freeze_delegation_storage(
+        config,
+        (source.caller_agent_name, source.child_agent_name),
+    )
+    store = probe_child_storage(delegation_storage_config(config, bindings), paths, identity)
     session = None if store is None else store.load_session(source.session_id)
     if session is None or session.kind != "agent" or session.owner_id != source.child_agent_name:
         msg = "Cannot fork subagent: its session history is unavailable."
@@ -206,7 +216,7 @@ def _read_subagent_fork_history(
         if reason := copy_refusal_reason(run, pruned):
             msg = f"Cannot fork subagent: its session history contains {reason}."
             raise SessionForkError(msg)
-    return SubagentForkCut(source.subagent_id, prefix)
+    return SubagentForkCut(source.subagent_id, bindings, prefix)
 
 
 async def verify_subagent_fork_history(

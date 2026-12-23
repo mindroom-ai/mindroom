@@ -1189,9 +1189,10 @@ def _validate_child_scope(
     caller_identity: ToolExecutionIdentity,
     config: Config,
     depth: int,
+    fresh: bool,
 ) -> None:
     """Reject retained children whose storage, owner, or parent requirement changed."""
-    if child.storage_bindings != freeze_delegation_storage(config, child.storage_bindings):
+    if not fresh and child.storage_bindings != freeze_delegation_storage(config, child.storage_bindings):
         msg = "Delegation storage scope changed while awaiting approval"
         raise RuntimeError(msg)
     if replace(child_execution_identity(child), thread_id=caller_identity.resolved_thread_id) != replace(
@@ -1469,6 +1470,7 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
                 caller_identity=caller_identity,
                 config=authorization,
                 depth=delegation_depth,
+                fresh=fresh,
             )
             try:
                 if fresh:
