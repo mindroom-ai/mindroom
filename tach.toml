@@ -10849,6 +10849,8 @@ depends_on = [
     "mindroom.agent_loop.helper",
     "mindroom.config.main",
     "mindroom.constants",
+    "mindroom.embeddings.base",
+    "mindroom.embeddings.factory",
     "mindroom.entity_directory",
     "mindroom.file_access",
     "mindroom.llm",

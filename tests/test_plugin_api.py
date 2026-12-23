@@ -16,17 +16,22 @@ import json
 import pkgutil
 from dataclasses import replace
 from datetime import datetime
+from functools import partial
 from typing import TYPE_CHECKING, Literal, get_origin, get_type_hints
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import nio
+import ollama
 import pytest
 import typing_extensions
 from aiohttp import ClientError
 from fastapi import HTTPException
 
 from mindroom import plugin_api, plugin_http, plugin_testing
+from mindroom.ai_policy import AIPolicyError
 from mindroom.api import room_reads
+from mindroom.embeddings import ollama_embedder
 from mindroom.history.types import HistoryScope
 from mindroom.message_target import MessageTarget
 from mindroom.tool_system import plugin_imports
@@ -34,7 +39,12 @@ from mindroom.tool_system.progress import tool_progress_reporter
 from tests.access_schema_support import membership_config, membership_index
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.identity_helpers import entity_ids
-from tests.runtime_fixture_helpers import make_conversation_reader_mock, make_relation_lookup, runtime_paths_for
+from tests.runtime_fixture_helpers import (
+    make_conversation_reader_mock,
+    make_relation_lookup,
+    runtime_paths_for,
+    test_runtime_paths,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -103,6 +113,7 @@ _EXPORTS = [
     "CurrentCall",
     "CustomEventContext",
     "Done",
+    "Embedder",
     "EnrichmentItem",
     "EventSource",
     "EventSourceAccessDenial",
@@ -225,6 +236,7 @@ _EXPORTS = [
     "atlassian_connection_oauth_provider",
     "automation",
     "automation_threads",
+    "build_embedder",
     "build_model_provider",
     "build_oauth_connect_instruction",
     "canonical_human_requester_id",
@@ -503,6 +515,7 @@ _SIGNATURES = {
     "atlassian_connection_oauth_provider": "(connection)",
     "automation": "(name, *, requires_file_memory)",
     "automation_threads": "(runtime_paths)",
+    "build_embedder": "(config, runtime_paths)",
     "build_model_provider": "(config, runtime_paths, model_name, *, execution_identity, purpose)",
     "build_oauth_connect_instruction": "(provider, connect_url)",
     "canonical_human_requester_id": "(user_id, config, runtime_paths)",
@@ -644,6 +657,11 @@ _SEND_MESSAGE = (
     "(self, room_id, text, *, thread_id, extra_content, trigger_dispatch, mentions, wake_mentioned, requester_id)"
 )
 _MEMBERS = {
+    "mindroom.plugin_api.Embedder": {
+        "sends_batches": "property",
+        "embed": "(self, texts, *, purpose)",
+        "aembed": "(self, texts, *, purpose)",
+    },
     "mindroom.plugin_api.MemoryProvider": {
         "context_label": "property",
         "capabilities": "property",
@@ -945,7 +963,7 @@ _ELSEWHERE_SIGNATURES = {
 }
 
 # The plugin API version these pins describe, and their digest.
-_PINNED_VERSION = ((1, 72), "53b1de6da4ef72a4b4e4b4130560d3e08c3062553c7aca70247e535573bb3851")
+_PINNED_VERSION = ((1, 73), "5b8de50e47491882b6b5727d349816a9d88f0f89fc21a2bf1d656c973ede851c")
 
 
 def _is_enum(obj: object) -> bool:
@@ -970,6 +988,35 @@ def test_plugin_api_exports_exactly_the_supported_names() -> None:
     """Adding or removing a supported name is a deliberate change to this list."""
     assert plugin_api.__all__ == _EXPORTS
     assert all(hasattr(plugin_api, name) for name in plugin_api.__all__)
+
+
+@pytest.mark.asyncio
+async def test_build_embedder_uses_the_configured_model(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The public builder embeds queries and documents through the configured provider."""
+    config = plugin_api.Config.model_validate(
+        {"memory": {"embedder": {"provider": "ollama", "config": {"model": "nomic-embed-text"}}}},
+    )
+    vectors = {"query": [0.1], "first": [0.2], "second": [0.3]}
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        data = json.loads(request.content)
+        assert data["model"] == "nomic-embed-text"
+        return httpx.Response(200, json={"model": data["model"], "embeddings": [vectors[data["input"]]]})
+
+    transport = httpx.MockTransport(handle)
+    monkeypatch.setattr(ollama_embedder, "AsyncClient", partial(ollama.AsyncClient, transport=transport))
+    embedder: plugin_api.Embedder = plugin_api.build_embedder(config, test_runtime_paths(tmp_path))
+
+    assert await embedder.aembed(["query"], purpose="query") == [[0.1]]
+    assert await embedder.aembed(["first", "second"], purpose="document") == [[0.2], [0.3]]
+
+
+def test_build_embedder_raises_when_blocked_by_policy(tmp_path: Path) -> None:
+    """A blocked embedder is not replaced by another provider."""
+    config = plugin_api.Config.model_validate({"ai_policy": {"default": []}})
+
+    with pytest.raises(AIPolicyError, match=r"memory\.embedder"):
+        plugin_api.build_embedder(config, test_runtime_paths(tmp_path))
 
 
 def test_plugin_requester_identities_follow_live_aliases_and_account_kinds(tmp_path: Path) -> None:
