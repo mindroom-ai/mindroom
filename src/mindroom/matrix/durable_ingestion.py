@@ -70,12 +70,17 @@ def _record_disposition(
         return models.IngestionRecordAdmission(models.IngestionRecordDisposition.ROOM_LIFECYCLE)
     if record.kind is RecordKind.LOSS:
         return models.IngestionRecordAdmission(models.IngestionRecordDisposition.HISTORY_LOSS, room_id=record.room_id)
+    if record.kind is RecordKind.ROOM_HISTORY:
+        return models.IngestionRecordAdmission(models.IngestionRecordDisposition.ROOM_HISTORY, room_id=record.room_id)
     member_snapshot = record.kind is RecordKind.STATE and record.source.get("type") == "m.room.member"
     if record.kind is RecordKind.TIMELINE or member_snapshot:
-        source = record.clear if record.clear is not None else record.source
+        # An inviter's key supplies context, not authority to start work. Keep the opaque identity
+        # even on redelivery with live provenance; only a history walk reads the imported cleartext.
+        shared = record.crypto is not None and record.crypto.key_shared_by is not None
+        source = record.clear if record.clear is not None and not shared else record.source
         if not is_transport_progress_source(source, self_sender=account_id):
             # State snapshots only seed baselines; they never authorize callbacks.
-            provenance = nio.TimelineEventProvenance.HISTORY if member_snapshot else record.provenance
+            provenance = nio.TimelineEventProvenance.HISTORY if member_snapshot or shared else record.provenance
             if record.room_id is None or provenance is None:
                 message = "Timeline observation lacks room or provenance"
                 raise models.IngestionBatchValidationError(message)
@@ -91,7 +96,7 @@ def _record_disposition(
                         "sender_key": record.crypto.sender_key,
                         "session_id": record.crypto.session_id,
                     }
-                    if record.clear is not None and record.crypto is not None
+                    if record.clear is not None and not shared and record.crypto is not None
                     else None
                 ),
             )
@@ -156,10 +161,10 @@ async def _consume_one_ingestion_batch(
             await after_admission(converted_record, facts, record.provenance)
         if (
             record.kind is RecordKind.TIMELINE
-            and record.clear is None
             and record.source.get("type") == "m.room.encrypted"
+            and (record.clear is None or (record.crypto is not None and record.crypto.key_shared_by is not None))
         ):
-            if on_decryption_failure is not None:
+            if record.clear is None and on_decryption_failure is not None:
                 on_decryption_failure(record)
             continue
         if converted_record.disposition is models.IngestionRecordDisposition.COMPATIBILITY_ONLY:

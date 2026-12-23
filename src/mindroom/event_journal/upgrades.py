@@ -102,6 +102,17 @@ def _upgrade_projected_event_type(transaction: Transaction, inspector: SchemaIns
     transaction.execute("ALTER TABLE unresolved_edits_with_type RENAME TO unresolved_edits")
 
 
+# LEGACY_COMPAT: room tenures written without a history import counter.
+# Legacy format: room_membership had no history_generation column.
+# Last legacy release: v2026.12.621 at the history sharing branch point.
+# Handling: add the column in place; existing rooms have not consumed any imports.
+# Coverage: tests/test_journal_upgrade_boundary.py::test_upgrade_adds_room_history_generation.
+def _upgrade_history_generation(transaction: Transaction, inspector: SchemaInspector) -> None:
+    columns = inspector.columns("room_membership")
+    if columns and "history_generation" not in columns:
+        transaction.execute("ALTER TABLE room_membership ADD COLUMN history_generation BIGINT NOT NULL DEFAULT 0")
+
+
 type _JournalUpgrade = Callable[[Transaction, SchemaInspector], None]
 
 _JOURNAL_UPGRADES: tuple[_JournalUpgrade, ...] = (
@@ -117,6 +128,7 @@ _JOURNAL_UPGRADES: tuple[_JournalUpgrade, ...] = (
     _upgrade_turn_media_provenance,
     _upgrade_source_disposition,
     _upgrade_projected_event_type,
+    _upgrade_history_generation,
 )
 
 

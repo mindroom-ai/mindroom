@@ -38,6 +38,7 @@ Immutable Matrix events, unrecoverable compaction provenance, and multi-GB histo
 
 ## Dependency-owned migrations
 
+- The event journal adds the history-import generation to existing room tenures at startup without changing producer membership positions.
 - Nio owns its crypto store schema and preserves crypto and trust records; `matrix/legacy_crypto_upgrade.py` isolates only the pre-durable cutoff.
 - `knowledge/indexing_config.py` owns knowledge index compatibility: a change to what the vectors mean (`_VECTOR_STORE_FORMAT`, the embedder, chunking, or corpus filters) rebuilds the index rather than migrating it, while a change to the collection file's table layout (`vector_store.SCHEMA_VERSION`) is migrated in place, so no vector is embedded again.
 - Mem0 owns its history-table rewrite; `memory/config.py` puts each storage root's history database beside its Chroma store.
