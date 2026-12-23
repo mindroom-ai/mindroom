@@ -1189,7 +1189,6 @@ visibility = [
     "mindroom.ai",
     "mindroom.agent_cli.cli_approval_recovery",
     "mindroom.response_turn",
-    "mindroom.delegation.execution",
 ]
 
 [[modules]]
@@ -1331,7 +1330,6 @@ visibility = [
     "mindroom.history.session_context",
     "mindroom.matrix_rtc.call_tools",
     "mindroom.memory.auto_flush",
-    "mindroom.delegation.execution",
     "mindroom.delegation.storage",
     "mindroom.skill_learning.auto_compact",
     "mindroom.skill_learning.reviewer",
@@ -1893,7 +1891,7 @@ depends_on = [
     "mindroom.hooks.execution",
     "mindroom.hooks.types",
 ]
-visibility = ["mindroom.ai", "mindroom.approval.resume", "mindroom.teams"]
+visibility = ["mindroom.ai", "mindroom.teams"]
 
 [[modules]]
 path = "mindroom.run_storage"
@@ -1951,7 +1949,6 @@ visibility = [
     "mindroom.ai",
     "mindroom.approval.execution",
     "mindroom.approval.receipt",
-    "mindroom.approval.resume",
     "mindroom.approval.continuation_runner",
     "mindroom.delegation.execution",
     "mindroom.teams",
@@ -14999,7 +14996,6 @@ visibility = [
     "mindroom.orchestration.idle_compaction_runtime",
     "mindroom.history.idle_compaction",
     "mindroom.ai",
-    "mindroom.approval.resume",
     "mindroom.history.compaction",
     "mindroom.history.runtime",
     "mindroom.history.mid_turn_compaction",
