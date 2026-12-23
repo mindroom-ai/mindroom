@@ -13,7 +13,7 @@ from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.models import ModelConfig, ReasoningConfig
 from mindroom.custom_tools.delegate import DelegateTools
 from mindroom.delegation.lifecycle import prepare_child_turn
-from mindroom.delegation.sessions import load_subagent, reserve_subagent_turn
+from mindroom.delegation.sessions import load_subagent, reserve_subagent_turn, update_subagent_turn
 from mindroom.delegation.state import DelegationTerminalStatus, SubagentPersona, child_execution_identity
 from mindroom.delegation.storage import open_child_storage
 from mindroom.history.run_checkpoint import INTERRUPTED_CALL_RESULT, recover_interrupted_run
@@ -329,6 +329,7 @@ async def test_fork_of_fork_keeps_multi_run_turn_boundaries_and_model_provenance
 @pytest.mark.asyncio
 async def test_bad_fork_arguments_and_other_conversations_do_not_start_a_child(
     fork_tools: _ForkTools,
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A source handle is not permission to choose another agent, model, or unavailable cut."""
@@ -351,6 +352,17 @@ async def test_bad_fork_arguments_and_other_conversations_do_not_start_a_child(
             (await f.tools.run_subagent("Fork", fork_of=source, agent_name="leader"), 'pass agent_name="worker"'),
         ):
             assert diagnostic in direct_failure_text(result)
+    limited = DelegateTools(
+        "leader",
+        f.paths,
+        f.config,
+        tmp_path,
+        f.owner,
+        persona=SubagentPersona(source_kind="inline", source_name="", system_prompt="Limited", tools=()),
+        delegation_executor=default_delegation_executor(),
+    )
+    with tool_runtime_context(f.context):
+        assert 'pass agent_name="worker"' in direct_failure_text(await limited.run_subagent("Fork", fork_of=source))
     elsewhere = _delegate_runtime_context(
         f.config,
         f.paths,
@@ -452,6 +464,7 @@ async def test_authored_forks_inherit_options_but_not_permissions(
         assert override.agent_mode == "standard"
         assert override.persona is not None
         assert override.persona.system_prompt == "New role"
+        assert (override.persona.tools, override.persona.kept_skills) == (None, None)
         unlimited = subagent_id_from_result(await tools.run_subagent("Read", system_prompt="Unrestricted tools"))
         cap = SubagentPersona(
             source_kind="inline",
@@ -704,3 +717,28 @@ async def test_delegated_history_keeps_its_scope_during_lookup(
     new_store = open_child_storage(live, f.paths, child_execution_identity(source))
     assert (len(model.requests) + len(other.requests), new_store.list_updated_sessions(since=0)) == (1, [])
     assert "Subagent storage scope changed; start a new subagent." in result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("legacy", [False, True], ids=["workflow-fork", "legacy-participant"])
+async def test_workflow_bound_sources_cannot_be_forked(
+    fork_tools: _ForkTools,
+    monkeypatch: pytest.MonkeyPatch,
+    legacy: bool,
+) -> None:
+    """A new persona cannot take history out of either workflow-owned scope."""
+    f = fork_tools
+    source = await f.reserve_source(agent_name="leader")
+    if legacy:
+        source.persona = SubagentPersona(source_kind="workflow", source_name="script", system_prompt="Participant")
+        expected = "belongs to a Dynamic Workflow run"
+    else:
+        source.workflow_fork_policy = "saved-policy"
+        expected = "Cannot continue a workflow session fork"
+    await update_subagent_turn(source, f.paths)
+    model = ScriptedModel([answer("Must not run")])
+    ScriptedAgents({"leader": model}).install(monkeypatch)
+    with tool_runtime_context(f.context):
+        result = await f.tools.run_subagent("Branch", fork_of=source.subagent_id, system_prompt="New role")
+    assert expected in direct_failure_text(result)
+    assert not model.requests

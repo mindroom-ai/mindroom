@@ -301,6 +301,9 @@ async def resolve_run_subagent_target(  # noqa: C901, PLR0911
             return refusal
         if source.status not in TERMINAL_CHILD_STATUSES:
             return SUBAGENT_BUSY
+        agent, requested = source.child_agent_name, args.get("agent_name")
+        if (caller_name if requested is None else requested) != agent:
+            return f"Cannot fork subagent: it runs as '{agent}'; pass agent_name=\"{agent}\"."
     target = resolve_fresh_target(
         args,
         retained=retained,
@@ -314,9 +317,6 @@ async def resolve_run_subagent_target(  # noqa: C901, PLR0911
     )
     if isinstance(target, str) or source is None:
         return target
-    agent = source.child_agent_name
-    if target.agent_name != agent:
-        return f"Cannot fork subagent: it runs as '{agent}'; pass agent_name=\"{agent}\"."
     if (
         source.worker_sandbox is not None
         and target.sandbox is None
@@ -324,7 +324,7 @@ async def resolve_run_subagent_target(  # noqa: C901, PLR0911
     ):
         return (
             "Cannot fork subagent: it runs in a sandbox. Pass dedicated_worker=true with its sandbox options "
-            "to keep one, or dedicated_worker=false to leave it."
+            "to keep one, or dedicated_worker=false or sandbox=false to leave it."
         )
     try:
         cut = await verify_subagent_fork_history(source, config, runtime_paths, cast("int | None", at_turn))
