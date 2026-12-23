@@ -308,8 +308,7 @@ class _AgentAttempt:
         """
         state = self.stream_state
         record = state.terminal.record
-        # A delegation can announce itself before refusing the saved child's placement.
-        if record is None and state.defer_snapshot and (not state.announced_tool or state.error is not None):
+        if record is None and not state.snapshot_ready:
             return TurnPartialSnapshot()
         return TurnPartialSnapshot(
             assistant_text=state.assistant_text,
@@ -333,8 +332,7 @@ class _StreamingAttemptState:
     tool_tracker: StreamingToolTracker = field(default_factory=StreamingToolTracker)
     terminal: TerminalRecord[RunRecord] = field(default_factory=partial(TerminalRecord, RunRecord))
     finished: bool = False
-    defer_snapshot: bool = False
-    announced_tool: bool = False
+    snapshot_ready: bool = True
     streamed_text: bool = False
     error: Exception | None = None
     login_fallback: FallbackLoginCapture = field(default_factory=FallbackLoginCapture)
@@ -1555,6 +1553,16 @@ async def _prepare_paused_agent_run(
     )
 
 
+def _resumed_turn_metadata(record: RunRecord, *, goal_started: bool) -> dict[str, Any] | None:
+    """Carry the settled run into later attempts, linking consent even if no usage was reported."""
+    metadata = record.metadata
+    if not goal_started:
+        return metadata
+    linked = dict(metadata or {})
+    linked[CONTINUED_RUNS_METADATA_KEY] = [*linked.get(CONTINUED_RUNS_METADATA_KEY, ()), record.run_id]
+    return linked
+
+
 def _finish_paused_agent_run(state: _StreamingAttemptState, record: RunRecord) -> Iterator[TextDelta | ToolCompleted]:
     """Show stored results and final text the resumed loop did not stream."""
     completed = {entry.tool_call_id for entry in state.completed_tools}
@@ -2040,7 +2048,7 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
         nonlocal ctx
         paused = run.paused
         state = _StreamingAttemptState(
-            defer_snapshot=paused is not None,
+            snapshot_ready=paused is None,
             tool_tracker=StreamingToolTracker(preview_limits=config.defaults.tool_trace_preview.to_limits()),
         )
         try:
@@ -2100,10 +2108,7 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
         )
         async with closing_async_stream(attempt_stream):
             async for stream_chunk in attempt_stream:
-                if isinstance(stream_chunk, ToolStarted):
-                    state.announced_tool = True
-                else:
-                    state.defer_snapshot = False
+                state.snapshot_ready = True
                 yield stream_chunk
 
         record = state.terminal.record
@@ -2111,14 +2116,7 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
         goal_started = False
         if paused is not None and record is not None:
             goal_started = _approved_goal_started(run_context, record)
-            metadata = record.metadata
-            if goal_started:
-                # Keep the consent linked even when the provider returned no usage.
-                metadata = dict(metadata or {})
-                metadata[CONTINUED_RUNS_METADATA_KEY] = [
-                    *metadata.get(CONTINUED_RUNS_METADATA_KEY, ()),
-                    record.run_id,
-                ]
+            metadata = _resumed_turn_metadata(record, goal_started=goal_started)
             ctx = replace(ctx, matrix_run_metadata=metadata)
             run.run_metadata = metadata
             run.record.prompt_folded |= stored_turn_input(record.messages).prompt_folded

@@ -957,7 +957,10 @@ async def test_a_call_gated_two_delegations_down_keeps_the_toolkit_of_the_agent_
     identity = _leader_identity()
     leader = ScriptedModel(
         [
-            calls(tool_call("run_subagent", "delegate-0", agent_name="code", task="Write report")),
+            calls(
+                tool_call("run_subagent", "delegate-0", agent_name="code", task="Write report"),
+                content="I will ask the writer.",
+            ),
             answer("parent result"),
         ],
     )
@@ -979,23 +982,31 @@ async def test_a_call_gated_two_delegations_down_keeps_the_toolkit_of_the_agent_
         assert isinstance(paused, PausedAttempt)
         assert paused.toolkit_owners == {("writer", "write_report"): "report"}
         if change_placement:
-            parent = _parent_record(config, paths, identity, "parent-run").to_dict()
-            [outer] = DelegationState.from_metadata(parent["metadata"]).children
-            outer_store = create_session_storage("code", config, paths, child_execution_identity(outer))
-            outer_run = outer_store.get_run(outer.run_id)
-            assert isinstance(outer_run, RunRecord)
-            [child] = DelegationState.from_metadata(outer_run.metadata).children
-            child_store = create_session_storage("writer", config, paths, child_execution_identity(child))
-            child_run = child_store.get_run(child.run_id)
-            assert isinstance(child_run, RunRecord)
             current = config.model_copy(deep=True)
             current.agents["writer"].thread_workers = False
             with pytest.raises(ValueError, match=r"thread worker placement changed.*retry"):
                 await _approve_the_child_s_pending_call(current, paths, paused, "approval")
             assert not report.written
-            assert child_store.get_run(child.run_id) == child_run
-            assert outer_store.get_run(outer.run_id) == outer_run
-            assert _parent_record(config, paths, identity, "parent-run").to_dict() == parent
+            await cancel_approval_delegations(
+                approval_continuation(
+                    run_id=paused.run_id,
+                    session_id=paused.session_id,
+                    entity_name="leader",
+                    room_id=identity.room_id,
+                    thread_id=identity.thread_id,
+                    execution_identity=identity,
+                    delegation_storage_bindings=paused.delegation_storage_bindings,
+                    state="failing",
+                ),
+                config=current,
+                runtime_paths=paths,
+                reason="Thread worker placement changed",
+            )
+            parent = _parent_record(config, paths, identity, paused.run_id)
+            assert is_interrupted_replay_run(parent)
+            assert "I will ask the writer." in (parent.content or "")
+            [outer] = DelegationState.from_metadata(parent.metadata).children
+            assert outer.status == "cancelled"
             return
         result = await _approve_the_child_s_pending_call(config, paths, paused, "approval")
 

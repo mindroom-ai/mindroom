@@ -584,13 +584,10 @@ class _LiveAttempt(Protocol):
 class TurnRunState:
     """Driver-owned mutable state shared with the adapter attempt bodies.
 
-    Attempt bodies must set ``run_metadata`` and ``turn_input`` once prepare
-    finishes. Until the first preparation finishes, interruption recording uses
-    rebuilt metadata and the original prompt's wake provenance, if any. They set
-    ``attempt`` when they prepare a run, so the driver can take an interruption
-    snapshot. The driver drops it when the attempt is spent, so an interruption before the next attempt starts records none of the
-    spent attempt's partial output, whose finished calls ``prior_completed_tools``
-    already carries.
+    Attempt bodies set ``run_metadata`` and ``turn_input`` once preparation finishes.
+    Until then, interruption recording uses rebuilt metadata and the original prompt's wake provenance.
+    A prepared run sets ``attempt`` so the driver can take an interruption snapshot.
+    The driver drops it when the attempt is spent and keeps its finished calls in ``prior_completed_tools``.
     """
 
     # The turn's record; its run's hooks note the calls a mid-turn fold summarized into it.
@@ -1299,7 +1296,7 @@ def completed_attempt_followup(
     return _CompletedAttemptFollowup(continuation=decision.continuation, limit_message=decision.limit_message)
 
 
-def _settle_completed_attempt(
+def _settle_completed_attempt(  # noqa: C901
     ctx: ResponseTurnContext,
     run: TurnRunState,
     resolution: CompletedAttempt,
@@ -1352,10 +1349,12 @@ def _settle_completed_attempt(
             continuation=continuation.advance(next_attempt),
         )
     if followup.limit_message is not None:
-        if resolution.goal_started or not resolution.has_visible_content:
-            shown = settled.recorded_text if resolution.goal_started else ""
+        if resolution.goal_started:
+            shown = settled.recorded_text
             recorded = append_stream_text(shown, followup.limit_message, separate=True)
             settled = replace(settled, recorded_text=recorded, response_text=recorded[len(shown) :])
+        elif not resolution.has_visible_content:
+            settled = replace(settled, recorded_text=followup.limit_message, response_text=followup.limit_message)
     elif ctx.allow_no_report_response and not resolution.replayable_text.strip():
         # Tool markers are not an answer.
         settled = replace(settled, response_text="", reports_nothing=True)
