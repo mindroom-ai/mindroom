@@ -39,7 +39,8 @@ from mindroom.matrix.conversation_reads import (
     projected_thread_history,
     refetched_thread_history,
 )
-from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
+from mindroom.matrix.journal_ingress import _inbound_event
+from mindroom.matrix.projected_events import projected_event
 from mindroom.matrix.sidecar_content import holds_unresolved_sidecar
 from mindroom.matrix_content_keys import (
     STREAM_STATUS_APPROVAL_PENDING,
@@ -476,7 +477,7 @@ async def admit_all(store: PrincipalStore, sources: Iterable[dict[str, Any]]) ->
         event = parse(source)
         await store.admit(
             _inbound_event(ROOM, event, EventKind.MESSAGE, EventClass.ACTIONABLE),
-            _projected_event(ROOM, event, EventKind.MESSAGE, self_sender=BOT),
+            projected_event(ROOM, event),
         )
 
 
@@ -491,7 +492,7 @@ async def redact_current_edit(store: PrincipalStore, *, edited_body: str = "seco
     deletion = parse(redaction("$r", "$e", ts=3_000))
     await store.admit(
         _inbound_event(ROOM, deletion, EventKind.REDACTION, EventClass.ACTIONABLE),
-        _projected_event(ROOM, deletion, EventKind.REDACTION, self_sender=BOT),
+        projected_event(ROOM, deletion),
     )
 
 
@@ -1685,7 +1686,7 @@ class TestStreamingProgressIsTransport:
         deletion = parse(redaction("$redact", "$terminal", ts=2_300, sender=BOT))
         await alice.admit(
             _inbound_event(ROOM, deletion, EventKind.REDACTION, EventClass.ACTIONABLE),
-            _projected_event(ROOM, deletion, EventKind.REDACTION, self_sender=BOT),
+            projected_event(ROOM, deletion),
         )
         client = FakeClient(events={"$answer": answer}, relations={"$answer": [progress]})
 
@@ -2326,7 +2327,7 @@ class TestMarkersFromAnOlderWalk:
 def _projected(source: dict[str, Any]) -> ProjectedEvent:
     """Return the projection view of one raw event source."""
     event = parse(source)
-    projected = _projected_event(ROOM, event, EventKind.MESSAGE, self_sender=BOT)
+    projected = projected_event(ROOM, event)
     assert projected is not None
     return projected
 
@@ -2842,7 +2843,7 @@ class TestPointRefetch:
         deletion = parse(redaction("$r", "$e2", ts=4_000))
         await alice.admit(
             _inbound_event(ROOM, deletion, EventKind.REDACTION, EventClass.ACTIONABLE),
-            _projected_event(ROOM, deletion, EventKind.REDACTION, self_sender=BOT),
+            projected_event(ROOM, deletion),
         )
         client = FakeClient(
             events={"$m": raw("$m", "first")},
@@ -2889,7 +2890,7 @@ class TestPointRefetch:
         deletion = parse(redaction("$r", "$e2", ts=4_000))
         await alice.admit(
             _inbound_event(ROOM, deletion, EventKind.REDACTION, EventClass.ACTIONABLE),
-            _projected_event(ROOM, deletion, EventKind.REDACTION, self_sender=BOT),
+            projected_event(ROOM, deletion),
         )
         client = FakeClient(
             events={"$m": raw("$m", "first")},

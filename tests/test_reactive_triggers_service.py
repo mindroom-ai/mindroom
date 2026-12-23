@@ -3794,7 +3794,6 @@ async def test_watch_room_inherits_denials_from_attachment_only_matrix_message(
                 "content": content,
                 "origin_server_ts": ts,
             },
-            self_sender=research_id,
             provenance=nio.TimelineEventProvenance.LIVE,
             sender_is_managed=lambda sender: sender == helper_id,
         )
@@ -3895,7 +3894,6 @@ async def test_watch_room_inherits_denials_from_captioned_matrix_voice_message(
             "content": content,
             "origin_server_ts": 20_000,
         },
-        self_sender=research_id,
         provenance=nio.TimelineEventProvenance.LIVE,
         sender_is_managed=lambda sender: sender == helper_id,
     )

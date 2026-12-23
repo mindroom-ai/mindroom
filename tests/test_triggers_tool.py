@@ -1210,7 +1210,6 @@ async def test_watch_room_initial_cursor_ignores_future_poll_start(
         wire_event("$text", {"msgtype": "m.text", "body": "Hello"}, event_type="m.room.message", ts=text_ts),
         wire_event("$poll", build_poll_start_content(poll), event_type=event_type, ts=poll_ts),
         room_id=room_id,
-        self_sender="@watcher:example.org",
     )
     assert await reader.latest_room_cursor(room_id) == ConversationCursor(poll_ts, "$poll")
 

@@ -34,7 +34,8 @@ from mindroom.matrix.conversation_hydration import (
     ConversationHydrator,
 )
 from mindroom.matrix.conversation_reads import ConversationReader
-from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
+from mindroom.matrix.journal_ingress import _inbound_event
+from mindroom.matrix.projected_events import projected_event
 from mindroom.matrix_content_keys import STREAM_STATUS_COMPLETED, STREAM_STATUS_KEY, STREAM_STATUS_PENDING
 from mindroom.thread_export import projected_history
 from mindroom.thread_export.models import ThreadExportRoom, ThreadExportSource, ThreadExportTarget
@@ -286,7 +287,7 @@ async def admit_live(store: PrincipalStore, sources: Iterable[dict[str, Any]]) -
         kind = EventKind.REDACTION if isinstance(event, nio.RedactionEvent) else EventKind.MESSAGE
         await store.admit(
             _inbound_event(ROOM, event, kind, EventClass.ACTIONABLE),
-            _projected_event(ROOM, event, kind, self_sender=ROUTER),
+            projected_event(ROOM, event),
         )
 
 
@@ -513,9 +514,7 @@ async def test_a_thread_an_older_walk_left_mid_stream_exports_the_ending(
         room_id=ROOM,
         thread_id=ROOT,
         events=tuple(
-            projected
-            for source in (root, reply)
-            if (projected := _projected_event(ROOM, parse(source), EventKind.MESSAGE, self_sender=ROUTER)) is not None
+            projected for source in (root, reply) if (projected := projected_event(ROOM, parse(source))) is not None
         ),
         complete=True,
         attempted_policy_rank=HydrationPolicy.EXPORT,

@@ -32,7 +32,8 @@ from mindroom.event_journal.matrix_delivery import MatrixDeliveryWorker
 from mindroom.event_journal.models import DepartureSource, EventClass, EventKind
 from mindroom.event_journal.store import EventJournalStore
 from mindroom.event_journal.views import _DEFAULT_UNACKNOWLEDGED_LIMIT as _UNACKNOWLEDGED_BATCH
-from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
+from mindroom.matrix.journal_ingress import _inbound_event
+from mindroom.matrix.projected_events import projected_event
 from mindroom.pending_event_worker import PendingEventWorker
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from tests.journal_membership_helpers import admit_room_membership
@@ -245,7 +246,7 @@ async def admit(store: PrincipalStore, event: nio.Event | None = None) -> None:
     event = event or inbound()
     await store.admit(
         _inbound_event(ROOM, event, EventKind.MESSAGE, EventClass.ACTIONABLE),
-        _projected_event(ROOM, event, EventKind.MESSAGE, self_sender=BOT),
+        projected_event(ROOM, event),
     )
 
 

@@ -42,7 +42,8 @@ from mindroom.live_frames.transport import LiveSendOutcome
 from mindroom.llm.events import ReportedCall, ToolStarted
 from mindroom.llm.media import Image
 from mindroom.matrix.client_delivery import MatrixDeliveryFailure, MatrixDeliveryFailureKind, send_frozen_outcome
-from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
+from mindroom.matrix.journal_ingress import _inbound_event
+from mindroom.matrix.projected_events import projected_event
 from mindroom.matrix.visible_body import visible_content_from_content
 from mindroom.matrix_content_keys import (
     COMPACTIONS_CONTENT_KEY,
@@ -2813,7 +2814,7 @@ async def test_a_prompt_deleted_before_the_model_runs_removes_its_placeholder(tm
             return SourcePreparation(surviving=("$event",))
         await bot.journal_principal().admit(
             _inbound_event(room_id, redaction, EventKind.REDACTION, EventClass.ACTIONABLE),
-            _projected_event(room_id, redaction, EventKind.REDACTION, self_sender=bot.matrix_id.full_id),
+            projected_event(room_id, redaction),
         )
         return SourcePreparation(invalid=("$event",))
 
@@ -2857,7 +2858,7 @@ async def test_deleting_the_prompt_mid_stream_removes_its_reply(tmp_path: Path) 
     assert isinstance(redaction, nio.RedactionEvent)
     await bot.journal_principal().admit(
         _inbound_event(room.room_id, redaction, EventKind.REDACTION, EventClass.ACTIONABLE),
-        _projected_event(room.room_id, redaction, EventKind.REDACTION, self_sender=room.own_user_id),
+        projected_event(room.room_id, redaction),
     )
     runner = unwrap_extracted_collaborator(bot._response_runner)
     with patch.object(runner.deps.logger, "error") as logged_error:
@@ -3238,7 +3239,7 @@ async def test_terminal_driving_edit_redaction_during_preparation_settles_withou
         button_id = shown
         await bot.journal_principal().admit(
             _inbound_event(room_id, redaction, EventKind.REDACTION, EventClass.ACTIONABLE),
-            _projected_event(room_id, redaction, EventKind.REDACTION, self_sender=bot.matrix_id.full_id),
+            projected_event(room_id, redaction),
         )
         return SourcePreparation(invalid=("$edit",))
 

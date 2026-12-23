@@ -657,7 +657,6 @@ async def _admit_approval_source(store: PrincipalStore, *, event_id: str = "$sou
             sender="@user:localhost",
             origin_server_ts=1,
             content={"body": "run it"},
-            replaces_event_id=None,
             redacts_event_id=None,
         ),
     )
@@ -6329,7 +6328,6 @@ async def test_agent_turn_finds_its_rooms_redactions_in_the_journal(tmp_path: Pa
             sender="@user:localhost",
             origin_server_ts=2,
             content={},
-            replaces_event_id=None,
             redacts_event_id="$older",
         ),
     )
