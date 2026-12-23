@@ -427,20 +427,12 @@ async def test_a_command_and_the_children_it_starts_run_at_the_lowest_cpu_priori
     ready = tmp_path / "ready"
     original_spawn = ManagedProcess.spawn
 
-    async def spawn_then_signal(
-        _cls: type[ManagedProcess],
-        argv: list[str],
-        env: dict[str, str],
-        cwd: str | None,
-        *,
-        stdin: int | None,
-        stderr: int = asyncio.subprocess.PIPE,
-    ) -> ManagedProcess:
-        process = await original_spawn(argv, env, cwd, stdin=stdin, stderr=stderr)
+    async def spawn_then_signal(*args: object, **kwargs: object) -> ManagedProcess:
+        managed = await original_spawn(*args, **kwargs)
         ready.touch()
-        return process
+        return managed
 
-    monkeypatch.setattr(ManagedProcess, "spawn", classmethod(spawn_then_signal))
+    monkeypatch.setattr(ManagedProcess, "spawn", spawn_then_signal)
     report = "import os, sys; print(os.nice(0), sys.platform != 'linux' or os.sched_getscheduler(0) == os.SCHED_IDLE)"
     child = shlex.join([sys.executable, "-c", report])
 
