@@ -40,7 +40,7 @@ from mindroom.delegation.cost import SubagentCost, receipts_metadata, receiving_
 from mindroom.delegation.lifecycle import authorize_delegation
 from mindroom.delegation.parent_updates import ParentChannelState, record_parent_update, serialize_parent_channel
 from mindroom.delegation.records import DelegationRecordLocator, DelegationRecordOwner
-from mindroom.delegation.recovery import cancel_approval_delegations
+from mindroom.delegation.recovery import cancel_approval_delegations, read_child_run
 from mindroom.delegation.sessions import load_retained_subagent_turn, reserve_subagent_turn
 from mindroom.delegation.state import DELEGATION_STATE_KEY, DelegationState, child_execution_identity
 from mindroom.history.interrupted_replay import is_interrupted_replay_run
@@ -1006,7 +1006,14 @@ async def test_a_call_gated_two_delegations_down_keeps_the_toolkit_of_the_agent_
             assert is_interrupted_replay_run(parent)
             assert "I will ask the writer." in (parent.content or "")
             [outer] = DelegationState.from_metadata(parent.metadata).children
-            assert outer.status == "cancelled"
+            outer_run = await read_child_run(outer, current, paths)
+            assert outer_run is not None
+            [inner] = DelegationState.from_metadata(outer_run.metadata).children
+            inner_run = await read_child_run(inner, current, paths)
+            assert inner_run is not None
+            assert outer.status == inner.status == "cancelled"
+            assert outer_run.status is inner_run.status is RunStatus.cancelled
+            assert not any(tool.is_paused for run in (parent, outer_run, inner_run) for tool in run.tools or ())
             return
         result = await _approve_the_child_s_pending_call(config, paths, paused, "approval")
 
