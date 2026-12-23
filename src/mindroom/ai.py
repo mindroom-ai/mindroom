@@ -93,7 +93,6 @@ from mindroom.memory.prompting import strip_user_turn_time_prefix
 from mindroom.metadata_merge import deep_merge_metadata
 from mindroom.owner_run_options import (
     NO_OWNER_EFFECTS,
-    OwnerRunOption,
     resolve_owner_run,
     restore_owner_run,
     resume_owner_run,
@@ -562,11 +561,11 @@ def _before_persist_attempt(
         discard_empty_reply_messages(record)
 
 
-def _approved_goal_started(run_context: _AgentRunContext, record: AnyRunRecord) -> bool:
+def _approved_goal_started(run_context: _AgentRunContext, record: AnyRunRecord | None) -> bool:
     """A goal proposal starts when its invocation becomes the stored owner."""
     return (
-        (owner := restore_owner_run(record)) is not None
-        and owner.option is OwnerRunOption.GOAL
+        record is not None
+        and (owner := restore_owner_run(record)) is not None
         and owner.invocation == run_context.turn.goal_start_invocation
     )
 
@@ -1622,19 +1621,22 @@ async def run_delegated_child_response(  # noqa: C901 - owns the delegated respo
     A detached caller can supply ``correlation_id`` and ``tool_function_filter`` explicitly; neither grants authority.
     """
     identity = child_execution_identity(child)
-    authorized_config = config
     caller = replace(identity, agent_name=child.caller_agent_name)
-    if paused is None:
-        authorized_config = reauthorize_child(
+
+    def authorize() -> Config | str:
+        authorized = reauthorize_child(
             child,
             prompt,
             config=config,
             runtime_paths=runtime_paths,
             execution_identity=caller,
         )
-        validate_fork_policy(child, authorized_config)
-        if isinstance(authorized_config, str):
-            return authorized_config
+        validate_fork_policy(child, authorized)
+        return authorized
+
+    authorized_config = authorize() if paused is None else config
+    if isinstance(authorized_config, str):
+        return authorized_config
     # A caller's pre-approval overlay replaces the live config for the child's run.
     active_config = approval_config if approval_config is not None else authorized_config
     if active_config is not authorized_config:
@@ -1711,14 +1713,7 @@ async def run_delegated_child_response(  # noqa: C901 - owns the delegated respo
         requested_model_name = None
         if paused is not None:
             # A model switch is a new attempt and must still be authorized on the live route.
-            live = reauthorize_child(
-                child,
-                prompt,
-                config=config,
-                runtime_paths=runtime_paths,
-                execution_identity=caller,
-            )
-            validate_fork_policy(child, live)
+            live = authorize()
             if isinstance(live, str):
                 raise RuntimeError(live)
 
@@ -1742,7 +1737,6 @@ async def run_delegated_child_response(  # noqa: C901 - owns the delegated respo
             sinks=sinks,
             resume=TurnResume(
                 paused=paused,
-                model_calls=paused.record.model_calls_before_resume if paused is not None else 0,
                 include_folded_tool_outputs=paused is None,
             ),
         )
@@ -2158,9 +2152,8 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
 
         record = state.terminal.record
         tools = _attempt_tool_executions(record, paused)
-        goal_started = False
+        goal_started = _approved_goal_started(run_context, record)
         if paused is not None and record is not None:
-            goal_started = _approved_goal_started(run_context, record)
             metadata = _resumed_turn_metadata(record, goal_started=goal_started)
             ctx = replace(ctx, matrix_run_metadata=metadata)
             run.run_metadata = metadata

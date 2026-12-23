@@ -412,14 +412,13 @@ async def _execute_child(
             refresh_scheduler=refresh_scheduler,
         )
     assert context is not None
-    earlier = observation.earlier_calls
     evidence = await _await_checkpoint(
         partial(
             read_child_evidence,
             child,
             config,
             runtime_paths,
-            include_predecessor_calls=approval_calls is not None and earlier is None,
+            include_predecessor_calls=approval_calls is not None,
         ),
     )
     persisted = evidence.value
@@ -431,8 +430,6 @@ async def _execute_child(
     if persisted.status != RunStatus.paused or approval_calls is None:
         # A retained pause must never acquire ownership from a later reconstruction.
         return _ChildOutcome(persisted, {})
-    if earlier is not None:
-        persisted.prior_provider_calls = earlier
     if child.worker_sandbox is not None and (
         (active_placement := placement_for_session(child.session_id)) is None
         or active_placement.subagent_id != child.subagent_id
@@ -460,23 +457,20 @@ async def _execute_child(
     )
     observation.running = persisted
     observation.restore_approval_spend(carried_cost)
-    if (refused := await _stop_before_approved_tools(observation, persisted, config, runtime_paths)) is not None:
-        return _ChildOutcome(refused.record, {})
-    await settle_child_response(
-        child,
-        persisted,
-        config=config,
-        runtime_paths=runtime_paths,
-        approval_calls=approval_calls,
-    )
-    await _clear_changed_fork_policy(child, persisted, config, runtime_paths)
 
     async def check_budget(_build: AgentBuild) -> None:
-        refused = await _stop_before_approved_tools(observation, persisted, config, runtime_paths, live_only=True)
-        if refused is not None:
-            raise refused
+        await _stop_before_approved_tools(observation, persisted, config, runtime_paths, live_only=True)
 
     try:
+        await _stop_before_approved_tools(observation, persisted, config, runtime_paths)
+        await settle_child_response(
+            child,
+            persisted,
+            config=config,
+            runtime_paths=runtime_paths,
+            approval_calls=approval_calls,
+        )
+        await _clear_changed_fork_policy(child, persisted, config, runtime_paths)
         return await _start_child_envelope(
             child,
             observation,
@@ -556,7 +550,7 @@ async def _stop_before_approved_tools(
     runtime_paths: RuntimePaths,
     *,
     live_only: bool = False,
-) -> _ApprovedChildBudgetStopError | None:
+) -> None:
     """Retry transient spend reads early; settle without dispatch if the cap binds or spend cannot be verified."""
     stop = (
         observation.live_approval_budget_stop()
@@ -564,7 +558,7 @@ async def _stop_before_approved_tools(
         else await _await_checkpoint(partial(observation.approval_budget_stop, persisted, config, runtime_paths))
     )
     if stop is None:
-        return None
+        return
     limit, shared = stop
     if limit is None:
         reason, status = "Could not verify child spend before executing approved tools.", "failed"
@@ -582,7 +576,7 @@ async def _stop_before_approved_tools(
         workflow_budget_stop=shared,
         undispatched_call_ids=confirmation_call_ids(persisted),
     )
-    return _ApprovedChildBudgetStopError(settled or persisted, reason)
+    raise _ApprovedChildBudgetStopError(settled or persisted, reason)
 
 
 async def _start_child_envelope(
@@ -1345,6 +1339,18 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
             max_cost_usd=max_cost_usd,
         )
         state.children.append(child)
+
+    async def complete_approved_tools(failure: str | None) -> None:
+        if child_calls is not None and on_event is not None:
+            await _complete_approved_child_tools(
+                previous.pending_tools,
+                previous.pending_tool_sources,
+                on_event,
+                config=config,
+                runtime_paths=runtime_paths,
+                failure=failure,
+            )
+
     channel = ParentChannelState()
     # The liveness claim spans the child's run and its settlement, so recovery never takes the child mid-failure.
     async with subagent_liveness(child, runtime_paths):
@@ -1391,15 +1397,7 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
                     fresh=fresh,
                 )
                 channel = child_outcome.parent_channel
-                if child_calls is not None and on_event is not None:
-                    await _complete_approved_child_tools(
-                        previous.pending_tools,
-                        previous.pending_tool_sources,
-                        on_event,
-                        config=config,
-                        runtime_paths=runtime_paths,
-                        failure=child_outcome.response.error,
-                    )
+                await complete_approved_tools(child_outcome.response.error)
                 if child_outcome.response.status is RunStatus.paused:
                     _pending_child(
                         state,
@@ -1433,15 +1431,7 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
                     reason=reason,
                     status="failed",
                 )
-                if child_calls is not None and on_event is not None:
-                    await _complete_approved_child_tools(
-                        previous.pending_tools,
-                        previous.pending_tool_sources,
-                        on_event,
-                        config=config,
-                        runtime_paths=runtime_paths,
-                        failure=reason,
-                    )
+                await complete_approved_tools(reason)
             await persist(state)
 
         # Completed and failed children both close the parent call and its after hook.

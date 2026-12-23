@@ -2,7 +2,7 @@
 
 A resume replays the stored history a replay plan selects and continues the paused request with the decisions on
 exactly the calls it waits for; the loop refuses anything but exact coverage of those calls before it runs any of
-them. A live turn continuing after its delegations calls ``resume_from_session`` with its own plan.
+them. Both approval resumes and live delegation continuations call ``resume_from_session`` with their replay plan.
 """
 
 from __future__ import annotations

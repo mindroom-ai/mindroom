@@ -262,14 +262,7 @@ async def _stream_continuation_turn(
     turn_recorder: TurnRecorder | None = None,
     response_event_id: str | None = None,
 ) -> CompletedApprovalRun | PausedAttempt:
-    """Stream resumed work and any fresh attempts into the continued reply through the shared response driver.
-
-    A recovered CLI call ran by itself, so its first model attempt has a new id and reads the approval receipt.
-    """
-    if resume.paused is None:
-        run_id = str(uuid4())
-        ctx = replace(ctx, run_id=run_id)
-        add_approval_receipt_reader(run_id)
+    """Stream the prepared continuation into its reply through the turn driver."""
     run_metadata: dict[str, Any] = {}
     completed: list[CompletedAttempt] = []
 
@@ -390,12 +383,7 @@ class AgentApprovalExecution:
         config = self.config()
         execution_identity = tool_context.execution_identity
         cli_call = CliApprovalCall.from_dict(continuation.cli_call) if continuation.cli_call is not None else None
-        scope, persisted = await self._load_paused_run(
-            continuation,
-            tool_context,
-            config,
-            hidden_call=cli_call is not None,
-        )
+        scope, persisted = await self._load_paused_run(continuation, tool_context, config)
         knowledge = (
             await self.knowledge_access.resolve_for_agent_async(
                 continuation.entity_name,
@@ -545,8 +533,6 @@ class AgentApprovalExecution:
         continuation: ApprovalContinuation,
         tool_context: ToolRuntimeContext,
         config: Config,
-        *,
-        hidden_call: bool,
     ) -> tuple[ScopeSessionContext, RunRecord]:
         """Find the exact run before using any of its approval decisions."""
         if continuation.entity_name not in config.agents:
@@ -570,7 +556,7 @@ class AgentApprovalExecution:
             session is None
             or not isinstance(persisted, RunRecord)
             or persisted.session_id != continuation.session_id
-            or (not hidden_call and persisted.status is not RunStatus.paused)
+            or (continuation.cli_call is None and persisted.status is not RunStatus.paused)
         ):
             msg = f"Paused run {continuation.run_id!r} is no longer available"
             raise RuntimeError(msg)
@@ -635,10 +621,11 @@ class AgentApprovalExecution:
             return recovered
         resume = TurnResume(
             continuation_count=recovered.initial_continuation_count,
-            model_calls=persisted.model_calls_before_resume,
             predecessor=persisted,
         )
-        return recovered.ctx, recovered.presentation, resume
+        run_id = str(uuid4())
+        add_approval_receipt_reader(run_id)
+        return replace(recovered.ctx, run_id=run_id), recovered.presentation, resume
 
     @staticmethod
     async def _prepare_native_turn(
@@ -696,6 +683,5 @@ class AgentApprovalExecution:
                     before_persist=partial(_stamp_goal_start, continuation, *proposal) if proposal else None,
                 ),
                 continuation_count=continuation.continuation_count,
-                model_calls=persisted.model_calls_before_resume,
             ),
         )

@@ -90,7 +90,6 @@ async def resume_agent_attempt(
                 answer=PausedAnswer(text=paused.content or ""),
                 replay_history=True,
             ),
-            model_calls=paused.model_calls_before_resume,
             include_folded_tool_outputs=False,
         ),
     )

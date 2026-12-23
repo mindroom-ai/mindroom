@@ -123,7 +123,7 @@ if TYPE_CHECKING:
     from mindroom.event_journal.approval_calls import ApprovalCall
     from mindroom.llm.events import RunEvent
     from mindroom.llm.provider import TurnCompleted
-    from mindroom.llm.runs import AnyRunRecord, ProviderCalls
+    from mindroom.llm.runs import AnyRunRecord
     from mindroom.session_storage.store import ConversationStore
     from mindroom.tool_jobs.control import JobControl
     from mindroom.tool_system.output_files import ToolOutputFileRequest
@@ -206,7 +206,6 @@ class ChildRunObservation:
     # read here. Another run's loop in this context, such as a turn one of the child's tools runs, never replaces it.
     running: RunRecord | None = None
     # Keep the billed predecessor calls priced at approval admission in subsequent cumulative readings.
-    earlier_calls: Decoded[ProviderCalls] | None = None
     # Keep the original chunks for redaction at the listener: a credential can span multiple text deltas.
     activity: str | None = ""
     # The ID the child's turn carries in its hooks and tool calls, also across a continuation that starts a new run.
@@ -730,10 +729,8 @@ def _price_child(
     child.cost_usd = sum(known) if known else None
     child.own_cost_unknown = own_unknown
     child.subagents_cost_unknown |= received.unknown
-    if (observation := running_child_run()) is not None and observation.child is child:
-        observation.earlier_calls = response.prior_provider_calls
-        if budget is not None:
-            budget.record_spend(child.delegation_id, own_usd, is_child=True, unknown=own_unknown)
+    if budget is not None and (observation := running_child_run()) is not None and observation.child is child:
+        budget.record_spend(child.delegation_id, own_usd, is_child=True, unknown=own_unknown)
     return tokens, own_usd
 
 

@@ -41,6 +41,7 @@ from mindroom.approval.response import require_ordered_pause_presentation
 from mindroom.config.agent import AgentConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.models import CompactionConfig, ModelConfig, ModelPricing, ModelPricingTier
+from mindroom.delegation.cost import SubagentCost
 from mindroom.dispatch_source import ScheduledHistoryBudget
 from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision, CallKey, approval_arguments_digest
 from mindroom.goal_mode import GOAL_CONTINUATION_NOTICE_TEXT, GOAL_INSTRUCTIONS
@@ -79,7 +80,6 @@ from mindroom.response_turn import (
     ResponsePausedForApproval,
     TurnResume,
     apply_exact_approval_decisions,
-    collect_streamed_response_content,
 )
 from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.run_storage import RunStorage
@@ -2007,26 +2007,20 @@ async def test_minimal_recovery_keeps_mode_media_and_uses_fresh_shell_grant(  # 
         check_follow_up(recovered)
         run_id = str(uuid4())
         add_approval_receipt_reader(run_id)
-        stream = ai.stream_agent_response(
+        return await approval_execution._stream_continuation_turn(
             replace(
                 recovered.ctx,
                 run_id=run_id,
                 execution_identity=runtime.execution_identity,
                 show_tool_calls=recovered.presentation.show_tool_calls,
             ),
-            runtime.runtime_paths,
-            runtime.config,
-            resume=TurnResume(
-                continuation_count=recovered.initial_continuation_count,
-                include_folded_tool_outputs=False,
-            ),
+            recovered.presentation,
+            resume=TurnResume(continuation_count=recovered.initial_continuation_count, predecessor=persisted),
+            config=runtime.config,
+            runtime_paths=runtime.runtime_paths,
+            progress=publish,
+            subagent_cost=SubagentCost(),
         )
-        text, trace = await collect_streamed_response_content(
-            stream,
-            presentation=recovered.presentation,
-            on_update=lambda _: recovered.presentation.publish(publish),
-        )
-        return CompletedApprovalRun(response_text=text, metadata_content={}, tool_trace=tuple(trace))
 
     def stored_runs() -> list[dict]:
         stored = store.load_session(runtime.session_id)

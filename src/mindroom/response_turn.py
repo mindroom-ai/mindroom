@@ -548,7 +548,6 @@ class TurnResume:
     """Where a resumed turn starts: its paused run, if any, and the attempts it has spent.
 
     ``predecessor`` is the saved run a fresh attempt replaces after a model switch or an external approval.
-    ``model_calls`` restores the lead's count before another attempt can start.
     """
 
     paused: PausedRun | None = None
@@ -556,7 +555,6 @@ class TurnResume:
     predecessor: AnyRunRecord | None = None
     # Approval continuations must not read disk folds before pending redactions are applied.
     include_folded_tool_outputs: bool = True
-    model_calls: int = 0
 
 
 @dataclass(frozen=True)
@@ -1433,10 +1431,11 @@ async def _stream_response_turn[ChunkT](  # noqa: C901, PLR0912, PLR0915
     if (predecessor := resume.predecessor) is not None:
         prior_usage = merge_usage(prior_usage, carry_usage(predecessor))
         prior_calls = carry_provider_calls(predecessor)
+    retained = resume.paused.record if resume.paused is not None else predecessor
     if sinks.model_call_budget is not None:
         sinks.model_call_budget.started = max(
             sinks.model_call_budget.started,
-            resume.model_calls,
+            retained.model_calls_before_resume if retained is not None else 0,
             ctx.recovered_model_calls,
         )
     run = TurnRunState(
