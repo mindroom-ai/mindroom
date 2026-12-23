@@ -24,6 +24,7 @@ from mindroom.coordination.models import (
     CoordinationError,
     CoordMember,
     CoordScope,
+    EventAddress,
     ScopeStatus,
     SendResult,
     StateEntry,
@@ -37,7 +38,7 @@ from mindroom.coordination.models import (
     wakes,
 )
 from mindroom.coordination.models import MemberStatus as Status
-from mindroom.coordination.transaction import TERMINAL, Transaction, event_from_row
+from mindroom.coordination.transaction import TERMINAL, Transaction
 from mindroom.database_runtime import effective_store_database
 
 if TYPE_CHECKING:
@@ -470,21 +471,28 @@ class CoordinationStore:
     def owner_calls(self) -> tuple[tuple[str, int], ...]:
         """Read the newest pending owner call in each open scope."""
         rows = self._db.rows(
-            """SELECT e.* FROM coord_events e JOIN coord_scopes s ON e.scope_id = s.scope_id
+            """SELECT e.scope_id, e.seq, e.event_kind, e.sender, e.recipients_json
+               FROM coord_events e JOIN coord_scopes s ON e.scope_id = s.scope_id
                JOIN coord_members c ON c.scope_id = e.scope_id AND c.member_name = 'owner'
                WHERE s.status = 'open' AND e.seq > c.last_read_seq ORDER BY e.scope_id, e.seq""",
         )
-        return tuple({event.scope_id: event.seq for event in map(event_from_row, rows) if calls_owner(event)}.items())
+        pending: dict[str, int] = {}
+        for row in rows:
+            address = EventAddress(row["event_kind"], row["sender"], tuple(json.loads(row["recipients_json"])))
+            if calls_owner(address):
+                pending[row["scope_id"]] = row["seq"]
+        return tuple(pending.items())
 
     def has_waiting_scope(self, key: ConversationKey) -> bool:
-        """Look up a parked member in the given conversation."""
+        """Look up an unfinished worker in the given conversation."""
         thread = "s.thread_id IS NULL" if key.thread_id is None else "s.thread_id = ?"
         params = () if key.thread_id is None else (clean_text(key.thread_id),)
         return bool(
             self._db.rows(
                 f"""SELECT 1 FROM coord_scopes s JOIN coord_members m ON s.scope_id = m.scope_id
                 WHERE s.recipient = ? AND s.room_id = ? AND s.requester_user_id = ? AND s.silent = ?
-                AND s.status = 'open' AND m.status = 'parked' AND {thread} LIMIT 1""",  # noqa: S608
+                AND s.status = 'open' AND m.status IN ('queued', 'running', 'awaiting_approval', 'parked')
+                AND {thread} LIMIT 1""",  # noqa: S608
                 clean_text(key.recipient),
                 clean_text(key.room_id),
                 clean_text(key.requester_id),

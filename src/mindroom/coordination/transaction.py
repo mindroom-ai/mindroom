@@ -251,7 +251,6 @@ class Transaction:
             activation_id,
             self.now,
         )
-        self.update_scope("quiescence_notified_seq = 0")
         if kind not in (CoordEventKind.SCOPE_CLOSED, CoordEventKind.BUDGET_EXHAUSTED, CoordEventKind.SCOPE_QUIESCENT):
             for member in self.members():
                 if (member.status == MemberStatus.PARKED and self._matches(event, member.member_name)) or (

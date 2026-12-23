@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from enum import StrEnum
+from typing import NamedTuple
 
 from pydantic import JsonValue  # noqa: TC002 - TypeAdapter resolves annotations at runtime.
 
@@ -264,12 +265,20 @@ def wakes(conditions: tuple[WakeCondition, ...], event: CoordEvent, member: str)
     )
 
 
-def addressed_to(event: CoordEvent, member: str) -> bool:
+class EventAddress(NamedTuple):
+    """The event fields needed to decide whom to notify."""
+
+    event_kind: CoordEventKind
+    sender: str
+    recipients: tuple[str, ...]
+
+
+def addressed_to(event: CoordEvent | EventAddress, member: str) -> bool:
     """Whether this is a peer message explicitly addressed to the member."""
     return event.event_kind == CoordEventKind.MESSAGE and member in event.recipients and event.sender != member
 
 
-def calls_owner(event: CoordEvent) -> bool:
+def calls_owner(event: CoordEvent | EventAddress) -> bool:
     """Whether the host should arrange an owner follow-up."""
     return addressed_to(event, OWNER) or event.event_kind in (
         CoordEventKind.SCOPE_QUIESCENT,
