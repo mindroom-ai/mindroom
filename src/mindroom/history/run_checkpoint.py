@@ -203,11 +203,10 @@ def _recover_run_tail(
             places[call_id] = place = len(tools)
             tools.append(ToolExecution(tool_call_id=call_id, tool_name=call["function"]["name"]))
         execution = tools[place]
-        answer = execution.answer
-        if execution.result is None and (execution.is_error is None or answer is not None):
+        if execution.result is None and (execution.is_error is None or execution.confirmed is False):
             execution = tools[place] = replace(
                 execution,
-                result=answer or INTERRUPTED_CALL_RESULT,
+                result=None if execution.answer else INTERRUPTED_CALL_RESULT,
                 is_error=True,
                 requires_confirmation=None,
                 external_execution_required=None,
