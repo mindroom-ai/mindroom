@@ -114,7 +114,7 @@ Only window sharing can grant paired control, for which the helper and agent sep
 In an encrypted call the active outbound voice key must have been exposed only to the sharing device; a pending rotation does not count.
 After the first admitted still or native-video frame only that device may receive voice or media keys for the logical call, including after Stop or reconnect.
 Subsequent speech is withheld from transcript consumers for the rest of the logical call; ordinary agent text and tool history can still describe the view.
-The authoritative private-instance owner records, invited-room and pending-invite ledgers, personal-room records, conversation modes, auto-approve windows, shared-directory membership, and contacts live in primary-only `tracking/`.
+The authoritative private-instance owner records, invited-room and pending-invite ledgers, personal-room records, conversation modes, auto-approve windows, personal statuses, shared-directory membership, and contacts live in primary-only `tracking/`.
 Private workspace mount reservations also live in `tracking/`, and writes inside a reserved dedicated mount cannot activate the instance.
 The Desktop pairing discovery publisher keeps a restart marker in `tracking/` without storing any credentials, user IDs, or pairing details in it.
 Dedicated Docker and Kubernetes workers mount only workspaces and shared directories.
@@ -567,6 +567,7 @@ Do not report or "fix" these; they are deliberate.
 - An agent's 🛑 reaction, its Stop button included, stops nothing unless it comes from [`stop_reply`](https://docs.mindroom.chat/tools/matrix-and-attachments/#stop_reply), which counts as the Stop of the user the agent acts for and needs that user's access to the stopped agent.
 - The agent or team that answers in a conversation lists, reads, and cancels the background jobs its team members started there for the same requester, because the team already receives its members' output.
 - `!auto_approve` lets a person approve every gated tool call they request in one thread, or in the whole room when it has no threads, for up to 24 hours, including tools that ask for their own confirmation but not tool calls scheduled to run later; only that person can send it, never an agent acting for them.
+- A personal status is not secret: every agent that answers the person reads it and may repeat it in a shared room, but no contact's counterparty, scheduled run, or other agent's message brings it into a turn.
 - Each room's steward publishes the room's open `!auto_approve` windows as unencrypted room state keyed by its own user ID: thread, requester ID, and end time, so the homeserver and every room member can read them even in an encrypted room.
 - Each room's steward also publishes which joined members of the room are its installation's owner, agent, and team accounts, as unencrypted room state keyed by its own user ID, so the homeserver and every room member can read them even in an encrypted room.
   Other members cannot write under the publisher's user ID but can publish lists under their own, so a client must trust the publisher itself before it uses a list; see [Room Accounts List](https://docs.mindroom.chat/architecture/matrix/#room-accounts-list).

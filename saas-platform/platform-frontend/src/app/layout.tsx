@@ -6,7 +6,7 @@ import { DarkModeProvider } from "@/hooks/useDarkMode";
 import { getServerRuntimeConfig, serializeRuntimeConfig } from "@/lib/runtime-config";
 
 const hankenGrotesk = Hanken_Grotesk({ subsets: ["latin"], variable: "--font-hanken-grotesk" });
-const bricolageGrotesque = Bricolage_Grotesque({ subsets: ["latin"], variable: "--font-bricolage-grotesque" });
+const bricolageGrotesque = Bricolage_Grotesque({ subsets: ["latin"], axes: ["opsz"], variable: "--font-bricolage-grotesque" });
 const jetbrainsMono = JetBrains_Mono({ weight: "500", subsets: ["latin"], variable: "--font-jetbrains-mono" });
 
 const title = "MindRoom: open-source AI agents in a chat app you can self-host";
@@ -35,6 +35,14 @@ export default function RootLayout({
   return (
     <html lang="en" className={`${hankenGrotesk.variable} ${bricolageGrotesque.variable} ${jetbrainsMono.variable}`} suppressHydrationWarning>
       <body className="min-h-screen bg-background text-foreground antialiased transition-colors">
+        <script
+          dangerouslySetInnerHTML={{
+            __html: `{
+              const mode = localStorage.getItem("darkMode");
+              document.documentElement.classList.toggle("dark", mode === "dark" || (mode !== "light" && matchMedia("(prefers-color-scheme: dark)").matches));
+            }`,
+          }}
+        />
         <Script
           id="mindroom-runtime-config"
           strategy="beforeInteractive"
