@@ -12,7 +12,6 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from mindroom import ai
 from mindroom.config.approval import ApprovalRuleConfig
 from mindroom.config.main import Config
 from mindroom.config.models import CompactionConfig
@@ -27,14 +26,11 @@ from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord, ToolExecution
 from mindroom.native_compaction import replay_basis, request_replay_basis
 from mindroom.response_turn import (
     CompletedApprovalRun,
-    PausedAnswer,
-    PausedRun,
     ResponsePausedForApproval,
-    ResponseTurnContext,
-    TurnResume,
 )
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+from tests.approval_continuation_helpers import resume_agent_attempt
 from tests.fakes.scripted_model import ScriptedModel, ScriptStep, answer, calls, tool_call
 from tests.history_helpers import _team_session, record_native_checkpoint
 from tests.identity_helpers import entity_ids
@@ -43,7 +39,6 @@ from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths
 from tests.support.sessions import seed_session
 from tests.support.turn_mocks import install_model_providers
 from tests.team_turn_helpers import SESSION_ID, delegate, member_approval, squad_turn
-from tests.turn_model_helpers import turn_model
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Sequence
@@ -180,36 +175,14 @@ async def _resume_agent(
     identity: ToolExecutionIdentity,
 ) -> None:
     """Continue the stored request through the response turn that owns its replay policy."""
-    result = await ai.ai_response(
-        ResponseTurnContext(
-            entity_label="general",
-            session_id=paused.session_id,
-            run_id=paused.run_id,
-            correlation_id=paused.run_id,
-            reply_to_event_id=None,
-            room_id=identity.room_id,
-            thread_id=identity.resolved_thread_id,
-            requester_id=identity.requester_id,
-            matrix_run_metadata=paused.metadata,
-            execution_identity=identity,
-            active_model_name="default",
-        ),
-        paths,
+    await resume_agent_attempt(
+        paused,
         config,
-        resume=TurnResume(
-            paused=PausedRun(
-                record=paused,
-                model=turn_model(config, paths, "general"),
-                calls=(ApprovalCall("call-1", "lookup", "general", 2**62, ApprovalDecision.DENIED, "Declined"),),
-                required_tool_names=(),
-                answer=PausedAnswer(text=paused.content or ""),
-                replay_history=True,
-            ),
-            include_folded_tool_outputs=False,
-        ),
+        paths,
+        agent_name="general",
+        calls=(ApprovalCall("call-1", "lookup", "general", 2**62, ApprovalDecision.DENIED, "Declined"),),
+        identity=identity,
     )
-    assert result.failed is None
-    assert result.completed is not None
 
 
 async def _resume(
