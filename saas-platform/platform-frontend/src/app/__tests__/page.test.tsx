@@ -176,7 +176,7 @@ describe('LandingPage', () => {
   it('shows the painted house in the hero', () => {
     render(<LandingPage />)
 
-    expect(hero().getByRole('img', { name: /A painted house cut open to show its rooms/ })).toBeInTheDocument()
+    expect(hero().getByRole('img', { name: /A painted house .* in the shape of the M in MindRoom’s logo/ })).toBeInTheDocument()
   })
 
   it('gives every use case a painted agent avatar', () => {
