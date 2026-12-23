@@ -6,10 +6,12 @@ a call's arguments the same way; authorizing the resolved target stays with each
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, cast
 
 from mindroom.agent_cli.session import headless_agent_cli_endpoint
+from mindroom.delegation.fork_policy import SessionForkError
+from mindroom.delegation.forking import verify_subagent_fork_history
 from mindroom.delegation.lifecycle import live_delegation_config
 from mindroom.delegation.personas import (
     caller_knowledge_names,
@@ -19,8 +21,13 @@ from mindroom.delegation.personas import (
     resolve_persona_request,
 )
 from mindroom.delegation.recovery import load_settled_subagent
-from mindroom.delegation.sessions import SUBAGENT_PREFIX_PATTERN, SubagentSessionError, resolve_subagent_id
-from mindroom.delegation.state import CONTINUE_SUBAGENT, display_title
+from mindroom.delegation.sessions import (
+    SUBAGENT_BUSY,
+    SUBAGENT_PREFIX_PATTERN,
+    SubagentSessionError,
+    resolve_subagent_id,
+)
+from mindroom.delegation.state import CONTINUE_SUBAGENT, TERMINAL_CHILD_STATUSES, display_title
 from mindroom.delegation.workers import (
     dedicated_worker_refusal,
     parse_delegation_sandbox,
@@ -38,6 +45,7 @@ if TYPE_CHECKING:
     from mindroom.agent_modes import AgentMode
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.delegation.forking import SubagentForkCut
     from mindroom.delegation.state import DelegationChild, SubagentPersona
     from mindroom.llm.runs import ToolExecution
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
@@ -51,7 +59,11 @@ __all__ = [
     "resolve_delegation_target",
     "resolve_follow_up_target",
     "resolve_fresh_target",
+    "resolve_run_subagent_target",
 ]
+
+
+_PLACEMENT_OPTIONS = ("dedicated_worker", "resource_profile", "sandbox", "mount_dir", "mount_read_only")
 
 
 @dataclass(frozen=True)
@@ -69,6 +81,7 @@ class DelegationTarget:
     dedicated_worker: bool = False
     resource_profile: ScriptResourceProfileName | None = None
     sandbox: WorkerSandboxConfig | None = None
+    fork: SubagentForkCut | None = None
 
     @property
     def saved_model(self) -> str | None:
@@ -198,6 +211,8 @@ async def lookup_follow_up_target(
     if refusal := previous_child.fork_follow_up_refusal(workflow_run_id):
         return _FollowUpLookup(refusal=refusal)
     if retained is None:
+        if workflow_run_id is None and previous_child.status not in TERMINAL_CHILD_STATUSES:
+            return _FollowUpLookup(refusal=SUBAGENT_BUSY)
         live_config = live_delegation_config(config)
         refusal = follow_up_refusal(
             previous_child.persona,
@@ -252,10 +267,66 @@ async def resolve_follow_up_target(
     return lookup.refusal
 
 
-def resolve_fresh_target(
+async def resolve_run_subagent_target(
     args: Mapping[str, object],
     *,
     retained: DelegationChild | None = None,
+    owner: ToolExecutionIdentity,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    depth: int,
+    workspace_root: Callable[[], Path],
+    cap: SubagentPersona | None,
+) -> DelegationTarget | str:
+    """Resolve a new child's options and, for a fork, its exact history prefix."""
+    fork_of, at_turn = args.get("fork_of"), args.get("at_turn")
+    cut = None
+    source = None
+    if retained is not None:
+        source = retained if retained.forked_from_subagent_id is not None else None
+    elif fork_of is None:
+        if at_turn is not None:
+            return "Cannot delegate: at_turn requires fork_of."
+    else:
+        if not isinstance(fork_of, str) or not fork_of.strip():
+            return "Cannot delegate: fork_of must be a subagent ID string."
+        if at_turn is not None and (isinstance(at_turn, bool) or not isinstance(at_turn, int) or at_turn < 1):
+            return "Cannot delegate: at_turn must be a positive integer."
+        lookup = await lookup_follow_up_target(
+            {"subagent_id": fork_of.strip(), "message": args.get("task")},
+            owner=owner,
+            config=config,
+            runtime_paths=runtime_paths,
+            depth=depth,
+        )
+        if lookup.target is None:
+            assert lookup.refusal is not None
+            return lookup.refusal
+        source = lookup.target.previous_child
+        assert source is not None
+        try:
+            cut = await verify_subagent_fork_history(source, live_delegation_config(config), runtime_paths, at_turn)
+        except SessionForkError as exc:
+            return str(exc)
+    target = resolve_fresh_target(
+        args,
+        retained=retained,
+        source=source,
+        caller_name=owner.agent_name,
+        config=config,
+        runtime_paths=runtime_paths,
+        depth=depth,
+        workspace_root=workspace_root,
+        cap=cap,
+    )
+    return replace(target, fork=cut) if cut is not None and not isinstance(target, str) else target
+
+
+def resolve_fresh_target(  # noqa: PLR0911
+    args: Mapping[str, object],
+    *,
+    retained: DelegationChild | None = None,
+    source: DelegationChild | None = None,
     caller_name: str,
     config: Config,
     runtime_paths: RuntimePaths,
@@ -272,10 +343,16 @@ def resolve_fresh_target(
     child_name, task, minimal = args.get("agent_name"), args.get("task"), args.get("minimal")
     model, title = cast("str | None", args.get("model")), args.get("title")
     if child_name is None:
-        child_name = caller_name
+        child_name = source.child_agent_name if source is not None else caller_name
     if (refusal := _option_refusal(minimal, title)) or not isinstance(child_name, str) or not isinstance(task, str):
         return refusal or "Cannot delegate: task must be a string and agent_name must be a string or null."
-    parsed = parse_delegation_sandbox(args, runtime_paths=runtime_paths)
+    if source is not None and child_name != source.child_agent_name:
+        return f"Cannot fork as a different agent; omit agent_name or use '{source.child_agent_name}'."
+    parsed = (
+        (source.dedicated_worker, source.worker_resource_profile, source.worker_sandbox)
+        if source is not None and all(args.get(key) is None for key in _PLACEMENT_OPTIONS)
+        else parse_delegation_sandbox(args, runtime_paths=runtime_paths)
+    )
     if isinstance(parsed, str):
         return parsed
     dedicated_worker, resource_profile, sandbox = parsed
@@ -309,7 +386,7 @@ def resolve_fresh_target(
         knowledge=args.get("knowledge"),
         profile=args.get("profile"),
         model=model,
-        minimal=bool(minimal),
+        minimal=cast("bool | None", minimal),
         workspace_root=workspace_root,
         # The copy runs one level deeper, where delegate may no longer be offered.
         available_toolkits=lambda: caller_toolkit_names(
@@ -326,6 +403,7 @@ def resolve_fresh_target(
         ),
         available_knowledge=lambda: caller_knowledge_names(caller_name, live_delegation_config(config)),
         cap=cap,
+        source=source,
     )
     refusal = (
         request
@@ -335,7 +413,7 @@ def resolve_fresh_target(
     if refusal is not None:
         return refusal
     assert not isinstance(request, str)
-    model = request.model
+    model = source.requested_model_name if request.model is None and source is not None else request.model
     if (
         model is None
         and child_name == caller_name

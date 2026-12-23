@@ -1505,6 +1505,8 @@ def prepare_child_turn(
     parent_requirement_id: str = "",
     title: str = "",
     max_cost_usd: float | None = None,
+    forked_from_subagent_id: str | None = None,
+    forked_at_turn: int | None = None,
 ) -> DelegationChild:
     """Prepare the same scoped fresh/follow-up turn for direct and native callers.
 
@@ -1528,6 +1530,7 @@ def prepare_child_turn(
             previous.worker_sandbox,
         )
         title = previous.title
+        forked_from_subagent_id, forked_at_turn = previous.forked_from_subagent_id, previous.forked_at_turn
     # Each turn checks the budget against the requested model, so a follow-up recovers once spend is under the cap.
     with team_ai_policy_scope(live_delegation_config(config), (caller_name, agent_name)):
         turn_model = resolve_turn_model(
@@ -1564,6 +1567,8 @@ def prepare_child_turn(
         worker_resource_profile=worker_resource_profile,
         worker_sandbox=worker_sandbox,
         workflow_fork_policy=previous.workflow_fork_policy if previous is not None else None,
+        forked_from_subagent_id=forked_from_subagent_id,
+        forked_at_turn=forked_at_turn,
         max_cost_usd=max_cost_usd,
     )
 

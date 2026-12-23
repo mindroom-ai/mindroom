@@ -14746,7 +14746,7 @@ depends_on = [
     "mindroom.session_storage.types",
     "mindroom.usage.turn",
 ]
-visibility = ["mindroom.workflow_runs.agent_nodes", "mindroom.workflow_runs.session_forks"]
+visibility = ["mindroom.delegation.targets", "mindroom.workflow_runs.agent_nodes", "mindroom.workflow_runs.session_forks"]
 
 [[modules]]
 path = "mindroom.delegation.fork_policy"
@@ -14755,6 +14755,7 @@ visibility = [
     "mindroom.ai",
     "mindroom.delegation.execution",
     "mindroom.delegation.forking",
+    "mindroom.delegation.targets",
     "mindroom.delegation.workers",
     "mindroom.workflow_runs.agent_nodes",
     "mindroom.workflow_runs.nodes",
@@ -14873,6 +14874,8 @@ path = "mindroom.delegation.targets"
 depends_on = [
     "mindroom.agent_cli.session",
     "mindroom.delegation.lifecycle",
+    "mindroom.delegation.fork_policy",
+    "mindroom.delegation.forking",
     "mindroom.delegation.personas",
     "mindroom.delegation.recovery",
     "mindroom.delegation.sessions",
