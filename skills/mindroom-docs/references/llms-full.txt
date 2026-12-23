@@ -21355,7 +21355,7 @@ Its scripts run in a dedicated worker when a worker backend is configured, and n
 Without a worker backend they run as a child process of the primary, as the primary's operating-system user, only on Linux and only when `defaults.allow_shell_without_worker` is `true` or the sandbox mode is local; that is the operator's existing statement that code may run there ([Workflows](https://docs.mindroom.chat/tools/workflows/#where-the-script-runs)).
 Scheduled `script_check` triggers (`triggers_write(action="watch_script", ...)`) keep `triggers` at `executes_code=False` so `triggers`-only agents never gain code execution or workspace write authority.
 Authoring a `script_check` trigger requires `triggers.enabled`, `reactive_enabled`, and `script_check_enabled`, an agent configured with `triggers` plus `script` or `workflow`, a direct-agent Matrix turn (refusing team-transport authoring, unattended automation including router-relayed scheduled turns tracked via `com.mindroom.automation_origin`, event-source watch turns, tool-filtered turns, tool-restricted personas, detached or background-script/workflow contexts, and non-Matrix turns), and a supported runtime.
-Only CPython checks require the same process placement as `workflow`; `auto` preserves a dedicated worker when configured, while Monty does not need CPython placement and exposes no direct host file, network, or process access to guest code.
+Only CPython checks require the same process placement as `workflow`; Monty exposes no direct host file, network, or process access to guest code.
 An `update` with `source` or `path` replaces a script check's code only from a human turn with its executing agent in its source room.
 `watch_script` and code-bearing `update` calls are judged under `script_write` approval rules and cannot receive timed approval grants; metadata-only updates do not inherit those rules.
 Each tick uses the runtime saved at authoring, without mid-tick fallback, and rechecks policy, applicable process placement, executing-agent capability, live owner membership in the source room, and owner reply authority.
@@ -25804,14 +25804,15 @@ See [Code Mode](https://docs.mindroom.chat/tools/code-mode/#choose-the-right-pyt
 
 Set `triggers.script_check_runtime` to choose how new or replaced checks run.
 
-- `auto`: keeps CPython on dedicated Docker or Kubernetes workers; otherwise tries Monty and uses CPython only if the source cannot load in Monty and existing placement permits CPython.
+- `auto`: tries Monty first on every deployment and uses CPython only if Monty is unavailable or cannot load the source, and placement permits CPython.
+  Bare uses of `state` (such as `if not state` or `len(state)`) and imports that Monty cannot load, even inside `check()`, also send a check to CPython when placement permits it.
 - `monty`: uses the Python subset from the `python-sandbox` extra on Linux and macOS, without a dedicated worker for the check itself.
 - `worker`: uses CPython on a supported dedicated worker, or in Linux local mode when `defaults.allow_shell_without_worker: true` or explicit local mode permits it.
 
 Monty checks cannot access the host filesystem or network directly; use permitted `tool()` calls instead.
 The runtime is saved when the watch is created or its code is replaced and never changed during a tick; existing watches without a saved runtime keep using CPython.
 
-`watch_script` reports the second consecutive poll failure; [`watch_pr`](#watching-github-pull-requests-actionwatch_pr) posts a passive notice on the first.
+`watch_script` and [`watch_pr`](#watching-github-pull-requests-actionwatch_pr) report the second consecutive poll failure.
 For a deterministic script failure, MindRoom can wake the executing agent if it is also the target, the rooms match, and the target is not draft-only.
 The agent may diagnose the redacted error and propose a fix or disablement, but cannot edit the trigger; confirm the proposal in a human reply.
 After two such wakes without a successful tick (including across edits and re-enables), further failures produce passive notices.
@@ -26223,7 +26224,8 @@ Use `triggers_write(action="watch_pr", repo="owner/repo", number=..., events=...
   Webhook-backed watches schedule follow-up checks while an otherwise passing result is waiting for mergeability to resolve, a new head to settle, or an active suite to finish.
   CI notifications fire only for subsequent transitions, not for the seeded baseline.
 - **Auth modes (`auth_mode`):** Uses the watch owner's connected GitHub credentials (`"app"` or `"token"`), falling back to `"anonymous"` only when no owner credentials exist. Unreadable owner credential stores fail closed and never downgrade to anonymous requests.
-- **Health notices:** Both delivery modes post passive failure and recovery notices for GitHub poll errors, even when the successful poll closes the watch.
+- **Health notices:** Both delivery modes post a passive notice on the second consecutive GitHub poll failure and a recovery notice on the next successful poll, even if it closes the watch.
+  An isolated failure and its recovery are silent.
 - **Auto-disable (`pr_closed`):** When `auto_disable_on_close=True` (default), closing or merging the PR disables the watch with `disabled_reason="pr_closed"` once any terminal firing settles (or immediately if close/merge is not subscribed). Retired `pr_closed` watches do not consume `max_reactive_triggers_per_owner` or `max_github_pr_watches_per_owner`, and re-enabling enforces both quotas and silently re-seeds the checkpoint.
 
 External event-source watch turns cannot change triggers, create or change schedules, run pre-approved calls, or mint callbacks. They can still use granted read tools, including listing schedules. Slack watch turns also cannot write to Slack.

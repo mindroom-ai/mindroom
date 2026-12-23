@@ -19037,9 +19037,7 @@ depends_on = [
     "mindroom.script_sdk",
     "mindroom.reactive_triggers.script_check",
     "mindroom.reactive_triggers.script_check_health",
-    "mindroom.script_runs.manager",
     "mindroom.script_runs.models",
-    "mindroom.config.worker_backend",
 ]
 visibility = ["mindroom.custom_tools.triggers", "mindroom.orchestration.script_checks"]
 
