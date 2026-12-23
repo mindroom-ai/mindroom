@@ -28,7 +28,8 @@ class WakeEngine:
     """Run timers and deliver claims to the host.
 
     Start the engine before any scope turn runs. Dispatch may be called again
-    for an activation the host already accepted.
+    for an activation the host already accepted. The loop awaits
+    ``on_owner_called``, so that callback must return quickly.
     """
 
     def __init__(
@@ -121,7 +122,7 @@ class WakeEngine:
                 logger.exception("coordination_poll_failed", retry_seconds=delay)
                 healthy = False
             if not healthy:
-                await self._sleep(delay)
+                await self._wait(self._changed, delay)
                 delay = min(delay * 2, 60)
                 continue
             delay = 1

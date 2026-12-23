@@ -177,11 +177,14 @@ async def test_timer_loop_survives_one_database_error(
             loop.call_soon_threadsafe(scanned.set)
             return deadline
 
-        async def delay(seconds: float) -> None:
-            delays.append(seconds)
+        async def wait(changed: asyncio.Event, seconds: float) -> None:
+            if seconds == 1:
+                delays.append(seconds)
+            else:
+                await changed.wait()
 
         monkeypatch.setattr(store, "earliest_deadline_ms", read_deadline)
-        engine = WakeEngine(store, queue.put, _ignore_owner, sleep=delay)
+        engine = WakeEngine(store, queue.put, _ignore_owner, wait=wait)
         async with running_engine(engine):
             await asyncio.wait_for(scanned.wait(), 5)
             scope = new_scope(store)
@@ -298,12 +301,11 @@ async def test_timer_notifies_before_next_scope_can_fail(
         def fire_timers(scope: str) -> None:
             (fail_once if scope == first else fire)(scope)
 
-        async def delay(seconds: float) -> None:
-            assert seconds == 1
-            await retry.wait()
+        async def wait(changed: asyncio.Event, seconds: float) -> None:
+            await (retry if seconds == 1 else changed).wait()
 
         monkeypatch.setattr(store, "fire_timers", fire_timers)
-        engine = WakeEngine(store, queue.put, _ignore_owner, sleep=delay)
+        engine = WakeEngine(store, queue.put, _ignore_owner, wait=wait)
         async with running_engine(engine):
             assert (await asyncio.wait_for(queue.get(), 5)).scope_id == second
             assert store.get_member(first, "w").status == MemberStatus.PARKED

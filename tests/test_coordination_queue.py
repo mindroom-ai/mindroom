@@ -350,3 +350,37 @@ def test_worker_cannot_write_without_activation(store: CoordinationStore) -> Non
         with pytest.raises(StaleActivationError):
             operation()
     assert not store.read_history(scope)
+
+
+@pytest.mark.asyncio
+async def test_notification_interrupts_failed_timer_backoff(
+    database: Path | ResolvedStoreDatabase,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failing timer cannot delay a notified wake for a different scope."""
+    with closing(CoordinationStore(database, clock_ms=lambda: 1_000)) as store:
+        bad, good = new_scope(store), new_scope(store)
+        turn = worker(store, bad, "w")
+        store.check_and_park(bad, "w", (), activation_id=turn, deadline_ms=1_000)
+        store.settle_activation(bad, "w", turn, outcome="completed")
+        poll = _Poll()
+        queue: asyncio.Queue[WakeClaim] = asyncio.Queue()
+
+        def fail_timer(scope_id: str) -> None:
+            assert scope_id == bad
+            msg = "persistent timer error"
+            raise OSError(msg)
+
+        async def sleep(seconds: float) -> None:
+            # A timer retry must use the interruptible wait, not the dispatch sleep.
+            await poll.wait(asyncio.Event(), -seconds)
+
+        monkeypatch.setattr(store, "fire_timers", fail_timer)
+        engine = WakeEngine(store, queue.put, _ignore_owner, wait=poll.wait, sleep=sleep)
+        async with running_engine(engine):
+            assert await poll.ready() == 1
+            store.add_member(good, "w", "helper", request={})
+            assert queue.empty()
+            engine.notify()
+            assert (await asyncio.wait_for(queue.get(), 5)).scope_id == good
+            assert await poll.ready() == 2
