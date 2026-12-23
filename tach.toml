@@ -10909,7 +10909,7 @@ visibility = []
 
 [[interfaces]]
 from = ["mindroom.plugin_api"]
-expose = ["Embedder", "build_embedder"]
+expose = ["build_embedder"]
 
 [[modules]]
 path = "mindroom.plugin_testing"

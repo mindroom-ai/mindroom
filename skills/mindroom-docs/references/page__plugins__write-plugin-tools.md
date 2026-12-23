@@ -531,14 +531,19 @@ Each call is one request with no tools and no conversation history.
 
 ### Embedding with a configured model
 
-`build_embedder(config, runtime_paths)` returns an `Embedder` for the model configured under `memory.embedder` and raises if no usable embedder is configured.
+`build_embedder(config, runtime_paths)` returns an `Embedder` for `memory.embedder` and raises if AI policy blocks it or it cannot be constructed.
+Missing credentials or an unreachable host surface when embedding, not when building.
+Construction can block while loading a provider SDK or a local model.
+AI policy is checked at construction, so build one embedder per operation rather than sharing one across agents or config reloads.
 
 ```python
+import asyncio
+
 from mindroom.plugin_api import Config, Embedder, RuntimePaths, build_embedder
 
 
 async def embed_texts(config: Config, runtime_paths: RuntimePaths) -> tuple[list[float], list[list[float]]]:
-    embedder: Embedder = build_embedder(config, runtime_paths)
+    embedder: Embedder = await asyncio.to_thread(build_embedder, config, runtime_paths)
     (query,) = await embedder.aembed(["When does the library open?"], purpose="query")
     documents = await embedder.aembed(["The library opens at 9.", "The park opens at dawn."], purpose="document")
     return query, documents
