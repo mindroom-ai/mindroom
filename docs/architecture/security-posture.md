@@ -58,6 +58,13 @@ A link from an encrypted room to an unencrypted room stores the encrypted roomâ€
 Unlink markers carry no peer selectors, and MindRoom mirrors them only where the audience could read the original marker.
 Contact rooms are excluded.
 
+## Encrypted history sharing
+
+An inviter's Matrix app or agent can share encrypted history in rooms set to `shared` or `world_readable`, and only cross-signed devices send and receive the key bundles.
+The received keys are the inviter's word: they never mark a message as verified, and MindRoom uses that cleartext as history, not as new work.
+MindRoom's own rooms use `invited` history visibility, and email invites share no keys.
+Agents mark each message key as shareable according to the room's history setting when using it; keys for messages agents sent before this version have no mark and are not shared.
+
 ## Protecting the primary from worker code
 
 Hardening that protects the primary runtime and other tenants from untrusted worker code is always in scope.

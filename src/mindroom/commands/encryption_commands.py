@@ -80,8 +80,10 @@ async def handle_encrypt_command(
     if not requested:
         return (
             "🔐 This room is **not** end-to-end encrypted.\n\n"
-            "⚠️ Enabling encryption is **irreversible**: it cannot be turned off again for this room, "
-            "and people joining later cannot read messages sent before they joined.\n\n"
+            "⚠️ Enabling encryption is **irreversible**: it cannot be turned off again for this room.\n\n"
+            "Invitees can read earlier encrypted messages if history is `shared` or `world_readable` and the "
+            "inviter's app or agent shares the keys. Joining without an invite shares no earlier keys, and messages sent "
+            "while history was `invited` or `joined`, or by agents before this version, are not shared.\n\n"
             "To proceed, type `/encrypt confirm` (room admin only)."
         )
     if requested not in _CONFIRM_ARGUMENTS:
