@@ -151,8 +151,9 @@ The tool uses normal [tool approvals](https://docs.mindroom.chat/tool-approval/)
 
 Select a counterpart by its root or reply event ID.
 `room_id` accepts a room ID, alias, or name and defaults to the current room; it requires `thread_id`.
-The original human requester must be joined to both unencrypted rooms.
-The requester and everyone in the output audience, including managed agents, must be able to read the linked roots and their markers.
+Links work within or across encrypted and unencrypted rooms.
+The original human requester must be joined to both rooms.
+The linked roots and markers must fall within the Matrix history visibility of the requester and everyone in the output audience, including managed agents.
 An unfiltered list can omit links whose peers cannot be verified.
 A filtered list returns an error if the selected pair cannot be verified.
 Contact rooms are excluded.
