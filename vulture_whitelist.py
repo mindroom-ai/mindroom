@@ -499,4 +499,18 @@ _._update_tools
 _.pts  # aiortc's encoder reads the PyAV media clock.
 _.time_base  # aiortc's encoder reads the PyAV media clock.
 
-_.set_waiting_scope_checker  # Hook for coordination runtime wiring (src/mindroom/tool_jobs/runtime.py)
+# The coordination tools will call this kernel (src/mindroom/coordination).
+_.cancel_member
+_.check_and_park
+_.commit_cursor
+_.denied_wakes
+_.get_scope
+_.last_summary
+_.list_members
+_.mark_awaiting_approval
+_.mark_running
+_.open_scope
+_.read_history
+_.read_inbox
+_.set_waiting_scope_checker  # src/mindroom/tool_jobs/runtime.py
+WakeEngine
