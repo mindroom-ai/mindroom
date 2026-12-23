@@ -16,9 +16,14 @@ export function HouseFilm({ className }: { className: string }) {
         type="button"
         className={`${className} cursor-pointer`}
         onClick={() => {
+          const video = videoRef.current
+          if (!video) return
+          document.querySelectorAll('video').forEach((player) => player.pause())
+          // Browsers fetch a poster even in a closed dialog, so set it on the click.
+          video.poster = '/house/film.avif'
           dialogRef.current?.showModal()
           // If playback is blocked, leave the native controls available.
-          videoRef.current?.play().catch(() => {})
+          video.play().catch(() => {})
         }}
       >
         <Play aria-hidden="true" className="size-4 shrink-0 fill-current" />
@@ -28,13 +33,10 @@ export function HouseFilm({ className }: { className: string }) {
       <dialog
         ref={dialogRef}
         aria-label="The MindRoom film"
-        onClick={(event) => {
-          if (event.target === event.currentTarget) event.currentTarget.close()
-        }}
         onClose={() => videoRef.current?.pause()}
-        className="size-full max-h-none max-w-none overscroll-contain bg-night/95 [--focus-ring:var(--color-brand-200)] backdrop:bg-transparent open:grid open:place-items-center sm:px-6"
+        className="size-full max-h-none max-w-none overscroll-contain bg-night/95 [--focus-ring:var(--color-brand-200)] backdrop:bg-transparent open:grid open:place-items-center landscape:px-14"
       >
-        {/* The first frame is a CSS background because browsers fetch a poster even in a closed dialog. */}
+        <div className="absolute inset-0" onClick={(event) => event.currentTarget.closest('dialog')?.close()} />
         <video
           ref={videoRef}
           src={FILM_SRC}
@@ -43,7 +45,7 @@ export function HouseFilm({ className }: { className: string }) {
           preload="none"
           tabIndex={0}
           aria-label="MindRoom house film"
-          className="aspect-video w-[min(100%,156dvh)] max-w-[1920px] bg-black bg-[url('/house/film.avif')] bg-cover bg-center focus-visible:-outline-offset-4 motion-safe:animate-rise sm:rounded-xl"
+          className="relative aspect-video w-[min(100%,156dvh)] max-w-[1920px] bg-black focus-visible:-outline-offset-4 motion-safe:animate-rise landscape:rounded-xl"
         />
         <button
           type="button"

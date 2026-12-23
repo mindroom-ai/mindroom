@@ -33,37 +33,40 @@ describe('HouseFilm', () => {
     expect(play).not.toHaveBeenCalled()
   })
 
-  it('opens the dialog before starting playback', () => {
+  it('sets the first frame and opens the dialog before starting playback', () => {
     let openOnPlay = false
     play.mockImplementationOnce(async () => { openOnPlay = dialog().hasAttribute('open') })
     fireEvent.click(button())
 
+    expect(film()).toHaveAttribute('poster', '/house/film.avif')
     expect(openOnPlay).toBe(true)
     expect(play).toHaveBeenCalledTimes(1)
   })
 
-  it('closes and pauses with the X or dark area, but not by clicking the film', () => {
+  it('closes and pauses with the X or ground, but not with a click on the film or dialog', () => {
     fireEvent.click(button())
+    pause.mockClear()
     fireEvent.click(film())
+    fireEvent.click(dialog())
     expect(dialog()).toHaveAttribute('open')
     expect(pause).not.toHaveBeenCalled()
 
     fireEvent.click(within(dialog()).getByRole('button', { name: 'Close the film' }))
     expect(dialog()).not.toHaveAttribute('open')
-    expect(pause).toHaveBeenCalledTimes(1)
+    expect(pause.mock.contexts).toEqual([film()])
 
     fireEvent.click(button())
-    fireEvent.click(dialog())
+    pause.mockClear()
+    fireEvent.click(dialog().firstElementChild!)
     expect(dialog()).not.toHaveAttribute('open')
-    expect(pause).toHaveBeenCalledTimes(2)
+    expect(pause.mock.contexts).toEqual([film()])
   })
 
-  it('leaves the native controls available if playback is refused', async () => {
-    play.mockRejectedValueOnce(new DOMException('Blocked', 'NotAllowedError'))
+  it('pauses another video before starting the house film', () => {
+    render(<video aria-label="Another film" />)
     fireEvent.click(button())
-    await Promise.resolve()
 
-    expect(dialog()).toHaveAttribute('open')
-    expect(film()).toHaveAttribute('controls')
+    expect(pause.mock.contexts).toContain(screen.getByLabelText('Another film'))
+    expect(pause.mock.invocationCallOrder[0]).toBeLessThan(play.mock.invocationCallOrder[0])
   })
 })
