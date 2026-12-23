@@ -15688,6 +15688,7 @@ The original human requester must be joined to both rooms.
 The linked roots and markers must fall within the Matrix history visibility of the requester and everyone in the output audience, including managed agents.
 An unfiltered list can omit links whose peers cannot be verified.
 A filtered list returns an error if the selected pair cannot be verified.
+In an encrypted room, only the newest 300 references to a thread root are read, so an older link in a thread with many scheduled runs or poll votes is neither listed nor unlinked.
 Contact rooms are excluded.
 Pasted URLs and forks do not create links.
 
