@@ -327,6 +327,16 @@ async def test_an_approved_and_a_denied_call_of_one_batch_each_reach_the_model_a
             [("one", "tool_call_completed", False), ("two", "tool_call_completed", True)],
         )
 
+        reply = await chat.bot._reply_runtime.store.replies.for_sources(("$event",))
+        assert reply is not None
+        [denied] = [
+            entry
+            for part in decode_presentation(reply.presentation).segments
+            for entry in part.tool_trace
+            if entry.tool_call_id == "two"
+        ]
+        assert denied.result_preview == "Not approved by requester"
+
 
 @pytest.mark.parametrize(
     ("before", "body"),
@@ -834,7 +844,7 @@ async def test_a_denial_remains_the_call_result_after_an_unexpected_failure(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The trace and the next request distinguish a denial from a tool that ran and failed."""
+    """The saved row and the next request distinguish a denial from a tool that ran and failed."""
     batch = calls(tool_call("publish", "one", title="notes"), tool_call("announce", "two", title="notes"))
     failed = [raising(ValueError("The desk is on fire."))]
     async with _chat(tmp_path, monkeypatch, batch, failed, answer("Next.")) as chat:
@@ -842,16 +852,6 @@ async def test_a_denial_remains_the_call_result_after_an_unexpected_failure(
         await chat.decide(one=False, two=True)
         assert _DeskTools.ran == ["announced notes"]
         assert (await chat.shown()).state is ReplyState.FAILED
-        reply = await chat.bot._reply_runtime.store.replies.for_sources(("$event",))
-        assert reply is not None
-        [denied] = [
-            entry
-            for part in decode_presentation(reply.presentation).segments
-            for entry in part.tool_trace
-            if entry.tool_call_id == "one"
-        ]
-        assert denied.result_preview == "Not approved by requester"
-
         [row] = chat.rows()
         await chat.say("$next")
         history = "\n".join(text for _, text in _sent(chat.model.requests[-1]))

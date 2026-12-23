@@ -60,12 +60,7 @@ from mindroom.tool_jobs.consumption import finalize_consumption, set_consumption
 from mindroom.tool_jobs.execution_scope import owned_tool_execution
 from mindroom.tool_jobs.settings import background_tool_jobs_enabled
 from mindroom.tool_system.context_bound_streams import closing_async_stream
-from mindroom.tool_system.events import (
-    CollectedStreamPresentation,
-    FailedReply,
-    format_tool_completed_event,
-    with_stored_calls,
-)
+from mindroom.tool_system.events import CollectedStreamPresentation, FailedReply, with_stored_calls
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_function import EXPLICIT_CONFIRMATION_APPROVAL_TYPE
 from mindroom.turn_model import ModelScope, resolve_turn_model
@@ -79,7 +74,7 @@ if TYPE_CHECKING:
     from mindroom.agent_loop.build import AgentBuild
     from mindroom.ai import AIStreamChunk
     from mindroom.config.main import Config
-    from mindroom.constants import RuntimePaths, ToolTracePreviewLimits
+    from mindroom.constants import RuntimePaths
     from mindroom.event_journal.approval_calls import ApprovalCall
     from mindroom.event_journal.approval_continuations import ApprovalContinuation
     from mindroom.history.turn_recorder import TurnRecorder
@@ -223,26 +218,6 @@ async def _stamp_goal_start(
                 raise RuntimeError(msg)
             owner = OwnerRun.project(owner.invocation, goal)
         record.metadata = owner_run_metadata(record.metadata, owner)
-
-
-async def _record_approval_outcomes(
-    continuation: ApprovalContinuation,
-    proposal: tuple[OwnerRun, ApprovalCall] | None,
-    preview_limits: ToolTracePreviewLimits,
-    record: AnyRunRecord,
-) -> None:
-    """Keep the decision in the reply's trace even if terminal delivery is an error note."""
-    if record.run_id != continuation.run_id or record.parent_run_id is not None:
-        return
-    if proposal is not None:
-        await _stamp_goal_start(continuation, *proposal, record)
-    if (span := current_span()) is None:
-        return
-    denied = {call.tool_call_id for call in continuation.calls if not call.approved}
-    for tool in record.tools or ():
-        if tool.tool_call_id in denied and tool.confirmed is False and not tool.is_paused:
-            entry = format_tool_completed_event(replace(tool.call, result=tool.answer), preview_limits=preview_limits)
-            await span.record_tool_outcome(f"denied:{tool.tool_call_id}", entry)
 
 
 def note_reply_model(config: Config, model_name: str) -> None:
@@ -698,13 +673,12 @@ class AgentApprovalExecution:
             prompt="" if folded else continuation.request_body,
             prompt_meta=MessageMeta(runtime_event=runtime_event) if runtime_event and not folded else EMPTY_META,
         )
-        preview_limits = config.defaults.tool_trace_preview.to_limits()
         presentation = CollectedStreamPresentation(
             show_tool_calls=ctx.show_tool_calls,
             response_text=paused_answer.text,
             tool_trace=with_stored_calls(paused_answer.tool_trace, persisted.tools or ()),
             track_hidden_tools=True,
-            preview_limits=preview_limits,
+            preview_limits=config.defaults.tool_trace_preview.to_limits(),
         )
         await presentation.publish(progress)
         return (
@@ -719,7 +693,7 @@ class AgentApprovalExecution:
                     answer=paused_answer,
                     replay_history=not continuation.history_replay_disabled,
                     before_resume=_check_goal_offer if proposal else None,
-                    before_persist=partial(_record_approval_outcomes, continuation, proposal, preview_limits),
+                    before_persist=partial(_stamp_goal_start, continuation, *proposal) if proposal else None,
                 ),
                 continuation_count=continuation.continuation_count,
                 model_calls=persisted.model_calls_before_resume,

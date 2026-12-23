@@ -219,20 +219,6 @@ class SpanHandle:
             return ()
         return tuple(segment for segment in self.base.segments if segment.kind != "note")
 
-    async def record_tool_outcome(self, call_id: str, entry: ToolTraceEntry) -> None:
-        """Keep the result for terminal notes even when no progress edit carried it."""
-        try:
-            await self.runtime.store.replies.record_tool_call(
-                span_id=self.span_id,
-                call_id=call_id,
-                entry_json=_entry_json(entry),
-                now_ns=time.time_ns(),
-            )
-        except Exception:
-            # The tool already ran, so its outcome stands: the call stays recorded as started, which a replay is
-            # told to check before repeating it.
-            logger.warning("tool_call_finish_not_recorded", tool_name=entry.tool_name, call_id=call_id, exc_info=True)
-
     def presentation(
         self,
         text: str,
@@ -374,7 +360,17 @@ class _SpanToolCalls:
             is_error=is_error,
             preview_limits=self.preview_limits,
         )
-        await handle.record_tool_outcome(call_id, entry)
+        try:
+            await self.runtime.store.replies.record_tool_call(
+                span_id=handle.span_id,
+                call_id=call_id,
+                entry_json=_entry_json(entry),
+                now_ns=time.time_ns(),
+            )
+        except Exception:
+            # The tool already ran, so its outcome stands: the call stays recorded as started, which a replay is
+            # told to check before repeating it.
+            logger.warning("tool_call_finish_not_recorded", tool_name=tool_name, call_id=call_id, exc_info=True)
 
 
 class ClaimRefused(Enum):
