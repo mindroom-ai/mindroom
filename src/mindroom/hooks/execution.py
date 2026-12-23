@@ -56,6 +56,7 @@ from .context import (
 )
 from .registry import HookRegistryLifetime
 from .types import (
+    EVENT_AGENT_STARTED,
     EVENT_BOT_READY,
     EVENT_JUDGMENT_COMPLETED,
     EVENT_MESSAGE_RECEIVED,
@@ -314,7 +315,7 @@ async def _invoke_hook(hook: RegisteredHook, context: HookContext) -> _HookInvoc
             duration_ms=duration_ms,
             timeout_ms=_effective_timeout_ms(hook),
         )
-        if hook.required:
+        if hook.required and hook.event_name == EVENT_AGENT_STARTED:
             msg = f"Required startup hook {hook.plugin_name}:{hook.hook_name} failed"
             raise RuntimeError(msg) from error
         return _HookInvocationResult(succeeded=False)
@@ -555,6 +556,7 @@ def service_bot_ready_emission(orchestrator: OrchestratorRuntime) -> Callable[[]
     joined = (room_id for bot in orchestrator.agent_bots.values() if bot.client for room_id in bot.client.rooms)
     context = AgentLifecycleContext(
         **bindings.context_kwargs(
+            EVENT_AGENT_STARTED,
             EVENT_BOT_READY,
             config=orchestrator.config,
             runtime_paths=orchestrator.runtime_paths,
@@ -574,7 +576,7 @@ async def emit_gate(
     event_name: str,
     context: ToolBeforeCallContext,
 ) -> None:
-    """Run gate hooks serially and stop at the first explicit decline."""
+    """Run gate hooks serially and stop at an explicit decline or a required hook failure."""
     depth = _EMIT_DEPTH.get()
     if depth >= _MAX_EMIT_DEPTH:
         logger.warning(
@@ -583,6 +585,8 @@ async def emit_gate(
             correlation_id=context.correlation_id,
             max_depth=_MAX_EMIT_DEPTH,
         )
+        if any(hook.required for hook in await _eligible_hooks(registry, event_name, context)):
+            context.decline("Required tool hook nested too deeply.")
         return
 
     token = _EMIT_DEPTH.set(depth + 1)
@@ -594,6 +598,9 @@ async def emit_gate(
             )
             invocation = await _invoke_hook(hook, hook_context)
             if not invocation.succeeded:
+                if hook.required:
+                    context.decline("Required tool hook failed.")
+                    return
                 continue
             context.declined = hook_context.declined
             context.decline_reason = hook_context.decline_reason
