@@ -1029,8 +1029,11 @@ async def _new_call_error(  # noqa: C901, PLR0911 - pre-dispatch refusals
         if isinstance(access, str):
             return {"kind": "failed", "message": _TOOL_UNAVAILABLE if bare else access}
         authorized = access
-    if grant is not None and grant.toolkit_name == "delegate" and grant.function_name != RUN_SUBAGENT:
-        return {"kind": "refused", "message": _NO_SESSIONS.format(function=grant.function_name)}
+    if grant is not None and grant.toolkit_name == "delegate":
+        if grant.function_name != RUN_SUBAGENT:
+            return {"kind": "refused", "message": _NO_SESSIONS.format(function=grant.function_name)}
+        if "fork_of" in arguments or "at_turn" in arguments:
+            return {"kind": "refused", "message": "Workflow scripts fork sessions with Session.fork()."}
     if (
         node.kind == "turn"
         and turn_ctx is not None
