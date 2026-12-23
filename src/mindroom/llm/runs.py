@@ -145,8 +145,8 @@ class ToolExecution:
 
     @property
     def call(self) -> ReportedCall:
-        """The call as a tool event reports it now: id, name, arguments, and any result."""
-        return ReportedCall(self.tool_call_id, self.tool_name, self.tool_args, self.result, self.is_error)
+        """The call as a tool event reports it now: id, name, arguments, and any answer."""
+        return ReportedCall(self.tool_call_id, self.tool_name, self.tool_args, self.answer, self.is_error)
 
     def to_dict(self) -> dict[str, Any]:
         """Return the stored dict: each field not at its default under its stored key, as ``from_dict`` reads it."""
@@ -281,6 +281,7 @@ class RunRequirement:
             msg = "This requirement does not require confirmation"
             raise ValueError(msg)
         self.tool_execution.confirmed = False
+        self.tool_execution.is_error = True
         self.tool_execution.confirmation_note = denial_note_for(note)
 
     def set_external_execution_result(self, result: str) -> None:

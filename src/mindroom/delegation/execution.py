@@ -142,7 +142,6 @@ if TYPE_CHECKING:
 
 __all__ = [
     "advance_hidden_delegation_call",
-    "answered_delegation_calls",
     "delegation_call_job",
     "drive_delegation_stream",
     "refuse_hidden_delegation_call",
@@ -228,7 +227,7 @@ async def _stored_run(record: AnyRunRecord) -> AsyncIterator[RunEvent]:
     yield RunFinished(record)
 
 
-def answered_delegation_calls(response: AnyRunRecord) -> dict[tuple[str | None, str], str]:
+def _answered_delegation_calls(response: AnyRunRecord) -> dict[tuple[str | None, str], str]:
     """Return the answer each delegation call of a paused run already holds, by its member and call id.
 
     The member is the one whose run waits for the call, None for the run's own; a team's members number their calls
@@ -700,11 +699,9 @@ async def _complete_approved_child_tools(
                     and tool.tool_name == pending_exec.tool_name
                     and _same_tool_args(tool.tool_args, pending_exec.tool_args)
                 )
-            if matches:
-                result = tool.answer
-                if result is not None or reason is None:
-                    on_event(ToolCompleted(replace(tool.call, tool_call_id=call_id, result=result)))
-                    break
+            if matches and (tool.answer is not None or reason is None):
+                on_event(ToolCompleted(replace(tool.call, tool_call_id=call_id)))
+                break
         else:
             if reason is not None:
                 on_event(ToolCompleted(replace(pending_exec.call, result=reason, is_error=True)))
@@ -1480,13 +1477,14 @@ def _prepare_delegation_state(
     config: Config,
     approval_calls: Sequence[ApprovalCall] | None,
     runtime_paths: RuntimePaths,
+    on_event: ResumeEvents | None,
 ) -> tuple[DelegationState, DelegationState, ResumeDecisions]:
     """Consume exact approval decisions and return the parent's state, its pre-decision snapshot, and its own decisions.
 
     ``approval_calls`` are the decided calls of the approval this entry answers, or None when it answers none; they
     must cover exactly the calls that approval asked about (``pending_approval_requirements``). Decisions on the
     parent's own calls, asked about after its delegations, resume the parent; decisions on a delegation's gate are
-    kept as gates for the call they name.
+    kept as gates for the call they name. A child's denied calls close here; only its approved calls stay open.
     """
     state = DelegationState.from_metadata(response.metadata)
     if not state.storage_bindings and isinstance(response, RunRecord):
@@ -1495,7 +1493,7 @@ def _prepare_delegation_state(
     own = ResumeDecisions()
     if approval_calls is not None:
         # Validate every presented identity before touching any child or gate.
-        apply_exact_approval_decisions(pending_approval_requirements(response), approval_calls)
+        decided = apply_exact_approval_decisions(pending_approval_requirements(response), approval_calls)
         if state.pending_child_id is None:
             ordinary = [item for item in response.requirements if item.needs_confirmation]
             ordinary_ids = {item.tool_execution.tool_call_id for item in ordinary}
@@ -1503,6 +1501,11 @@ def _prepare_delegation_state(
                 own = approval_decisions(approval_calls, ordinary, runtime_paths)
             else:
                 state.gates.update({call.tool_call_id: call.approved for call in approval_calls})
+        else:
+            previous.pending_tools = [r.tool_execution.to_dict() for r in decided if r.confirmation]
+            for requirement in decided:
+                if requirement.confirmation is False and on_event is not None:
+                    on_event(ToolCompleted(requirement.tool_execution.call))
     state.clear_pending()
     return state, previous, own
 
@@ -1530,6 +1533,7 @@ async def advance_hidden_delegation_call(
         config=config,
         approval_calls=approval_calls,
         runtime_paths=runtime_paths,
+        on_event=on_event,
     )
     if approval_calls is None:
         # The CLI caller chooses call IDs; a new call never inherits a gate decided under the same bare ID.
@@ -1619,6 +1623,7 @@ async def _drive_delegations[R: AnyRunRecord](
         config=config,
         approval_calls=approval_calls,
         runtime_paths=runtime_paths,
+        on_event=on_event,
     )
     while response.status is RunStatus.paused:
         external = _external_requirements(response)
@@ -1672,7 +1677,7 @@ async def _drive_delegations[R: AnyRunRecord](
             return response
         awaiting = _awaiting_answers(response)
         response = await forward_resume(
-            continue_parent.events(awaiting, replace(own, external_results=answered_delegation_calls(response))),
+            continue_parent.events(awaiting, replace(own, external_results=_answered_delegation_calls(response))),
             on_event,
             paused=awaiting,
         )

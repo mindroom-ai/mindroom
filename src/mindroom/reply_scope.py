@@ -293,6 +293,7 @@ async def recorded_pending_tool_calls(
     shown: Presentation,
     *,
     spans: Sequence[rl.Span] | None = None,
+    unapproved: Mapping[tuple[str, str], str] | None = None,
 ) -> dict[str, tuple[ToolTraceEntry, ...]]:
     """Read pending cards' outcomes across the spans that share each shown segment."""
     span_ids = pending_span_ids(shown)
@@ -313,8 +314,12 @@ async def recorded_pending_tool_calls(
         span_id: deserialize_tool_trace([json.loads(entry) for entry in entries])
         for span_id, entries in (await store.tool_calls_by_span(query_span_ids)).items()
     }
+    refusals = tuple(
+        ToolTraceEntry("tool_call_completed", name, result_preview=reason, tool_call_id=call_id, is_error=True)
+        for (call_id, name), reason in (unapproved or {}).items()
+    )
     return {
-        span_id: tuple(entry for member in group_ids for entry in recorded.get(member, ()))
+        span_id: (*refusals, *(entry for member in group_ids for entry in recorded.get(member, ())))
         for span_id, group_ids in pending_groups.items()
     }
 
