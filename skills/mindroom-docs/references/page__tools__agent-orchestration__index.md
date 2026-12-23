@@ -4,7 +4,7 @@ These built-in tools let an agent hand tasks to other agents, publish reports th
 
 ## Tools On This Page
 
-- [`delegate`](#delegate) - Run a configured agent as a fresh subagent and wait for its answer.
+- [`delegate`](#delegate) - Run, fork, or continue a subagent.
 - [`report_publishing`](#report_publishing) - Publish workflow reports or workspace static sites through revocable public links.
 - [`config_manager`](#config_manager) - Inspect and patch the full configuration, and create, update, or validate agents and teams.
 - [`self_config`](#self_config) - Let an agent read and update only its own configuration.
@@ -73,7 +73,7 @@ run_subagent(
     task: str,
     agent_name: str | None = None,
     model: str | None = None,
-    minimal: bool = False,
+    minimal: bool | None = None,
     system_prompt: str | None = None,
     tools: list[str] | None = None,
     skills: list[str] | None = None,
@@ -83,15 +83,17 @@ run_subagent(
     resource_profile: Literal["small", "standard", "large"] | None = None,
     *,
     title: str,
+    fork_of: str | None = None,
+    at_turn: int | None = None,
 ) -> str
-continue_subagent(subagent_id: str, message: str) -> str
+continue_subagent(subagent_id: str, message: str, model: str | None = None) -> str
 ```
 
 The child starts with no history from the caller's conversation but keeps its own configured tools, workspace, memory, and tool policy.
 Include the relevant facts, constraints, and expected output in `task`, because the child cannot see the caller's conversation.
 `title` (keyword-only) names the run in a few words for people watching it, such as MindRoom Chat's background jobs bar; it must not be blank, it is shown on one line of at most 80 characters, and follow-ups keep it. Every call must pass it, including calls through `mindroom-agent` and the MCP gateway, which refuse a call without it as invalid arguments.
-Omitting `agent_name` selects the caller itself, which still requires its own name in `delegate_to`.
-Set `model` to an alias from `models:`, or `name@level` for one of its [reasoning levels](https://docs.mindroom.chat/configuration/models/#reasoning-levels), to override the child's model for that session; it takes precedence over thread and room model choices, and omitting it uses normal model selection.
+For a fresh start without `fork_of`, omitting `agent_name` selects the caller itself, which still requires its own name in `delegate_to`.
+Set `model` to an alias from `models:`, or `name@level` for one of its [reasoning levels](https://docs.mindroom.chat/configuration/models/#reasoning-levels), to override the child's model; it takes precedence over thread and room model choices.
 Set `minimal=True` to run the child in [minimal mode](https://docs.mindroom.chat/tools/agent-cli/#minimal-subagents), which saves tokens when the child does not need its full system prompt.
 Set `dedicated_worker=True` to run the child's worker tools in a worker of its own; see [Dedicated Workers](#dedicated-workers).
 The caller waits for the child to finish and receives its answer, a stable `Subagent ID`, and an audit reference.
@@ -105,7 +107,9 @@ Both calls accept the standard `mindroom_output_path` argument described in [Exe
 
 Use `continue_subagent` with the returned ID to send a follow-up into the same child session after its previous turn returns.
 The ID works across parent turns and restarts, but only for the same caller, requester, and originating conversation.
-Follow-ups keep the child's history, model, and mode, and recheck current permissions.
+Follow-ups keep the child's history and mode and recheck current permissions.
+Pass `model` to switch that child from this turn on without changing the conversation's model; omit it to keep the child's model.
+Both tools enforce the caller's [allowed subagent models](https://docs.mindroom.chat/configuration/agents/).
 A follow-up sent while the child is still running or awaiting approval is refused; finish that turn first.
 If MindRoom restarts while a child works as a background job, the child continues on its own after the restart, from the work it had done and under the same job.
 MindRoom runs none of its calls again, and the child is told which calls finished so that it does not repeat them.
@@ -118,6 +122,14 @@ So is a child whose agent left the room meanwhile, or whose requester's room acc
 The 10 minutes start once the agent's bot has finished its first sync after the restart and found the access unresolved, so a job whose bot never finishes that sync stays waiting.
 Until the job ends, a follow-up to that child is refused as busy.
 A child turn that runs inside its parent's reply is reported as interrupted instead of being rerun; a pending approval of a child running as a background job is denied, and one that paused its parent's reply stays pending.
+
+Use `run_subagent(fork_of=<subagent_id>, ...)` to try another direction without changing the source.
+It copies all completed turns by default; pass `at_turn=1` to copy only through the first completed turn.
+A fork uses the same agent and inherits its model, mode, persona, and worker settings unless you override the options that can change.
+The source must be settled and belong to the same caller, requester, and conversation; workflow-owned sessions cannot be forked this way.
+If the selected history is unavailable, compacted, pruned, has a provider checkpoint, or is missing tool results or media, the fork is refused rather than starting with partial history.
+Try an earlier cut if only later turns have missing content, or start a fresh child with the context it needs.
+A fork copies messages, not files: a dedicated worker or sandbox starts fresh, with any explicitly shared workspace or mounts still shared.
 
 ```python
 run_subagent(
@@ -136,6 +148,14 @@ run_subagent(
 continue_subagent(
     subagent_id="<returned-subagent-id>",
     message="Now assess how your recommendation changes with multiple hosts.",
+    model="sonnet",
+)
+
+run_subagent(
+    fork_of="<returned-subagent-id>",
+    at_turn=1,
+    title="Revisit queue tradeoffs",
+    task="Reevaluate the decision for a read-heavy queue.",
 )
 ```
 
@@ -143,6 +163,7 @@ Common errors:
 
 - `Cannot delegate to '<name>'. Allowed subagents: ...` - the target is not in the caller's `delegate_to`.
 - `Cannot delegate to '<name>': that agent is not allowed to reply to you.` - the requester is not allowed to use the target agent under its [access settings](https://docs.mindroom.chat/authorization/).
+- `at_turn` requires `fork_of` and a positive number no higher than the number of completed turns.
 - `Cannot delegate: Unknown model '<model>'. Available models: ...` - `model` is not an alias in `models:`.
 - `Cannot delegate: the maximum delegation depth was reached.` - the chain of subagents is already 3 deep.
 - `Subagent ID prefix "<prefix>" matches several subagents in this conversation: <id1>, <id2>. Pass the full ID.` - the prefix matched more than one of this caller's subagents in the conversation.
