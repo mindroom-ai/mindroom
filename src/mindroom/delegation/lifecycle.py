@@ -1508,8 +1508,8 @@ def prepare_child_turn(
 ) -> DelegationChild:
     """Prepare the same scoped fresh/follow-up turn for direct and native callers.
 
-    A follow-up keeps the title, mode, persona, and worker choice of the child it continues, and its requested model, checked
-    again against the owner's budget.
+    A follow-up keeps the child's title, mode, persona, and worker choice. It keeps the requested model unless
+    the caller names another; either choice is checked against the owner's budget.
     """
     delegation_id = uuid4().hex
     if previous is None:
@@ -1520,7 +1520,8 @@ def prepare_child_turn(
         session_id = previous.session_id
         identity = child_execution_identity(previous)
         subagent_id, previous_delegation_id = previous.subagent_id, previous.delegation_id
-        model, agent_mode, persona = previous.requested_model_name, previous.agent_mode, previous.persona
+        model = previous.requested_model_name if model is None else model
+        agent_mode, persona = previous.agent_mode, previous.persona
         dedicated_worker, worker_resource_profile, worker_sandbox = (
             previous.dedicated_worker,
             previous.worker_resource_profile,

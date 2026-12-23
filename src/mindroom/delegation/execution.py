@@ -1346,7 +1346,7 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
         execution_identity=caller_identity,
         depth=delegation_depth,
         model=target.model,
-        saved_model=previous_child.requested_model_name if previous_child is not None else None,
+        saved_model=retained.requested_model_name if retained is not None else target.saved_model,
     )
     # An existing approval still settles its tool; the child's request hook decides if it can ask the model again.
     if retained is not None and retained.result is None and child_calls is None and budget_refusal is not None:

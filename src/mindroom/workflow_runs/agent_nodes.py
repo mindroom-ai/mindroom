@@ -586,7 +586,7 @@ def _prepare_turn_child(
         budget_monitor=(
             context.budget_monitor if isinstance(context, ToolRuntimeContext) else context.authority.budget_monitor
         ),
-        model=target.model,
+        model=target.model if previous is None else None,
         agent_mode=target.agent_mode,
         previous=previous,
         persona=target.persona,

@@ -536,7 +536,7 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
             execution_identity=self._execution_identity,
             depth=self._delegation_depth,
             model=target.model,
-            saved_model=target.previous_child.requested_model_name if target.previous_child is not None else None,
+            saved_model=target.saved_model,
         )
         if isinstance(config, str):
             return config

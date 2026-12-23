@@ -70,6 +70,13 @@ class DelegationTarget:
     resource_profile: ScriptResourceProfileName | None = None
     sandbox: WorkerSandboxConfig | None = None
 
+    @property
+    def saved_model(self) -> str | None:
+        """A follow-up without a new choice reauthorizes the child's saved model."""
+        return (
+            self.previous_child.requested_model_name if self.previous_child is not None and self.model is None else None
+        )
+
 
 @dataclass(frozen=True)
 class _FollowUpLookup:
@@ -213,6 +220,7 @@ async def lookup_follow_up_target(
             previous_child.child_agent_name,
             task,
             previous_child=previous_child,
+            model=cast("str | None", args.get("model")),
             dedicated_worker=previous_child.dedicated_worker,
             resource_profile=previous_child.worker_resource_profile,
             sandbox=previous_child.worker_sandbox,
@@ -229,7 +237,7 @@ async def resolve_follow_up_target(
     runtime_paths: RuntimePaths,
     depth: int,
 ) -> DelegationTarget | str:
-    """Resolve a follow-up to the child ``owner`` continues, which keeps its model, mode, persona, and sandbox."""
+    """Resolve a follow-up to the child ``owner`` continues, which keeps its mode, persona, and sandbox."""
     lookup = await lookup_follow_up_target(
         args,
         retained=retained,
