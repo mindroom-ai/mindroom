@@ -32,6 +32,7 @@ from mindroom.delegation.lifecycle import (
     delegation_cost_limit,
     finish_child_turn,
     live_delegation_config,
+    original_prompt,
     prepare_child_turn,
     reauthorize_child,
     reserve_child_turn,
@@ -64,7 +65,6 @@ from mindroom.delegation.storage import delegation_storage_config, freeze_delega
 from mindroom.delegation.targets import DelegationTarget, resolve_delegation_target
 from mindroom.delegation.workers import validate_sandbox_target
 from mindroom.failure_text import failure_text
-from mindroom.history.interrupted_replay import stored_turn_input
 from mindroom.history.summarizer import summary_config_guard
 from mindroom.llm.events import RunFinished, ToolCompleted, ToolStarted
 from mindroom.llm.runs import (
@@ -431,17 +431,16 @@ async def _execute_child(
     if persisted.status != RunStatus.paused or approval_calls is None:
         # A retained pause must never acquire ownership from a later reconstruction.
         return _ChildOutcome(persisted, {})
-    persisted.prior_provider_calls = earlier if earlier is not None else persisted.prior_provider_calls
-    if child.worker_sandbox is not None:
-        active_placement = placement_for_session(child.session_id)
-        if (
-            active_placement is None
-            or active_placement.subagent_id != child.subagent_id
-            or active_placement.resource_profile != child.worker_resource_profile
-            or active_placement.sandbox != child.worker_sandbox
-        ):
-            msg = "Sandboxed subagent placement does not match its retained child before approval resume"
-            raise RuntimeError(msg)
+    if earlier is not None:
+        persisted.prior_provider_calls = earlier
+    if child.worker_sandbox is not None and (
+        (active_placement := placement_for_session(child.session_id)) is None
+        or active_placement.subagent_id != child.subagent_id
+        or active_placement.resource_profile != child.worker_resource_profile
+        or active_placement.sandbox != child.worker_sandbox
+    ):
+        msg = "Sandboxed subagent placement does not match its retained child before approval resume"
+        raise RuntimeError(msg)
     child_context = child_tool_runtime_context(context, child, config=config)
     persisted.check_thread_worker_key(child_context.worker_target().thread_worker_key)
     approved_calls = own_approved_calls(persisted, approval_calls)
@@ -477,8 +476,6 @@ async def _execute_child(
         if refused is not None:
             raise refused
 
-    # The workflow node may no longer have the prompt that this attempt used.
-    turn_input = stored_turn_input(persisted.messages)
     try:
         return await _start_child_envelope(
             child,
@@ -486,7 +483,7 @@ async def _execute_child(
             run_child,
             config,
             runtime_paths,
-            prompt="" if turn_input.prompt_folded else turn_input.prompt_text or child.task,
+            prompt=await original_prompt(child),
             refresh_scheduler=refresh_scheduler,
             paused=PausedRun(
                 record=persisted,

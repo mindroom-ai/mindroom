@@ -946,6 +946,32 @@ async def test_stopping_a_reply_ends_its_approved_subagent(
         assert all(row.status is not RunStatus.paused for row in rows)
 
 
+async def test_an_approved_subagent_renders_its_task_once_after_a_model_switch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The new attempt takes the original task, not the already rendered user message."""
+    switch = tool_call("thread_model", "switch", action="switch", model_name="large", when="after-toolcall")
+    async with _chat(tmp_path, monkeypatch, _delegate(), answer("Published."), answer("All done.")) as chat:
+        helper = _add_helper(chat, _publish(), calls(switch, content="Switching."))
+        chat.bot.config.agents["helper"].tools = ["desk", PROBE_TOOL, "thread_model"]
+        await chat.say()
+        await chat.decide(one=True)
+
+        assert len(helper.requests) == 2
+        assert (await chat.shown()).body.endswith("All done.")
+        _, switched, _ = chat.model.requests
+        [task] = [
+            message.get_content_string()
+            for message in switched.messages
+            if message.role == "user"
+            and not message.from_history
+            and "Publish the notes." in message.get_content_string()
+        ]
+        assert task.count("Publish the notes.") == 1
+        assert task.count("Current message:") == 1
+
+
 async def test_a_switch_after_an_approval_keeps_its_child_settled(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

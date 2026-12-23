@@ -190,28 +190,6 @@ async def _waiting_on_two_cards(stack: WorkflowStack, *, decided: bool) -> _Card
 
 
 @pytest.mark.asyncio
-async def test_workflow_approval_resumes_without_reading_the_nodes_prompt(
-    gated: WorkflowStack,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The saved request is sufficient even if the workflow lookup would fail."""
-    cards: _Cards = gated.cards  # type: ignore[attr-defined]
-    model = gated.child_script(calls(tool_call("append", "held", line="approved")), answer("Sent"))
-    await gated.submit("@0", "agent", _PROMPT)
-    await gated.until(lambda: cards.asked == ["held"] and _node(gated).waiting_on == "approval")
-
-    unavailable = AsyncMock(side_effect=sqlite3.OperationalError("workflow store unavailable"))
-    monkeypatch.setattr(gated.engine, "node_prompt", unavailable)
-    await cards.decide("held")
-    assert await gated.result("@0", "agent", _PROMPT) == "Sent"
-    unavailable.assert_not_awaited()
-    prompt = _PROMPT["prompt"]
-    assert isinstance(prompt, str)
-    assert any(prompt in message.get_content_string() for message in model.requests[-1].messages)
-    assert gated.counting_tool.lines == ["approved"]
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("stop", ["graceful", "kill"])
 async def test_paused_child_run_survives_a_graceful_restart_and_a_kill(gated: WorkflowStack, stop: str) -> None:
     """Step 0: after either stop the child's run is still paused on its calls, and the cards keep what was decided."""

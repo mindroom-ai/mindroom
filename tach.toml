@@ -6224,7 +6224,6 @@ visibility = [
     "mindroom.history.conversation_text",
     "mindroom.response_turn",
     "mindroom.delegation.continuation",
-    "mindroom.delegation.execution",
 ]
 
 # A reply's automatic compactions, recorded on the reply itself instead of a separate notice.
@@ -14743,7 +14742,6 @@ visibility = [
 [[modules]]
 path = "mindroom.delegation.execution"
 depends_on = [
-    "mindroom.history.interrupted_replay",
     "mindroom.history.summarizer",
     "mindroom.approval.placement",
     "mindroom.delegation.audit",
