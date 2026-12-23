@@ -11,7 +11,7 @@ from mindroom.tool_system.worker_routing import parse_tool_execution_identity_pa
 from mindroom.workers.models import WorkerSandboxConfig
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Mapping
+    from collections.abc import Awaitable, Callable, Collection, Mapping
 
     from mindroom.agent_modes import AgentMode
     from mindroom.config.main import Config
@@ -602,6 +602,7 @@ class _DelegationJobBuilder(Protocol):
         config: Config,
         runtime_paths: RuntimePaths,
         refresh_scheduler: KnowledgeRefreshScheduler | None,
+        seed_history: Callable[[], Awaitable[None]] | None = None,
     ) -> JobSpec | str:
         """Return the job or explain why the prepared call cannot run."""
         ...

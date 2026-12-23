@@ -8,13 +8,13 @@ from __future__ import annotations
 
 import json
 from dataclasses import asdict, replace
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from mindroom.agent_cli.minimal_mode_preflight import minimal_subagent_candidates
 from mindroom.agent_descriptions import describe_agent
 from mindroom.config.worker_backend import scratch_workers_enabled
 from mindroom.custom_tools._model_catalog import format_model_catalog
-from mindroom.delegation.background import delegation_outcome
 from mindroom.delegation.cost import receive_subagent_cost
 from mindroom.delegation.direct import run_direct_child_turn
 from mindroom.delegation.fork_policy import SessionForkError
@@ -72,7 +72,7 @@ if TYPE_CHECKING:
     from mindroom.delegation.steering import SteeringChannel
     from mindroom.delegation.targets import DelegationTarget
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
-    from mindroom.tool_jobs.runtime import BackgroundOutcome, JobSpec, ToolJobRuntime
+    from mindroom.tool_jobs.runtime import JobSpec, ToolJobRuntime
     from mindroom.tool_system.tool_function import ToolFunction
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
@@ -292,7 +292,7 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
         """Run a fresh subagent and return its response.
 
         Args:
-            task: Task, constraints, and expected output.
+            task: Self-contained task with context, constraints, and expected output.
             agent_name: Target (omit for source agent or yourself).
             model: Model name or name@level override.
             minimal: Short prompt with on-demand tools.
@@ -308,7 +308,7 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
             mount_dir: Workspace-relative directory to mount (self-copy only; implies sandbox=true).
             mount_read_only: Read-only mount (requires mount_dir).
             title: 3-6 word title shown to observers.
-            max_cost_usd: USD limit for this turn, checked between model requests.
+            max_cost_usd: Optional USD limit for this child turn, checked between model requests.
             fork_of: Settled subagent ID or unique prefix. Inherits options and copies history, not files.
             at_turn: Last completed turn to copy (1-based; omit for all).
 
@@ -353,12 +353,15 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
     ) -> str | ToolOutcome | ToolOutputFileHandled:
         """Send a follow-up to an existing subagent and wait for its answer.
 
-        Wait for its prior turn and approvals. Keeps its history and settings unless you switch its model.
+        Reuses history, tools, workspace, and memory; `subagent_id` belongs to this caller and conversation and persists across restarts (wait for prior turn/approvals first; current permissions apply). Returns answer, same subagent ID, and new audit ref.
 
         Args:
             subagent_id: Subagent ID (or unique >=8-hex prefix) from run_subagent/continue_subagent.
             message: Follow-up instructions or question.
             model: Switch this child from this turn on (name or name@level, as in run_subagent).
+
+        Returns:
+            The child's answer, stable subagent ID, and this turn's audit reference, or an error.
 
         """
         return await self._run_direct(
@@ -495,7 +498,7 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
             arguments = {**arguments, "subagent_id": child.subagent_id}
         if fork is not None:
             arguments = {**arguments, "fork_of": fork.source.subagent_id}
-        spec = executor.build_job(
+        return executor.build_job(
             child,
             job_id=job_id,
             runtime=runtime,
@@ -507,20 +510,10 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
             config=config,
             runtime_paths=self._runtime_paths,
             refresh_scheduler=self._refresh_scheduler,
+            seed_history=partial(seed_fork_child, child, fork, config, self._runtime_paths)
+            if fork is not None
+            else None,
         )
-
-        if fork is None or isinstance(spec, str):
-            return spec
-        operation = spec.operation
-
-        async def seed_then_run() -> BackgroundOutcome:
-            try:
-                await seed_fork_child(child, fork, config, self._runtime_paths)
-            except SessionForkError as error:
-                return delegation_outcome("failed", str(error))
-            return await operation()
-
-        return replace(spec, operation=seed_then_run)
 
     async def _target(self, function_name: str, arguments: Mapping[str, object]) -> DelegationTarget | str:
         """Resolve the child a call of ``function_name`` starts or continues, or return why it cannot."""

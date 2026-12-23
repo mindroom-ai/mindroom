@@ -212,8 +212,6 @@ async def lookup_follow_up_target(
     if refusal := previous_child.fork_follow_up_refusal(workflow_run_id):
         return _FollowUpLookup(refusal=refusal)
     if retained is None:
-        if workflow_run_id is None and previous_child.status not in TERMINAL_CHILD_STATUSES:
-            return _FollowUpLookup(refusal=SUBAGENT_BUSY)
         live_config = live_delegation_config(config)
         refusal = follow_up_refusal(
             previous_child.persona,
@@ -308,6 +306,8 @@ async def resolve_run_subagent_target(  # noqa: PLR0911
             return lookup.refusal
         source = lookup.target.previous_child
         assert source is not None
+        if source.status not in TERMINAL_CHILD_STATUSES:
+            return SUBAGENT_BUSY
         try:
             cut = await verify_subagent_fork_history(source, live_delegation_config(config), runtime_paths, at_turn)
         except SessionForkError as exc:

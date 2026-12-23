@@ -12,7 +12,7 @@ import time
 from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass, field, replace
 from typing import TYPE_CHECKING, Any
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from structlog.testing import capture_logs
@@ -30,6 +30,7 @@ from mindroom.delegation import recovery as delegation_recovery
 from mindroom.delegation.activity import ActivityFeed
 from mindroom.delegation.background import delegation_child
 from mindroom.delegation.continuation import _calls_account
+from mindroom.delegation.hooks import after_delegation as hooks_after_delegation
 from mindroom.delegation.hooks import before_delegation as hooks_before_delegation
 from mindroom.delegation.lifecycle import reserve_child_turn
 from mindroom.delegation.recovery import read_child_run
@@ -49,6 +50,7 @@ from mindroom.reactive_triggers.store import ReactiveTriggerStoreError
 from mindroom.response_sources import ResponseSources
 from mindroom.response_turn import pending_approval_requirements
 from mindroom.runtime_resolution import resolve_agent_runtime
+from mindroom.session_storage.store import ConversationStore
 from mindroom.tool_jobs.client_cancel import cancel_stopped_reply_jobs
 from mindroom.tool_jobs.control import current_job_id
 from mindroom.tool_jobs.conversation import current_source_turn
@@ -92,7 +94,7 @@ if TYPE_CHECKING:
     from mindroom.approval.tool_approval import BackgroundScriptToolOrigin
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.delegation.state import DelegationChild
+    from mindroom.delegation.state import DelegationChild, DelegationHookState
     from mindroom.delegation.targets import DelegationTarget
     from mindroom.reply_scope import SpanHandle
     from mindroom.tool_jobs.runtime import BackgroundJob
@@ -1543,6 +1545,57 @@ async def test_a_subagent_that_restarts_keep_cutting_short_stops_continuing(
             assert len(conversation.agents.models["code"].requests) == 3
         finally:
             await conversation.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("veto", [False, True], ids=["copy-fails", "hook-veto"])
+async def test_fork_job_does_not_leave_history_if_it_cannot_start(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    veto: bool,
+) -> None:
+    """A veto saves nothing, and a failed save runs the after hook and ends the job cleanly."""
+    conversation = _Conversation(tmp_path, monkeypatch)
+    conversation.config.models["default"] = ModelConfig(provider="openai", id="test-source")
+    await conversation.open(answer("Source evidence"))
+    try:
+        source = await conversation.reply(_delegate("source"), answer("Source ready"))
+        subagent_id = json.loads(str(answer_of(source, "source").content))["receipt"].split("Subagent ID: ")[1]
+        after = AsyncMock(wraps=hooks_after_delegation)
+        monkeypatch.setattr(delegation_execution, "after_delegation", after)
+        if veto:
+
+            async def block(**kwargs: Any) -> DelegationHookState:  # noqa: ANN401 - forward the hook's argument map
+                state = await hooks_before_delegation(**kwargs)
+                state.blocked_result = "Fork vetoed."
+                return state
+
+            monkeypatch.setattr(delegation_execution, "before_delegation", block)
+        else:
+
+            def refuse_save(*_args: object) -> None:
+                msg = "Test storage write failed"
+                raise OSError(msg)
+
+            monkeypatch.setattr(ConversationStore, "save_replay_seed", refuse_save)
+        fork = tool_call("run_subagent", "fork", task="Branch", fork_of=subagent_id, background_after=0)
+        response = await conversation.reply(calls(fork), answer("Parent done"))
+        payload = str(answer_of(response, "fork").content)
+        # A fast failure may reach the parent directly rather than releasing its wait with an ID.
+        [job] = [
+            job for job in conversation.runtime.retained_jobs() if delegation_child(job).subagent_id != subagent_id
+        ]
+        await wait_for_status(conversation.runtime, job.job_id, "failed")
+        job = await conversation.job(job.job_id)
+        assert job.result == ("Fork vetoed." if veto else "Cannot fork subagent: could not save the copied history.")
+        assert job.job_id in payload or job.result in payload
+        after.assert_awaited_once()
+        child = delegation_child(job)
+        store = open_child_storage(conversation.config, conversation.paths, child_execution_identity(child))
+        assert store.load_session(child.session_id) is None
+        assert len(conversation.agents.models["code"].requests) == 1
+    finally:
+        await conversation.close()
 
 
 @pytest.mark.asyncio

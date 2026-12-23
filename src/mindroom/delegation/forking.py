@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass, replace
 from functools import partial
+from itertools import pairwise
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
@@ -18,6 +19,7 @@ from mindroom.llm.messages import media_items
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.llm.usage import MessageMetrics
 from mindroom.native_compaction import native_history_is_copyable
+from mindroom.run_metadata_keys import CONTINUED_RUNS_METADATA_KEY
 from mindroom.session_storage.checkpoint import checkpoint_read_errors
 from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.session_storage.types import ConversationSession
@@ -39,7 +41,6 @@ __all__ = [
     "verify_subagent_fork_history",
 ]
 
-_FORK_TURN_CONTINUES = "_fork_turn_continues"
 _HISTORY_UNAVAILABLE = "Cannot fork or continue this branch: its exact session history is unavailable or compacted."
 
 
@@ -133,9 +134,9 @@ async def seed_fork_child(child: DelegationChild, cut: SubagentForkCut, config: 
         rows = []
         for turn in cut.turns:
             copied = prepare_fork_seed(child, turn)
-            # Keep the boundary on a fork of this fork without inheriting billing links.
-            for run in copied[1:]:
-                run.metadata = {_FORK_TURN_CONTINUES: True}
+            # Keep the turn boundary using only the new rows' IDs.
+            for previous, run in pairwise(copied):
+                run.metadata = {CONTINUED_RUNS_METADATA_KEY: [previous.run_id]}
             rows.extend(copied)
         return rows
 
@@ -171,10 +172,7 @@ def _completed_turns(session: ConversationSession, requester_id: str | None) -> 
         ):
             msg = "Cannot fork subagent: its replay contains an unsettled or mismatched run."
             raise SessionForkError(msg)
-        if not turn_ids or not (
-            (run.metadata or {}).get(_FORK_TURN_CONTINUES) is True
-            or turn_ids.intersection(predecessor_run_ids(run.metadata))
-        ):
+        if not turn_ids.intersection(predecessor_run_ids(run.metadata)):
             turns.append([])
             turn_ids.clear()
         turns[-1].append(run)

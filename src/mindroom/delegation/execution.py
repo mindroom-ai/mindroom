@@ -1067,6 +1067,7 @@ def delegation_call_job(  # noqa: C901 - Native workflow file receipts and ordin
     prompt: str | None = None,
     paused: tuple[RunRecord, Sequence[Sequence[str]]] | None = None,
     carried_cost: SubagentCost | None = None,
+    seed_history: Callable[[], Awaitable[None]] | None = None,
 ) -> JobSpec | str:
     """Return the job a prepared subagent call runs as, known as its child, or why the call cannot run.
 
@@ -1075,7 +1076,7 @@ def delegation_call_job(  # noqa: C901 - Native workflow file receipts and ordin
     what the child's first response is sent in place of its task, which stays its label; no other child receives it,
     nor ``carried_cost``, what its turn starts from having received (``child_run_context``). ``paused`` is the paused run
     of ``child``'s turn and the owners its job saved (`APPROVAL_TOOLKITS_KEY`): the job then resumes that turn
-    instead of starting one.
+    instead of starting one. ``seed_history`` copies a fresh fork after its hooks allow it to start.
     """
     resumed = None
     if paused is not None:
@@ -1109,6 +1110,8 @@ def delegation_call_job(  # noqa: C901 - Native workflow file receipts and ordin
             await after_delegation(hook_state, config=config, runtime_paths=runtime_paths, result=None)
             return delegation_outcome("failed", hook_state.blocked_result)
         try:
+            if seed_history is not None:
+                await seed_history()
             status, text, receipt = await _run_job_child(
                 child,
                 job_id=job_id,
@@ -1131,6 +1134,8 @@ def delegation_call_job(  # noqa: C901 - Native workflow file receipts and ordin
                 result=child.result,
                 error=error,
             )
+            if seed_history is not None and isinstance(error, SessionForkError) and not child.record_locator:
+                return delegation_outcome("failed", str(error))
             raise
         summary = text
         if child.workflow_run_id is None:
@@ -1539,12 +1544,13 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
             except Exception as error:
                 # The cause reaches the parent model and the child's record, so credentials in it are redacted.
                 reason = redact_sensitive_text(failure_text(error))
-                settle = (
-                    finish_child_turn
-                    if isinstance(error, SessionForkError) and not child.record_locator
-                    else interrupt_child
+                await interrupt_child(
+                    child,
+                    config=config,
+                    runtime_paths=runtime_paths,
+                    reason=reason,
+                    status="failed",
                 )
-                await settle(child, config=config, runtime_paths=runtime_paths, reason=reason, status="failed")
                 if child_calls is not None and on_event is not None:
                     _settle_pending_child_tools(previous.pending_tools, on_event, reason=reason)
             await persist(state)

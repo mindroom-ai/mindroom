@@ -3010,7 +3010,6 @@ depends_on = [
     "mindroom.agent_descriptions",
     "mindroom.custom_tools._model_catalog",
     "mindroom.delegation.direct",
-    "mindroom.delegation.background",
     "mindroom.delegation.fork_policy",
     "mindroom.delegation.forking",
     "mindroom.delegation.lifecycle",
@@ -14744,6 +14743,7 @@ depends_on = [
     "mindroom.history.types",
     "mindroom.llm",
     "mindroom.native_compaction",
+    "mindroom.run_metadata_keys",
     "mindroom.session_storage.checkpoint",
     "mindroom.session_storage.lanes",
     "mindroom.session_storage.types",
@@ -16429,7 +16429,6 @@ depends_on = [
     "mindroom.logging_config",
 ]
 visibility = [
-    "mindroom.custom_tools.delegate",
     "mindroom.delegation.execution",
     "mindroom.delegation.recovery",
     "mindroom.orchestration.tool_job_runtime",

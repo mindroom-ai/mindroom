@@ -437,7 +437,7 @@ class _PersonaRequest:
     agent_mode: AgentMode
 
 
-def resolve_persona_request(  # noqa: C901, PLR0911, PLR0912
+def resolve_persona_request(  # noqa: PLR0911
     *,
     caller_name: str,
     agent_name: str,
@@ -461,18 +461,20 @@ def resolve_persona_request(  # noqa: C901, PLR0911, PLR0912
     within its tools, skills, and knowledge bases, and while it lists any, it cannot start an unauthored copy.
     ``workspace_root`` returns the caller's workspace, which is resolved only to read a profile.
     """
-    mode: AgentMode = "minimal" if minimal else "standard"
-    if minimal is None and source is not None:
-        mode = source.agent_mode
+    mode: AgentMode = (
+        "minimal" if minimal else (source.agent_mode if minimal is None and source is not None else "standard")
+    )
     # Some models fill every optional argument; empty values author nothing.
     system_prompt = system_prompt or None
     profile = profile or None
     if system_prompt is None:
         tools, skills, knowledge = tools or None, skills or None, knowledge or None
-    inherited = None
-    if all(arg is None for arg in (system_prompt, tools, skills, knowledge, profile)) and source is not None:
-        inherited = source.persona or (cap if agent_name == caller_name else None)
-    if all(arg is None for arg in (system_prompt, tools, skills, knowledge, profile, inherited)):
+    inline = (system_prompt, tools, skills, knowledge)
+    authored = profile is not None or any(arg is not None for arg in inline)
+    inherited = (
+        source.persona or (cap if agent_name == caller_name else None) if source is not None and not authored else None
+    )
+    if not authored and inherited is None:
         restricted = cap is not None and (cap.tools is not None or cap.skills is not None or cap.knowledge is not None)
         if restricted and agent_name == caller_name:
             return (
@@ -482,25 +484,20 @@ def resolve_persona_request(  # noqa: C901, PLR0911, PLR0912
         return _PersonaRequest(persona=None, model=model, agent_mode=mode)
     if agent_name != caller_name:
         return _self_only_refusal(agent_name)
-    inline = (system_prompt, tools, skills, knowledge)
     if profile is not None and any(value is not None for value in inline):
         return "Cannot delegate: pass either profile or system_prompt, tools, skills, and knowledge, not both."
     try:
-        if inherited is not None:
-            persona = inherited
-        elif profile is None:
-            persona = _inline_persona(system_prompt, tools, skills, knowledge)
-            if persona.tools is not None:
+        if profile is None:
+            persona = inherited or _inline_persona(system_prompt, tools, skills, knowledge)
+            if inherited is None and persona.tools is not None:
                 # Only tools this call names may say file or coding; a saved profile or snapshot is read as written.
                 persona = replace(persona, tools=canonical_tool_names(persona.tools))
         elif not isinstance(profile, str):
             return "Cannot delegate: profile must be a profile name."
         else:
             loaded = _load_profile(workspace_root(), profile)
-            persona = loaded.persona
-            model = loaded.model if model is None else model
-            if loaded.mode is not None and (minimal is None or (source is None and not minimal)):
-                mode = loaded.mode
+            persona, model = loaded.persona, model or loaded.model
+            mode = "minimal" if minimal else loaded.mode or mode
         persona = _capped_persona(persona, available_toolkits(), available_skills, available_knowledge, cap)
         _require_minimal_shell(persona, mode)
     except _PersonaError as exc:
