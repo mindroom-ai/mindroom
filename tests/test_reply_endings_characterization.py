@@ -1770,7 +1770,8 @@ async def test_silent_team_model_switch_reports_only_its_continued_finding(
     assert await _team_reply(turn, _auditable_schedule(_plain_request(_target(thread_id="$thread")))) == Owned()
 
     [continued] = turn.models["large"].requests
-    assert "MODEL SWITCH TOOL CALL COMPLETED" in str(continued.messages[-1].content)
+    assert continued.messages[-1].meta.runtime_event == "attempt"
+    assert "MODEL SWITCH TOOL CALL COMPLETED" in continued.messages[-1].get_content_string()
     reply = await turn.reply()
     assert turn.homeserver.statuses[0] == "pending"
     same_parent = turn.homeserver.writes[-1]
@@ -1816,7 +1817,8 @@ async def test_silent_agent_model_switch_reports_only_its_continued_finding(
     assert await turn.runner.generate_response(request) == Owned()
 
     [continued] = turn.models["large"].requests
-    assert "MODEL SWITCH TOOL CALL COMPLETED" in str(continued.messages[-1].content)
+    assert continued.messages[-1].meta.runtime_event == "attempt"
+    assert "MODEL SWITCH TOOL CALL COMPLETED" in continued.messages[-1].get_content_string()
     assert any("Switching models." in body for body in turn.homeserver.bodies)
     reply = await turn.reply()
     if final_text:

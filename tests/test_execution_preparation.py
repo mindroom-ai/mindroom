@@ -112,6 +112,7 @@ async def _prepare_common(
     *,
     thread_history: Sequence[ResolvedVisibleMessage] | None,
     current_sender_id: str | None = None,
+    transient_context_messages: Sequence[Message] = (),
     **options: Any,  # noqa: ANN401
 ) -> PreparedExecutionContext:
     """Run ``prepare_execution_context`` for a reply with no system prompt and no tools.
@@ -125,7 +126,6 @@ async def _prepare_common(
 
     inputs = _prepared_scope_with_persisted_replay().resolved_inputs
     inputs = replace(inputs, execution_plan=replace(inputs.execution_plan, limit_tokens=100))
-    turn_options: dict[str, Any] = {"transient_context_messages": (), "current_event_id": None}
     with (
         patch.object(execution_preparation, "prepare_scope_history", scope_history),
         patch.object(execution_preparation, "resolve_history_preparation_inputs", return_value=inputs),
@@ -139,7 +139,8 @@ async def _prepare_common(
             history_settings=inputs.history_settings,
             runtime_paths=_runtime_paths(Path("/nonexistent")),
             pruned_tool_output_version=1,  # This request has no lookup tool.
-            **(turn_options | options),
+            transient_context_messages=transient_context_messages,
+            **options,
         )
 
 
@@ -210,7 +211,6 @@ async def _prepare_agent_turn_for_test(
     thread_history: Sequence[ResolvedVisibleMessage] | None,
     current_sender_id: str | None = None,
     current_timestamp_ms: float | None = None,
-    current_event_id: str | None = None,
     **options: Any,  # noqa: ANN401
 ) -> PreparedExecutionContext:
     """Run ``prepare_execution_context`` for a turn of ``build`` without transient context, in UTC.
@@ -229,7 +229,6 @@ async def _prepare_agent_turn_for_test(
         history_settings=build.history_settings,
         transient_context_messages=(),
         response_sender_id="@mindroom_test_agent:localhost",
-        current_event_id=current_event_id,
         config=config,
         timezone="UTC",
         pruned_tool_output_version=PRUNED_TOOL_OUTPUT_VERSION,
@@ -254,7 +253,6 @@ async def _prepare_team_turn_for_test(
         history_settings=config.resolve_scope(None).history_settings,
         transient_context_messages=(),
         response_sender_id=response_sender_id,
-        current_event_id=None,
         config=config,
         timezone="UTC",
         pruned_tool_output_version=PRUNED_TOOL_OUTPUT_VERSION,
@@ -530,7 +528,6 @@ async def test_interactive_selection_keeps_context_after_question(
         thread_history=history,
         response_sender_id="@mindroom_code:localhost",
         current_sender_id="@alice:localhost",
-        current_event_id="$question",
         config=_config(),
         timezone="UTC",
     )
@@ -565,7 +562,6 @@ async def test_the_messages_a_prompt_already_holds_are_no_history_beside_it(pers
         ],
         response_sender_id="@mindroom_code:localhost",
         current_sender_id="@alice:localhost",
-        current_event_id="$question",
         config=_config(),
         timezone="UTC",
     )
@@ -1469,7 +1465,7 @@ async def test_an_agent_turn_names_the_current_prompts_sender_event_and_time(
 
     build = _build(config, runtime_paths)
     prepared = await _prepare_agent_turn_for_test(
-        make_turn_context("test_agent", room_id="!room:localhost", thread_id="$thread"),
+        make_turn_context("test_agent", room_id="!room:localhost", thread_id="$thread", reply_to_event_id="$current"),
         scope_context=None,
         build=build,
         system_messages=prompt_for_turn(build),
@@ -1479,7 +1475,6 @@ async def test_an_agent_turn_names_the_current_prompts_sender_event_and_time(
         config=config,
         runtime_model=resolve_turn_model(config, runtime_paths, ModelScope(entity="test_agent"), None),
         current_sender_id="@alice:localhost",
-        current_event_id="$current",
         current_timestamp_ms=1_700_000_000_000,
     )
 
@@ -1504,12 +1499,12 @@ async def test_current_message_time_is_rendered_in_the_responding_agents_timezon
             "test_agent",
             room_id="!room:localhost",
             thread_id="$thread",
+            reply_to_event_id="$current",
             requester_id="@alice:localhost",
         ),
         prompt="Current request",
         runtime_paths=runtime_paths,
         config=config,
-        current_event_id="$current",
         current_timestamp_ms=1_774_018_800_000,
     )
 

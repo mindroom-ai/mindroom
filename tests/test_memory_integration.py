@@ -120,6 +120,7 @@ class TestMemoryIntegration:
             runtime_paths,
             execution_identity=None,
             conversation=ANY,
+            recall=True,
         )
         conversation = mock_build.call_args.kwargs["conversation"]
         assert isinstance(conversation, ConversationRef)
@@ -203,6 +204,7 @@ class TestMemoryIntegration:
             runtime_paths,
             execution_identity=None,
             conversation=None,
+            recall=True,
         )
 
         # Note: Memory storage now happens at the bot level, not in ai_response

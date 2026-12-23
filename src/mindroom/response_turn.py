@@ -43,12 +43,14 @@ from mindroom.history.interrupted_replay import NO_TURN_INPUT, TurnInput, persis
 from mindroom.history.run_checkpoint import recover_failed_run, recover_stopped_run
 from mindroom.history.session_context import load_scrubbed_scope_session
 from mindroom.history.turn_recorder import TurnRecorder
+from mindroom.hooks.enrichment import runtime_enrichment_message
 from mindroom.llm.errors import QUOTA_EXHAUSTED, ModelOutputLimitError, ProviderUnavailable, RateLimited
 from mindroom.llm.message_meta import EMPTY_META, MessageMeta
 from mindroom.llm.messages import wake_prompt_event
 from mindroom.llm.request_context import bind_llm_request_log_context
 from mindroom.llm.runs import EMPTY_PROVIDER_CALLS, RUN_LOOP_STOP_REASON, RunRequirement, RunStatus, ToolExecution
 from mindroom.logging_config import get_logger
+from mindroom.media_inputs import MediaInputs
 from mindroom.owner_run_options import owner_run_metadata
 from mindroom.run_metadata_keys import (
     AI_RUN_METADATA_KEY,
@@ -97,7 +99,6 @@ if TYPE_CHECKING:
     from mindroom.llm.runs import AnyRunRecord, ProviderCalls, RunRecord
     from mindroom.llm.usage import Decoded, RunMetrics
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
-    from mindroom.media_inputs import MediaInputs
     from mindroom.memory.contracts import MemoryExposure
     from mindroom.owner_run_options import OwnerRun
     from mindroom.participation import ParticipationGate
@@ -149,6 +150,7 @@ __all__ = [
     "skip_unapproved_attempt",
     "stream_response_turn",
     "stream_with_llm_request_log_context",
+    "turn_with_stored_prompt",
 ]
 
 
@@ -294,77 +296,37 @@ def stream_with_llm_request_log_context[StreamEventT](
 
 @dataclass(frozen=True)
 class TurnContinuationRunState:
-    """Prompt and run identity for a same-turn continuation sequence."""
+    """Run identity and control effects for a sequence of attempts at the same request."""
 
-    original_prompt: str
-    active_prompt: str
-    active_model_prompt: str | None
-    active_current_timestamp_ms: float | None
-    active_current_prompt_is_structured: bool
-    active_current_event_id: str | None
     active_run_id: str | None
-    continuation_model_prompt_tail: str
     # The model a switch for the current response moved the turn to, which its team's members run on too.
-    active_model_name: str | None
+    active_model_name: str | None = None
     owner_run: OwnerRun | None = None
     requested_model_name: str | None = None
-
-    @classmethod
-    def initial(
-        cls,
-        *,
-        prompt: str,
-        model_prompt: str | None,
-        current_timestamp_ms: float | None,
-        current_prompt_is_structured: bool,
-        current_event_id: str | None,
-        run_id: str | None,
-        continuation_model_prompt_tail: str,
-        owner_run: OwnerRun | None = None,
-    ) -> TurnContinuationRunState:
-        """Build the continuation state for one turn's first attempt."""
-        return cls(
-            original_prompt=prompt,
-            active_prompt=prompt,
-            active_model_prompt=model_prompt,
-            active_current_timestamp_ms=current_timestamp_ms,
-            active_current_prompt_is_structured=current_prompt_is_structured,
-            active_current_event_id=current_event_id,
-            active_run_id=run_id,
-            continuation_model_prompt_tail=continuation_model_prompt_tail,
-            active_model_name=None,
-            owner_run=owner_run,
-        )
+    notice: str | None = None
 
     def advance(self, next_attempt: AttemptContinuation) -> TurnContinuationRunState:
-        """Return a fresh same-turn attempt with a new prompt and the model it should use."""
+        """Return a fresh attempt with the next model and its one-shot notice."""
         return replace(
             self._next_attempt(),
-            active_prompt=next_attempt.prompt,
-            active_model_prompt=self.continuation_model_prompt_tail or None,
-            active_current_timestamp_ms=None,
-            active_current_prompt_is_structured=False,
-            active_current_event_id=None,
             active_model_name=next_attempt.model_name or self.active_model_name,
             requested_model_name=(
                 next_attempt.requested_model_name if next_attempt.model_name is not None else self.requested_model_name
             ),
+            notice=next_attempt.notice,
         )
 
-    def _after_wake_fold(self, *, prompt_folded: bool) -> TurnContinuationRunState:
-        """Use a neutral retry prompt without changing the attempt's history boundary."""
-        if not prompt_folded or self.active_prompt != self.original_prompt:
-            return self
-        return replace(
-            self,
-            active_prompt=(
-                "[SYSTEM NOTICE - EMPTY RESPONSE RETRY] Continue and complete your reply from the compacted history above."
-            ),
-            active_model_prompt=self.continuation_model_prompt_tail or None,
-        )
+    def attempt_context(self, ctx: ResponseTurnContext, *, folded: bool) -> ResponseTurnContext:
+        """Add the attempt's notice; never resend the wake a fold already summarized."""
+        if folded:
+            ctx = _without_folded_request(ctx)
+        if self.notice is None:
+            return ctx
+        notice = runtime_enrichment_message("model_switch", self.notice, event="attempt")
+        return replace(ctx, runtime_context_messages=(*ctx.runtime_context_messages, notice))
 
     def _next_attempt(self) -> TurnContinuationRunState:
-        """Return the state for one more attempt at the active prompt, which runs under a run id of its own.
+        """Give the next attempt a run ID of its own.
 
         A save under a stored run's id replaces that run's record and usage, which only the run itself may do, as when
         it resumes after a pause, so no attempt reuses the run id of the attempt before it.
@@ -405,6 +367,8 @@ class ResponseTurnContext:
     active_event_ids: frozenset[str] = frozenset()
     transient_enrichment_items: tuple[EnrichmentItem, ...] = ()
     runtime_context_messages: tuple[Message, ...] = ()
+    # None means this turn has not restored a request, even one with no standing context.
+    stored_turn_context: tuple[Message, ...] | None = None
     live_vision: LiveVision | None = field(default=None, repr=False, compare=False)
     system_enrichment_items: tuple[EnrichmentItem, ...] = ()
     allow_no_report_response: bool = False
@@ -471,6 +435,53 @@ class ResponseTurnContext:
     def outside_matrix(self) -> bool:
         """Whether the turn answers the OpenAI-compatible API or a headless run, which omit Matrix sender attribution."""
         return self.execution_identity is not None and self.execution_identity.channel in ("openai_compat", "headless")
+
+
+_FOLDED_REQUEST = (
+    "[SYSTEM NOTICE - HISTORY COMPACTED] Continue and complete your reply from the compacted history above."
+)
+
+
+def _without_folded_request(ctx: ResponseTurnContext) -> ResponseTurnContext:
+    """Let a neutral line stand in for the request that the summary already covers."""
+    return replace(
+        ctx,
+        prompt=_FOLDED_REQUEST,
+        stored_turn_context=(),
+        model_prompt=None,
+        media=None,
+        prompt_meta=EMPTY_META,
+        current_prompt_is_structured=True,
+    )
+
+
+def turn_with_stored_prompt(
+    ctx: ResponseTurnContext,
+    stored: TurnInput,
+    *,
+    folded: bool,
+) -> ResponseTurnContext:
+    """Give a turn that continues a stored run the prompt, media, and standing context that run was sent.
+
+    A missing or folded prompt is not sent again.
+    """
+    if folded or (prompt := stored.prompt) is None:
+        return _without_folded_request(ctx)
+    return replace(
+        ctx,
+        prompt=prompt.get_content_string(),
+        current_prompt_is_structured=True,
+        prompt_meta=MessageMeta(runtime_event=stored.prompt_runtime_event),
+        media=MediaInputs.from_optional(
+            audio=prompt.audio,
+            images=prompt.images,
+            files=prompt.files,
+            videos=prompt.videos,
+        ),
+        stored_turn_context=tuple(
+            replace(message, meta=EMPTY_META) for message in stored.standing if message.meta.runtime_event != "attempt"
+        ),
+    )
 
 
 def detached_turn_context(
@@ -553,6 +564,7 @@ class TurnResume:
     paused: PausedRun | None = None
     continuation_count: int = 0
     predecessor: AnyRunRecord | None = None
+    notice: str | None = None
     # Approval continuations must not read disk folds before pending redactions are applied.
     include_folded_tool_outputs: bool = True
 
@@ -1264,7 +1276,6 @@ _GOAL_BUDGET_NOTICE = "Goal mode was approved, but this turn reached its model-c
 def completed_attempt_followup(
     ctx: ResponseTurnContext,
     run: TurnRunState,
-    continuation: TurnContinuationRunState,
     *,
     is_empty: bool,
     tool_executions: Sequence[ToolExecution] = (),
@@ -1289,7 +1300,6 @@ def completed_attempt_followup(
         return _CompletedAttemptFollowup(retry_empty=retry, quiet_empty=quiet)
     decision = continuation_decision_from_tools(
         (*stopped_calls(tool_executions), *control_calls),
-        original_prompt="" if run.record.prompt_folded else continuation.original_prompt,
         continuation_count=run.continuation_count,
         goal_started=goal_started,
     )
@@ -1320,7 +1330,6 @@ def _settle_completed_attempt(  # noqa: C901
     followup = completed_attempt_followup(
         ctx,
         run,
-        continuation,
         is_empty=resolution.is_empty,
         tool_executions=resolution.tool_executions,
         control_calls=resolution.control_calls,
@@ -1376,7 +1385,6 @@ async def stream_response_turn[ChunkT](
     adapter: TurnAdapter[ChunkT],
     sinks: TurnSinks,
     *,
-    continuation: TurnContinuationRunState,
     resume: TurnResume | None = None,
     runtime_paths: RuntimePaths | None = None,
 ) -> AsyncGenerator[ChunkT | FailedReply]:
@@ -1393,15 +1401,15 @@ async def stream_response_turn[ChunkT](
         with lifetime.bind(), receiving_subagent_cost(subagent_cost):
             yield
 
+    resume = resume or TurnResume()
     stream = context_bound_async_stream(
         context_factory=bind,
         stream_factory=lambda: _stream_response_turn(
             ctx,
             adapter,
             sinks,
-            continuation=continuation,
             cli_lifetime=lifetime,
-            resume=resume or TurnResume(),
+            resume=resume,
             runtime_paths=runtime_paths,
         ),
     )
@@ -1418,7 +1426,6 @@ async def _stream_response_turn[ChunkT](  # noqa: C901, PLR0912, PLR0915
     adapter: TurnAdapter[ChunkT],
     sinks: TurnSinks,
     *,
-    continuation: TurnContinuationRunState,
     cli_lifetime: CliTurnLifetime,
     resume: TurnResume,
     runtime_paths: RuntimePaths | None = None,
@@ -1429,6 +1436,7 @@ async def _stream_response_turn[ChunkT](  # noqa: C901, PLR0912, PLR0915
     turn, so a consumer that closes the stream right after cannot leave it unsettled, and a consumer that closes it
     earlier (a Stop that lands in the streamer, a delivery failure) leaves the turn recorded as stopped.
     """
+    continuation = TurnContinuationRunState(ctx.run_id, owner_run=ctx.owner_run, notice=resume.notice)
     # A replay's run metadata holds what the attempts a restart cut short spent, as a resume names its paused run's.
     prior_usage = prior_usage_by_run(ctx.matrix_run_metadata)
     prior_calls = sinks.prior_provider_calls
@@ -1462,10 +1470,9 @@ async def _stream_response_turn[ChunkT](  # noqa: C901, PLR0912, PLR0915
             resolution: StreamAttemptResolution | None = None
             keep_going = False
             try:
-                active = continuation._after_wake_fold(prompt_folded=run.record.prompt_folded)
                 attempt_stream = context_bound_async_stream(
                     context_factory=lambda: helper_usage_context(scope_context),
-                    stream_factory=partial(adapter.run_attempt, run, active),
+                    stream_factory=partial(adapter.run_attempt, run, continuation),
                 )
                 async with closing_async_stream(attempt_stream):
                     async for item in attempt_stream:

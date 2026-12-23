@@ -1073,6 +1073,8 @@ visibility = [
 [[modules]]
 path = "mindroom.response_turn"
 depends_on = [
+    "mindroom.hooks.enrichment",
+    "mindroom.media_inputs",
     "mindroom.approval.placement",
     "mindroom.agent_cli.session",
     "mindroom.owner_run_options",
@@ -16966,7 +16968,7 @@ depends_on = [
     "mindroom.media_inputs",
     "mindroom.history.tool_output_lookup",
     "mindroom.history.run_checkpoint",
-    "mindroom.hooks.types",
+    "mindroom.hooks.enrichment",
 ]
 visibility = [
     "mindroom.approval.execution",

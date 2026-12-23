@@ -37,7 +37,6 @@ from mindroom.history.runtime import note_prepared_history_timing
 from mindroom.history.session_context import load_bound_scope_session
 from mindroom.history.tool_output_lookup import bind_tool_output_reader
 from mindroom.hooks.enrichment import render_enrichment_block, render_system_enrichment_block
-from mindroom.llm.message_meta import EMPTY_META
 from mindroom.llm.messages import Message, render_transient_context, wake_prompt_event
 from mindroom.llm.provider import ModelRequest, RequestOverrides
 from mindroom.llm.request_context import RequestAttribution, bind_llm_request_log_context
@@ -152,7 +151,6 @@ async def _prepare_materialized_team_execution(
     runtime_paths: RuntimePaths,
     runtime_model: TurnModel,
     response_sender_id: str | None,
-    current_event_id: str | None = None,
     thread_history_render_limits: ThreadHistoryRenderLimits | None = None,
     owner_effects: OwnerRunEffects = NO_OWNER_EFFECTS,
 ) -> tuple[PreparedExecutionContext, dict[str, Any]]:
@@ -178,7 +176,6 @@ async def _prepare_materialized_team_execution(
             *transient_turn_messages(ctx, transient_turn_context),
         ),
         response_sender_id=response_sender_id,
-        current_event_id=current_event_id,
         config=config,
         runtime_paths=runtime_paths,
         timezone=built.timezone,
@@ -639,23 +636,17 @@ class _TeamTurn:
                 owner_tool_offers=owner_effects.owner_tool_offers,
             ),
         )
+        ctx = continuation_state.attempt_context(replace(self.ctx, owner_run=owner), folded=run.record.prompt_folded)
         prepared, run_metadata = await _prepare_materialized_team_execution(
-            replace(
-                self.ctx,
-                prompt_meta=EMPTY_META if run.record.prompt_folded else self.ctx.prompt_meta,
-                current_timestamp_ms=continuation_state.active_current_timestamp_ms,
-                current_prompt_is_structured=continuation_state.active_current_prompt_is_structured,
-                owner_run=owner,
-            ),
+            ctx,
             scope_context=run.scope,
             built=built,
             owner_effects=owner_effects,
-            message=continuation_state.active_prompt,
+            message=ctx.prompt,
             config=config,
             runtime_paths=self.runtime_paths,
             runtime_model=runtime_model,
             response_sender_id=self.spec.response_sender_id,
-            current_event_id=continuation_state.active_current_event_id,
             thread_history_render_limits=_MATRIX_TEAM_THREAD_HISTORY_RENDER_LIMITS,
         )
         run.run_metadata = run_metadata
@@ -706,7 +697,7 @@ class _TeamTurn:
         )
         storage = bind_turn_session(run, replays=partial(self.replays, budget=run.model_call_budget))
         if run.model_call_budget is not None and run.model_call_budget.limit is not None:
-            storage = replace(storage, before_persist=partial(self._before_persist_attempt, run, continuation_state))
+            storage = replace(storage, before_persist=partial(self._before_persist_attempt, run))
         on_usage_updated = (
             team_usage_progress_hook(
                 live_ai_run,
@@ -732,7 +723,7 @@ class _TeamTurn:
             model_call_budget=run.model_call_budget,
         )
         request_context = self.request_log_context(
-            prompt=continuation_state.active_prompt,
+            prompt=ctx.prompt,
             run_input=run_input,
             metadata=run_metadata,
         )
@@ -930,7 +921,6 @@ class _TeamTurn:
     def _before_persist_attempt(
         self,
         run: TurnRunState,
-        continuation: TurnContinuationRunState,
         record: AnyRunRecord,
     ) -> None:
         """Decide budget stops before the leader's record is stored."""
@@ -940,7 +930,6 @@ class _TeamTurn:
         completed_attempt_followup(
             self.ctx,
             run,
-            continuation,
             is_empty=empty,
             tool_executions=run_tool_executions(record),
         )
@@ -991,19 +980,6 @@ class _TeamTurn:
             config=self.config,
             execution_identity=self.execution_identity,
             team_name=self.configured_team_name,
-        )
-
-    def initial_continuation(self) -> TurnContinuationRunState:
-        """Return the turn's first continuation state, which answers the team's message."""
-        return TurnContinuationRunState.initial(
-            prompt=self.ctx.prompt,
-            model_prompt=None,
-            current_timestamp_ms=self.ctx.current_timestamp_ms,
-            current_prompt_is_structured=self.ctx.current_prompt_is_structured,
-            current_event_id=self.ctx.reply_to_event_id,
-            run_id=self.ctx.run_id,
-            continuation_model_prompt_tail="",
-            owner_run=self.ctx.owner_run,
         )
 
 
@@ -1125,7 +1101,6 @@ async def _team_response_stream(
         turn.ctx,
         adapter,
         sinks,
-        continuation=turn.initial_continuation(),
         runtime_paths=turn.runtime_paths,
     )
     # Close the driver generator deterministically when this wrapper unwinds so

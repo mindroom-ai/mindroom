@@ -26,9 +26,8 @@ from mindroom.history.interrupted_replay import (
 from mindroom.history.run_checkpoint import wake_was_folded
 from mindroom.history.tool_output_lookup import bind_tool_output_reader
 from mindroom.history.types import owner_scope
-from mindroom.hooks.types import EnrichmentItem
+from mindroom.hooks.enrichment import runtime_enrichment_message
 from mindroom.llm.events import ToolCallOrigin, ToolCompleted, ToolStarted
-from mindroom.llm.message_meta import EMPTY_META, MessageMeta
 from mindroom.media_inputs import MediaInputs
 from mindroom.owner_run_options import owner_run_metadata, restore_owner_run
 from mindroom.response_turn import (
@@ -37,7 +36,9 @@ from mindroom.response_turn import (
     PausedAttempt,
     ResponsePausedForApproval,
     ResponseTurnContext,
+    TurnResume,
     apply_exact_approval_decisions,
+    turn_with_stored_prompt,
 )
 from mindroom.session_storage.store import write_with_session_state
 from mindroom.tool_system.agent_tool_calls import AgentToolCallMedia, AgentToolCallStep, execute_agent_tool_call
@@ -64,16 +65,16 @@ if TYPE_CHECKING:
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.tool_function import ToolValue
 
-__all__ = ["CliFollowUpTurn", "continue_cli_approval"]
+__all__ = ["ApprovalTurn", "continue_cli_approval"]
 
 
 @dataclass(frozen=True)
-class CliFollowUpTurn:
-    """The fresh minimal turn that reports a recovered hidden call's decision or result."""
+class ApprovalTurn:
+    """The prepared turn a reply goes on with after its approval, or after the hidden call it approved ran by itself."""
 
     ctx: ResponseTurnContext
     presentation: CollectedStreamPresentation
-    initial_continuation_count: int
+    resume: TurnResume
 
 
 async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed recovery attempt
@@ -89,7 +90,7 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
     progress: ProgressPublisher | None,
     run_child: ChildResponseRunner | None = None,
     turn: ResponseTurnContext | None = None,
-) -> CompletedApprovalRun | PausedAttempt | CliFollowUpTurn:
+) -> CompletedApprovalRun | PausedAttempt | ApprovalTurn:
     """Execute the exact approved hidden call; the old Bash process never resumes.
 
     The fresh model turn that reports the result is returned for the caller to
@@ -338,9 +339,10 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
         turn_input.prompt_folded
         or await wake_was_folded(store, session.session_id, owner_scope(session), continuation.source_event_ids)
     )
-    prompt = "" if wake_folded else continuation.request_body
+    turn = turn_with_stored_prompt(turn, turn_input, folded=wake_folded)
     snapshot = build_interrupted_replay_snapshot(
-        user_message=continuation.request_body,
+        user_message=turn.prompt,
+        user_message_is_structured=turn.current_prompt_is_structured,
         partial_text=paused_answer.text,
         completed_tools=completed_trace,
         interrupted_tools=interrupted_trace,
@@ -363,7 +365,7 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
         ),
     )
     count = continuation.continuation_count
-    decision = continuation_decision_from_tools(controls, original_prompt=prompt, continuation_count=count)
+    decision = continuation_decision_from_tools(controls, continuation_count=count)
     # A config reload that refused a call of the command, in this recovery or before the restart as the saved run
     # records, ends the turn, as it ends a live minimal turn.
     stopped = reload_stop_text(controls)
@@ -376,47 +378,47 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
             tool_trace=tuple(presentation.tool_trace),
         )
     switch = decision.continuation
-    if wake_folded:
-        prompt = (
-            "[SYSTEM NOTICE - CLI APPROVAL RECOVERY] Continue from the compacted history and saved tool outcome above."
-        )
+    sources = (turn.media or MediaInputs(), *completed_messages)
     # Denied, outer-Bash and delegated outcomes changed the presentation without a live event.
     await presentation.publish(progress)
-    return CliFollowUpTurn(
+    return ApprovalTurn(
         ctx=replace(
             turn,
-            prompt_meta=EMPTY_META if wake_folded else MessageMeta(runtime_event=turn_input.prompt_runtime_event),
             matrix_run_metadata=deepcopy(persisted.metadata),
             active_model_name=active_model_name if switch is None else switch.model_name,
-            transient_enrichment_items=(
-                EnrichmentItem(
-                    key="cli_approval_recovery",
-                    minimal_required=True,
-                    text=f"The previous Bash process was interrupted and was not resumed. Exact saved tool {key.toolkit}.{key.function} decision/result: {result}",
+            runtime_context_messages=(
+                *turn.runtime_context_messages,
+                runtime_enrichment_message(
+                    "cli_approval_recovery",
+                    f"The previous Bash process was interrupted and was not resumed. Exact saved tool {key.toolkit}.{key.function} decision/result: {result}",
+                    event="attempt",
                 ),
             ),
-            prompt=prompt if switch is None else switch.prompt,
             reusable_build=build if switch is None else None,
             delegation_depth=payload.delegation_depth,
             media=MediaInputs(
                 images=(
-                    *(item for message in completed_messages for item in message.images or ()),
+                    *(item for source in sources for item in source.images or ()),
                     *(item for media in media_results for item in media.images),
                 ),
                 audio=(
-                    *(item for message in completed_messages for item in message.audio or ()),
+                    *(item for source in sources for item in source.audio or ()),
                     *(item for media in media_results for item in media.audios),
                 ),
                 videos=(
-                    *(item for message in completed_messages for item in message.videos or ()),
+                    *(item for source in sources for item in source.videos or ()),
                     *(item for media in media_results for item in media.videos),
                 ),
                 files=(
-                    *(item for message in completed_messages for item in message.files or ()),
+                    *(item for source in sources for item in source.files or ()),
                     *(item for media in media_results for item in media.files),
                 ),
             ),
         ),
         presentation=presentation,
-        initial_continuation_count=count + int(switch is not None),
+        resume=TurnResume(
+            continuation_count=count + int(switch is not None),
+            predecessor=persisted,
+            notice=switch.notice if switch is not None else None,
+        ),
     )

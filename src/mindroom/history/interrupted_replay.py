@@ -67,17 +67,31 @@ class TurnInput:
     metadata marks seen, and ``summary`` the summary the run's own fold made, usually after the prompt. An unread wake
     can follow that summary instead.
     ``scope_summary_follows`` says a fold into the scope's summary marked the stored prompt, so that summary replays
-    right after it.
+    right after it. ``prompt`` and ``standing`` are the prompt message, media included, and the turn context sent with it.
     """
 
     context: tuple[Message, ...] = ()
-    standing_before_summary: tuple[Message, ...] = ()
     summary: tuple[Message, ...] = ()
-    scope_summary_follows: bool = False
     prompt_folded: bool = False
     prompt_runtime_event: Literal["wake"] | None = None
     summary_before_prompt: bool = False
-    prompt_text: str | None = None
+    prompt: Message | None = None
+    standing: tuple[Message, ...] = ()
+
+    @property
+    def prompt_text(self) -> str | None:
+        """Return the stored prompt as the model read it."""
+        return self.prompt.get_content_string() if self.prompt is not None else None
+
+    @property
+    def standing_before_summary(self) -> tuple[Message, ...]:
+        """Return the standing messages a scope summary follows."""
+        return tuple(message for message in self.standing if summary_follows(message))
+
+    @property
+    def scope_summary_follows(self) -> bool:
+        """Return whether a scope summary follows the stored prompt."""
+        return self.prompt is not None and summary_follows(self.prompt)
 
 
 NO_TURN_INPUT = TurnInput()
@@ -98,10 +112,14 @@ def stored_prompt_index(messages: Sequence[Message]) -> int:
 def stored_turn_input(messages: Sequence[Message]) -> TurnInput:
     """Return the turn input a run's stored ``messages`` hold around its prompt.
 
-    Standing context is reconstructed only when it is part of the scope summary's kept prefix.
+    Interrupted replay keeps only the standing context in the scope summary's marked prefix.
     A missing prompt only indicates a folded wake when the stored input shows a fold.
     """
-    non_system = [message for message in messages if message.role != "system" and not message.from_history]
+    non_system = [
+        message
+        for message in messages
+        if message.role != "system" and not message.from_history and not message.ephemeral
+    ]
     turn_input = list(takewhile(_is_turn_input, non_system))
     before_summary = [
         message
@@ -110,14 +128,13 @@ def stored_turn_input(messages: Sequence[Message]) -> TurnInput:
     ]
     prompt = before_summary[-1] if before_summary else None
     summary = tuple(message for message in turn_input if is_compaction_summary(message))
-    standing_before_summary = tuple(m for m in turn_input if is_standing_turn_context(m) and summary_follows(m))
+    standing = tuple(m for m in turn_input if is_standing_turn_context(m))
     return TurnInput(
         context=tuple(before_summary[:-1]),
-        standing_before_summary=standing_before_summary,
         summary=summary,
-        scope_summary_follows=prompt is not None and summary_follows(prompt),
-        prompt_folded=not before_summary and (bool(standing_before_summary) or bool(summary)),
-        prompt_text=prompt.get_content_string() if prompt is not None else None,
+        prompt_folded=not before_summary and (bool(summary) or any(summary_follows(message) for message in standing)),
+        prompt=prompt,
+        standing=standing,
         prompt_runtime_event=wake_prompt_event(prompt.meta if prompt is not None else None),
         summary_before_prompt=(
             prompt is not None and bool(summary) and turn_input.index(summary[-1]) < turn_input.index(prompt)

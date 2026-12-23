@@ -72,7 +72,6 @@ from mindroom.history.types import HistoryScope, PreparedHistoryState
 from mindroom.hooks.enrichment import render_enrichment_block, render_system_enrichment_block
 from mindroom.knowledge.utils import resolve_agent_knowledge_access_async
 from mindroom.llm.events import RunFinished, ToolCompleted, ToolProgress, ToolStarted
-from mindroom.llm.message_meta import EMPTY_META
 from mindroom.llm.messages import Message, is_parent_steering_message, render_transient_context, wake_prompt_event
 from mindroom.llm.prompt_cache import PromptCachePolicy
 from mindroom.llm.provider import ReasoningDelta, ReasoningReset, TextDelta
@@ -216,45 +215,19 @@ def _compose_current_turn_prompt(
     model_prompt: str | None,
 ) -> str:
     """Build the current-turn user message, which holds no transient context."""
-    prompt_chunks: list[str] = []
-    if raw_prompt:
-        prompt_chunks.append(raw_prompt)
-    model_prompt_tail = _model_prompt_tail_after_raw_prompt(raw_prompt=raw_prompt, model_prompt=model_prompt)
-    if model_prompt_tail:
-        prompt_chunks.append(model_prompt_tail)
-
-    return "\n\n".join(prompt_chunks)
-
-
-def _model_prompt_tail_after_raw_prompt(*, raw_prompt: str, model_prompt: str | None) -> str:
-    """Return model-only additions after the raw user prompt prefix."""
     if not model_prompt:
-        return ""
-    model_prompt_tail = strip_user_turn_time_prefix(model_prompt)
-    normalized_raw_prompt = raw_prompt.strip()
-    normalized_model_prompt_tail = model_prompt_tail.strip()
-    if raw_prompt and normalized_model_prompt_tail == normalized_raw_prompt:
-        return ""
-    if raw_prompt and normalized_model_prompt_tail.startswith(f"{normalized_raw_prompt}\n\n"):
-        return normalized_model_prompt_tail[len(normalized_raw_prompt) + 2 :].lstrip()
-    return model_prompt_tail
-
-
-def _initial_agent_continuation(ctx: ResponseTurnContext) -> TurnContinuationRunState:
-    """Build the initial continuation state for one agent response turn."""
-    return TurnContinuationRunState.initial(
-        prompt=ctx.prompt,
-        model_prompt=ctx.model_prompt,
-        current_timestamp_ms=ctx.current_timestamp_ms,
-        current_prompt_is_structured=ctx.current_prompt_is_structured,
-        current_event_id=ctx.reply_to_event_id,
-        run_id=ctx.run_id,
-        owner_run=ctx.owner_run,
-        continuation_model_prompt_tail=_model_prompt_tail_after_raw_prompt(
-            raw_prompt=ctx.prompt,
-            model_prompt=ctx.model_prompt,
-        ),
-    )
+        return raw_prompt
+    tail = strip_user_turn_time_prefix(model_prompt)
+    if not raw_prompt:
+        return tail
+    normalized_raw = raw_prompt.strip()
+    normalized_tail = tail.strip()
+    if normalized_tail == normalized_raw:
+        return raw_prompt
+    prefix = f"{normalized_raw}\n\n"
+    if normalized_tail.startswith(prefix):
+        tail = normalized_tail[len(prefix) :].lstrip()
+    return f"{raw_prompt}\n\n{tail}" if tail else raw_prompt
 
 
 type _RunStart = Callable[
@@ -507,7 +480,6 @@ def _attempt_request_log_context(run_context: _AgentRunContext) -> dict[str, obj
 def _before_persist_attempt(
     run: TurnRunState,
     run_context: _AgentRunContext,
-    continuation: TurnContinuationRunState,
     state: _StreamingAttemptState,
     record: AnyRunRecord,
 ) -> None:
@@ -527,7 +499,6 @@ def _before_persist_attempt(
     followup = completed_attempt_followup(
         run_context.turn,
         run,
-        continuation,
         is_empty=is_empty,
         tool_executions=record.tools or (),
         control_calls=controls,
@@ -585,7 +556,7 @@ def _begin_attempt(
             if prepared.before_persist is not None:
                 await prepared.before_persist(record)
             if settles_limits:
-                _before_persist_attempt(run, run_context, continuation, stream_state, record)
+                _before_persist_attempt(run, run_context, stream_state, record)
 
         storage = replace(storage, before_persist=before_persist)
     metadata = with_prior_usage(run_context.metadata, run.prior_usage)
@@ -962,6 +933,7 @@ async def _prepare_turn_memory(
         runtime_paths,
         execution_identity=ctx.execution_identity,
         conversation=conversation,
+        recall=ctx.stored_turn_context is None,
     )
 
 
@@ -1112,7 +1084,6 @@ async def _prepare_agent_and_prompt(
     runtime_paths: RuntimePaths,
     config: Config,
     scope_context: ScopeSessionContext | None,
-    current_event_id: str | None,
     on_model_resolved: Callable[[str], None] | None = None,
     owner_effects: OwnerRunEffects = NO_OWNER_EFFECTS,
     inline_tool_approval: InlineToolApproval | None = None,
@@ -1244,7 +1215,6 @@ async def _prepare_agent_and_prompt(
             *transient_turn_messages(ctx, transient_turn_context),
         ),
         response_sender_id=account.full_id if account is not None else None,
-        current_event_id=current_event_id,
         config=config,
         runtime_paths=runtime_paths,
         timezone=entity_timezone(config, agent_name),
@@ -1313,15 +1283,10 @@ async def _prepare_agent_run_context(
         reusable = None
     ctx = replace(
         ctx,
-        prompt=continuation.active_prompt,
         runtime_context_messages=(*ctx.runtime_context_messages, *run.take_retry_messages()),
         live_vision=ctx.live_vision
         if not continuation_count and not ctx.delegation_depth and model_name == ctx.active_model_name
         else None,
-        prompt_meta=EMPTY_META if run.record.prompt_folded else ctx.prompt_meta,
-        model_prompt=continuation.active_model_prompt,
-        current_timestamp_ms=continuation.active_current_timestamp_ms,
-        current_prompt_is_structured=continuation.active_current_prompt_is_structured,
         active_model_name=model_name,
         reusable_build=reusable
         if not owner_effects.owner_tool_offers and model_name == ctx.active_model_name
@@ -1329,6 +1294,7 @@ async def _prepare_agent_run_context(
         owner_run=owner,
         goal_start_invocation=proposal,
     )
+    ctx = continuation.attempt_context(ctx, folded=run.record.prompt_folded)
     pipeline_timing = ctx.pipeline_timing
     if pipeline_timing is not None:
         pipeline_timing.mark("ai_prepare_start", overwrite=True)
@@ -1344,7 +1310,6 @@ async def _prepare_agent_run_context(
         runtime_paths=runtime_paths,
         config=config,
         scope_context=run.scope_context,
-        current_event_id=continuation.active_current_event_id,
         on_model_resolved=sinks.on_model_resolved,
         owner_effects=owner_effects,
         inline_tool_approval=sinks.inline_tool_approval,
@@ -1479,9 +1444,6 @@ async def _prepare_paused_agent_run(
         )
 
     _restore_paused_agent_output(state, paused, show_tool_calls=ctx.show_tool_calls)
-    if turn_input.prompt_text is not None:
-        run.record.user_message = turn_input.prompt_text
-        run.record.user_message_is_structured = True
 
     async def start(
         continuation: _TurnRunContinuation,
@@ -2238,7 +2200,6 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
         adapter,
         sinks,
         resume=resume,
-        continuation=_initial_agent_continuation(ctx),
         runtime_paths=runtime_paths,
     )
     # Close the driver generator deterministically when this wrapper unwinds so

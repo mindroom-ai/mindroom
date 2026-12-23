@@ -78,7 +78,6 @@ from mindroom.response_turn import (
     PausedAnswer,
     PausedAttempt,
     ResponsePausedForApproval,
-    TurnResume,
     apply_exact_approval_decisions,
 )
 from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
@@ -434,8 +433,8 @@ async def test_cli_worker_follow_up_uses_its_approved_inherited_environment(tmp_
                     authorize=AsyncMock(),
                     progress=None,
                 )
-            assert isinstance(result, cli_approval_recovery.CliFollowUpTurn)
-            assert "ran" in result.ctx.transient_enrichment_items[0].text
+            assert isinstance(result, cli_approval_recovery.ApprovalTurn)
+            assert "ran" in result.ctx.runtime_context_messages[0].get_content_string()
 
     assert len(contexts) == 2
     assert contexts[-1] == (
@@ -664,8 +663,9 @@ async def test_recovered_model_switch_call_retains_response_lifecycle(
         assert any(BACKGROUND_JOBS_FOLLOW_UP_PROMPT in text for text in contents) == (prompt_state == "unfolded")
         if prompt_state == "unfolded":
             assert any(m.meta.runtime_event == "wake" for m in model.requests[0].messages if not m.from_history)
-        if prompt_state == "restarted":
-            assert any(prompt in text and "MODEL SWITCH TOOL CALL COMPLETED" in text for text in contents)
+        [notice] = [m for m in model.requests[0].messages if '<item key="model_switch"' in m.get_content_string()]
+        assert notice.meta.runtime_event == "attempt"
+        assert "MODEL SWITCH TOOL CALL COMPLETED" in notice.get_content_string()
         assert instruction.text in system_text(model.requests[0].messages)
         assert len(builds) == 2
         # The fresh minimal turn is built with the knowledge the recovery resolved.
@@ -952,6 +952,7 @@ async def test_restart_resolves_hidden_call_and_never_replays_parent(
     has_folded_wake = Mock(return_value=True)
     monkeypatch.setattr("mindroom.history.run_checkpoint.has_folded_wake", has_folded_wake)
     store = create_agent_state_storage("helper", tmp_path)
+    prepared_prompt = "Current message:\nHello, with attachment notes."
     persisted, session = _saved(
         store,
         "session",
@@ -962,6 +963,7 @@ async def test_restart_resolves_hidden_call_and_never_replays_parent(
             status=RunStatus.cancelled,
             metadata={"source": "original"},
             messages=[
+                Message(role="user", content=prepared_prompt),
                 Message(
                     role="assistant",
                     tool_calls=[
@@ -1047,7 +1049,7 @@ async def test_restart_resolves_hidden_call_and_never_replays_parent(
             authorize=authorize,
             progress=publish,
         )
-    assert isinstance(follow_up, cli_approval_recovery.CliFollowUpTurn)
+    assert isinstance(follow_up, cli_approval_recovery.ApprovalTurn)
     assert follow_up.ctx.prompt_meta.runtime_event is None
     # The turn after the recovered call answers the event its tools answer, which a routed turn's source is not.
     assert follow_up.ctx.reply_to_event_id == runtime.reply_to_event_id != continuation.source_event_ids[0]
@@ -1057,12 +1059,12 @@ async def test_restart_resolves_hidden_call_and_never_replays_parent(
     if control == "after-toolcall" and executed:
         assert follow_up.ctx.reusable_build is None
         assert follow_up.ctx.active_model_name == "new-model"
-        assert "SYSTEM NOTICE" in follow_up.ctx.prompt
-        assert continuation.request_body in follow_up.ctx.prompt
+        assert "SYSTEM NOTICE" in (follow_up.resume.notice or "")
+        assert follow_up.ctx.prompt == prepared_prompt
     else:
         # Any other call's result reaches the follow-up turn on its build through the recovery notice below.
         assert follow_up.ctx.reusable_build is build
-        assert follow_up.ctx.prompt == continuation.request_body
+        assert follow_up.ctx.prompt == prepared_prompt
     has_folded_wake.assert_not_called()
     trace = follow_up.presentation.tool_trace
     assert len(trace) == 1
@@ -1084,7 +1086,7 @@ async def test_restart_resolves_hidden_call_and_never_replays_parent(
         # The hidden call's own start and completion reach the continued reply live.
         assert published[-1].tool_trace[0].type == "tool_call_completed"
     assert effects == (["exact\nargument"] if executed else [])
-    notice = follow_up.ctx.transient_enrichment_items[0].text
+    notice = follow_up.ctx.runtime_context_messages[0].get_content_string()
     assert "interrupted" in notice
     assert ((control_result if control else "action result") if executed else denial) in notice
     saved = store.get_run("run")
@@ -1095,7 +1097,7 @@ async def test_restart_resolves_hidden_call_and_never_replays_parent(
     assert saved.metadata["mindroom_replay_state"] == "interrupted"
     assert all(not message.tool_calls for message in saved.messages)
     assert saved.messages[0].role == "user"
-    assert saved.messages[0].content == continuation.request_body
+    assert saved.messages[0].content == prepared_prompt
     replayed = saved.messages[-1].get_content_string()
     assert "turn stopped before completion" in replayed
     # Later turns see the recovered call whole, as the tool got and returned it.
@@ -1196,7 +1198,7 @@ async def test_a_later_save_of_the_recovered_session_keeps_the_state_the_recover
             authorize=authorize,
             progress=None,
         )
-    assert isinstance(follow_up, cli_approval_recovery.CliFollowUpTurn)
+    assert isinstance(follow_up, cli_approval_recovery.ApprovalTurn)
 
     await persist_to(store, session)(RunRecord(run_id="later", session_id="session", agent_id="helper"))
 
@@ -1283,11 +1285,13 @@ async def test_restart_settles_outer_bash_approval_without_running_it(
             authorize=AsyncMock(),
             progress=None,
         )
-    assert isinstance(follow_up, cli_approval_recovery.CliFollowUpTurn)
+    assert isinstance(follow_up, cli_approval_recovery.ApprovalTurn)
     trace = follow_up.presentation.tool_trace
     assert [(entry.tool_call_id, entry.type) for entry in trace] == [("bash", "tool_call_completed")]
     assert not marker.exists()
-    assert ("saved command was not resumed" if approved else denial) in follow_up.ctx.transient_enrichment_items[0].text
+    assert ("saved command was not resumed" if approved else denial) in follow_up.ctx.runtime_context_messages[
+        0
+    ].get_content_string()
 
 
 @pytest.mark.asyncio
@@ -1322,7 +1326,10 @@ async def test_a_recovered_approval_keeps_the_thread_messages_its_paused_turn_re
             },
             messages=[
                 earlier,
-                Message(role="user", content="Current message:\nHello"),
+                Message(
+                    role="user",
+                    content=f'<msg event_id="$source" from="{runtime.requester_id}"><![CDATA[Hello]]></msg>',
+                ),
                 Message(role="user", content="Jobs: none.", is_turn_context=True),
                 Message(role="assistant", tool_calls=[bash_call]),
             ],
@@ -1482,8 +1489,8 @@ async def test_a_recovered_approval_saves_no_tool_call_its_fold_already_summariz
     assert "folded shell output" not in saved
     assert "nested tool output" not in saved
     assert BACKGROUND_JOBS_FOLLOW_UP_PROMPT not in saved
-    assert isinstance(follow_up, cli_approval_recovery.CliFollowUpTurn)
-    assert follow_up.ctx.prompt.startswith("[SYSTEM NOTICE - CLI APPROVAL RECOVERY]")
+    assert isinstance(follow_up, cli_approval_recovery.ApprovalTurn)
+    assert follow_up.ctx.prompt.startswith("[SYSTEM NOTICE - HISTORY COMPACTED]")
     assert BACKGROUND_JOBS_FOLLOW_UP_PROMPT not in follow_up.ctx.prompt
 
 
@@ -1557,7 +1564,7 @@ async def test_recovered_hidden_delegation_keeps_a_new_anchor_for_a_reused_call_
         paused_answer: PausedAnswer,
         *,
         approved: bool,
-    ) -> CompletedApprovalRun | PausedAttempt | cli_approval_recovery.CliFollowUpTurn:
+    ) -> CompletedApprovalRun | PausedAttempt | cli_approval_recovery.ApprovalTurn:
         assert pause.cli_call is not None
         [tool] = pause.tools
         continuation = approval_continuation(
@@ -1622,7 +1629,7 @@ async def test_recovered_hidden_delegation_keeps_a_new_anchor_for_a_reused_call_
         approved=False,
     )
 
-    assert isinstance(continued, cli_approval_recovery.CliFollowUpTurn)
+    assert isinstance(continued, cli_approval_recovery.ApprovalTurn)
     completed_trace = continued.presentation.tool_trace
     assert [(entry.tool_call_id, entry.type) for entry in completed_trace] == [
         (first.tool_call_id, "tool_call_completed"),
@@ -1692,7 +1699,12 @@ async def _checkpointed_batch(
         assert assistant.tool_calls is not None
         assistant.tool_calls.append(tool_call("complete_goal", "goal-receipt"))
         planned.append(completion)
-    state = checkpoint_loop_state([assistant], catalog.run, record)
+    prompt = Message(
+        role="user",
+        content="recover actual request",
+        images=[Image(url="https://example.test/request.png")],
+    )
+    state = checkpoint_loop_state([prompt, assistant], catalog.run, record)
     await checkpoint.capture(state, planned)
     checkpoint.complete("call_completed", ToolOutcome(content="completed sibling result", images=(sibling_image,)))
     completed_receipt = None
@@ -1954,12 +1966,10 @@ async def test_minimal_recovery_keeps_mode_media_and_uses_fresh_shell_grant(  # 
         steps.extend(["Checked the result.", [("complete_goal", {})]])
     provider = ScriptedProvider(steps=[*steps, "finished"])
     provider.install(monkeypatch)
-    build = _with_toolkit(
-        _minimal_build(runtime, owner_tool_offers=resolve_owner_run(restore_owner_run(persisted)).owner_tool_offers),
-        media_toolkit,
-    )
+    owner_effects = await resume_owner_run(persisted)
+    build = _with_toolkit(_minimal_build(runtime, owner_tool_offers=owner_effects.owner_tool_offers), media_toolkit)
 
-    def check_follow_up(follow_up: cli_approval_recovery.CliFollowUpTurn) -> None:
+    def check_follow_up(follow_up: cli_approval_recovery.ApprovalTurn) -> None:
         assert follow_up.ctx.agent_mode == "minimal"
         assert follow_up.ctx.owner_run == owner
         assert follow_up.ctx.delegation_depth == delegation_depth
@@ -2001,7 +2011,7 @@ async def test_minimal_recovery_keeps_mode_media_and_uses_fresh_shell_grant(  # 
             authorize=authorize,
             progress=publish,
         )
-        if not isinstance(recovered, cli_approval_recovery.CliFollowUpTurn):
+        if not isinstance(recovered, cli_approval_recovery.ApprovalTurn):
             return recovered
         responses.append(recovered.ctx)
         check_follow_up(recovered)
@@ -2015,7 +2025,7 @@ async def test_minimal_recovery_keeps_mode_media_and_uses_fresh_shell_grant(  # 
                 show_tool_calls=recovered.presentation.show_tool_calls,
             ),
             recovered.presentation,
-            resume=TurnResume(continuation_count=recovered.initial_continuation_count, predecessor=persisted),
+            resume=recovered.resume,
             config=runtime.config,
             runtime_paths=runtime.runtime_paths,
             progress=publish,
@@ -2080,7 +2090,9 @@ async def test_minimal_recovery_keeps_mode_media_and_uses_fresh_shell_grant(  # 
     assert all(request.messages[: len(first.messages)] == first.messages for request in provider.requests[1:])
     assert [len(receipts(request)) for request in provider.requests] == [1] * len(provider.requests)
     assert offered_tools(first) == ["bash", *(["complete_goal"] if goal == "active" else [])]
-    assert (GOAL_INSTRUCTIONS in goal_context(first.messages)) is (goal == "active")
+    assert goal_context(first.messages).count(GOAL_INSTRUCTIONS) == int(goal == "active")
+    [recovery_note] = [m for m in first.messages if '<item key="cli_approval_recovery"' in m.get_content_string()]
+    assert recovery_note.meta.runtime_event == "attempt"
     if goal == "active":
         notice = provider.requests[1].messages[-1]
         assert is_continuation_notice(notice)
@@ -2090,6 +2102,9 @@ async def test_minimal_recovery_keeps_mode_media_and_uses_fresh_shell_grant(  # 
         receipt = next(message for message in persisted.messages if message.tool_call_id == "goal-receipt")
         assert receipt.get_content_string() in "\n".join(message.get_content_string() for message in first.messages)
     assert sibling_image.url in str(first.messages)
+    assert [image.url for message in first.messages for image in message.images or ()].count(
+        "https://example.test/request.png",
+    ) == 1
     assert "completed sibling result" in str(first.messages)
     assert "interrupted" in str(first.messages)
     assert effects == (
@@ -2758,11 +2773,15 @@ async def test_a_chained_cli_approval_recovers_the_folded_wake_on_the_new_model(
     texts = [message.get_content_string() for message in switched.messages]
     assert any("MODEL SWITCH TOOL CALL COMPLETED" in text for text in texts)
     assert all(wake not in text for text in texts)
-    prompt, standing, summary, *_ = [message for message in compacted.messages if message.role != "system"]
-    assert "MODEL SWITCH TOOL CALL COMPLETED" in prompt.get_content_string()
-    assert standing.is_turn_context
-    assert summary_follows(prompt)
-    assert summary_follows(standing)
+    notice_key = '<item key="cli_approval_recovery"'
+    assert any(notice_key in text for text in texts)
+    stand_in, recovery_note, switch_note, summary, *_ = [m for m in compacted.messages if m.role != "system"]
+    assert notice_key in recovery_note.get_content_string()
+    assert "MODEL SWITCH TOOL CALL COMPLETED" in switch_note.get_content_string()
+    assert summary_follows(recovery_note)
+    assert summary_follows(switch_note)
+    assert "HISTORY COMPACTED" in stand_in.get_content_string()
+    assert summary_follows(stand_in)
     assert is_scope_summary(summary)
     ready = await approve_generation()
     assert ready.approval_id == gen1.approval_id
@@ -2821,10 +2840,12 @@ async def test_a_chained_cli_approval_recovers_the_folded_wake_on_the_new_model(
     _, _, recovered = alternate.requests
     assert instruction.text in system_text(recovered.messages)
     replay = [message for message in recovered.messages if message.role != "system"]
-    assert [(m.content, m.meta, m.is_turn_context) for m in replay[:3]] == [
-        (m.content, m.meta, m.is_turn_context) for m in (prompt, standing, summary)
-    ]
+    assert replay[0].content == stand_in.content
+    assert [m.content for m in replay[1:3]] == [recovery_note.content, switch_note.content]
+    assert is_scope_summary(replay[3])
+    assert replay[3].content == summary.content
     assert any(
-        not m.from_history and "[SYSTEM NOTICE - CLI APPROVAL RECOVERY]" in m.get_content_string() for m in replay[3:]
+        not m.from_history and "[SYSTEM NOTICE - HISTORY COMPACTED]" in m.get_content_string() for m in replay[4:]
     )
+    assert sum(notice_key in m.get_content_string() for m in replay if not m.from_history) == 1
     assert all(wake not in message.get_content_string() for message in recovered.messages)

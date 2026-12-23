@@ -1727,8 +1727,12 @@ async def test_a_model_switch_after_approval_does_not_repeat_a_folded_wake(
     assert result.response_text.endswith("Done.")
     assert recorder.prompt_folded
     _, resumed, fresh = model.requests
-    fresh_prompt = fresh.messages[-1].get_content_string()
-    assert "MODEL SWITCH TOOL CALL COMPLETED" in fresh_prompt
+    notice = fresh.messages[-1]
+    assert notice.meta.runtime_event == "attempt"
+    assert "MODEL SWITCH TOOL CALL COMPLETED" in notice.get_content_string()
+    [stand_in] = [m for m in fresh.messages if m.role == "user" and not m.from_history and not m.is_turn_context]
+    assert "HISTORY COMPACTED" in stand_in.get_content_string()
+    assert "<msg" not in stand_in.get_content_string()
     if not restarted:
         assert any(message.meta.compaction_summary == "run" for message in resumed.messages)
     for request in (resumed, fresh):
@@ -1790,8 +1794,12 @@ async def test_a_wake_across_a_model_switch_and_approval_is_folded_only_once(
     [summary] = summaries.inputs
     assert wake in summary
     if not fold_before_pause:
-        [prompt] = [m for m in second.requests[0].messages if "MODEL SWITCH" in m.get_content_string()]
-        assert prompt.meta.runtime_event == "wake"
+        [prompt] = [m for m in second.requests[0].messages if m.meta.runtime_event == "wake" and not m.from_history]
+        assert wake in prompt.get_content_string()
+        assert "MODEL SWITCH" not in prompt.get_content_string()
+        notice = second.requests[0].messages[-1]
+        assert notice.meta.runtime_event == "attempt"
+        assert "MODEL SWITCH" in notice.get_content_string()
     final = (first if fold_before_pause else second).requests[-1]
     assert all(wake not in message.get_content_string() for message in final.messages)
 
