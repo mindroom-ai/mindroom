@@ -36,7 +36,8 @@ from mindroom.hooks.types import EVENT_TOOL_BEFORE_CALL
 from mindroom.llm.events import ReportedCall, ToolStarted
 from mindroom.llm.runs import RunRequirement, ToolExecution
 from mindroom.matrix.client_delivery import MatrixDeliveryFailure, MatrixDeliveryFailureKind
-from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
+from mindroom.matrix.journal_ingress import _inbound_event
+from mindroom.matrix.projected_events import projected_event
 from mindroom.matrix_content_keys import (
     COMPACTIONS_CONTENT_KEY,
     STREAM_STATUS_APPROVAL_PENDING,
@@ -716,7 +717,7 @@ async def test_deleting_the_message_of_a_paused_reply_cancels_its_approval_and_r
         assert isinstance(redaction, nio.RedactionEvent)
         await bot.journal_principal().admit(
             _inbound_event(room.room_id, redaction, EventKind.REDACTION, EventClass.ACTIONABLE),
-            _projected_event(room.room_id, redaction, EventKind.REDACTION, self_sender=room.own_user_id),
+            projected_event(room.room_id, redaction),
         )
         with _journal_wakes(bot) as wakes:
             await bot._on_redaction(room, redaction)

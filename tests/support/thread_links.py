@@ -229,7 +229,6 @@ class ThreadLinksMatrix:
         if views := ingestion_timeline_views(
             room_id=room_id,
             source=event,
-            self_sender=self.context.client.user_id,
             provenance=nio.TimelineEventProvenance.LIVE,
         ):
             await self.store.admit(*views)

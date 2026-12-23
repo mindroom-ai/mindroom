@@ -16,7 +16,7 @@ from mindroom.event_journal.history_recovery import HistoryRecoveryOutcome, Hist
 from mindroom.event_journal.identity import journal_principal_id
 from mindroom.event_journal.models import ConversationCursor, DepartureSource, HydrationPolicy
 from mindroom.event_journal.projection import ProjectedEvent
-from mindroom.matrix import conversation_hydration
+from mindroom.matrix import projected_events
 from mindroom.matrix.conversation_hydration import (
     _MESSAGES_PAGE_LIMIT,
     ConversationHydrator,
@@ -57,7 +57,6 @@ def projected(event_id: str, body: str, *, ts: int, thread_id: str | None = None
         sender=ALICE,
         origin_server_ts=ts,
         content={"msgtype": "m.text", "body": body},
-        replaces_event_id=None,
         redacts_event_id=None,
     )
 
@@ -364,7 +363,7 @@ async def test_repair_streams_twenty_thousand_edit_heavy_events_in_page_batches(
     """A maximum proof walk must never become one maximum-sized Python tuple."""
     CountingProjectedEvent.live = 0
     CountingProjectedEvent.peak = 0
-    monkeypatch.setattr(conversation_hydration, "ProjectedEvent", CountingProjectedEvent)
+    monkeypatch.setattr(projected_events, "ProjectedEvent", CountingProjectedEvent)
     recovery = await record_room_history_recovery(principal, ROOM)
     assert recovery is not None
     client = LazyEditedHistoryClient(total_events=20_000)
@@ -381,7 +380,7 @@ async def test_repair_streams_twenty_thousand_edit_heavy_events_in_page_batches(
     assert client.generated_events == 20_000
     assert len(recording.installed_batch_sizes) == 200
     assert max(recording.installed_batch_sizes) <= _MESSAGES_PAGE_LIMIT
-    assert CountingProjectedEvent.peak <= _MESSAGES_PAGE_LIMIT * 2
+    assert 0 < CountingProjectedEvent.peak <= _MESSAGES_PAGE_LIMIT * 2
     assert recording.settlements == 1
     assert await visible_message_count(principal) == 4_000
     page = await principal.read_conversation(room_id=ROOM, thread_id=None, limit=10)

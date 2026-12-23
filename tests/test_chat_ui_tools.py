@@ -229,7 +229,6 @@ async def test_ui_notice_survives_live_ingress_and_history_projection(tmp_path: 
     views = ingestion_timeline_views(
         room_id=ROOM_ID,
         source=source,
-        self_sender=context.client.user_id,
         provenance=nio.TimelineEventProvenance.LIVE,
     )
 
@@ -268,7 +267,6 @@ async def test_canvas_notice_and_its_edit_create_no_agent_work(tmp_path: Path) -
                 "type": "m.room.message",
                 "content": content,
             },
-            self_sender=context.client.user_id,
             provenance=nio.TimelineEventProvenance.LIVE,
         )
         assert views is not None

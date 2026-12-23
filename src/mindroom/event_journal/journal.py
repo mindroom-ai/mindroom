@@ -188,8 +188,8 @@ def _validate_ingestion_record(item: IngestionRecordAdmission) -> None:
     require(projected.event_id == event.event_id and projected.room_id == event.room_id)
     require(projected.thread_id == event.thread_id and projected.sender == event.sender)
     require(projected.origin_server_ts == event.origin_server_ts)
-    relations = projected.replaces_event_id, projected.redacts_event_id
-    require(all(v is None or storable_matrix_id(v) is not None for v in relations))
+    redacts = projected.redacts_event_id
+    require(redacts is None or storable_matrix_id(redacts) is not None)
 
 
 def _validate_membership_effect(item: IngestionRecordAdmission) -> None:

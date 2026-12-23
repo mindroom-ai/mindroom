@@ -79,7 +79,7 @@ from mindroom.event_journal.models import (
     SemanticConsumer,
 )
 from mindroom.event_journal.offloading import ThreadOffload, settled
-from mindroom.event_journal.projection import ProjectedEvent, replacement_target
+from mindroom.event_journal.projection import ProjectedEvent
 from mindroom.event_journal.reads import _CONVERSATION_CURSOR_CLAUSE, _ROOM_CURSOR_CLAUSE, _ROOM_UNTIL_CLAUSE
 from mindroom.event_journal.replies import ApprovalEnded
 from mindroom.event_journal.schema import (
@@ -631,7 +631,6 @@ def message(
         sender=sender,
         origin_server_ts=ts,
         content=body,
-        replaces_event_id=replacement_target(body),
         redacts_event_id=redacts,
     )
     return inbound, projected
@@ -2139,7 +2138,7 @@ class TestAdmittedThreadId:
         ["$target\x00suffix", "$target\ud800", "$" + "a" * 5_000],
         ids=["nul", "surrogate", "overlong"],
     )
-    @pytest.mark.parametrize("field_name", ["thread_id", "replaces_event_id", "redacts_event_id"])
+    @pytest.mark.parametrize("field_name", ["thread_id", "redacts_event_id"])
     async def test_direct_batch_admission_rejects_unstorable_targets(self, target: str, field_name: str) -> None:
         """A caller cannot bypass relation extraction by supplying an invalid admission view."""
         event, projected = message("$event", thread_id=target if field_name == "thread_id" else None)

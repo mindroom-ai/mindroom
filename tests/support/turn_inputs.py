@@ -127,7 +127,6 @@ async def activate_interactive_prompt(
             sender=sender,
             origin_server_ts=1_000,
             content=content,
-            replaces_event_id=question_event_id if revision_event_id is not None else None,
             redacts_event_id=None,
         ),
     )

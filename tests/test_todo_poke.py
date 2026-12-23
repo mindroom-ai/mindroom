@@ -1219,7 +1219,6 @@ async def test_native_poll_does_not_repoke_unchanged_work(
             ts=poke_ts + 1,
         ),
         room_id=room_id,
-        self_sender=bot_id,
     )
     now += timedelta(hours=2)
     assert await _scan_todo_pokes(policy, deps) == 0
@@ -1230,7 +1229,6 @@ async def test_native_poll_does_not_repoke_unchanged_work(
         journal,
         wire_event("$reply", reply, event_type="m.room.message", sender="@alice:localhost", ts=poke_ts + 2),
         room_id=room_id,
-        self_sender=bot_id,
     )
     assert await _scan_todo_pokes(policy, deps) == 1
     assert len(sent) == 2
