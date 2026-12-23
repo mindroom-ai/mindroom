@@ -7,14 +7,19 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import replace
 from threading import Barrier
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 import pytest
 
 from mindroom.coordination.models import CoordinationError
 from mindroom.coordination.store import CoordinationStore
+from mindroom.coordination.transaction import Transaction
 from tests.support.postgres import postgres_schema_target, register_test_postgres_schema
 from tests.test_coordination_kernel import new_scope, worker
+
+if TYPE_CHECKING:
+    from mindroom.coordination.models import CoordEvent
 
 
 def test_scope_lock_refreshes_repeatable_read_default(postgres_journal_url: str) -> None:
@@ -141,3 +146,26 @@ def test_c_collation(postgres_journal_url: str) -> None:
         ("coord_state", "state_key"),
         ("coord_ops", "op_id"),
     } <= set(rows)
+
+
+def test_postgres_retries_the_whole_scope_write(postgres_journal_url: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A retryable error after appending must roll back before replaying the write."""
+    target = postgres_schema_target(postgres_journal_url, prefix="coord_retry")
+    with closing(CoordinationStore(target.store_database())) as store:
+        scope = new_scope(store)
+        original = Transaction.emit
+        attempts = 0
+
+        def emit(tx: Transaction, *args: Any, **kwargs: Any) -> CoordEvent:  # noqa: ANN401 - Forward the event parameters.
+            nonlocal attempts
+            event = original(tx, *args, **kwargs)
+            attempts += 1
+            if attempts == 1:
+                tx.execute("DO $$ BEGIN RAISE EXCEPTION 'retry' USING ERRCODE = '40001'; END $$", ())
+            return event
+
+        monkeypatch.setattr(Transaction, "emit", emit)
+        result = store.send(scope, "owner", ("*",), "once")
+        assert attempts == 2
+        assert store.read_history(scope) == (result.event,)
+        assert result.event.seq == 1

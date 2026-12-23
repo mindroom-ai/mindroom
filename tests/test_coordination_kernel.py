@@ -361,7 +361,9 @@ def test_direct_restarts_and_ping_pong_limit(store: CoordinationStore) -> None:
     scope = new_scope(store, max_ping_pong_turns=1)
     first = worker(store, scope, "a")
     second = worker(store, scope, "b")
+    third = worker(store, scope, "c")
     store.settle_activation(scope, "b", second, outcome="failed")
+    store.settle_activation(scope, "c", third, outcome="failed")
     store.send(scope, "a", ("*",), "broadcast", activation_id=first)
     assert not store.queued_claims()
     assert calls_owner(store.send(scope, "a", ("owner",), "owner", activation_id=first).event)
@@ -371,11 +373,16 @@ def test_direct_restarts_and_ping_pong_limit(store: CoordinationStore) -> None:
     store.mark_running(scope, "b", claim.activation_id, subagent_id="b")
     result = store.send(scope, "b", ("a",), "reply", activation_id=claim.activation_id)
     assert [wake.reason for wake in result.denied_wakes] == ["ping_pong_limit"]
-    store.send(scope, "owner", ("a",), "intervene")
+    store.send(scope, "b", ("c",), "switch partner", activation_id=claim.activation_id)
+    third = activation_of(store, scope, "c").activation_id
+    store.mark_running(scope, "c", third, subagent_id="c")
+    assert store.get_member(scope, "c").ping_pong_streak == 1
+    store.send(scope, "c", ("a",), "intervene", activation_id=third)
     new = activation_of(store, scope, "a")
+    assert store.get_member(scope, "a").ping_pong_streak == 1
     store.settle_activation(scope, "a", new.activation_id, outcome="failed")
     store.send(scope, "owner", ("a",), "restart")
-    assert store.queued_claims()
+    assert store.get_member(scope, "a").ping_pong_streak == 0
     store.cancel_member(scope, "b")
     with pytest.raises(CoordinationError, match="cancelled"):
         store.send(scope, "owner", ("b",), "too late")

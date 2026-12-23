@@ -3,24 +3,27 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import closing
+from contextlib import closing, contextmanager
 from threading import Event
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import pytest
 
 from mindroom.coordination.store import CoordinationStore
 from mindroom.coordination.wake import WakeEngine
 from tests.support.postgres import postgres_schema_target
+from tests.test_coordination_kernel import activation_of, new_scope, worker
 from tests.test_coordination_kernel import database as database  # noqa: PLC0414 - Register the fixture.
-from tests.test_coordination_kernel import new_scope, worker
+from tests.test_coordination_kernel import store as store  # noqa: PLC0414 - Register the fixture.
+from tests.test_coordination_wake import running_engine
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Iterator
     from pathlib import Path
 
+    from psycopg import Connection
+
     from mindroom.config.database import ResolvedStoreDatabase
-    from mindroom.coordination.db import Execute
     from mindroom.coordination.models import WakeClaim
 
 
@@ -56,8 +59,7 @@ async def test_lost_notification_and_accepted_claim(database: Path | ResolvedSto
         queue: asyncio.Queue[WakeClaim] = asyncio.Queue()
         poll = _Poll()
         engine = WakeEngine(store, queue.put, _ignore_owner, wait=poll.wait)
-        await engine.start(set())
-        try:
+        async with running_engine(engine):
             assert await poll.ready() == 30
             store.add_member(scope, "worker", "helper", request={})
             assert queue.empty()
@@ -68,8 +70,6 @@ async def test_lost_notification_and_accepted_claim(database: Path | ResolvedSto
             engine.notify()
             await poll.ready()
             assert queue.empty()
-        finally:
-            await engine.stop()
 
 
 @pytest.mark.asyncio
@@ -88,15 +88,12 @@ async def test_cancelled_dispatch_is_offered_again(database: Path | ResolvedStor
             await queue.put(claim)
 
         engine = WakeEngine(store, dispatch, _ignore_owner, wait=poll.wait)
-        await engine.start(set())
-        try:
+        async with running_engine(engine):
             store.add_member(scope, "w", "helper", request={})
             engine.notify()
             await asyncio.wait_for(cancelled.wait(), 5)
             poll.tick.set()
             assert (await asyncio.wait_for(queue.get(), 5)).member_name == "w"
-        finally:
-            await engine.stop()
 
 
 @pytest.mark.asyncio
@@ -191,7 +188,10 @@ async def test_stop_and_restart_during_timer_write(
 
 
 @pytest.mark.asyncio
-async def test_postgres_timer_commit_survives_broken_connection(postgres_journal_url: str) -> None:
+async def test_postgres_timer_commit_survives_broken_connection(
+    postgres_journal_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The queue remains readable when the PostgreSQL timer connection breaks after commit."""
     from psycopg import OperationalError  # noqa: PLC0415 - Optional PostgreSQL extra.
 
@@ -206,21 +206,109 @@ async def test_postgres_timer_commit_survives_broken_connection(postgres_journal
         queue: asyncio.Queue[WakeClaim] = asyncio.Queue()
         pool = store._db.pool
         assert pool is not None
-        raw_transaction = store._db.transaction
+        connection = pool.connection
+        disconnect = False
 
-        def commit_and_break[T](scope_id: str, action: Callable[[Execute], T]) -> T:
-            raw_transaction(scope_id, action)
-            with pool.connection() as raw:
-                raw.close()
-            msg = "connection failed after commit"
-            raise OperationalError(msg)
+        @contextmanager
+        def connection_then_break() -> Iterator[Connection]:
+            nonlocal disconnect
+            breaking = disconnect
+            with connection() as raw:
+                yield raw
+                if breaking:
+                    disconnect = False
+                    raw.close()
+                    msg = "connection failed after commit"
+                    raise OperationalError(msg)
 
+        fire = store.fire_timers
+
+        def disconnect_after_timer(scope_id: str) -> None:
+            nonlocal disconnect
+            disconnect = True
+            fire(scope_id)
+
+        monkeypatch.setattr(pool, "connection", connection_then_break)
+        monkeypatch.setattr(store, "fire_timers", disconnect_after_timer)
         engine = WakeEngine(store, queue.put, _ignore_owner)
-        await engine.start(set())
-        try:
-            store._db.transaction = commit_and_break
-            engine.notify()
+        async with running_engine(engine):
             assert (await asyncio.wait_for(queue.get(), 5)).member_name == "w"
-        finally:
-            store._db.transaction = raw_transaction
-            await engine.stop()
+            assert not disconnect
+
+
+@pytest.mark.parametrize(("outcome", "target"), [("failed", "w"), ("completed", "*")])
+def test_settlement_does_not_repeat_failures_or_broadcasts(
+    store: CoordinationStore,
+    outcome: Literal["failed", "completed"],
+    target: str,
+) -> None:
+    """Only a successful turn with unread direct mail earns a successor."""
+    scope = new_scope(store)
+    turn = worker(store, scope, "w")
+    mail = store.send(scope, "owner", (target,), "late").event
+    store.settle_activation(scope, "w", turn, outcome=outcome)
+    assert not store.queued_claims()
+    assert store.get_member(scope, "w").status == outcome
+    assert store.read_inbox(scope, "w", stage=False) == (mail,)
+
+
+@pytest.mark.parametrize("close_scope", [False, True])
+def test_ending_work_removes_its_deadline(store: CoordinationStore, *, close_scope: bool) -> None:
+    """Cancelling a parked worker or closing its scope removes its timer."""
+    scope = new_scope(store)
+    turn = worker(store, scope, "w")
+    assert store.check_and_park(scope, "w", (), activation_id=turn, deadline_ms=123)
+    assert store.earliest_deadline_ms() == 123
+    if close_scope:
+        store.close_scope(scope)
+    else:
+        store.cancel_member(scope, "w")
+    assert store.earliest_deadline_ms() is None
+    assert not store.due_scopes()
+
+
+@pytest.mark.asyncio
+async def test_dispatch_rechecks_blocked_activation(
+    database: Path | ResolvedStoreDatabase,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stale queue read cannot start a worker whose previous turn still settles."""
+    with closing(CoordinationStore(database)) as store:
+        scope = new_scope(store)
+        old = worker(store, scope, "w")
+        store.check_and_park(scope, "w", ("direct",), activation_id=old)
+        store.send(scope, "owner", ("w",), "wake")
+        claim = activation_of(store, scope, "w")
+        monkeypatch.setattr(store, "queued_claims", lambda: (claim,))
+        queue: asyncio.Queue[WakeClaim] = asyncio.Queue()
+        poll = _Poll()
+        engine = WakeEngine(store, queue.put, _ignore_owner, wait=poll.wait)
+        async with running_engine(engine, {old}):
+            await poll.ready()
+            await asyncio.wait_for(engine._dispatches[claim.activation_id], 5)
+            assert queue.empty()
+            store.settle_activation(scope, "w", old, outcome="completed")
+            engine.notify()
+            assert await asyncio.wait_for(queue.get(), 5) == claim
+
+
+@pytest.mark.asyncio
+async def test_continuing_activation_stays_accepted_while_blocked(database: Path | ResolvedStoreDatabase) -> None:
+    """Polling while a continuing activation is blocked cannot cause a second dispatch."""
+    with closing(CoordinationStore(database)) as store:
+        scope = new_scope(store)
+        old = worker(store, scope, "w")
+        store.check_and_park(scope, "w", ("direct",), activation_id=old)
+        store.send(scope, "owner", ("w",), "wake")
+        claim = activation_of(store, scope, "w")
+        queue: asyncio.Queue[WakeClaim] = asyncio.Queue()
+        poll = _Poll()
+        engine = WakeEngine(store, queue.put, _ignore_owner, wait=poll.wait)
+        async with running_engine(engine, {old, claim.activation_id}):
+            await poll.ready()
+            store.settle_activation(scope, "w", old, outcome="completed")
+            (ready,) = store.queued_claims()
+            assert ready == claim
+            engine.notify()
+            await poll.ready()
+            assert claim.activation_id not in engine._dispatches

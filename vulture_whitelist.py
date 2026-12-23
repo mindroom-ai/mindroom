@@ -512,5 +512,6 @@ _.mark_running
 _.open_scope
 _.read_history
 _.read_inbox
+_.conversation_state  # src/mindroom/tool_jobs/runtime.py
 _.set_waiting_scope_checker  # src/mindroom/tool_jobs/runtime.py
 WakeEngine

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import closing, suppress
+from contextlib import asynccontextmanager, closing, suppress
 from sqlite3 import OperationalError
 from typing import TYPE_CHECKING
 
@@ -22,10 +22,20 @@ from tests.test_coordination_kernel import activation_of, new_scope, worker
 from tests.test_coordination_kernel import database as database  # noqa: PLC0414 - Register the shared fixture.
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import AsyncIterator, Callable, Collection
     from pathlib import Path
 
     from mindroom.config.database import ResolvedStoreDatabase
+
+
+@asynccontextmanager
+async def running_engine(engine: WakeEngine, continuing: Collection[str] = ()) -> AsyncIterator[None]:
+    """Run a wake engine for the duration of a test."""
+    await engine.start(continuing)
+    try:
+        yield
+    finally:
+        await engine.stop()
 
 
 @pytest.mark.parametrize("continue_work", [False, True])
@@ -80,14 +90,11 @@ async def test_start_recovers_queue_and_deadline(database: Path | ResolvedStoreD
     dispatched: asyncio.Queue[WakeClaim] = asyncio.Queue()
     with closing(CoordinationStore(database, clock_ms=lambda: now)) as reopened:
         engine = WakeEngine(reopened, dispatched.put, _ignore_owner)
-        await engine.start({retained.activation_id})
-        try:
+        async with running_engine(engine, {retained.activation_id}):
             claims = [await asyncio.wait_for(dispatched.get(), 10) for _ in range(2)]
             assert {claim.member_name for claim in claims} == {"queued", "timer"}
             assert queued in claims
             assert [event.event_kind for event in reopened.read_history(scope)] == [CoordEventKind.TIMER_FIRED]
-        finally:
-            await engine.stop()
     assert dispatched.empty()
 
 
@@ -119,16 +126,13 @@ async def test_worker_retries_and_not_ready_does_not_count(tmp_path: Path) -> No
             called.set()
 
         engine = WakeEngine(store, dispatch, owner_called, sleep=delay)
-        await engine.start(set())
-        try:
+        async with running_engine(engine):
             engine.notify()
             await asyncio.wait_for(called.wait(), 10)
             assert attempts == 14
             assert delays == [1, 2, 4, 8, 16, 32, *([60] * 7)]
             assert store.get_member(scope, "worker").status == MemberStatus.FAILED
             assert store.owner_calls() == ((scope, 2),)
-        finally:
-            await engine.stop()
 
 
 async def _retry_poll(changed: asyncio.Event, _seconds: float) -> None:
@@ -178,8 +182,7 @@ async def test_timer_loop_survives_one_database_error(
 
         monkeypatch.setattr(store, "earliest_deadline_ms", read_deadline)
         engine = WakeEngine(store, queue.put, _ignore_owner, sleep=delay)
-        await engine.start(set())
-        try:
+        async with running_engine(engine):
             await asyncio.wait_for(scanned.wait(), 5)
             scope = new_scope(store)
             turn = worker(store, scope, "w")
@@ -190,8 +193,6 @@ async def test_timer_loop_survives_one_database_error(
             engine.notify()
             assert (await asyncio.wait_for(queue.get(), 5)).member_name == "w"
             assert delays == [1]
-        finally:
-            await engine.stop()
 
 
 @pytest.mark.asyncio
@@ -225,8 +226,7 @@ async def test_claim_survives_one_database_error(
             called.set()
 
         engine = WakeEngine(store, dispatch, owner_called, sleep=delay, wait=_retry_poll)
-        await engine.start(set())
-        try:
+        async with running_engine(engine):
             store.add_member(scope, "w", "helper", request={})
             claim = activation_of(store, scope, "w")
             if fail_settlement:
@@ -243,8 +243,6 @@ async def test_claim_survives_one_database_error(
                 assert await asyncio.wait_for(queue.get(), 5) == claim
                 assert attempts == 1
                 assert not delays
-        finally:
-            await engine.stop()
 
 
 @pytest.mark.asyncio
@@ -298,7 +296,7 @@ async def test_timer_notifies_before_next_scope_can_fail(
         fail_once = _fail_once(fire)
 
         def fire_timers(scope: str) -> None:
-            (fail_once if scope == second else fire)(scope)
+            (fail_once if scope == first else fire)(scope)
 
         async def delay(seconds: float) -> None:
             assert seconds == 1
@@ -306,14 +304,11 @@ async def test_timer_notifies_before_next_scope_can_fail(
 
         monkeypatch.setattr(store, "fire_timers", fire_timers)
         engine = WakeEngine(store, queue.put, _ignore_owner, sleep=delay)
-        await engine.start(set())
-        try:
-            assert (await asyncio.wait_for(queue.get(), 5)).scope_id == first
-            assert store.get_member(second, "w").status == MemberStatus.PARKED
-            retry.set()
+        async with running_engine(engine):
             assert (await asyncio.wait_for(queue.get(), 5)).scope_id == second
-        finally:
-            await engine.stop()
+            assert store.get_member(first, "w").status == MemberStatus.PARKED
+            retry.set()
+            assert (await asyncio.wait_for(queue.get(), 5)).scope_id == first
 
 
 @pytest.mark.asyncio

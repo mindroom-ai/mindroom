@@ -6,18 +6,31 @@ import asyncio
 import json
 from dataclasses import replace
 from typing import TYPE_CHECKING
+from unittest.mock import MagicMock
 
 import pytest
 
+from mindroom.config.main import Config
+from mindroom.config.models import BackgroundToolJobsConfig
+from mindroom.orchestration.tool_job_runtime import _is_subagent_job
 from mindroom.tool_jobs.client_cancel import JobCancelRequest, cancel_jobs_command, cancel_room_jobs, conversation_jobs
 from mindroom.tool_jobs.conversation_key import ConversationKey
 from mindroom.tool_jobs.follow_ups import _has_working_jobs_for_conversation
-from mindroom.tool_jobs.publication import _jobs_state_content
+from mindroom.tool_jobs.publication import JobStatePublisher, _jobs_state_content
 from mindroom.tool_jobs.runtime import BackgroundOutcome, is_scope_member_job
 from tests.fakes.scripted_model import Await, answer
 from tests.test_background_subagent_behavior import _Conversation, _delegate, _held_child
 from tests.test_tool_job_client_cancel import _cancel_event, _command_runtime
-from tests.tool_job_helpers import JOB_TEST_TIMEOUT, answer_of, job_owner, start_job, tool_job_runtime, wait_for_status
+from tests.test_tool_job_publication import _bot
+from tests.tool_job_helpers import (
+    JOB_TEST_TIMEOUT,
+    answer_of,
+    job_coordinator,
+    job_owner,
+    start_job,
+    tool_job_runtime,
+    wait_for_status,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -220,6 +233,11 @@ async def test_restarted_scope_member_stays_internal(tmp_path: Path, monkeypatch
         await asyncio.wait_for(continued.wait(), JOB_TEST_TIMEOUT)
         job = await conversation.job(job_id)
         assert is_scope_member_job(job)
+        owner = job.owner
+        assert owner.room_id is not None
+        assert owner.requester_id is not None
+        key = ConversationKey(owner.recipient, owner.room_id, owner.resolved_thread_id, owner.requester_id, job.silent)
+        assert not conversation.runtime.stopped_by_restart(key)
         assert job.adapter["restart_continuations"] == 1
         assert not await conversation.runtime.list_jobs(owner=job.owner, depth=0)
         finish.set()
@@ -229,3 +247,35 @@ async def test_restarted_scope_member_stays_internal(tmp_path: Path, monkeypatch
     finally:
         finish.set()
         await conversation.close()
+
+
+async def test_hidden_jobs_do_not_form_publication_groups_or_shutdown_rooms(tmp_path: Path) -> None:
+    """A hidden job cannot cause a public jobs-state write, even if jobs are disabled at shutdown."""
+    runtime = await tool_job_runtime(tmp_path, continues=_is_subagent_job)
+    owner = job_owner()
+    bot = _bot(owner.recipient)
+    bot.client.rooms = {owner.room_id: MagicMock()}
+    coordinator = job_coordinator(tmp_path, runtime, bot)
+    coordinator.config_provider = lambda: Config(background_tool_jobs=BackgroundToolJobsConfig(enabled=False))
+
+    async def block() -> BackgroundOutcome:
+        await asyncio.Event().wait()
+        raise AssertionError
+
+    try:
+        await start_job(
+            runtime,
+            "member",
+            owner=owner,
+            depth=1,
+            tool_name="delegate",
+            kind="delegation",
+            adapter={**_SCOPE, "child": {"delegation_id": "member"}},
+            operation=block,
+        )
+        assert JobStatePublisher()._group_jobs(runtime.retained_jobs(), ()) == ({}, set())
+        await coordinator.quiesce()
+        assert [job.status for job in runtime.retained_jobs()] == ["running"]
+        bot.client.room_put_state.assert_not_awaited()
+    finally:
+        await runtime.shutdown()

@@ -159,7 +159,7 @@ class _Walk:
                     for member in workers
                     for activation in (member.active_activation_id, member.settling_activation_id)
                     if activation is not None and self.rng.random() < 0.5
-                }
+                },
             )
         else:
             live = [member.member_name for member in workers if member.status != MemberStatus.CANCELLED]

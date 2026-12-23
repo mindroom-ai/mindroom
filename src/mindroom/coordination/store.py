@@ -341,7 +341,7 @@ class CoordinationStore:
         def read(tx: Transaction) -> tuple[CoordEvent, ...]:
             member = tx.member(member_name)
             events = tuple(
-                islice((event for event in tx.events(member.last_read_seq) if visible(event, member_name)), limit)
+                islice((event for event in tx.events(member.last_read_seq) if visible(event, member_name)), limit),
             )
             if stage and tx.scope().status == ScopeStatus.OPEN:
                 tx.stage(member, events)
