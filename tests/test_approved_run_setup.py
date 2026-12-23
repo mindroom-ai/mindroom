@@ -26,7 +26,7 @@ from mindroom.agent_loop.tools import dispatch_tool_calls
 from mindroom.approval.execution import AgentApprovalExecution
 from mindroom.config.agent import AgentConfig
 from mindroom.config.approval import ToolApprovalConfig
-from mindroom.config.models import ModelConfig
+from mindroom.config.models import CompactionConfig, ModelConfig
 from mindroom.delegation.state import DelegationState, child_execution_identity
 from mindroom.dispatch_source import ScheduledHistoryBudget
 from mindroom.event_journal.approval_calls import CallKey
@@ -35,7 +35,7 @@ from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.event_journal.projection import ProjectedEvent
 from mindroom.helper_usage import get_helper_usage_owner, record_helper_usage
 from mindroom.history.run_checkpoint import FAILED_TURN_NOTE
-from mindroom.history.summary_message import compaction_summary_message
+from mindroom.history.summary_message import is_compaction_summary
 from mindroom.hooks.types import EnrichmentItem
 from mindroom.llm.errors import ModelOutputLimitError, ProviderError, RateLimited
 from mindroom.llm.media import Image
@@ -51,9 +51,11 @@ from mindroom.run_metadata_keys import MATRIX_RESPONSE_EVENT_ID_METADATA_KEY
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.schema import quote_identifier
 from mindroom.tool_system.authoring import Toolkit
+from mindroom.turn_origin import TurnIntent
 from tests.access_schema_support import with_responder_access
 from tests.approval_continuation_helpers import receipt_call_ids
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
+from tests.fakes.summary_model import summary_model
 from tests.identity_helpers import persist_entity_accounts
 from tests.minimal_agent_fixtures import (  # noqa: F401
     agent_cli_api,
@@ -725,22 +727,28 @@ async def test_a_switch_after_approval_does_not_repeat_a_folded_request(
     """A folded prompt and its media stay summarized in the next attempt."""
     prompt = "Describe the field notes."
     photo = Image(url="https://example.test/field.png")
-    async with _chat(tmp_path, monkeypatch, _publish(), calls(_SWITCH), answer("Done.")) as chat:
-        chat.bot.config.agents["general"].tools = ["desk", PROBE_TOOL, "thread_model"]
+    compact = calls(tool_call("compact_context", "compact"))
+    summarize = AsyncMock(return_value="The field notes were reviewed.")
+    monkeypatch.setattr("mindroom.history.summarizer.generate_compaction_summary", summarize)
+    async with _chat(tmp_path, monkeypatch, compact, _publish(), calls(_SWITCH), answer("Done.")) as chat:
+        config = chat.bot.config
+        config.agents["general"].tools = ["desk", PROBE_TOOL, "thread_model", "compact_context"]
+        config.defaults.compaction = CompactionConfig(enabled=True, model="summary", reserve_tokens=500)
+        config.models["summary"] = ModelConfig(provider="openai", id="summary-model", context_window=100_000)
+        chat.providers["summary"] = summary_model()
         envelope = _envelope(_target(reply_to_event_id="$event"))
         await chat.say(
             prompt=prompt,
             media=MediaInputs(images=(photo,)),
-            response_envelope=replace(envelope, body=prompt),
+            response_envelope=replace(
+                envelope,
+                body=prompt,
+                origin=replace(envelope.origin, intent=TurnIntent.JOB_FOLLOW_UP),
+            ),
         )
         [paused] = chat.rows()
-        # Model the checkpoint left by a mid-turn fold that covered the prompt before the approval paused.
-        summary = compaction_summary_message("The field notes were reviewed.", run_local=True)
-        stored = [summary if message.images else message for message in paused.messages]
-        store = create_session_storage("general", chat.bot.config, chat.bot.runtime_paths, None)
-        session = store.load_session(paused.session_id)
-        assert session is not None
-        assert store.save_run(session, replace(paused, messages=stored), record_usage=False) == "written"
+        assert any(is_compaction_summary(message) for message in chat.model.requests[1].messages)
+        assert not any(message.images for message in paused.messages)
         await chat.decide(one=True)
 
         request = chat.model.requests[-1]
