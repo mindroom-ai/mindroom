@@ -722,7 +722,7 @@ async def test_a_new_attempt_after_approval_keeps_the_request(
         if not goal:
             notice = request.messages[request.messages.index(prompt) + 2]
             assert notice.meta.runtime_event == "notice"
-            assert "with `large` now" in notice.get_content_string()
+            assert "You are `large`: continue the same task now" in notice.get_content_string()
         for item in ("Room: field notes.", "Recall: keep reports short."):
             assert sum(message.get_content_string().count(item) for message in request.messages) == 1
         assert [call.kwargs.get("recall", True) for call in recall.await_args_list] == [True, False]
@@ -758,7 +758,7 @@ async def test_a_later_approval_replaces_the_previous_switch_notice(
         [restored, notice] = [m for m in paused.messages if m.role == "user" and not m.from_history]
         assert restored.content == original.content
         assert notice.meta.runtime_event == "notice"
-        assert "with `large` now" in notice.get_content_string()
+        assert "You are `large`: continue the same task now" in notice.get_content_string()
         await chat.decide(two=True)
 
         assert (await chat.shown()).state is ReplyState.COMPLETED
@@ -770,8 +770,8 @@ async def test_a_later_approval_replaces_the_previous_switch_notice(
         if follow_up == "switch":
             [notice] = notices
             assert notice.get_content_string().count(heading) == 1
-            assert "with `default` now" in notice.get_content_string()
-            assert "with `large` now" not in notice.get_content_string()
+            assert "You are `default`: continue the same task now" in notice.get_content_string()
+            assert "You are `large`: continue the same task now" not in notice.get_content_string()
         else:
             assert not notices
 

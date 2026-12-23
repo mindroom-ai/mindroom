@@ -1931,7 +1931,7 @@ class TestUserIdPassthrough:
         assert first.model_prompt == switched.model_prompt == "test\n\nUse attachment att_1."
         [notice] = switched.runtime_context_messages
         assert notice.meta.runtime_event == "notice"
-        assert "Continue the same task" in notice.get_content_string()
+        assert "You are `default`: continue the same task now" in notice.get_content_string()
         assert run_ids[0] == "run-1"
         assert len(run_ids) == 2
         assert run_ids[1] != "run-1"

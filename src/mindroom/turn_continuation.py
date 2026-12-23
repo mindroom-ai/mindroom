@@ -19,7 +19,7 @@ _MODEL_SWITCH_FUNCTION_NAME = "thread_model"
 _MODEL_SWITCH_NOTICE = (
     "[SYSTEM NOTICE - MODEL SWITCH TOOL CALL COMPLETED]\n"
     "The previous model step switched this thread to `{model}` with timing `after-toolcall`. "
-    "Continue the same task with `{model}` now. Do not repeat the model switch."
+    "You are `{model}`: continue the same task now. Do not repeat the model switch."
 )
 
 

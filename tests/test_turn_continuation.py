@@ -59,7 +59,7 @@ def test_continuation_decision_switches_model_after_tool_call() -> None:
     assert decision.continuation.notice == (
         "[SYSTEM NOTICE - MODEL SWITCH TOOL CALL COMPLETED]\n"
         "The previous model step switched this thread to `large` with timing `after-toolcall`. "
-        "Continue the same task with `large` now. Do not repeat the model switch."
+        "You are `large`: continue the same task now. Do not repeat the model switch."
     )
 
 
