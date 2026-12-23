@@ -51,7 +51,6 @@ async def prepare_agent_and_prompt_for_test(
     runtime_paths: RuntimePaths,
     config: Config,
     scope_context: ScopeSessionContext | None = None,
-    current_event_id: str | None = None,
     **turn_inputs: Any,  # noqa: ANN401
 ) -> Any:  # noqa: ANN401
     """Prepare one agent turn through ``ai._prepare_agent_and_prompt`` with a plain top-level turn's inputs.
@@ -60,7 +59,7 @@ async def prepare_agent_and_prompt_for_test(
     ``ctx``'s value.
     """
     return await mindroom_ai._prepare_agent_and_prompt(
-        replace(ctx, prompt=prompt, reply_to_event_id=current_event_id, **turn_inputs),
+        replace(ctx, prompt=prompt, **turn_inputs),
         runtime_paths=runtime_paths,
         config=config,
         scope_context=scope_context,

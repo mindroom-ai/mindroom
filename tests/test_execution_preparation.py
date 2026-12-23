@@ -1503,12 +1503,12 @@ async def test_current_message_time_is_rendered_in_the_responding_agents_timezon
             "test_agent",
             room_id="!room:localhost",
             thread_id="$thread",
+            reply_to_event_id="$current",
             requester_id="@alice:localhost",
         ),
         prompt="Current request",
         runtime_paths=runtime_paths,
         config=config,
-        current_event_id="$current",
         current_timestamp_ms=1_774_018_800_000,
     )
 
