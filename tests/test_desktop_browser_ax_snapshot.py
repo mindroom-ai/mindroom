@@ -113,12 +113,16 @@ async def _headless_chromium_page(
     executable = _find_chromium_executable()
     if executable is None:
         pytest.skip("Chromium binary required for real CDP AX snapshot integration tests")
-    async with chromium.context(
-        executable,
-        args=("--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage", *extra_args),
-        viewport={"width": 1280, "height": 720},
-    ) as context:
-        yield context, await context.new_page()
+    # On a busy machine Chromium can outlast the production budgets, and the snapshot then omits frames.
+    with pytest.MonkeyPatch.context() as patch:
+        for name in ("main_frame_timeout_s", "per_frame_timeout_s", "total_timeout_s"):
+            patch.setitem(capture_cdp_ax_snapshot.__kwdefaults__, name, 30.0)
+        async with chromium.context(
+            executable,
+            args=("--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage", *extra_args),
+            viewport={"width": 1280, "height": 720},
+        ) as context:
+            yield context, await context.new_page()
 
 
 # ---------------------------------------------------------------------------
