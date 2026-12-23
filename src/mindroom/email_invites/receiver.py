@@ -120,7 +120,8 @@ class _Receiver:
     async def _invite(self, invite: store.EmailInvite, sender: str) -> tuple[_Status, str | None]:
         """Send the one Matrix invite; any other outcome revokes the link, and the call that revoked it posts the notice."""
         try:
-            response = await self.client.room_invite(invite.room_id, sender)
+            # An email link authorizes joining, not access to the room's past messages.
+            response = await self.client.room_invite(invite.room_id, sender, share_history=False)
         except (aiohttp.ClientError, TimeoutError):
             response = None
         if isinstance(response, nio.RoomInviteResponse):
