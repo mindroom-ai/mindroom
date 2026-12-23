@@ -1337,11 +1337,18 @@ class DeliveryGateway:
         await self.end_reply_span(handle, release_decision(handle))
         return None
 
-    async def _note_presentation(self, reply_id: str, shown: Presentation, note: Segment) -> Presentation:
+    async def _note_presentation(
+        self,
+        reply_id: str,
+        shown: Presentation,
+        note: Segment,
+        *,
+        unapproved: Mapping[tuple[str, str], str] | None = None,
+    ) -> Presentation:
         """Resolve pending cards for a terminal note that keeps the earlier presentation."""
         if note.note in {NoteKind.APPROVAL_WAIT, NoteKind.DELIVERY_FAILED}:
             return _with_note(shown, note)
-        recorded = await recorded_pending_tool_calls(self.deps.outbox.replies, reply_id, shown)
+        recorded = await recorded_pending_tool_calls(self.deps.outbox.replies, reply_id, shown, unapproved=unapproved)
         return _with_note(shown, note, recorded_by_span=recorded)
 
     async def _end_reply_span_with_note(
@@ -1598,6 +1605,7 @@ class DeliveryGateway:
         error_info: Mapping[str, Any] | None = None,
         turn_restrictions: TurnRestrictions | None = None,
         silent_schedule: Mapping[str, str] | None = None,
+        unapproved: Mapping[tuple[str, str], str] | None = None,
     ) -> bool:
         """Show a failed approval's note on the reply it paused; ``text`` is an error note's.
 
@@ -1635,7 +1643,7 @@ class DeliveryGateway:
             presentation = _shown_before(reply, matching_handle)
             if turn_restrictions is not None:
                 presentation = presentation.with_turn_restrictions(turn_restrictions)
-            shown = await self._note_presentation(reply.reply_id, presentation, approval_note)
+            shown = await self._note_presentation(reply.reply_id, presentation, approval_note, unapproved=unapproved)
             state = ReplyState.CANCELLED if shown_note is NoteKind.CANCELLED else ReplyState.FAILED
             write = approval_note_write(
                 reply,

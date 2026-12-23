@@ -63,6 +63,7 @@ from mindroom.delivery_gateway import (
     SendTextRequest,
 )
 from mindroom.error_handling import StructuredReplyError, describe_reply_error, model_error_labels
+from mindroom.event_journal.approval_calls import ApprovalDecision
 from mindroom.event_journal.approval_continuations import (
     ApprovalAdvance,
     ApprovalContinuation,
@@ -95,7 +96,7 @@ from mindroom.hooks.types import (
     TurnOutcome,
 )
 from mindroom.interactive import InteractiveMetadata
-from mindroom.llm.runs import RunRecord, TeamRunRecord
+from mindroom.llm.runs import RunRecord, TeamRunRecord, denial_note_for
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.matrix.presence import should_use_streaming
 from mindroom.matrix.provenance import TurnOutput
@@ -2027,6 +2028,15 @@ class ApprovalContinuationRunner:
             note=_FAILURE_NOTES.get(failure.kind, NoteKind.ERROR),
             text=failure.reason,
             target=continuation_target(current),
+            unapproved={
+                (call.tool_call_id, call.tool_name): (
+                    denial_note_for(call.reason)
+                    if call.decision is ApprovalDecision.DENIED
+                    else call.reason or failure.reason
+                )
+                for call in current.calls
+                if not call.approved
+            },
             model_name=current.runtime_model_name,
             error_info=failure.error_info if failure.kind is ApprovalFailureKind.ERROR else None,
             turn_restrictions=current.origin.restrictions,

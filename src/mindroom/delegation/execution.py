@@ -75,6 +75,7 @@ from mindroom.llm.runs import (
     TeamRunRecord,
     ThreadWorkerPlacementChangedError,
     ToolExecution,
+    denial_note_for,
 )
 from mindroom.logging_config import get_logger
 from mindroom.redaction import redact_sensitive_text
@@ -700,11 +701,9 @@ async def _complete_approved_child_tools(
                     and tool.tool_name == pending_exec.tool_name
                     and _same_tool_args(tool.tool_args, pending_exec.tool_args)
                 )
-            if matches:
-                result = tool.answer
-                if result is not None or reason is None:
-                    on_event(ToolCompleted(replace(tool.call, tool_call_id=call_id, result=result)))
-                    break
+            if matches and (tool.answer is not None or reason is None):
+                on_event(ToolCompleted(replace(tool.call, tool_call_id=call_id)))
+                break
         else:
             if reason is not None:
                 on_event(ToolCompleted(replace(pending_exec.call, result=reason, is_error=True)))
@@ -1154,7 +1153,6 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
         if on_event is not None:
             on_event(tag_call_event(requirement, event))
 
-    emit_call(ToolStarted(tool.call))
     # A team member's id is its config name, so its delegations run as that member.
     caller = agent_name if requirement.member_agent_id is None else requirement.member_agent_id
     caller_identity = replace(execution_identity, agent_name=caller)
@@ -1168,11 +1166,22 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
     # that child under its own call ids.
     card = next((call for call in approval_calls or () if call.tool_call_id == requirement_key), None)
     child_calls = None
+    pending_tools = previous.pending_tools
     if approval_calls is not None and waited_child is not None:
         delegation_id = waited_child.delegation_id
         child_calls = tuple(
             replace(call, tool_call_id=child_call_id(delegation_id, call.tool_call_id)) for call in approval_calls
         )
+        if on_event is not None:
+            denied = {call.tool_call_id: denial_note_for(call.reason) for call in approval_calls if not call.approved}
+            pending_tools = []
+            for pending in previous.pending_tools:
+                call = ToolExecution.from_dict(pending).call
+                if (reason := denied.pop(call.tool_call_id, None)) is not None:
+                    on_event(ToolCompleted(replace(call, result=reason, is_error=True)))
+                else:
+                    pending_tools.append(pending)
+    emit_call(ToolStarted(tool.call))
     if card is not None or child_calls is not None:
         # The run that made the call continues with its result, so that run reads the approval's receipt.
         add_approval_receipt_reader(
@@ -1184,7 +1193,7 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
         if retained is not None and interrupt_retained:
             await interrupt_child(retained, config=config, runtime_paths=runtime_paths, reason=reason)
         if waited_child is not None and on_event is not None:
-            _settle_pending_child_tools(previous.pending_tools, on_event, reason=reason)
+            _settle_pending_child_tools(pending_tools, on_event, reason=reason)
         result = resolve_result(reason, failed=True)
         if pause_id in state.hooks:
             await after_delegation(state.hooks[pause_id], config=config, runtime_paths=runtime_paths, result=reason)
@@ -1353,7 +1362,7 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
     async def complete_approved_tools(failure: str | None) -> None:
         if child_calls is not None and on_event is not None:
             await _complete_approved_child_tools(
-                previous.pending_tools,
+                pending_tools,
                 previous.pending_tool_sources,
                 on_event,
                 config=config,

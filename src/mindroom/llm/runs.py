@@ -145,8 +145,8 @@ class ToolExecution:
 
     @property
     def call(self) -> ReportedCall:
-        """The call as a tool event reports it now: id, name, arguments, and any result."""
-        return ReportedCall(self.tool_call_id, self.tool_name, self.tool_args, self.result, self.is_error)
+        """The call as a tool event reports it now: id, name, arguments, and any answer."""
+        return ReportedCall(self.tool_call_id, self.tool_name, self.tool_args, self.answer, self.is_error)
 
     def to_dict(self) -> dict[str, Any]:
         """Return the stored dict: each field not at its default under its stored key, as ``from_dict`` reads it."""

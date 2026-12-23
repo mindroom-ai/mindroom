@@ -139,6 +139,7 @@ def _observed(bot: AgentBot) -> Iterator[_Observer]:
         error_info: Mapping[str, Any] | None = None,
         turn_restrictions: TurnRestrictions | None = None,
         silent_schedule: Mapping[str, str] | None = None,
+        unapproved: Mapping[tuple[str, str], str] | None = None,
     ) -> bool:
         observer.notes.append((note, text if note is NoteKind.ERROR else None))
         return await write_note(
@@ -152,6 +153,7 @@ def _observed(bot: AgentBot) -> Iterator[_Observer]:
             error_info=error_info,
             turn_restrictions=turn_restrictions,
             silent_schedule=silent_schedule,
+            unapproved=unapproved,
         )
 
     with (
