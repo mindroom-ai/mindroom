@@ -527,7 +527,7 @@ export default function LandingPage() {
         </div>
       </nav>
 
-      <section className="paint relative -mt-[72px] overflow-hidden bg-[#b7a7c4] dark:bg-[#111b42]">
+      <section className="paint relative -mt-[72px] overflow-hidden bg-[#b5a0cc] dark:bg-[#111b42]">
         <div className="relative flow-root lg:min-h-[max(49.5vw,min(100svh_-_62px,72vw))]">
           <div className={`${containerClass} relative z-10`}>
             <div className="pt-28 lg:w-[min(590px,42vw)] lg:pb-10">
