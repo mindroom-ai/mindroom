@@ -510,6 +510,15 @@ def _attempt_request_log_context(run_context: _AgentRunContext) -> dict[str, obj
     )
 
 
+def _attempt_tool_executions(record: AnyRunRecord | None, paused: PausedRun | None) -> tuple[ToolExecution, ...]:
+    """Return this attempt's calls. A resume updates the waiting slots and appends new calls."""
+    tools = record.tools or () if record is not None else ()
+    if paused is None:
+        return tuple(tools)
+    earlier = paused.record.tools or ()
+    return tuple(tool for index, tool in enumerate(tools) if index >= len(earlier) or earlier[index].is_paused)
+
+
 def _before_persist_attempt(
     run: TurnRunState,
     run_context: _AgentRunContext,
@@ -535,7 +544,7 @@ def _before_persist_attempt(
         run,
         continuation,
         is_empty=is_empty,
-        tool_executions=record.tools or (),
+        tool_executions=_attempt_tool_executions(record, run.paused),
         control_calls=controls,
         goal_started=_approved_goal_started(run_context, record),
     )
@@ -1578,16 +1587,16 @@ def _restore_paused_agent_output(state: _StreamingAttemptState, paused: PausedRu
 
 def _finish_paused_agent_run(state: _StreamingAttemptState, record: RunRecord) -> Iterator[TextDelta | ToolCompleted]:
     """Show stored results and final text the resumed loop did not stream."""
-    completed = {entry.tool_call_id for entry in state.completed_tools}
+    latest = {tool.tool_call_id: tool for tool in record.tools or ()}
     answered = answered_delegation_calls(record)
-    for tool in record.tools or ():
-        if tool.tool_call_id in completed or (tool.is_paused and (None, tool.tool_call_id) not in answered):
+    for pending in tuple(state.pending_tools):
+        tool = latest.get(pending.tool_call_id or "")
+        if tool is None or (tool.is_paused and (None, tool.tool_call_id) not in answered):
             continue
         answer = tool.answer
         if answer is not None or tool.is_error is not None:
             call = replace(tool.call, result=answer)
             state.tool_tracker.complete(call)
-            completed.add(tool.tool_call_id)
             yield ToolCompleted(call)
     if record.status is RunStatus.completed and not state.streamed_text and (text := record.new_handover_content):
         state.assistant_text = append_stream_text(state.assistant_text, text, separate=True)
@@ -2125,7 +2134,6 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
             yield AttemptResolved(HandledAttempt(FailedReply(text, e), error_info=error_info))
             return
         prepared_run = run_context.prepared_run
-        earlier_completions = len(state.completed_tools)
         storage, attempt = _begin_attempt(run, run_context, continuation_state, stream_state=state)
         on_usage_updated = _prepare_live_ai_run_hook(
             sinks.live_ai_run if ctx.delegation_depth == 0 else None,
@@ -2149,7 +2157,7 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
                 yield stream_chunk
 
         record = state.terminal.record
-        tools = tuple(record.tools or ()) if record is not None else ()
+        tools = _attempt_tool_executions(record, paused)
         goal_started = False
         if paused is not None and record is not None:
             goal_started = _approved_goal_started(run_context, record)
@@ -2159,8 +2167,6 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
             run.record.prompt_folded |= stored_turn_input(record.messages).prompt_folded
             for chunk in _finish_paused_agent_run(state, record):
                 yield chunk
-            new_ids = {entry.tool_call_id for entry in state.completed_tools[earlier_completions:]}
-            tools = tuple(tool for tool in tools if tool.tool_call_id in new_ids)
         if state.error is not None:
             if skipped := skip_unapproved_attempt(ctx.participation, reason="run_failed_before_decision"):
                 logger.error(

@@ -17,6 +17,7 @@ from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
+from structlog.testing import capture_logs
 
 from mindroom.agent_cli.cli_shell_window import STANDARD_CLI_NOTE
 from mindroom.agent_cli.protocol import ToolCallOperation
@@ -454,11 +455,13 @@ async def test_an_approved_run_that_cannot_be_set_up_runs_nothing_and_stays_stor
     async with _chat(tmp_path, monkeypatch, _publish(), answer("Never sent.")) as chat:
         await chat.say()
         [paused] = chat.rows()
-        with registered_toolkit("press", _PressTools), registered_toolkit("desk", _AnnouncingDesk):
+        if change == "call-moved":
+            chat.bot.config.agents["general"].tools = ["desk", "press"]
+            with registered_toolkit("press", _PressTools), registered_toolkit("desk", _AnnouncingDesk):
+                await chat.decide(one=True)
+        else:
             if change == "toolkit-removed":
                 chat.bot.config.agents["general"].tools = [PROBE_TOOL]
-            elif change == "call-moved":
-                chat.bot.config.agents["general"].tools = ["desk", "press"]
             else:
                 chat.providers.clear()
             await chat.decide(one=True)
@@ -589,6 +592,55 @@ async def test_a_failed_approved_child_keeps_each_tool_outcome_in_the_parent_tra
         assert trace["two"].is_error is True
         assert "published notes" in (trace["one"].result_preview or "")
         assert "Tool dispatch stopped." in (trace["two"].result_preview or "")
+
+
+async def test_a_switch_that_completed_before_the_pause_does_not_exhaust_the_resumed_turn(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The last available model call answers; the old switch does not spend another attempt."""
+    switch = tool_call("thread_model", "switch", action="switch", model_name="large", when="after-toolcall")
+    batch = calls(switch, tool_call("publish", "one", title="notes"), content="Publishing.")
+    async with _chat(tmp_path, monkeypatch, batch, answer("Done.")) as chat:
+        chat.bot.config.agents["general"].max_model_calls_per_turn = 2
+        await chat.say()
+        [paused] = chat.rows()
+        assert any(tool.stop_after_call for tool in paused.tools or ())
+        # Keep the switch receipt but let the model answer after the restored batch.
+        store = create_session_storage("general", chat.bot.config, chat.bot.runtime_paths, None)
+        assert paused.session_id is not None
+        session = store.load_session(paused.session_id)
+        assert session is not None
+        paused.messages = [replace(message, stop_after_tool_call=False) for message in paused.messages]
+        assert store.save_run(session, paused, record_usage=False) == "written"
+        with capture_logs() as logs:
+            await chat.decide(one=True)
+
+        assert _DeskTools.ran == ["published notes"]
+        assert len(chat.model.requests) == 2
+        assert (await chat.shown()).body.endswith("Done.")
+        assert not any(entry["event"] == "model_call_limit_reached" for entry in logs)
+
+
+async def test_a_denial_closes_the_pending_call_even_when_its_id_was_reused(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The first call stays successful and the second shows the denial."""
+    earlier = calls(tool_call("read_file", "one", path="notes"))
+    async with _chat(tmp_path, monkeypatch, earlier, _publish(), answer("Not published.")) as chat:
+        await chat.say()
+        await chat.decide(one=False)
+
+        assert _DeskTools.ran == []
+        reply = await chat.bot._reply_runtime.store.replies.for_sources(("$event",))
+        assert reply is not None
+        first, denied = [
+            entry for part in decode_presentation(reply.presentation).segments for entry in part.tool_trace
+        ]
+        assert (first.tool_call_id, first.type, first.is_error) == ("one", "tool_call_completed", False)
+        assert (denied.tool_call_id, denied.type, denied.is_error) == ("one", "tool_call_completed", True)
+        assert denied.result_preview == "Not approved by requester"
 
 
 async def test_a_second_pause_goes_on_from_the_first_and_shows_everything_once(
