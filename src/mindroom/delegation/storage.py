@@ -25,6 +25,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "delegation_storage_config",
+    "delegation_storage_matches",
     "freeze_delegation_storage",
     "open_child_storage",
     "probe_child_storage",
@@ -44,6 +45,11 @@ def freeze_delegation_storage(config: Config, agent_names: Iterable[str]) -> dic
             "worker_scope": None if agent.private is not None else agent.worker_scope or config.defaults.worker_scope,
         }
     return bindings
+
+
+def delegation_storage_matches(config: Config, bindings: dict[str, dict[str, object]]) -> bool:
+    """Check that retained storage bindings still locate the same scope."""
+    return bindings.keys() <= config.agents.keys() and bindings == freeze_delegation_storage(config, bindings)
 
 
 def delegation_storage_config(config: Config, bindings: dict[str, dict[str, object]]) -> Config:

@@ -406,7 +406,7 @@ async def test_fork_seed_requires_dispatch_ownership_and_all_rows(
         return None if lost_fence else save_dispatched(node, epoch, dirty_after=dirty_after)
 
     monkeypatch.setattr(stack.store, "save_dispatched", fence)
-    message = "before its agent started" if lost_fence else "exact session history is unavailable"
+    message = "before its agent started" if lost_fence else "could not save the copied history"
     try:
         with pytest.raises(NodeFailed, match=message) as failure:
             await stack.result("@4", "turn", ask("@3", 1, "branch question"))
