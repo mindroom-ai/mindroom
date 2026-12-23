@@ -223,7 +223,8 @@ See [Code Mode](https://docs.mindroom.chat/tools/code-mode/#choose-the-right-pyt
 
 Set `triggers.script_check_runtime` to choose how new or replaced checks run.
 
-- `auto`: keeps CPython on dedicated Docker or Kubernetes workers; otherwise tries Monty and uses CPython only if the source cannot load in Monty and existing placement permits CPython.
+- `auto`: tries Monty first on every deployment and uses CPython only if Monty is unavailable or cannot load the source, and placement permits CPython.
+  Bare uses of `state` (such as `if not state` or `len(state)`) and imports that Monty cannot load, even inside `check()`, also send a check to CPython when placement permits it.
 - `monty`: uses the Python subset from the `python-sandbox` extra on Linux and macOS, without a dedicated worker for the check itself.
 - `worker`: uses CPython on a supported dedicated worker, or in Linux local mode when `defaults.allow_shell_without_worker: true` or explicit local mode permits it.
 
