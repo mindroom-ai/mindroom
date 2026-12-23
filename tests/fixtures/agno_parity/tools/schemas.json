@@ -3815,17 +3815,17 @@
     "functions": [
       {
         "name": "run_subagent",
-        "description": "Fresh child; allowed: helper. Keeps configured tools/workspace/memory, not this conversation. Waits inline; no new Matrix thread. Returns answer, stable subagent ID and audit ref. Continue with continue_subagent; model/mode/prompt persist. Matrix approvals pause the child.",
+        "description": "New child; allowed: helper. Keeps configured tools/workspace/memory, not this conversation. Waits inline; no new Matrix thread. Returns answer, stable subagent ID and audit ref. Continue with continue_subagent. Matrix approvals pause the child.",
         "parameters": {
           "type": "object",
           "properties": {
             "task": {
               "type": "string",
-              "description": "Self-contained task with context, constraints, and expected output."
+              "description": "Task, constraints, and expected output."
             },
             "agent_name": {
               "type": "string",
-              "description": "Target (omit/null for yourself if allowed)."
+              "description": "Target (omit for source agent or yourself)."
             },
             "model": {
               "type": "string",
@@ -3837,7 +3837,15 @@
             },
             "max_cost_usd": {
               "type": "number",
-              "description": "Optional USD limit for this child turn, checked between model requests."
+              "description": "USD limit for this turn, checked between model requests."
+            },
+            "fork_of": {
+              "type": "string",
+              "description": "Settled subagent ID or unique prefix. Inherits options and copies history, not files."
+            },
+            "at_turn": {
+              "type": "integer",
+              "description": "Last completed turn to copy (1-based; omit for all)."
             },
             "mindroom_output_path": {
               "anyOf": [
@@ -3862,7 +3870,7 @@
       },
       {
         "name": "continue_subagent",
-        "description": "Send a follow-up to an existing subagent and wait for its answer.\nReuses history, tools, workspace, and memory; `subagent_id` belongs to this caller and conversation and persists across restarts (wait for prior turn/approvals first; current permissions apply). Returns answer, same subagent ID, and new audit ref.",
+        "description": "Send a follow-up to an existing subagent and wait for its answer.\nWait for its prior turn and approvals. Keeps its history and settings unless you switch its model.",
         "parameters": {
           "type": "object",
           "properties": {
@@ -3873,6 +3881,10 @@
             "message": {
               "type": "string",
               "description": "Follow-up instructions or question."
+            },
+            "model": {
+              "type": "string",
+              "description": "Switch this child from this turn on (name or name@level, as in run_subagent)."
             },
             "mindroom_output_path": {
               "anyOf": [
