@@ -1325,6 +1325,20 @@ async def test_unsupported_worker_backend_rejected_at_create_and_reenable(tmp_pa
         ("auto", False, False, "poll_tool = tool\n" + _SRC, "monty"),
         ("auto", True, False, _SRC, "monty"),
         ("auto", True, False, "import socket\n" + _SRC, "worker"),
+        ("auto", True, False, "def check():\n    if not state:\n        return None\n", "worker"),
+        ("auto", True, False, "def check():\n    import socket\n", "worker"),
+        ("monty", True, False, "def check():\n    import socket\n", "monty"),
+        ("auto", False, False, "def check():\n    return len(state)\n", "Bare `state`"),
+        (
+            "auto",
+            True,
+            False,
+            "def check():\n"
+            "    import json\n"
+            "    if 'x' not in state:\n"
+            "        state['x'] = state.get('x') or json.loads(tool('feed.read'))\n",
+            "monty",
+        ),
         ("monty", True, False, _SRC, "monty"),
         ("worker", False, False, _SRC, "Route this agent to a worker"),
         ("worker", True, False, "builtins_ref = __builtins__\n" + _SRC, "worker"),
