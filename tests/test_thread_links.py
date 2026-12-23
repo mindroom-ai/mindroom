@@ -311,6 +311,21 @@ async def test_cross_room_list_withholds_inaccessible_links(server: ThreadLinksM
     assert "$notes" not in json.dumps(targeted)
 
 
+async def test_names_encryption_only_for_the_current_room(server: ThreadLinksMatrix) -> None:
+    """Explain an encrypted current room, but never disclose why another room was refused."""
+    work, notes = server.rooms
+    await server.message(work, "$planning")
+    await server.message(notes, "$notes")
+    target = {"room_id": notes, "thread_id": "$notes"}
+    server.context.client.encrypted_rooms.add(notes)
+    assert (await server.tool(**target))["message"] == "No accessible current thread or distinct counterpart."
+    server.context.client.encrypted_rooms.add(work)
+    for result in (await server.tool(), await server.tool("link", **target), await server.tool("unlink", **target)):
+        assert result["status"] == "error"
+        assert result["message"] == "Thread links are not available in encrypted rooms."
+    assert server.attempts == []
+
+
 async def test_unlink_does_not_mirror_a_marker_hidden_from_its_local_audience(server: ThreadLinksMatrix) -> None:
     """A visible root does not make a prior marker visible to a later member."""
     work, notes = server.rooms
