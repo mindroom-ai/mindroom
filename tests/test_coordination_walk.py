@@ -246,8 +246,8 @@ def test_random_walk(database: Path | ResolvedStoreDatabase, seed: int) -> None:
     with closing(CoordinationStore(database, clock_ms=lambda: now)) as store:
         scope = new_scope(
             store,
-            max_total_wakes=rng.choice((24, 60, 500)),
-            max_wakes_per_member=rng.choice((12, 25, 200)),
+            max_total_wakes=rng.choice((14, 30, 500)),
+            max_wakes_per_member=rng.choice((7, 12, 200)),
             max_ping_pong_turns=rng.choice((1, 3, 50)),
             max_cost_usd=rng.choice((None, 0.5)),
         )

@@ -303,9 +303,33 @@ def test_owner_calls_only_match_exact_recipient_names(store: CoordinationStore) 
     """The owner is not called by a broadcast, self mail, or a similarly named worker."""
     scope = new_scope(store)
     active = worker(store, scope, "w")
-    store.add_member(scope, "Owner", "helper", request={})
-    store.send(scope, "w", ("Owner",), "not for the owner", activation_id=active)
+    for name in ("Owner", "co-owner"):
+        store.add_member(scope, name, "helper", request={})
+        store.send(scope, "w", (name,), "not for the owner", activation_id=active)
     store.send(scope, "owner", ("owner",), "self mail")
     assert not store.owner_calls()
     note = store.send(scope, "w", ("Owner", "owner"), "for both", activation_id=active).event
     assert store.owner_calls() == ((scope, note.seq),)
+
+
+def test_direct_peer_mail_still_needs_a_matching_condition(store: CoordinationStore) -> None:
+    """Only direct mail from the owner can bypass a worker's wake condition."""
+    scope = new_scope(store)
+    sender = worker(store, scope, "sender")
+    waiter = worker(store, scope, "waiter")
+    assert store.check_and_park(scope, "waiter", ("topic:ready",), activation_id=waiter)
+    store.send(scope, "sender", ("waiter",), "not ready", activation_id=sender)
+    assert store.get_member(scope, "waiter").status == MemberStatus.PARKED
+
+
+def test_budget_denial_calls_owner_while_another_worker_runs(store: CoordinationStore) -> None:
+    """A budget denial calls the owner without a quiescence event."""
+    scope = new_scope(store, max_total_wakes=2)
+    worker(store, scope, "busy")
+    turn = worker(store, scope, "w")
+    store.settle_activation(scope, "w", turn, outcome="completed")
+    assert not store.owner_calls()
+    store.send(scope, "owner", ("w",), "restart")
+    denial = store.read_history(scope)[-1]
+    assert denial.event_kind == CoordEventKind.BUDGET_EXHAUSTED
+    assert store.owner_calls() == ((scope, denial.seq),)
