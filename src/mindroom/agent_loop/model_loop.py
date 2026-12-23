@@ -1025,7 +1025,7 @@ async def _settle_batch(
         yield _end_for_failing_tool(ending, state, progress)
 
 
-async def _answer_resumed(  # noqa: C901
+async def _answer_resumed(
     decided: Sequence[RunRequirement],
     state: LoopState,
     progress: _Progress,
@@ -1040,19 +1040,17 @@ async def _answer_resumed(  # noqa: C901
     """
     for requirement in decided:
         execution = requirement.tool_execution
-        if execution.confirmed is False or (execution.confirmed is True and state.no_tools):
+        if execution.confirmed is False or (execution.confirmed and state.no_tools):
             execution.is_error = True
             execution.requires_confirmation = False
-            if execution.confirmed:
-                execution.counts_as_tool_failure = False
-                execution.result = NO_TOOLS_DENIAL_MESSAGE
+            execution.result = NO_TOOLS_DENIAL_MESSAGE if execution.confirmed else None
             yield ToolCompleted(execution.call)
 
     results: list[Message] = []
     answered: list[ToolExecution] = []
     for requirement in decided:
         execution = requirement.tool_execution
-        if execution.confirmed is True and not state.no_tools:
+        if execution.confirmed and not state.no_tools:
             # The decision has been taken and covers the call whatever gate its function has now, so the dispatcher
             # runs it without asking again.
             function = replace(state.offered.functions[execution.tool_name], gate=None)
@@ -1073,12 +1071,11 @@ async def _answer_resumed(  # noqa: C901
                         results.append(item[1])
             yield ToolCompleted(execution.call)
             answered.append(execution)
-        elif execution.confirmed is not None:
+        else:
             results.append(tool_result_message(execution))
-        if execution.external_execution_required:
-            results.append(tool_result_message(execution))
-            execution.external_execution_required = False
-            answered.append(execution)
+            if execution.external_execution_required:
+                execution.external_execution_required = False
+                answered.append(execution)
     _count_batch_failures(state.record, answered, nested_host)
     progress.paused = _waits_for_decision(state.record)
     async for event in _settle_batch(results, state, progress, hooks.on_resume_entry):

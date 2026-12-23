@@ -143,7 +143,6 @@ if TYPE_CHECKING:
 
 __all__ = [
     "advance_hidden_delegation_call",
-    "answered_delegation_calls",
     "delegation_call_job",
     "drive_delegation_stream",
     "refuse_hidden_delegation_call",
@@ -229,7 +228,7 @@ async def _stored_run(record: AnyRunRecord) -> AsyncIterator[RunEvent]:
     yield RunFinished(record)
 
 
-def answered_delegation_calls(response: AnyRunRecord) -> dict[tuple[str | None, str], str]:
+def _answered_delegation_calls(response: AnyRunRecord) -> dict[tuple[str | None, str], str]:
     """Return the answer each delegation call of a paused run already holds, by its member and call id.
 
     The member is the one whose run waits for the call, None for the run's own; a team's members number their calls
@@ -1153,6 +1152,7 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
         if on_event is not None:
             on_event(tag_call_event(requirement, event))
 
+    emit_call(ToolStarted(tool.call))
     # A team member's id is its config name, so its delegations run as that member.
     caller = agent_name if requirement.member_agent_id is None else requirement.member_agent_id
     caller_identity = replace(execution_identity, agent_name=caller)
@@ -1177,11 +1177,10 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
             pending_tools = []
             for pending in previous.pending_tools:
                 call = ToolExecution.from_dict(pending).call
-                if (reason := denied.pop(call.tool_call_id, None)) is not None:
+                if (reason := denied.get(call.tool_call_id)) is not None:
                     on_event(ToolCompleted(replace(call, result=reason, is_error=True)))
                 else:
                     pending_tools.append(pending)
-    emit_call(ToolStarted(tool.call))
     if card is not None or child_calls is not None:
         # The run that made the call continues with its result, so that run reads the approval's receipt.
         add_approval_receipt_reader(
@@ -1681,7 +1680,7 @@ async def _drive_delegations[R: AnyRunRecord](
             return response
         awaiting = _awaiting_answers(response)
         response = await forward_resume(
-            continue_parent.events(awaiting, replace(own, external_results=answered_delegation_calls(response))),
+            continue_parent.events(awaiting, replace(own, external_results=_answered_delegation_calls(response))),
             on_event,
             paused=awaiting,
         )

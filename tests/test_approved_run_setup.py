@@ -983,6 +983,36 @@ async def test_stopping_a_reply_while_a_subagent_works_keeps_its_earlier_work(
         assert "published notes" in history
 
 
+async def test_a_hidden_delegation_answered_before_its_sibling_paused_is_completed_in_stopped_history(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Restore an earlier child result even when the hidden paused trace keeps only pending calls."""
+    hold, working, _ = _Chat.blocked()
+    batch = calls(
+        tool_call("run_subagent", "first", agent_name="helper", task="Summarize the notes."),
+        tool_call("run_subagent", "second", agent_name="helper", task="Publish the notes."),
+    )
+    async with _chat(tmp_path, monkeypatch, batch, answer("Next.")) as chat:
+        chat.bot.config.defaults.show_tool_calls = False
+        _add_helper(chat, answer("First child result."), _publish(), [Await(hold)])
+        await chat.say()
+        assert [entry.tool_call_id for entry in await chat.trace() if entry.tool_name == "run_subagent"] == ["second"]
+
+        approval = asyncio.create_task(chat.decide(one=True))
+        try:
+            await asyncio.wait_for(working.wait(), _SETTLE_SECONDS)
+        finally:
+            await chat.stop()
+            await asyncio.wait_for(approval, _SETTLE_SECONDS)
+
+        await chat.say("$next")
+        history = chat.last_request_text()
+        assert history.count("The `run_subagent` tool finished") == 1
+        assert "First child result." in history
+        assert history.count("The `run_subagent` tool was still running") == 1
+
+
 @pytest.mark.parametrize(
     ("child_denied", "streaming"),
     [(False, False), (True, False), (True, True)],

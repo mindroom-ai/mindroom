@@ -2280,7 +2280,7 @@ async def test_the_driver_saves_a_paused_team_s_member_whose_delegation_it_answe
     assert stored_member.tools == [delegation]
     loaded = store.get_run("team-run")
     assert isinstance(loaded, TeamRunRecord)
-    assert execution.answered_delegation_calls(loaded) == {("checker", "sub"): "Helper says 42"}
+    assert execution._answered_delegation_calls(loaded) == {("checker", "sub"): "Helper says 42"}
 
 
 @pytest.mark.asyncio

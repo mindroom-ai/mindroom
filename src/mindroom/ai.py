@@ -37,7 +37,6 @@ from mindroom.config.resolution import entity_timezone
 from mindroom.constants import CLAUDE_CODE_PARKED_TTL_SECONDS
 from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost
 from mindroom.delegation.execution import (
-    answered_delegation_calls,
     delegation_call_job,
     drive_delegation_stream,
     resume_from_approval,
@@ -1417,6 +1416,7 @@ async def _prepare_paused_agent_run(
     run: TurnRunState,
     sinks: TurnSinks,
     paused: PausedRun,
+    state: _StreamingAttemptState,
     *,
     config: Config,
     runtime_paths: RuntimePaths,
@@ -1478,6 +1478,7 @@ async def _prepare_paused_agent_run(
             prompt_hold_pin=[],
         )
 
+    _restore_paused_agent_output(state, paused, show_tool_calls=ctx.show_tool_calls)
     if turn_input.prompt_text is not None:
         run.record.user_message = turn_input.prompt_text
         run.record.user_message_is_structured = True
@@ -1539,12 +1540,7 @@ def _resumed_turn_metadata(record: RunRecord, *, goal_started: bool) -> dict[str
     return linked
 
 
-def _restore_paused_agent_output(
-    state: _StreamingAttemptState,
-    paused: PausedRun,
-    *,
-    show_tool_calls: bool,
-) -> Iterator[ToolCompleted]:
+def _restore_paused_agent_output(state: _StreamingAttemptState, paused: PausedRun, *, show_tool_calls: bool) -> None:
     """Start with what the reply already showed and recover calls missing from its trace."""
     state.assistant_text = (
         strip_matching_visible_tool_markers(paused.answer.text, paused.answer.tool_trace)
@@ -1561,16 +1557,9 @@ def _restore_paused_agent_output(
             continue
         if tool.is_paused or tool.result is not None or tool.is_error is not None:
             _track_stream_tool_started(state, ToolStarted(tool.call))
-            if not tool.is_paused:
+            # A delegation answered on an earlier leg stays paused with its answer until the whole batch has one.
+            if not tool.is_paused or tool.result is not None:
                 state.tool_tracker.complete(tool.call)
-
-    # A delegation answered on an earlier leg is not dispatched by this resume.
-    answered = answered_delegation_calls(paused.record)
-    for pending in tuple(state.pending_tools):
-        call = pending.trace_entry.call
-        if call is not None and (None, call.tool_call_id) in answered:
-            state.tool_tracker.complete(call)
-            yield ToolCompleted(call)
 
 
 async def run_delegated_child_response(  # noqa: C901 - owns the delegated response envelope
@@ -2069,6 +2058,7 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
                     run,
                     sinks,
                     paused,
+                    state,
                     config=config,
                     runtime_paths=runtime_paths,
                 )
@@ -2091,9 +2081,6 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
             text, error_info = reply_error(e, model_name=continuation_state.active_model_name)
             yield AttemptResolved(HandledAttempt(FailedReply(text, e), error_info=error_info))
             return
-        if paused is not None:
-            for event in _restore_paused_agent_output(state, paused, show_tool_calls=show_tool_calls):
-                yield event
         prepared_run = run_context.prepared_run
         storage, attempt = _begin_attempt(run, run_context, continuation_state, stream_state=state)
         on_usage_updated = _prepare_live_ai_run_hook(

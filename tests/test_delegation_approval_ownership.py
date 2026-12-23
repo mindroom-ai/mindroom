@@ -16,7 +16,7 @@ from mindroom.approval.response import identify_approval_tools, plan_approval_ca
 from mindroom.budgets.run_budget import RunCostBudget, run_cost_budget_scope
 from mindroom.config.agent import AgentConfig
 from mindroom.custom_tools.calculator import CalculatorTools
-from mindroom.delegation.execution import answered_delegation_calls
+from mindroom.delegation.execution import _answered_delegation_calls
 from mindroom.delegation.recovery import read_child_run
 from mindroom.delegation.state import DELEGATION_STATE_KEY, DelegationState, child_execution_identity
 from mindroom.event_journal.approval_calls import ApprovalCall, approval_arguments_digest
@@ -424,7 +424,7 @@ async def test_parent_call_beside_a_pausing_delegation_runs_once_every_card_is_a
         cards.append([(call.invoking_agent, call.tool_name) for call in calls_for_cards])
         if index == 1:
             # The parent asks about its own call only once the delegation's answer is on its stored call.
-            [(key, answer_text)] = answered_delegation_calls(_stored_parent(config, paths, "parent-run")).items()
+            [(key, answer_text)] = _answered_delegation_calls(_stored_parent(config, paths, "parent-run")).items()
             assert key == (None, "delegate")
             assert "Child finished." in answer_text
         result = await resume(
