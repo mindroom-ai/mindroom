@@ -32,7 +32,6 @@ from mindroom.delegation.lifecycle import (
     delegation_cost_limit,
     finish_child_turn,
     live_delegation_config,
-    original_prompt,
     prepare_child_turn,
     reauthorize_child,
     reserve_child_turn,
@@ -40,7 +39,13 @@ from mindroom.delegation.lifecycle import (
     start_child_turn,
 )
 from mindroom.delegation.parent_updates import ParentChannelState, parent_channel_result
-from mindroom.delegation.recovery import confirmation_call_ids, interrupt_child, interrupt_stopped_child, read_child_run
+from mindroom.delegation.recovery import (
+    confirmation_call_ids,
+    interrupt_child,
+    interrupt_stopped_child,
+    read_child_evidence,
+    read_child_run,
+)
 from mindroom.delegation.sessions import SubagentSessionError, load_retained_subagent_turn, subagent_liveness
 from mindroom.delegation.state import (
     DELEGATION_FUNCTIONS,
@@ -59,6 +64,7 @@ from mindroom.delegation.storage import delegation_storage_config, freeze_delega
 from mindroom.delegation.targets import DelegationTarget, resolve_delegation_target
 from mindroom.delegation.workers import validate_sandbox_target
 from mindroom.failure_text import failure_text
+from mindroom.history.interrupted_replay import stored_turn_input
 from mindroom.history.summarizer import summary_config_guard
 from mindroom.llm.events import RunFinished, ToolCompleted, ToolStarted
 from mindroom.llm.runs import (
@@ -406,7 +412,17 @@ async def _execute_child(
             refresh_scheduler=refresh_scheduler,
         )
     assert context is not None
-    persisted = await _await_checkpoint(partial(read_child_run, child, config, runtime_paths))
+    earlier = observation.earlier_calls
+    evidence = await _await_checkpoint(
+        partial(
+            read_child_evidence,
+            child,
+            config,
+            runtime_paths,
+            include_predecessor_calls=approval_calls is not None and earlier is None,
+        ),
+    )
+    persisted = evidence.value
     if persisted is None:
         msg = "Delegated run was interrupted before retaining an outcome"
         raise RuntimeError(msg)
@@ -415,6 +431,7 @@ async def _execute_child(
     if persisted.status != RunStatus.paused or approval_calls is None:
         # A retained pause must never acquire ownership from a later reconstruction.
         return _ChildOutcome(persisted, {})
+    persisted.prior_provider_calls = earlier if earlier is not None else persisted.prior_provider_calls
     if child.worker_sandbox is not None:
         active_placement = placement_for_session(child.session_id)
         if (
@@ -445,7 +462,7 @@ async def _execute_child(
     observation.running = persisted
     observation.restore_approval_spend(carried_cost)
     if (refused := await _stop_before_approved_tools(observation, persisted, config, runtime_paths)) is not None:
-        return _ChildOutcome(refused, {})
+        return _ChildOutcome(refused.record, {})
     await settle_child_response(
         child,
         persisted,
@@ -458,8 +475,10 @@ async def _execute_child(
     async def check_budget(_build: AgentBuild) -> None:
         refused = await _stop_before_approved_tools(observation, persisted, config, runtime_paths, live_only=True)
         if refused is not None:
-            raise _ApprovedChildBudgetStopError(refused)
+            raise refused
 
+    # The workflow node may no longer have the prompt that this attempt used.
+    turn_input = stored_turn_input(persisted.messages)
     try:
         return await _start_child_envelope(
             child,
@@ -467,7 +486,7 @@ async def _execute_child(
             run_child,
             config,
             runtime_paths,
-            prompt=await original_prompt(child),
+            prompt="" if turn_input.prompt_folded else turn_input.prompt_text or child.task,
             refresh_scheduler=refresh_scheduler,
             paused=PausedRun(
                 record=persisted,
@@ -492,8 +511,8 @@ async def _execute_child(
 class _ApprovedChildBudgetStopError(Exception):
     """A budget refusal already settled the child's stored run."""
 
-    def __init__(self, record: RunRecord) -> None:
-        super().__init__(record.run_id)
+    def __init__(self, record: RunRecord, reason: str) -> None:
+        super().__init__(reason)
         self.record = record
 
 
@@ -540,7 +559,7 @@ async def _stop_before_approved_tools(
     runtime_paths: RuntimePaths,
     *,
     live_only: bool = False,
-) -> RunRecord | None:
+) -> _ApprovedChildBudgetStopError | None:
     """Retry transient spend reads early; settle without dispatch if the cap binds or spend cannot be verified."""
     stop = (
         observation.live_approval_budget_stop()
@@ -566,7 +585,7 @@ async def _stop_before_approved_tools(
         workflow_budget_stop=shared,
         undispatched_call_ids=confirmation_call_ids(persisted),
     )
-    return settled or persisted
+    return _ApprovedChildBudgetStopError(settled or persisted, reason)
 
 
 async def _start_child_envelope(
@@ -587,14 +606,14 @@ async def _start_child_envelope(
     """
     result = None
     toolkit_owners = {}
-    start = run_child if paused is None else partial(run_child, paused=paused)
     try:
-        result = await start(
+        result = await run_child(
             child,
             prompt=prompt,
             config=config,
             runtime_paths=runtime_paths,
             refresh_scheduler=refresh_scheduler,
+            paused=paused,
         )
     except ResponsePausedForApproval as suspension:
         # The paused attempt published its run id and model when it started, through ``run_child``.
@@ -688,8 +707,7 @@ async def _complete_approved_child_tools(
                     and _same_tool_args(tool.tool_args, pending_exec.tool_args)
                 )
             if matches:
-                # A denied confirmation answers with its note without executing the tool.
-                result = tool.confirmation_note if tool.confirmed is False and tool.result is None else tool.result
+                result = tool.answer
                 if result is not None or reason is None:
                     on_event(ToolCompleted(replace(tool.call, tool_call_id=call_id, result=result)))
                     break

@@ -59,6 +59,7 @@ from tests.minimal_agent_fixtures import (  # noqa: F401
 )
 from tests.response_runner_helpers import _plain_request, _target
 from tests.scripted_agent_helpers import PROBE_TOOL, raising, registered_probe_tools, registered_toolkit
+from tests.streaming_metadata_helpers import ai_run
 from tests.support.turn_deps import unwrap_extracted_collaborator
 from tests.support.turn_mocks import install_model_providers
 from tests.test_reply_records_approvals import _approval_bot
@@ -68,6 +69,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable
     from pathlib import Path
 
+    from mindroom.agent_loop.model_loop import LoopHooks, LoopState
     from mindroom.bot import AgentBot
     from mindroom.llm.provider import ModelProvider, ModelRequest
     from mindroom.session_storage.store import ConversationStore
@@ -773,21 +775,89 @@ async def test_the_reply_after_a_stopped_approved_run_knows_what_the_run_did(
         assert "published notes" in "\n".join(text for _role, text in _sent(chat.model.requests[-1]))
 
 
-async def test_the_reply_after_an_approved_run_failed_unexpectedly_knows_what_the_run_did(
+async def test_only_the_fresh_reply_publishes_a_compaction_plan(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The approved call finished, then the run failed with an error no request can follow."""
-    failed = [raising(ValueError("The desk is on fire."))]
-    async with _chat(tmp_path, monkeypatch, _publish(), failed, answer("Next.")) as chat:
+    """Rebuilding an approved request restores history; it does not plan a new request."""
+    async with _chat(tmp_path, monkeypatch, answer("Earlier."), _publish(), answer("Done.")) as chat:
+        await chat.say("$earlier")
+        fresh = ai_run(chat.bot.client.room_send.await_args.kwargs["content"])
+        assert fresh is not None
+        assert "compaction" in fresh
+
         await chat.say()
         await chat.decide(one=True)
-        assert _DeskTools.ran == ["published notes"]
-        assert (await chat.shown()).state is ReplyState.FAILED
+        assert (await chat.shown()).state is ReplyState.COMPLETED
+        resumed = ai_run(chat.bot.client.room_send.await_args.kwargs["content"])
+        assert resumed is not None
+        assert "compaction" not in resumed
 
+
+@pytest.mark.parametrize("resumed", [False, True], ids=["fresh", "after-approval"])
+async def test_a_hook_failure_before_dispatch_leaves_the_unrun_call_out_of_history(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    resumed: bool,
+) -> None:
+    """A recorded tool request is not a completion if the hook raised before dispatch."""
+    after_turn = model_loop._after_turn
+
+    async def fail_before_dispatch(hooks: LoopHooks, state: LoopState, request: ModelRequest, message: Message) -> None:
+        await after_turn(hooks, state, request, message)
+        if any(call["id"] == "free" for call in message.tool_calls or ()):
+            msg = "The hook failed."
+            raise ValueError(msg)
+
+    monkeypatch.setattr(model_loop, "_after_turn", fail_before_dispatch)
+    reading = calls(tool_call("read_file", "free", path="notes"), content="Reading.")
+    turns = [_publish(), reading, answer("Next.")] if resumed else [reading, answer("Next.")]
+    async with _chat(tmp_path, monkeypatch, *turns) as chat:
+        await chat.say()
+        if resumed:
+            await chat.decide(one=True)
+
+        assert "The hook failed." in (await chat.shown()).body
+        [row] = chat.rows()
+        assert "Reading." in (row.content or "")
+        assert "read_file" not in (row.content or "")
         await chat.say("$next")
+        history = "\n".join(text for _, text in _sent(chat.model.requests[-1]))
+        assert "Reading." in history
+        assert "read_file" not in history
+        if resumed:
+            assert "published notes" in history
 
-        assert "published notes" in "\n".join(text for _role, text in _sent(chat.model.requests[-1]))
+
+async def test_a_denial_remains_the_call_result_after_an_unexpected_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The trace and the next request distinguish a denial from a tool that ran and failed."""
+    batch = calls(tool_call("publish", "one", title="notes"), tool_call("announce", "two", title="notes"))
+    failed = [raising(ValueError("The desk is on fire."))]
+    async with _chat(tmp_path, monkeypatch, batch, failed, answer("Next.")) as chat:
+        await chat.say()
+        await chat.decide(one=False, two=True)
+        assert _DeskTools.ran == ["announced notes"]
+        assert (await chat.shown()).state is ReplyState.FAILED
+        reply = await chat.bot._reply_runtime.store.replies.for_sources(("$event",))
+        assert reply is not None
+        [denied] = [
+            entry
+            for part in decode_presentation(reply.presentation).segments
+            for entry in part.tool_trace
+            if entry.tool_call_id == "one"
+        ]
+        assert denied.result_preview == "Not approved by requester"
+
+        [row] = chat.rows()
+        await chat.say("$next")
+        history = "\n".join(text for _, text in _sent(chat.model.requests[-1]))
+        for replay in (row.content or "", history):
+            assert "announced notes" in replay
+            assert "Not approved by requester" in replay
 
 
 @pytest.mark.parametrize("approved_child", [False, True], ids=["later-subagent", "approved-subagent"])

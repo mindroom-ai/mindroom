@@ -849,12 +849,11 @@ async def test_approval_resume_failure_before_seeding_keeps_paused_metrics_for_s
 
         updated = await approve_call(turn, "call-1")
 
-        def _fail_create_agent(*_args: object, **_kwargs: object) -> object:
-            msg = "tool unavailable during resume preparation"
-            raise RuntimeError(msg)
-
-        # Fails after note_reply_model(config, "default") sets live_handle.reply_model ("openai"), before seed_from_paused.
-        with patch("mindroom.ai.create_agent", side_effect=_fail_create_agent):
+        # The model has been noted, but the stored usage has not been seeded.
+        with patch(
+            "mindroom.approval.execution.prior_approval_provider_calls",
+            side_effect=RuntimeError("Prior provider calls unavailable"),
+        ):
             await dispatch_approval(turn.runner.approvals, updated, target=_target())
 
         error_write = turn.homeserver.writes[-1]

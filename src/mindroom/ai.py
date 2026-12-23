@@ -93,6 +93,7 @@ from mindroom.memory.prompting import strip_user_turn_time_prefix
 from mindroom.metadata_merge import deep_merge_metadata
 from mindroom.owner_run_options import (
     NO_OWNER_EFFECTS,
+    OwnerRunOption,
     resolve_owner_run,
     restore_owner_run,
     resume_owner_run,
@@ -160,7 +161,6 @@ from mindroom.turn_continuation import TURN_CONTINUATION_LIMIT
 from mindroom.turn_model import ModelScope, TurnModel, resolve_turn_model
 from mindroom.turn_restrictions import restamp_derived_turn_restrictions
 from mindroom.usage.turn import with_prior_usage
-from mindroom.usage.turn_storage import prior_approval_provider_calls
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
@@ -263,7 +263,7 @@ def _initial_agent_continuation(ctx: ResponseTurnContext) -> TurnContinuationRun
 
 type _RunStart = Callable[
     [_TurnRunContinuation, _AgentAttempt, RunContext],
-    tuple[AsyncIterator[RunEvent], Sequence[ApprovalCall] | None],
+    Awaitable[tuple[AsyncIterator[RunEvent], Sequence[ApprovalCall] | None]],
 ]
 
 
@@ -285,7 +285,6 @@ class _PreparedAgentRun:
     start: _RunStart
     run_input: list[Message] = field(default_factory=list)
     before_persist: Callable[[AnyRunRecord], Awaitable[None]] | None = None
-    before_resume: Callable[[AgentBuild], Awaitable[None]] | None = None
 
 
 @dataclass(frozen=True)
@@ -334,6 +333,7 @@ class _StreamingAttemptState:
     tool_tracker: StreamingToolTracker = field(default_factory=StreamingToolTracker)
     terminal: TerminalRecord[RunRecord] = field(default_factory=partial(TerminalRecord, RunRecord))
     finished: bool = False
+    # Until a continued run passes on an event, its paused row stays its record.
     snapshot_ready: bool = True
     streamed_text: bool = False
     error: Exception | None = None
@@ -438,6 +438,7 @@ def _attempt_run_metadata_builder(
     record: AnyRunRecord,
     status: RunStatus,
     *,
+    prepared_history: PreparedHistoryState | None,
     error_info: Mapping[str, Any] | None = None,
 ) -> Callable[[], dict[str, Any]]:
     """Return how to render this attempt if it ends the turn."""
@@ -449,7 +450,7 @@ def _attempt_run_metadata_builder(
         model_name=prepared.runtime_model_name,
         session_id=run_context.session_id,
         status=status,
-        prepared_history=prepared.prepared_history,
+        prepared_history=prepared_history,
         error_info=error_info,
         ended_for_follow_up=reply_ended_for_follow_up(),
     )
@@ -554,10 +555,10 @@ def _before_persist_attempt(
 
 
 def _approved_goal_started(run_context: _AgentRunContext, record: AnyRunRecord) -> bool:
-    """Only the approval's persistence hook can turn a proposal into an owned goal."""
+    """A goal proposal starts when its invocation becomes the stored owner."""
     return (
-        run_context.prepared_run.before_persist is not None
-        and (owner := restore_owner_run(record)) is not None
+        (owner := restore_owner_run(record)) is not None
+        and owner.option is OwnerRunOption.GOAL
         and owner.invocation == run_context.turn.goal_start_invocation
     )
 
@@ -752,9 +753,7 @@ async def _start_agent_run(
         compaction_requests=run.compaction_requests,
         tool_output_reader=run.tool_output_reader,
     )
-    if prepared.before_resume is not None:
-        await prepared.before_resume(build)
-    events, driver_calls = prepared.start(continuation, attempt, run)
+    events, driver_calls = await prepared.start(continuation, attempt, run)
     driven = drive_delegation_stream(
         events,
         record_type=RunRecord,
@@ -814,7 +813,7 @@ class _TurnRunContinuation:
         )
 
 
-def _start_fresh_attempt(
+async def _start_fresh_attempt(
     continuation: _TurnRunContinuation,
     attempt: _AgentAttempt,
     run: RunContext,
@@ -1427,7 +1426,7 @@ async def _prepare_agent_run_context(
     )
 
 
-async def _prepare_paused_agent_run(  # noqa: C901 - one setup for all paused attempts
+async def _prepare_paused_agent_run(
     ctx: ResponseTurnContext,
     run: TurnRunState,
     paused: PausedRun,
@@ -1460,11 +1459,6 @@ async def _prepare_paused_agent_run(  # noqa: C901 - one setup for all paused at
         ),
         agent_name=ctx.entity_label,
     )
-    if (observation := running_child_run()) is not None and observation.owns(record):
-        earlier = observation.earlier_calls
-        record.prior_provider_calls = (
-            earlier if earlier is not None else await prior_approval_provider_calls(record, scope.storage)
-        )
     metadata = record.metadata
     if (tool_context := get_tool_runtime_context()) is not None and tool_context.turn_restrictions.no_tools:
         metadata = dict(metadata or {})
@@ -1499,25 +1493,16 @@ async def _prepare_paused_agent_run(  # noqa: C901 - one setup for all paused at
             prompt_hold_pin=[],
         )
 
-    state.assistant_text = (
-        strip_matching_visible_tool_markers(paused.answer.text, paused.answer.tool_trace)
-        if ctx.show_tool_calls
-        else paused.answer.text
-    )
-    state.separate_next_text = bool(state.assistant_text)
-    trace = with_stored_calls(paused.answer.tool_trace, record.tools or ())
-    state.tool_tracker.restore_pending(trace)
-    state.observed_tool_calls = len(trace)
-    for tool in record.tools or ():
-        if not any(entry.tool_call_id == tool.tool_call_id for entry in trace):
-            _track_stream_tool_started(state, ToolStarted(tool.call))
-            if not tool.is_paused:
-                state.tool_tracker.complete(tool.call)
+    _restore_paused_agent_output(state, paused, show_tool_calls=ctx.show_tool_calls)
     if turn_input.prompt_text is not None:
         run.record.user_message = turn_input.prompt_text
         run.record.user_message_is_structured = True
 
-    async def check_before_resume(build: AgentBuild) -> None:
+    async def start(
+        continuation: _TurnRunContinuation,
+        _attempt: _AgentAttempt,
+        _run: RunContext,
+    ) -> tuple[AsyncIterator[RunEvent], Sequence[ApprovalCall] | None]:
         if paused.before_resume is not None:
             await paused.before_resume(build)
         validate_approval_tool_owners(
@@ -1526,15 +1511,6 @@ async def _prepare_paused_agent_run(  # noqa: C901 - one setup for all paused at
             pending_approval_requirements(record),
             runtime_paths,
         )
-
-    def start(
-        continuation: _TurnRunContinuation,
-        _attempt: _AgentAttempt,
-        _run: RunContext,
-    ) -> tuple[
-        AsyncIterator[RunEvent],
-        Sequence[ApprovalCall] | None,
-    ]:
         return resume_from_approval(record, paused.calls, continuation, runtime_paths)
 
     return _AgentRunContext(
@@ -1559,7 +1535,6 @@ async def _prepare_paused_agent_run(  # noqa: C901 - one setup for all paused at
             checkpoints=paused.checkpoints or bool(owner_effects.continue_after_text),
             start=start,
             before_persist=paused.before_persist,
-            before_resume=check_before_resume,
         ),
         owner_effects=owner_effects,
         metadata=metadata,
@@ -1581,15 +1556,40 @@ def _resumed_turn_metadata(record: RunRecord, *, goal_started: bool) -> dict[str
     return linked
 
 
+def _restore_paused_agent_output(state: _StreamingAttemptState, paused: PausedRun, *, show_tool_calls: bool) -> None:
+    """Start with what the reply already showed and recover calls missing from its trace."""
+    state.assistant_text = (
+        strip_matching_visible_tool_markers(paused.answer.text, paused.answer.tool_trace)
+        if show_tool_calls
+        else paused.answer.text
+    )
+    state.separate_next_text = bool(state.assistant_text)
+    tools = [replace(tool, result=tool.answer) if tool.result is None else tool for tool in paused.record.tools or ()]
+    trace = with_stored_calls(paused.answer.tool_trace, tools)
+    state.tool_tracker.restore_pending(trace)
+    state.observed_tool_calls = len(trace)
+    for tool in tools:
+        if any(entry.tool_call_id == tool.tool_call_id for entry in trace):
+            continue
+        if tool.is_paused or tool.result is not None or tool.is_error is not None:
+            _track_stream_tool_started(state, ToolStarted(tool.call))
+            if not tool.is_paused:
+                state.tool_tracker.complete(tool.call)
+
+
 def _finish_paused_agent_run(state: _StreamingAttemptState, record: RunRecord) -> Iterator[TextDelta | ToolCompleted]:
     """Show stored results and final text the resumed loop did not stream."""
     completed = {entry.tool_call_id for entry in state.completed_tools}
     answered = answered_delegation_calls(record)
     for tool in record.tools or ():
-        if (not tool.is_paused or (None, tool.tool_call_id) in answered) and tool.tool_call_id not in completed:
-            state.tool_tracker.complete(tool.call)
+        if tool.tool_call_id in completed or (tool.is_paused and (None, tool.tool_call_id) not in answered):
+            continue
+        answer = tool.answer
+        if answer is not None or tool.is_error is not None:
+            call = replace(tool.call, result=answer)
+            state.tool_tracker.complete(call)
             completed.add(tool.tool_call_id)
-            yield ToolCompleted(tool.call)
+            yield ToolCompleted(call)
     if record.status is RunStatus.completed and not state.streamed_text and (text := record.new_handover_content):
         state.assistant_text = append_stream_text(state.assistant_text, text, separate=True)
         yield TextDelta(text, separate=True)
@@ -2126,6 +2126,12 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
             yield AttemptResolved(HandledAttempt(FailedReply(text, e), error_info=error_info))
             return
         prepared_run = run_context.prepared_run
+        # The paused attempt restored history instead of planning compaction.
+        build_metadata = partial(
+            _attempt_run_metadata_builder,
+            run_context,
+            prepared_history=prepared_run.prepared_history if paused is None else None,
+        )
         earlier_completions = len(state.completed_tools)
         storage, attempt = _begin_attempt(run, run_context, continuation_state, stream_state=state)
         on_usage_updated = _prepare_live_ai_run_hook(
@@ -2181,8 +2187,7 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
                 yield AttemptResolved(
                     HandledAttempt(
                         FailedReply(append_stream_text(shown, failure_text, separate=True)[len(shown) :], state.error),
-                        build_run_metadata=_attempt_run_metadata_builder(
-                            run_context,
+                        build_run_metadata=build_metadata(
                             record if record is not None else attempt.preflight_record(),
                             RunStatus.error,
                             error_info=error_info,
@@ -2257,8 +2262,7 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
                 # The reload's stop ends the turn, also when a model switch in the same batch asked for another attempt.
                 control_calls=control_calls,
                 completed_tools=tuple(state.completed_tools),
-                build_run_metadata=_attempt_run_metadata_builder(
-                    run_context,
+                build_run_metadata=build_metadata(
                     record,
                     final_status,
                     error_info=empty_error_info,

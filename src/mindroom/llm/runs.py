@@ -137,6 +137,13 @@ class ToolExecution:
         return bool(self.requires_confirmation or self.external_execution_required)
 
     @property
+    def answer(self) -> str | None:
+        """Return the recorded result, or the requester's reason if the call was denied."""
+        if self.result is None and self.confirmed is False:
+            return self.confirmation_note
+        return self.result
+
+    @property
     def call(self) -> ReportedCall:
         """The call as a tool event reports it now: id, name, arguments, and any result."""
         return ReportedCall(self.tool_call_id, self.tool_name, self.tool_args, self.result, self.is_error)
