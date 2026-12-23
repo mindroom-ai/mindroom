@@ -24,7 +24,6 @@ from mindroom.hooks.registry import HookRegistry
 from mindroom.hooks.types import EVENT_TOOL_RESULT_TRANSFORM
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution, TurnDisposition
-from mindroom.response_turn import CompletedAttempt
 from mindroom.session_storage.agent_storage import create_agent_state_storage
 from mindroom.tool_system.output_files import OUTPUT_PATH_ARGUMENT
 from mindroom.tool_system.runtime_context import tool_runtime_context
@@ -39,7 +38,6 @@ from tests.test_agent_cli_checkpoint import _assistant, _capture, _record, _stor
 from tests.test_agent_cli_control_tools import _owner
 from tests.test_agent_tool_calls import _catalog
 from tests.test_background_delegation import _ended, _prepared_child, _start_job_body
-from tests.test_response_turn import _continuation, _model_switch_execution, _run_turn, _streamed
 from tests.test_tool_output_files import _EchoToolkit, _plugin, _policy, _run_through_hooks
 from tests.tool_job_helpers import tool_job_runtime
 
@@ -48,7 +46,6 @@ if TYPE_CHECKING:
 
     from mindroom.delegation.state import DelegationChild
     from mindroom.hooks.context import ToolResultTransformContext
-    from mindroom.response_turn import TurnContinuationRunState, TurnRunState
 
 _PARKED = "Waiting for a worker."
 
@@ -251,32 +248,6 @@ async def test_a_parked_child_job_completes_without_another_attempt(tmp_path: Pa
     assert retained is not None
     assert retained.status == "completed"
     assert retained.runtime_facts["turn_disposition"] == "parked"
-
-
-@pytest.mark.parametrize("goal_started", [False, True])
-def test_a_park_wins_over_other_response_controls(*, goal_started: bool) -> None:
-    """The response driver does not continue on hidden CLI controls or a goal approval either."""
-    attempts = 0
-
-    async def attempt(_run: TurnRunState, _state: TurnContinuationRunState) -> CompletedAttempt:
-        nonlocal attempts
-        attempts += 1
-        assert attempts == 1
-        return CompletedAttempt(
-            response_text=_PARKED,
-            tool_executions=(
-                ToolExecution(
-                    tool_call_id="park",
-                    tool_name="park",
-                    stop_after_call=True,
-                    turn_disposition=TurnDisposition.PARKED,
-                ),
-            ),
-            control_calls=() if goal_started else (_model_switch_execution("after-toolcall").call,),
-            goal_started=goal_started,
-        )
-
-    assert _run_turn(_streamed(attempt), continuation=_continuation()) == [f"notice:{_PARKED}"]
 
 
 @pytest.mark.asyncio

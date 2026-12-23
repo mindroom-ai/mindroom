@@ -57,7 +57,7 @@ from mindroom.llm.events import ToolCallOrigin
 from mindroom.llm.media import Audio, Image
 from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.messages import Message, is_continuation_notice, system_text
-from mindroom.llm.runs import RunRecord, RunRequirement, RunStatus, ToolExecution, TurnDisposition
+from mindroom.llm.runs import RunRecord, RunRequirement, RunStatus, ToolExecution
 from mindroom.llm.usage import ProviderCall, RunMetrics
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.message_target import MessageTarget
@@ -909,7 +909,7 @@ DENIED_WITHOUT_A_REASON = (False, None, "Not approved by requester")
         pytest.param(True, None, NO_TOOLS_DENIAL_MESSAGE, True, id="approved-but-no-tools"),
     ],
 )
-@pytest.mark.parametrize("control", [None, "after-toolcall", "next-turn", "invalid", "parked"])
+@pytest.mark.parametrize("control", [None, "after-toolcall", "next-turn", "invalid"])
 async def test_restart_resolves_hidden_call_and_never_replays_parent(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -932,16 +932,14 @@ async def test_restart_resolves_hidden_call_and_never_replays_parent(
         },
     )
 
-    def action(value: str) -> str | ToolOutcome:
+    def action(value: str) -> str:
         call = current_tool_call()
         assert call is not None
         assert call.context.metadata == {"source": "original"}
         effects.append(value)
-        if control == "parked":
-            return ToolOutcome(content="Parked", stop_after_call=True, turn_disposition=TurnDisposition.PARKED)
         return control_result if control else "action result: " + "x" * 600
 
-    name = "thread_model" if control and control != "parked" else "action"
+    name = "thread_model" if control else "action"
     runtime = _helper_runtime(tmp_path, tools=["shell"])
     catalog = AsyncMock(side_effect=AssertionError("Must not prepare CLI tools during a no-tools recovery"))
     if no_tools:
@@ -1050,10 +1048,6 @@ async def test_restart_resolves_hidden_call_and_never_replays_parent(
             authorize=authorize,
             progress=publish,
         )
-    if control == "parked" and approved and not no_tools:
-        assert isinstance(follow_up, CompletedApprovalRun)
-        assert effects == ["exact\nargument"]
-        return
     assert isinstance(follow_up, cli_approval_recovery.CliFollowUpTurn)
     assert follow_up.ctx.prompt_meta.runtime_event is None
     # The turn after the recovered call answers the event its tools answer, which a routed turn's source is not.

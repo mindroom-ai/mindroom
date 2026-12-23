@@ -285,7 +285,7 @@ class LiveTurnTools(TurnToolBridge):
         # Retired attempt catalogs that open shell windows still call through, closed with this owner.
         self._retired_catalogs: list[PreparedAgentToolCatalog] = []
         self.control_calls: list[ReportedCall] = []
-        self.parked_bash_call_id: str | None = None
+        self._parked_bash_call_id: str | None = None
         self._close_task: asyncio.Task[None] | None = None
         self.close_for_shutdown = False
         self._shutting_down = False
@@ -747,7 +747,7 @@ class LiveTurnTools(TurnToolBridge):
             return ToolOutcome(
                 content=str(exc),
                 stop_after_call=self._stops_run,
-                turn_disposition=TurnDisposition.PARKED if self.parked_bash_call_id == call_id else None,
+                turn_disposition=TurnDisposition.PARKED if self._parked_bash_call_id == call_id else None,
                 is_error=True,
             )
 
@@ -794,7 +794,7 @@ class LiveTurnTools(TurnToolBridge):
             outcome = tool_outcome(
                 _with_media(ToolValue(content="" if result is None else result), media_results),
                 stop_after_call=self._stops_run,
-                turn_disposition=TurnDisposition.PARKED if self.parked_bash_call_id == call_id else None,
+                turn_disposition=TurnDisposition.PARKED if self._parked_bash_call_id == call_id else None,
                 is_error=bool(terminal.call.is_error),
                 counts_as_tool_failure=terminal.counts_as_tool_failure,
                 saved_output=terminal.saved_output,
@@ -1114,13 +1114,14 @@ class LiveTurnTools(TurnToolBridge):
 
     @property
     def _stops_run(self) -> bool:
-        return self.parked_bash_call_id is not None or bool(self.control_calls)
+        return self._parked_bash_call_id is not None or bool(self.control_calls)
 
-    def _check_control(self, event: AgentToolCallEvent, *, parent: str) -> None:
+    def _check_control(self, event: AgentToolCallEvent, *, parent: str | None) -> None:
         if isinstance(event, AgentToolCallStep):
             # Fence while the call still owns the catalog lock. Calls already running can drain.
             if event.turn_disposition is not None:
-                self.parked_bash_call_id = parent
+                assert parent is not None
+                self._parked_bash_call_id = parent
             elif event.kind == "continuation_required":
                 self.control_calls.append(event.call)
 
@@ -1475,7 +1476,7 @@ class LiveTurnTools(TurnToolBridge):
             self._context = dict(context)
         self.checkpoint = BatchCheckpoint(catalog)
         self.control_calls = []
-        self.parked_bash_call_id = None
+        self._parked_bash_call_id = None
         self._binding_retired = False
 
     async def close(self) -> None:
