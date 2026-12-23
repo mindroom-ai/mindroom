@@ -31,13 +31,13 @@ describe('ProductFilm', () => {
     expect(film()).not.toHaveAttribute('poster')
     expect(film()).not.toHaveAttribute('controls')
     expect(film()).toHaveAttribute('preload', 'none')
-    expect(screen.getByRole('button', { name: 'Play the MindRoom film' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'See the app in action' })).toBeInTheDocument()
   })
 
   it('starts playback when the play button is pressed', () => {
     render(<ProductFilm cover={cover} />)
 
-    fireEvent.click(screen.getByRole('button', { name: 'Play the MindRoom film' }))
+    fireEvent.click(screen.getByRole('button', { name: 'See the app in action' }))
 
     expect(play).toHaveBeenCalledTimes(1)
   })
@@ -46,14 +46,14 @@ describe('ProductFilm', () => {
     play.mockRejectedValueOnce(new DOMException('Blocked', 'NotAllowedError'))
     render(<ProductFilm cover={cover} />)
 
-    fireEvent.click(screen.getByRole('button', { name: 'Play the MindRoom film' }))
+    fireEvent.click(screen.getByRole('button', { name: 'See the app in action' }))
 
     await waitFor(() => expect(film()).toHaveAttribute('controls'))
   })
 
   it('moves keyboard focus to the player when the play button is pressed', () => {
     render(<ProductFilm cover={cover} />)
-    const button = screen.getByRole('button', { name: 'Play the MindRoom film' })
+    const button = screen.getByRole('button', { name: 'See the app in action' })
     button.focus()
 
     fireEvent.click(button)
@@ -70,7 +70,7 @@ describe('ProductFilm', () => {
     expect(film()).toHaveAttribute('controls')
     expect(film()).toBeVisible()
     expect(screen.queryByRole('img', { name: 'MindRoom Chat cover' })).not.toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: 'Play the MindRoom film' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'See the app in action' })).not.toBeInTheDocument()
   })
 
   it('switches to the dark film when the page turns dark', () => {

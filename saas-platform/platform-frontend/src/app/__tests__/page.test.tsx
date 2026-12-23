@@ -59,13 +59,14 @@ describe('LandingPage', () => {
     expect(screen.getByRole('heading', { name: 'Everything on your servers' })).toBeInTheDocument()
   })
 
-  it('shows the product film with the use cases', () => {
+  it('shows the house film in the hero and the product film with the use cases', () => {
     render(<LandingPage />)
 
+    expect(hero().getByRole('button', { name: 'Watch the film' })).toBeInTheDocument()
     const useCases = within(document.getElementById('use-cases') as HTMLElement)
     expect(useCases.getByRole('heading', { name: "Your assistant at home, your team's memory at work." })).toBeInTheDocument()
     expect(useCases.getByRole('img', { name: /MindRoom Chat/ })).toBeInTheDocument()
-    expect(useCases.getByRole('button', { name: 'Play the MindRoom film' })).toBeInTheDocument()
+    expect(useCases.getByRole('button', { name: 'See the app in action' })).toBeInTheDocument()
   })
 
   it('copies the install command from the hero', async () => {
