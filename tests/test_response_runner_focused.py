@@ -253,7 +253,6 @@ from tests.support.turn_mocks import install_model_providers, make_visible_messa
 from tests.test_agent_tool_calls import _catalog
 from tests.test_response_attempt import _Span
 from tests.test_response_turn import (
-    _continuation,
     _ctx,
     _model_switch_execution,
     _streaming_adapter,
@@ -8947,7 +8946,6 @@ async def test_cli_pause_after_control_rebuild_persists_spent_continuation_budge
             _ctx(),
             _streaming_adapter(streamed_attempt),
             TurnSinks(),
-            continuation=_continuation(),
         ):
             pass
 
