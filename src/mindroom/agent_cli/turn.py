@@ -744,12 +744,7 @@ class LiveTurnTools(TurnToolBridge):
             return _BASH_DISPATCH_CANCELLED
         except CliCatalogReloadedError as exc:
             # The refused call never ran; a minimal turn's run stops at this batch.
-            return ToolOutcome(
-                content=str(exc),
-                stop_after_call=self._stops_run,
-                turn_disposition=TurnDisposition.PARKED if self._parked_bash_call_id == call_id else None,
-                is_error=True,
-            )
+            return ToolOutcome(content=str(exc), stop_after_call=self._stops_run, is_error=True)
 
     async def _execute_bash(self, key: ToolKey, arguments: dict[str, object], call_id: str) -> ToolOutcome:
         """Checkpoint exact provider history before any binding, hook or shell IO."""

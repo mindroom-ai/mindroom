@@ -963,7 +963,7 @@ class ToolJobRuntimeCoordinator:
         if not self._sent_notices:
             self._sent_notice_revisions.clear()
 
-    async def _expire_ended_jobs(self) -> None:
+    async def _expire_ended_jobs(self) -> None:  # noqa: C901 - Check all job owners before expiring.
         """Keep ended jobs for the retention period and as long as response or approval work owns them."""
         journal = self._journal
         if journal is None:
@@ -995,14 +995,12 @@ class ToolJobRuntimeCoordinator:
                 if await journal.turn_records(entity).read(turn_rows.is_answered, source):
                     finished[key] = True
                 # A turn that ended unanswered, as when its request was deleted, finished once its source settled.
+                elif (bot := self.bot_provider(entity)) is not None:
+                    principal = bot.journal_principal()
+                    admitted = await principal.load_event(source)
+                    finished[key] = admitted is not None and not await principal.is_pending(source)
                 else:
-                    bot = self.bot_provider(entity)
-                    principal = bot.journal_principal() if bot is not None else None
-                    finished[key] = (
-                        principal is not None
-                        and await principal.load_event(source) is not None
-                        and not await principal.is_pending(source)
-                    )
+                    finished[key] = False
             return finished[key]
 
         expired = await self.runtime.expire_ended(now=datetime.now(UTC), source_finished=source_finished)

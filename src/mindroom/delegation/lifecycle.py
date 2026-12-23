@@ -467,7 +467,7 @@ async def start_child_turn(
     await run_coroutine_until_complete(create_record())
 
 
-async def settle_child_response(
+async def settle_child_response(  # noqa: C901 - Keep run outcomes together.
     child: DelegationChild,
     response: RunRecord,
     *,
@@ -509,8 +509,11 @@ async def settle_child_response(
             child.result = content if content is not None else response.unfinished_handoff()
         if undelivered_steers:
             child.runtime_facts["undelivered_steers"] = undelivered_steers
-    elif response.status in {RunStatus.cancelled, RunStatus.error}:
-        child.status = "cancelled" if response.status is RunStatus.cancelled else "failed"
+    elif response.status == RunStatus.cancelled:
+        child.status = "cancelled"
+        child.result = response.unfinished_handoff()
+    elif response.status == RunStatus.error:
+        child.status = "failed"
         child.result = response.unfinished_handoff()
     else:
         child.status = "paused" if response.status == RunStatus.paused else "running"

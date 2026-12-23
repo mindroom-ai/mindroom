@@ -27,7 +27,7 @@ from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution, TurnDispositi
 from mindroom.session_storage.agent_storage import create_agent_state_storage
 from mindroom.tool_system.output_files import OUTPUT_PATH_ARGUMENT
 from mindroom.tool_system.runtime_context import tool_runtime_context
-from mindroom.tool_system.tool_function import ToolOutcome
+from mindroom.tool_system.tool_function import ToolFunction, ToolOutcome
 from mindroom.tool_system.toolkits import configure_toolkit_functions
 from mindroom.turn_continuation import continuation_decision_from_tools, stopped_calls
 from tests.agent_loop.helpers import collect, context, spec, toolkit
@@ -38,7 +38,7 @@ from tests.test_agent_cli_checkpoint import _assistant, _capture, _record, _stor
 from tests.test_agent_cli_control_tools import _owner
 from tests.test_agent_tool_calls import _catalog
 from tests.test_background_delegation import _ended, _prepared_child, _start_job_body
-from tests.test_tool_output_files import _EchoToolkit, _plugin, _policy, _run_through_hooks
+from tests.test_tool_output_files import _EchoToolkit, _first_function, _plugin, _policy, _run_through_hooks
 from tests.tool_job_helpers import tool_job_runtime
 
 if TYPE_CHECKING:
@@ -119,7 +119,7 @@ def test_park_requires_a_stop() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("withhold", [False, True])
-async def test_park_survives_a_file_receipt_or_withheld_result(tmp_path: Path, *, withhold: bool) -> None:
+async def test_park_bypasses_output_files_and_survives_withholding(tmp_path: Path, *, withhold: bool) -> None:
     """Changing what the model sees cannot undo a park that already happened."""
 
     @hook(EVENT_TOOL_RESULT_TRANSFORM)
@@ -127,11 +127,18 @@ async def test_park_survives_a_file_receipt_or_withheld_result(tmp_path: Path, *
         msg = "result cannot be shown"
         raise ValueError(msg)
 
-    echo = _EchoToolkit(result=park())
-    configure_toolkit_functions(echo, output_files=_policy(tmp_path))
+    class ParkToolkit(_EchoToolkit):
+        def offered_function(self, function: ToolFunction) -> ToolFunction:
+            return replace(function, may_stop_run=True)
+
+    echo = ParkToolkit(result=park())
+    configure_toolkit_functions(echo, output_files=_policy(tmp_path, max_bytes=1))
+    function = _first_function(echo)
+    assert function.may_stop_run
+    assert function.output_file_policy is None
+    assert OUTPUT_PATH_ARGUMENT not in function.parameters.get("properties", {})
     registry = HookRegistry.from_plugins([_plugin(reject)]) if withhold else HookRegistry.empty()
-    args = {"text": "hi"} if withhold else {"text": "hi", OUTPUT_PATH_ARGUMENT: "park.txt"}
-    outcome = await _run_through_hooks(echo, registry, args)
+    outcome = await _run_through_hooks(echo, registry, {"text": "hi"})
 
     assert isinstance(outcome, ToolOutcome)
     assert outcome.stop_after_call
@@ -140,8 +147,8 @@ async def test_park_survives_a_file_receipt_or_withheld_result(tmp_path: Path, *
         assert outcome.is_error
         assert "withheld" in outcome.content
     else:
-        assert "park.txt" in outcome.content
-        assert (tmp_path / "park.txt").read_text() == _PARKED
+        assert outcome.content == _PARKED
+        assert not list(tmp_path.iterdir())
 
 
 @pytest.mark.asyncio

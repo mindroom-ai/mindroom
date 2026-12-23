@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, cast
 from mindroom.event_journal.tool_jobs import TERMINAL_STATUSES
 from mindroom.requester_identity import is_managed_entity_id
 from mindroom.tool_jobs.instances import get_background_runtime
-from mindroom.tool_jobs.runtime import describe_job, is_scope_member_job, is_scope_owned_job, is_workflow_node_job
+from mindroom.tool_jobs.runtime import describe_job, is_internal_job, is_scope_member_job, is_workflow_node_job
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -117,30 +117,26 @@ async def cancel_room_jobs(runtime: ToolJobRuntime, *, agent_name: str, room_id:
 
 
 async def cancel_stopped_reply_jobs(runtime_paths: RuntimePaths, reply_id: str) -> None:
-    """Cancel the jobs a stopped reply started that still await approval, so a later approval runs nothing."""
+    """Cancel scope members a stopped reply started and its jobs still waiting for approval."""
     runtime = get_background_runtime(runtime_paths)
     if runtime is not None:
         await runtime.cancel_stopped_reply(reply_id)
 
 
-def conversation_jobs(runtime: ToolJobRuntime, *, room_id: str, thread_id: str | None) -> list[BackgroundJob]:
-    """List the live public jobs in one thread, or the whole room for ``None``, oldest first."""
-    return _conversation_jobs(runtime, room_id=room_id, thread_id=thread_id, include_members=False)
-
-
-def _conversation_jobs(
+def conversation_jobs(
     runtime: ToolJobRuntime,
     *,
     room_id: str,
     thread_id: str | None,
-    include_members: bool,
+    include_members: bool = False,
 ) -> list[BackgroundJob]:
+    """List live jobs in a thread, or the whole room for ``None``, oldest first."""
     return sorted(
         (
             job
             for job in runtime.retained_jobs()
             if job.status not in TERMINAL_STATUSES
-            and not (is_workflow_node_job(job) if include_members else is_scope_owned_job(job))
+            and not (is_workflow_node_job(job) if include_members else is_internal_job(job))
             and job.owner.room_id == room_id
             and thread_id in {None, job.owner.resolved_thread_id}
         ),
@@ -175,7 +171,7 @@ async def cancel_jobs_command(
     """Cancel the jobs a chat command names that its sender may stop, and describe what it cancelled."""
     prefix = request.job_id
     if prefix is None:
-        targets = _conversation_jobs(runtime, room_id=room_id, thread_id=request.thread_id, include_members=True)
+        targets = conversation_jobs(runtime, room_id=room_id, thread_id=request.thread_id, include_members=True)
     else:
         # A job ID, or any start of one, names one job, wherever in the room it runs.
         targets = [

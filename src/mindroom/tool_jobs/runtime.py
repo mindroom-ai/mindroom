@@ -110,8 +110,8 @@ __all__ = [
     "call_job_id",
     "describe_job",
     "format_job_handle",
+    "is_internal_job",
     "is_scope_member_job",
-    "is_scope_owned_job",
     "is_workflow_node_job",
     "job_summary",
     "job_turn_restrictions",
@@ -424,7 +424,7 @@ def is_scope_member_job(job: BackgroundJob) -> bool:
     return is_scope_member_payload(job.adapter)
 
 
-def is_scope_owned_job(job: BackgroundJob) -> bool:
+def is_internal_job(job: BackgroundJob) -> bool:
     """Return whether a workflow or coordination scope reports this job instead of the conversation."""
     return is_workflow_node_job(job) or is_scope_member_job(job)
 
@@ -826,7 +826,7 @@ def _follow_up_candidate_key(job: BackgroundJob | None) -> ConversationKey | Non
         or job.depth != 0
         or job.consumed
         or job.is_service
-        or is_scope_owned_job(job)
+        or is_internal_job(job)
     ):
         return None
     return _follow_up_key(job)
@@ -1525,7 +1525,7 @@ class ToolJobRuntime:
             for entry in entries.values()
             if entry.interruption is not None
             and entry.job.status in _RUNNING_STATUSES
-            and not is_scope_owned_job(entry.job)
+            and not is_internal_job(entry.job)
             and self._grant(entry.job) == "allowed"
         )
 
@@ -2105,7 +2105,7 @@ class ToolJobRuntime:
             group = self._by_conversation.get(_conversation_key(owner), {})
             hot_ids = set(group)  # Even invisible hot jobs shadow their saved rows.
             for entry in group.values():
-                if _returned_inline(entry) or is_scope_owned_job(entry.job) or not self._visible(entry, owner, depth):
+                if _returned_inline(entry) or is_internal_job(entry.job) or not self._visible(entry, owner, depth):
                     continue
                 job = entry.job
                 snapshot = self._snapshot_fields(entry)
@@ -2568,7 +2568,7 @@ class ToolJobRuntime:
             and not job.returned_inline
             and entry.claim is None
             and not job.is_service
-            and not is_scope_owned_job(job)
+            and not is_internal_job(job)
             and self._grant(job) == "allowed"
             and (
                 DETACHED_WORKFLOW_ADMISSION not in job.adapter or "workflow" in job.adapter or entry.provisional_handle
@@ -2618,7 +2618,7 @@ class ToolJobRuntime:
                 status = entry.job.status
                 if status == "awaiting_approval":
                     return _ConversationWorkingState(awaiting_approval=True)
-                public_work = entry.job.depth == 0 and not entry.job.is_service and not is_scope_owned_job(entry.job)
+                public_work = entry.job.depth == 0 and not entry.job.is_service and not is_internal_job(entry.job)
                 if status not in TERMINAL_STATUSES:
                     has_active |= public_work or is_scope_member_job(entry.job)
                 elif (
@@ -2651,7 +2651,7 @@ class ToolJobRuntime:
                 and entry.job.depth == 0
                 and not entry.job.is_service
                 and not _returned_inline(entry)
-                and not is_scope_owned_job(entry.job)
+                and not is_internal_job(entry.job)
                 and self._grant(entry.job) == "allowed"
                 and job_visible_to_current_follow_up(entry.job)
                 for entry in self._by_conversation.get(_owner_bucket(key), {}).values()

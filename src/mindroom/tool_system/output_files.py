@@ -656,16 +656,11 @@ def prepare_tool_output_file(
 
 
 def _wrap_finalized_outcome(result: object, finalized: object) -> object:
-    if (
-        isinstance(result, ToolOutcome)
-        and (result.is_error or result.turn_disposition is not None)
-        and finalized is not result
-    ):
+    if isinstance(result, ToolOutcome) and result.is_error and finalized is not result:
         return ToolOutcome(
             content=str(finalized),
-            is_error=result.is_error,
+            is_error=True,
             stop_after_call=result.stop_after_call,
-            turn_disposition=result.turn_disposition,
             refused_by=result.refused_by,
             counts_as_tool_failure=result.counts_as_tool_failure,
             saved_output=saved_output_envelope(finalized),
