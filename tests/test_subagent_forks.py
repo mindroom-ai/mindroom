@@ -1,0 +1,332 @@
+"""Forks send the copied turns, not a transcript or another run of the source tools."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING
+
+import pytest
+
+from mindroom.config.agent import AgentConfig
+from mindroom.config.models import ModelConfig, ReasoningConfig
+from mindroom.custom_tools.delegate import DelegateTools
+from mindroom.delegation.lifecycle import prepare_child_turn
+from mindroom.delegation.sessions import load_subagent, reserve_subagent_turn
+from mindroom.delegation.state import child_execution_identity
+from mindroom.delegation.storage import open_child_storage
+from mindroom.history.storage import append_compaction_chunk, read_chunk_basis, update_pruned_tool_outputs
+from mindroom.llm.media import Image
+from mindroom.llm.message_meta import MessageMeta, ModelProvenance
+from mindroom.llm.messages import Message
+from mindroom.llm.runs import RunRecord, RunStatus
+from mindroom.native_compaction import AFTER_CHECKPOINT_KEY
+from mindroom.run_metadata_keys import CONTINUED_RUNS_METADATA_KEY
+from mindroom.session_storage.types import ConversationSession
+from mindroom.tool_system.runtime_context import tool_runtime_context
+from tests.delegation_helpers import (
+    ReportTools,
+    ScriptedAgents,
+    _delegate_runtime_context,
+    _runtime_paths,
+    default_delegation_executor,
+    direct_failure_text,
+    native_delegation_config,
+    registered_report_tool,
+)
+from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
+from tests.identity_helpers import entity_ids
+from tests.test_delegation_direct_audit import _identity
+from tests.tool_job_helpers import DelegatingLeader, answer_of
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+    from pathlib import Path
+
+    from mindroom.config.main import Config
+    from mindroom.constants import RuntimePaths
+    from mindroom.delegation.state import DelegationChild
+    from mindroom.session_storage.store import ConversationStore
+    from mindroom.tool_system.runtime_context import ToolRuntimeContext
+    from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+
+
+def _handle(result: object) -> str:
+    return json.loads(str(result))["receipt"].split("Subagent ID: ")[1]
+
+
+@dataclass
+class _ForkTools:
+    config: Config
+    paths: RuntimePaths
+    owner: ToolExecutionIdentity
+    context: ToolRuntimeContext
+    tools: DelegateTools
+
+    async def child(self, subagent_id: str) -> DelegationChild:
+        return await load_subagent(subagent_id, owner=self.owner, config=self.config, runtime_paths=self.paths, depth=0)
+
+    def storage(self, child: DelegationChild) -> ConversationStore:
+        return open_child_storage(self.config, self.paths, child_execution_identity(child))
+
+
+@pytest.fixture
+def fork_tools(tmp_path: Path) -> Iterator[_ForkTools]:
+    """Allow two provider routes and keep a third model out of the allowlist."""
+    config = native_delegation_config(
+        {
+            "leader": AgentConfig(
+                display_name="Leader",
+                delegate_to=["leader", "worker"],
+                allowed_subagent_models=["default", "other"],
+            ),
+            "worker": AgentConfig(display_name="Worker", tools=["report", "thread_model"]),
+        },
+        models={
+            "default": ModelConfig(provider="openai", id="source-model"),
+            "other": ModelConfig(
+                provider="anthropic",
+                id="branch-model",
+                reasoning=ReasoningConfig(levels=["high"], default="high"),
+            ),
+            "blocked": ModelConfig(provider="openai", id="unavailable-model"),
+        },
+    )
+    paths = _runtime_paths(tmp_path)
+    with registered_report_tool():
+        entity_ids(config, paths)
+        context = _delegate_runtime_context(config, paths, execution_identity=_identity())
+        owner = context.execution_identity
+        tools = DelegateTools(
+            "leader",
+            paths,
+            config,
+            tmp_path,
+            owner,
+            delegation_executor=default_delegation_executor(),
+        )
+        yield _ForkTools(config, paths, owner, context, tools)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("native", [False, True], ids=["direct", "native"])
+async def test_fork_copies_completed_turns_without_running_their_tools(
+    fork_tools: _ForkTools,
+    monkeypatch: pytest.MonkeyPatch,
+    native: bool,
+) -> None:
+    """The new model sees paired tool messages from the cut, while the source and other branch stay unchanged."""
+    f = fork_tools
+    worker = ScriptedModel(
+        [calls(tool_call("write_report", "research")), answer("First finding"), answer("Second finding")],
+    )
+    branch = ScriptedModel([answer("Earlier branch"), answer("Latest branch"), answer("Followed the branch")])
+    agents = ScriptedAgents({"worker": worker, "other@high": branch, "leader": ScriptedModel([])})
+    agents.install(monkeypatch)
+    leader = DelegatingLeader(f.config, f.paths, f.owner, agents)
+
+    async def fork(task: str, turn: int | None) -> str:
+        args = {"task": task, "fork_of": source_id[:8], "model": "other@high", "at_turn": turn}
+        if native:
+            reply = await leader.reply(calls(tool_call("run_subagent", task, **args)), answer("Parent"), run_id=task)
+            return _handle(answer_of(reply, task).content)
+        return _handle(await f.tools.run_subagent(task, fork_of=source_id[:8], model="other@high", at_turn=turn))
+
+    with tool_runtime_context(f.context):
+        source_id = _handle(await f.tools.run_subagent("Investigate", agent_name="worker"))
+        assert "Second finding" in str(await f.tools.continue_subagent(source_id, "Check another lead"))
+        source = await f.child(source_id)
+        before = f.storage(source).list_runs(source.session_id)
+        early_id, latest_id = await fork("early", 1), await fork("latest", None)
+        assert "Followed the branch" in str(await f.tools.continue_subagent(early_id, "Check this"))
+        early, latest = await f.child(early_id), await f.child(latest_id)
+        assert f.storage(source).list_runs(source.session_id) == before
+    assert ReportTools.written == ["written"]
+    assert len({source.session_id, early.session_id, latest.session_id}) == 3
+    assert [(c.forked_from_subagent_id, c.forked_at_turn, c.requested_model_name) for c in (early, latest)] == [
+        (source_id, 1, "other@high"),
+        (source_id, 2, "other@high"),
+    ]
+    for request in branch.requests:
+        assert [(m.tool_call_id, m.content) for m in request.messages if m.role == "tool"] == [
+            ("research", "report written"),
+        ]
+    assert [[m.content for m in r.messages if m.role == "assistant" and not m.tool_calls] for r in branch.requests] == [
+        ["First finding"],
+        ["First finding", "Second finding"],
+        ["First finding", "Earlier branch"],
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("damage", "diagnostic"),
+    [
+        ("missing", "unavailable"),
+        ("cancelled", "no completed turns"),
+        ("summary", "compacted"),
+        ("inline", "compacted messages"),
+        ("pruned", "pruned tool output"),
+        ("native", "native checkpoint"),
+        ("unpaired", "unpaired tool calls"),
+        ("media", "missing media"),
+    ],
+)
+async def test_fork_refuses_incomplete_history_before_creating_a_child(
+    fork_tools: _ForkTools,
+    damage: str,
+    diagnostic: str,
+) -> None:
+    """None of these replay views is a complete source for a new session."""
+    f = fork_tools
+    source = prepare_child_turn(
+        "leader",
+        "worker",
+        "Source",
+        owner=f.owner,
+        config=f.config,
+        runtime_paths=f.paths,
+        depth=0,
+        budget_monitor=None,
+        model=None,
+        agent_mode="standard",
+        previous=None,
+        persona=None,
+    )
+    source.status = "completed" if damage != "cancelled" else "cancelled"
+    await reserve_subagent_turn(source, owner=f.owner, runtime_paths=f.paths)
+    if damage != "missing":
+        message = Message(role="assistant", content="Evidence")
+        if damage == "inline":
+            message.meta = MessageMeta(compaction_summary="run")
+        if damage == "native":
+            message.provider_data = {AFTER_CHECKPOINT_KEY: {}}
+        if damage == "unpaired":
+            message.tool_calls = [tool_call("write_report", "missing-result", text="one")]
+        if damage == "media":
+            message.images = [Image(url="https://example.invalid/image.png")]
+        session = ConversationSession(session_id=source.session_id, kind="agent", owner_id="worker")
+        run = RunRecord(
+            run_id=source.run_id,
+            session_id=source.session_id,
+            agent_id="worker",
+            user_id=f.owner.requester_id,
+            status=RunStatus.cancelled if damage == "cancelled" else RunStatus.completed,
+            messages=[message],
+        )
+        storage = f.storage(source)
+        storage.save_run(session, run, record_usage=False)
+        if damage == "pruned":
+            assert update_pruned_tool_outputs(storage, session=session, add_ids=[message.id])
+        if damage == "summary":
+            basis = read_chunk_basis(storage, session, [run], previous_summary=None)
+            assert basis is not None
+            assert append_compaction_chunk(
+                storage,
+                session=session,
+                basis=basis,
+                included_run_ids=[run.run_id],
+                summary="Short",
+            )
+    with tool_runtime_context(f.context):
+        assert diagnostic in direct_failure_text(await f.tools.run_subagent("Branch", fork_of=source.subagent_id))
+    assert list((f.paths.storage_root / "subagent_sessions").glob("*.json")) == [
+        f.paths.storage_root / "subagent_sessions" / f"{source.subagent_id}.json",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_fork_of_fork_keeps_multi_run_turn_boundaries_and_model_provenance(
+    fork_tools: _ForkTools,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An interrupted later turn is skipped, while the two legs of a completed turn remain one cut."""
+    f = fork_tools
+    source = prepare_child_turn(
+        "leader",
+        "worker",
+        "Source",
+        owner=f.owner,
+        config=f.config,
+        runtime_paths=f.paths,
+        depth=0,
+        budget_monitor=None,
+        model=None,
+        agent_mode="standard",
+        previous=None,
+        persona=None,
+    )
+    source.status = "failed"
+    await reserve_subagent_turn(source, owner=f.owner, runtime_paths=f.paths)
+    session = ConversationSession(session_id=source.session_id, kind="agent", owner_id="worker")
+    storage = f.storage(source)
+    provenance = ModelProvenance(provider="openai", model_id="source-model")
+    first = RunRecord(
+        run_id="before-switch",
+        session_id=source.session_id,
+        agent_id="worker",
+        user_id=f.owner.requester_id,
+        status=RunStatus.completed,
+        messages=[Message(role="assistant", content="First leg", meta=MessageMeta(model=provenance))],
+    )
+    second = replace(
+        first,
+        run_id="after-switch",
+        metadata={CONTINUED_RUNS_METADATA_KEY: [first.run_id]},
+        messages=[Message(role="assistant", content="Second leg")],
+    )
+    cancelled = replace(
+        first,
+        run_id=source.run_id,
+        status=RunStatus.cancelled,
+        messages=[Message(role="assistant", content="Not settled")],
+    )
+    for run in (first, second, cancelled):
+        storage.save_run(session, run, record_usage=False)
+    model = ScriptedModel([answer("First fork"), answer("Nested fork")])
+    providers = ScriptedAgents({"other@high": model})
+    providers.install(monkeypatch)
+    with tool_runtime_context(f.context):
+        branch = _handle(
+            await f.tools.run_subagent("Branch", fork_of=source.subagent_id, at_turn=1, model="other@high"),
+        )
+        nested = await f.tools.run_subagent("Nested", fork_of=branch, at_turn=1)
+        child = await f.child(_handle(nested))
+    assert providers.built_models == ["other@high", "other@high"]
+    request = model.requests[-1]
+    assert [m.content for m in request.messages if m.role == "assistant"] == ["First leg", "Second leg"]
+    seeded, *_ = f.storage(child).list_runs(child.session_id)
+    assert seeded.messages[0].meta.model == provenance
+    assert seeded.run_id != first.run_id
+    assert seeded.metadata is None
+
+
+@pytest.mark.asyncio
+async def test_bad_fork_arguments_and_other_conversations_do_not_start_a_child(
+    fork_tools: _ForkTools,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A source handle is not permission to choose another agent, model, or unavailable cut."""
+    f = fork_tools
+    model = ScriptedModel([answer("Source ready")])
+    ScriptedAgents({"worker": model}).install(monkeypatch)
+    with tool_runtime_context(f.context):
+        source = _handle(await f.tools.run_subagent("Source", agent_name="worker"))
+        for result, diagnostic in (
+            (await f.tools.run_subagent("Fork", at_turn=1), "requires fork_of"),
+            (await f.tools.run_subagent("Fork", fork_of=source, at_turn=0), "positive integer"),
+            (await f.tools.run_subagent("Fork", fork_of=source, at_turn=2), "only 1 completed turn"),
+            (await f.tools.run_subagent("Fork", fork_of=source, model="blocked"), "model is not allowed"),
+            (await f.tools.run_subagent("Fork", fork_of=source, agent_name="leader"), "different agent"),
+        ):
+            assert diagnostic in direct_failure_text(result)
+    elsewhere = _delegate_runtime_context(
+        f.config,
+        f.paths,
+        execution_identity=replace(f.owner, session_id="elsewhere"),
+    )
+    with tool_runtime_context(elsewhere):
+        assert "not available in this conversation" in direct_failure_text(
+            await f.tools.run_subagent("Fork", fork_of=source),
+        )
+    assert len(model.requests) == 1

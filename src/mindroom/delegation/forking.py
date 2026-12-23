@@ -156,7 +156,7 @@ class SubagentForkCut:
     turns: tuple[tuple[RunRecord, ...], ...]
 
 
-def _completed_turns(session: ConversationSession, requester_id: str) -> list[list[RunRecord]]:
+def _completed_turns(session: ConversationSession, requester_id: str | None) -> list[list[RunRecord]]:
     scope = owner_scope(session)
     turns: list[list[RunRecord]] = []
     turn_ids: set[str] = set()
