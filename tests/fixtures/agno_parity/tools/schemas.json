@@ -13605,7 +13605,7 @@
     "functions": [
       {
         "name": "thread_links",
-        "description": "List, add, or remove two-way links from this thread. Unencrypted rooms only.\nUnfiltered lists omit unverifiable peers.\nFiltered lists return an error if the selected pair cannot be verified.",
+        "description": "List, add, or remove two-way links from this thread.\nUnfiltered lists omit unverifiable peers.\nFiltered lists return an error if the selected pair cannot be verified.",
         "parameters": {
           "type": "object",
           "properties": {

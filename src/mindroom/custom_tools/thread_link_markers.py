@@ -52,15 +52,30 @@ async def _write_marker(
     *,
     peer: Endpoint | None = None,
 ) -> bool:
+    room_id = endpoint.room_id
+    room = await access.room(room_id)
+    if room is None:
+        return False
+    encrypted = room[0].encrypted or access.cached_encrypted(room_id)
+    client = access.context.client
+
+    def write_allowed() -> bool:
+        if encrypted:
+            # Nio chooses the wire event type from its sync cache, not our state snapshot.
+            cached = client.rooms.get(room_id)
+            return cached is not None and cached.encrypted
+        return not access.cached_encrypted(room_id)
+
     try:
         async with asyncio.timeout(_RELATION_DEADLINE):
             delivered = await send_message_result(
-                access.context.client,
-                endpoint.room_id,
+                client,
+                room_id,
                 {**link_content(LinkMarker(op, link_id, endpoint.thread_id, peer)), SUPPRESS_PUSH_KEY: True},
                 provenance=TurnOutput(restrictions),
                 message_type=LINK_EVENT_TYPE,
-                write_allowed=lambda: not access.cached_encrypted(endpoint.room_id),
+                wire_event_type="m.room.encrypted" if encrypted else LINK_EVENT_TYPE,
+                write_allowed=write_allowed,
             )
     except (*LINK_READ_ERRORS, TimeoutError):
         return False
@@ -78,8 +93,8 @@ class _LinkRecord:
     visible: bool = True
 
 
-def _marker(endpoint: Endpoint, source: dict[str, Any] | None) -> _LinkRecord | None:
-    if source is None or source.get("type") != LINK_EVENT_TYPE:
+def _marker(endpoint: Endpoint, source: dict[str, Any]) -> _LinkRecord | None:
+    if source.get("type") != LINK_EVENT_TYPE:
         return None
     content = source.get("content")
     if (
@@ -100,8 +115,10 @@ async def _read_local_markers(access: LinkAccess, endpoint: Endpoint) -> tuple[s
     """Read root relations and their raw count, or None for an unverified snapshot."""
     records: set[_LinkRecord] = set()
     try:
-        if await access.room(endpoint.room_id) is None:
+        if (room := await access.room(endpoint.room_id)) is None:
             return set(), None
+        # Encrypted markers only expose the relation on the wire, not their custom event type.
+        encrypted = room[0].encrypted or access.cached_encrypted(endpoint.room_id)
         async with (
             asyncio.timeout(_RELATION_DEADLINE),
             aclosing(
@@ -110,7 +127,7 @@ async def _read_local_markers(access: LinkAccess, endpoint: Endpoint) -> tuple[s
                     endpoint.thread_id,
                     rel_type=RelationshipType.reference,
                     limit=_RELATION_LIMIT,
-                    event_type=LINK_EVENT_TYPE,
+                    event_type=None if encrypted else LINK_EVENT_TYPE,
                 ),
             ) as events,
         ):
@@ -119,8 +136,8 @@ async def _read_local_markers(access: LinkAccess, endpoint: Endpoint) -> tuple[s
                 event = await anext(events, None)
                 if event is None:
                     return records, count
-                source = access.event_source(endpoint.room_id, event)
-                if (record := _marker(endpoint, source)) is None:
+                readable = access.timeline_event(endpoint.room_id, event)
+                if readable is None or (record := _marker(endpoint, readable.source)) is None:
                     continue
                 # An older, invisible marker must not invalidate unrelated fresh pairs. A
                 # known invisible unlink can still suppress its own ID without exposing it.
@@ -217,12 +234,6 @@ async def _write_link_pair(
     other: Endpoint,
     restrictions: TurnRestrictions,
 ) -> None:
-    # Check for encryption reported by sync while the link records were being read.
-    if focus.room_id != other.room_id and (
-        await access.room(focus.room_id) is None or await access.room(other.room_id) is None
-    ):
-        msg = "No accessible current thread or distinct counterpart."
-        raise ThreadLinkError(msg)
     link_id = new_link_id()
     if not (
         await _write_marker(access, focus, "link", link_id, restrictions, peer=other)

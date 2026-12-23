@@ -36,7 +36,7 @@ class ThreadLinksTools(Toolkit):
         thread_id: str | None = None,
         room_id: str | None = None,
     ) -> str:
-        """List, add, or remove two-way links from this thread. Unencrypted rooms only.
+        """List, add, or remove two-way links from this thread.
 
         Unfiltered lists omit unverifiable peers.
         Filtered lists return an error if the selected pair cannot be verified.
@@ -75,9 +75,6 @@ async def _select_endpoints(
 ) -> tuple[Endpoint, Endpoint | None]:
     ctx = access.context
     unavailable = "No accessible current thread or distinct counterpart."
-    if access.cached_encrypted(ctx.room_id):
-        msg = "Thread links are not available in encrypted rooms."
-        raise ThreadLinkError(msg)
     async with asyncio.timeout(10):
         if ctx.resolved_thread_id is None:
             raise ThreadLinkError(unavailable)
