@@ -532,7 +532,7 @@ Each call is one request with no tools and no conversation history.
 ### Embedding with a configured model
 
 `build_embedder(config, runtime_paths)` returns an `Embedder` for `memory.embedder` and raises if AI policy blocks it or it cannot be constructed.
-Missing credentials or an unreachable host surface when embedding, not when building.
+A successful build does not prove that the credentials work or the host is reachable; those failures can also surface when embedding.
 Construction can block while loading a provider SDK or a local model.
 AI policy is checked at construction, so build one embedder per operation rather than sharing one across agents or config reloads.
 
