@@ -3821,7 +3821,7 @@
           "properties": {
             "task": {
               "type": "string",
-              "description": "Task, constraints, and expected output."
+              "description": "Self-contained task with context, constraints, and expected output."
             },
             "agent_name": {
               "type": "string",
@@ -3837,7 +3837,7 @@
             },
             "max_cost_usd": {
               "type": "number",
-              "description": "USD limit for this turn, checked between model requests."
+              "description": "Optional USD limit for this child turn, checked between model requests."
             },
             "fork_of": {
               "type": "string",
@@ -3870,7 +3870,7 @@
       },
       {
         "name": "continue_subagent",
-        "description": "Send a follow-up to an existing subagent and wait for its answer.\nWait for its prior turn and approvals. Keeps its history and settings unless you switch its model.",
+        "description": "Send a follow-up to an existing subagent and wait for its answer.\nReuses history, tools, workspace, and memory; `subagent_id` belongs to this caller and conversation and persists across restarts (wait for prior turn/approvals first; current permissions apply). Returns answer, same subagent ID, and new audit ref.",
         "parameters": {
           "type": "object",
           "properties": {
