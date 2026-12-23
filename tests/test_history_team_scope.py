@@ -33,7 +33,7 @@ from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest
 from mindroom.media_inputs import MediaInputs
 from mindroom.response_turn import CompletedApprovalRun, ResponsePausedForApproval
-from mindroom.teams.envelope import _prepare_materialized_team_execution
+from mindroom.teams.envelope import _prepare_materialized_team_execution, _with_job_context
 from mindroom.teams.members import (
     BuiltTeam,
     build_team_spec,
@@ -210,8 +210,9 @@ async def test_the_team_turn_frames_its_requests_with_the_leader_prompt_and_ever
     handoffs = tuple(Message(role="user", content=text, is_turn_context=True) for text in ("Ended job", "A blocker"))
     start_notes = AsyncMock(return_value=handoffs)
     monkeypatch.setattr("mindroom.teams.envelope.turn_start_job_context_messages", start_notes)
+    ctx = await _with_job_context(make_turn_context("pair", session_id="session-1"))
     prepared, _run_metadata = await _prepare_materialized_team_execution(
-        make_turn_context("pair", session_id="session-1"),
+        ctx,
         scope_context=scope_context,
         built=built,
         message="Current prompt",
