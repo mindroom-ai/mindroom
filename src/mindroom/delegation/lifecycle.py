@@ -118,6 +118,7 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.delegation.activity import SubagentSink
+    from mindroom.delegation.forking import SubagentForkCut
     from mindroom.delegation.state import DelegationTerminalStatus, SubagentPersona
     from mindroom.delegation.steering import SteeringChannel
     from mindroom.event_journal.approval_calls import ApprovalCall
@@ -1505,8 +1506,7 @@ def prepare_child_turn(
     parent_requirement_id: str = "",
     title: str = "",
     max_cost_usd: float | None = None,
-    forked_from_subagent_id: str | None = None,
-    forked_at_turn: int | None = None,
+    fork: SubagentForkCut | None = None,
 ) -> DelegationChild:
     """Prepare the same scoped fresh/follow-up turn for direct and native callers.
 
@@ -1518,6 +1518,8 @@ def prepare_child_turn(
         session_id = f"delegate:{caller_name}:{agent_name}:{delegation_id}"
         identity = replace(owner, agent_name=agent_name, session_id=session_id)
         subagent_id, previous_delegation_id = delegation_id, None
+        forked_from_subagent_id = fork.source_subagent_id if fork is not None else None
+        forked_at_turn = fork.at_turn if fork is not None else None
     else:
         session_id = previous.session_id
         identity = child_execution_identity(previous)

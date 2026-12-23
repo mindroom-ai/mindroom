@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import json
 from dataclasses import asdict, replace
-from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from mindroom.agent_cli.minimal_mode_preflight import minimal_subagent_candidates
@@ -497,7 +496,7 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
         if function_name == CONTINUE_SUBAGENT:
             arguments = {**arguments, "subagent_id": child.subagent_id}
         if fork is not None:
-            arguments = {**arguments, "fork_of": fork.source.subagent_id}
+            arguments = {**arguments, "fork_of": fork.source_subagent_id}
         return executor.build_job(
             child,
             job_id=job_id,
@@ -510,9 +509,7 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
             config=config,
             runtime_paths=self._runtime_paths,
             refresh_scheduler=self._refresh_scheduler,
-            seed_history=partial(seed_fork_child, child, fork, config, self._runtime_paths)
-            if fork is not None
-            else None,
+            fork=fork,
         )
 
     async def _target(self, function_name: str, arguments: Mapping[str, object]) -> DelegationTarget | str:
@@ -606,8 +603,7 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
             worker_resource_profile=target.resource_profile,
             worker_sandbox=target.sandbox,
             max_cost_usd=max_cost_usd,
-            forked_from_subagent_id=target.fork.source.subagent_id if target.fork else None,
-            forked_at_turn=target.fork.at_turn if target.fork else None,
+            fork=target.fork,
         )
         return child, config, parent.context.run_id if parent is not None else None, target.fork
 

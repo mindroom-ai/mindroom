@@ -8,7 +8,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, TypedDict, cast
 
 from mindroom.delegation.fork_policy import FORK_POLICY, SessionForkError, fork_policy, require_fork_policy
-from mindroom.delegation.forking import copy_refusal_reason, prepare_fork_seed
+from mindroom.delegation.forking import HISTORY_UNAVAILABLE, copy_refusal_reason, prepare_fork_seed
 from mindroom.delegation.state import RESTART_INTERRUPTION_REASON, child_execution_identity
 from mindroom.delegation.storage import (
     delegation_storage_config,
@@ -50,7 +50,6 @@ __all__ = [
 
 FORK_HISTORY = "_fork_history"
 FORK_SEED = "_fork_seed"
-_HISTORY_UNAVAILABLE = "Cannot fork or continue this branch: its exact session history is unavailable or compacted."
 
 
 class HistorySlice(TypedDict):
@@ -190,12 +189,12 @@ def _with_predecessors(
 
 def _seed_prefix(seed: _ForkSeed, turns: Sequence[WorkflowNode]) -> list[HistorySlice]:
     if "covered" not in seed or not 0 <= (offset := seed["inherited"]) <= len(seed["runs"]):
-        raise SessionForkError(_HISTORY_UNAVAILABLE)
+        raise SessionForkError(HISTORY_UNAVAILABLE)
     session_id, runs = seed["session_id"], seed["runs"]
     history: list[HistorySlice] = [{"session_id": session_id, "runs": runs[:offset]}]
     for turn, (key, digest, generation, end) in zip(turns, seed["covered"], strict=False):
         if (turn.key, turn.digest, turn.generation) != (key, digest, generation) or not offset < end <= len(runs):
-            raise SessionForkError(_HISTORY_UNAVAILABLE)
+            raise SessionForkError(HISTORY_UNAVAILABLE)
         history.append({"session_id": session_id, "runs": runs[offset:end]})
         offset = end
     return history
@@ -216,7 +215,7 @@ def extend_fork_history(
         require_fork_policy(cut["policy"], policy)
         if (seed := pending or fork_seed(session)) is None:
             if turns:
-                raise SessionForkError(_HISTORY_UNAVAILABLE)
+                raise SessionForkError(HISTORY_UNAVAILABLE)
             history = list(cut["history"])
         else:
             history = _seed_prefix(seed, turns)
@@ -224,12 +223,12 @@ def extend_fork_history(
     for turn in turns[covered:]:
         pinned: HistorySlice | None = json.loads(turn.links.get(FORK_HISTORY, "null"))
         if pinned is None:
-            raise SessionForkError(_HISTORY_UNAVAILABLE)
+            raise SessionForkError(HISTORY_UNAVAILABLE)
         require_fork_policy(turn.links.get(FORK_POLICY), policy)
         history.append(pinned)
     # Ordinary sessions can fall back to a text transcript instead of continuing the old child.
     if len({part["session_id"] for part in history}) > 1:
-        raise SessionForkError(_HISTORY_UNAVAILABLE)
+        raise SessionForkError(HISTORY_UNAVAILABLE)
     return {"policy": policy, "history": history}
 
 
@@ -246,14 +245,14 @@ def _read_fork_history(
         return []
     session_id = history[0]["session_id"]
     if local and session_id != child.session_id:
-        raise SessionForkError(_HISTORY_UNAVAILABLE)
+        raise SessionForkError(HISTORY_UNAVAILABLE)
     identity = child_execution_identity(child)
     store = probe_child_storage(config, paths, replace(identity, session_id=session_id))
     session = None if store is None else store.load_session(session_id)
     if store is None or session is None or session.owner_id != child.child_agent_name:
-        raise SessionForkError(_HISTORY_UNAVAILABLE)
+        raise SessionForkError(HISTORY_UNAVAILABLE)
     if session.summary is not None and not local:
-        raise SessionForkError(_HISTORY_UNAVAILABLE)
+        raise SessionForkError(HISTORY_UNAVAILABLE)
     # Local compaction hides covered runs without deleting them. Check the stored prefix, but let normal
     # continuation use only the live replay view (including its summary and tool-output pruning).
     rows = store.list_runs(session_id) if session.summary is not None else session.runs
@@ -269,7 +268,7 @@ def _read_fork_history(
             pos = index.get(run_id, -1)
             # Copy every visible row through the cut, but ignore later advances in the source.
             if pos <= last_index or (not local and pos != last_index + 1):
-                raise SessionForkError(_HISTORY_UNAVAILABLE)
+                raise SessionForkError(HISTORY_UNAVAILABLE)
             last_index = pos
             run = rows[pos]
             if (
@@ -282,7 +281,7 @@ def _read_fork_history(
                 or _message_digest(run) != digest
                 or (not local and copy_refusal_reason(run, pruned) is not None)
             ):
-                raise SessionForkError(_HISTORY_UNAVAILABLE)
+                raise SessionForkError(HISTORY_UNAVAILABLE)
             records.append(run)
     return records
 
@@ -301,7 +300,7 @@ async def verify_fork_history(
     except SessionForkError:
         raise  # Preserve the distinction from a storage failure (also caught as ValueError below).
     except checkpoint_read_errors() as exc:
-        raise SessionForkError(_HISTORY_UNAVAILABLE) from exc
+        raise SessionForkError(HISTORY_UNAVAILABLE) from exc
 
 
 async def prepare_session_turn(

@@ -294,17 +294,16 @@ async def resolve_run_subagent_target(  # noqa: PLR0911
             return "Cannot delegate: fork_of must be a subagent ID string."
         if at_turn is not None and (isinstance(at_turn, bool) or not isinstance(at_turn, int) or at_turn < 1):
             return "Cannot delegate: at_turn must be a positive integer."
-        lookup = await lookup_follow_up_target(
+        follow_up = await resolve_follow_up_target(
             {"subagent_id": fork_of.strip(), "message": args.get("task")},
             owner=owner,
             config=config,
             runtime_paths=runtime_paths,
             depth=depth,
         )
-        if lookup.target is None:
-            assert lookup.refusal is not None
-            return lookup.refusal
-        source = lookup.target.previous_child
+        if isinstance(follow_up, str):
+            return follow_up
+        source = follow_up.previous_child
         assert source is not None
         if source.status not in TERMINAL_CHILD_STATUSES:
             return SUBAGENT_BUSY
@@ -323,7 +322,7 @@ async def resolve_run_subagent_target(  # noqa: PLR0911
         workspace_root=workspace_root,
         cap=cap,
     )
-    return replace(target, fork=cut) if cut is not None and not isinstance(target, str) else target
+    return target if isinstance(target, str) else replace(target, fork=cut)
 
 
 def resolve_fresh_target(  # noqa: PLR0911

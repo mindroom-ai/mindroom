@@ -22,7 +22,7 @@ from mindroom.approval.tool_owners import required_approval_tool_names, validate
 from mindroom.delegation.audit import record_undelivered_child_steering
 from mindroom.delegation.background import DELEGATION_VETOED_KEY, child_snapshot, delegation_job, delegation_outcome
 from mindroom.delegation.cost import SubagentCost, receive_subagent_cost, subagent_cost_metadata
-from mindroom.delegation.fork_policy import FORK_POLICY, SessionForkError, executed_fork_policy, validate_fork_policy
+from mindroom.delegation.fork_policy import FORK_POLICY, executed_fork_policy, validate_fork_policy
 from mindroom.delegation.forking import seed_fork_child
 from mindroom.delegation.hooks import after_delegation, before_delegation
 from mindroom.delegation.job_approvals import request_child_approvals
@@ -126,6 +126,7 @@ if TYPE_CHECKING:
     from mindroom.approval.resume import ContinueRun, ResumeEvents
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.delegation.forking import SubagentForkCut
     from mindroom.delegation.lifecycle import ChildRunObservation
     from mindroom.delegation.state import (
         ChildResponseRunner,
@@ -1067,7 +1068,7 @@ def delegation_call_job(  # noqa: C901 - Native workflow file receipts and ordin
     prompt: str | None = None,
     paused: tuple[RunRecord, Sequence[Sequence[str]]] | None = None,
     carried_cost: SubagentCost | None = None,
-    seed_history: Callable[[], Awaitable[None]] | None = None,
+    fork: SubagentForkCut | None = None,
 ) -> JobSpec | str:
     """Return the job a prepared subagent call runs as, known as its child, or why the call cannot run.
 
@@ -1076,7 +1077,7 @@ def delegation_call_job(  # noqa: C901 - Native workflow file receipts and ordin
     what the child's first response is sent in place of its task, which stays its label; no other child receives it,
     nor ``carried_cost``, what its turn starts from having received (``child_run_context``). ``paused`` is the paused run
     of ``child``'s turn and the owners its job saved (`APPROVAL_TOOLKITS_KEY`): the job then resumes that turn
-    instead of starting one. ``seed_history`` copies a fresh fork after its hooks allow it to start.
+    instead of starting one. A fresh fork copies its history only after its hooks allow it to start.
     """
     resumed = None
     if paused is not None:
@@ -1110,8 +1111,8 @@ def delegation_call_job(  # noqa: C901 - Native workflow file receipts and ordin
             await after_delegation(hook_state, config=config, runtime_paths=runtime_paths, result=None)
             return delegation_outcome("failed", hook_state.blocked_result)
         try:
-            if seed_history is not None:
-                await seed_history()
+            if fork is not None:
+                await seed_fork_child(child, fork, config, runtime_paths)
             status, text, receipt = await _run_job_child(
                 child,
                 job_id=job_id,
@@ -1134,8 +1135,6 @@ def delegation_call_job(  # noqa: C901 - Native workflow file receipts and ordin
                 result=child.result,
                 error=error,
             )
-            if seed_history is not None and isinstance(error, SessionForkError) and not child.record_locator:
-                return delegation_outcome("failed", str(error))
             raise
         summary = text
         if child.workflow_run_id is None:
@@ -1337,7 +1336,7 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
     normalized = (
         {"subagent_id": target.previous_child.subagent_id}
         if target.previous_child is not None
-        else {"fork_of": target.fork.source.subagent_id}
+        else {"fork_of": target.fork.source_subagent_id}
         if target.fork is not None
         else {}
     )
@@ -1458,8 +1457,7 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
             worker_resource_profile=target.resource_profile,
             worker_sandbox=target.sandbox,
             max_cost_usd=max_cost_usd,
-            forked_from_subagent_id=target.fork.source.subagent_id if target.fork else None,
-            forked_at_turn=target.fork.at_turn if target.fork else None,
+            fork=target.fork,
         )
         state.children.append(child)
     channel = ParentChannelState()

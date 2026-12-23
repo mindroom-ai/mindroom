@@ -33,6 +33,7 @@ if TYPE_CHECKING:
     from mindroom.delegation.state import DelegationChild
 
 __all__ = [
+    "HISTORY_UNAVAILABLE",
     "SubagentForkCut",
     "copy_refusal_reason",
     "prepare_fork_seed",
@@ -41,7 +42,7 @@ __all__ = [
     "verify_subagent_fork_history",
 ]
 
-_HISTORY_UNAVAILABLE = "Cannot fork or continue this branch: its exact session history is unavailable or compacted."
+HISTORY_UNAVAILABLE = "Cannot fork or continue this branch: its exact session history is unavailable or compacted."
 
 
 def _paired_calls(run: RunRecord) -> bool:
@@ -124,7 +125,7 @@ async def save_fork_seed(
             session_id=child.session_id,
         )
     except checkpoint_read_errors() as exc:
-        raise SessionForkError(_HISTORY_UNAVAILABLE) from exc
+        raise SessionForkError(HISTORY_UNAVAILABLE) from exc
 
 
 async def seed_fork_child(child: DelegationChild, cut: SubagentForkCut, config: Config, paths: RuntimePaths) -> None:
@@ -152,9 +153,13 @@ async def seed_fork_child(child: DelegationChild, cut: SubagentForkCut, config: 
 class SubagentForkCut:
     """A verified prefix of one subagent's completed turns."""
 
-    source: DelegationChild
-    at_turn: int
+    source_subagent_id: str
     turns: tuple[tuple[RunRecord, ...], ...]
+
+    @property
+    def at_turn(self) -> int:
+        """Return the last included turn number."""
+        return len(self.turns)
 
 
 def _completed_turns(session: ConversationSession, requester_id: str | None) -> list[list[RunRecord]]:
@@ -200,7 +205,7 @@ def _read_subagent_fork_history(
         msg = "Cannot fork subagent: it has no completed turns to fork."
         raise SessionForkError(msg)
     selected = len(turns) if at_turn is None else at_turn
-    if not 1 <= selected <= len(turns):
+    if selected > len(turns):
         msg = f"Cannot fork subagent at turn {selected}: only {len(turns)} completed turn(s) available."
         raise SessionForkError(msg)
     prefix = tuple(tuple(turn) for turn in turns[:selected])
@@ -209,7 +214,7 @@ def _read_subagent_fork_history(
         if reason := copy_refusal_reason(run, pruned):
             msg = f"Cannot fork subagent: its session history contains {reason}."
             raise SessionForkError(msg)
-    return SubagentForkCut(source, selected, prefix)
+    return SubagentForkCut(source.subagent_id, prefix)
 
 
 async def verify_subagent_fork_history(
