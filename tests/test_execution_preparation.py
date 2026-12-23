@@ -112,6 +112,7 @@ async def _prepare_common(
     *,
     thread_history: Sequence[ResolvedVisibleMessage] | None,
     current_sender_id: str | None = None,
+    transient_context_messages: Sequence[Message] = (),
     **options: Any,  # noqa: ANN401
 ) -> PreparedExecutionContext:
     """Run ``prepare_execution_context`` for a reply with no system prompt and no tools.
@@ -138,7 +139,8 @@ async def _prepare_common(
             history_settings=inputs.history_settings,
             runtime_paths=_runtime_paths(Path("/nonexistent")),
             pruned_tool_output_version=1,  # This request has no lookup tool.
-            **({"transient_context_messages": ()} | options),
+            transient_context_messages=transient_context_messages,
+            **options,
         )
 
 

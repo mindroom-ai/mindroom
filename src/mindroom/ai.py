@@ -215,28 +215,19 @@ def _compose_current_turn_prompt(
     model_prompt: str | None,
 ) -> str:
     """Build the current-turn user message, which holds no transient context."""
-    prompt_chunks: list[str] = []
-    if raw_prompt:
-        prompt_chunks.append(raw_prompt)
-    model_prompt_tail = _model_prompt_tail_after_raw_prompt(raw_prompt=raw_prompt, model_prompt=model_prompt)
-    if model_prompt_tail:
-        prompt_chunks.append(model_prompt_tail)
-
-    return "\n\n".join(prompt_chunks)
-
-
-def _model_prompt_tail_after_raw_prompt(*, raw_prompt: str, model_prompt: str | None) -> str:
-    """Return model-only additions after the raw user prompt prefix."""
     if not model_prompt:
-        return ""
-    model_prompt_tail = strip_user_turn_time_prefix(model_prompt)
-    normalized_raw_prompt = raw_prompt.strip()
-    normalized_model_prompt_tail = model_prompt_tail.strip()
-    if raw_prompt and normalized_model_prompt_tail == normalized_raw_prompt:
-        return ""
-    if raw_prompt and normalized_model_prompt_tail.startswith(f"{normalized_raw_prompt}\n\n"):
-        return normalized_model_prompt_tail[len(normalized_raw_prompt) + 2 :].lstrip()
-    return model_prompt_tail
+        return raw_prompt
+    tail = strip_user_turn_time_prefix(model_prompt)
+    if not raw_prompt:
+        return tail
+    normalized_raw = raw_prompt.strip()
+    normalized_tail = tail.strip()
+    if normalized_tail == normalized_raw:
+        return raw_prompt
+    prefix = f"{normalized_raw}\n\n"
+    if normalized_tail.startswith(prefix):
+        tail = normalized_tail[len(prefix) :].lstrip()
+    return f"{raw_prompt}\n\n{tail}" if tail else raw_prompt
 
 
 type _RunStart = Callable[

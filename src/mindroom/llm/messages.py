@@ -128,7 +128,7 @@ def is_transient_context(text: object) -> bool:
 
 
 def is_standing_turn_context(message: Message) -> bool:
-    """Return whether the context should stay verbatim for the whole turn."""
+    """Return whether the context stays verbatim for the turn or the current attempt."""
     return message.is_turn_context and not is_consumable_runtime_event(message)
 
 

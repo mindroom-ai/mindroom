@@ -1908,29 +1908,28 @@ class TestUserIdPassthrough:
     ) -> None:
         """A switch for the current response rebuilds the agent and continues the same task under a fresh run id."""
         config, runtime_paths = _bound(tmp_path)
-        _install(monkeypatch, _switch("call-switch", "default", "after-toolcall"), answer("Finished the task."))
+        model = _install(monkeypatch, _switch("call-switch", "default", "after-toolcall"), answer("Finished the task."))
         run_ids: list[str] = []
 
         async def note_attempt(run_id: str, _model_name: str) -> None:
             run_ids.append(run_id)
 
-        with patch("mindroom.ai._prepare_agent_and_prompt", new=AsyncMock(wraps=_prepare_agent_and_prompt)) as prepare:
-            response = await _respond(
-                make_turn_context("general", session_id="session1", run_id="run-1"),
-                config,
-                runtime_paths,
-                model_prompt="test\n\nUse attachment att_1.",
-                show_tool_calls=False,
-                sinks=TurnSinks(on_attempt_start=note_attempt),
-            )
+        response = await _respond(
+            make_turn_context("general", session_id="session1", run_id="run-1"),
+            config,
+            runtime_paths,
+            model_prompt="test\n\nUse attachment att_1.",
+            show_tool_calls=False,
+            sinks=TurnSinks(on_attempt_start=note_attempt),
+        )
 
         assert response.text == "Finished the task."
-        assert prepare.await_count == 2
-        first, switched = (call.args[0] for call in prepare.await_args_list)
-        assert first.prompt == switched.prompt == "test"
-        assert first.model_prompt == switched.model_prompt == "test\n\nUse attachment att_1."
-        [notice] = switched.runtime_context_messages
-        assert notice.meta.runtime_event == "attempt"
+        first, switched = model.requests
+        assert not any(message.meta.runtime_event == "attempt" for message in first.messages)
+        [notice] = [message for message in switched.messages if message.meta.runtime_event == "attempt"]
+        assert switched.messages[-1] == notice
+        assert first.messages[-1].content == switched.messages[-2].content == "test\n\nUse attachment att_1."
+        assert notice.is_turn_context
         assert "You are `default`: continue the same task now" in notice.get_content_string()
         assert run_ids[0] == "run-1"
         assert len(run_ids) == 2

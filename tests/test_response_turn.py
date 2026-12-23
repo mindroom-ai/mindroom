@@ -1027,9 +1027,8 @@ async def test_a_second_cancel_waits_for_the_interrupted_record_store(monkeypatc
     assert stored == ["run-1"]
 
 
-@pytest.mark.parametrize("wake_folded", [False, True])
-def test_continuation_advances_and_resets_turn_state(wake_folded: bool) -> None:
-    """A model-switch attempt is dropped, and the turn reruns with the continuation prompt."""
+def test_continuation_advances_and_resets_turn_state() -> None:
+    """A model switch drops the spent attempt and carries its finished tools and the switch notice forward."""
     recorder = _FakeTurnRecorder()
     notices: list[str | None] = []
     live_at_start: list[object] = []
@@ -1045,7 +1044,6 @@ def test_continuation_advances_and_resets_turn_state(wake_folded: bool) -> None:
         run.attempt = _FixedAttempt()
         notices.append(continuation.notice)
         if len(notices) == 1:
-            run.record.record_folded_tool_calls((), prompt_folded=wake_folded)
             return CompletedAttempt(
                 attempt_run_id="run-1",
                 tool_executions=(_model_switch_execution("after-toolcall"),),
@@ -1183,15 +1181,14 @@ def test_an_interrupted_retry_keeps_its_stored_prompt_verbatim_after_the_wake_fo
 def test_an_empty_run_s_retry_runs_under_a_run_id_of_its_own() -> None:
     """The retry never reuses the empty attempt's run id, whose usage the retry's save would replace.
 
-    A scoped fold changes the retry's prompt, but not its history boundary. The turn records the run that answered.
+    The turn records the run that answered.
     """
     recorder = _FakeTurnRecorder()
     attempts: list[TurnContinuationRunState] = []
 
-    async def _attempt(run: TurnRunState, continuation: TurnContinuationRunState) -> CompletedAttempt:
+    async def _attempt(_run: TurnRunState, continuation: TurnContinuationRunState) -> CompletedAttempt:
         attempts.append(continuation)
         if len(attempts) == 1:
-            run.record.record_folded_tool_calls((), prompt_folded=True)
             return CompletedAttempt(is_empty=True, attempt_run_id=continuation.active_run_id)
         return CompletedAttempt(response_text="Answer.", attempt_run_id=continuation.active_run_id)
 

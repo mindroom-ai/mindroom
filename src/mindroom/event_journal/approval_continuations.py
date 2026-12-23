@@ -489,7 +489,7 @@ def _from_rows(
         )
     ):
         budget = ScheduledHistoryBudget(limit=0, source_event_id=span.sources.logical_source_event_ids[-1])
-    facts = {name: _tuples(stored[name]) for name in _CONTEXT_FIELDS if name in stored}
+    facts: dict[str, Any] = {name: _tuples(stored[name]) for name in _CONTEXT_FIELDS if name in stored}
     facts |= {
         "execution_identity": parse_tool_execution_identity_payload(
             stored["execution_identity"],
@@ -527,7 +527,7 @@ def _from_rows(
         "turn_id": stored.get("turn_id") or str(row["approval_id"]),
     }
     return ApprovalContinuation(
-        **cast("dict[str, Any]", facts),
+        **facts,
         approval_id=str(row["approval_id"]),
         entity_name=reply.entity_name,
         room_id=reply.room_id,
