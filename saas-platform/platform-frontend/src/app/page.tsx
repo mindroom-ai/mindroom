@@ -205,7 +205,7 @@ const ctaClass = 'items-center justify-center gap-2 whitespace-nowrap font-[650]
 const primaryCtaClass = 'bg-brand-600 text-white hover:bg-brand-700 dark:bg-brand-400 dark:text-brand-950 dark:hover:bg-brand-300'
 const secondaryCtaClass = 'bg-white/55 hover:bg-white/75 dark:ring-1 dark:ring-white/20 dark:ring-inset'
 const heroCtaClass = `inline-flex ${ctaClass} h-[50px] rounded-[14px] px-[22px]`
-// At night these buttons lie on the bright horizon and the waves, so their ground is dark.
+// At night these buttons lie on moonlit waves and rocks, so their ground is dark.
 const heroSecondaryCtaClass = `${heroCtaClass} ${secondaryCtaClass} dark:bg-brand-950/60 dark:hover:bg-brand-950/75`
 // Pixel spacing keeps the nav within a phone viewport when browser text is enlarged.
 const navContainerClass = 'mx-auto max-w-7xl px-[20px] lg:px-8'
@@ -527,7 +527,7 @@ export default function LandingPage() {
         </div>
       </nav>
 
-      <section className="paint relative -mt-[72px] overflow-hidden bg-[#b89bcc] dark:bg-[#03274a]">
+      <section className="paint relative -mt-[72px] overflow-hidden bg-[#b7a7c4] dark:bg-[#111b42]">
         <div className="relative flow-root lg:min-h-[max(49.5vw,min(100svh_-_62px,72vw))]">
           <div className={`${containerClass} relative z-10`}>
             <div className="pt-28 lg:w-[min(590px,42vw)] lg:pb-10">
@@ -556,7 +556,7 @@ export default function LandingPage() {
           </div>
           <PaintedHouse />
         </div>
-        <div className="paint bg-[#215867] text-[0.9375rem] font-[550] text-cream [--focus-ring:var(--color-cream)] dark:bg-[#0c2c40]">
+        <div className="paint bg-[#2f5566] text-[0.9375rem] font-[550] text-cream [--focus-ring:var(--color-cream)] dark:bg-[#0d1d36]">
           <div className={`${containerClass} flex flex-wrap items-center justify-between gap-x-7 gap-y-2 pt-[18px] pb-[22px]`}>
             <ul className="flex flex-wrap gap-x-7 gap-y-2">
               {heroFacts.map((fact) => <li key={fact}>{fact}</li>)}
