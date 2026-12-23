@@ -5,10 +5,10 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import TYPE_CHECKING
 
-if TYPE_CHECKING:
-    from pydantic import JsonValue
+from pydantic import JsonValue  # noqa: TC002 - TypeAdapter resolves annotations at runtime.
+
+_BAD_TEXT = re.compile(r"[\x00\ud800-\udfff]")
 
 OWNER = "owner"
 SYSTEM = "system"
@@ -108,6 +108,8 @@ class CoordScope:
 
     scope_id: str
     owner_agent: str
+    recipient: str
+    authority: dict[str, JsonValue]
     room_id: str
     thread_id: str | None
     requester_user_id: str
@@ -124,6 +126,7 @@ class CoordScope:
     created_at: str
     updated_at: str
     closed_at: str | None
+    source_event_id: str | None
 
 
 @dataclass(frozen=True)
@@ -134,6 +137,7 @@ class CoordMember:
     member_name: str
     subagent_id: str | None
     agent_name: str
+    request: dict[str, JsonValue]
     role: MemberRole
     status: MemberStatus
     generation: int
@@ -167,19 +171,6 @@ class CoordEvent:
 
 
 @dataclass(frozen=True)
-class CoordSubscription:
-    """What a parked member is waiting for."""
-
-    scope_id: str
-    member_name: str
-    generation: int
-    conditions: tuple[WakeCondition, ...]
-    after_seq: int
-    deadline_ms: int | None
-    created_at: str
-
-
-@dataclass(frozen=True)
 class WakeClaim:
     """A queued turn that may be dispatched once the previous turn settles."""
 
@@ -197,29 +188,13 @@ class WakeDenied:
     reason: str
 
 
-@dataclass(frozen=True)
-class QuiescenceSignal:
-    """A scope needs attention because nobody can act."""
-
-    scope_id: str
-    seq: int
-    denied_reason: str | None
-
-
 @dataclass(frozen=True, kw_only=True)
 class Effects:
     """Work for the caller to handle after the transaction commits."""
 
     wakes: tuple[WakeClaim, ...] = ()
     denied_wakes: tuple[WakeDenied, ...] = ()
-    quiescence: QuiescenceSignal | None = None
-
-
-@dataclass(frozen=True)
-class Created[T](Effects):
-    """The newly created record and any work it produced."""
-
-    value: T
+    calls_owner: bool = False
 
 
 @dataclass(frozen=True)
@@ -235,7 +210,6 @@ class ParkResult(Effects):
 
     parked: bool
     generation: int
-    subscription: CoordSubscription | None = None
     unread_events: tuple[CoordEvent, ...] = ()
 
 
@@ -262,6 +236,14 @@ class StateWriteResult(Effects):
 
 class CoordinationError(ValueError):
     """An operation could not be applied in this scope."""
+
+
+class BudgetExhaustedError(CoordinationError):
+    """A ceiling prevents the first turn from starting."""
+
+
+class DispatchNotReadyError(RuntimeError):
+    """The host is not ready to deliver this activation yet."""
 
 
 class ScopeClosedError(CoordinationError):
@@ -294,9 +276,7 @@ def wakes(conditions: tuple[WakeCondition, ...], event: CoordEvent, member: str)
     if not visible(event, member):
         return False
     kind = event.event_kind
-    if kind == CoordEventKind.TIMER_FIRED or (
-        member == OWNER and kind in (CoordEventKind.SCOPE_QUIESCENT, CoordEventKind.BUDGET_EXHAUSTED)
-    ):
+    if kind == CoordEventKind.TIMER_FIRED:
         return True
     return any(
         {
@@ -310,3 +290,32 @@ def wakes(conditions: tuple[WakeCondition, ...], event: CoordEvent, member: str)
         }[condition.kind]
         for condition in conditions
     )
+
+
+def addressed_to(event: CoordEvent, member: str) -> bool:
+    """Whether this is a peer message explicitly addressed to the member."""
+    return event.event_kind == CoordEventKind.MESSAGE and member in event.recipients and event.sender != member
+
+
+def calls_owner(event: CoordEvent) -> bool:
+    """Whether the host should arrange an owner follow-up."""
+    return addressed_to(event, OWNER) or event.event_kind in (
+        CoordEventKind.SCOPE_QUIESCENT,
+        CoordEventKind.BUDGET_EXHAUSTED,
+    )
+
+
+def clean_text[T: (str, str | None)](value: T) -> T:
+    """Replace characters that cannot be written as text on both backends."""
+    return value if value is None else _BAD_TEXT.sub("\ufffd", value)
+
+
+def clean_json(value: JsonValue) -> JsonValue:
+    """Clean text within a JSON value before writing it."""
+    if isinstance(value, str):
+        return clean_text(value)
+    if isinstance(value, list):
+        return [clean_json(item) for item in value]
+    if isinstance(value, dict):
+        return {clean_text(key): clean_json(item) for key, item in value.items()}
+    return value

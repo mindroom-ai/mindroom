@@ -7,9 +7,9 @@ import sqlite3
 from contextlib import closing, contextmanager
 from functools import lru_cache
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, LiteralString, Protocol, cast
+from typing import TYPE_CHECKING, Any, LiteralString, cast
 
-from mindroom.coordination.models import CoordinationError
+from mindroom.coordination.models import CoordinationError, clean_text
 from mindroom.postgres_utils import (
     acquire_postgres_pool,
     ensure_postgres_schema,
@@ -22,14 +22,16 @@ from mindroom.sqlite_utils import begun, enter_wal
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
-    from psycopg import Connection
+    from psycopg import Connection, Cursor
     from psycopg_pool import ConnectionPool
 
     from mindroom.config.database import ResolvedStoreDatabase
+    from mindroom.tool_jobs.conversation_key import ConversationKey
 
 _SCHEMA = """
 CREATE TABLE coord_scopes (
     scope_id TEXT COLLATE "C" PRIMARY KEY, owner_agent TEXT COLLATE "C" NOT NULL,
+    recipient TEXT COLLATE "C" NOT NULL, authority_json TEXT NOT NULL, source_event_id TEXT,
     room_id TEXT COLLATE "C" NOT NULL, thread_id TEXT COLLATE "C", requester_user_id TEXT COLLATE "C" NOT NULL,
     silent INTEGER NOT NULL DEFAULT 0, title TEXT NOT NULL DEFAULT '', status TEXT COLLATE "C" NOT NULL,
     max_cost_usd DOUBLE PRECISION, spent_cost_usd DOUBLE PRECISION NOT NULL DEFAULT 0,
@@ -37,10 +39,10 @@ CREATE TABLE coord_scopes (
     max_wakes_per_member BIGINT NOT NULL DEFAULT 12, max_ping_pong_turns BIGINT NOT NULL DEFAULT 6,
     quiescence_notified_seq BIGINT NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, closed_at TEXT
 );
-CREATE INDEX coord_conversation ON coord_scopes (room_id, thread_id, owner_agent, requester_user_id, silent, status);
+CREATE INDEX coord_conversation ON coord_scopes (room_id, thread_id, recipient, requester_user_id, silent, status);
 CREATE TABLE coord_members (
     scope_id TEXT COLLATE "C" NOT NULL REFERENCES coord_scopes ON DELETE CASCADE,
-    member_name TEXT COLLATE "C" NOT NULL, subagent_id TEXT, agent_name TEXT NOT NULL,
+    member_name TEXT COLLATE "C" NOT NULL, subagent_id TEXT, agent_name TEXT NOT NULL, request_json TEXT NOT NULL,
     role TEXT COLLATE "C" NOT NULL DEFAULT 'worker', status TEXT COLLATE "C" NOT NULL,
     generation BIGINT NOT NULL DEFAULT 0, active_activation_id TEXT COLLATE "C", settling_activation_id TEXT COLLATE "C",
     wake_count BIGINT NOT NULL DEFAULT 0, spent_cost_usd DOUBLE PRECISION NOT NULL DEFAULT 0, max_cost_usd DOUBLE PRECISION,
@@ -86,16 +88,7 @@ def _render(schema: str, statement: str) -> LiteralString:
     )
 
 
-class Rows(Protocol):
-    """The part of a cursor shared by both databases."""
-
-    def fetchone(self) -> dict[str, Any] | None:
-        """Return the next row, if present."""
-
-    def fetchall(self) -> list[dict[str, Any]]:
-        """Return the remaining rows."""
-
-
+type Rows = sqlite3.Cursor | Cursor[dict[str, Any]]
 type Execute = Callable[[str, tuple[object, ...]], Rows]
 
 
@@ -199,6 +192,28 @@ class Database:
                 return action(execute)
 
         return run_with_retry(run) if self.pool is not None else run()
+
+    def rows(self, statement: str, *params: object) -> list[dict[str, Any]]:
+        """Read a projection that does not need a scope lock."""
+        with self.read() as execute:
+            return execute(statement, params).fetchall()
+
+    def has_waiting_scope(self, key: ConversationKey) -> bool:
+        """Look up a parked member in the given conversation."""
+        thread = "s.thread_id IS NULL" if key.thread_id is None else "s.thread_id = ?"
+        params = () if key.thread_id is None else (clean_text(key.thread_id),)
+        return bool(
+            self.rows(
+                f"""SELECT 1 FROM coord_scopes s JOIN coord_members m ON s.scope_id = m.scope_id
+                WHERE s.recipient = ? AND s.room_id = ? AND s.requester_user_id = ? AND s.silent = ?
+                AND s.status = 'open' AND m.status = 'parked' AND {thread} LIMIT 1""",  # noqa: S608
+                clean_text(key.recipient),
+                clean_text(key.room_id),
+                clean_text(key.requester_id),
+                int(key.silent),
+                *params,
+            ),
+        )
 
     def close(self) -> None:
         """Release the pool reference."""
