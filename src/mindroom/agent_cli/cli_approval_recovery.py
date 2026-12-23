@@ -70,7 +70,7 @@ __all__ = ["ApprovalTurn", "continue_cli_approval"]
 
 @dataclass(frozen=True)
 class ApprovalTurn:
-    """A prepared turn that reports an approved call's decision or result."""
+    """The prepared turn a reply goes on with after its approval, or after the hidden call it approved ran by itself."""
 
     ctx: ResponseTurnContext
     presentation: CollectedStreamPresentation
