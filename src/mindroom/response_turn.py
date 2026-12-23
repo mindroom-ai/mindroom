@@ -547,7 +547,8 @@ class TurnSinks:
 class TurnResume:
     """Where a resumed turn starts: its paused run, if any, and the attempts it has spent.
 
-    ``predecessor`` is the saved run a fresh attempt replaces after a model switch or an external approval.
+    ``predecessor`` is the saved run whose approved ``mindroom-agent`` call ran by itself. A fresh attempt takes its
+    place and answers with that call's result.
     """
 
     paused: PausedRun | None = None
@@ -671,16 +672,20 @@ class PausedAnswer:
 
 @dataclass(frozen=True)
 class PausedRun:
-    """The saved run and decisions with which a reply's first attempt continues."""
+    """The saved run and decisions with which a turn's first attempt continues."""
 
     record: RunRecord
     model: TurnModel
     calls: tuple[ApprovalCall, ...]
+    # The toolkits the approved calls need, which the rebuilt agent must offer again.
     required_tool_names: tuple[str, ...]
     answer: PausedAnswer
     replay_history: bool
+    # Whether the run saves its work before each request. Without it, the row stays paused while an approved call runs.
     checkpoints: bool = False
+    # The owner's last check, once the agent is built and before any approved call runs. It raises to refuse them.
     before_resume: Callable[[AgentBuild], Awaitable[None]] | None = None
+    # What the owner adds to the run's record as it is stored, such as the goal its approval started.
     before_persist: Callable[[AnyRunRecord], Awaitable[None]] | None = None
 
 
