@@ -33,6 +33,7 @@ from tests.delegation_helpers import (
     direct_failure_text,
     native_delegation_config,
     respond,
+    subagent_id_from_result,
 )
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import entity_ids
@@ -414,7 +415,7 @@ async def test_follow_up_reauthorizes_the_saved_model(
 
     with tool_runtime_context(context):
         first = await tools.run_subagent("Report", agent_name="worker", model="fast@high")
-        subagent_id = json.loads(str(first))["receipt"].split("Subagent ID: ")[1]
+        subagent_id = subagent_id_from_result(first)
         assert "Follow-up" in await follow(subagent_id, "allowed")
         live = config.model_copy(deep=True)
         live.agents["leader"].default_subagent_model, live.agents["leader"].allowed_subagent_models = "plain", ["plain"]
@@ -437,6 +438,56 @@ async def test_follow_up_reauthorizes_the_saved_model(
                 == refusal
             )
     assert len(child_model.requests) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("native", [False, True], ids=["direct", "native"])
+async def test_follow_up_model_override_replaces_the_saved_choice(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    restricted_config: Config,
+    native: bool,
+) -> None:
+    """The new choice needs its own permission and becomes the default for this child only."""
+    config, paths, owner = restricted_config, _runtime_paths(tmp_path), _identity()
+    config.models["plain"] = ModelConfig(provider="anthropic", id="test-alternate")
+    set_thread_model_override(
+        paths,
+        thread_id="$thread",
+        model_name="default@high",
+        entity_names=("worker",),
+        config=config,
+    )
+    child_model = ScriptedModel([answer("First"), answer("Switched"), answer("Still switched")])
+    providers = ScriptedAgents({"worker": child_model, "leader": ScriptedModel([])})
+    providers.install(monkeypatch)
+    context = _delegate_runtime_context(config, paths, execution_identity=owner)
+    owner = context.execution_identity
+    leader = DelegatingLeader(config, paths, owner, providers)
+    tools = DelegateTools("leader", paths, config, tmp_path, owner, delegation_executor=default_delegation_executor())
+
+    async def follow(turn: str, *, model: str | None = None) -> str:
+        if native:
+            call = tool_call("continue_subagent", turn, subagent_id=subagent_id, message=turn, model=model)
+            run = await leader.reply(calls(call), answer("Done"), run_id=turn)
+            return str(answer_of(run, turn).content)
+        result = await tools.continue_subagent(subagent_id, turn, model=model)
+        return direct_failure_text(result) if isinstance(result, ToolOutcome) else str(result)
+
+    with tool_runtime_context(context):
+        first = await tools.run_subagent("Report", agent_name="worker", model="fast@high")
+        subagent_id = subagent_id_from_result(first)
+        original = await load_subagent(subagent_id, owner=owner, config=config, runtime_paths=paths, depth=0)
+        assert "model is not allowed" in await follow("denied", model="plain")
+        assert len(child_model.requests) == 1
+        config.agents["leader"].allowed_subagent_models = ["fast", "plain"]
+        assert "Switched" in await follow("switch", model="plain")
+        assert "Still switched" in await follow("keep")
+        child = await load_subagent(subagent_id, owner=owner, config=config, runtime_paths=paths, depth=0)
+    assert (child.session_id, child.requested_model_name) == (original.session_id, "plain")
+    assert resolve_thread_model_override(paths, "$thread", config=config).active == {"worker": "default@high"}
+    assert [ref for ref in providers.built_models if ref != "default"] == ["fast@high", "plain", "plain"]
+    assert [m.content for m in child_model.requests[-1].messages if m.role == "assistant"] == ["First", "Switched"]
 
 
 @pytest.mark.asyncio
@@ -466,7 +517,7 @@ async def test_follow_up_does_not_disclose_a_removed_reasoning_level(
     with tool_runtime_context(context):
         result = await tools.run_subagent("Report", agent_name="worker", model="fast@high")
         assert "First" in str(result)
-        subagent_id = json.loads(str(result))["receipt"].split("Subagent ID: ")[1]
+        subagent_id = subagent_id_from_result(result)
         live = config.model_copy(deep=True)
         live.models["fast"].reasoning = ReasoningConfig(levels=["low"], default="low")
         assert direct_failure_text(await tools.continue_subagent(subagent_id, "Next")) == (
@@ -501,7 +552,10 @@ def test_tool_schemas_only_add_the_self_copy_note_when_configured(tmp_path: Path
     assert "Omit model on self-copies" not in delegate + workflow
     config.agents["leader"].default_subagent_model = "default"
     note = "Omit model on self-copies to use default unless the profile sets it."
-    assert descriptions() == (f"{delegate} {note}", f"{workflow}\n{note}")
+    assert descriptions() == (
+        f"{delegate} Fresh self-copy default: default (unless the profile sets it).",
+        f"{workflow}\n{note}",
+    )
     config.agents["leader"].delegate_to = ["worker"]
     assert descriptions() == (delegate.replace(" [self-copy default]", ""), f"{workflow}\n{note}")
 
