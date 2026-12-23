@@ -43,6 +43,7 @@ from mindroom.delegation.records import DelegationRecordLocator, DelegationRecor
 from mindroom.delegation.recovery import cancel_approval_delegations
 from mindroom.delegation.sessions import load_retained_subagent_turn, reserve_subagent_turn
 from mindroom.delegation.state import DELEGATION_STATE_KEY, DelegationState, child_execution_identity
+from mindroom.delegation.storage import open_child_storage
 from mindroom.history.storage import append_compaction_chunk, new_scope_session, read_chunk_basis
 from mindroom.history.types import HistoryScope
 from mindroom.llm.errors import ModelOutputLimitError, ProviderError
@@ -1613,6 +1614,7 @@ async def test_fork_waits_for_its_approval_and_resume_does_not_copy_again(
         )
         [source] = DelegationState.from_metadata(_parent_record(base, paths, identity, "source-run").metadata).children
         config = _config(paths, gate_delegation=True)
+        storage = open_child_storage(config, paths, child_execution_identity(source))
         leader = ScriptedModel(
             [
                 calls(tool_call("run_subagent", "fork", task="Branch", fork_of=source.subagent_id[:8])),
@@ -1633,6 +1635,7 @@ async def test_fork_waits_for_its_approval_and_resume_does_not_copy_again(
         assert not DelegationState.from_metadata(
             _parent_record(config, paths, identity, "parent-run").metadata,
         ).children
+        assert [session_id for session_id, _ in storage.list_updated_sessions(since=0)] == [source.session_id]
         assert len(code.requests) == 1
         paused = await _approve_the_child_s_pending_call(config, paths, gated, "allow-fork")
         assert isinstance(paused, PausedAttempt)
@@ -1644,6 +1647,12 @@ async def test_fork_waits_for_its_approval_and_resume_does_not_copy_again(
     [fork] = DelegationState.from_metadata(_parent_record(config, paths, identity, "parent-run").metadata).children
     assert fork.forked_from_subagent_id == source.subagent_id
     assert fork.result == "Branched"
+    assert [
+        message.content
+        for run in storage.list_runs(fork.session_id)
+        for message in run.messages
+        if message.role == "assistant" and not message.tool_calls
+    ] == ["Source evidence", "Branched"]
     for request in code.requests[1:]:
         assert [m.content for m in request.messages if m.role == "assistant" and not m.tool_calls] == [
             "Source evidence",

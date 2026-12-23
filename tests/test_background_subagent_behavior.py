@@ -63,7 +63,13 @@ from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_function import POLICY_CONFIRMATION_APPROVAL_TYPE
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from tests.access_schema_support import with_responder_access
-from tests.delegation_helpers import ScriptedAgents, _delegate_runtime_context, _runtime_paths, registered_report_tool
+from tests.delegation_helpers import (
+    ScriptedAgents,
+    _delegate_runtime_context,
+    _runtime_paths,
+    registered_report_tool,
+    subagent_id_from_result,
+)
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.reply_span_helpers import reply_span, seed_finished_reply
 from tests.scripted_agent_helpers import PROBE_TOOL, registered_probe_tools
@@ -316,9 +322,9 @@ async def test_a_waiting_parent_reads_the_childs_answer_and_a_follow_up_continue
     await conversation.open(answer("First answer"), answer("Second answer"))
     try:
         reply = await conversation.reply(_delegate("first"), answer("Done"))
-        first = json.loads(str(answer_of(reply, "first").content))
-        assert first["result"] == "First answer"
-        subagent_id = first["receipt"].rsplit("Subagent ID: ", 1)[1].strip()
+        first = answer_of(reply, "first").content
+        assert json.loads(str(first))["result"] == "First answer"
+        subagent_id = subagent_id_from_result(first)
         follow_up = calls(tool_call("continue_subagent", "again", subagent_id=subagent_id, message="And now?"))
         second = json.loads(str(answer_of(await conversation.reply(follow_up, answer("Done")), "again").content))
         assert second["result"] == "Second answer"
@@ -1560,7 +1566,7 @@ async def test_fork_job_does_not_leave_history_if_it_cannot_start(
     await conversation.open(answer("Source evidence"))
     try:
         source = await conversation.reply(_delegate("source"), answer("Source ready"))
-        subagent_id = json.loads(str(answer_of(source, "source").content))["receipt"].split("Subagent ID: ")[1]
+        subagent_id = subagent_id_from_result(answer_of(source, "source").content)
         after = AsyncMock(wraps=hooks_after_delegation)
         monkeypatch.setattr(delegation_execution, "after_delegation", after)
         if veto:
@@ -1629,7 +1635,7 @@ async def test_fork_history_is_durable_when_the_job_first_reserves_its_handle(
 
     try:
         source = await conversation.reply(_delegate("source"), answer("Source ready"))
-        subagent_id = json.loads(str(answer_of(source, "source").content))["receipt"].split("Subagent ID: ")[1]
+        subagent_id = subagent_id_from_result(answer_of(source, "source").content)
         with monkeypatch.context() as patch:
             patch.setattr(delegation_execution, "reserve_child_turn", stop_after_reservation)
             fork_call = tool_call(
@@ -2168,8 +2174,7 @@ async def test_two_follow_ups_to_one_subagent_in_one_step_run_once(
     await conversation.open(answer("First answer"), [Await(release.wait), *answer("Follow-up answer")], answer("Never"))
     try:
         reply = await conversation.reply(_delegate("first"), answer("Done"))
-        first = json.loads(str(answer_of(reply, "first").content))
-        subagent_id = first["receipt"].rsplit("Subagent ID: ", 1)[1].strip()
+        subagent_id = subagent_id_from_result(answer_of(reply, "first").content)
         monkeypatch.setattr(delegate_tools, "resolve_follow_up_target", resolve_together)
         monkeypatch.setattr(delegation_execution, "reserve_child_turn", reserve_new)
         record = await conversation.reply(

@@ -111,6 +111,13 @@ def direct_failure_text(result: object) -> str:
     return result.content
 
 
+def subagent_id_from_result(result: object) -> str:
+    """Read the stable handle from a successful delegation's receipt."""
+    assert isinstance(result, str), result
+    receipt = json.loads(result)["receipt"]
+    return receipt.rsplit("Subagent ID: ", 1)[1].strip()
+
+
 def _runtime_paths(storage_path: Path) -> RuntimePaths:
     """Create explicit runtime paths for delegate-tool agent creation tests."""
     return resolve_runtime_paths(

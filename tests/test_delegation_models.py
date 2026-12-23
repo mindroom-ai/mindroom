@@ -33,6 +33,7 @@ from tests.delegation_helpers import (
     direct_failure_text,
     native_delegation_config,
     respond,
+    subagent_id_from_result,
 )
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import entity_ids
@@ -414,7 +415,7 @@ async def test_follow_up_reauthorizes_the_saved_model(
 
     with tool_runtime_context(context):
         first = await tools.run_subagent("Report", agent_name="worker", model="fast@high")
-        subagent_id = json.loads(str(first))["receipt"].split("Subagent ID: ")[1]
+        subagent_id = subagent_id_from_result(first)
         assert "Follow-up" in await follow(subagent_id, "allowed")
         live = config.model_copy(deep=True)
         live.agents["leader"].default_subagent_model, live.agents["leader"].allowed_subagent_models = "plain", ["plain"]
@@ -475,7 +476,7 @@ async def test_follow_up_model_override_replaces_the_saved_choice(
 
     with tool_runtime_context(context):
         first = await tools.run_subagent("Report", agent_name="worker", model="fast@high")
-        subagent_id = json.loads(str(first))["receipt"].split("Subagent ID: ")[1]
+        subagent_id = subagent_id_from_result(first)
         original = await load_subagent(subagent_id, owner=owner, config=config, runtime_paths=paths, depth=0)
         assert "model is not allowed" in await follow("denied", model="plain")
         assert len(child_model.requests) == 1
@@ -516,7 +517,7 @@ async def test_follow_up_does_not_disclose_a_removed_reasoning_level(
     with tool_runtime_context(context):
         result = await tools.run_subagent("Report", agent_name="worker", model="fast@high")
         assert "First" in str(result)
-        subagent_id = json.loads(str(result))["receipt"].split("Subagent ID: ")[1]
+        subagent_id = subagent_id_from_result(result)
         live = config.model_copy(deep=True)
         live.models["fast"].reasoning = ReasoningConfig(levels=["low"], default="low")
         assert direct_failure_text(await tools.continue_subagent(subagent_id, "Next")) == (

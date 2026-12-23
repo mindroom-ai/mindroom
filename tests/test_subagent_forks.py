@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
@@ -13,8 +12,9 @@ from mindroom.config.models import ModelConfig, ReasoningConfig
 from mindroom.custom_tools.delegate import DelegateTools
 from mindroom.delegation.lifecycle import prepare_child_turn
 from mindroom.delegation.sessions import load_subagent, reserve_subagent_turn
-from mindroom.delegation.state import SubagentPersona, child_execution_identity
+from mindroom.delegation.state import DelegationTerminalStatus, SubagentPersona, child_execution_identity
 from mindroom.delegation.storage import open_child_storage
+from mindroom.history.run_checkpoint import INTERRUPTED_CALL_RESULT, recover_interrupted_run
 from mindroom.history.storage import append_compaction_chunk, read_chunk_basis, update_pruned_tool_outputs
 from mindroom.llm.media import Image
 from mindroom.llm.message_meta import MessageMeta, ModelProvenance
@@ -35,6 +35,7 @@ from tests.delegation_helpers import (
     direct_failure_text,
     native_delegation_config,
     registered_report_tool,
+    subagent_id_from_result,
 )
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import entity_ids
@@ -55,12 +56,6 @@ if TYPE_CHECKING:
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 
-def _handle(result: object) -> str:
-    if not isinstance(result, str):
-        pytest.fail(direct_failure_text(result))
-    return json.loads(result)["receipt"].split("Subagent ID: ")[1]
-
-
 @dataclass
 class _ForkTools:
     config: Config
@@ -71,6 +66,25 @@ class _ForkTools:
 
     async def child(self, subagent_id: str) -> DelegationChild:
         return await load_subagent(subagent_id, owner=self.owner, config=self.config, runtime_paths=self.paths, depth=0)
+
+    async def reserve_source(self, status: DelegationTerminalStatus = "completed") -> DelegationChild:
+        source = prepare_child_turn(
+            "leader",
+            "worker",
+            "Source",
+            owner=self.owner,
+            config=self.config,
+            runtime_paths=self.paths,
+            depth=0,
+            budget_monitor=None,
+            model=None,
+            agent_mode="standard",
+            previous=None,
+            persona=None,
+        )
+        source.status = status
+        await reserve_subagent_turn(source, owner=self.owner, runtime_paths=self.paths)
+        return source
 
     def storage(self, child: DelegationChild) -> ConversationStore:
         return open_child_storage(self.config, self.paths, child_execution_identity(child))
@@ -86,7 +100,7 @@ def fork_tools(tmp_path: Path) -> Iterator[_ForkTools]:
                 delegate_to=["leader", "worker"],
                 allowed_subagent_models=["default", "other"],
             ),
-            "worker": AgentConfig(display_name="Worker", tools=["report", "thread_model"]),
+            "worker": AgentConfig(display_name="Worker", tools=["report"]),
         },
         models={
             "default": ModelConfig(provider="openai", id="source-model"),
@@ -135,11 +149,13 @@ async def test_fork_copies_completed_turns_without_running_their_tools(
         args = {"task": task, "fork_of": source_id[:8], "model": "other@high", "at_turn": turn}
         if native:
             reply = await leader.reply(calls(tool_call("run_subagent", task, **args)), answer("Parent"), run_id=task)
-            return _handle(answer_of(reply, task).content)
-        return _handle(await f.tools.run_subagent(task, fork_of=source_id[:8], model="other@high", at_turn=turn))
+            return subagent_id_from_result(answer_of(reply, task).content)
+        return subagent_id_from_result(
+            await f.tools.run_subagent(task, fork_of=source_id[:8], model="other@high", at_turn=turn),
+        )
 
     with tool_runtime_context(f.context):
-        source_id = _handle(await f.tools.run_subagent("Investigate", agent_name="worker"))
+        source_id = subagent_id_from_result(await f.tools.run_subagent("Investigate", agent_name="worker"))
         assert "Second finding" in str(await f.tools.continue_subagent(source_id, "Check another lead"))
         source = await f.child(source_id)
         before = f.storage(source).list_runs(source.session_id)
@@ -185,22 +201,7 @@ async def test_fork_refuses_incomplete_history_before_creating_a_child(
 ) -> None:
     """None of these replay views is a complete source for a new session."""
     f = fork_tools
-    source = prepare_child_turn(
-        "leader",
-        "worker",
-        "Source",
-        owner=f.owner,
-        config=f.config,
-        runtime_paths=f.paths,
-        depth=0,
-        budget_monitor=None,
-        model=None,
-        agent_mode="standard",
-        previous=None,
-        persona=None,
-    )
-    source.status = "completed" if damage != "cancelled" else "cancelled"
-    await reserve_subagent_turn(source, owner=f.owner, runtime_paths=f.paths)
+    source = await f.reserve_source("cancelled" if damage == "cancelled" else "completed")
     if damage != "missing":
         message = Message(role="assistant", content="Evidence")
         if damage == "inline":
@@ -246,24 +247,9 @@ async def test_fork_of_fork_keeps_multi_run_turn_boundaries_and_model_provenance
     fork_tools: _ForkTools,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """An interrupted later turn is skipped, while the two legs of a completed turn remain one cut."""
+    """Recovered work counts as a turn, while both legs of the first turn stay in one cut."""
     f = fork_tools
-    source = prepare_child_turn(
-        "leader",
-        "worker",
-        "Source",
-        owner=f.owner,
-        config=f.config,
-        runtime_paths=f.paths,
-        depth=0,
-        budget_monitor=None,
-        model=None,
-        agent_mode="standard",
-        previous=None,
-        persona=None,
-    )
-    source.status = "failed"
-    await reserve_subagent_turn(source, owner=f.owner, runtime_paths=f.paths)
+    source = await f.reserve_source("cancelled")
     session = ConversationSession(session_id=source.session_id, kind="agent", owner_id="worker")
     storage = f.storage(source)
     provenance = ModelProvenance(provider="openai", model_id="source-model")
@@ -285,22 +271,27 @@ async def test_fork_of_fork_keeps_multi_run_turn_boundaries_and_model_provenance
         first,
         run_id=source.run_id,
         status=RunStatus.cancelled,
-        messages=[Message(role="assistant", content="Not settled")],
+        messages=[Message(role="assistant", tool_calls=[tool_call("write_report", "interrupted")])],
     )
     for run in (first, second, cancelled):
         storage.save_run(session, run, record_usage=False)
+    assert recover_interrupted_run(storage, session, cancelled)
     model = ScriptedModel([answer("First fork"), answer("Nested fork")])
     providers = ScriptedAgents({"other@high": model})
     providers.install(monkeypatch)
     with tool_runtime_context(f.context):
-        branch = _handle(
-            await f.tools.run_subagent("Branch", fork_of=source.subagent_id, at_turn=1, model="other@high"),
+        branch = subagent_id_from_result(
+            await f.tools.run_subagent("Branch", fork_of=source.subagent_id, at_turn=2, model="other@high"),
         )
         nested = await f.tools.run_subagent("Nested", fork_of=branch, at_turn=1)
-        child = await f.child(_handle(nested))
+        child = await f.child(subagent_id_from_result(nested))
     assert providers.built_models == ["other@high", "other@high"]
-    request = model.requests[-1]
-    assert [m.content for m in request.messages if m.role == "assistant"] == ["First leg", "Second leg"]
+    branched, nested_request = model.requests
+    assert [(m.tool_call_id, m.content) for m in branched.messages if m.role == "tool"] == [
+        ("interrupted", INTERRUPTED_CALL_RESULT),
+    ]
+    assert not any(m.role == "tool" for m in nested_request.messages)
+    assert [m.content for m in nested_request.messages if m.role == "assistant"] == ["First leg", "Second leg"]
     seeded, *_ = f.storage(child).list_runs(child.session_id)
     assert seeded.messages[0].meta.model == provenance
     assert seeded.run_id != first.run_id
@@ -317,7 +308,7 @@ async def test_bad_fork_arguments_and_other_conversations_do_not_start_a_child(
     model = ScriptedModel([answer("Source ready")])
     ScriptedAgents({"worker": model}).install(monkeypatch)
     with tool_runtime_context(f.context):
-        source = _handle(await f.tools.run_subagent("Source", agent_name="worker"))
+        source = subagent_id_from_result(await f.tools.run_subagent("Source", agent_name="worker"))
         for result, diagnostic in (
             (await f.tools.run_subagent("Fork", at_turn=1), "requires fork_of"),
             (await f.tools.run_subagent("Fork", fork_of=source, at_turn=0), "positive integer"),
@@ -387,7 +378,7 @@ async def test_authored_forks_inherit_options_but_not_permissions(
 
     with idle_worker_cleanup_owner(), tool_runtime_context(context):
         tools = toolkit()
-        source = _handle(
+        source = subagent_id_from_result(
             await tools.run_subagent(
                 "Read",
                 minimal=True,
@@ -399,13 +390,13 @@ async def test_authored_forks_inherit_options_but_not_permissions(
             ),
         )
         original = await f.child(source)
-        fork = await f.child(_handle(await tools.run_subagent("Fork", fork_of=source)))
+        fork = await f.child(subagent_id_from_result(await tools.run_subagent("Fork", fork_of=source)))
         assert fork.persona == original.persona
         assert fork.persona is not None
         assert fork.persona.kept_skills == ("notes",)
         assert (fork.agent_mode, fork.dedicated_worker, fork.worker_resource_profile) == ("minimal", True, "large")
         override = await f.child(
-            _handle(
+            subagent_id_from_result(
                 await tools.run_subagent(
                     "Override",
                     fork_of=source,
@@ -417,7 +408,7 @@ async def test_authored_forks_inherit_options_but_not_permissions(
         assert override.agent_mode == "standard"
         assert override.persona is not None
         assert override.persona.system_prompt == "New role"
-        unlimited = _handle(await tools.run_subagent("Read", system_prompt="Unrestricted tools"))
+        unlimited = subagent_id_from_result(await tools.run_subagent("Read", system_prompt="Unrestricted tools"))
         cap = SubagentPersona(
             source_kind="inline",
             source_name="",
@@ -427,7 +418,7 @@ async def test_authored_forks_inherit_options_but_not_permissions(
         )
         narrow = toolkit(cap)
         assert "calculator" in direct_failure_text(await narrow.run_subagent("Fork", fork_of=source))
-        capped = await f.child(_handle(await narrow.run_subagent("Fork", fork_of=unlimited)))
+        capped = await f.child(subagent_id_from_result(await narrow.run_subagent("Fork", fork_of=unlimited)))
         assert capped.persona is not None
         assert capped.persona.tools == ("shell",)
         caller.tools = ["shell"]
@@ -455,7 +446,7 @@ async def test_prompt_only_caller_does_not_author_an_unmodified_fork(
         delegation_executor=default_delegation_executor(),
     )
     with tool_runtime_context(f.context):
-        source = await f.child(_handle(await tools.run_subagent("Start a configured copy")))
-        fork = await f.child(_handle(await tools.run_subagent("Branch", fork_of=source.subagent_id)))
+        source = await f.child(subagent_id_from_result(await tools.run_subagent("Start a configured copy")))
+        fork = await f.child(subagent_id_from_result(await tools.run_subagent("Branch", fork_of=source.subagent_id)))
     assert source.persona is None
     assert fork.persona is None
