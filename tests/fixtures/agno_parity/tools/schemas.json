@@ -11201,6 +11201,40 @@
       }
     ]
   },
+  "personal_status": {
+    "instructions": null,
+    "guidance": null,
+    "functions": [
+      {
+        "name": "personal_status",
+        "description": "Set or clear the requester's status, which all their agents see until it ends.\nUse it when the person clearly says what they are up to or how they are for a while, such as \"on my way\", \"tired\" or \"focus mode\", or that this is over. Never guess a mood from tone. A status the person set themselves cannot be changed.\n\n- `set`: `text` is a few words on one line; `minutes` is how long it lasts, 120 when left out, at most 10080.\n- `clear`: end a status an agent set.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "action": {
+              "type": "string",
+              "enum": [
+                "set",
+                "clear"
+              ]
+            },
+            "text": {
+              "type": "string"
+            },
+            "minutes": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "action"
+          ]
+        },
+        "strict": false,
+        "gate": null,
+        "stop_after_tool_call": false
+      }
+    ]
+  },
   "polls": {
     "instructions": null,
     "guidance": null,

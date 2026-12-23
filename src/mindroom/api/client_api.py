@@ -20,6 +20,7 @@ from mindroom.api.client_codex_usage import router as client_codex_usage_router
 from mindroom.api.composer import router as composer_router
 from mindroom.api.dictation import router as dictation_router
 from mindroom.api.github_requests import client_router as github_client_router
+from mindroom.api.personal_status import router as personal_status_router
 from mindroom.api.plugin_routes import mount_plugin_routes
 from mindroom.api.reminders import router as reminders_router
 from mindroom.api.request_body_limit import RequestBodyLimitMiddleware
@@ -51,6 +52,7 @@ CLIENT_API_ROUTERS = (
     dictation_router,
     composer_router,
     reminders_router,
+    personal_status_router,
     workspace_files_router,
     agent_profiles_router,
     client_agents_router,

@@ -152,6 +152,7 @@ _CLIENT_ORIGIN_PATHS = (
     "/api/client/agents",
     "/api/client/codex-usage",
     "/api/client/triggers",
+    "/api/personal-status",
     "/api/plugins",
     _CALL_TRANSCRIPTS_PATH,
     "/api/calls",

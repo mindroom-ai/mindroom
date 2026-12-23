@@ -410,6 +410,7 @@ Every command also works with `!` instead of `/` (`!help`), including in clients
 - `/encrypt [confirm]` - Enable end-to-end encryption for this room (irreversible, room admin only)
 - `/e2ee` - Show encryption diagnostics for this room
 - `/hi` - Show welcome message
+- `/now [<status> [45m|2h|1d]|clear]` - Tell your agents what you are up to for a while
 - `/goal <task>` - Start a persistent goal, or use /goal to inspect it
 
 <!-- OUTPUT:END -->
