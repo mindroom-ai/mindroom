@@ -1621,7 +1621,12 @@ async def test_fork_waits_for_its_approval_and_resume_does_not_copy_again(
         )
         ScriptedAgents({"leader": leader, "code": code}).install(monkeypatch)
         gated = await respond(
-            "leader", "fork", config=config, runtime_paths=paths, identity=identity, run_id="parent-run",
+            "leader",
+            "fork",
+            config=config,
+            runtime_paths=paths,
+            identity=identity,
+            run_id="parent-run",
         )
         assert isinstance(gated, PausedAttempt)
         assert gated.tools[0].call.tool_args == {"fork_of": source.subagent_id, "task": "Branch"}
@@ -1632,7 +1637,8 @@ async def test_fork_waits_for_its_approval_and_resume_does_not_copy_again(
         paused = await _approve_the_child_s_pending_call(config, paths, gated, "allow-fork")
         assert isinstance(paused, PausedAttempt)
         assert isinstance(
-            await _approve_the_child_s_pending_call(config, paths, paused, "allow-write"), CompletedApprovalRun,
+            await _approve_the_child_s_pending_call(config, paths, paused, "allow-write"),
+            CompletedApprovalRun,
         )
     assert report.written == ["written"]
     [fork] = DelegationState.from_metadata(_parent_record(config, paths, identity, "parent-run").metadata).children
