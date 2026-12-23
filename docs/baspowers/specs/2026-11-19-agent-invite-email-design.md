@@ -218,7 +218,6 @@ The link works once and expires on {expiry date, YYYY-MM-DD} (UTC).
 If you did not expect this invitation, ignore this mail.
 ```
 
-When the room is encrypted, one more line follows the expiry line: `This room is encrypted: you will not see messages sent before you joined.`
 `inviter_name` and `room_name` have non-printable characters removed and whitespace collapsed, and are cut to 80 characters.
 
 ### Address
@@ -254,7 +253,7 @@ Checks that carry this:
 Known limits:
 
 - **Without the recommended approval rule** (and with `tool_approval.default: auto_approve`) an agent can send invite mail without a card, within the caps; the asker must still have the invite right.
-- **The link is a bearer token.** Whoever holds the mail can join, and in an unencrypted room with shared history can read it at once. MindRoom cannot compare the claimant's mail address without server-admin rights. The room notice gives accountability after the fact, not prevention. Phase 2 lists the hardening.
+- **The link is a bearer token.** Whoever holds the mail can join and read the history the room makes available to invitees. MindRoom cannot compare the claimant's mail address without server-admin rights. The room notice gives accountability after the fact, not prevention. Phase 2 lists the hardening.
 - **Without SMTP** the link is in room history and in the model's context.
 - **The asker's card appears before the right is checked** (with the approval rule). The gate runs before the tool body, so an asker who may not invite approves a card and is then told the request is waiting.
 - **Plaintext code in the router's sync store.** nio's durable sync store keeps the claim event, code included, on the router's own disk. Accepted: the code is single-use and bound to the first claimant. (An earlier per-claim WAL checkpoint did not achieve hash-only storage and was removed.)
@@ -264,7 +263,7 @@ Known limits:
 - **A crash after recording `used` but before the notice** loses the notice; the invite stays recorded.
 - **An unknown Matrix-invite outcome costs a new link.** The link is revoked even if the invite went out; the thread notice says so.
 - **Store I/O is only partly offloaded.** The personal-room scan runs in a worker thread; the invite store's short SQLite transactions (2-second busy timeout) still run on the event loop.
-- **Encrypted rooms:** the newcomer cannot read messages from before they joined.
+- **Encrypted rooms:** email invites follow the [same history visibility rules as other invites](../../matrix.md#encrypt).
 - **Homeservers that need a registration token:** a newcomer cannot sign up there. They need an account on another federating homeserver, or Phase 2.
 - **Waiting requests fill the room's cap.** Members who may not invite can fill the 20 open requests of a room, five each per day. A person who may invite clears them with `revoke_email_invite`.
 - **Federation off, or a room that does not federate:** a claimant from another homeserver gets `retry` or `rejected`.
