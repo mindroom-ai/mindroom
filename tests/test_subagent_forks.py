@@ -13,7 +13,7 @@ from mindroom.config.models import ModelConfig, ReasoningConfig
 from mindroom.custom_tools.delegate import DelegateTools
 from mindroom.delegation.lifecycle import prepare_child_turn
 from mindroom.delegation.sessions import load_subagent, reserve_subagent_turn
-from mindroom.delegation.state import child_execution_identity
+from mindroom.delegation.state import SubagentPersona, child_execution_identity
 from mindroom.delegation.storage import open_child_storage
 from mindroom.history.storage import append_compaction_chunk, read_chunk_basis, update_pruned_tool_outputs
 from mindroom.llm.media import Image
@@ -24,6 +24,8 @@ from mindroom.native_compaction import AFTER_CHECKPOINT_KEY
 from mindroom.run_metadata_keys import CONTINUED_RUNS_METADATA_KEY
 from mindroom.session_storage.types import ConversationSession
 from mindroom.tool_system.runtime_context import tool_runtime_context
+from mindroom.tool_system.worker_routing import agent_workspace_root_path
+from mindroom.workers.runtime import idle_worker_cleanup_owner
 from tests.delegation_helpers import (
     ReportTools,
     ScriptedAgents,
@@ -36,7 +38,9 @@ from tests.delegation_helpers import (
 )
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import entity_ids
+from tests.minimal_agent_fixtures import agent_cli_api  # noqa: F401 - the fixture starts the minimal CLI endpoint
 from tests.test_delegation_direct_audit import _identity
+from tests.test_delegation_minimal_mode import _live_context
 from tests.tool_job_helpers import DelegatingLeader, answer_of
 
 if TYPE_CHECKING:
@@ -52,7 +56,9 @@ if TYPE_CHECKING:
 
 
 def _handle(result: object) -> str:
-    return json.loads(str(result))["receipt"].split("Subagent ID: ")[1]
+    if not isinstance(result, str):
+        pytest.fail(direct_failure_text(result))
+    return json.loads(result)["receipt"].split("Subagent ID: ")[1]
 
 
 @dataclass
@@ -330,3 +336,100 @@ async def test_bad_fork_arguments_and_other_conversations_do_not_start_a_child(
             await f.tools.run_subagent("Fork", fork_of=source),
         )
     assert len(model.requests) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("agent_cli_api")
+async def test_authored_forks_inherit_options_but_not_permissions(
+    fork_tools: _ForkTools,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Live tools and the caller's own persona cap apply even when no new persona is requested."""
+    f = fork_tools
+    caller = f.config.agents["leader"]
+    caller.tools = ["shell", "calculator"]
+    caller.dedicated_subagent_workers = True
+    paths = replace(
+        f.paths,
+        process_env={
+            **f.paths.process_env,
+            "MINDROOM_WORKER_BACKEND": "kubernetes",
+            "MINDROOM_API_KEY": "fake-test-key",
+            "MINDROOM_AGENT_CLI_PRIMARY_URL": "http://primary.test",
+            "MINDROOM_WORKER_CLEANUP_INTERVAL_SECONDS": "30",
+        },
+    )
+    context = _delegate_runtime_context(f.config, paths, execution_identity=f.owner)
+    minimal_context = _live_context(f.config, paths)
+    context = replace(
+        context,
+        orchestrator=minimal_context.orchestrator,
+        target=replace(context.target, reply_to_event_id="$parent-reply"),
+        membership_turn_id="$turn",
+    )
+    workspace = agent_workspace_root_path(paths.storage_root, "leader")
+    skill = workspace / "skills" / "notes" / "SKILL.md"
+    skill.parent.mkdir(parents=True)
+    skill.write_text("---\nname: notes\ndescription: Read notes\n---\n\nReview notes.")
+    model = ScriptedModel([answer("Ready")] * 5)
+    ScriptedAgents({"leader": model}).install(monkeypatch)
+
+    def toolkit(cap: SubagentPersona | None = None) -> DelegateTools:
+        return DelegateTools(
+            "leader",
+            paths,
+            f.config,
+            workspace,
+            f.owner,
+            persona=cap,
+            delegation_executor=default_delegation_executor(),
+        )
+
+    with idle_worker_cleanup_owner(), tool_runtime_context(context):
+        tools = toolkit()
+        source = _handle(
+            await tools.run_subagent(
+                "Read",
+                minimal=True,
+                system_prompt="Original role",
+                tools=["shell", "calculator"],
+                skills=["notes"],
+                dedicated_worker=True,
+                resource_profile="large",
+            ),
+        )
+        original = await f.child(source)
+        fork = await f.child(_handle(await tools.run_subagent("Fork", fork_of=source)))
+        assert fork.persona == original.persona
+        assert fork.persona is not None
+        assert fork.persona.kept_skills == ("notes",)
+        assert (fork.agent_mode, fork.dedicated_worker, fork.worker_resource_profile) == ("minimal", True, "large")
+        override = await f.child(
+            _handle(
+                await tools.run_subagent(
+                    "Override",
+                    fork_of=source,
+                    minimal=False,
+                    system_prompt="New role",
+                ),
+            ),
+        )
+        assert override.agent_mode == "standard"
+        assert override.persona is not None
+        assert override.persona.system_prompt == "New role"
+        unlimited = _handle(await tools.run_subagent("Read", system_prompt="Unrestricted tools"))
+        cap = SubagentPersona(
+            source_kind="inline",
+            source_name="",
+            system_prompt="Narrow caller",
+            tools=("shell",),
+            skills=("notes",),
+        )
+        narrow = toolkit(cap)
+        assert "calculator" in direct_failure_text(await narrow.run_subagent("Fork", fork_of=source))
+        capped = await f.child(_handle(await narrow.run_subagent("Fork", fork_of=unlimited)))
+        assert capped.persona is not None
+        assert capped.persona.tools == ("shell",)
+        caller.tools = ["shell"]
+        assert "no longer available" in direct_failure_text(await tools.run_subagent("Fork", fork_of=source))
+    assert len(model.requests) == 5
