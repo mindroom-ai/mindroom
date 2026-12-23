@@ -208,7 +208,6 @@ class ChildRunObservation:
     # ends, a cut-off one too; what an attempt that hands over no terminal record, such as a cancelled one, used is
     # read here. Another run's loop in this context, such as a turn one of the child's tools runs, never replaces it.
     running: RunRecord | None = None
-    # Keep the billed predecessor calls priced at approval admission in subsequent cumulative readings.
     # Keep the original chunks for redaction at the listener: a credential can span multiple text deltas.
     activity: str | None = ""
     # The ID the child's turn carries in its hooks and tool calls, also across a continuation that starts a new run.

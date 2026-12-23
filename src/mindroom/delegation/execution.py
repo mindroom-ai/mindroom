@@ -421,6 +421,7 @@ async def _execute_child(
             config,
             runtime_paths,
             include_predecessor_calls=approval_calls is not None,
+            retry_as=DelegationPendingError,
         ),
     )
     persisted = evidence.value
