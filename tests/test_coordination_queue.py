@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Literal
 
 import pytest
 
-from mindroom.coordination.models import CoordEventKind, ScopeClosedError, StaleActivationError
+from mindroom.coordination.models import CoordEventKind, CoordinationError, ScopeClosedError, StaleActivationError
 from mindroom.coordination.store import CoordinationStore
 from mindroom.coordination.wake import WakeDispatcher
 from mindroom.tool_jobs.conversation_key import ConversationKey
@@ -176,3 +176,61 @@ def test_late_mail_denial_still_calls_owner(store: CoordinationStore) -> None:
         CoordEventKind.SCOPE_QUIESCENT,
     ]
     assert store.owner_calls() == ((scope, history[-1].seq),)
+
+
+def test_owner_can_wake_a_worker_twice_after_its_wait_target_ended(store: CoordinationStore) -> None:
+    """A direct owner message can break a wait that a broadcast cannot."""
+    scope = new_scope(store)
+    b = worker(store, scope, "b")
+    a = worker(store, scope, "a")
+    store.settle_activation(scope, "b", b, outcome="completed")
+    for cycle in range(2):
+        events = store.read_inbox(scope, "a", activation_id=a)
+        store.commit_cursor(scope, "a", events[-1].seq, activation_id=a)
+        assert store.check_and_park(scope, "a", ("finished:b",), activation_id=a)
+        store.settle_activation(scope, "a", a, outcome="completed")
+        store.send(scope, "owner", ("*",), "broadcast")
+        assert not store.queued_claims()
+        store.send(scope, "owner", ("a",), f"wake {cycle}")
+        (claim,) = store.queued_claims()
+        a = claim.activation_id
+        store.mark_running(scope, "a", a, subagent_id="a")
+        assert not store.check_and_park(scope, "a", ("finished:b",), activation_id=a)
+
+
+def test_only_current_running_worker_can_stage(store: CoordinationStore) -> None:
+    """A worker cannot stage without a fence or on behalf of its successor."""
+    scope = new_scope(store)
+    old = worker(store, scope, "w")
+    with pytest.raises(StaleActivationError):
+        store.read_inbox(scope, "w")
+    assert store.check_and_park(scope, "w", ("direct",), activation_id=old)
+    mail = store.send(scope, "owner", ("w",), "wake").event
+    assert store.read_inbox(scope, "w", stage=False) == (mail,)
+    with pytest.raises(StaleActivationError):
+        store.read_inbox(scope, "w", activation_id=old)
+    store.settle_activation(scope, "w", old, outcome="completed")
+    (claim,) = store.queued_claims()
+    store.mark_running(scope, "w", claim.activation_id, subagent_id="w")
+    with pytest.raises(CoordinationError, match="staged cursor"):
+        store.commit_cursor(scope, "w", mail.seq, activation_id=claim.activation_id)
+    assert store.read_inbox(scope, "w", activation_id=claim.activation_id) == (mail,)
+    store.close_scope(scope)
+    with pytest.raises(ScopeClosedError):
+        store.read_inbox(scope, "owner")
+    assert store.read_inbox(scope, "w", stage=False)[0] == mail
+
+
+@pytest.mark.parametrize("cost", [float("nan"), float("inf"), -1.0])
+def test_costs_must_be_finite_and_nonnegative(store: CoordinationStore, cost: float) -> None:
+    """Every entry point rejects malformed costs before writing."""
+    scope = new_scope(store)
+    activation = worker(store, scope, "w")
+    with pytest.raises(CoordinationError, match="cost"):
+        new_scope(store, max_cost_usd=cost)
+    with pytest.raises(CoordinationError, match="cost"):
+        store.add_member(scope, "bad", "helper", request={}, max_cost_usd=cost)
+    with pytest.raises(CoordinationError, match="cost"):
+        store.settle_activation(scope, "w", activation, outcome="completed", cost_usd=cost)
+    assert store.get_member(scope, "w").active_activation_id == activation
+    assert not store.read_history(scope)

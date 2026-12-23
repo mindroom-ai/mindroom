@@ -18,7 +18,6 @@ from mindroom.coordination.models import (
     WakeClaim,
     WakeCondition,
     addressed_to,
-    calls_owner,
     visible,
     wakes,
 )
@@ -62,11 +61,13 @@ class _Walk:
         self.committed[name] = page[-1].seq
 
     def read_mail(self, name: str, activation: str, limit: int) -> None:
-        page = self.store.read_inbox(self.scope, name, limit=limit)
+        page = self.store.read_inbox(self.scope, name, limit=limit, activation_id=activation)
         assert page == self.unread(name, self.history())[:limit]
         self.acknowledge(name, page, activation)
 
     def park(self, name: str, activation: str, now: int) -> None:
+        if self.rng.random() < 0.8:
+            self.read_mail(name, activation, 50)
         choices = self.rng.sample(_CONDITIONS, self.rng.randint(1, 2))
         conditions = tuple(map(WakeCondition.parse, choices))
         unread = self.unread(name, self.history())
@@ -95,16 +96,16 @@ class _Walk:
         self.member_costs[name] = self.member_costs.get(name, 0) + cost
 
     def run_turn(self, name: str, activation: str, recipients: list[str], now: int) -> None:
-        match self.rng.randrange(9):
-            case 0 | 1 | 2:
+        match self.rng.randrange(18):
+            case action if action < 12:
                 self.park(name, activation, now)
-            case 3:
+            case 12:
                 self.read_mail(name, activation, self.rng.choice((1, 50)))
-            case 4:
+            case 13:
                 self.store.set_state(self.scope, name, self.rng.choice("kj"), 1, activation_id=activation)
-            case 5:
+            case 14:
                 self.store.mark_awaiting_approval(self.scope, name, activation)
-            case 6:
+            case 15 | 16:
                 self.store.send(
                     self.scope,
                     name,
@@ -121,17 +122,19 @@ class _Walk:
         name = member.member_name
         settling = member.settling_activation_id
         activation = member.active_activation_id
-        if settling is not None and self.rng.random() < 0.6:
+        if settling is not None and self.rng.random() < 0.85:
             self.settle(name, settling, self.rng.choice(("completed", "failed")), self.rng.choice((0.0, 0.01)))
             return
         if activation is None:
+            if member.status != MemberStatus.CANCELLED:
+                self.store.send(self.scope, OWNER, (name,), "nudge")
             return
         match member.status:
             case MemberStatus.QUEUED if settling is not None:
                 with pytest.raises(StaleActivationError, match="still settling"):
                     self.store.mark_running(self.scope, name, activation, subagent_id=name)
             case MemberStatus.QUEUED:
-                if self.rng.random() < 0.1:
+                if self.rng.random() < 0.04:
                     self.settle(name, activation, "failed")
                 else:
                     self.store.mark_running(self.scope, name, activation, subagent_id=name)
@@ -146,31 +149,32 @@ class _Walk:
     def step(self, now: int) -> bool:
         workers = self.workers()
         roll = self.rng.random()
-        if len(workers) < 4 and (not workers or roll < 0.06):
+        if len(workers) < 4 and (not workers or roll < 0.09):
             with suppress(BudgetExhaustedError):
                 self.store.add_member(self.scope, "abcd"[len(workers)], "helper", request={})
-        elif roll < 0.18:
+        elif roll < 0.13:
             for scope in self.store.due_scopes():
                 self.store.fire_timers(scope)
-        elif roll < 0.22:
+        elif roll < 0.16:
             self.store.recover(
                 {
                     activation
                     for member in workers
                     for activation in (member.active_activation_id, member.settling_activation_id)
-                    if activation is not None and self.rng.random() < 0.5
+                    if activation is not None and self.rng.random() < 0.8
                 },
             )
         else:
             live = [member.member_name for member in workers if member.status != MemberStatus.CANCELLED]
-            if roll < 0.34 and live:
+            if roll < 0.22 and live:
                 targets = (
                     ("*",) if self.rng.random() < 0.4 else tuple(self.rng.sample(live, self.rng.randint(1, len(live))))
                 )
                 self.store.send(self.scope, "owner", targets, "mail", topic=self.rng.choice((None, "t")))
             else:
-                member = self.rng.choice(workers)
-                if roll < 0.37:
+                busy = [member for member in workers if member.status not in _ENDED]
+                member = self.rng.choice(busy or list(workers))
+                if roll < 0.235:
                     self.store.cancel_member(self.scope, member.member_name)
                     return member.status not in _ENDED
                 self.act(member, ["owner", *live], now)
@@ -222,7 +226,12 @@ class _Walk:
         cancelled_last = cancelled and not any(member.status == MemberStatus.PARKED for member in workers)
         if workers and quiet and not self.was_quiet and not cancelled_last:
             assert any(event.event_kind == CoordEventKind.SCOPE_QUIESCENT for event in new), "owner not told"
-        calls = [event.seq for event in self.unread("owner", history) if calls_owner(event)]
+        calls = [
+            event.seq
+            for event in self.unread("owner", history)
+            if event.event_kind in (CoordEventKind.SCOPE_QUIESCENT, CoordEventKind.BUDGET_EXHAUSTED)
+            or (event.event_kind == CoordEventKind.MESSAGE and "owner" in event.recipients)
+        ]
         assert self.store.owner_calls() == (((self.scope, calls[-1]),) if calls else ())
         if self.rng.random() < 0.2:
             self.acknowledge("owner", self.store.read_inbox(self.scope, "owner"))
@@ -237,8 +246,8 @@ def test_random_walk(database: Path | ResolvedStoreDatabase, seed: int) -> None:
     with closing(CoordinationStore(database, clock_ms=lambda: now)) as store:
         scope = new_scope(
             store,
-            max_total_wakes=rng.choice((12, 40, 500)),
-            max_wakes_per_member=rng.choice((4, 12, 200)),
+            max_total_wakes=rng.choice((24, 60, 500)),
+            max_wakes_per_member=rng.choice((12, 25, 200)),
             max_ping_pong_turns=rng.choice((1, 3, 50)),
             max_cost_usd=rng.choice((None, 0.5)),
         )

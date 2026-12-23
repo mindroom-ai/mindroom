@@ -40,7 +40,7 @@ ACTIVE = (MemberStatus.QUEUED, MemberStatus.RUNNING, MemberStatus.AWAITING_APPRO
 
 
 def member_from_row(row: dict[str, Any]) -> CoordMember:
-    """Read the member record with typed status and role."""
+    """Read the member record with typed status."""
     row.update(
         status=MemberStatus(row["status"]),
         request=json.loads(row.pop("request_json")),
@@ -60,7 +60,7 @@ def event_from_row(row: dict[str, Any]) -> CoordEvent:
 
 @dataclass
 class Transaction:
-    """Read and change one scope and collect work for the caller."""
+    """Read and change one scope under its write lock."""
 
     execute: Execute
     scope_id: str
@@ -79,6 +79,7 @@ class Transaction:
             raise CoordinationError(msg)
         row.update(
             status=ScopeStatus(row["status"]),
+            quiescence_told=bool(row["quiescence_told"]),
             silent=bool(row["silent"]),
             authority=json.loads(row.pop("authority_json")),
         )
@@ -127,7 +128,7 @@ class Transaction:
             self.fence(name, activation_id, MemberStatus.RUNNING)
             return
         self.require_open()
-        if name not in (OWNER, SYSTEM):
+        if name != OWNER:
             msg = f"Missing activation for {name}"
             raise StaleActivationError(msg)
 
@@ -180,9 +181,7 @@ class Transaction:
         assert totals is not None
         reason = _denial(scope, member, streak, totals["wakes"], totals["cost"])
         if reason is not None:
-            denial = WakeDenied(name, reason)
-            if denial not in self.denials:
-                self.denials.append(denial)
+            self.denials.append(WakeDenied(name, reason))
             payload: dict[str, JsonValue] = {"member": name, "reason": reason, "wake_count": member.wake_count}
             if not any(event.payload == payload for event in self.events(kind=CoordEventKind.BUDGET_EXHAUSTED)):
                 self.emit(CoordEventKind.BUDGET_EXHAUSTED, SYSTEM, (OWNER,), body=reason, payload=payload)
@@ -195,7 +194,7 @@ class Transaction:
             sender,
             streak,
         )
-        self.update_scope("quiescence_notified_seq = 0")
+        self.update_scope("quiescence_told = 0")
         self.unsubscribe(name)
         return True
 
@@ -279,7 +278,7 @@ class Transaction:
 
     def check_quiescence(self) -> None:
         """Tell the owner once when there is no turn or timer that can make progress."""
-        if self.scope().quiescence_notified_seq:
+        if self.scope().quiescence_told:
             return
         workers = tuple(member for member in self.members() if member.member_name != OWNER)
         if not workers or any(member.status in ACTIVE for member in workers):
@@ -288,8 +287,8 @@ class Transaction:
             "SELECT 1 FROM coord_subscriptions WHERE scope_id = ? AND deadline_ms IS NOT NULL LIMIT 1",
         ).fetchone():
             return
-        event = self.emit(CoordEventKind.SCOPE_QUIESCENT, SYSTEM, (OWNER,))
-        self.update_scope("quiescence_notified_seq = ?", event.seq)
+        self.emit(CoordEventKind.SCOPE_QUIESCENT, SYSTEM, (OWNER,))
+        self.update_scope("quiescence_told = 1")
 
     def stage(self, member: CoordMember, events: tuple[CoordEvent, ...]) -> None:
         """Remember the newest item shown to the member."""
@@ -322,8 +321,6 @@ class Transaction:
 
     def fire_timers(self, now_ms: int) -> None:
         """Fire deadlines still due under the scope lock."""
-        if self.scope().status != ScopeStatus.OPEN:
-            return
         while row := self.sql(
             "SELECT member_name FROM coord_subscriptions WHERE scope_id = ? AND deadline_ms <= ? ORDER BY member_name LIMIT 1",
             now_ms,

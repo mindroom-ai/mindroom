@@ -24,14 +24,12 @@ from mindroom.coordination.models import (
     CoordinationError,
     CoordMember,
     CoordScope,
-    EventAddress,
     ScopeStatus,
     SendResult,
     StateEntry,
     StateWriteResult,
     WakeClaim,
     WakeCondition,
-    calls_owner,
     clean_json,
     clean_text,
     visible,
@@ -56,6 +54,12 @@ if TYPE_CHECKING:
 _SEND = TypeAdapter(SendResult)
 _PARK = TypeAdapter(bool)
 _STATE = TypeAdapter(StateWriteResult)
+
+
+def _validate_cost(cost: float | None) -> None:
+    if cost is not None and (not math.isfinite(cost) or cost < 0):
+        msg = "Coordination cost must be finite and nonnegative"
+        raise CoordinationError(msg)
 
 
 class CoordinationStore:
@@ -126,6 +130,7 @@ class CoordinationStore:
         max_ping_pong_turns: int = 6,
     ) -> CoordScope:
         """Create an empty scope with an idle owner."""
+        _validate_cost(max_cost_usd)
         scope_id = uuid4().hex
 
         def create(tx: Transaction) -> CoordScope:
@@ -171,6 +176,8 @@ class CoordinationStore:
         if name in (OWNER, SYSTEM) or not MEMBER_NAME.fullmatch(name):
             msg = f"Invalid worker name: {name}"
             raise CoordinationError(msg)
+
+        _validate_cost(max_cost_usd)
 
         def add(tx: Transaction) -> None:
             tx.require_open()
@@ -231,7 +238,8 @@ class CoordinationStore:
         error: str | None = None,
     ) -> None:
         """Record turn cost once and release a parked or terminal activation."""
-        if not math.isfinite(cost_usd) or cost_usd < 0 or outcome not in TERMINAL:
+        _validate_cost(cost_usd)
+        if outcome not in TERMINAL:
             msg = "Invalid activation settlement"
             raise CoordinationError(msg)
 
@@ -334,15 +342,17 @@ class CoordinationStore:
         *,
         limit: int = 50,
         stage: bool = True,
+        activation_id: str | None = None,
     ) -> tuple[CoordEvent, ...]:
         """Read the oldest unread messages and optionally stage their cursor."""
 
         def read(tx: Transaction) -> tuple[CoordEvent, ...]:
+            if stage:
+                tx.require_writer(member_name, activation_id)
             member = tx.member(member_name)
-            events = tuple(
-                islice((event for event in tx.events(member.last_read_seq) if visible(event, member_name)), limit),
-            )
-            if stage and tx.scope().status == ScopeStatus.OPEN:
+            visible_events = (event for event in tx.events(member.last_read_seq) if visible(event, member_name))
+            events = tuple(islice(visible_events, limit))
+            if stage:
                 tx.stage(member, events)
             return events
 
@@ -379,12 +389,12 @@ class CoordinationStore:
     ) -> tuple[CoordEvent, ...]:
         """Read the scope log without touching member cursors."""
         topic = clean_text(topic)
-        return self._read(
-            scope_id,
-            lambda tx: tuple(
-                islice((event for event in tx.events(since_seq) if topic is None or event.topic == topic), limit),
-            ),
-        )
+
+        def history(tx: Transaction) -> tuple[CoordEvent, ...]:
+            events = (event for event in tx.events(since_seq) if topic is None or event.topic == topic)
+            return tuple(islice(events, limit))
+
+        return self._read(scope_id, history)
 
     def get_state(self, scope_id: str, key: str) -> StateEntry | None:
         """Read one shared value and its version."""
@@ -456,43 +466,40 @@ class CoordinationStore:
     def queued_claims(self) -> tuple[WakeClaim, ...]:
         """Read the activations that can start now."""
         rows = self._db.rows(
-            """SELECT m.scope_id, m.member_name, m.active_activation_id AS activation_id
-               FROM coord_members m JOIN coord_scopes s ON m.scope_id = s.scope_id
-               WHERE s.status = 'open' AND m.status = 'queued' AND m.settling_activation_id IS NULL
-               ORDER BY m.scope_id, m.member_name""",
+            """SELECT scope_id, member_name, active_activation_id AS activation_id FROM coord_members
+               WHERE status = 'queued' AND settling_activation_id IS NULL ORDER BY scope_id, member_name""",
         )
         return tuple(WakeClaim(**row) for row in rows)
 
     def owner_calls(self) -> tuple[tuple[str, int], ...]:
         """Read the newest pending owner call in each open scope."""
         rows = self._db.rows(
-            """SELECT e.scope_id, e.seq, e.event_kind, e.sender, e.recipients_json
-               FROM coord_events e JOIN coord_scopes s ON e.scope_id = s.scope_id
+            """SELECT e.scope_id, MAX(e.seq) AS seq FROM coord_events e
+               JOIN coord_scopes s ON s.scope_id = e.scope_id
                JOIN coord_members c ON c.scope_id = e.scope_id AND c.member_name = 'owner'
-               WHERE s.status = 'open' AND e.seq > c.last_read_seq ORDER BY e.scope_id, e.seq""",
+               WHERE s.status = 'open' AND e.seq > c.last_read_seq
+                 AND (e.event_kind IN ('scope_quiescent', 'budget_exhausted') OR
+                      (e.event_kind = 'message' AND e.sender <> 'owner' AND
+                       replace(e.recipients_json, ?, '') <> e.recipients_json))
+               GROUP BY e.scope_id ORDER BY e.scope_id""",
+            '"owner"',
         )
-        pending: dict[str, int] = {}
-        for row in rows:
-            address = EventAddress(row["event_kind"], row["sender"], tuple(json.loads(row["recipients_json"])))
-            if calls_owner(address):
-                pending[row["scope_id"]] = row["seq"]
-        return tuple(pending.items())
+        return tuple((row["scope_id"], row["seq"]) for row in rows)
 
     def has_waiting_scope(self, key: ConversationKey) -> bool:
         """Look up an unfinished worker in the given conversation."""
-        return bool(
-            self._db.rows(
-                """SELECT 1 FROM coord_scopes s JOIN coord_members m ON s.scope_id = m.scope_id
-                WHERE s.recipient = ? AND s.room_id = ? AND s.requester_user_id = ? AND s.silent = ?
-                AND s.status = 'open' AND m.status IN ('queued', 'running', 'awaiting_approval', 'parked')
-                AND s.thread_id IS NOT DISTINCT FROM ? LIMIT 1""",
-                clean_text(key.recipient),
-                clean_text(key.room_id),
-                clean_text(key.requester_id),
-                int(key.silent),
-                clean_text(key.thread_id),
-            ),
+        rows = self._db.rows(
+            """SELECT 1 FROM coord_scopes s JOIN coord_members m ON s.scope_id = m.scope_id
+               WHERE s.recipient = ? AND s.room_id = ? AND s.requester_user_id = ? AND s.silent = ?
+                 AND s.status = 'open' AND m.status IN ('queued', 'running', 'awaiting_approval', 'parked')
+                 AND s.thread_id IS NOT DISTINCT FROM ? LIMIT 1""",
+            clean_text(key.recipient),
+            clean_text(key.room_id),
+            clean_text(key.requester_id),
+            int(key.silent),
+            clean_text(key.thread_id),
         )
+        return bool(rows)
 
     def close(self) -> None:
         """Release the database reference."""

@@ -36,7 +36,7 @@ CREATE TABLE coord_scopes (
     max_cost_usd DOUBLE PRECISION,
     max_total_wakes BIGINT NOT NULL,
     max_wakes_per_member BIGINT NOT NULL, max_ping_pong_turns BIGINT NOT NULL,
-    quiescence_notified_seq BIGINT NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, closed_at TEXT
+    quiescence_told INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, closed_at TEXT
 );
 CREATE INDEX coord_conversation ON coord_scopes (room_id, thread_id, recipient, requester_user_id, silent, status);
 CREATE TABLE coord_members (

@@ -18,7 +18,6 @@ from mindroom.coordination.models import (
     StaleActivationError,
     StateWriteResult,
     WakeClaim,
-    calls_owner,
 )
 from mindroom.coordination.store import CoordinationStore
 from mindroom.tool_jobs.conversation_key import ConversationKey
@@ -108,7 +107,7 @@ def test_send_park_race(database: Path | ResolvedStoreDatabase, store: Coordinat
             if park:
                 assert store.get_member(scope, "w").status == MemberStatus.QUEUED
             else:
-                assert [event.body for event in store.read_inbox(scope, "w")] == ["hello"]
+                assert [event.body for event in store.read_inbox(scope, "w", activation_id=turn)] == ["hello"]
 
 
 def test_visibility_and_full_fast_path(store: CoordinationStore) -> None:
@@ -124,12 +123,12 @@ def test_visibility_and_full_fast_path(store: CoordinationStore) -> None:
     assert not park
     with pytest.raises(CoordinationError, match="staged cursor"):
         store.commit_cursor(scope, "w", 2, activation_id=turn)
-    first = store.read_inbox(scope, "w")
+    first = store.read_inbox(scope, "w", activation_id=turn)
     assert [event.body for event in first] == [str(i) for i in range(50)]
     with pytest.raises(CoordinationError, match="staged cursor"):
         store.commit_cursor(scope, "w", awaited.seq, activation_id=turn)
     store.commit_cursor(scope, "w", first[-1].seq, activation_id=turn)
-    second = store.read_inbox(scope, "w")
+    second = store.read_inbox(scope, "w", activation_id=turn)
     assert [event.body for event in second] == [*(str(i) for i in range(50, 60)), "match"]
     store.commit_cursor(scope, "w", awaited.seq, activation_id=turn)
     assert store.check_and_park(scope, "w", ("topic:ready",), activation_id=turn)
@@ -142,7 +141,7 @@ def test_cursor_replays_after_reopen(database: Path | ResolvedStoreDatabase, sto
     scope = new_scope(store)
     turn = worker(store, scope, "w")
     event = store.send(scope, "owner", ("w",), "mail").event
-    assert store.read_inbox(scope, "w") == (event,)
+    assert store.read_inbox(scope, "w", activation_id=turn) == (event,)
     assert store.read_history(scope) == (event,)
     store.close()
     with closing(CoordinationStore(database)) as reopened:
@@ -153,9 +152,10 @@ def test_cursor_replays_after_reopen(database: Path | ResolvedStoreDatabase, sto
         reopened.mark_running(scope, "w", next_turn.activation_id, subagent_id="id")
         with pytest.raises(CoordinationError):
             reopened.commit_cursor(scope, "w", event.seq, activation_id=next_turn.activation_id)
-        assert reopened.read_inbox(scope, "w")[0] == event
+        assert reopened.read_inbox(scope, "w", activation_id=next_turn.activation_id)[0] == event
         reopened.commit_cursor(scope, "w", event.seq, activation_id=next_turn.activation_id)
-        assert [message.body for message in reopened.read_inbox(scope, "w")] == ["again"]
+        remaining = reopened.read_inbox(scope, "w", activation_id=next_turn.activation_id)
+        assert [message.body for message in remaining] == ["again"]
 
 
 def test_park_wake_settle(store: CoordinationStore) -> None:
@@ -238,7 +238,12 @@ def test_quiescence_once_after_last_worker(store: CoordinationStore) -> None:
     store.send(scope, "owner", ("c",), "again")
     claim = activation_of(store, scope, "c")
     store.mark_running(scope, "c", claim.activation_id, subagent_id="c")
-    store.commit_cursor(scope, "c", store.read_inbox(scope, "c")[-1].seq, activation_id=claim.activation_id)
+    store.commit_cursor(
+        scope,
+        "c",
+        store.read_inbox(scope, "c", activation_id=claim.activation_id)[-1].seq,
+        activation_id=claim.activation_id,
+    )
     store.settle_activation(scope, "c", claim.activation_id, outcome="completed")
     assert store.owner_calls()
 
@@ -329,7 +334,11 @@ def test_ordered_claims_and_no_extra_turns(store: CoordinationStore) -> None:
     store.mark_running(scope, "a", claim.activation_id, subagent_id="id")
     store.send(scope, "owner", ("a",), "three")
     assert not store.queued_claims()
-    assert [event.body for event in store.read_inbox(scope, "a")] == ["one", "two", "three"]
+    assert [event.body for event in store.read_inbox(scope, "a", activation_id=claim.activation_id)] == [
+        "one",
+        "two",
+        "three",
+    ]
 
 
 def test_direct_restarts_and_ping_pong_limit(store: CoordinationStore) -> None:
@@ -342,7 +351,8 @@ def test_direct_restarts_and_ping_pong_limit(store: CoordinationStore) -> None:
     store.settle_activation(scope, "c", third, outcome="failed")
     store.send(scope, "a", ("*",), "broadcast", activation_id=first)
     assert not store.queued_claims()
-    assert calls_owner(store.send(scope, "a", ("owner",), "owner", activation_id=first).event)
+    note = store.send(scope, "a", ("owner",), "owner", activation_id=first).event
+    assert store.owner_calls() == ((scope, note.seq),)
     store.send(scope, "a", ("b",), "begin", activation_id=first)
     claim = activation_of(store, scope, "b")
     store.settle_activation(scope, "a", first, outcome="completed")
@@ -428,11 +438,11 @@ def test_late_mail_is_claimed_at_settlement(store: CoordinationStore, *, commit:
     """Mail addressed to a running worker survives settlement unless already committed."""
     scope = new_scope(store)
     turn = worker(store, scope, "w")
-    assert store.read_inbox(scope, "w") == ()
+    assert store.read_inbox(scope, "w", activation_id=turn) == ()
     message = store.send(scope, "owner", ("w",), "late")
     assert not store.queued_claims()
     if commit:
-        (event,) = store.read_inbox(scope, "w")
+        (event,) = store.read_inbox(scope, "w", activation_id=turn)
         store.commit_cursor(scope, "w", event.seq, activation_id=turn)
     store.settle_activation(scope, "w", turn, outcome="completed")
     assert bool(store.owner_calls()) == commit
@@ -442,7 +452,7 @@ def test_late_mail_is_claimed_at_settlement(store: CoordinationStore, *, commit:
     else:
         (claim,) = store.queued_claims()
         store.mark_running(scope, "w", claim.activation_id, subagent_id="w")
-        assert store.read_inbox(scope, "w") == (message.event,)
+        assert store.read_inbox(scope, "w", activation_id=claim.activation_id) == (message.event,)
 
 
 def test_owner_calls_mark_running_and_source(store: CoordinationStore) -> None:
@@ -465,10 +475,9 @@ def test_owner_calls_mark_running_and_source(store: CoordinationStore) -> None:
     assert store.get_scope(scope).source_event_id == "send"
     store.send(scope, "owner", ("*",), "follow-up")
     assert store.get_scope(scope).source_event_id == "send"
-    broadcast = store.send(scope, "w", ("*",), "to all", activation_id=claim.activation_id)
+    store.send(scope, "w", ("*",), "to all", activation_id=claim.activation_id)
+    assert not store.owner_calls()
     dm = store.send(scope, "w", ("owner",), "question", activation_id=claim.activation_id)
-    assert not calls_owner(broadcast.event)
-    assert calls_owner(dm.event)
     assert store.owner_calls() == ((scope, dm.event.seq),)
     store.close_scope(scope)
     assert not store.owner_calls()

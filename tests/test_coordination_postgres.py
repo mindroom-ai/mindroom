@@ -69,7 +69,7 @@ def test_scope_lock_refreshes_repeatable_read_default(postgres_journal_url: str)
             )
         park = pending.result(timeout=10)
         assert not park
-        assert [event.body for event in store.read_inbox(scope, "w")] == ["mail"]
+        assert [event.body for event in store.read_inbox(scope, "w", activation_id=turn)] == ["mail"]
 
 
 def test_concurrent_schema_creation(postgres_journal_url: str) -> None:

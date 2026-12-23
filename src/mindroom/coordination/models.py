@@ -5,7 +5,6 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import NamedTuple
 
 from pydantic import JsonValue  # noqa: TC002 - TypeAdapter resolves annotations at runtime.
 
@@ -113,7 +112,7 @@ class CoordScope:
     max_total_wakes: int
     max_wakes_per_member: int
     max_ping_pong_turns: int
-    quiescence_notified_seq: int
+    quiescence_told: bool
     created_at: str
     updated_at: str
     closed_at: str | None
@@ -249,7 +248,7 @@ def wakes(conditions: tuple[WakeCondition, ...], event: CoordEvent, member: str)
     if not visible(event, member):
         return False
     kind = event.event_kind
-    if kind == CoordEventKind.TIMER_FIRED:
+    if kind == CoordEventKind.TIMER_FIRED or (event.sender == OWNER and addressed_to(event, member)):
         return True
     return any(
         {
@@ -265,25 +264,9 @@ def wakes(conditions: tuple[WakeCondition, ...], event: CoordEvent, member: str)
     )
 
 
-class EventAddress(NamedTuple):
-    """The event fields needed to decide whom to notify."""
-
-    event_kind: CoordEventKind
-    sender: str
-    recipients: tuple[str, ...]
-
-
-def addressed_to(event: CoordEvent | EventAddress, member: str) -> bool:
+def addressed_to(event: CoordEvent, member: str) -> bool:
     """Whether this is a peer message explicitly addressed to the member."""
     return event.event_kind == CoordEventKind.MESSAGE and member in event.recipients and event.sender != member
-
-
-def calls_owner(event: CoordEvent | EventAddress) -> bool:
-    """Whether the host should arrange an owner follow-up."""
-    return addressed_to(event, OWNER) or event.event_kind in (
-        CoordEventKind.SCOPE_QUIESCENT,
-        CoordEventKind.BUDGET_EXHAUSTED,
-    )
 
 
 def clean_text[T: (str, str | None)](value: T) -> T:

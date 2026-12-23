@@ -9,7 +9,6 @@ from mindroom.coordination.models import (
     CoordEventKind,
     CoordinationError,
     MemberStatus,
-    ScopeStatus,
     StaleActivationError,
     addressed_to,
     clean_text,
@@ -114,8 +113,6 @@ def _finish(
 
 def recover(tx: Transaction, continuing: Collection[str]) -> None:
     """End interrupted turns and clear abandoned settlements."""
-    if tx.scope().status != ScopeStatus.OPEN:
-        return
     interrupted = False
     for member in tx.members():
         active, settling = member.active_activation_id, member.settling_activation_id
