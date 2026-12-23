@@ -461,21 +461,11 @@ class ConversationState(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class _ConversationWorkingState:
-    """One conversation's approvals, work, parked scopes and unread job results."""
+    """One conversation's approvals, active work and unread job results."""
 
     awaiting_approval: bool = False
     has_active: bool = False
-    has_waiting: bool = False
     ended_jobs: tuple[BackgroundJob, ...] = ()
-
-    @property
-    def state(self) -> ConversationState:
-        """Put a request for input first, and active work ahead of a parked scope."""
-        if self.awaiting_approval:
-            return ConversationState.NEEDS_YOU
-        if self.has_active:
-            return ConversationState.WORKING
-        return ConversationState.WAITING if self.has_waiting else ConversationState.IDLE
 
 
 @dataclass(frozen=True, slots=True)
@@ -2616,7 +2606,7 @@ class ToolJobRuntime:
         self._waiting_scope_checker = checker
 
     async def conversation_working_state(self, key: ConversationKey) -> _ConversationWorkingState:
-        """Read one conversation's jobs, then check for parked scopes outside the runtime lock."""
+        """Inspect active work, approvals and unconsumed job results without checking scopes."""
         async with self._lock:
             if self._closed:
                 return _ConversationWorkingState()
@@ -2638,9 +2628,19 @@ class ToolJobRuntime:
                     and self._grant(entry.job) == "allowed"
                 ):
                     ended.append(entry.job)
+            return _ConversationWorkingState(has_active=has_active, ended_jobs=tuple(ended))
+
+    async def conversation_state(self, key: ConversationKey) -> ConversationState:
+        """Read the job state, then look for parked scopes outside the lock if idle."""
+        jobs = await self.conversation_working_state(key)
+        if jobs.awaiting_approval:
+            return ConversationState.NEEDS_YOU
+        if jobs.has_active:
+            return ConversationState.WORKING
         checker = self._waiting_scope_checker
-        has_waiting = not has_active and checker is not None and await checker(key)
-        return _ConversationWorkingState(has_active=has_active, has_waiting=has_waiting, ended_jobs=tuple(ended))
+        if not self._closed and checker is not None and await checker(key):
+            return ConversationState.WAITING
+        return ConversationState.IDLE
 
     async def active_job_count(self, key: ConversationKey) -> int:
         """Count this conversation's visible, non-terminal top-level background work without claiming it."""

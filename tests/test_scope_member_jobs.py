@@ -74,21 +74,21 @@ async def test_scope_member_jobs_change_state_but_are_not_reported(tmp_path: Pat
         await start_job(runtime, "top", owner=owner, depth=0, tool_name="owner", adapter=_SCOPE, operation=run_shallow)
         assert await _has_working_jobs_for_conversation(runtime, key)
         runtime.set_waiting_scope_checker(checker)
-        assert (await runtime.conversation_working_state(key)).state == "working"
+        assert await runtime.conversation_state(key) == "working"
         assert conversation_jobs(runtime, room_id=key.room_id, thread_id=key.thread_id) == []
         assert _jobs_state_content(runtime.live_jobs()) == {"jobs": [], "total": 0}
         assert await runtime.active_job_count(key) == 0
         assert not await runtime.list_jobs(owner=owner, depth=0)
         approval.set()
         await wait_for_status(runtime, "deep", "awaiting_approval")
-        assert (await runtime.conversation_working_state(key)).state == "needs_you"
+        assert await runtime.conversation_state(key) == "needs_you"
         assert not await _has_working_jobs_for_conversation(runtime, key)
         assert checked == []
         finish.set()
         for job_id in ("deep", "top"):
             await wait_for_status(runtime, job_id, "completed")
         scope_state = await runtime.conversation_working_state(key)
-        assert scope_state.state == "waiting"
+        assert await runtime.conversation_state(key) == "waiting"
         assert not scope_state.ended_jobs
         assert checked == [key]
         assert not await _has_working_jobs_for_conversation(runtime, key)
@@ -96,7 +96,7 @@ async def test_scope_member_jobs_change_state_but_are_not_reported(tmp_path: Pat
         assert not await runtime.ended_jobs(key)
         assert not runtime.ended_rooms()
         waiting = False
-        assert (await runtime.conversation_working_state(key)).state == "idle"
+        assert await runtime.conversation_state(key) == "idle"
     finally:
         await runtime.shutdown()
 
@@ -122,9 +122,28 @@ async def test_unread_jobs_do_not_hide_a_waiting_scope(tmp_path: Path) -> None:
         await wait_for_status(runtime, "public", "completed")
         runtime.set_waiting_scope_checker(checker)
         state = await runtime.conversation_working_state(key)
-        assert state.state == "waiting"
+        assert await runtime.conversation_state(key) == "waiting"
         assert [job.job_id for job in state.ended_jobs] == ["public"]
         assert await _has_working_jobs_for_conversation(runtime, key)
+    finally:
+        await runtime.shutdown()
+
+
+async def test_push_check_does_not_read_waiting_scope(tmp_path: Path) -> None:
+    """An ordinary reply can decide to push even when the scope store is unavailable."""
+    runtime = await tool_job_runtime(tmp_path)
+    owner = job_owner()
+    assert owner.room_id is not None
+    assert owner.requester_id is not None
+    key = ConversationKey(owner.recipient, owner.room_id, owner.resolved_thread_id, owner.requester_id, False)
+
+    async def checker(_key: ConversationKey) -> bool:
+        msg = "scope store unavailable"
+        raise RuntimeError(msg)
+
+    try:
+        runtime.set_waiting_scope_checker(checker)
+        assert not await _has_working_jobs_for_conversation(runtime, key)
     finally:
         await runtime.shutdown()
 

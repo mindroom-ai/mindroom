@@ -18,7 +18,7 @@ from mindroom.event_journal.models import (
 from mindroom.hooks.context import MessageEnvelope
 from mindroom.message_target import MessageTarget
 from mindroom.tool_jobs.conversation_key import ConversationKey
-from mindroom.tool_jobs.runtime import ConversationState, job_turn_restrictions, parent_channel
+from mindroom.tool_jobs.runtime import job_turn_restrictions, parent_channel
 from mindroom.turn_origin import SenderKind, TurnIntent, TurnOrigin, TurnTrust
 from mindroom.turn_restrictions import UNATTENDED_TURN_RESTRICTIONS, TurnRestrictions
 
@@ -201,13 +201,12 @@ async def _has_working_jobs_for_conversation(
 ) -> bool:
     """Return whether the conversation stays in Working due to active or pending follow-up jobs.
 
-    Approval takes priority over work. A parked scope does not keep the conversation Working, but an unread
-    result can still trigger a follow-up turn.
+    Approval takes priority over work. An unread result can trigger a follow-up turn.
     """
     state = await runtime.conversation_working_state(key)
-    if state.state is ConversationState.NEEDS_YOU:
+    if state.awaiting_approval:
         return False
-    if state.state is ConversationState.WORKING:
+    if state.has_active:
         return True
     pending = follow_up_jobs(state.ended_jobs)
     if not pending:
