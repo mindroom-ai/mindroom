@@ -113,8 +113,7 @@ async def test_real_nio_late_decryption_preserves_work_and_history_silence(
         await send_frame("ciphertext", {"num_live": 1, "timeline": [encrypted]})
         with session._outbound.transaction():
             assert client.olm is not None
-            assert client.olm.inbound_group_store.add(inbound)
-            client.olm.save_inbound_group_session(inbound)
+            assert client.olm.merge_inbound_group_session(inbound) is not None
         await send_frame(
             "decrypted",
             {

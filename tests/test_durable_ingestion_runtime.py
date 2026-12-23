@@ -37,7 +37,7 @@ from mindroom.matrix.durable_ingestion import _consume_one_ingestion_batch
 from mindroom.matrix.event_types import ROOM_SETTINGS_EVENT_TYPE
 from mindroom.matrix.media import transport_closed_for_shutdown
 from mindroom.matrix.personal_rooms import PersonalRoomService
-from mindroom.matrix.room_membership import ensure_room_membership_synced, room_membership_is_complete
+from mindroom.matrix.room_membership import ensure_room_membership_synced, room_membership_snapshot
 from mindroom.matrix.state import MatrixState
 from mindroom.orchestration import entity_fleet
 from mindroom.orchestration.thread_snooze_runtime import ThreadSnoozeRuntimeCoordinator
@@ -624,6 +624,8 @@ async def test_repaired_gap_fences_grants_until_authoritative_refresh(
         # Newly readable history, unlike a gap, leaves both the roster and reply grants in place.
         room = session.client.rooms[ROOM]
         assert await ensure_room_membership_synced(client, room, sender_id=sender)
+        snapshot = room_membership_snapshot(room)
+        assert snapshot is not None
         with session._outbound.transaction():
             session._publish_records((SyncRecord(RecordKind.ROOM_HISTORY, ROOM, {"sender": sender}),))
         await _consume_one_ingestion_batch(
@@ -633,7 +635,7 @@ async def test_repaired_gap_fences_grants_until_authoritative_refresh(
             before_admission=bot._before_ingestion_admission,
             after_admission=bot._after_ingestion_admission,
         )
-        assert room_membership_is_complete(room)
+        assert room_membership_snapshot(room) is snapshot
         assert index.is_allowed(sender, ["grant"], bot.config, bot.runtime_paths)
         client.joined_members.reset_mock()
         frame = {
