@@ -36,7 +36,6 @@ from mindroom.event_journal.matrix_delivery import (
     StuckDelivery,
 )
 from mindroom.event_journal.outbox import RUN_SUCCEEDED_RESULT_KEY, matrix_delivery_payload
-from mindroom.event_journal.projection import ProjectedEvent, replacement_target, thread_root
 from mindroom.event_journal.replies import (
     AppliedTransition,
     PreparedReplyRow,
@@ -79,6 +78,7 @@ from mindroom.matrix.large_messages import (
 )
 from mindroom.matrix.mentions import room_message_formatter
 from mindroom.matrix.message_builder import build_message_content, build_reaction_content
+from mindroom.matrix.projected_events import projected_event
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT, FrozenContent, TurnOutput, stamped
 from mindroom.matrix.room_history_reads import (
     find_outbox_delivery_event_id_via_room_messages,
@@ -132,7 +132,6 @@ from mindroom.stop import send_stop_button
 from mindroom.streaming import ProgressState, send_streaming_response, stream_progress_edits
 from mindroom.tool_system.events import (
     build_tool_trace_content,
-    tool_markers_in_text,
     tool_markers_match_trace,
     without_terminal_no_report,
 )
@@ -147,6 +146,7 @@ if TYPE_CHECKING:
     from mindroom.conversation_resolver import ConversationResolver
     from mindroom.event_journal.matrix_delivery import RecoveryReason
     from mindroom.event_journal.models import MatrixDelivery
+    from mindroom.event_journal.projection import ProjectedEvent
     from mindroom.event_journal.replies import Decide, PostCommitEffect
     from mindroom.event_journal.views import MatrixDeliveryView
     from mindroom.history.reply_compactions import ReplyCompactions
@@ -869,31 +869,9 @@ class DeliveryGateway:
         if not isinstance(timestamp, int) or isinstance(timestamp, bool):
             msg = f"Matrix returned delivered event {event_id!r} without a server timestamp"
             raise _DeliveryObservationError(msg)
-        unsigned = source.get("unsigned") if isinstance(source, dict) else None
-        if isinstance(unsigned, dict) and "redacted_because" in unsigned:
-            return None
-        content = source.get("content") if isinstance(source, dict) else None
-        if not isinstance(content, dict):
-            msg = f"Matrix returned delivered event {event_id!r} without content"
-            raise _DeliveryObservationError(msg)
-        event_type = source.get("type")
-        if not isinstance(event_type, str):
-            msg = f"Matrix returned delivered event {event_id!r} without an event type"
-            raise _DeliveryObservationError(msg)
-        # This account sent the event, and the projection holds its replies with their tool markers in their text.
-        content = tool_markers_in_text(content)
-        return ProjectedEvent(
-            event_id=event_id,
-            room_id=room_id,
-            thread_id=thread_root(content),
-            sender=event.sender,
-            origin_server_ts=timestamp,
-            transaction_id=event.transaction_id if isinstance(event.transaction_id, str) else None,
-            content=content,
-            replaces_event_id=replacement_target(content),
-            redacts_event_id=None,
-            event_type=event_type,
-        )
+        projected = projected_event(room_id, event)
+        # An event deleted since it was sent shows nothing; its redaction event is what removes it.
+        return None if projected is None or projected.redacts_event_id is not None else projected
 
     async def _observe_delivered(self, claimed: MatrixDelivery, event_id: str) -> tuple[ProjectedEvent, ...]:
         """Return the target and result one delivered outbox row made visible."""

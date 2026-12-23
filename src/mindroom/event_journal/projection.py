@@ -63,10 +63,14 @@ class ProjectedEvent:
     sender: str
     origin_server_ts: int
     content: Mapping[str, object]
-    replaces_event_id: str | None
     redacts_event_id: str | None
     transaction_id: str | None = None
     event_type: str = "m.room.message"
+
+    @property
+    def replaces_event_id(self) -> str | None:
+        """Return the event this one edits; a deletion edits nothing, whatever its content says."""
+        return replacement_target(self.content) if self.redacts_event_id is None else None
 
 
 def _relation(content: Mapping[str, object]) -> Mapping[str, object]:
@@ -187,7 +191,7 @@ def project(
         return event.redacts_event_id
     if is_redacted(transaction, principal_id, event.room_id, event.event_id):
         return event.event_id
-    replaces = replacement_target(event.content)
+    replaces = event.replaces_event_id
     if replaces is None:
         _project_original(
             transaction,

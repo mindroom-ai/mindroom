@@ -64,22 +64,19 @@ from mindroom.event_journal.projection import (
     ProjectedEvent,
     is_newer_revision,
     replacement_target,
-    thread_root,
     visible_content,
 )
 from mindroom.event_journal.reads import PAGE_CONTENT_BUDGET_BYTES
 from mindroom.logging_config import get_logger
-from mindroom.matrix.event_types import POLL_START_EVENT_TYPES, VISIBLE_MESSAGE_EVENT_TYPES, is_timeline_event
+from mindroom.matrix.event_types import is_timeline_event
 from mindroom.matrix.legacy_media_edits import readable_legacy_file_edit
 from mindroom.matrix.message_content import resolve_event_source_content
-from mindroom.matrix.polls import parse_poll_start_event_content
+from mindroom.matrix.projected_events import projected_event
 from mindroom.matrix.provenance import PROVENANCE_CONTENT_KEYS
 from mindroom.matrix.sidecar_content import holds_unresolved_sidecar, without_sidecar_reference
-from mindroom.matrix.transport_progress import is_transport_progress_revision, is_unfinished_reply
+from mindroom.matrix.transport_progress import is_transport_progress_source, is_unfinished_reply
 from mindroom.matrix_content_keys import UNREADABLE_EDIT_NOTICE, UNREADABLE_SIDECAR_NOTICE
-from mindroom.matrix_identifiers import has_agent_username, storable_matrix_id
 from mindroom.runtime_protocols import SupportsClientConfig  # noqa: TC001
-from mindroom.tool_system.events import tool_markers_in_text
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Coroutine, Mapping, Sequence
@@ -204,40 +201,6 @@ def _is_hidden_relations_error(error: nio.RemoteProtocolError) -> bool:
     return False
 
 
-def _is_redacted(source: Mapping[str, object]) -> bool:
-    unsigned = source.get("unsigned")
-    return isinstance(unsigned, dict) and "redacted_because" in unsigned
-
-
-def _redaction_target(event: nio.Event) -> str | None:
-    """Return the event one fetched event deletes, if it deletes one.
-
-    A walk meets a deletion in two shapes and both mean the same thing. The
-    ``m.room.redaction`` event itself appears in ``/messages`` like any other
-    timeline event; nio's schema requires it to name its target, and room
-    version 11 moved ``redacts`` into content while servers still serve the
-    top-level key over the client-server API, which is what nio parses.
-
-    The other shape is the deleted event itself, which comes back with its
-    content stripped and ``redacted_because`` in ``unsigned``. That one carries
-    the whole fact on its own, and for a thread walk it is the only shape there
-    is: a redaction carries no ``m.relates_to``, so it is not in any relation
-    tree. Reading it as a redaction of itself is what makes both walks agree.
-
-    The second shape is confined to events this projection could be storing. A
-    redaction preserves its target's ``type``, so the type check is enough to
-    say so, and without it a redacted reaction or state event would record a
-    redaction of itself -- a durable row naming an event no visible message
-    ever had, which deletes nothing and has to be read past forever after.
-    """
-    if isinstance(event, nio.RedactionEvent):
-        # A redaction is never encrypted, so a decrypted one is a sender's claim the homeserver never checked.
-        return None if event.decrypted else storable_matrix_id(event.redacts)
-    if event.source.get("type") not in VISIBLE_MESSAGE_EVENT_TYPES:
-        return None
-    return event.event_id if _is_redacted(event.source) else None
-
-
 def readable_event(
     client: nio.AsyncClient,
     event: nio.BaseEvent,
@@ -283,60 +246,13 @@ def readable_event(
 def _projected_from_event(room_id: str, event: nio.Event, *, self_sender: str) -> ProjectedEvent | None:
     """Return the projection view of one fetched event, or nothing.
 
-    A deletion projects as a deletion, under exactly the semantics live
-    admission gives one, because the projection is what has to end up the same
-    either way. Dropping it instead -- which is what "the server already
-    stripped the body" argued for -- left every redaction that happened inside
-    a skipped gap unapplied: the original or edit it deleted had already been
-    projected from before the gap, and nothing in the walk would otherwise
-    remove it before the recovery obligation was settled.
-
-    This bot's own in-flight streaming edits are dropped for the other reason
-    the projection exists: they are transport. The same rule runs here and at
-    live admission, because a cold read fetches the whole relation tree and
-    would otherwise reinstall every progress edit the live path just declined.
+    This bot's own in-flight streaming edits are transport. Live admission
+    never admits them, and a cold read fetches the whole relation tree, so
+    without the same rule here it would reinstall every one.
     """
-    event_type = event.source.get("type")
-    if not isinstance(event_type, str) or not is_timeline_event(event.source):
+    if is_transport_progress_source(event.source, self_sender=self_sender):
         return None
-    content = event.source.get("content")
-    content = content if isinstance(content, dict) else {}
-    if event_type not in POLL_START_EVENT_TYPES and has_agent_username(event.sender):
-        # A fetch stores what sync stores: an agent's reply with its tool markers in its text.
-        content = tool_markers_in_text(content)
-    redacts = _redaction_target(event)
-    if redacts is not None:
-        return ProjectedEvent(
-            event_id=event.event_id,
-            room_id=room_id,
-            thread_id=thread_root(content),
-            sender=event.sender,
-            origin_server_ts=event.server_timestamp,
-            content=content,
-            replaces_event_id=None,
-            redacts_event_id=redacts,
-            transaction_id=event.transaction_id,
-            event_type=event_type,
-        )
-    if not content or event_type not in VISIBLE_MESSAGE_EVENT_TYPES:
-        return None
-    projected = ProjectedEvent(
-        event_id=event.event_id,
-        room_id=room_id,
-        thread_id=thread_root(content),
-        sender=event.sender,
-        origin_server_ts=event.server_timestamp,
-        content=content,
-        replaces_event_id=replacement_target(content),
-        redacts_event_id=None,
-        transaction_id=event.transaction_id,
-        event_type=event_type,
-    )
-    if event_type in POLL_START_EVENT_TYPES:
-        return projected if parse_poll_start_event_content(content, event_type) else None
-    if is_transport_progress_revision(projected, self_sender=self_sender):
-        return None
-    return projected
+    return projected_event(room_id, event)
 
 
 def _is_logical_message(projected: ProjectedEvent) -> bool:
