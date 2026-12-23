@@ -36,7 +36,7 @@ export function HouseFilm({ className }: { className: string }) {
         onClose={() => videoRef.current?.pause()}
         className="size-full max-h-none max-w-none overscroll-contain bg-night/95 [--focus-ring:var(--color-brand-200)] backdrop:bg-transparent open:grid open:place-items-center landscape:px-14"
       >
-        <div className="absolute inset-0" onClick={(event) => event.currentTarget.closest('dialog')?.close()} />
+        <div className="absolute inset-0" onClick={() => dialogRef.current?.close()} />
         <video
           ref={videoRef}
           src={FILM_SRC}
