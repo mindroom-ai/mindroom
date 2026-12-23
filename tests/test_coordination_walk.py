@@ -84,7 +84,7 @@ def test_random_walk(database: Path | ResolvedStoreDatabase, seed: int) -> None:
             before = [member for member in store.list_members(scope) if member.role == MemberRole.WORKER]
             chosen = rng.choice(before)
             if step % 5 == 0:
-                results = store.fire_due_timers()
+                results = tuple(map(store.fire_timers, store.due_scopes()))
             elif step % 19 == 0:
                 results = store.recover(
                     {member.active_activation_id for member in before if member.active_activation_id},

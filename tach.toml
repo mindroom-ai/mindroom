@@ -23317,7 +23317,7 @@ depends_on = ["mindroom.coordination.activation", "mindroom.coordination.db", "m
 
 [[modules]]
 path = "mindroom.coordination.wake"
-depends_on = ["mindroom.coordination.models"]
+depends_on = ["mindroom.coordination.models", "mindroom.logging_config"]
 
 [[interfaces]]
 from = ["mindroom.coordination.store"]

@@ -371,11 +371,12 @@ def test_denied_timer_reaches_quiescence(database: Path | ResolvedStoreDatabase)
         assert store.earliest_deadline_ms() == 1_001
     now += 1
     with closing(CoordinationStore(database, clock_ms=lambda: now)) as reopened:
-        (due,) = reopened.fire_due_timers()
+        assert reopened.due_scopes() == (scope,)
+        due = reopened.fire_timers(scope)
         assert [wake.reason for wake in due.denied_wakes] == ["scope_wake_limit"]
         assert due.calls_owner
         assert reopened.earliest_deadline_ms() is None
-        assert reopened.fire_due_timers() == ()
+        assert reopened.due_scopes() == ()
         assert reopened.get_member(scope, "w").status == MemberStatus.PARKED
         assert [event.event_kind for event in reopened.read_history(scope)] == [
             CoordEventKind.TIMER_FIRED,

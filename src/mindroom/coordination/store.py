@@ -457,14 +457,17 @@ class CoordinationStore:
             ),
         )
 
-    def fire_due_timers(self) -> tuple[Effects, ...]:
-        """Fire persisted timers, one transaction per due scope."""
-        now = self.clock_ms()
+    def due_scopes(self) -> tuple[str, ...]:
+        """Find scopes with a deadline to check under their write lock."""
         rows = self._db.rows(
             "SELECT DISTINCT scope_id FROM coord_subscriptions WHERE deadline_ms <= ? ORDER BY scope_id",
-            now,
+            self.clock_ms(),
         )
-        return tuple(self._write(row["scope_id"], Transaction.fire_timers, now) for row in rows)
+        return tuple(row["scope_id"] for row in rows)
+
+    def fire_timers(self, scope_id: str) -> Effects:
+        """Fire timers still due in this scope and return its committed work."""
+        return self._write(scope_id, Transaction.fire_timers, self.clock_ms())
 
     def earliest_deadline_ms(self) -> int | None:
         """Read the next persisted deadline, if any."""
