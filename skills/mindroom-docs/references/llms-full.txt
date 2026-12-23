@@ -18409,6 +18409,7 @@ A child turn that runs inside its parent's reply is reported as interrupted inst
 
 Use `run_subagent(fork_of=<subagent_id>, ...)` to try another direction without changing the source.
 It copies all completed turns by default; pass `at_turn=1` to copy only through the first completed turn.
+If a stop or restart cut a turn short but its work was kept in the child's history, it counts as a turn and the fork copies it.
 A fork uses the same agent and inherits its model, mode, persona, and worker settings unless you override the options that can change.
 The source must be settled and belong to the same caller, requester, and conversation; workflow-owned sessions cannot be forked this way.
 If the selected history is unavailable, compacted, pruned, has a provider checkpoint, or is missing tool results or media, the fork is refused rather than starting with partial history.
