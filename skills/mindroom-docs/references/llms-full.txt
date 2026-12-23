@@ -15683,10 +15683,12 @@ The tool uses normal [tool approvals](https://docs.mindroom.chat/tool-approval/)
 
 Select a counterpart by its root or reply event ID.
 `room_id` accepts a room ID, alias, or name and defaults to the current room; it requires `thread_id`.
-The original human requester must be joined to both unencrypted rooms.
-The requester and everyone in the output audience, including managed agents, must be able to read the linked roots and their markers.
+Links work within or across encrypted and unencrypted rooms.
+The original human requester must be joined to both rooms.
+The linked roots and markers must fall within the Matrix history visibility of the requester and everyone in the output audience, including managed agents.
 An unfiltered list can omit links whose peers cannot be verified.
 A filtered list returns an error if the selected pair cannot be verified.
+In an encrypted room, only the newest 300 references to a thread root are read, so an older link in a thread with many scheduled runs or poll votes is neither listed nor unlinked.
 Contact rooms are excluded.
 Pasted URLs and forks do not create links.
 
@@ -21057,10 +21059,10 @@ Counts report only the visible results returned.
 `thread_move` also enforces the requester’s room history visibility: it only copies a source thread the requester can read in full.
 It does not copy thread tags to the destination.
 Tags stay on the source thread, where resolving it ends any active snooze.
-Agent-side thread-link reads and writes, including automatic links after `matrix_message` sends, require a human requester joined to both rooms and both rooms verified as unencrypted.
-The bot’s membership and ability to decrypt an event do not establish that the requester or the output audience has the historical keys.
-Agent reads and writes still require the requester and output audience to be able to read both roots and any markers used to verify the link.
+Agent-side thread-link reads and writes, including automatic links after `matrix_message` sends, require a human requester joined to both rooms.
+Agent reads and writes verify that both roots and the markers used as evidence fall within the requester’s and output audience’s Matrix history visibility, not that those users have the historical encryption keys.
 V2 link markers record the opposite room ID and thread root ID in room history without copying message text.
+A link from an encrypted room to an unencrypted room stores the encrypted room’s ID and thread root ID in the clear in the unencrypted room.
 Unlink markers carry no peer selectors, and MindRoom mirrors them only where the audience could read the original marker.
 Contact rooms are excluded.
 

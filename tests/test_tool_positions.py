@@ -953,7 +953,6 @@ async def test_every_way_into_the_backend_reads_an_agents_reply_as_it_was_built(
     views = ingestion_timeline_views(
         room_id=_ROOM,
         source=_event(wire),
-        self_sender="@mindroom_other:localhost",
         provenance=nio.TimelineEventProvenance.LIVE,
     )
     assert views is not None
@@ -997,7 +996,6 @@ async def test_no_way_into_the_backend_puts_markers_in_a_message_that_is_no_agen
     views = ingestion_timeline_views(
         room_id=_ROOM,
         source=event,
-        self_sender=_AGENT,
         provenance=nio.TimelineEventProvenance.LIVE,
         sender_is_managed=lambda _sender: True,
     )
@@ -1056,7 +1054,6 @@ async def test_a_read_puts_markers_back_for_just_the_accounts_a_send_takes_them_
         views = ingestion_timeline_views(
             room_id=_ROOM,
             source=event,
-            self_sender="@mindroom_other:localhost",
             provenance=nio.TimelineEventProvenance.LIVE,
             sender_is_managed=registry.is_managed_user_id,
         )
@@ -1095,7 +1092,6 @@ async def test_a_reply_of_calls_alone_by_an_agent_this_runtime_does_not_run_leav
     """
     config, paths = runtime.config, runtime.runtime_paths
     registry = entity_identity_registry(config, paths)
-    agent = registry.current_ids["general"].full_id
     case = _case("a reply of calls alone")
     built, held = _sent(case), _wire(case)
     streaming_held = _wire(_case("a streaming reply of calls alone"))
@@ -1108,7 +1104,6 @@ async def test_a_reply_of_calls_alone_by_an_agent_this_runtime_does_not_run_leav
         views = ingestion_timeline_views(
             room_id=_ROOM,
             source={**_event({**content, **thread}, event_id, sender), "origin_server_ts": ts},
-            self_sender=agent,
             provenance=nio.TimelineEventProvenance.LIVE,
             sender_is_managed=registry.is_managed_user_id,
         )
@@ -1183,7 +1178,6 @@ async def test_a_reply_stored_as_matrix_holds_it_is_read_with_its_markers_in_its
         views = ingestion_timeline_views(
             room_id=_ROOM,
             source={**_event(content, event_id, sender), "origin_server_ts": ts},
-            self_sender="@mindroom_other:localhost",
             provenance=nio.TimelineEventProvenance.LIVE,
         )
         assert views is not None

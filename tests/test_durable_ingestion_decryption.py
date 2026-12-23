@@ -240,7 +240,6 @@ def test_decrypted_redaction_or_state_is_not_admitted(plaintext: dict[str, objec
         return ingestion_timeline_views(
             room_id=ROOM,
             source=source,
-            self_sender=ACCOUNT,
             provenance=nio.TimelineEventProvenance.LIVE,
             security_metadata=security_metadata,
         )

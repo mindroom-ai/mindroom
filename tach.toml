@@ -720,6 +720,7 @@ visibility = [
     "mindroom.voice.visible_voice_echo",
     "mindroom.matrix.durable_ingestion",
     "mindroom.matrix.durable_membership",
+    "mindroom.matrix.projected_events",
     "mindroom.final_delivery",
     "mindroom._headless_workflow",
     "mindroom.approval.hook_events",
@@ -791,8 +792,24 @@ visibility = [
 ]
 
 [[modules]]
+path = "mindroom.matrix.projected_events"
+depends_on = [
+    "mindroom.event_journal",
+    "mindroom.matrix.event_types",
+    "mindroom.matrix.polls",
+    "mindroom.matrix_identifiers",
+    "mindroom.tool_system.events",
+]
+visibility = [
+    "mindroom.delivery_gateway",
+    "mindroom.matrix.conversation_hydration",
+    "mindroom.matrix.journal_ingress",
+]
+
+[[modules]]
 path = "mindroom.matrix.journal_ingress"
 depends_on = [
+    "mindroom.matrix.projected_events",
     "mindroom.router.route_event",
     "mindroom.matrix_content_keys",
     "mindroom.event_journal",
@@ -801,7 +818,6 @@ depends_on = [
     "mindroom.tool_system.events",
     "mindroom.matrix_identifiers",
     "mindroom.matrix.event_types",
-    "mindroom.matrix.polls",
     "mindroom.matrix.media",
     "mindroom.logging_config",
 ]
@@ -868,23 +884,22 @@ visibility = [
 [[modules]]
 path = "mindroom.matrix.conversation_hydration"
 depends_on = [
+    "mindroom.matrix.projected_events",
     "mindroom.matrix_content_keys",
     "mindroom.matrix.event_types",
     "mindroom.runtime_protocols",
     "mindroom.event_journal",
     "mindroom.matrix.message_content",
-    "mindroom.matrix.polls",
     "mindroom.matrix.provenance",
     "mindroom.matrix.sidecar_content",
     "mindroom.matrix.transport_progress",
-    "mindroom.tool_system.events",
-    "mindroom.matrix_identifiers",
     "mindroom.matrix.legacy_media_edits",
     "mindroom.logging_config",
     "mindroom.event_journal.history_recovery",
 ]
 visibility = [
     "mindroom.custom_tools.poll_snapshot",
+    "mindroom.custom_tools.thread_link_access",
     "mindroom.bot",
     "mindroom.conversation_resolver",
     "mindroom.matrix.conversation_reads",
@@ -5643,6 +5658,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.delivery_gateway"
 depends_on = [
+    "mindroom.matrix.projected_events",
     "mindroom.ai_run_metadata",
     "mindroom.background_tasks",
     "mindroom.live_frames.frames",
@@ -21323,6 +21339,7 @@ depends_on = [
     "mindroom.custom_tools.attachment_helpers",
     "mindroom.custom_tools.room_read_history",
     "mindroom.matrix.client_visible_messages",
+    "mindroom.matrix.conversation_hydration",
     "mindroom.matrix.event_info",
     "mindroom.matrix.history_visibility",
     "mindroom.matrix.room_thread_pages",

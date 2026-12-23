@@ -121,9 +121,10 @@ from mindroom.logging_config import get_logger
 from mindroom.matrix.client_delivery import build_edit_event_content
 from mindroom.matrix.client_visible_messages import RawRoomEventResponse
 from mindroom.matrix.conversation_reads import ConversationReader  # noqa: TC001
-from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
+from mindroom.matrix.journal_ingress import _inbound_event
 from mindroom.matrix.large_messages import prepare_large_message
 from mindroom.matrix.media import carried_media_content
+from mindroom.matrix.projected_events import projected_event
 from mindroom.matrix.provenance import OutboundProvenance, stamped
 from mindroom.matrix.room_history_reads import UnresolvedOpaqueRoomHistoryError
 from mindroom.matrix.segmented_messages import segment_matrix_content
@@ -7768,7 +7769,7 @@ async def test_steward_does_not_route_another_bots_numeric_selection(
     for event in (root, question):
         await principal.admit(
             _inbound_event(room.room_id, event, EventKind.MESSAGE, EventClass.CONTEXT_ONLY),
-            _projected_event(room.room_id, event, EventKind.MESSAGE, self_sender=bot_a_id),
+            projected_event(room.room_id, event),
         )
 
     answer = _text_event("1", thread_id=_THREAD_ROOT, origin_server_ts=1_000_002)
@@ -7849,7 +7850,7 @@ async def test_a_plugin_answer_answers_only_its_revision(  # noqa: PLR0915 - exe
         )
         await principal.admit(
             _inbound_event(room.room_id, revised, EventKind.MESSAGE, EventClass.CONTEXT_ONLY),
-            _projected_event(room.room_id, revised, EventKind.MESSAGE, self_sender=asker_id),
+            projected_event(room.room_id, revised),
         )
     await principal.admit(_inbound_event(room.room_id, answer, EventKind.MESSAGE, EventClass.ACTIONABLE))
     if scenario == "replay":
@@ -7915,7 +7916,7 @@ async def _project_text_prompt(
     for event in (root, question):
         await principal.admit(
             _inbound_event(room.room_id, event, EventKind.MESSAGE, EventClass.CONTEXT_ONLY),
-            _projected_event(room.room_id, event, EventKind.MESSAGE, self_sender=owner_id),
+            projected_event(room.room_id, event),
         )
 
 

@@ -37,7 +37,8 @@ from mindroom.logging_config import get_logger
 from mindroom.matrix.conversation_hydration import ConversationHydrator
 from mindroom.matrix.conversation_reads import ConversationReader
 from mindroom.matrix.identity import MatrixID
-from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
+from mindroom.matrix.journal_ingress import _inbound_event
+from mindroom.matrix.projected_events import projected_event
 from mindroom.matrix.relation_lookup import RelationLookup
 from mindroom.matrix.thread_forks import has_deferred_cross_room_fork
 from mindroom.matrix.thread_history_result import ThreadHistoryResult
@@ -772,7 +773,7 @@ async def _resolver_on_a_cold_journal(
         reply = _parse(_reply_event().source)
         await principal.admit(
             _inbound_event(_ROOM_ID, reply, EventKind.MESSAGE, EventClass.ACTIONABLE),
-            _projected_event(_ROOM_ID, reply, EventKind.MESSAGE, self_sender=_BOT_USER_ID),
+            projected_event(_ROOM_ID, reply),
         )
         runtime = _RuntimeStub(
             client=cast("nio.AsyncClient", client if client is not None else _HomeserverWithAThread()),
@@ -850,7 +851,7 @@ async def test_wake_waiters_share_only_a_fresh_successful_read(  # noqa: PLR0915
             event = _parse({**source, "origin_server_ts": timestamp})
             await principal.admit(
                 _inbound_event(_ROOM_ID, event, EventKind.MESSAGE, EventClass.ACTIONABLE),
-                _projected_event(_ROOM_ID, event, EventKind.MESSAGE, self_sender=agent),
+                projected_event(_ROOM_ID, event),
             )
 
         async def first_check() -> int | None:

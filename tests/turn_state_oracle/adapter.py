@@ -333,7 +333,6 @@ class TurnStateAdapter:
                 sender=REQUESTER,
                 origin_server_ts=0,
                 content={},
-                replaces_event_id=None,
                 redacts_event_id=target,
             ),
         )

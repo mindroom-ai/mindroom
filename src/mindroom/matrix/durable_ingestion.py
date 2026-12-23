@@ -82,7 +82,6 @@ def _record_disposition(
             views = ingestion_timeline_views(
                 room_id=record.room_id,
                 source=source,
-                self_sender=account_id,
                 provenance=provenance,
                 sender_is_managed=sender_is_managed,
                 security_metadata=(

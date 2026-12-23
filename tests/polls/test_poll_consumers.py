@@ -54,7 +54,6 @@ async def test_poll_starts_do_not_change_consecutive_agent_messages(
             listening.journal,
             wire_event(event_id, content, sender=sender, ts=_ms(seconds)),
             room_id=ROOM,
-            self_sender=bot_id,
         )
         assert (
             await consecutive_agent_messages(
@@ -92,7 +91,6 @@ async def test_listening_polls_do_not_fill_pages_or_delay_the_quiet_turn(
         ),
         wire_event("$poll-after", content, sender=ALICE, ts=_ms(4)),
         room_id=ROOM,
-        self_sender=listening.bot.matrix_id.full_id,
     )
     await listening.service._poll_once(T0 + 14)
     assert listening.turns.heard_in(ROOM) == [["$text"]]
@@ -123,7 +121,6 @@ async def test_room_message_rule_does_not_spend_page_slots_on_polls(
             ts=2,
         ),
         room_id=_ROOM_A,
-        self_sender=bot.matrix_id.full_id,
     )
     service = ReactiveTriggerService(
         runtime_paths=runtime_paths,

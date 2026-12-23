@@ -36,7 +36,7 @@ class ThreadLinksTools(Toolkit):
         thread_id: str | None = None,
         room_id: str | None = None,
     ) -> str:
-        """List, add, or remove two-way links from this thread. Unencrypted rooms only.
+        """List, add, or remove two-way links from this thread.
 
         Unfiltered lists omit unverifiable peers.
         Filtered lists return an error if the selected pair cannot be verified.

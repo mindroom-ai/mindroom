@@ -493,7 +493,6 @@ async def test_steward_routes_a_digit_when_the_prompt_owner_does_not_admit_the_r
         views = ingestion_timeline_views(
             room_id=room.room_id,
             source=source,
-            self_sender=alpha_id,
             provenance=nio.TimelineEventProvenance.LIVE,
         )
         assert views is not None
