@@ -24,14 +24,13 @@ from mindroom.coordination.models import (
     WakeCondition,
     WakeDenied,
     addressed_to,
-    clean_text,
     wakes,
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Iterator
 
-    from pydantic import JsonValue, TypeAdapter
+    from pydantic import JsonValue
 
     from mindroom.coordination.db import Execute, Rows
 
@@ -332,38 +331,6 @@ class Transaction:
             self.emit(CoordEventKind.TIMER_FIRED, SYSTEM, (name,))
         if self.denials:
             self.check_quiescence()
-
-    def operation[T](
-        self,
-        member: str,
-        activation_id: str | None,
-        kind: str,
-        op_id: str | None,
-        adapter: TypeAdapter[T],
-        action: Callable[[Transaction], T],
-    ) -> T:
-        """Replay a recorded result before looking at the activation fence."""
-        if op_id is not None:
-            op_id = clean_text(op_id)
-            row = self.sql("SELECT * FROM coord_ops WHERE scope_id = ? AND op_id = ?", op_id).fetchone()
-            if row is not None:
-                if (row["member_name"], row["op_kind"], row["activation_id"]) != (member, kind, activation_id):
-                    msg = f"Coordination op_id is already used: {op_id}"
-                    raise CoordinationError(msg)
-                return adapter.validate_json(row["result_json"])
-        self.require_writer(member, activation_id)
-        result = action(self)
-        if op_id is not None:
-            self.sql(
-                "INSERT INTO coord_ops (scope_id, op_id, member_name, op_kind, activation_id, result_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                op_id,
-                member,
-                kind,
-                activation_id,
-                adapter.dump_json(result).decode(),
-                self.now,
-            )
-        return result
 
 
 def _state_entry(row: dict[str, Any]) -> StateEntry:

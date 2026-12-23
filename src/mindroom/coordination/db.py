@@ -67,14 +67,9 @@ CREATE TABLE coord_subscriptions (
     conditions_json TEXT NOT NULL, deadline_ms BIGINT, created_at TEXT NOT NULL,
     PRIMARY KEY (scope_id, member_name), FOREIGN KEY (scope_id, member_name) REFERENCES coord_members ON DELETE CASCADE
 );
-CREATE INDEX coord_deadline ON coord_subscriptions (deadline_ms) WHERE deadline_ms IS NOT NULL;
-CREATE TABLE coord_ops (
-    scope_id TEXT COLLATE "C" NOT NULL REFERENCES coord_scopes ON DELETE CASCADE,
-    op_id TEXT COLLATE "C" NOT NULL, member_name TEXT COLLATE "C" NOT NULL, op_kind TEXT COLLATE "C" NOT NULL,
-    activation_id TEXT COLLATE "C", result_json TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY (scope_id, op_id)
-)
+CREATE INDEX coord_deadline ON coord_subscriptions (deadline_ms) WHERE deadline_ms IS NOT NULL
 """.strip().split(";")
-_TABLE = re.compile(r"\b(?:coord_(?:scopes|members|events|state|subscriptions|ops|schema)|workflow_schema)\b")
+_TABLE = re.compile(r"\b(?:coord_(?:scopes|members|events|state|subscriptions|schema)|workflow_schema)\b")
 
 
 @lru_cache(maxsize=256)

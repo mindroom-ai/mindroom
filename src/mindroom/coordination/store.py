@@ -9,8 +9,6 @@ from itertools import islice
 from typing import TYPE_CHECKING, Concatenate, Literal
 from uuid import uuid4
 
-from pydantic import TypeAdapter
-
 from mindroom.coordination.activation import cancel, recover, settle, transition
 from mindroom.coordination.db import Database
 from mindroom.coordination.models import (
@@ -52,10 +50,6 @@ if TYPE_CHECKING:
     from mindroom.tool_jobs.conversation_key import ConversationKey
 
 __all__ = ["CoordinationStore"]
-
-_SEND = TypeAdapter(SendResult)
-_PARK = TypeAdapter(bool)
-_STATE = TypeAdapter(StateWriteResult)
 
 
 class CoordinationStore:
@@ -262,11 +256,11 @@ class CoordinationStore:
         topic: str | None = None,
         source_event_id: str | None = None,
         activation_id: str | None = None,
-        op_id: str | None = None,
     ) -> SendResult:
         """Write a message and claim any wakes it triggers."""
 
         def append(tx: Transaction) -> SendResult:
+            tx.require_writer(sender, activation_id)
             targets = tuple(dict.fromkeys(map(clean_text, recipients)))
             if not targets:
                 msg = "A message needs a recipient"
@@ -287,7 +281,7 @@ class CoordinationStore:
             )
             return SendResult(event, tuple(tx.denials))
 
-        return self._write(scope_id, Transaction.operation, sender, activation_id, "send", op_id, _SEND, append)
+        return self._write(scope_id, append)
 
     def check_and_park(
         self,
@@ -297,11 +291,11 @@ class CoordinationStore:
         *,
         activation_id: str,
         deadline_ms: int | None = None,
-        op_id: str | None = None,
     ) -> bool:
         """Install a wait only when no visible unread event matches it."""
 
         def park(tx: Transaction) -> bool:
+            tx.require_writer(member_name, activation_id)
             parsed = tuple(WakeCondition.parse(clean_text(condition)) for condition in conditions)
             if not parsed and deadline_ms is None:
                 msg = "A park needs a condition or deadline"
@@ -328,7 +322,7 @@ class CoordinationStore:
         if member_name == OWNER:
             msg = "The owner cannot park"
             raise CoordinationError(msg)
-        return self._write(scope_id, Transaction.operation, member_name, activation_id, "park", op_id, _PARK, park)
+        return self._write(scope_id, park)
 
     def read_inbox(
         self,
@@ -408,11 +402,11 @@ class CoordinationStore:
         *,
         expected_version: int | None = None,
         activation_id: str | None = None,
-        op_id: str | None = None,
     ) -> StateWriteResult:
         """Update a shared value if its version still matches."""
 
         def save(tx: Transaction) -> StateWriteResult:
+            tx.require_writer(member_name, activation_id)
             tx.member(member_name)
             state_key = clean_text(key)
             entry = tx.state(state_key)
@@ -438,7 +432,7 @@ class CoordinationStore:
             )
             return StateWriteResult(True, False, version)
 
-        return self._write(scope_id, Transaction.operation, member_name, activation_id, "state", op_id, _STATE, save)
+        return self._write(scope_id, save)
 
     def due_scopes(self) -> tuple[str, ...]:
         """Find scopes with a deadline to check under their write lock."""

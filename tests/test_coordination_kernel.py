@@ -178,29 +178,6 @@ def test_park_wake_settle(store: CoordinationStore) -> None:
     assert not any(event.event_kind == CoordEventKind.MEMBER_FAILED for event in store.read_history(scope))
 
 
-def test_replay_before_fence(store: CoordinationStore) -> None:
-    """A successful park clears the fence but not its replay record."""
-    scope = new_scope(store)
-    turn = worker(store, scope, "w")
-    sent = store.send(scope, "w", ("*",), "hi", activation_id=turn, op_id="send")
-    state = store.set_state(scope, "w", "key", {"ready": True}, activation_id=turn, op_id="state")
-    park = store.check_and_park(scope, "w", ("direct",), activation_id=turn, op_id="park")
-    assert store.check_and_park(scope, "w", ("direct",), activation_id=turn, op_id="park") == park
-    assert store.send(scope, "w", ("*",), "hi", activation_id=turn, op_id="send") == sent
-    assert store.set_state(scope, "w", "key", None, activation_id=turn, op_id="state") == state
-    assert store.get_state(scope, "key").version == 1
-    with pytest.raises(CoordinationError, match="op_id"):
-        store.set_state(scope, "w", "key", None, activation_id=turn, op_id="send")
-    wake = store.send(scope, "owner", ("w",), "wake", op_id="wake")
-    claim = activation_of(store, scope, "w")
-    assert store.send(scope, "owner", ("w",), "wake", op_id="wake") == wake
-    store.settle_activation(scope, "w", turn, outcome="completed")
-    store.mark_running(scope, "w", claim.activation_id, subagent_id="id")
-    with pytest.raises(CoordinationError, match="op_id"):
-        store.send(scope, "w", ("*",), "hi", activation_id=claim.activation_id, op_id="send")
-    assert [event.seq for event in store.read_history(scope)] == [1, 2, 3, 4]
-
-
 def test_cas_contention(store: CoordinationStore) -> None:
     """Exactly one caller can write against a given version."""
     scope = new_scope(store)
@@ -421,11 +398,10 @@ def test_activation_transition_fences(store: CoordinationStore) -> None:
 
 
 def test_text_parity(store: CoordinationStore) -> None:
-    """Invalid code points are replaced in text, nested JSON and replay records."""
+    """Invalid code points are replaced in text and nested JSON."""
     scope = new_scope(store, title="a\x00\ud800b")
     assert store.get_scope(scope).title == "a\ufffd\ufffdb"
-    result = store.send(scope, "owner", ("*",), "\ud800", topic="\x00", op_id="\udfff")
-    assert store.send(scope, "owner", ("*",), "ignored", op_id="\ufffd") == result
+    result = store.send(scope, "owner", ("*",), "\ud800", topic="\x00")
     assert store.read_history(scope, topic="\x00")[0] == result.event
     store.set_state(scope, "owner", "x\x00", {"\ud800": ["\x00"]})
     assert store.get_state(scope, "x\ufffd").value == {"\ufffd": ["\ufffd"]}

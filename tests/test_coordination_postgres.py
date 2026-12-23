@@ -144,7 +144,6 @@ def test_c_collation(postgres_journal_url: str) -> None:
         ("coord_events", "event_kind"),
         ("coord_events", "topic"),
         ("coord_state", "state_key"),
-        ("coord_ops", "op_id"),
     } <= set(rows)
 
 

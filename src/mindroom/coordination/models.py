@@ -6,8 +6,10 @@ import math
 import re
 from dataclasses import dataclass
 from enum import StrEnum
+from typing import TYPE_CHECKING
 
-from pydantic import JsonValue  # noqa: TC002 - TypeAdapter resolves annotations at runtime.
+if TYPE_CHECKING:
+    from pydantic import JsonValue
 
 __all__ = [
     "MEMBER_NAME",

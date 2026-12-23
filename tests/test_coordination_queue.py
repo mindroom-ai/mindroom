@@ -116,7 +116,7 @@ def test_cancel_fences_every_write(store: CoordinationStore) -> None:
     store.cancel_member(scope, "w")
     before = store.read_history(scope)
     for call in (
-        lambda: store.send(scope, "w", ("*",), "stale", activation_id=turn, op_id="new"),
+        lambda: store.send(scope, "w", ("*",), "stale", activation_id=turn),
         lambda: store.set_state(scope, "w", "key", 1, activation_id=turn),
         lambda: store.commit_cursor(scope, "w", 0, activation_id=turn),
         lambda: store.check_and_park(scope, "w", ("direct",), activation_id=turn),
