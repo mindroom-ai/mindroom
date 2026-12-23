@@ -551,7 +551,8 @@ class ConversationStore:
         """Save an interrupted turn's record as ``save_run`` does, over a final run too, without its usage.
 
         It is what the user saw or heard of a turn whose failure followed its terminal save, so it replaces the stored
-        answer. This also blanks deleted messages in finished runs; a visible run keeps its ``seq`` and replay order.
+        answer. A finished run whose deleted messages go blank is saved through it too. A visible run keeps its ``seq``
+        and replay order.
         """
         kind = run_kind(record)
         outcome = self._save(session, _stored_dict(record), kind, usage=None, state=state, interrupted=True)

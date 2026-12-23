@@ -1844,6 +1844,7 @@ class ApprovalContinuationRunner:
         return claimed
 
     def _continuation_storage(self, continuation: ApprovalContinuation) -> Callable[[], ConversationStore]:
+        """Return an opener for the conversation store that holds the continuation's run."""
         config = self.deps.runtime.config
         scope = continuation.history_scope or (
             HistoryScope(kind="agent", scope_id=continuation.entity_name)

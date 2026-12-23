@@ -997,6 +997,25 @@ async def test_approval_blanks_deleted_messages_without_cutting_until_the_next_t
         assert len(chat.rows()) == 1
 
 
+async def test_approval_keeps_the_selection_after_its_question_is_deleted(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The waiting prompt's tag names the question, not the person's selection."""
+    async with _chat(tmp_path, monkeypatch, _publish(), answer("Done.")) as chat:
+        envelope = _envelope(_target(reply_to_event_id="$question"), source_event_id="$event")
+        await chat.say(prompt="Use the larger print.", response_envelope=envelope)
+        [paused] = chat.model.requests
+        [prompt] = [message for message in paused.messages if 'event_id="$question"' in message.get_content_string()]
+        assert "Use the larger print." in prompt.get_content_string()
+        await _delete(chat, "$question")
+        await chat.decide(one=True)
+
+        assert (await chat.shown()).state is ReplyState.COMPLETED
+        _, resumed = chat.model.requests
+        assert resumed.messages[paused.messages.index(prompt)] == prompt
+
+
 async def test_approval_blanks_a_coalesced_message_and_drops_its_media(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

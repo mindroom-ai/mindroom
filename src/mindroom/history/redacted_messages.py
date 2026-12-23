@@ -1,6 +1,8 @@
-"""Blank deleted text without cutting away the waiting run.
+"""Keep messages deleted during an approval wait out of what the reply sends once it goes on.
 
-The next ordinary reply cuts the history, including what the agent wrote, did, or summarized.
+Ordinary replies cut their history at a deleted message. The waiting run comes after that message, so the cut would
+remove it too. Only the message's text goes here; what the agent wrote, did, or summarized after reading it stays
+until the next ordinary reply cuts the history.
 """
 
 from __future__ import annotations
@@ -10,7 +12,7 @@ from functools import partial
 from typing import TYPE_CHECKING
 
 from mindroom.history.interrupted_replay import stored_turn_input
-from mindroom.prompt_message_tags import DELETED_MESSAGE_NOTE, blank_msg_tags
+from mindroom.prompt_message_tags import DELETED_MESSAGE_NOTE, blank_msg_tags, parse_msg_tags
 from mindroom.session_storage.codec import source_event_ids
 from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.session_storage.summary_rows import redaction_candidates
@@ -31,7 +33,10 @@ async def blank_redacted_messages(
     *,
     waiting_run_id: str,
 ) -> list[str]:
-    """Blank deleted Matrix messages in the stored runs and return the IDs the journal marked deleted."""
+    """Blank deleted Matrix messages in the stored runs and return the IDs the journal marked deleted.
+
+    The runs still name those events so the next ordinary reply can find them and cut the history.
+    """
     in_lane = partial(run_session_storage_operation, open_store, session_id=session_id)
     event_ids = await in_lane(partial(redaction_candidates, session_id=session_id))
     if event_ids and (deleted := await redacted_history_events(tuple(sorted(event_ids)))):
@@ -44,14 +49,24 @@ def _blank_runs(store: ConversationStore, *, session_id: str, deleted: set[str],
     if (session := store.load_session(session_id)) is None:
         return
     for run in session.runs:
-        answered = run.run_id != waiting_run_id and not deleted.isdisjoint(source_event_ids(run.metadata))
-        prompt = stored_turn_input(run.messages).prompt if answered else None
-        messages = [_blanked(message, deleted, whole=message is prompt) for message in run.messages]
+        prompt = stored_turn_input(run.messages).prompt
+        if run.run_id == waiting_run_id:
+            # At least one source survives while approval stands. A lone tag can name a question or old reply, not
+            # the message the person sent to answer it.
+            kept = prompt if prompt is not None and _holds_one_message(prompt) else None
+            messages = [m if m is kept else _blanked(m, deleted) for m in run.messages]
+        else:
+            answered = not deleted.isdisjoint(source_event_ids(run.metadata))
+            messages = [_blanked(m, deleted, whole=answered and m is prompt) for m in run.messages]
         if messages != run.messages:
             store.save_interrupted_record(session, replace(run, messages=messages))
 
 
-def _blanked(message: Message, deleted: set[str], *, whole: bool) -> Message:
+def _holds_one_message(message: Message) -> bool:
+    return isinstance(message.content, str) and len(parse_msg_tags(message.content, default_sender="")) == 1
+
+
+def _blanked(message: Message, deleted: set[str], *, whole: bool = False) -> Message:
     if message.role != "user" or not isinstance(message.content, str):
         return message
     # A rerun or an answered question can show the message under another event's ID.
