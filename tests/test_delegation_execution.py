@@ -37,12 +37,14 @@ from mindroom.constants import subagent_sessions_dir
 from mindroom.custom_tools.delegate import DelegateTools
 from mindroom.delegation import activity, execution, lifecycle
 from mindroom.delegation.cost import SubagentCost, receipts_metadata, receiving_subagent_cost, stored_receipts
+from mindroom.delegation.hooks import before_delegation
 from mindroom.delegation.lifecycle import authorize_delegation
 from mindroom.delegation.parent_updates import ParentChannelState, record_parent_update, serialize_parent_channel
 from mindroom.delegation.records import DelegationRecordLocator, DelegationRecordOwner
 from mindroom.delegation.recovery import cancel_approval_delegations, read_child_run
 from mindroom.delegation.sessions import load_retained_subagent_turn, reserve_subagent_turn
 from mindroom.delegation.state import DELEGATION_STATE_KEY, DelegationState, child_execution_identity
+from mindroom.delegation.storage import open_child_storage
 from mindroom.history.interrupted_replay import is_interrupted_replay_run
 from mindroom.history.storage import append_compaction_chunk, new_scope_session, read_chunk_basis
 from mindroom.history.types import HistoryScope
@@ -81,6 +83,8 @@ from tests.delegation_helpers import (
     _saved_approval_calls,
     approval_calls_for,
     approval_executor,
+    default_delegation_executor,
+    direct_failure_text,
     pause_parent,
     recall_memories,
     registered_hand_off_tool,
@@ -88,6 +92,7 @@ from tests.delegation_helpers import (
     registered_report_tool,
     respond,
     resume,
+    subagent_id_from_result,
 )
 from tests.fakes.scripted_model import Await, ScriptedModel, ScriptStep, answer, calls, tool_call, usage
 from tests.fakes.summary_model import summary_model
@@ -96,7 +101,7 @@ from tests.providers.golden_support import pipeline_provider
 from tests.support.sessions import record_store_threads
 from tests.test_delegation_direct_audit import _identity
 from tests.tool_approval_helpers import gated_functions
-from tests.tool_job_helpers import NewerMessageWaits, job_child
+from tests.tool_job_helpers import DelegatingLeader, NewerMessageWaits, answer_of, job_child
 from tests.usage_helpers import counted_total
 
 if TYPE_CHECKING:
@@ -1613,6 +1618,167 @@ async def test_continue_subagent_prefix_projects_resolved_id_for_approval_policy
     assert resumed.status is RunStatus.completed
     assert DelegationState.from_metadata(resumed.metadata).children[0].subagent_id == full_id
     assert "Follow-up done" in str(next(m.content for m in resumed.messages if m.tool_call_id == "continue-gated"))
+
+
+@pytest.mark.asyncio
+async def test_fork_waits_for_its_approval_and_resume_does_not_copy_again(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The gate binds the source ID, and a separately gated tool resumes on the same copied history."""
+    paths, identity = _runtime_paths(tmp_path), _leader_identity()
+    base = _config(paths)
+    code = ScriptedModel([answer("Source evidence"), calls(tool_call("write_report", "write")), answer("Branched")])
+    leader = ScriptedModel(
+        [calls(tool_call("run_subagent", "source", task="Research", agent_name="code")), answer("Source ready")],
+    )
+    agents = ScriptedAgents({"leader": leader, "code": code})
+    agents.install(monkeypatch)
+    with registered_report_tool() as report:
+        assert isinstance(
+            await respond("leader", "source", config=base, runtime_paths=paths, identity=identity, run_id="source-run"),
+            str,
+        )
+        [source] = DelegationState.from_metadata(_parent_record(base, paths, identity, "source-run").metadata).children
+        config = _config(paths)
+        config.tool_approval = type(config.tool_approval).model_validate(
+            {
+                "rules": [
+                    *config.tool_approval.rules,
+                    {
+                        "match": "run_subagent",
+                        "arguments": {"agent_name": "code"},
+                        "action": "require_approval",
+                    },
+                ],
+            },
+        )
+        storage = open_child_storage(config, paths, child_execution_identity(source))
+        leader = ScriptedModel(
+            [
+                calls(tool_call("run_subagent", "omitted", task="Branch", fork_of=source.subagent_id[:8])),
+                answer("Done"),
+            ],
+        )
+        ScriptedAgents({"leader": leader, "code": code}).install(monkeypatch)
+        omitted = await respond(
+            "leader",
+            "fork",
+            config=config,
+            runtime_paths=paths,
+            identity=identity,
+            run_id="omitted",
+        )
+        assert len(code.requests) == 1
+        assert isinstance(omitted, str)
+        refused = _parent_record(config, paths, identity, "omitted")
+        assert (
+            str(answer_of(refused, "omitted").content)
+            == "Cannot fork subagent: it runs as 'code'; pass agent_name=\"code\"."
+        )
+        assert [session_id for session_id, _ in storage.list_updated_sessions(since=0)] == [source.session_id]
+        leader = ScriptedModel(
+            [
+                calls(
+                    tool_call("run_subagent", "fork", task="Branch", fork_of=source.subagent_id[:8], agent_name="code"),
+                ),
+                answer("Done"),
+            ],
+        )
+        ScriptedAgents({"leader": leader, "code": code}).install(monkeypatch)
+        gated = await respond(
+            "leader",
+            "fork",
+            config=config,
+            runtime_paths=paths,
+            identity=identity,
+            run_id="parent-run",
+        )
+        assert isinstance(gated, PausedAttempt)
+        assert gated.tools[0].call.tool_args == {"fork_of": source.subagent_id, "task": "Branch", "agent_name": "code"}
+        assert not DelegationState.from_metadata(
+            _parent_record(config, paths, identity, "parent-run").metadata,
+        ).children
+        assert [session_id for session_id, _ in storage.list_updated_sessions(since=0)] == [source.session_id]
+        assert len(code.requests) == 1
+        paused = await _approve_the_child_s_pending_call(config, paths, gated, "allow-fork")
+        assert isinstance(paused, PausedAttempt)
+        [branch] = DelegationState.from_metadata(
+            _parent_record(config, paths, identity, "parent-run").metadata,
+        ).children
+        context = _delegate_runtime_context(config, paths, execution_identity=identity)
+        toolkit = DelegateTools(
+            "leader",
+            paths,
+            config,
+            tmp_path,
+            context.execution_identity,
+            delegation_executor=default_delegation_executor(),
+        )
+        with tool_runtime_context(context):
+            blocked = await toolkit.run_subagent("Fork the paused child", agent_name="code", fork_of=branch.subagent_id)
+        assert "busy or awaiting approval" in direct_failure_text(blocked)
+        assert isinstance(
+            await _approve_the_child_s_pending_call(config, paths, paused, "allow-write"),
+            CompletedApprovalRun,
+        )
+    assert report.written == ["written"]
+    [fork] = DelegationState.from_metadata(_parent_record(config, paths, identity, "parent-run").metadata).children
+    assert fork.forked_from_subagent_id == source.subagent_id
+    assert fork.result == "Branched"
+    assert [
+        message.content
+        for run in storage.list_runs(fork.session_id)
+        for message in run.messages
+        if message.role == "assistant" and not message.tool_calls
+    ] == ["Source evidence", "Branched"]
+    for request in code.requests[1:]:
+        assert [m.content for m in request.messages if m.role == "assistant" and not m.tool_calls] == [
+            "Source evidence",
+        ]
+
+
+@pytest.mark.asyncio
+async def test_native_fork_does_not_run_if_storage_changes_at_start(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A reload after admission must not send the fork's task without its history."""
+    paths = _runtime_paths(tmp_path)
+    config = _config(paths, child_tools=())
+    live = config
+    context = replace(
+        _delegate_runtime_context(config, paths, execution_identity=_leader_identity()),
+        config_provider=lambda: live,
+    )
+    owner = context.execution_identity
+    code = ScriptedModel([answer("Source evidence"), answer("Must not run")])
+    providers = ScriptedAgents({"leader": ScriptedModel([]), "code": code})
+    providers.install(monkeypatch)
+    toolkit = DelegateTools(
+        "leader",
+        paths,
+        config,
+        tmp_path,
+        owner,
+        delegation_executor=default_delegation_executor(),
+    )
+    leader = DelegatingLeader(config, paths, owner, providers)
+
+    async def reload(**kwargs: Any) -> object:  # noqa: ANN401 - forward the hook's arguments
+        nonlocal live
+        state = await before_delegation(**kwargs)
+        live = config.model_copy(deep=True)
+        live.agents["code"].private = AgentPrivateConfig(per="user", root="private_notes")
+        return state
+
+    with tool_runtime_context(context):
+        source = subagent_id_from_result(await toolkit.run_subagent("Research", agent_name="code"))
+        monkeypatch.setattr(execution, "before_delegation", reload)
+        call = tool_call("run_subagent", "fork", task="Branch", agent_name="code", fork_of=source)
+        reply = await leader.reply(calls(call), answer("Done"))
+    assert len(code.requests) == 1
+    assert "Subagent storage scope changed; start a new subagent." in str(answer_of(reply, "fork").content)
 
 
 @pytest.mark.asyncio

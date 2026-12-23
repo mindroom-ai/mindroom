@@ -20,6 +20,7 @@ from mindroom.delegation.audit import record_undelivered_child_steering
 from mindroom.delegation.background import DELEGATION_VETOED_KEY, child_snapshot, delegation_job, delegation_outcome
 from mindroom.delegation.cost import SubagentCost, receive_subagent_cost, subagent_cost_metadata
 from mindroom.delegation.fork_policy import FORK_POLICY, executed_fork_policy, validate_fork_policy
+from mindroom.delegation.forking import seed_fork_child
 from mindroom.delegation.hooks import after_delegation, before_delegation
 from mindroom.delegation.job_approvals import request_child_approvals
 from mindroom.delegation.lifecycle import (
@@ -122,6 +123,7 @@ if TYPE_CHECKING:
     from mindroom.approval.resume import ContinueRun, ResumeEvents
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.delegation.forking import SubagentForkCut
     from mindroom.delegation.lifecycle import ChildRunObservation
     from mindroom.delegation.state import (
         ChildResponseRunner,
@@ -955,6 +957,7 @@ def delegation_call_job(  # noqa: C901 - Native workflow file receipts and ordin
     prompt: str | None = None,
     paused: tuple[RunRecord, Sequence[Sequence[str]]] | None = None,
     carried_cost: SubagentCost | None = None,
+    fork: SubagentForkCut | None = None,
 ) -> JobSpec | str:
     """Return the job a prepared subagent call runs as, known as its child, or why the call cannot run.
 
@@ -963,7 +966,7 @@ def delegation_call_job(  # noqa: C901 - Native workflow file receipts and ordin
     what the child's first response is sent in place of its task, which stays its label; no other child receives it,
     nor ``carried_cost``, what its turn starts from having received (``child_run_context``). ``paused`` is the paused run
     of ``child``'s turn and the owners its job saved (`APPROVAL_TOOLKITS_KEY`): the job then resumes that turn
-    instead of starting one.
+    instead of starting one. A fresh fork copies its history only after its hooks allow it to start.
     """
     resumed = None
     if paused is not None:
@@ -997,6 +1000,8 @@ def delegation_call_job(  # noqa: C901 - Native workflow file receipts and ordin
             await after_delegation(hook_state, config=config, runtime_paths=runtime_paths, result=None)
             return delegation_outcome("failed", hook_state.blocked_result)
         try:
+            if fork is not None:
+                await seed_fork_child(child, fork, config, runtime_paths)
             status, text, receipt = await _run_job_child(
                 child,
                 job_id=job_id,
@@ -1073,9 +1078,10 @@ def _validate_child_scope(
     caller_identity: ToolExecutionIdentity,
     config: Config,
     depth: int,
+    fresh: bool,
 ) -> None:
     """Reject retained children whose storage, owner, or parent requirement changed."""
-    if child.storage_bindings != freeze_delegation_storage(config, child.storage_bindings):
+    if not fresh and child.storage_bindings != freeze_delegation_storage(config, child.storage_bindings):
         msg = "Delegation storage scope changed while awaiting approval"
         raise RuntimeError(msg)
     if replace(child_execution_identity(child), thread_id=caller_identity.resolved_thread_id) != replace(
@@ -1216,13 +1222,15 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
     )
     if isinstance(target, str):
         return resolve_result(target, failed=True)
-    approval_args = (
-        {**(tool.tool_args or {}), "subagent_id": target.previous_child.subagent_id}
-        if target.previous_child is not None
-        else tool.tool_args
-    )
+    approval_args = tool.tool_args
     if target.previous_child is not None:
-        args = {**args, "subagent_id": target.previous_child.subagent_id}
+        subagent_id = target.previous_child.subagent_id
+        args = {**args, "subagent_id": subagent_id}
+        approval_args = {**(approval_args or {}), "subagent_id": subagent_id}
+    if target.fork is not None:
+        fork_of = target.fork.source_subagent_id
+        args = {**args, "fork_of": fork_of}
+        approval_args = {**(approval_args or {}), "fork_of": fork_of}
 
     # Recheck current authorization and output policy, including resumed calls.
     previous_child = retained or target.previous_child
@@ -1235,7 +1243,7 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
         execution_identity=caller_identity,
         depth=delegation_depth,
         model=target.model,
-        saved_model=previous_child.requested_model_name if previous_child is not None else None,
+        saved_model=retained.requested_model_name if retained is not None else target.saved_model,
     )
     # An existing approval still settles its tool; the child's request hook decides if it can ask the model again.
     if retained is not None and retained.result is None and child_calls is None and budget_refusal is not None:
@@ -1337,6 +1345,7 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
             worker_resource_profile=target.resource_profile,
             worker_sandbox=target.sandbox,
             max_cost_usd=max_cost_usd,
+            fork=target.fork,
         )
         state.children.append(child)
 
@@ -1362,9 +1371,12 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
                 caller_identity=caller_identity,
                 config=authorization,
                 depth=delegation_depth,
+                fresh=fresh,
             )
             try:
                 if fresh:
+                    if target.fork is not None:
+                        await seed_fork_child(child, target.fork, authorization, runtime_paths)
                     await start_child_turn(
                         child,
                         parent_run_id=caller_run_id,

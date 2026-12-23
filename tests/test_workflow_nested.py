@@ -958,6 +958,20 @@ async def test_script_tool_start_workflow_passes_the_same_gate(gated: WorkflowSt
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("fork_args", [{"fork_of": "source-id"}, {"at_turn": 1}], ids=["fork-of", "at-turn"])
+async def test_script_tool_cannot_silently_drop_subagent_fork_arguments(
+    stack: WorkflowStack,
+    fork_args: dict[str, object],
+) -> None:
+    """The script gets a refusal rather than an unrelated fresh agent."""
+    await stack.start()
+    model = stack.child_script(answer("Fresh child"))
+    with pytest.raises(NodeFailed, match=r"Session\.fork\(\)") as refused:
+        await stack.result("@0", "tool", _delegate(**fork_args))
+    assert (refused.value.kind, _agent_jobs(stack), model.requests) == ("refused", 0, [])
+
+
+@pytest.mark.asyncio
 async def test_script_tool_continue_subagent_is_refused_with_what_to_use(stack: WorkflowStack) -> None:
     """A session of a subagent is not a script's to continue through `tool()`: the call says so and runs nothing."""
     await stack.start()

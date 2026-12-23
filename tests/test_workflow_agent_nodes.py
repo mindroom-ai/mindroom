@@ -560,6 +560,7 @@ async def test_schema_correction_uses_the_model_the_child_switched_to(stack: Wor
     assert await stack.result("@0", "agent", _PROMPT | {"model": "default", "schema": {"type": "boolean"}}) is True
     assert delegation_child(stack.node_job("@0")).requested_model_name == "alternate"
     assert len(model.requests) == 3
+    assert "not JSON" in [m.content for m in model.requests[-1].messages if m.role == "assistant"]
 
 
 @pytest.mark.asyncio
