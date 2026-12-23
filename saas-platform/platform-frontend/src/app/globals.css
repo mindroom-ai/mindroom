@@ -56,6 +56,11 @@ body {
 }
 
 @layer base {
+  /* The page behind an open modal dialog does not scroll. */
+  html:has(dialog:modal) {
+    overflow: hidden;
+  }
+
   /* Browser surfaces carry the brand too: selection, focus, form accents, and scrollbars. */
   :root {
     accent-color: var(--color-brand-600);
