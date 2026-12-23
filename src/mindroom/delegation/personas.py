@@ -471,9 +471,7 @@ def resolve_persona_request(  # noqa: PLR0911
         tools, skills, knowledge = tools or None, skills or None, knowledge or None
     inline = (system_prompt, tools, skills, knowledge)
     authored = profile is not None or any(arg is not None for arg in inline)
-    inherited = (
-        source.persona or (cap if agent_name == caller_name else None) if source is not None and not authored else None
-    )
+    inherited = source.persona if source is not None and not authored else None
     if not authored and inherited is None:
         restricted = cap is not None and (cap.tools is not None or cap.skills is not None or cap.knowledge is not None)
         if restricted and agent_name == caller_name:

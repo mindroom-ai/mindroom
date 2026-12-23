@@ -433,3 +433,29 @@ async def test_authored_forks_inherit_options_but_not_permissions(
         caller.tools = ["shell"]
         assert "no longer available" in direct_failure_text(await tools.run_subagent("Fork", fork_of=source))
     assert len(model.requests) == 5
+
+
+@pytest.mark.asyncio
+async def test_prompt_only_caller_does_not_author_an_unmodified_fork(
+    fork_tools: _ForkTools,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Forking a configured copy does not replace its prompt with the caller's."""
+    f = fork_tools
+    model = ScriptedModel([answer("Source"), answer("Fork")])
+    ScriptedAgents({"leader": model}).install(monkeypatch)
+    tools = DelegateTools(
+        "leader",
+        f.paths,
+        f.config,
+        tmp_path,
+        f.owner,
+        persona=SubagentPersona(source_kind="inline", source_name="", system_prompt="Caller only"),
+        delegation_executor=default_delegation_executor(),
+    )
+    with tool_runtime_context(f.context):
+        source = await f.child(_handle(await tools.run_subagent("Start a configured copy")))
+        fork = await f.child(_handle(await tools.run_subagent("Branch", fork_of=source.subagent_id)))
+    assert source.persona is None
+    assert fork.persona is None
