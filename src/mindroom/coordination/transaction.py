@@ -35,11 +35,13 @@ if TYPE_CHECKING:
 
     from mindroom.coordination.db import Execute, Rows
 
+__all__ = ["ACTIVE", "TERMINAL", "Transaction"]
+
 TERMINAL = (MemberStatus.COMPLETED, MemberStatus.FAILED, MemberStatus.CANCELLED)
 ACTIVE = (MemberStatus.QUEUED, MemberStatus.RUNNING, MemberStatus.AWAITING_APPROVAL)
 
 
-def member_from_row(row: dict[str, Any]) -> CoordMember:
+def _member_from_row(row: dict[str, Any]) -> CoordMember:
     """Read the member record with typed status."""
     row.update(
         status=MemberStatus(row["status"]),
@@ -48,7 +50,7 @@ def member_from_row(row: dict[str, Any]) -> CoordMember:
     return CoordMember(**row)
 
 
-def event_from_row(row: dict[str, Any]) -> CoordEvent:
+def _event_from_row(row: dict[str, Any]) -> CoordEvent:
     """Decode a stored event."""
     row.update(
         event_kind=CoordEventKind(row["event_kind"]),
@@ -91,12 +93,12 @@ class Transaction:
         if row is None:
             msg = f"Unknown coordination member: {name}"
             raise MemberNotFoundError(msg)
-        return member_from_row(row)
+        return _member_from_row(row)
 
     def members(self) -> tuple[CoordMember, ...]:
         """Read members in name order."""
         return tuple(
-            member_from_row(row)
+            _member_from_row(row)
             for row in self.sql(
                 "SELECT * FROM coord_members WHERE scope_id = ? ORDER BY member_name",
             ).fetchall()
@@ -210,7 +212,7 @@ class Transaction:
             if kind is None
             else self.sql(query + " AND event_kind = ? ORDER BY seq", after, kind)
         )
-        yield from map(event_from_row, rows.fetchall())
+        yield from map(_event_from_row, rows.fetchall())
 
     def emit(
         self,
@@ -224,7 +226,7 @@ class Transaction:
         activation_id: str | None = None,
     ) -> CoordEvent:
         """Append one event and claim matching waits in name order."""
-        seq = self.latest_seq() + 1
+        seq = self._latest_seq() + 1
         event = CoordEvent(
             self.scope_id,
             seq,
@@ -259,7 +261,7 @@ class Transaction:
                     self.claim(member, sender)
         return event
 
-    def latest_seq(self) -> int:
+    def _latest_seq(self) -> int:
         """Read the newest sequence number, or zero for an empty scope."""
         row = self.sql("SELECT COALESCE(MAX(seq), 0) AS seq FROM coord_events WHERE scope_id = ?").fetchone()
         assert row is not None

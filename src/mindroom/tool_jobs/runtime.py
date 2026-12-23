@@ -2601,7 +2601,10 @@ class ToolJobRuntime:
             ]
         return tuple(sorted(ended, key=lambda job: (job.created_at, job.job_id)))
 
-    def set_waiting_scope_checker(self, checker: Callable[[ConversationKey], Awaitable[bool]] | None) -> None:
+    def set_waiting_scope_checker(  # privata: ignore — The coordination host registers its scope lookup here.
+        self,
+        checker: Callable[[ConversationKey], Awaitable[bool]] | None,
+    ) -> None:
         """Register the lookup for parked scopes when a conversation has no active work."""
         self._waiting_scope_checker = checker
 
@@ -2630,7 +2633,7 @@ class ToolJobRuntime:
                     ended.append(entry.job)
             return _ConversationWorkingState(has_active=has_active, ended_jobs=tuple(ended))
 
-    async def conversation_state(self, key: ConversationKey) -> ConversationState:
+    async def conversation_state(self, key: ConversationKey) -> ConversationState:  # privata: ignore
         """Read the job state, then look for parked scopes outside the lock if idle."""
         jobs = await self.conversation_working_state(key)
         if jobs.awaiting_approval:

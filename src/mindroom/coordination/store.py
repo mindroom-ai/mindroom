@@ -51,6 +51,8 @@ if TYPE_CHECKING:
     from mindroom.coordination.db import Execute
     from mindroom.tool_jobs.conversation_key import ConversationKey
 
+__all__ = ["CoordinationStore"]
+
 _SEND = TypeAdapter(SendResult)
 _PARK = TypeAdapter(bool)
 _STATE = TypeAdapter(StateWriteResult)

@@ -25,9 +25,8 @@ from mindroom.hooks.types import EVENT_TOOL_RESULT_TRANSFORM
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution, TurnDisposition
 from mindroom.session_storage.agent_storage import create_agent_state_storage
-from mindroom.tool_system.output_files import OUTPUT_PATH_ARGUMENT
 from mindroom.tool_system.runtime_context import tool_runtime_context
-from mindroom.tool_system.tool_function import ToolFunction, ToolOutcome
+from mindroom.tool_system.tool_function import OUTPUT_PATH_ARGUMENT, ToolFunction, ToolOutcome
 from mindroom.tool_system.toolkits import configure_toolkit_functions
 from mindroom.turn_continuation import continuation_decision_from_tools, stopped_calls
 from tests.agent_loop.helpers import collect, context, spec, toolkit

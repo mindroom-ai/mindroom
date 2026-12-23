@@ -14,6 +14,8 @@ if TYPE_CHECKING:
     from mindroom.coordination.models import WakeClaim
     from mindroom.coordination.store import CoordinationStore
 
+__all__ = ["WakeDispatcher"]
+
 logger = get_logger(__name__)
 
 

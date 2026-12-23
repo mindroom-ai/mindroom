@@ -27,6 +27,8 @@ if TYPE_CHECKING:
 
     from mindroom.config.database import ResolvedStoreDatabase
 
+__all__ = ["Database", "Execute", "Rows"]
+
 _SCHEMA = """
 CREATE TABLE coord_scopes (
     scope_id TEXT COLLATE "C" PRIMARY KEY,
