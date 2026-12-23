@@ -393,7 +393,7 @@ def _history_payload(sender: nio.Client) -> tuple[list[dict[str, object]], dict[
         ),
         ("schedule", SILENT_SCHEDULE_EVENT_TYPE, {"message": "run the task"}),
         ("workflow", WORKFLOW_CONTROL_EVENT_TYPE, {"action": "pause"}),
-        ("late", message, text("not in the first sync")),
+        ("live", message, text("new request")),
     ]
 
     def encrypt(event_type: str, content: dict[str, object]) -> str:
@@ -406,7 +406,7 @@ def _history_payload(sender: nio.Client) -> tuple[list[dict[str, object]], dict[
             "type": "m.room.encrypted",
             "event_id": f"${name}",
             "sender": SENDER,
-            "origin_server_ts": index,
+            "origin_server_ts": 101 if name == "live" else index,
             "content": {
                 "algorithm": "m.megolm.v1.aes-sha2",
                 "sender_key": keys["curve25519"],
@@ -434,8 +434,8 @@ def _history_payload(sender: nio.Client) -> tuple[list[dict[str, object]], dict[
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("scenario", ["warm", "walking", "waiting", "timeout", "closing"])
-async def test_invited_history_is_rehydrated_but_never_dispatched(  # noqa: C901, PLR0915 - one shared wire flow
+@pytest.mark.parametrize("scenario", ["warm", "walking", "waiting", "timeout", "closing", "first-sync", "live"])
+async def test_invited_history_follows_timeline_provenance(  # noqa: C901, PLR0912, PLR0915 - one shared wire flow
     journal_store: EventJournalStore,
     tmp_path: Path,
     aioresponse: aioresponses,
@@ -513,7 +513,7 @@ async def test_invited_history_is_rehydrated_but_never_dispatched(  # noqa: C901
                     stale_walk.set()
                     await release_walk.wait()
                 return CallbackResult(payload={"chunk": []})
-            return CallbackResult(payload={"chunk": wire, "recursion_depth": 1})
+            return CallbackResult(payload={"chunk": wire[:-1], "recursion_depth": 1})
         assert url.path.endswith("/event/$thread")
         root_reads += 1
         return CallbackResult(payload=root)
@@ -537,7 +537,7 @@ async def test_invited_history_is_rehydrated_but_never_dispatched(  # noqa: C901
     observed: list[SyncRecord] = []
     notified: list[SyncRecord] = []
 
-    async def consume() -> SyncBatch:
+    async def consume(*, expect_work: bool = False) -> SyncBatch:
         while (batch := await session.next_batch()) is None:
             await session.wait_for_work()
         facts = await _consume_one_ingestion_batch(
@@ -548,13 +548,15 @@ async def test_invited_history_is_rehydrated_but_never_dispatched(  # noqa: C901
             on_timeline_record=notified.append,
         )
         assert facts is not None
-        assert not facts.semantic_event_new
+        assert facts.semantic_event_new is (
+            expect_work and any(item.source.get("event_id") == "$live" for item in batch.records)
+        )
         observed.extend(batch.records)
         return batch
 
-    async def frame(position: str, **body: object) -> None:
+    async def frame(position: str, *, expect_work: bool = False, **body: object) -> None:
         await frames.put({"next_batch": position, **body})
-        while not (await consume()).completes_sync:
+        while not (await consume(expect_work=expect_work)).completes_sync:
             pass
 
     async def read() -> list[str]:
@@ -614,23 +616,38 @@ async def test_invited_history_is_rehydrated_but_never_dispatched(  # noqa: C901
                 assert root_reads == 0
             assert [item.kind for item in (await consume()).records] == [RecordKind.ROOM_HISTORY]
             release_walk.set()
-            messages = await read() if read_task is None else await read_task
-            assert messages == ["root", "edited", "!encrypt confirm", "approve", "not in the first sync"]
-            assert root_reads == (2 if scenario in {"warm", "walking"} else 1)
+            old_replies = ["edited", "!encrypt confirm", "approve"]
+            if scenario in {"warm", "walking", "waiting"}:
+                messages = await read() if read_task is None else await read_task
+                assert messages == ["root", *old_replies]
+                assert root_reads == (2 if scenario in {"warm", "walking"} else 1)
 
             joined = {**member, "event_id": "$join", "origin_server_ts": 100, "content": {"membership": "join"}}
             initial = {"state": {"events": [joined]}, "timeline": {"events": wire[:-1], "prev_batch": "before"}}
             await frame("joined", rooms={"join": {ROOM: initial}})
-            decrypted = {
-                item.source["event_id"] for item in observed if item.crypto and item.crypto.key_shared_by == SENDER
-            }
-            assert decrypted == {item["event_id"] for item in wire[:-1]}
-            await frame("repeat", rooms={"join": {ROOM: {"timeline": {"events": wire}}}})
-            late = await principal.load_event("$late")
-            assert late is not None
-            assert late.kind is EventKind.OPAQUE_HISTORY
+            historical = [item for item in observed if item.crypto and item.crypto.key_shared_by == SENDER]
+            assert [item.source["event_id"] for item in historical] == [item["event_id"] for item in wire[:-1]]
+            assert all(item.provenance is nio.TimelineEventProvenance.HISTORY for item in historical)
             assert not notified
             assert not await principal.pending()
+            if scenario == "first-sync":
+                page = await reader.read(room_id=ROOM, thread_id="$thread", limit=20)
+                assert [event.body for event in projected_visible_messages(page)] == old_replies
+                assert root_reads == 0
+
+            observed.clear()
+            await frame("repeat", rooms={"join": {ROOM: {"timeline": {"events": wire[:-1]}}}})
+            assert {
+                item.source["event_id"] for item in observed if item.provenance is nio.TimelineEventProvenance.LIVE
+            } == {item["event_id"] for item in wire[:-1]}
+            assert not await principal.pending()
+            if scenario == "live":
+                await frame("live", expect_work=True, rooms={"join": {ROOM: {"timeline": {"events": wire[-1:]}}}})
+                live = notified[-1]
+                assert live.provenance is nio.TimelineEventProvenance.LIVE
+                assert live.crypto is not None
+                assert live.crypto.key_shared_by == SENDER
+                assert [item.event_id for item in await principal.pending()] == ["$live"]
     finally:
         runner.cancel()
         if read_task is not None:

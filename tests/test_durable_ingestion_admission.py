@@ -1263,3 +1263,12 @@ async def test_room_history_invalidates_only_hydration_and_only_once(journal_sto
         )
     assert await principal.ingestion_membership_position(ROOM) == RoomMembershipPosition("leave", 1)
     assert await principal.projection_generation(ROOM) == 2
+
+    # One source can have a producer position even if there is no application membership row.
+    await journal_store.backend.write(
+        lambda tx: tx.execute(
+            "INSERT INTO matrix_ingestion_membership (principal_id, room_id, membership, membership_epoch) VALUES (?, ?, ?, ?)",
+            (ACCOUNT, "!producer:example.org", "leave", 3),
+        ),
+    )
+    assert await principal.projection_generation("!producer:example.org") == 3

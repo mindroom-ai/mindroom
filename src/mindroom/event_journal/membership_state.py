@@ -65,12 +65,13 @@ def projection_generation(transaction: Transaction, principal_id: str, room_id: 
     """Fence walks against both producer departures and newly readable history."""
     row = transaction.fetchone(
         """
-        SELECT room.history_generation + COALESCE(producer.membership_epoch, 0) AS generation
-        FROM room_membership AS room
-        LEFT JOIN matrix_ingestion_membership AS producer USING (principal_id, room_id)
-        WHERE room.principal_id = ? AND room.room_id = ?
+        SELECT COALESCE((
+            SELECT membership_epoch FROM matrix_ingestion_membership WHERE principal_id = ? AND room_id = ?
+        ), 0) + COALESCE((
+            SELECT history_generation FROM room_membership WHERE principal_id = ? AND room_id = ?
+        ), 0) AS generation
         """,
-        (principal_id, room_id),
+        (principal_id, room_id, principal_id, room_id),
     )
     return 0 if row is None else int(row["generation"])
 
