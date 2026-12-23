@@ -1270,7 +1270,7 @@ async def test_compact_context_with_delegation_compacts_on_parent_resume(
         assert paused.status is RunStatus.paused
         if not continued_runs:
             assert summary_mock.await_count == 0
-            assert self.compaction_requests == {
+            assert self.run.compaction_requests == {
                 HistoryScope(kind="agent", scope_id="coder"): MidTurnCompactionRequest(tool_call_ids=("call-compact",)),
             }
         continued_runs.append(paused.run_id)

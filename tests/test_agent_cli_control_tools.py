@@ -850,7 +850,9 @@ async def test_hidden_child_pause_reuses_native_resume(tmp_path, monkeypatch, mo
                 assert child_trace[0].tool_call_id == approval_ids[0]
                 assert "⏳" not in text
         assert report.written == (["written"] if mode in {"live", "recover", "recover_again", "control"} else [])
-    assert len(child_ids) == 1
+    assert len(child_ids) == (1 if mode == "cancel" else 2)
+    if mode != "cancel":
+        assert child_ids[1] == child_ids[0]
     assert catalog.record is not None
     state_metadata = catalog.record.metadata
     if mode in {"recover", "recover_again"}:

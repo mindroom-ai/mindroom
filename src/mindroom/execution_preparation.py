@@ -88,6 +88,7 @@ __all__ = [
     "PreparedExecutionContext",
     "ThreadHistoryRenderLimits",
     "prepare_execution_context",
+    "prepared_history_with_scheduled_limit",
     "render_current_prompt",
     "render_prepared_messages_text",
     "transient_turn_messages",
