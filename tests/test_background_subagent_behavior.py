@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 import time
 from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass, field, replace
@@ -50,7 +51,7 @@ from mindroom.reactive_triggers.store import ReactiveTriggerStoreError
 from mindroom.response_sources import ResponseSources
 from mindroom.response_turn import pending_approval_requirements
 from mindroom.runtime_resolution import resolve_agent_runtime
-from mindroom.session_storage.store import ConversationStore
+from mindroom.session_storage import store as conversation_store
 from mindroom.tool_jobs.client_cancel import cancel_stopped_reply_jobs
 from mindroom.tool_jobs.control import current_job_id
 from mindroom.tool_jobs.conversation import current_source_turn
@@ -1563,10 +1564,25 @@ async def test_fork_job_does_not_leave_history_if_it_cannot_start(
     """A veto saves nothing, and a failed save runs the after hook and ends the job cleanly."""
     conversation = _Conversation(tmp_path, monkeypatch)
     conversation.config.models["default"] = ModelConfig(provider="openai", id="test-source")
-    await conversation.open(answer("Source evidence"))
+    await conversation.open(answer("Source evidence"), answer("More evidence"))
     try:
         source = await conversation.reply(_delegate("source"), answer("Source ready"))
         subagent_id = subagent_id_from_result(answer_of(source, "source").content)
+        follow_up = tool_call("continue_subagent", "next", subagent_id=subagent_id, message="Find more")
+        await conversation.reply(calls(follow_up), answer("Source done"))
+        write = conversation_store._write_run
+        seed_writes = []
+
+        def refuse_second(*args: Any, **kwargs: Any) -> object:  # noqa: ANN401 - forward the storage writer's arguments
+            session_id = args[2]
+            if session_id.startswith("delegate:"):
+                seed_writes.append(session_id)
+                if len(seed_writes) == 2:
+                    msg = "test second seed write failure"
+                    raise sqlite3.OperationalError(msg)
+            return write(*args, **kwargs)
+
+        monkeypatch.setattr(conversation_store, "_write_run", refuse_second)
         after = AsyncMock(wraps=hooks_after_delegation)
         monkeypatch.setattr(delegation_execution, "after_delegation", after)
         if veto:
@@ -1577,15 +1593,13 @@ async def test_fork_job_does_not_leave_history_if_it_cannot_start(
                 return state
 
             monkeypatch.setattr(delegation_execution, "before_delegation", block)
-        else:
-
-            def refuse_save(*_args: object) -> None:
-                msg = "Test storage write failed"
-                raise OSError(msg)
-
-            monkeypatch.setattr(ConversationStore, "save_replay_seed", refuse_save)
         fork = tool_call(
-            "run_subagent", "fork", task="Branch", agent_name="code", fork_of=subagent_id, background_after=0,
+            "run_subagent",
+            "fork",
+            task="Branch",
+            agent_name="code",
+            fork_of=subagent_id,
+            background_after=0,
         )
         response = await conversation.reply(calls(fork), answer("Parent done"))
         payload = str(answer_of(response, "fork").content)
@@ -1595,13 +1609,14 @@ async def test_fork_job_does_not_leave_history_if_it_cannot_start(
         ]
         await wait_for_status(conversation.runtime, job.job_id, "failed")
         job = await conversation.job(job.job_id)
-        assert job.result == ("Fork vetoed." if veto else "Cannot fork subagent: could not save the copied history.")
+        assert job.result == ("Fork vetoed." if veto else "Cannot fork: could not save the copied history.")
         assert job.job_id in payload or job.result in payload
         after.assert_awaited_once()
         child = delegation_child(job)
+        assert seed_writes == ([] if veto else [child.session_id, child.session_id])
         store = open_child_storage(conversation.config, conversation.paths, child_execution_identity(child))
         assert store.load_session(child.session_id) is None
-        assert len(conversation.agents.models["code"].requests) == 1
+        assert len(conversation.agents.models["code"].requests) == 2
     finally:
         await conversation.close()
 

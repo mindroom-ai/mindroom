@@ -33,7 +33,6 @@ if TYPE_CHECKING:
     from mindroom.delegation.state import DelegationChild
 
 __all__ = [
-    "HISTORY_UNAVAILABLE",
     "SubagentForkCut",
     "copy_refusal_reason",
     "prepare_fork_seed",
@@ -41,8 +40,6 @@ __all__ = [
     "seed_fork_child",
     "verify_subagent_fork_history",
 ]
-
-HISTORY_UNAVAILABLE = "Cannot fork or continue this branch: its exact session history is unavailable or compacted."
 
 
 def _paired_calls(run: RunRecord) -> bool:
@@ -79,34 +76,32 @@ def copy_refusal_reason(run: RunRecord, pruned: Mapping[str, int]) -> str | None
 def prepare_fork_seed(child: DelegationChild, inherited: Sequence[RunRecord]) -> list[RunRecord]:
     """Copy messages without sharing the source run's identity, billing, or replay state."""
     identity = child_execution_identity(child)
-    runs = []
-    for record in inherited:
-        messages = [
-            replace(
-                message,
-                from_history=False,
-                metrics=MessageMetrics(),
-                meta=replace(
-                    message.meta,
-                    aggregate_usage=False,
-                    request_identity=None,
-                    cache_routing=None,
-                    # The new runs do not inherit the source's native replay basis.
-                    native_compaction=UNSET,
-                ),
-            )
-            for message in record.messages
-        ]
-        copied = RunRecord(
+    return [
+        RunRecord(
             run_id=uuid4().hex,
             session_id=child.session_id,
             user_id=identity.requester_id,
             agent_id=child.child_agent_name,
             status=RunStatus.completed,
-            messages=messages,
+            messages=[
+                replace(
+                    message,
+                    from_history=False,
+                    metrics=MessageMetrics(),
+                    meta=replace(
+                        message.meta,
+                        aggregate_usage=False,
+                        request_identity=None,
+                        cache_routing=None,
+                        # The new runs do not inherit the source's native replay basis.
+                        native_compaction=UNSET,
+                    ),
+                )
+                for message in record.messages
+            ],
         )
-        runs.append(copied)
-    return runs
+        for record in inherited
+    ]
 
 
 async def save_fork_seed(
@@ -125,7 +120,8 @@ async def save_fork_seed(
             session_id=child.session_id,
         )
     except checkpoint_read_errors() as exc:
-        raise SessionForkError(HISTORY_UNAVAILABLE) from exc
+        msg = "Cannot fork: could not save the copied history."
+        raise SessionForkError(msg) from exc
 
 
 async def seed_fork_child(child: DelegationChild, cut: SubagentForkCut, config: Config, paths: RuntimePaths) -> None:
@@ -142,11 +138,7 @@ async def seed_fork_child(child: DelegationChild, cut: SubagentForkCut, config: 
         return rows
 
     runs = await asyncio.to_thread(prepare)
-    try:
-        await save_fork_seed(child, config, paths, runs)
-    except SessionForkError as exc:
-        msg = "Cannot fork subagent: could not save the copied history."
-        raise SessionForkError(msg) from exc
+    await save_fork_seed(child, config, paths, runs)
 
 
 @dataclass(frozen=True)

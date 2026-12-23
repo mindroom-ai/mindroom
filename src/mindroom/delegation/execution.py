@@ -1333,16 +1333,14 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
     if isinstance(target, str):
         return resolve_result(target, failed=True)
     approval_args = tool.tool_args
-    normalized = (
-        {"subagent_id": target.previous_child.subagent_id}
-        if target.previous_child is not None
-        else {"fork_of": target.fork.source_subagent_id}
-        if target.fork is not None
-        else {}
-    )
-    if normalized:
-        args = {**args, **normalized}
-        approval_args = {**(approval_args or {}), **normalized}
+    if target.previous_child is not None:
+        subagent_id = target.previous_child.subagent_id
+        args = {**args, "subagent_id": subagent_id}
+        approval_args = {**(approval_args or {}), "subagent_id": subagent_id}
+    if target.fork is not None:
+        fork_of = target.fork.source_subagent_id
+        args = {**args, "fork_of": fork_of}
+        approval_args = {**(approval_args or {}), "fork_of": fork_of}
 
     # Recheck current authorization and output policy, including resumed calls.
     previous_child = retained or target.previous_child

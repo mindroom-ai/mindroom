@@ -1010,7 +1010,7 @@ def _prepare_shell_worker(
     )
 
 
-async def _new_call_error(  # noqa: C901, PLR0911 - pre-dispatch refusals
+async def _new_call_error(  # noqa: C901, PLR0911, PLR0912 - pre-dispatch refusals
     engine: WorkflowEngine,
     run: WorkflowRun,
     attempt: ScriptRunRecord,
