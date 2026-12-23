@@ -34,7 +34,7 @@ from tests.journal_membership_helpers import admit_room_membership
 from tests.test_durable_ingestion_admission import Session, principal_for
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterable, Callable
+    from collections.abc import Callable
     from pathlib import Path
 
     from aioresponses import aioresponses
@@ -504,10 +504,10 @@ async def test_invited_history_follows_timeline_provenance(  # noqa: C901, PLR09
         root_reads += 1
         return CallbackResult(payload=root)
 
-    async def post(url: URL, *, data: str | AsyncIterable[bytes], **_kwargs: object) -> CallbackResult:
+    def post(url: URL, *, data: str | bytes, **_kwargs: object) -> CallbackResult:
         if url.path.endswith("/upload"):
-            assert not isinstance(data, str)
-            media.append(b"".join([chunk async for chunk in data]))
+            assert isinstance(data, bytes)
+            media.append(data)
             return CallbackResult(payload={"content_uri": "mxc://example.org/bundle"})
         assert isinstance(data, str)
         if url.path.endswith("/keys/query"):
