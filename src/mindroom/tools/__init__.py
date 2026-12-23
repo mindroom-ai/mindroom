@@ -123,6 +123,7 @@ from mindroom.tools.outlook_calendar import outlook_calendar_tools
 from mindroom.tools.outlook_mail import outlook_mail_tools
 from mindroom.tools.oxylabs import oxylabs_tools
 from mindroom.tools.pandas import pandas_tools
+from mindroom.tools.personal_status import personal_status_tools
 from mindroom.tools.polls import polls_tools
 from mindroom.tools.postgres import postgres_tools
 from mindroom.tools.pubmed import pubmed_tools

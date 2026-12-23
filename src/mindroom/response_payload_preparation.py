@@ -26,7 +26,7 @@ from mindroom.inbound_turn_normalizer import (
 from mindroom.matrix.agent_authored import carries_agent_authored_marker
 from mindroom.matrix.client_visible_messages import latest_visible_sources
 from mindroom.matrix.thread_history_result import ThreadHistoryResult
-from mindroom.reply_turn.enrichment import absent_mentioned_entities_items
+from mindroom.reply_turn.enrichment import absent_mentioned_entities_items, personal_status_items
 from mindroom.reply_turn.request import correlation_id_for_request
 from mindroom.room_settings import room_instructions_item
 from mindroom.thread_utils import unjoined_mentions_in_sources
@@ -314,6 +314,7 @@ class ResponsePayloadPreparer:
     ) -> ResponseRequest:
         """Return ``request`` with what its ``system:enrich`` hooks and the room's ``agent_instructions`` add.
 
+        It also gets the status of the person who started the turn.
         ``target_member_names`` names a team turn's members and is None for an agent turn.
         """
         hook_coro = self.ingress_hook_runner.apply_system_enrichment(
@@ -323,7 +324,8 @@ class ResponsePayloadPreparer:
             target_member_names=target_member_names,
             turn_id=request.turn_id,
         )
-        runtime = self.ingress_hook_runner.hook_context.runtime
+        hook_context = self.ingress_hook_runner.hook_context
+        runtime = hook_context.runtime
         if runtime.client is not None:
             items, instructions_item = await asyncio.gather(
                 hook_coro,
@@ -334,7 +336,17 @@ class ResponsePayloadPreparer:
         filtered = tuple(item for item in (*items, *request.system_enrichment_items) if item.key != "room_instructions")
         if instructions_item is not None:
             filtered = (*filtered, instructions_item)
-        return replace(request, system_enrichment_items=filtered)
+        status_items = personal_status_items(
+            request.response_envelope,
+            entity_name=self.agent_name,
+            config=runtime.config,
+            runtime_paths=hook_context.runtime_paths,
+        )
+        return replace(
+            request,
+            system_enrichment_items=filtered,
+            transient_enrichment_items=(*request.transient_enrichment_items, *status_items),
+        )
 
     async def _build_payload(
         self,
