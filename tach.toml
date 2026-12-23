@@ -10903,6 +10903,10 @@ depends_on = [
 ]
 visibility = []
 
+[[interfaces]]
+from = ["mindroom.plugin_api"]
+expose = ["Embedder", "build_embedder"]
+
 [[modules]]
 path = "mindroom.plugin_testing"
 depends_on = [
