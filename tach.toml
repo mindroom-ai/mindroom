@@ -23287,3 +23287,25 @@ depends_on = [
     "mindroom.path_confinement",
     "mindroom.workers.protocol",
 ]
+
+[[modules]]
+path = "mindroom.coordination"
+depends_on = []
+
+[[modules]]
+path = "mindroom.coordination.models"
+depends_on = []
+
+[[modules]]
+path = "mindroom.coordination.db"
+depends_on = ["mindroom.coordination.models", "mindroom.postgres_utils", "mindroom.sqlite_utils"]
+visibility = ["mindroom.coordination.store"]
+
+[[modules]]
+path = "mindroom.coordination.transaction"
+depends_on = ["mindroom.coordination.models"]
+visibility = ["mindroom.coordination.store"]
+
+[[modules]]
+path = "mindroom.coordination.store"
+depends_on = ["mindroom.coordination.db", "mindroom.coordination.models", "mindroom.coordination.transaction", "mindroom.database_runtime"]
