@@ -72,7 +72,12 @@ from mindroom.tool_system.events import (
     append_stream_text,
 )
 from mindroom.tool_system.runtime_context import retained_runtime_attachment_ids
-from mindroom.turn_continuation import TURN_CONTINUATION_LIMIT, continuation_decision_from_tools, stopped_calls
+from mindroom.turn_continuation import (
+    TURN_CONTINUATION_LIMIT,
+    continuation_decision_from_tools,
+    stopped_calls,
+    strip_model_switch_notice,
+)
 from mindroom.usage.storage import carry_request_usage
 from mindroom.usage.turn import attempt_metrics, carry_provider_calls, carry_usage, merge_usage, prior_usage_by_run
 
@@ -489,7 +494,7 @@ def turn_with_stored_prompt(
         return replace(ctx, prompt="", stored_turn_context=())
     return replace(
         ctx,
-        prompt=prompt.get_content_string(),
+        prompt=strip_model_switch_notice(prompt.get_content_string()),
         current_prompt_is_structured=True,
         prompt_meta=MessageMeta(runtime_event=stored.prompt_runtime_event),
         media=MediaInputs.from_optional(

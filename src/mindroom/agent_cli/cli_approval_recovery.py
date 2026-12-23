@@ -26,7 +26,7 @@ from mindroom.history.interrupted_replay import (
 from mindroom.history.run_checkpoint import wake_was_folded
 from mindroom.history.tool_output_lookup import bind_tool_output_reader
 from mindroom.history.types import owner_scope
-from mindroom.hooks.types import EnrichmentItem
+from mindroom.hooks.enrichment import runtime_enrichment_message
 from mindroom.llm.events import ToolCallOrigin, ToolCompleted, ToolStarted
 from mindroom.media_inputs import MediaInputs
 from mindroom.owner_run_options import owner_run_metadata, restore_owner_run
@@ -390,11 +390,12 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
             turn,
             matrix_run_metadata=deepcopy(persisted.metadata),
             active_model_name=active_model_name if switch is None else switch.model_name,
-            transient_enrichment_items=(
-                EnrichmentItem(
-                    key="cli_approval_recovery",
-                    minimal_required=True,
-                    text=f"The previous Bash process was interrupted and was not resumed. Exact saved tool {key.toolkit}.{key.function} decision/result: {result}",
+            runtime_context_messages=(
+                *turn.runtime_context_messages,
+                runtime_enrichment_message(
+                    "cli_approval_recovery",
+                    f"The previous Bash process was interrupted and was not resumed. Exact saved tool {key.toolkit}.{key.function} decision/result: {result}",
+                    event="notice",
                 ),
             ),
             prompt=prompt if switch is None else switch.prompt,

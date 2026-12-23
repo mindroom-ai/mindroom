@@ -107,7 +107,11 @@ def stored_turn_input(messages: Sequence[Message]) -> TurnInput:
     Interrupted replay keeps only the standing context in the scope summary's marked prefix.
     A missing prompt only indicates a folded wake when the stored input shows a fold.
     """
-    non_system = [message for message in messages if message.role != "system" and not message.from_history]
+    non_system = [
+        message
+        for message in messages
+        if message.role != "system" and not message.from_history and not message.ephemeral
+    ]
     turn_input = list(takewhile(_is_turn_input, non_system))
     before_summary = [
         message

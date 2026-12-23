@@ -1964,10 +1964,8 @@ async def test_minimal_recovery_keeps_mode_media_and_uses_fresh_shell_grant(  # 
         steps.extend(["Checked the result.", [("complete_goal", {})]])
     provider = ScriptedProvider(steps=[*steps, "finished"])
     provider.install(monkeypatch)
-    build = _with_toolkit(
-        _minimal_build(runtime, owner_tool_offers=resolve_owner_run(restore_owner_run(persisted)).owner_tool_offers),
-        media_toolkit,
-    )
+    owner_effects = await resume_owner_run(persisted)
+    build = _with_toolkit(_minimal_build(runtime, owner_tool_offers=owner_effects.owner_tool_offers), media_toolkit)
 
     def check_follow_up(follow_up: cli_approval_recovery.CliFollowUpTurn) -> None:
         assert follow_up.ctx.agent_mode == "minimal"
@@ -2090,7 +2088,9 @@ async def test_minimal_recovery_keeps_mode_media_and_uses_fresh_shell_grant(  # 
     assert all(request.messages[: len(first.messages)] == first.messages for request in provider.requests[1:])
     assert [len(receipts(request)) for request in provider.requests] == [1] * len(provider.requests)
     assert offered_tools(first) == ["bash", *(["complete_goal"] if goal == "active" else [])]
-    assert (GOAL_INSTRUCTIONS in goal_context(first.messages)) is (goal == "active")
+    assert goal_context(first.messages).count(GOAL_INSTRUCTIONS) == int(goal == "active")
+    [recovery_note] = [m for m in first.messages if '<item key="cli_approval_recovery"' in m.get_content_string()]
+    assert recovery_note.meta.runtime_event == "notice"
     if goal == "active":
         notice = provider.requests[1].messages[-1]
         assert is_continuation_notice(notice)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 
@@ -12,10 +13,30 @@ if TYPE_CHECKING:
     from mindroom.llm.events import ReportedCall
     from mindroom.llm.runs import ToolExecution
 
-__all__ = ["TURN_CONTINUATION_LIMIT", "AttemptContinuation", "continuation_decision_from_tools", "stopped_calls"]
+__all__ = [
+    "TURN_CONTINUATION_LIMIT",
+    "AttemptContinuation",
+    "continuation_decision_from_tools",
+    "stopped_calls",
+    "strip_model_switch_notice",
+]
 
 TURN_CONTINUATION_LIMIT = 4
 _MODEL_SWITCH_FUNCTION_NAME = "thread_model"
+_MODEL_SWITCH_NOTICE = (
+    "[SYSTEM NOTICE - MODEL SWITCH TOOL CALL COMPLETED]\n"
+    "The previous model step switched this thread to `{model}` with timing `after-toolcall`. "
+    "Continue the same task with `{model}` now. Do not repeat the model switch."
+)
+# When the switch preceded tagging, the notice is inside CDATA, before any model-only attachment notes.
+_MODEL_SWITCH_NOTICE_PATTERN = re.compile(
+    r"(?:\A|\n\n|(?<=<!\[CDATA\[))"
+    + re.escape(_MODEL_SWITCH_NOTICE)
+    .replace(r"\{model\}", r"(?P<model>[^\n`]+)", 1)
+    .replace(r"\{model\}", r"(?P=model)")
+    + r"(?=\Z|(?:\n\n.*?)?\]\]></msg>\Z)",
+    re.DOTALL,
+)
 
 
 @dataclass(frozen=True)
@@ -75,11 +96,12 @@ def _switched_model(call: ReportedCall) -> tuple[str, str] | None:
 def _model_switch_continuation_prompt(original_prompt: str, *, model_name: str) -> str:
     """Append the hidden instruction that resumes a stopped model-switch call."""
     prefix = f"{original_prompt}\n\n" if original_prompt else ""
-    return (
-        f"{prefix}[SYSTEM NOTICE - MODEL SWITCH TOOL CALL COMPLETED]\n"
-        f"The previous model step switched this thread to `{model_name}` with timing `after-toolcall`. "
-        f"Continue the same task with `{model_name}` now. Do not repeat the model switch."
-    )
+    return prefix + _MODEL_SWITCH_NOTICE.format(model=model_name)
+
+
+def strip_model_switch_notice(prompt: str) -> str:
+    """Remove an earlier attempt's generated notice, without touching a quoted heading or the message tag."""
+    return _MODEL_SWITCH_NOTICE_PATTERN.sub("", prompt, count=1)
 
 
 def _model_switch_limit_message(*, model_name: str) -> str:

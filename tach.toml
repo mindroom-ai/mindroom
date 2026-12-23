@@ -16966,7 +16966,7 @@ depends_on = [
     "mindroom.media_inputs",
     "mindroom.history.tool_output_lookup",
     "mindroom.history.run_checkpoint",
-    "mindroom.hooks.types",
+    "mindroom.hooks.enrichment",
 ]
 visibility = [
     "mindroom.approval.execution",
