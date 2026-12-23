@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Literal
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -12,6 +13,7 @@ from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.event_journal import turn_rows
 from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision
 from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
+from mindroom.event_journal.tool_jobs import SCOPE_MEMBER_PAYLOAD_KEY
 from mindroom.orchestration.tool_job_runtime import ToolJobRuntimeCoordinator
 from mindroom.response_sources import ResponseSources
 from mindroom.tool_jobs.runtime import BackgroundOutcome, JobAccessError
@@ -20,12 +22,16 @@ from tests.approval_continuation_helpers import approval_continuation
 from tests.reply_span_helpers import paused_for_approval
 from tests.response_runner_helpers import _bot
 from tests.tool_job_helpers import (
+    backdate_job,
     completed_delegation_job,
+    job_coordinator,
+    job_owner,
     lookup,
     saved_jobs,
     saved_payload,
     start_job,
     tool_job_runtime,
+    wait_for_status,
 )
 
 if TYPE_CHECKING:
@@ -149,5 +155,38 @@ async def test_retention_preserves_pending_turns_and_conversation_approvals(
         else:
             saved = await lookup(runtime, "old", owner=owner, depth=0)
             assert await runtime.read_payload(saved) == {"value": "saved result"}
+    finally:
+        await coordinator.stop()
+
+
+@pytest.mark.asyncio
+async def test_scope_jobs_without_a_source_expire_after_retention(tmp_path: Path) -> None:
+    """The scope owns the outcome, so no chat turn has to finish before the old job can expire."""
+    runtime = await tool_job_runtime(tmp_path)
+    coordinator = job_coordinator(tmp_path, runtime, MagicMock())
+    owner = job_owner()
+
+    async def operation() -> BackgroundOutcome:
+        return BackgroundOutcome("completed", "saved result")
+
+    try:
+        for job_id in ("old", "recent"):
+            job = await start_job(
+                runtime,
+                job_id,
+                tool_name="member",
+                depth=1,
+                adapter={SCOPE_MEMBER_PAYLOAD_KEY: "scope"},
+                owner=owner,
+                operation=operation,
+            )
+            assert job.source_event_id is None
+            await wait_for_status(runtime, job_id, "completed")
+        backdate_job(runtime, "old", datetime.now(UTC) - timedelta(days=31))
+
+        await coordinator._expire_ended_jobs()
+
+        assert {job.job_id for job in runtime.retained_jobs()} == {"recent"}
+        assert (await saved_jobs(tmp_path)).keys() == {"recent"}
     finally:
         await coordinator.stop()

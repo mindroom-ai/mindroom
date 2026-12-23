@@ -976,6 +976,8 @@ class ToolJobRuntimeCoordinator:
         finished: dict[tuple[str, str], bool] = {}
 
         async def source_finished(job: BackgroundJob) -> bool:
+            if is_scope_member_job(job):
+                return True  # The scope keeps the outcome; no chat turn replays this job.
             if is_workflow_node_job(job) and self.workflow_engine is not None:
                 # The call of a run owns its job, until it has an outcome or went with its run.
                 child = job.adapter["child"]
@@ -993,12 +995,14 @@ class ToolJobRuntimeCoordinator:
                 if await journal.turn_records(entity).read(turn_rows.is_answered, source):
                     finished[key] = True
                 # A turn that ended unanswered, as when its request was deleted, finished once its source settled.
-                elif (bot := self.bot_provider(entity)) is not None:
-                    principal = bot.journal_principal()
-                    admitted = await principal.load_event(source)
-                    finished[key] = admitted is not None and not await principal.is_pending(source)
                 else:
-                    finished[key] = False
+                    bot = self.bot_provider(entity)
+                    principal = bot.journal_principal() if bot is not None else None
+                    finished[key] = (
+                        principal is not None
+                        and await principal.load_event(source) is not None
+                        and not await principal.is_pending(source)
+                    )
             return finished[key]
 
         expired = await self.runtime.expire_ended(now=datetime.now(UTC), source_finished=source_finished)
