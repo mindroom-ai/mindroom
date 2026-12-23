@@ -38,7 +38,6 @@ Immutable Matrix events, unrecoverable compaction provenance, and multi-GB histo
 
 ## Dependency-owned migrations
 
-- The event journal adds the history-import generation to existing room tenures at startup without changing producer membership positions.
 - Nio owns its crypto store schema and preserves crypto and trust records; `matrix/legacy_crypto_upgrade.py` isolates only the pre-durable cutoff.
 - `knowledge/indexing_config.py` owns knowledge index compatibility: a change to what the vectors mean (`_VECTOR_STORE_FORMAT`, the embedder, chunking, or corpus filters) rebuilds the index rather than migrating it, while a change to the collection file's table layout (`vector_store.SCHEMA_VERSION`) is migrated in place, so no vector is embedded again.
 - Mem0 owns its history-table rewrite; `memory/config.py` puts each storage root's history database beside its Chroma store.
@@ -48,6 +47,7 @@ Immutable Matrix events, unrecoverable compaction provenance, and multi-GB histo
 
 ## Decisions and invariants
 
+- The event journal adds the history-import generation to existing room tenures at startup without changing producer membership positions.
 - An incompatible format is not a locked database, permission failure, missing key, full disk, or corrupt current schema; migration owners reject those failures instead of converting them into deletion, and reset is an explicit owner policy, never a generic exception fallback.
 - Sparse readers may ignore unknown fields or drop malformed records that can be rebuilt, but conversation databases are not rebuildable caches, because they hold the conversation history the models see, so an incompatible one is archived.
 - Conversation databases convert one way from the Agno layout to storage v2, with a byte-for-byte backup beside each that MindRoom never deletes and no supported downgrade, because keeping both layouts readable needed triggers and a reconversion that could not tell which conversations an older release wrote (see `docs/dev/2026-10-25-conversation-storage-rows.md`).

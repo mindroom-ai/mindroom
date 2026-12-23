@@ -426,7 +426,8 @@ async def test_overlapping_claims_send_one_invite(harness: Harness) -> None:
     _invite, code = harness.sent_invite()
     release = asyncio.Event()
 
-    async def slow_invite(_room: str, _user: str) -> nio.RoomInviteResponse:
+    async def slow_invite(_room: str, _user: str, *, share_history: bool) -> nio.RoomInviteResponse:
+        assert not share_history
         await release.wait()
         return nio.RoomInviteResponse()
 
