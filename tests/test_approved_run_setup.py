@@ -22,6 +22,7 @@ from mindroom.agent_cli.cli_shell_window import STANDARD_CLI_NOTE
 from mindroom.agent_cli.protocol import ToolCallOperation
 from mindroom.agent_cli.shell_contract import current_agent_cli_shell_env
 from mindroom.agent_loop import model_loop
+from mindroom.agent_loop import run as loop_run
 from mindroom.agent_loop.tools import dispatch_tool_calls
 from mindroom.approval.execution import AgentApprovalExecution
 from mindroom.config.agent import AgentConfig
@@ -918,24 +919,32 @@ async def test_a_hook_failure_before_dispatch_leaves_the_unrun_call_out_of_histo
             assert "published notes" in history
 
 
+@pytest.mark.parametrize("during_connect", [False, True], ids=["model-failure", "connect-failure"])
 async def test_a_denial_remains_the_call_result_after_an_unexpected_failure(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    during_connect: bool,
 ) -> None:
     """The saved row and the next request distinguish a denial from a tool that ran and failed."""
     batch = calls(tool_call("publish", "one", title="notes"), tool_call("announce", "two", title="notes"))
-    failed = [raising(ValueError("The desk is on fire."))]
-    async with _chat(tmp_path, monkeypatch, batch, failed, answer("Next.")) as chat:
+    error = ValueError("The desk is on fire.")
+    turns = [] if during_connect else [[raising(error)]]
+    async with _chat(tmp_path, monkeypatch, batch, *turns, answer("Next.")) as chat:
         await chat.say()
-        await chat.decide(one=False, two=True)
-        assert _DeskTools.ran == ["announced notes"]
+        with monkeypatch.context() as resume:
+            if during_connect:
+                resume.setattr(loop_run, "connect_toolkits", AsyncMock(side_effect=error))
+            await chat.decide(one=False, two=True)
+
+        assert _DeskTools.ran == ([] if during_connect else ["announced notes"])
         assert (await chat.shown()).state is ReplyState.FAILED
         [row] = chat.rows()
         await chat.say("$next")
-        history = chat.last_request_text()
-        for replay in (row.content or "", history):
-            assert "announced notes" in replay
+        for replay in (row.content or "", chat.last_request_text()):
+            assert ("announced notes" in replay) is not during_connect
             assert "Not approved by requester" in replay
+            assert "The `publish` tool was still running" not in replay
 
 
 @pytest.mark.parametrize("approved_child", [False, True], ids=["later-subagent", "approved-subagent"])

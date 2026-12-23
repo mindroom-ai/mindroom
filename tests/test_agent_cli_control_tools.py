@@ -875,10 +875,20 @@ async def test_hidden_child_pause_reuses_native_resume(tmp_path, monkeypatch, mo
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("agent_cli_api")
 @pytest.mark.parametrize(
-    "change",
-    ["unchanged", "catalog_reload", "parent_placement", "child_placement", "nested_placement"],
+    ("change", "approved"),
+    [
+        ("unchanged", True),
+        ("catalog_reload", True),
+        ("parent_placement", True),
+        ("child_placement", True),
+        ("nested_placement", True),
+        ("child_placement", False),
+        ("nested_placement", False),
+    ],
 )
-async def test_live_child_pause_settles_when_approval_redispatch_is_refused(tmp_path, monkeypatch, change) -> None:
+async def test_live_child_pause_settles_when_approval_redispatch_is_refused(
+    tmp_path, monkeypatch, change, approved,
+) -> None:
     """A refusal closes the hidden child wait; only a stale parent catalog stops the old Bash."""
     paths = replace(
         _runtime_paths(tmp_path),
@@ -918,7 +928,7 @@ async def test_live_child_pause_settles_when_approval_redispatch_is_refused(tmp_
             else:
                 changed_agent = "helper" if change == "parent_placement" else child_agent
                 current.agents[changed_agent].thread_workers = False
-        decisions = answered_calls([tool.tool_call_id for tool in paused.tools], approved=True)
+        decisions = answered_calls([tool.tool_call_id for tool in paused.tools], approved=approved, reason="No thanks")
         return tuple(apply_exact_approval_decisions(paused.requirements, decisions))
 
     async def run_shell_command(args: str, tail: int = 100) -> str:
@@ -1022,6 +1032,8 @@ async def test_live_child_pause_settles_when_approval_redispatch_is_refused(tmp_
         ("write_report", refused),
         ("run_subagent", refused),
     ]
+
+    assert approved or closed[0].result == "No thanks"
 
 
 @pytest.mark.asyncio

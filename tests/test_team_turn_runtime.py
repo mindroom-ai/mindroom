@@ -118,6 +118,7 @@ from tests.team_turn_helpers import (
     squad_turn,
 )
 from tests.teams.squad import member as squad_member
+from tests.test_reply_records_turns import _last_trace_events
 from tests.test_tool_hooks import _plugin
 from tests.tool_job_helpers import saved_jobs, tool_job_runtime
 from tests.turn_dispatch_helpers import nothing_else_queued
@@ -1595,11 +1596,17 @@ async def test_each_approval_of_a_chained_team_approval_reaches_the_runs_it_resu
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("agent", ["checker", "squad"], ids=["member", "leader"])
+@pytest.mark.parametrize(
+    ("agent", "peer"),
+    [("checker", False), ("squad", False), ("squad", True)],
+    ids=["member", "leader", "leader-with-peer"],
+)
 async def test_a_denied_team_call_never_runs_and_the_live_and_final_reply_show_it_as_denied(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     agent: str,
+    *,
+    peer: bool,
 ) -> None:
     if agent == "checker":
         team, raised = await _pause_on_the_checker(tmp_path, monkeypatch, show_tool_calls=True)
@@ -1611,20 +1618,29 @@ async def test_a_denied_team_call_never_runs_and_the_live_and_final_reply_show_i
             "mindroom.teams.members.tool_output_offer",
             lambda: OwnerToolOffer(gated(ProbeToolkit().touch)),
         )
-        team = squad_turn(tmp_path, monkeypatch, leader=[calls(tool_call("touch", "call-touch", label="dangerous"))])
+        peer_call = (
+            [tool_call("delegate_task_to_member", "delegate", member_id="checker", task="Check it")] if peer else []
+        )
+        team = squad_turn(
+            tmp_path,
+            monkeypatch,
+            leader=[calls(*peer_call, tool_call("touch", "call-touch", label="dangerous"))],
+            checker=[calls(tool_call("touch", "peer", label="safe"))] if peer else (),
+            approval_rules=_TOUCH_NEEDS_APPROVAL,
+        )
         with pytest.raises(ResponsePausedForApproval) as raised_leader:
             await team.stream(show_tool_calls=True)
         paused = raised_leader.value.paused
         model_name = "default"
 
-    assert "🔧 `touch` [1] ⏳" in paused.response_text
+    [pending] = [entry for entry in paused.tool_trace if entry.tool_call_id == "call-touch"]
+    assert pending.type == "tool_call_started"
     live_denial, answered_after_denial = asyncio.Event(), asyncio.Event()
 
     async def publish(chunk: StructuredStreamChunk) -> None:
         trace = chunk.tool_trace or ()
         if any(entry.tool_call_id == "call-touch" and entry.type == "tool_call_completed" for entry in trace):
             assert_denied(trace)
-            assert "🔧 `touch` [1] ⏳" not in chunk.content
             live_denial.set()
 
     async def check_live_denial() -> None:
@@ -1635,18 +1651,24 @@ async def test_a_denied_team_call_never_runs_and_the_live_and_final_reply_show_i
         [call] = [entry for entry in trace if entry.tool_call_id == "call-touch"]
         assert (call.type, call.is_error, call.result_preview) == ("tool_call_completed", True, "Declined by requester")
 
-    model = team.models[model_name] = ScriptedModel([[Await(check_live_denial), *answer("I did not touch it.")]])
+    follow_up = [Await(check_live_denial)]
+    approvals = [member_approval("call-touch", "dangerous", agent=agent)]
+    if peer:
+        approvals.append(member_approval("peer", "safe"))
+        team.models["checker-model"] = ScriptedModel([[*follow_up, *answer("Checked it.")]])
+        follow_up = []
+    model = team.models[model_name] = ScriptedModel([[*follow_up, *answer("I did not touch it.")]])
     result = await team.resume(
         paused,
-        approved=False,
-        approvals=(member_approval("call-touch", "dangerous", agent=agent),),
+        approved={"call-touch": False, "peer": True} if peer else False,
+        approvals=approvals,
         show_tool_calls=True,
         progress=publish,
     )
 
     assert isinstance(result, CompletedApprovalRun)
     assert answered_after_denial.is_set()
-    assert ProbeToolkit.calls == []
+    assert ProbeToolkit.calls == (["safe"] if peer else [])
     assert model.requests[-1].messages[-1].content == "Declined by requester"
     assert_denied(result.tool_trace)
     assert "⏳" not in result.response_text
@@ -3689,15 +3711,21 @@ async def test_team_goal_pauses_at_limit(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("streaming", [True, False])
+@pytest.mark.parametrize(
+    ("streaming", "stop"),
+    [(True, False), (False, False), (False, True)],
+    ids=["streaming", "blocking", "stop"],
+)
 async def test_a_member_s_gated_delegation_posts_its_card_and_the_approved_reply_shows_the_call_finished(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     streaming: bool,
+    *,
+    stop: bool,
 ) -> None:
     """Through ``ResponseRunner`` with tool calls shown, the card asks about the member's call, shown once in its slot.
 
-    The approved resume finishes that call where the pause showed it pending.
+    Approval or Stop finishes that call where the pause showed it pending.
     """
     team = squad_turn(
         tmp_path,
@@ -3722,7 +3750,22 @@ async def test_a_member_s_gated_delegation_posts_its_card_and_the_approved_reply
         assert continuation is not None
         assert (continuation.state, continuation.show_tool_calls) == ("waiting", True)
 
-        await _approve(bot, "$card-1")
+        if stop:
+            assert await bot._user_stop_reconciler.finalize(continuation.response_event_id, 5, room_id=ROOM_ID)
+            await bot._response_runner.handoff_approval_source(EVENT_ID)
+            await bot._response_runner.inbox.wait_for_source_owned_inbox_responses()
+        else:
+            await _approve(bot, "$card-1")
+
+    if stop:
+        [call] = [entry for entry in _last_trace_events(bot) if entry["tool_name"] == "run_subagent"]
+        assert (call["type"], call["is_error"], call["result_preview"]) == (
+            "tool_call_completed",
+            True,
+            "Tool approval request ended because the reply was stopped.",
+        )
+        assert not team.models["helper-model"].requests
+        return
 
     assert _shown(bot) == (
         f"{HEADER}**Writer**:\n\n🔧 `run_subagent` [1]\n\nWriter: dug.\n\n\n"
