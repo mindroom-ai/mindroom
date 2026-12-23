@@ -44,6 +44,7 @@ from mindroom.llm.messages import Message, system_text
 from mindroom.llm.provider import Capabilities, TurnCompleted, UsageReported
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.llm.usage import HelperUsage, MessageMetrics, RunMetrics, TokenCounts
+from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.media_inputs import MediaInputs
 from mindroom.memory.functions import MemoryPromptParts
 from mindroom.reply_lifecycle import ReplyState
@@ -913,7 +914,7 @@ async def test_an_approved_run_goes_on_from_the_request_that_paused(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """What changed while it waited stays out of it: its prompt, its model, its memories, and a deleted message.
+    """What changed while it waited stays out of it: its prompt, its model, and its memories.
 
     Its request extends the paused one unchanged, on a route that holds a conversation's system prompt too.
     """
@@ -927,18 +928,6 @@ async def test_an_approved_run_goes_on_from_the_request_that_paused(
         chat.bot.config.agents["general"].role = "Someone else by now."
         chat.bot.config.agents["general"].model = "large"
         chat.providers["large"] = ScriptedModel([])
-        await chat.bot.journal_principal().admit(
-            _inbound("$deletion", EventKind.REDACTION, EventClass.CONTEXT_ONLY, redacts="$earlier"),
-            ProjectedEvent(
-                event_id="$deletion",
-                room_id=_target().room_id,
-                thread_id=None,
-                sender=_USER,
-                origin_server_ts=2,
-                content={},
-                redacts_event_id="$earlier",
-            ),
-        )
         await chat.decide(one=True)
 
         assert (await chat.shown()).state is ReplyState.COMPLETED
@@ -950,6 +939,63 @@ async def test_an_approved_run_goes_on_from_the_request_that_paused(
         # The held prompt is the paused request's: read, never replaced by the resumed run's.
         assert resumed.prompt_hold == paused.prompt_hold is not None
         assert (paused.prompt_hold_pin, resumed.prompt_hold_pin) == (None, [])
+
+
+async def _delete(chat: _Chat, event_id: str) -> None:
+    journal = chat.bot.journal_principal()
+    deletion = f"$deletion-{event_id}"
+    await journal.admit(
+        _inbound(deletion, EventKind.REDACTION, EventClass.CONTEXT_ONLY, redacts=event_id),
+        ProjectedEvent(
+            event_id=deletion,
+            room_id=_target().room_id,
+            thread_id=None,
+            sender=_USER,
+            origin_server_ts=2,
+            content={},
+            redacts_event_id=event_id,
+        ),
+    )
+
+
+async def test_approval_blanks_deleted_messages_without_cutting_until_the_next_turn(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Resume keeps the paused request but blanks a deleted prompt and an event it only read."""
+    context = [
+        ResolvedVisibleMessage.synthetic(sender=_USER, body=body, event_id=event_id)
+        for event_id, body in [("$context", "Read, then deleted."), ("$kept", "Context that stays.")]
+    ]
+    turns = [answer("Earlier answer."), _publish(), answer("Done."), answer("Next.")]
+    async with _chat(tmp_path, monkeypatch, *turns) as chat:
+        await chat.say("$earlier", prompt="Answered, then deleted.")
+        await chat.say(thread_history=context)
+        await _delete(chat, "$earlier")
+        await _delete(chat, "$context")
+        await chat.decide(one=True)
+
+        _, paused, resumed = chat.model.requests
+        expected = [
+            replace(
+                message,
+                content=message.content.replace("Answered, then deleted.", "[message deleted]").replace(
+                    "Read, then deleted.", "[message deleted]"
+                ),
+            )
+            if message.role == "user" and isinstance(message.content, str)
+            else message
+            for message in paused.messages
+        ]
+        assert sum(message.get_content_string().count("[message deleted]") for message in expected) == 2
+        assert resumed.messages[: len(expected)] == tuple(expected)
+        assert ("assistant", "Earlier answer.") in _sent(resumed)
+        assert "Context that stays." in chat.last_request_text()
+
+        await chat.say("$next")
+        assert "Earlier answer." not in chat.last_request_text()
+        assert "[message deleted]" not in chat.last_request_text()
+        assert len(chat.rows()) == 1
 
 
 def _shell(call_id: str) -> list:
