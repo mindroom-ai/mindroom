@@ -885,7 +885,6 @@ async def prepare_execution_context(
     prompt: str,
     transient_context_messages: Sequence[Message],
     response_sender_id: str | None,
-    current_event_id: str | None,
     config: Config,
     runtime_paths: RuntimePaths,
     timezone: str,
@@ -918,7 +917,8 @@ async def prepare_execution_context(
     )
     pipeline_timing = ctx.pipeline_timing
     thread_history = _without_untrusted_authorship_claims(ctx.thread_history, config, runtime_paths)
-    history_boundary_event_id = ctx.history_boundary_event_id or ctx.reply_to_event_id
+    current_event_id = ctx.reply_to_event_id
+    history_boundary_event_id = ctx.history_boundary_event_id or current_event_id
     # The prompt already holds a route's named messages; the current one stays as the history's boundary.
     held = set(ctx.prompt_source_event_ids) - {history_boundary_event_id}
     thread_history = thread_history and [message for message in thread_history if message.event_id not in held]

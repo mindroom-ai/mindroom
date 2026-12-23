@@ -664,7 +664,7 @@ async def test_recovered_model_switch_call_retains_response_lifecycle(
         if prompt_state == "unfolded":
             assert any(m.meta.runtime_event == "wake" for m in model.requests[0].messages if not m.from_history)
         [notice] = [m for m in model.requests[0].messages if '<item key="model_switch"' in m.get_content_string()]
-        assert notice.meta.runtime_event == "notice"
+        assert notice.meta.runtime_event == "attempt"
         assert "MODEL SWITCH TOOL CALL COMPLETED" in notice.get_content_string()
         assert instruction.text in system_text(model.requests[0].messages)
         assert len(builds) == 2
@@ -2092,7 +2092,7 @@ async def test_minimal_recovery_keeps_mode_media_and_uses_fresh_shell_grant(  # 
     assert offered_tools(first) == ["bash", *(["complete_goal"] if goal == "active" else [])]
     assert goal_context(first.messages).count(GOAL_INSTRUCTIONS) == int(goal == "active")
     [recovery_note] = [m for m in first.messages if '<item key="cli_approval_recovery"' in m.get_content_string()]
-    assert recovery_note.meta.runtime_event == "notice"
+    assert recovery_note.meta.runtime_event == "attempt"
     if goal == "active":
         notice = provider.requests[1].messages[-1]
         assert is_continuation_notice(notice)
@@ -2775,12 +2775,14 @@ async def test_a_chained_cli_approval_recovers_the_folded_wake_on_the_new_model(
     assert all(wake not in text for text in texts)
     notice_key = '<item key="cli_approval_recovery"'
     assert any(notice_key in text for text in texts)
-    assert not any(notice_key in message.get_content_string() for message in compacted.messages)
-    stand_in, summary, *_ = [message for message in compacted.messages if message.role != "system"]
+    stand_in, recovery_note, switch_note, summary, *_ = [m for m in compacted.messages if m.role != "system"]
+    assert notice_key in recovery_note.get_content_string()
+    assert "MODEL SWITCH TOOL CALL COMPLETED" in switch_note.get_content_string()
+    assert summary_follows(recovery_note)
+    assert summary_follows(switch_note)
     assert "HISTORY COMPACTED" in stand_in.get_content_string()
     assert summary_follows(stand_in)
     assert is_scope_summary(summary)
-    assert all("MODEL SWITCH TOOL CALL COMPLETED" not in m.get_content_string() for m in compacted.messages)
     ready = await approve_generation()
     assert ready.approval_id == gen1.approval_id
     assert ready.generation == gen1.generation + 1
@@ -2839,10 +2841,11 @@ async def test_a_chained_cli_approval_recovers_the_folded_wake_on_the_new_model(
     assert instruction.text in system_text(recovered.messages)
     replay = [message for message in recovered.messages if message.role != "system"]
     assert replay[0].content == stand_in.content
-    assert is_scope_summary(replay[1])
-    assert replay[1].content == summary.content
+    assert [m.content for m in replay[1:3]] == [recovery_note.content, switch_note.content]
+    assert is_scope_summary(replay[3])
+    assert replay[3].content == summary.content
     assert any(
-        not m.from_history and "[SYSTEM NOTICE - HISTORY COMPACTED]" in m.get_content_string() for m in replay[2:]
+        not m.from_history and "[SYSTEM NOTICE - HISTORY COMPACTED]" in m.get_content_string() for m in replay[4:]
     )
-    assert sum(notice_key in m.get_content_string() for m in replay) == 1
+    assert sum(notice_key in m.get_content_string() for m in replay if not m.from_history) == 1
     assert all(wake not in message.get_content_string() for message in recovered.messages)

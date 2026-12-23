@@ -102,7 +102,7 @@ def is_point_in_time_notice(message: Message) -> bool:
 
 def is_consumable_runtime_event(message: Message) -> bool:
     """Return whether the runtime sent a one-shot event, rather than standing context or live queue state."""
-    return message.meta.runtime_event is not None or is_parent_steering_message(message)
+    return message.meta.runtime_event not in (None, "attempt") or is_parent_steering_message(message)
 
 
 def wake_prompt_event(meta: MessageMeta | None) -> Literal["wake"] | None:

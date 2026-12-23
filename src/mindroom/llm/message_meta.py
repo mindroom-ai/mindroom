@@ -66,7 +66,7 @@ def _decode_model_stamp(raw: object) -> ModelProvenance | InvalidStamp:
     return InvalidStamp(raw)
 
 
-type _RuntimeEvent = Literal["notice", "handoff", "wake", "continuation", "workflow_peer"]
+type _RuntimeEvent = Literal["notice", "handoff", "wake", "continuation", "workflow_peer", "attempt"]
 _RUNTIME_EVENTS: tuple[str, ...] = get_args(_RuntimeEvent.__value__)
 
 

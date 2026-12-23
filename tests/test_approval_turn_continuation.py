@@ -1728,7 +1728,7 @@ async def test_a_model_switch_after_approval_does_not_repeat_a_folded_wake(
     assert recorder.prompt_folded
     _, resumed, fresh = model.requests
     notice = fresh.messages[-1]
-    assert notice.meta.runtime_event == "notice"
+    assert notice.meta.runtime_event == "attempt"
     assert "MODEL SWITCH TOOL CALL COMPLETED" in notice.get_content_string()
     [stand_in] = [m for m in fresh.messages if m.role == "user" and not m.from_history and not m.is_turn_context]
     assert "HISTORY COMPACTED" in stand_in.get_content_string()
@@ -1798,7 +1798,7 @@ async def test_a_wake_across_a_model_switch_and_approval_is_folded_only_once(
         assert wake in prompt.get_content_string()
         assert "MODEL SWITCH" not in prompt.get_content_string()
         notice = second.requests[0].messages[-1]
-        assert notice.meta.runtime_event == "notice"
+        assert notice.meta.runtime_event == "attempt"
         assert "MODEL SWITCH" in notice.get_content_string()
     final = (first if fold_before_pause else second).requests[-1]
     assert all(wake not in message.get_content_string() for message in final.messages)

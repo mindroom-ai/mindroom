@@ -166,8 +166,7 @@ async def test_an_empty_completed_attempt_is_left_out_of_history_and_retried_onc
     expected_retry = first_prompt
     if wake_folded:
         expected_retry = (
-            "Current message:\n[SYSTEM NOTICE - HISTORY COMPACTED] "
-            "Continue and complete your reply from the compacted history above."
+            "[SYSTEM NOTICE - HISTORY COMPACTED] Continue and complete your reply from the compacted history above."
         )
     assert f'event_id="{EVENT_ID}"' in first_prompt
     assert 'ts="' in first_prompt

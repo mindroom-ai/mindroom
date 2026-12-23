@@ -721,7 +721,7 @@ async def test_a_new_attempt_after_approval_keeps_the_request(
         assert "Attachment: photo.png (att_photo)" in text
         if not goal:
             notice = request.messages[request.messages.index(prompt) + 2]
-            assert notice.meta.runtime_event == "notice"
+            assert notice.meta.runtime_event == "attempt"
             assert "You are `large`: continue the same task now" in notice.get_content_string()
         for item in ("Room: field notes.", "Recall: keep reports short."):
             assert sum(message.get_content_string().count(item) for message in request.messages) == 1
@@ -757,7 +757,7 @@ async def test_a_later_approval_replaces_the_previous_switch_notice(
         [original] = [m for m in first.messages if m.role == "user" and not m.is_turn_context]
         [restored, notice] = [m for m in paused.messages if m.role == "user" and not m.from_history]
         assert restored.content == original.content
-        assert notice.meta.runtime_event == "notice"
+        assert notice.meta.runtime_event == "attempt"
         assert "You are `large`: continue the same task now" in notice.get_content_string()
         await chat.decide(two=True)
 
@@ -766,7 +766,7 @@ async def test_a_later_approval_replaces_the_previous_switch_notice(
         user = [m for m in final_request.messages if m.role == "user" and not m.from_history]
         [current] = [m for m in user if not m.is_turn_context]
         assert current.content == original.content
-        notices = [m for m in user if m.meta.runtime_event == "notice"]
+        notices = [m for m in user if m.meta.runtime_event == "attempt"]
         if follow_up == "switch":
             [notice] = notices
             assert notice.get_content_string().count(heading) == 1
@@ -795,7 +795,7 @@ async def test_model_switch_after_approval_keeps_the_relay_author(
         await chat.decide(one=True)
         current, notice = chat.model.requests[-1].messages[-2:]
         assert f'from="{relay}"' in current.get_content_string()
-        assert notice.meta.runtime_event == "notice"
+        assert notice.meta.runtime_event == "attempt"
 
 
 async def test_a_switch_after_approval_does_not_repeat_a_folded_request(
@@ -836,7 +836,7 @@ async def test_a_switch_after_approval_does_not_repeat_a_folded_request(
         [stand_in] = [m for m in request.messages if m.role == "user" and not m.from_history and not m.is_turn_context]
         assert "[SYSTEM NOTICE - HISTORY COMPACTED]" in stand_in.get_content_string()
         assert "<msg" not in stand_in.get_content_string()
-        assert request.messages[-1].meta.runtime_event == "notice"
+        assert request.messages[-1].meta.runtime_event == "attempt"
 
 
 async def test_a_switch_without_approval_does_not_retag_coalesced_messages(
@@ -850,7 +850,7 @@ async def test_a_switch_without_approval_does_not_retag_coalesced_messages(
         await chat.say(prompt=block, current_prompt_is_structured=True)
         current, notice = chat.model.requests[-1].messages[-2:]
         assert current.get_content_string() == f"Current message:\n{block}"
-        assert notice.meta.runtime_event == "notice"
+        assert notice.meta.runtime_event == "attempt"
         assert "MODEL SWITCH TOOL CALL COMPLETED" in notice.get_content_string()
 
 

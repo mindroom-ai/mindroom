@@ -151,7 +151,6 @@ async def _prepare_materialized_team_execution(
     runtime_paths: RuntimePaths,
     runtime_model: TurnModel,
     response_sender_id: str | None,
-    current_event_id: str | None = None,
     thread_history_render_limits: ThreadHistoryRenderLimits | None = None,
     owner_effects: OwnerRunEffects = NO_OWNER_EFFECTS,
 ) -> tuple[PreparedExecutionContext, dict[str, Any]]:
@@ -177,7 +176,6 @@ async def _prepare_materialized_team_execution(
             *transient_turn_messages(ctx, transient_turn_context),
         ),
         response_sender_id=response_sender_id,
-        current_event_id=current_event_id,
         config=config,
         runtime_paths=runtime_paths,
         timezone=built.timezone,
@@ -649,7 +647,6 @@ class _TeamTurn:
             runtime_paths=self.runtime_paths,
             runtime_model=runtime_model,
             response_sender_id=self.spec.response_sender_id,
-            current_event_id=ctx.reply_to_event_id,
             thread_history_render_limits=_MATRIX_TEAM_THREAD_HISTORY_RENDER_LIMITS,
         )
         run.run_metadata = run_metadata

@@ -490,7 +490,7 @@ def test_message_meta_tri_state_malformed_and_legacy_values_round_trip() -> None
     }
 
 
-@pytest.mark.parametrize("event", ["notice", "handoff", "wake"])
+@pytest.mark.parametrize("event", ["notice", "handoff", "wake", "attempt"])
 def test_runtime_event_round_trips_without_provider_metadata_leak(event: str) -> None:
     raw = {"role": "user", "content": "message", "provider_data": {"mindroom_runtime_event": event}}
     decoded = Message.from_dict(raw)

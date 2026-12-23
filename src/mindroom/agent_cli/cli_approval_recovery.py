@@ -391,7 +391,7 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
                 runtime_enrichment_message(
                     "cli_approval_recovery",
                     f"The previous Bash process was interrupted and was not resumed. Exact saved tool {key.toolkit}.{key.function} decision/result: {result}",
-                    event="notice",
+                    event="attempt",
                 ),
             ),
             reusable_build=build if switch is None else None,

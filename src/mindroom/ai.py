@@ -1093,7 +1093,6 @@ async def _prepare_agent_and_prompt(
     runtime_paths: RuntimePaths,
     config: Config,
     scope_context: ScopeSessionContext | None,
-    current_event_id: str | None,
     on_model_resolved: Callable[[str], None] | None = None,
     owner_effects: OwnerRunEffects = NO_OWNER_EFFECTS,
     inline_tool_approval: InlineToolApproval | None = None,
@@ -1225,7 +1224,6 @@ async def _prepare_agent_and_prompt(
             *transient_turn_messages(ctx, transient_turn_context),
         ),
         response_sender_id=account.full_id if account is not None else None,
-        current_event_id=current_event_id,
         config=config,
         runtime_paths=runtime_paths,
         timezone=entity_timezone(config, agent_name),
@@ -1321,7 +1319,6 @@ async def _prepare_agent_run_context(
         runtime_paths=runtime_paths,
         config=config,
         scope_context=run.scope_context,
-        current_event_id=ctx.reply_to_event_id,
         on_model_resolved=sinks.on_model_resolved,
         owner_effects=owner_effects,
         inline_tool_approval=sinks.inline_tool_approval,
@@ -1456,9 +1453,6 @@ async def _prepare_paused_agent_run(
         )
 
     _restore_paused_agent_output(state, paused, show_tool_calls=ctx.show_tool_calls)
-    if turn_input.prompt_text is not None:
-        run.record.user_message = turn_input.prompt_text
-        run.record.user_message_is_structured = True
 
     async def start(
         continuation: _TurnRunContinuation,

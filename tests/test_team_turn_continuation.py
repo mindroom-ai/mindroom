@@ -170,7 +170,7 @@ async def test_a_continuation_on_the_session_s_first_turn_replays_the_first_atte
     assert "Switching." in contents
     current, notice = continued.messages[-2:]
     assert current.get_content_string() == first_prompt
-    assert notice.meta.runtime_event == "notice"
+    assert notice.meta.runtime_event == "attempt"
     assert CONTINUATION_MARK in notice.get_content_string()
     session = team.storage.load_session(SESSION_ID)
     assert session is not None

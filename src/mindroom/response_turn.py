@@ -322,11 +322,11 @@ class TurnContinuationRunState:
             ctx = _without_folded_request(ctx)
         if self.notice is None:
             return ctx
-        notice = runtime_enrichment_message("model_switch", self.notice, event="notice")
+        notice = runtime_enrichment_message("model_switch", self.notice, event="attempt")
         return replace(ctx, runtime_context_messages=(*ctx.runtime_context_messages, notice))
 
     def _next_attempt(self) -> TurnContinuationRunState:
-        """Return the state for one more attempt at the active prompt, which runs under a run id of its own.
+        """Give the next attempt a run ID of its own.
 
         A save under a stored run's id replaces that run's record and usage, which only the run itself may do, as when
         it resumes after a pause, so no attempt reuses the run id of the attempt before it.
@@ -447,6 +447,7 @@ def _without_folded_request(ctx: ResponseTurnContext) -> ResponseTurnContext:
     return replace(
         ctx,
         prompt=_FOLDED_REQUEST,
+        stored_turn_context=(),
         model_prompt=None,
         media=None,
         prompt_meta=EMPTY_META,
@@ -465,7 +466,7 @@ def turn_with_stored_prompt(
     A missing or folded prompt is not sent again.
     """
     if folded or (prompt := stored.prompt) is None:
-        return _without_folded_request(replace(ctx, stored_turn_context=()))
+        return _without_folded_request(ctx)
     return replace(
         ctx,
         prompt=prompt.get_content_string(),
@@ -477,7 +478,9 @@ def turn_with_stored_prompt(
             files=prompt.files,
             videos=prompt.videos,
         ),
-        stored_turn_context=tuple(replace(message, meta=EMPTY_META) for message in stored.standing),
+        stored_turn_context=tuple(
+            replace(message, meta=EMPTY_META) for message in stored.standing if message.meta.runtime_event != "attempt"
+        ),
     )
 
 

@@ -60,11 +60,10 @@ async def prepare_agent_and_prompt_for_test(
     ``ctx``'s value.
     """
     return await mindroom_ai._prepare_agent_and_prompt(
-        replace(ctx, prompt=prompt, **turn_inputs),
+        replace(ctx, prompt=prompt, reply_to_event_id=current_event_id, **turn_inputs),
         runtime_paths=runtime_paths,
         config=config,
         scope_context=scope_context,
-        current_event_id=current_event_id,
     )
 
 
