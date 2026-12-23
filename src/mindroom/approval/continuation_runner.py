@@ -57,6 +57,7 @@ from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.cancellation import classify_cancel_source, current_task_is_process_shutdown
 from mindroom.contacts.turns import contact_admission
 from mindroom.delegation.recovery import cancel_approval_delegations
+from mindroom.delegation.state import member_call_id
 from mindroom.delivery_gateway import (
     EditTextRequest,
     FinalDeliveryRequest,
@@ -2029,10 +2030,9 @@ class ApprovalContinuationRunner:
             text=failure.reason,
             target=continuation_target(current),
             unapproved={
-                (call.tool_call_id, call.tool_name): (
-                    denial_note_for(call.reason)
-                    if call.decision is ApprovalDecision.DENIED
-                    else call.reason or failure.reason
+                (member_call_id(call.invoking_agent, call.tool_call_id), call.tool_name): (
+                    call.reason
+                    or (denial_note_for(None) if call.decision is ApprovalDecision.DENIED else failure.reason)
                 )
                 for call in current.calls
                 if not call.approved

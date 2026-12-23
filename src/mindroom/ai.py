@@ -2111,11 +2111,8 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
             ctx = replace(ctx, matrix_run_metadata=metadata)
             run.run_metadata = metadata
             run.record.prompt_folded |= stored_turn_input(record.messages).prompt_folded
-            if (
-                record.status is RunStatus.completed
-                and not state.streamed_text
-                and (text := record.new_handover_content)
-            ):
+            text = record.new_handover_content if record.status is RunStatus.completed else None
+            if text and not state.streamed_text:
                 state.assistant_text = append_stream_text(state.assistant_text, text, separate=True)
                 yield TextDelta(text, separate=True)
         if state.error is not None:

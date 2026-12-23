@@ -75,7 +75,6 @@ from mindroom.llm.runs import (
     TeamRunRecord,
     ThreadWorkerPlacementChangedError,
     ToolExecution,
-    denial_note_for,
 )
 from mindroom.logging_config import get_logger
 from mindroom.redaction import redact_sensitive_text
@@ -1166,21 +1165,11 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
     # that child under its own call ids.
     card = next((call for call in approval_calls or () if call.tool_call_id == requirement_key), None)
     child_calls = None
-    pending_tools = previous.pending_tools
     if approval_calls is not None and waited_child is not None:
         delegation_id = waited_child.delegation_id
         child_calls = tuple(
             replace(call, tool_call_id=child_call_id(delegation_id, call.tool_call_id)) for call in approval_calls
         )
-        if on_event is not None:
-            denied = {call.tool_call_id: denial_note_for(call.reason) for call in approval_calls if not call.approved}
-            pending_tools = []
-            for pending in previous.pending_tools:
-                call = ToolExecution.from_dict(pending).call
-                if (reason := denied.get(call.tool_call_id)) is not None:
-                    on_event(ToolCompleted(replace(call, result=reason, is_error=True)))
-                else:
-                    pending_tools.append(pending)
     if card is not None or child_calls is not None:
         # The run that made the call continues with its result, so that run reads the approval's receipt.
         add_approval_receipt_reader(
@@ -1192,7 +1181,7 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
         if retained is not None and interrupt_retained:
             await interrupt_child(retained, config=config, runtime_paths=runtime_paths, reason=reason)
         if waited_child is not None and on_event is not None:
-            _settle_pending_child_tools(pending_tools, on_event, reason=reason)
+            _settle_pending_child_tools(previous.pending_tools, on_event, reason=reason)
         result = resolve_result(reason, failed=True)
         if pause_id in state.hooks:
             await after_delegation(state.hooks[pause_id], config=config, runtime_paths=runtime_paths, result=reason)
@@ -1361,7 +1350,7 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
     async def complete_approved_tools(failure: str | None) -> None:
         if child_calls is not None and on_event is not None:
             await _complete_approved_child_tools(
-                pending_tools,
+                previous.pending_tools,
                 previous.pending_tool_sources,
                 on_event,
                 config=config,
@@ -1488,13 +1477,14 @@ def _prepare_delegation_state(
     config: Config,
     approval_calls: Sequence[ApprovalCall] | None,
     runtime_paths: RuntimePaths,
+    on_event: ResumeEvents | None,
 ) -> tuple[DelegationState, DelegationState, ResumeDecisions]:
     """Consume exact approval decisions and return the parent's state, its pre-decision snapshot, and its own decisions.
 
     ``approval_calls`` are the decided calls of the approval this entry answers, or None when it answers none; they
     must cover exactly the calls that approval asked about (``pending_approval_requirements``). Decisions on the
     parent's own calls, asked about after its delegations, resume the parent; decisions on a delegation's gate are
-    kept as gates for the call they name.
+    kept as gates for the call they name. A child's denied calls close here; only its approved calls stay open.
     """
     state = DelegationState.from_metadata(response.metadata)
     if not state.storage_bindings and isinstance(response, RunRecord):
@@ -1503,7 +1493,7 @@ def _prepare_delegation_state(
     own = ResumeDecisions()
     if approval_calls is not None:
         # Validate every presented identity before touching any child or gate.
-        apply_exact_approval_decisions(pending_approval_requirements(response), approval_calls)
+        decided = apply_exact_approval_decisions(pending_approval_requirements(response), approval_calls)
         if state.pending_child_id is None:
             ordinary = [item for item in response.requirements if item.needs_confirmation]
             ordinary_ids = {item.tool_execution.tool_call_id for item in ordinary}
@@ -1511,6 +1501,11 @@ def _prepare_delegation_state(
                 own = approval_decisions(approval_calls, ordinary, runtime_paths)
             else:
                 state.gates.update({call.tool_call_id: call.approved for call in approval_calls})
+        else:
+            previous.pending_tools = [r.tool_execution.to_dict() for r in decided if r.confirmation]
+            for requirement in decided:
+                if requirement.confirmation is False and on_event is not None:
+                    on_event(ToolCompleted(requirement.tool_execution.call))
     state.clear_pending()
     return state, previous, own
 
@@ -1538,6 +1533,7 @@ async def advance_hidden_delegation_call(
         config=config,
         approval_calls=approval_calls,
         runtime_paths=runtime_paths,
+        on_event=on_event,
     )
     if approval_calls is None:
         # The CLI caller chooses call IDs; a new call never inherits a gate decided under the same bare ID.
@@ -1627,6 +1623,7 @@ async def _drive_delegations[R: AnyRunRecord](
         config=config,
         approval_calls=approval_calls,
         runtime_paths=runtime_paths,
+        on_event=on_event,
     )
     while response.status is RunStatus.paused:
         external = _external_requirements(response)

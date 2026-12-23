@@ -281,6 +281,7 @@ class RunRequirement:
             msg = "This requirement does not require confirmation"
             raise ValueError(msg)
         self.tool_execution.confirmed = False
+        self.tool_execution.is_error = True
         self.tool_execution.confirmation_note = denial_note_for(note)
 
     def set_external_execution_result(self, result: str) -> None:

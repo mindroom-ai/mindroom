@@ -887,7 +887,10 @@ async def test_hidden_child_pause_reuses_native_resume(tmp_path, monkeypatch, mo
     ],
 )
 async def test_live_child_pause_settles_when_approval_redispatch_is_refused(
-    tmp_path, monkeypatch, change, approved,
+    tmp_path,
+    monkeypatch,
+    change,
+    approved,
 ) -> None:
     """A refusal closes the hidden child wait; only a stale parent catalog stops the old Bash."""
     paths = replace(

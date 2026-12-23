@@ -1032,20 +1032,14 @@ async def _answer_resumed(
     hooks: LoopHooks,
     nested_host: NestedToolHost | None,
 ) -> AsyncIterator[ToolStarted | ToolProgress | ToolCompleted | TextDelta]:
-    """Report refusals before dispatching anything, then answer the paused batch in call order.
+    """Answer the requirements a resume decided, in order, as the rest of the batch the run paused in.
 
-    Approved calls run from their stored arguments unless tools are disabled. External results answer as they are.
-    Calls that ran and external results count toward tool failures as in any batch. A member that paused again
-    leaves the record waiting, so the loop sends no request.
+    Approved calls run from their stored arguments and announce themselves as tool events, unless the resumed turn
+    disables tools, in which case they report a refusal without dispatching. Denied calls were reported at run start
+    and answer with their note; external results answer as they are. Calls that ran and external results count toward
+    their tools' failures as in any batch. The run then stops, pauses, or continues as after any batch: a member that
+    paused once more leaves the record waiting, so the loop sends no request.
     """
-    for requirement in decided:
-        execution = requirement.tool_execution
-        if execution.confirmed is False or (execution.confirmed and state.no_tools):
-            execution.is_error = True
-            execution.requires_confirmation = False
-            execution.result = NO_TOOLS_DENIAL_MESSAGE if execution.confirmed else None
-            yield ToolCompleted(execution.call)
-
     results: list[Message] = []
     answered: list[ToolExecution] = []
     for requirement in decided:
@@ -1072,10 +1066,16 @@ async def _answer_resumed(
             yield ToolCompleted(execution.call)
             answered.append(execution)
         else:
-            results.append(tool_result_message(execution))
             if execution.external_execution_required:
                 execution.external_execution_required = False
                 answered.append(execution)
+            else:
+                execution.requires_confirmation = False
+                if execution.confirmed:
+                    execution.is_error = True
+                    execution.result = NO_TOOLS_DENIAL_MESSAGE
+                    yield ToolCompleted(execution.call)
+            results.append(tool_result_message(execution))
     _count_batch_failures(state.record, answered, nested_host)
     progress.paused = _waits_for_decision(state.record)
     async for event in _settle_batch(results, state, progress, hooks.on_resume_entry):

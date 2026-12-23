@@ -1043,6 +1043,8 @@ class LiveTurnTools(TurnToolBridge):
                 child_call_id = event.call.tool_call_id
                 if child_call_id in child_toolkits:
                     emit_cli_run_event(event, parent=parent, toolkit_name=child_toolkits[child_call_id])
+                    if isinstance(event, ToolCompleted):
+                        del child_toolkits[child_call_id]
 
         while True:
             try:
