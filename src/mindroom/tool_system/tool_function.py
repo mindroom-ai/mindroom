@@ -10,6 +10,7 @@ from dataclasses import dataclass, replace
 from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
+from uuid import uuid4
 
 from mindroom.llm.media import File, named_by_resource
 from mindroom.llm.provider import ToolSpec
@@ -297,6 +298,7 @@ class ToolFunction:
         execution = ToolExecution(tool_call_id=call_id, tool_name=self.name, tool_args=arguments)
         if self.gate in CONFIRMATION_GATES:
             execution.requires_confirmation = True
+            execution.pause_id = str(uuid4())
         if self.gate is ToolGate.DELEGATION:
             if self.project_delegation_arguments is not None:
                 projected = self.project_delegation_arguments(arguments or {})
