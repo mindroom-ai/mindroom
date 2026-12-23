@@ -16,6 +16,8 @@ import pytest
 from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.main import Config
 from mindroom.config.models import BackgroundToolJobsConfig, DefaultsConfig, ModelConfig
+from mindroom.llm.provider import Capabilities, ModelSelected
+from mindroom.providers.identity import model_identity
 from mindroom.response_turn import CompletedApprovalRun, PausedAttempt
 from mindroom.tool_system.context_scope import current_tool_call, get_tool_runtime_context
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
@@ -108,13 +110,15 @@ async def test_an_agent_approval_resume_runs_its_tools_on_the_agent_s_model(
     config = _config(tmp_path)
     paths = _runtime_paths(tmp_path)
     identity = ToolExecutionIdentity("matrix", "code", REQUESTER, ROOM, THREAD, THREAD, "session")
-    code = ScriptedModel([calls(tool_call("write_report", "call-1")), answer("Report written.")])
+    writer = ModelSelected(model_identity(config.models["writer"]), "writer", Capabilities())
+    code = ScriptedModel([[writer, *calls(tool_call("write_report", "call-1"))], answer("Report written.")])
     ScriptedAgents({"code": code}).install(monkeypatch)
     options = {"config": config, "runtime_paths": paths, "identity": identity}
 
     with registered_report_tool():
         paused = await respond("code", "Write the report", **options)
         assert isinstance(paused, PausedAttempt)
+        config.agents["code"].model = "default"
         approvals = approval_calls_for(paused, default_agent="code", toolkit_names={"write_report": "report"})
         result = await resume(
             approval_executor(config, paths),
@@ -127,7 +131,7 @@ async def test_an_agent_approval_resume_runs_its_tools_on_the_agent_s_model(
         )
 
     assert isinstance(result, CompletedApprovalRun)
-    assert seen_models == [("writer", "writer")]
+    assert seen_models == [("default", "default")]
 
 
 async def test_a_team_approval_resume_carries_the_team_s_model_on_its_calls(

@@ -309,6 +309,8 @@ class _AgentAttempt:
         """
         state = self.stream_state
         record = state.terminal.record
+        if state.defer_snapshot and record is None:
+            return TurnPartialSnapshot()
         return TurnPartialSnapshot(
             assistant_text=state.assistant_text,
             completed_tools=tuple(state.completed_tools),
@@ -331,6 +333,7 @@ class _StreamingAttemptState:
     tool_tracker: StreamingToolTracker = field(default_factory=StreamingToolTracker)
     terminal: TerminalRecord[RunRecord] = field(default_factory=partial(TerminalRecord, RunRecord))
     finished: bool = False
+    defer_snapshot: bool = False
     first_token_logged: bool = False
     error: Exception | None = None
     login_fallback: FallbackLoginCapture = field(default_factory=FallbackLoginCapture)
@@ -2032,6 +2035,7 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
         nonlocal ctx
         paused = run.paused
         state = _StreamingAttemptState(
+            defer_snapshot=paused is not None,
             tool_tracker=StreamingToolTracker(preview_limits=config.defaults.tool_trace_preview.to_limits()),
         )
         try:
@@ -2091,6 +2095,7 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
         )
         async with closing_async_stream(attempt_stream):
             async for stream_chunk in attempt_stream:
+                state.defer_snapshot = False
                 yield stream_chunk
 
         record = state.terminal.record

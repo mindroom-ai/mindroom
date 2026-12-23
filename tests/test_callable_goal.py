@@ -51,6 +51,7 @@ from mindroom.owner_run_options import (
 )
 from mindroom.reply_lifecycle import ApprovalFailureKind, ReplyState
 from mindroom.reply_scope import current_span
+from mindroom.response_runner import _paused_with_committed_presentation
 from mindroom.response_sources import ResponseSources
 from mindroom.response_turn import (
     CompletedApprovalRun,
@@ -259,8 +260,8 @@ async def _publish_goal_proposal(
     published = card_publication(bot)
     runner = unwrap_extracted_collaborator(bot._response_runner)
     with tool_runtime_context(runtime), pytest.raises(ResponsePausedForApproval) as raised:
-        await ai.ai_response(ctx, runtime.runtime_paths, runtime.config)
-    paused = raised.value.paused
+        await ai.ai_response(replace(ctx, show_tool_calls=False), runtime.runtime_paths, runtime.config)
+    paused = _paused_with_committed_presentation(raised.value, show_tool_calls=False)
     assert paused.cli_call is None
     if resume_restrictions is not None:
         envelope = request.response_envelope
@@ -787,20 +788,31 @@ async def test_goal_proposal_requires_budget_for_a_followup(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("check_delivery", [True, False])
+@pytest.mark.parametrize(
+    ("check_delivery", "limit"),
+    [(True, "model-call"), (False, "model-call"), (True, "continuation")],
+)
 async def test_goal_approval_reports_model_budget_lowered_while_waiting(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     card_publication: Callable[[AgentBot], asyncio.Queue[tuple[int, dict[str, object]]]],
     *,
     check_delivery: bool,
+    limit: str,
 ) -> None:
     """A pending proposal can be accepted after a reload, even if no follow-up request is now allowed."""
     runtime = _helper_runtime(tmp_path, tools=["calculator"], max_model_calls_per_turn=2)
-    model = ScriptedModel([calls(tool_call("start_goal", "goal", goal="Check the totals."))])
+    model = ScriptedModel(
+        [
+            calls(tool_call("start_goal", "goal", goal="Check the totals."), content="I can check the totals."),
+        ],
+    )
 
-    def lower_budget() -> None:
-        runtime.config.agents["helper"].max_model_calls_per_turn = 1
+    def lower_limit() -> None:
+        if limit == "continuation":
+            monkeypatch.setattr("mindroom.turn_continuation.TURN_CONTINUATION_LIMIT", 0)
+        else:
+            runtime.config.agents["helper"].max_model_calls_per_turn = 1
 
     bot, ready, _ctx, _cards = await _publish_goal_proposal(
         runtime,
@@ -808,11 +820,13 @@ async def test_goal_approval_reports_model_budget_lowered_while_waiting(
         "standard",
         monkeypatch,
         card_publication,
-        before_decision=lower_budget,
+        before_decision=lower_limit,
     )
     if check_delivery:
         result = await _resume_claimed(bot, ready, runtime)
-        assert result.final_visible_body == "Goal mode was approved, but this turn reached its model-call limit."
+        assert result.final_visible_body == (
+            f"I can check the totals.\n\nGoal mode was approved, but this turn reached its {limit} limit."
+        )
     else:
         runner = unwrap_extracted_collaborator(bot._response_runner)
         async with resumed_approval(bot, ready) as claimed:

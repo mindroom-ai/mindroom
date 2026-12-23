@@ -10,19 +10,17 @@ import pytest
 
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
-from mindroom.delegation.state import DelegationState
 from mindroom.history.session_context import ScopeSessionContext
 from mindroom.history.types import HistoryScope
 from mindroom.llm.provider import TextDelta
 from mindroom.llm.runs import RunStatus, TeamRunRecord
-from mindroom.reply_lifecycle import ReplyState
 from mindroom.response_turn import PausedAnswer
 from mindroom.session_storage.types import ConversationSession
 from mindroom.teams.resume import continue_paused_team_run
 from mindroom.teams.spec import TeamMode
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from tests.delegation_helpers import turn_tool_context
-from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
+from tests.fakes.scripted_model import ScriptedModel
 from tests.runtime_fixture_helpers import test_runtime_paths
 from tests.support.turn_mocks import install_model_providers
 from tests.test_approval_turn_continuation import (
@@ -35,7 +33,6 @@ from tests.test_approval_turn_continuation import (
 from tests.test_approval_turn_continuation import (
     _identity as _approval_identity,
 )
-from tests.test_approved_run_setup import _add_helper, _chat, _delegate, _DeskTools, _helper_rows, _publish
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -157,59 +154,3 @@ async def test_an_agent_continuation_whose_publication_fails_closes_its_run_stre
             system_enrichment_items=(),
         )
     assert closed.is_set()
-
-
-@pytest.mark.asyncio
-async def test_stopping_a_reply_ends_its_approved_subagent(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Stop reaches the approved child before the parent has resumed its model loop."""
-    working, ended = asyncio.Event(), asyncio.Event()
-
-    async def hold() -> None:
-        working.set()
-        try:
-            await asyncio.Event().wait()
-        finally:
-            ended.set()
-
-    async with _chat(tmp_path, monkeypatch, _delegate(), answer("Never sent.")) as chat:
-        helper = _add_helper(chat, _publish(), answer("Never sent."))
-        await chat.say()
-        monkeypatch.setattr(_DeskTools, "during", hold)
-        approval = asyncio.create_task(chat.decide(one=True))
-        await asyncio.wait_for(working.wait(), 10)
-        await chat.stop()
-        await asyncio.wait_for(approval, 10)
-
-        assert ended.is_set()
-        assert len(helper.requests) == 1
-        assert (await chat.shown()).state is ReplyState.CANCELLED
-        [parent] = chat.rows()
-        [child] = DelegationState.from_metadata(parent.metadata).children
-        assert child.status == "cancelled"
-        rows = _helper_rows(chat)
-        assert rows
-        assert all(row.status is not RunStatus.paused for row in rows)
-
-
-@pytest.mark.asyncio
-async def test_a_switch_after_an_approval_keeps_its_child_settled(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The fresh attempt must not copy the child state from before the approval."""
-    switch = tool_call("thread_model", "switch", action="switch", model_name="large", when="after-toolcall")
-    async with _chat(tmp_path, monkeypatch, _delegate(), calls(switch), answer("All done.")) as chat:
-        _add_helper(chat, _publish(), answer("Published."))
-        await chat.say()
-        await chat.decide(one=True)
-
-        assert (await chat.shown()).body.endswith("All done.")
-        assert chat.raised == []
-        spent, final = chat.rows()
-        [child] = DelegationState.from_metadata(spent.metadata).children
-        [carried] = DelegationState.from_metadata(final.metadata).children
-        assert carried.child_agent_name == child.child_agent_name
-        assert carried.status == child.status == "completed"

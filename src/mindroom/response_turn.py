@@ -69,6 +69,7 @@ from mindroom.tool_system.events import (
     StreamingLifecycleSuspensionError,
     StreamingPresentation,
     StreamInputChunk,
+    append_stream_text,
 )
 from mindroom.tool_system.runtime_context import retained_runtime_attachment_ids
 from mindroom.turn_continuation import TURN_CONTINUATION_LIMIT, continuation_decision_from_tools, stopped_calls
@@ -977,7 +978,8 @@ async def _record_interrupted(
         original_status=status,
         turn_input=snapshot.turn_input if snapshot.turn_input is not None else run.turn_input,
     )
-    if not sinks.persist_interrupted:
+    if not sinks.persist_interrupted or (run.paused is not None and snapshot.attempt_run_id is None):
+        # Keep the saved pause if its continuation never ran.
         return
     response_event_id = sinks.response_event_id() if sinks.response_event_id is not None else None
     stopped = status is RunStatus.cancelled and sinks.stopped_by_user is not None and sinks.stopped_by_user()
@@ -1018,13 +1020,12 @@ def _persist_interrupted(
     try:
         scope_context = run.scope_context or adapter.load_scope()
         storage, session = scope_context.storage, scope_context.stored_or_first_session()
-        if run.paused is not None and record.run_id == run.paused.record.run_id:
-            stored = storage.get_run(record.run_id)
-            if stored is None or stored.status is RunStatus.paused:
-                # The loop never took over this row. It may still own a child the approval must stop.
-                return
-            if (delegations := (stored.metadata or {}).get(DELEGATION_STATE_KEY)) is not None:
-                record.run_metadata = {**(record.run_metadata or {}), DELEGATION_STATE_KEY: delegations}
+        if (
+            run.paused is not None
+            and (stored := storage.get_run(run.paused.record.run_id)) is not None
+            and (delegations := (stored.metadata or {}).get(DELEGATION_STATE_KEY)) is not None
+        ):
+            record.run_metadata = {**(record.run_metadata or {}), DELEGATION_STATE_KEY: delegations}
         recover = recover_stopped_run if stopped_by_user else recover_failed_run if recover_failure else None
         if (
             recover is not None
@@ -1375,8 +1376,10 @@ def _settle_completed_attempt(  # noqa: C901
             continuation=continuation.advance(next_attempt),
         )
     if followup.limit_message is not None:
-        if not resolution.has_visible_content:
-            settled = replace(settled, recorded_text=followup.limit_message, response_text=followup.limit_message)
+        if resolution.goal_started or not resolution.has_visible_content:
+            shown = settled.recorded_text if resolution.goal_started else ""
+            recorded = append_stream_text(shown, followup.limit_message, separate=True)
+            settled = replace(settled, recorded_text=recorded, response_text=recorded[len(shown) :])
     elif ctx.allow_no_report_response and not resolution.replayable_text.strip():
         # An approval resume already streamed its final text. Tool presentation is not semantic prose.
         settled = replace(settled, response_text="", reports_nothing=True)

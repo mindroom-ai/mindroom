@@ -454,13 +454,7 @@ class AgentApprovalExecution:
             runtime_toolkits=("goal",) if goal_start_invocation is not None else (),
         )
         # The build and the resumed run use one model, even if a room or thread override changes meanwhile.
-        model = continuation_model(
-            config,
-            self.runtime_paths,
-            replace(continuation, runtime_model_name=persisted.model_name)
-            if not continuation.runtime_model_name
-            else continuation,
-        )
+        model = continuation_model(config, self.runtime_paths, continuation)
         # A continuation stored without its model learns it here, before the resume shows any progress.
         note_reply_model(config, model.model_name)
         telemetry = turn_recorder.telemetry if turn_recorder is not None else None

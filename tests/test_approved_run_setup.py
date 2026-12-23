@@ -403,7 +403,7 @@ async def test_a_failure_after_the_approved_call_ends_the_reply_with_its_note_on
 ) -> None:
     """The approval gets the run's own exception, and the reply shows what it showed before, then one error note.
 
-    A failure a later request can follow keeps the run as history; an unexpected one stores it as failed.
+    A recoverable failure keeps native history. An unexpected failure stores an interrupted replay.
     """
     error, note, recoverable = _FAILURES[failure]
     async with _chat(tmp_path, monkeypatch, _publish(), [raising(error)]) as chat:
@@ -420,17 +420,15 @@ async def test_a_failure_after_the_approved_call_ends_the_reply_with_its_note_on
         assert "Publishing." not in after
         assert "\n" not in after
         [row] = chat.rows()
-        if failure == "unexpected":
-            assert row.status is RunStatus.completed
+        assert row.status is RunStatus.completed
+        if recoverable:
+            assert [tool.result for tool in row.tools or ()] == ["published notes"]
+            assert row.content == "Publishing."
+            assert row.messages[-1].content == FAILED_TURN_NOTE
+        else:
             assert (row.content or "").count("Publishing.") == 1
             assert "published notes" in (row.content or "")
             assert str(error) not in (row.content or "")
-        else:
-            assert row.status is (RunStatus.completed if recoverable else RunStatus.error)
-            assert [tool.result for tool in row.tools or ()] == ["published notes"]
-            # The failure is no part of the answer the run stored.
-            assert row.content == "Publishing."
-            assert (row.messages[-1].content == FAILED_TURN_NOTE) is recoverable
 
 
 @pytest.mark.parametrize("change", ["toolkit-removed", "call-moved", "model-gone"])
@@ -767,6 +765,112 @@ async def test_the_reply_after_an_approved_run_failed_unexpectedly_knows_what_th
         await chat.say("$next")
 
         assert "published notes" in "\n".join(text for _role, text in _sent(chat.model.requests[-1]))
+
+
+@pytest.mark.parametrize("approved_child", [False, True], ids=["later-subagent", "approved-subagent"])
+async def test_stopping_a_reply_while_a_subagent_works_keeps_its_earlier_work(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    approved_child: bool,
+) -> None:
+    """Stop ends the subagent without losing the reply's text or completed tool call."""
+    working, ended = asyncio.Event(), asyncio.Event()
+
+    async def hold() -> None:
+        working.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            ended.set()
+
+    async with _chat(tmp_path, monkeypatch, _publish(), _delegate(), answer("Next.")) as chat:
+        decided_call = "one"
+        if approved_child:
+            chat.bot.config.tool_approval = ToolApprovalConfig.model_validate(
+                {"rules": [{"match": "announce", "action": "require_approval"}]},
+            )
+            _add_helper(chat, calls(tool_call("announce", "child", title="notes")), answer("Never sent."))
+            decided_call = "child"
+        else:
+            _add_helper(chat, [Await(hold)])
+        await chat.say()
+        if approved_child:
+            monkeypatch.setattr(_DeskTools, "during", hold)
+        approval = asyncio.create_task(chat.decide(**{decided_call: True}))
+        try:
+            await asyncio.wait_for(working.wait(), _SETTLE_SECONDS)
+            await chat.stop()
+        finally:
+            await asyncio.wait_for(approval, _SETTLE_SECONDS)
+
+        assert ended.is_set()
+        assert (await chat.shown()).state is ReplyState.CANCELLED
+        [parent] = chat.rows()
+        [child] = DelegationState.from_metadata(parent.metadata).children
+        assert child.status == "cancelled"
+        rows = _helper_rows(chat)
+        assert rows
+        assert all(row.status is not RunStatus.paused for row in rows)
+
+        await chat.say("$next")
+        history = "\n".join(text for _, text in _sent(chat.model.requests[-1]))
+        assert "Publishing." in history
+        assert "published notes" in history
+
+
+async def test_stopping_a_reply_ends_its_approved_subagent(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Stop reaches the approved child before the parent has resumed its model loop."""
+    working, ended = asyncio.Event(), asyncio.Event()
+
+    async def hold() -> None:
+        working.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            ended.set()
+
+    async with _chat(tmp_path, monkeypatch, _delegate(), answer("Never sent.")) as chat:
+        helper = _add_helper(chat, _publish(), answer("Never sent."))
+        await chat.say()
+        monkeypatch.setattr(_DeskTools, "during", hold)
+        approval = asyncio.create_task(chat.decide(one=True))
+        await asyncio.wait_for(working.wait(), _SETTLE_SECONDS)
+        await chat.stop()
+        await asyncio.wait_for(approval, _SETTLE_SECONDS)
+
+        assert ended.is_set()
+        assert len(helper.requests) == 1
+        assert (await chat.shown()).state is ReplyState.CANCELLED
+        [parent] = chat.rows()
+        [child] = DelegationState.from_metadata(parent.metadata).children
+        assert child.status == "cancelled"
+        rows = _helper_rows(chat)
+        assert rows
+        assert all(row.status is not RunStatus.paused for row in rows)
+
+
+async def test_a_switch_after_an_approval_keeps_its_child_settled(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The fresh attempt must not copy the child state from before the approval."""
+    switch = tool_call("thread_model", "switch", action="switch", model_name="large", when="after-toolcall")
+    async with _chat(tmp_path, monkeypatch, _delegate(), calls(switch), answer("All done.")) as chat:
+        _add_helper(chat, _publish(), answer("Published."))
+        await chat.say()
+        await chat.decide(one=True)
+
+        assert (await chat.shown()).body.endswith("All done.")
+        assert chat.raised == []
+        spent, final = chat.rows()
+        [child] = DelegationState.from_metadata(spent.metadata).children
+        [carried] = DelegationState.from_metadata(final.metadata).children
+        assert carried.child_agent_name == child.child_agent_name
+        assert carried.status == child.status == "completed"
 
 
 def _helper_usage(store: ConversationStore) -> list[str]:
