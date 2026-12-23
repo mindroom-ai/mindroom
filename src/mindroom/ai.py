@@ -12,7 +12,7 @@ from uuid import uuid4
 from mindroom.agent_cli.cli_shell_agent import bind_standard_cli
 from mindroom.agent_cli.events import stream_cli_events
 from mindroom.agent_cli.lifetime import cli_control_calls, current_cli_lifetime
-from mindroom.agent_cli.minimal_agent import minimal_attempt, minimal_turn, presented_build
+from mindroom.agent_cli.minimal_agent import minimal_attempt, minimal_context_documents, minimal_turn, presented_build
 from mindroom.agent_cli.session import reload_stop_text
 from mindroom.agent_loop.build import prompt_for_turn, tool_owners_by_agent
 from mindroom.agent_loop.model_loop import ModelCallBudget
@@ -26,14 +26,22 @@ from mindroom.ai_run_metadata import (
     build_ai_run_metadata_content,
     build_prepared_history_metadata_content,
     model_payload,
+    prepared_context_tokens_from_metadata,
 )
 from mindroom.ai_runtime import EMPTY_RESPONSE_NOTICE, reply_ended_for_follow_up
+from mindroom.approval.receipt_readers import add_approval_receipt_reader
 from mindroom.approval.resume import resume_from_session
+from mindroom.approval.tool_owners import validate_approval_tool_owners
 from mindroom.config.models import split_model_reference
 from mindroom.config.resolution import entity_timezone
 from mindroom.constants import CLAUDE_CODE_PARKED_TTL_SECONDS
 from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost
-from mindroom.delegation.execution import delegation_call_job, drive_delegation_stream
+from mindroom.delegation.execution import (
+    answered_delegation_calls,
+    delegation_call_job,
+    drive_delegation_stream,
+    resume_from_approval,
+)
 from mindroom.delegation.fork_policy import FORK_POLICY, executed_fork_policy, validate_fork_policy
 from mindroom.delegation.lifecycle import (
     child_terminal_answer,
@@ -47,26 +55,30 @@ from mindroom.delegation.lifecycle import (
 from mindroom.delegation.state import DelegationExecutor, child_execution_identity
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.error_handling import empty_response_error_info, log_reply_error, model_error_labels
-from mindroom.execution_preparation import prepare_execution_context, transient_turn_messages
+from mindroom.execution_preparation import (
+    prepare_execution_context,
+    prepared_history_with_scheduled_limit,
+    transient_turn_messages,
+)
 from mindroom.failure_text import failure_text
 from mindroom.goal_mode import START_GOAL_TOOL_OFFER, is_goal_start
 from mindroom.history.interrupted_replay import TurnInput, stored_turn_input
 from mindroom.history.mid_turn_compaction import without_run_usage
-from mindroom.history.native import with_native_history
-from mindroom.history.replay import compaction_marker
+from mindroom.history.native import restore_native_history, with_native_history
+from mindroom.history.replay import compaction_marker, configured_replay_plan
 from mindroom.history.runtime import note_prepared_history_timing
 from mindroom.history.session_context import ScopeSessionContext, load_scope_session
 from mindroom.history.tool_output_lookup import bind_tool_output_reader
-from mindroom.history.types import HistoryScope
+from mindroom.history.types import HistoryScope, PreparedHistoryState
 from mindroom.hooks.enrichment import render_enrichment_block, render_system_enrichment_block
 from mindroom.knowledge.utils import resolve_agent_knowledge_access_async
-from mindroom.llm.events import RunFinished, ToolCompleted, ToolProgress, ToolStarted
+from mindroom.llm.events import ReportedCall, RunFinished, ToolCompleted, ToolProgress, ToolStarted
 from mindroom.llm.message_meta import EMPTY_META
 from mindroom.llm.messages import Message, is_parent_steering_message, render_transient_context, wake_prompt_event
 from mindroom.llm.prompt_cache import PromptCachePolicy
 from mindroom.llm.provider import ReasoningDelta, ReasoningReset, TextDelta
 from mindroom.llm.request_context import RequestAttribution, bind_llm_request_log_context
-from mindroom.llm.runs import EMPTY_PROVIDER_CALLS, RunRecord, RunStatus
+from mindroom.llm.runs import EMPTY_PROVIDER_CALLS, RunRecord, RunStatus, denial_note_for
 from mindroom.logging_config import get_logger
 from mindroom.loop_hooks import HookTurn, agent_loop_hooks, offered_tool_output_version
 from mindroom.memory.entrypoint_snapshots import ConversationRef, entrypoint_snapshot_path
@@ -83,6 +95,7 @@ from mindroom.owner_run_options import (
     NO_OWNER_EFFECTS,
     resolve_owner_run,
     restore_owner_run,
+    resume_owner_run,
 )
 from mindroom.pre_model_preparation import build_agent_off_loop, prepare_prompt_branches
 from mindroom.providers import registry as provider_registry
@@ -94,6 +107,7 @@ from mindroom.response_turn import (
     AttemptResolved,
     CompletedAttempt,
     HandledAttempt,
+    PausedRun,
     ResponsePausedForApproval,
     ResponseTurnContext,
     TurnAdapter,
@@ -107,15 +121,17 @@ from mindroom.response_turn import (
     completed_attempt_followup,
     discard_empty_reply_messages,
     is_empty_reply,
+    own_approved_calls,
     pause_without_approval_error,
     paused_attempt_from_response,
+    pending_approval_requirements,
     publish_error_run_metadata,
     replays_as_turn,
     skip_unapproved_attempt,
     stream_response_turn,
     stream_with_llm_request_log_context,
 )
-from mindroom.run_metadata_keys import GOAL_START_INVOCATION_METADATA_KEY
+from mindroom.run_metadata_keys import CONTINUED_RUNS_METADATA_KEY, GOAL_START_INVOCATION_METADATA_KEY
 from mindroom.run_storage import (
     RunStorage,
     TerminalRecord,
@@ -136,10 +152,13 @@ from mindroom.tool_system.events import (
     StreamingToolTracker,
     StructuredStreamChunk,
     append_stream_text,
+    strip_matching_visible_tool_markers,
+    with_stored_calls,
 )
 from mindroom.tool_system.runtime_context import current_plugins, detached_tool_scope, tool_runtime_context
 from mindroom.turn_continuation import TURN_CONTINUATION_LIMIT
 from mindroom.turn_model import ModelScope, TurnModel, resolve_turn_model
+from mindroom.turn_restrictions import restamp_derived_turn_restrictions
 from mindroom.usage.turn import with_prior_usage
 
 if TYPE_CHECKING:
@@ -154,10 +173,9 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.delegation.state import DelegationChild
+    from mindroom.event_journal.approval_calls import ApprovalCall
     from mindroom.execution_preparation import PreparedExecutionContext
-    from mindroom.history.tool_output_lookup import ToolOutputReader
     from mindroom.history.turn_recorder import TurnRecorder
-    from mindroom.history.types import MidTurnCompactionRequest
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
     from mindroom.llm.events import RunEvent
     from mindroom.llm.provider import ModelProvider, ModelRequest, ModelSelected
@@ -176,6 +194,7 @@ __all__ = [
     "AIStreamChunk",
     "TurnResult",
     "ai_response",
+    "build_turn_agent",
     "run_delegated_child_response",
     "stream_agent_response",
 ]
@@ -239,28 +258,35 @@ def _initial_agent_continuation(ctx: ResponseTurnContext) -> TurnContinuationRun
     )
 
 
+type _RunStart = Callable[
+    [_TurnRunContinuation, _AgentAttempt],
+    Awaitable[tuple[AsyncIterator[RunEvent], Sequence[ApprovalCall] | None]],
+]
+
+
 @dataclass(frozen=True)
 class _PreparedAgentRun:
-    """Prepared agent invocation state after history planning.
-
-    ``spec`` is the build's spec with this turn's system messages, stable then turn, and ``execution`` what the
-    request sends after them.
-    ``cli_context`` holds the context documents a minimal turn's Bash reads through `mindroom-agent`.
-    ``memory_copy`` is the file of the MEMORY.md copy the system messages hold, None when they hold none.
-    """
+    """The request and history a prepared attempt uses, and where its stream starts."""
 
     build: AgentBuild
     spec: AgentSpec
-    execution: PreparedExecutionContext
+    runtime_model_name: str
+    prepared_history: PreparedHistoryState
+    turn_input: TurnInput
+    prompt_id: str | None
+    prompt_text: str
+    request_template: ModelRequest
     cli_context: Mapping[str, ContextDocument]
     memory_copy: Path | None
+    checkpoints: bool
+    start: _RunStart
+    before_persist: Callable[[AnyRunRecord], Awaitable[None]] | None = None
 
 
 @dataclass(frozen=True)
 class _AgentAttempt:
     """Inputs and identity for one agent run attempt, and the partial output it has shown."""
 
-    run_input: list[Message]
     run_id: str
     stream_state: _StreamingAttemptState
     # The metadata its run's record stores, including prior attempts' usage and workflow attribution when present.
@@ -278,6 +304,9 @@ class _AgentAttempt:
         """
         state = self.stream_state
         record = state.terminal.record
+        if record is None and not state.snapshot_ready:
+            return TurnPartialSnapshot()
+        _complete_denied_calls(state)
         return TurnPartialSnapshot(
             assistant_text=state.assistant_text,
             completed_tools=tuple(state.completed_tools),
@@ -294,13 +323,16 @@ _render_system_enrichment_context = timed("system_prompt_assembly.system_enrichm
 
 @dataclass
 class _StreamingAttemptState:
+    approval_calls: Sequence[ApprovalCall] = ()
     assistant_text: str = ""
     separate_next_text: bool = False
     observed_tool_calls: int = 0
     tool_tracker: StreamingToolTracker = field(default_factory=StreamingToolTracker)
     terminal: TerminalRecord[RunRecord] = field(default_factory=partial(TerminalRecord, RunRecord))
     finished: bool = False
-    first_token_logged: bool = False
+    # Until a continued run passes on an event, its paused row stays its record.
+    snapshot_ready: bool = True
+    streamed_text: bool = False
     error: Exception | None = None
     login_fallback: FallbackLoginCapture = field(default_factory=FallbackLoginCapture)
 
@@ -359,8 +391,6 @@ class _AgentRunContext:
     prepared_run: _PreparedAgentRun
     owner_effects: OwnerRunEffects
     metadata: dict[str, Any] | None
-    # The settings of every request of this run: the build's, with the turn's native history filled in.
-    request_template: ModelRequest
     config: Config
     runtime_paths: RuntimePaths
     # The turn's record, where the run's mid-turn compaction notes the calls a fold summarized.
@@ -408,7 +438,7 @@ def _attempt_run_metadata_builder(
     error_info: Mapping[str, Any] | None = None,
 ) -> Callable[[], dict[str, Any]]:
     """Return how to render this attempt if it ends the turn."""
-    prepared = run_context.prepared_run.execution
+    prepared = run_context.prepared_run
     return partial(
         build_ai_run_metadata_content,
         run_context.config,
@@ -472,7 +502,7 @@ def _attempt_request_log_context(run_context: _AgentRunContext) -> dict[str, obj
         ),
         prompt=ctx.prompt,
         model_prompt=ctx.model_prompt,
-        full_prompt=run_context.prepared_run.execution.prompt_text,
+        full_prompt=run_context.prepared_run.prompt_text,
         metadata=run_context.metadata,
     )
 
@@ -504,6 +534,7 @@ def _before_persist_attempt(
         is_empty=is_empty,
         tool_executions=record.tools or (),
         control_calls=controls,
+        goal_started=_approved_goal_started(run_context, record),
     )
     if control is not None:
         if followup.retry_empty:
@@ -519,6 +550,15 @@ def _before_persist_attempt(
         discard_empty_reply_messages(record)
 
 
+def _approved_goal_started(run_context: _AgentRunContext, record: AnyRunRecord | None) -> bool:
+    """A goal proposal starts when its invocation becomes the stored owner."""
+    return (
+        record is not None
+        and (owner := restore_owner_run(record)) is not None
+        and owner.invocation == run_context.turn.goal_start_invocation
+    )
+
+
 def _begin_attempt(
     run: TurnRunState,
     run_context: _AgentRunContext,
@@ -527,10 +567,9 @@ def _begin_attempt(
     stream_state: _StreamingAttemptState,
 ) -> tuple[RunStorage, _AgentAttempt]:
     """Record one prepared attempt on the turn's run state, and return where it is stored and its request."""
-    prepared = run_context.prepared_run.execution
+    prepared = run_context.prepared_run
     run.run_metadata = run_context.metadata
-    turn = prepared.turn
-    run.turn_input = TurnInput(context=turn.context, prompt_runtime_event=wake_prompt_event(turn.prompt.meta))
+    run.turn_input = prepared.turn_input
     storage = bind_turn_session(
         run,
         replays=lambda record: replays_as_turn(
@@ -542,16 +581,20 @@ def _begin_attempt(
         usage_kind=run_context.turn.usage_kind,
     )
     budget = run.model_call_budget
-    if run_context.loop_control is not None or (budget is not None and budget.limit is not None):
-        storage = replace(
-            storage,
-            before_persist=partial(_before_persist_attempt, run, run_context, continuation, stream_state),
-        )
+    settles_limits = run_context.loop_control is not None or (budget is not None and budget.limit is not None)
+    if prepared.before_persist is not None or settles_limits:
+
+        async def before_persist(record: AnyRunRecord) -> None:
+            if prepared.before_persist is not None:
+                await prepared.before_persist(record)
+            if settles_limits:
+                _before_persist_attempt(run, run_context, continuation, stream_state, record)
+
+        storage = replace(storage, before_persist=before_persist)
     metadata = with_prior_usage(run_context.metadata, run.prior_usage)
     if (workflow_run_id := run_context.turn.workflow_run_id) is not None:
         metadata = {**(metadata or {}), "workflow_run_id": workflow_run_id}
     attempt = run.attempt = _AgentAttempt(
-        run_input=prepared.run_input(),
         run_id=continuation.active_run_id or str(uuid4()),
         stream_state=stream_state,
         metadata=metadata,
@@ -564,18 +607,14 @@ def _prepare_live_ai_run_hook(
     live_ai_run: ReplyAiRunProgress | None,
     *,
     config: Config,
-    prepared: PreparedExecutionContext,
-    attempt: _AgentAttempt,
+    prepared: _PreparedAgentRun,
+    preflight: RunRecord | None,
 ) -> TurnProgressHook | None:
     """Seed pre-flight provisional metadata and return the loop hook that updates it as requests settle."""
     if live_ai_run is None:
         return None
-    live_ai_run.set_prepared_context(
-        config,
-        prepared.runtime_model_name,
-        prepared.prepared_history,
-        attempt.preflight_record(),
-    )
+    if preflight is not None:
+        live_ai_run.set_prepared_context(config, prepared.runtime_model_name, prepared.prepared_history, preflight)
 
     def _note_usage(loop_state: LoopState) -> None:
         live_ai_run.update_from_run(
@@ -603,24 +642,22 @@ def _agent_loop_hooks(
     """
     ctx = run_context.turn
     prepared = run_context.prepared_run
-    execution = prepared.execution
     return agent_loop_hooks(
         prepared.build,
         HookTurn(
             config=run_context.config,
             runtime_paths=run_context.runtime_paths,
-            model_name=execution.runtime_model_name,
+            model_name=prepared.runtime_model_name,
             storage=storage,
-            replay_plan=execution.prepared_history.replay_plan,
-            prompt_id=execution.turn.prompt.id,
+            replay_plan=prepared.prepared_history.replay_plan,
+            prompt_id=prepared.prompt_id,
             lifecycle=ctx.compaction_lifecycle,
             turn_recorder=run_context.turn_recorder,
-            # A voice call's turn, and a contact's, finishes its calls inside the turn and is never replayed.
-            checkpoints=not ctx.inline_tools,
+            checkpoints=prepared.checkpoints,
             memory_copy=prepared.memory_copy,
-            history_inputs=execution.prepared_history.resolved_inputs,
-            allow_tool_output_pruning=execution.prepared_history.allow_tool_output_pruning,
-            pruned_tool_output_version=execution.prepared_history.pruned_tool_output_version,
+            history_inputs=prepared.prepared_history.resolved_inputs,
+            allow_tool_output_pruning=prepared.prepared_history.allow_tool_output_pruning,
+            pruned_tool_output_version=prepared.prepared_history.pruned_tool_output_version,
             on_usage_updated=on_usage_updated,
             on_login_fallback=on_login_fallback if ctx.delegation_depth == 0 else None,
             execution_identity=ctx.execution_identity,
@@ -661,11 +698,11 @@ async def _start_agent_run(
         user_id=run_context.turn.requester_id,
         metadata=attempt.metadata,
         session=storage.session,
-        model_name=prepared.execution.runtime_model_name,
+        model_name=prepared.runtime_model_name,
         tool_output_reader=bind_tool_output_reader(
             storage,
             include_folded=include_folded_tool_outputs,
-            replay_plan=prepared.execution.prepared_history.replay_plan,
+            replay_plan=prepared.prepared_history.replay_plan,
         ),
     )
     spec = prepared.spec
@@ -676,7 +713,7 @@ async def _start_agent_run(
         on_login_fallback=on_login_fallback,
     )
     vision = run_context.turn.live_vision
-    if vision is not None and prepared.execution.runtime_model_name == run_context.turn.active_model_name:
+    if vision is not None and prepared.runtime_model_name == run_context.turn.active_model_name:
         hooks = replace(hooks, live_vision=vision)
     minimal = build.surface.mode == "minimal"
     cli = not turn_disallows_tools() and (minimal or build.surface.cli_shell)
@@ -702,28 +739,20 @@ async def _start_agent_run(
             delegation_depth=run_context.turn.delegation_depth,
             refresh_scheduler=run_context.turn.refresh_scheduler,
         )
-    events = run_agent(
-        spec,
-        attempt.run_input,
-        ctx=run,
+    continuation = _TurnRunContinuation(
+        run_context,
+        spec=spec,
         hooks=hooks,
-        persist=persist_into(terminal, storage),
-        request_template=run_context.request_template,
-        metadata=run.metadata,
-        prior_provider_calls=attempt.prior_provider_calls,
+        storage=storage,
+        terminal=terminal,
+        run=run,
     )
+    events, driver_calls = await prepared.start(continuation, attempt)
     driven = drive_delegation_stream(
         events,
         record_type=RunRecord,
-        continue_parent=_TurnRunContinuation(
-            run_context,
-            spec=spec,
-            hooks=hooks,
-            storage=storage,
-            terminal=terminal,
-            compaction_requests=run.compaction_requests,
-            tool_output_reader=run.tool_output_reader,
-        ),
+        continue_parent=continuation,
+        approval_calls=driver_calls,
         agent_name=run_context.agent_name,
         run_child=run_delegated_child_response,
         config=run_context.config,
@@ -753,27 +782,45 @@ class _TurnRunContinuation:
     hooks: LoopHooks
     storage: RunStorage
     terminal: TerminalRecord[RunRecord]
-    compaction_requests: dict[HistoryScope, MidTurnCompactionRequest] | None = None
-    tool_output_reader: ToolOutputReader | None = None
+    run: RunContext
 
     def events(self, paused: RunRecord, decisions: ResumeDecisions) -> AsyncIterator[RunEvent]:
         """Resume ``paused`` with ``decisions``; the stream ends as ``resume_from_session``'s does."""
         prepared = self.run_context.prepared_run
+        if decisions.approved or decisions.denied:
+            add_approval_receipt_reader(paused.run_id)
         return resume_from_session(
             self.spec,
             paused,
             decisions,
             storage=self.storage,
             settings=prepared.build.history_settings,
-            plan=prepared.execution.prepared_history.replay_plan,
+            plan=prepared.prepared_history.replay_plan,
             user_id=self.run_context.turn.requester_id,
-            model_name=prepared.execution.runtime_model_name,
+            model_name=prepared.runtime_model_name,
             hooks=self.hooks,
             persist=persist_into(self.terminal, self.storage),
-            request_template=self.run_context.request_template,
-            compaction_requests=self.compaction_requests,
-            tool_output_reader=self.tool_output_reader,
+            request_template=prepared.request_template,
+            compaction_requests=self.run.compaction_requests,
+            tool_output_reader=self.run.tool_output_reader,
         )
+
+
+async def _start_fresh_attempt(
+    run_input: list[Message],
+    continuation: _TurnRunContinuation,
+    attempt: _AgentAttempt,
+) -> tuple[AsyncIterator[RunEvent], None]:
+    return run_agent(
+        continuation.spec,
+        run_input,
+        ctx=continuation.run,
+        hooks=continuation.hooks,
+        persist=persist_into(continuation.terminal, continuation.storage),
+        request_template=continuation.run_context.prepared_run.request_template,
+        metadata=continuation.run.metadata,
+        prior_provider_calls=attempt.prior_provider_calls,
+    ), None
 
 
 def _assert_agent_target(agent_name: str, config: Config) -> None:
@@ -994,6 +1041,73 @@ def _offered_request(build: AgentBuild) -> ModelRequest:
     return replace(build.request_template, tools=tools)
 
 
+def build_turn_agent(
+    ctx: ResponseTurnContext,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    *,
+    runtime_model: TurnModel,
+    provider: ModelProvider | None = None,
+    owner_effects: OwnerRunEffects = NO_OWNER_EFFECTS,
+    inline_tool_approval: InlineToolApproval | None = None,
+    required_tool_names: tuple[str, ...] = (),
+    owns_run_tools: bool = True,
+    require_persona_tool_routes: bool = True,
+) -> AgentBuild:
+    """Build the agent and its tool surface from the response it owns."""
+    return create_agent(
+        ctx.entity_label,
+        config,
+        runtime_paths,
+        model=runtime_model,
+        provider=provider,
+        knowledge=ctx.knowledge,
+        plugins=current_plugins(config, runtime_paths),
+        include_interactive_questions=ctx.include_interactive_questions,
+        tool_function_filter=ctx.tool_function_filter,
+        execution_identity=ctx.execution_identity,
+        delegation_depth=ctx.delegation_depth,
+        refresh_scheduler=ctx.refresh_scheduler,
+        supports_native_tool_approval=ctx.supports_native_tool_approval,
+        inline_tool_approval=inline_tool_approval,
+        eager_deferred_tools=ctx.eager_deferred_tools,
+        agent_mode=ctx.agent_mode,
+        agent_cli_in_shell=ctx.agent_cli_in_shell,
+        inline_tools=ctx.inline_tools,
+        persona=ctx.persona,
+        require_persona_tool_routes=require_persona_tool_routes,
+        tool_names=ctx.tool_names,
+        worker_sandbox=ctx.worker_sandbox,
+        owns_run_tools=owns_run_tools,
+        required_tool_names=required_tool_names,
+        owner_tool_offers=(
+            (START_GOAL_TOOL_OFFER,)
+            if ctx.goal_start_invocation is not None and ctx.owner_run is None
+            else owner_effects.owner_tool_offers
+        ),
+        delegation_executor=DelegationExecutor(
+            run_child=run_delegated_child_response,
+            run_direct_child=partial(
+                run_delegated_child_response,
+                correlation_id=ctx.correlation_id,
+                tool_function_filter=ctx.tool_function_filter,
+            ),
+            build_job=delegation_call_job,
+        ),
+    )
+
+
+@dataclass(frozen=True)
+class _PreparedAgentPrompt:
+    """The fresh build, rendered prompt, and input planned around it."""
+
+    build: AgentBuild
+    spec: AgentSpec
+    execution: PreparedExecutionContext
+    cli_context: Mapping[str, ContextDocument]
+    memory_copy: Path | None
+
+
 @timed("system_prompt_assembly")
 async def _prepare_agent_and_prompt(
     ctx: ResponseTurnContext,
@@ -1005,14 +1119,13 @@ async def _prepare_agent_and_prompt(
     on_model_resolved: Callable[[str], None] | None = None,
     owner_effects: OwnerRunEffects = NO_OWNER_EFFECTS,
     inline_tool_approval: InlineToolApproval | None = None,
-) -> _PreparedAgentRun:
+) -> _PreparedAgentPrompt:
     """Prepare the agent build, this turn's system messages (stable, then turn), and its request input.
 
     Returns the prepared run input plus history bookkeeping for one agent turn. ``on_model_resolved`` hears the
     turn's model as soon as it is resolved, before anything is built for it.
     """
     agent_name = ctx.entity_label
-    execution_identity = ctx.execution_identity
     pipeline_timing = ctx.pipeline_timing
     owns_scoped_replay = scope_context is not None and ctx.usage_kind is None
 
@@ -1027,43 +1140,15 @@ async def _prepare_agent_and_prompt(
         """Build the agent off the event loop (#1260): it walks workspace scaffolding and reads context files."""
         build = reusable_build
         if build is None:
-            build = create_agent(
-                agent_name,
+            build = build_turn_agent(
+                ctx,
                 config,
                 runtime_paths,
-                model=runtime_model,
+                runtime_model=runtime_model,
                 provider=provider,
-                knowledge=ctx.knowledge,
-                plugins=current_plugins(config, runtime_paths),
-                include_interactive_questions=ctx.include_interactive_questions,
-                tool_function_filter=ctx.tool_function_filter,
-                execution_identity=execution_identity,
-                delegation_depth=ctx.delegation_depth,
-                refresh_scheduler=ctx.refresh_scheduler,
-                supports_native_tool_approval=ctx.supports_native_tool_approval,
+                owner_effects=owner_effects,
                 inline_tool_approval=inline_tool_approval,
-                eager_deferred_tools=ctx.eager_deferred_tools,
-                agent_mode=ctx.agent_mode,
-                agent_cli_in_shell=ctx.agent_cli_in_shell,
-                inline_tools=ctx.inline_tools,
-                persona=ctx.persona,
-                tool_names=ctx.tool_names,
-                worker_sandbox=ctx.worker_sandbox,
                 owns_run_tools=owns_scoped_replay,
-                owner_tool_offers=(
-                    (START_GOAL_TOOL_OFFER,)
-                    if ctx.goal_start_invocation is not None and ctx.owner_run is None
-                    else owner_effects.owner_tool_offers
-                ),
-                delegation_executor=DelegationExecutor(
-                    run_child=run_delegated_child_response,
-                    run_direct_child=partial(
-                        run_delegated_child_response,
-                        correlation_id=ctx.correlation_id,
-                        tool_function_filter=ctx.tool_function_filter,
-                    ),
-                    build_job=delegation_call_job,
-                ),
             )
         return runtime_model, _with_prompt_hold(ctx, build, scope_context)
 
@@ -1191,7 +1276,7 @@ async def _prepare_agent_and_prompt(
         agent=agent_name,
         full_prompt=execution.prompt_text,
     )
-    return _PreparedAgentRun(
+    return _PreparedAgentPrompt(
         build=build,
         spec=replace(build.spec, system_messages=system_messages),
         execution=execution,
@@ -1202,21 +1287,17 @@ async def _prepare_agent_and_prompt(
 
 async def _prepare_agent_run_context(
     ctx: ResponseTurnContext,
+    run: TurnRunState,
+    sinks: TurnSinks,
     continuation: TurnContinuationRunState,
     *,
     session_id: str,
-    continuation_count: int = 0,
     runtime_paths: RuntimePaths,
     config: Config,
-    scope_context: ScopeSessionContext | None,
-    turn_recorder: TurnRecorder,
-    on_model_resolved: Callable[[str], None] | None = None,
-    model_call_budget: ModelCallBudget | None = None,
-    loop_control: TurnLoopControl | None = None,
-    retry_messages: tuple[Message, ...] = (),
-    inline_tool_approval: InlineToolApproval | None = None,
 ) -> _AgentRunContext:
     """Prepare one attempt of an agent response, as its ``continuation`` state asks, through metadata assembly."""
+    continuation_count = run.continuation_count
+    model_call_budget = run.model_call_budget
     model_name = continuation.active_model_name or ctx.active_model_name
     owner = continuation.owner_run if ctx.delegation_depth == 0 else None
     owner_effects = resolve_owner_run(owner)
@@ -1236,11 +1317,11 @@ async def _prepare_agent_run_context(
     ctx = replace(
         ctx,
         prompt=continuation.active_prompt,
-        runtime_context_messages=(*ctx.runtime_context_messages, *retry_messages),
+        runtime_context_messages=(*ctx.runtime_context_messages, *run.take_retry_messages()),
         live_vision=ctx.live_vision
         if not continuation_count and not ctx.delegation_depth and model_name == ctx.active_model_name
         else None,
-        prompt_meta=EMPTY_META if turn_recorder.prompt_folded else ctx.prompt_meta,
+        prompt_meta=EMPTY_META if run.record.prompt_folded else ctx.prompt_meta,
         model_prompt=continuation.active_model_prompt,
         current_timestamp_ms=continuation.active_current_timestamp_ms,
         current_prompt_is_structured=continuation.active_current_prompt_is_structured,
@@ -1261,27 +1342,26 @@ async def _prepare_agent_run_context(
         and (job_messages := await turn_start_job_context_messages())
     ):
         ctx = replace(ctx, runtime_context_messages=(*ctx.runtime_context_messages, *job_messages))
-    prepared_run = await _prepare_agent_and_prompt(
+    prompt = await _prepare_agent_and_prompt(
         ctx,
         runtime_paths=runtime_paths,
         config=config,
-        scope_context=scope_context,
+        scope_context=run.scope_context,
         current_event_id=continuation.active_current_event_id,
-        on_model_resolved=on_model_resolved,
+        on_model_resolved=sinks.on_model_resolved,
         owner_effects=owner_effects,
-        inline_tool_approval=inline_tool_approval,
+        inline_tool_approval=sinks.inline_tool_approval,
     )
-    prepared_history = prepared_run.execution.prepared_history
+    build, execution = prompt.build, prompt.execution
+    prepared_history = execution.prepared_history
     if pipeline_timing is not None:
         pipeline_timing.mark("history_ready", overwrite=True)
         note_prepared_history_timing(pipeline_timing, prepared_history)
 
-    build = prepared_run.build
-    request_template = with_native_history(build.request_template, prepared_history.native_history)
     run_extra_content = build_prepared_history_metadata_content(prepared_history)
     metadata = build_matrix_run_metadata(
         ctx.reply_to_event_id,
-        prepared_run.execution.unseen_event_ids,
+        execution.unseen_event_ids,
         room_id=ctx.room_id,
         thread_id=ctx.thread_id,
         requester_id=ctx.requester_id,
@@ -1293,6 +1373,7 @@ async def _prepare_agent_run_context(
         metadata = dict(metadata or {}) | {"agent_mode": "minimal"}
     if ctx.workflow_run_id is not None and (observation := running_child_run()) is not None:
         child = observation.child
+        metadata.pop(FORK_POLICY, None)
         if child.workflow_fork_policy is None:
             allowed = config.get_agent(child.caller_agent_name).allowed_subagent_models
             requested = continuation.requested_model_name
@@ -1306,19 +1387,222 @@ async def _prepare_agent_run_context(
     return _AgentRunContext(
         turn=ctx,
         session_id=session_id,
-        prepared_run=prepared_run,
+        prepared_run=_PreparedAgentRun(
+            build=build,
+            spec=prompt.spec,
+            runtime_model_name=execution.runtime_model_name,
+            prepared_history=prepared_history,
+            turn_input=TurnInput(
+                context=execution.turn.context,
+                prompt_runtime_event=wake_prompt_event(execution.turn.prompt.meta),
+            ),
+            prompt_id=execution.turn.prompt.id,
+            prompt_text=execution.prompt_text,
+            request_template=with_native_history(build.request_template, prepared_history.native_history),
+            cli_context=prompt.cli_context,
+            memory_copy=prompt.memory_copy,
+            checkpoints=not ctx.inline_tools,
+            start=partial(_start_fresh_attempt, execution.run_input()),
+        ),
         owner_effects=owner_effects,
         metadata=metadata,
-        request_template=request_template,
         config=config,
         runtime_paths=runtime_paths,
-        turn_recorder=turn_recorder,
+        turn_recorder=run.record,
         model_call_budget=model_call_budget,
-        loop_control=loop_control,
+        loop_control=sinks.loop_control,
     )
 
 
-async def run_delegated_child_response(
+async def _prepare_paused_agent_run(
+    ctx: ResponseTurnContext,
+    run: TurnRunState,
+    sinks: TurnSinks,
+    paused: PausedRun,
+    state: _StreamingAttemptState,
+    *,
+    config: Config,
+    runtime_paths: RuntimePaths,
+) -> _AgentRunContext:
+    """Rebuild the tools but keep the stored request and model."""
+    record = paused.record
+    scope = run.scope
+    if scope.session is None:
+        msg = "Paused run's session is no longer available"
+        raise RuntimeError(msg)
+    owner_effects = await resume_owner_run(record)
+    model_name = paused.model.model_name
+    _, build = await build_agent_off_loop(
+        lambda: (
+            paused.model,
+            build_turn_agent(
+                ctx,
+                config,
+                runtime_paths,
+                runtime_model=paused.model,
+                owner_effects=owner_effects,
+                required_tool_names=paused.required_tool_names,
+                require_persona_tool_routes=False,
+            ),
+        ),
+        agent_name=ctx.entity_label,
+    )
+    metadata = record.metadata
+    if (tool_context := get_tool_runtime_context()) is not None and tool_context.turn_restrictions.no_tools:
+        metadata = dict(metadata or {})
+        restamp_derived_turn_restrictions(metadata, tool_context.turn_restrictions)
+        record = replace(record, metadata=metadata)
+    turn_input = stored_turn_input(record.messages)
+    history = PreparedHistoryState(
+        replay_plan=configured_replay_plan(
+            history_settings=build.history_settings,
+            estimated_tokens=0,
+            add_history_to_context=paused.replay_history,
+        ),
+        replays_persisted_history=paused.replay_history,
+        native_history=None,
+        prepared_context_tokens=prepared_context_tokens_from_metadata(metadata),
+        pruned_tool_output_version=offered_tool_output_version(build.spec),
+    )
+    if (budget := ctx.scheduled_history_budget) is not None:
+        history = prepared_history_with_scheduled_limit(history, budget.limit - len(turn_input.context))
+    native = restore_native_history(
+        build.spec.model,
+        persisted_run=record,
+        session=scope.session,
+        replay_plan=history.replay_plan,
+        history_settings=build.history_settings,
+    )
+    template = with_native_history(build.request_template, native)
+    if build.spec.model.capabilities.system_updates:
+        template = replace(
+            template,
+            prompt_hold=prompt_hold_path(scope.storage.path, scope.session_id),
+            prompt_hold_pin=[],
+        )
+
+    _restore_paused_agent_output(state, paused, show_tool_calls=ctx.show_tool_calls)
+    if turn_input.prompt_text is not None:
+        run.record.user_message = turn_input.prompt_text
+        run.record.user_message_is_structured = True
+
+    async def start(
+        continuation: _TurnRunContinuation,
+        _attempt: _AgentAttempt,
+    ) -> tuple[AsyncIterator[RunEvent], Sequence[ApprovalCall] | None]:
+        if paused.before_resume is not None:
+            await paused.before_resume(build)
+        validate_approval_tool_owners(
+            tool_owners_by_agent(build),
+            own_approved_calls(record, paused.calls),
+            pending_approval_requirements(record),
+            runtime_paths,
+        )
+        return resume_from_approval(record, paused.calls, continuation, runtime_paths)
+
+    return _AgentRunContext(
+        turn=replace(ctx, agent_mode=build.surface.mode),
+        session_id=scope.session_id,
+        prepared_run=_PreparedAgentRun(
+            build=build,
+            spec=build.spec,
+            runtime_model_name=model_name,
+            prepared_history=replace(history, native_history=native),
+            turn_input=turn_input,
+            prompt_id=None,
+            prompt_text=turn_input.prompt_text or "",
+            request_template=template,
+            cli_context=minimal_context_documents(
+                build,
+                enrichment=[*ctx.system_enrichment_items, *ctx.transient_enrichment_items],
+            )
+            if build.surface.mode == "minimal"
+            else {},
+            memory_copy=None,
+            checkpoints=paused.checkpoints or bool(owner_effects.continue_after_text),
+            start=start,
+            before_persist=paused.before_persist,
+        ),
+        owner_effects=owner_effects,
+        metadata=metadata,
+        config=config,
+        runtime_paths=runtime_paths,
+        turn_recorder=run.record,
+        model_call_budget=run.model_call_budget,
+        loop_control=sinks.loop_control,
+    )
+
+
+def _resumed_turn_metadata(record: RunRecord, *, goal_started: bool) -> dict[str, Any] | None:
+    """Carry the settled run into later attempts, linking consent even if no usage was reported."""
+    metadata = record.metadata
+    if not goal_started:
+        return metadata
+    linked = dict(metadata or {})
+    linked[CONTINUED_RUNS_METADATA_KEY] = [*linked.get(CONTINUED_RUNS_METADATA_KEY, ()), record.run_id]
+    return linked
+
+
+def _restore_paused_agent_output(state: _StreamingAttemptState, paused: PausedRun, *, show_tool_calls: bool) -> None:
+    """Start with what the reply already showed and recover calls missing from its trace."""
+    state.assistant_text = (
+        strip_matching_visible_tool_markers(paused.answer.text, paused.answer.tool_trace)
+        if show_tool_calls
+        else paused.answer.text
+    )
+    state.separate_next_text = bool(state.assistant_text)
+    tools = [replace(tool, result=tool.answer) if tool.result is None else tool for tool in paused.record.tools or ()]
+    trace = with_stored_calls(paused.answer.tool_trace, tools)
+    state.tool_tracker.restore_pending(trace)
+    state.observed_tool_calls = len(trace)
+    for tool in tools:
+        if any(entry.tool_call_id == tool.tool_call_id for entry in trace):
+            continue
+        if tool.is_paused or tool.result is not None or tool.is_error is not None:
+            _track_stream_tool_started(state, ToolStarted(tool.call))
+            if not tool.is_paused:
+                state.tool_tracker.complete(tool.call)
+
+
+def _complete_denied_calls(state: _StreamingAttemptState) -> list[ToolCompleted]:
+    """Close rejected approvals even if the loop or a delegated child never reported them."""
+    denied = {call.tool_call_id: call for call in state.approval_calls if not call.approved}
+    events = []
+    for pending in tuple(state.pending_tools):
+        if (decision := denied.get(pending.tool_call_id or "")) is None:
+            continue
+        stored = pending.trace_entry.call
+        call = ReportedCall(
+            decision.tool_call_id,
+            pending.tool_name,
+            stored.tool_args if stored is not None else None,
+            result=denial_note_for(decision.reason),
+            is_error=True,
+        )
+        state.tool_tracker.complete(call)
+        events.append(ToolCompleted(call))
+    return events
+
+
+def _finish_paused_agent_run(state: _StreamingAttemptState, record: RunRecord) -> Iterator[TextDelta | ToolCompleted]:
+    """Show outcomes the loop did not stream, such as a refusal under no-tools mode or a saved delegation result."""
+    latest = {tool.tool_call_id: tool for tool in record.tools or ()}
+    answered = answered_delegation_calls(record)
+    for pending in tuple(state.pending_tools):
+        tool = latest.get(pending.tool_call_id or "")
+        if tool is None or (tool.is_paused and (None, tool.tool_call_id) not in answered):
+            continue
+        answer = tool.answer
+        if answer is not None or tool.is_error is not None:
+            call = replace(tool.call, result=answer)
+            state.tool_tracker.complete(call)
+            yield ToolCompleted(call)
+    if record.status is RunStatus.completed and not state.streamed_text and (text := record.new_handover_content):
+        state.assistant_text = append_stream_text(state.assistant_text, text, separate=True)
+        yield TextDelta(text, separate=True)
+
+
+async def run_delegated_child_response(  # noqa: C901 - owns the delegated response envelope
     child: DelegationChild,
     *,
     prompt: str,
@@ -1327,27 +1611,30 @@ async def run_delegated_child_response(
     refresh_scheduler: KnowledgeRefreshScheduler | None,
     supports_native_tool_approval: bool = True,
     approval_config: Config | None = None,
-    predecessor: RunRecord | None = None,
+    paused: PausedRun | None = None,
     correlation_id: str | None = None,
     tool_function_filter: Callable[[ToolFunction], bool] | None = None,
 ) -> str:
     """Execute the normal response envelope for a prepared child owned by either adapter.
 
-    The native delegation driver resumes a child that pauses for approval; the direct delegate tool, which cannot,
-    passes ``supports_native_tool_approval=False``. A minimal child cannot pause for approval: approval-gated tools
-    stay hidden from it, so no adapter ever has to resume it natively. ``predecessor`` is the resumed run whose model
-    switch starts this envelope, and carries what the child's turn has used so far.
+    A paused child uses the config that the delegation driver already authorized.
     A detached caller can supply ``correlation_id`` and ``tool_function_filter`` explicitly; neither grants authority.
     """
     identity = child_execution_identity(child)
-    authorized_config = reauthorize_child(
-        child,
-        prompt,
-        config=config,
-        runtime_paths=runtime_paths,
-        execution_identity=replace(identity, agent_name=child.caller_agent_name),
-    )
-    validate_fork_policy(child, authorized_config)
+    caller = replace(identity, agent_name=child.caller_agent_name)
+
+    def authorize() -> Config | str:
+        authorized = reauthorize_child(
+            child,
+            prompt,
+            config=config,
+            runtime_paths=runtime_paths,
+            execution_identity=caller,
+        )
+        validate_fork_policy(child, authorized)
+        return authorized
+
+    authorized_config = authorize() if paused is None else config
     if isinstance(authorized_config, str):
         return authorized_config
     # A caller's pre-approval overlay replaces the live config for the child's run.
@@ -1386,7 +1673,7 @@ async def run_delegated_child_response(
         room_id=identity.room_id,
         thread_id=identity.resolved_thread_id,
         requester_id=identity.requester_id,
-        matrix_run_metadata=None,
+        matrix_run_metadata=paused.record.metadata if paused is not None else None,
         active_model_name=child.model_name,
         transient_enrichment_items=(
             () if knowledge is None else tuple(append_knowledge_availability_enrichment((), knowledge.unavailable))
@@ -1414,6 +1701,8 @@ async def run_delegated_child_response(
 
     async def on_attempt_start(run_id: str, model_name: str) -> None:
         nonlocal requested_model_name
+        if paused is not None and run_id == paused.record.run_id:
+            return
         await note_child_run_id(
             child,
             run_id,
@@ -1422,6 +1711,11 @@ async def run_delegated_child_response(
             requested_model_name=requested_model_name,
         )
         requested_model_name = None
+        if paused is not None:
+            # A model switch is a new attempt and must still be authorized on the live route.
+            live = authorize()
+            if isinstance(live, str):
+                raise RuntimeError(live)
 
     sinks = TurnSinks(
         # Delegation recovery records a child's interruption.
@@ -1442,11 +1736,16 @@ async def run_delegated_child_response(
             active_config,
             sinks=sinks,
             resume=TurnResume(
-                predecessor=predecessor,
-                model_calls=predecessor.model_calls_before_resume if predecessor is not None else 0,
-                include_folded_tool_outputs=predecessor is None,
+                paused=paused,
+                include_folded_tool_outputs=paused is None,
             ),
         )
+    if (
+        paused is not None
+        and result.failed is not None
+        and (observation is None or observation.current_record() is None)
+    ):
+        raise result.failed.reply.error
     if observation is not None:
         if result.completed is not None and result.completed.status is RunStatus.error:
             reason = (
@@ -1587,8 +1886,8 @@ async def _process_stream_events(  # noqa: C901, PLR0912
             if isinstance(event, TextDelta):
                 if not event.text:
                     continue
-                if not state.first_token_logged:
-                    state.first_token_logged = True
+                if not state.streamed_text:
+                    state.streamed_text = True
                     if pipeline_timing is not None:
                         pipeline_timing.mark("model_first_token")
                 state.separate_next_text |= event.separate
@@ -1661,7 +1960,7 @@ async def _stream_agent_attempt_chunks(
         if requested_model_name is not None and sinks.on_requested_model is not None:
             sinks.on_requested_model(requested_model_name)
         if sinks.on_attempt_start is not None:
-            await sinks.on_attempt_start(attempt.run_id, run_context.prepared_run.execution.runtime_model_name)
+            await sinks.on_attempt_start(attempt.run_id, run_context.prepared_run.runtime_model_name)
         request_context = _attempt_request_log_context(run_context)
         with bind_llm_request_log_context(**request_context):
             if pipeline_timing is not None:
@@ -1706,8 +2005,7 @@ def stream_agent_response(
 
     ``ctx`` carries every input of the turn (``entity_label`` names the agent, ``session_id`` is required, and
     ``requester_id`` is the Matrix sender used for prompt attribution); ``sinks`` receives what the turn writes back,
-    and ``resume`` restores an attempt to settle, or counts the same-turn attempts spent and their usage, before the
-    first fresh request.
+    and ``resume`` supplies a paused first attempt or the state carried from earlier attempts.
     """
     return context_bound_async_stream(
         context_factory=lambda: _agent_response_scope(ctx, config),
@@ -1782,27 +2080,39 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
         yield FailedReply(text, e)
         return
 
-    async def _run_attempt(  # noqa: C901
+    async def _run_attempt(  # noqa: C901, PLR0912, PLR0915
         run: TurnRunState,
         continuation_state: TurnContinuationRunState,
     ) -> AsyncGenerator[AIStreamChunk | AttemptResolved]:
         """Stream one agent attempt, ending with its ``AttemptResolved`` sentinel."""
+        nonlocal ctx
+        paused = run.paused
+        state = _StreamingAttemptState(
+            approval_calls=paused.calls if paused is not None else (),
+            snapshot_ready=paused is None,
+            tool_tracker=StreamingToolTracker(preview_limits=config.defaults.tool_trace_preview.to_limits()),
+        )
         try:
-            run_context = await _prepare_agent_run_context(
-                ctx,
-                continuation_state,
-                session_id=session_id,
-                runtime_paths=runtime_paths,
-                config=config,
-                scope_context=run.scope_context,
-                turn_recorder=run.record,
-                on_model_resolved=sinks.on_model_resolved,
-                model_call_budget=run.model_call_budget,
-                continuation_count=run.continuation_count,
-                loop_control=sinks.loop_control,
-                retry_messages=run.take_retry_messages(),
-                inline_tool_approval=sinks.inline_tool_approval,
-            )
+            if paused is not None:
+                run_context = await _prepare_paused_agent_run(
+                    ctx,
+                    run,
+                    sinks,
+                    paused,
+                    state,
+                    config=config,
+                    runtime_paths=runtime_paths,
+                )
+            else:
+                run_context = await _prepare_agent_run_context(
+                    ctx,
+                    run,
+                    sinks,
+                    continuation_state,
+                    session_id=session_id,
+                    config=config,
+                    runtime_paths=runtime_paths,
+                )
         except Exception as e:
             if skipped := skip_unapproved_attempt(ctx.participation, reason="preparation_failed"):
                 logger.exception("Error preparing agent", agent=agent_name)
@@ -1813,15 +2123,12 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
             yield AttemptResolved(HandledAttempt(FailedReply(text, e), error_info=error_info))
             return
         prepared_run = run_context.prepared_run
-        state = _StreamingAttemptState(
-            tool_tracker=StreamingToolTracker(preview_limits=config.defaults.tool_trace_preview.to_limits()),
-        )
         storage, attempt = _begin_attempt(run, run_context, continuation_state, stream_state=state)
         on_usage_updated = _prepare_live_ai_run_hook(
             sinks.live_ai_run if ctx.delegation_depth == 0 else None,
             config=config,
-            prepared=prepared_run.execution,
-            attempt=attempt,
+            prepared=prepared_run,
+            preflight=attempt.preflight_record() if paused is None else None,
         )
         attempt_stream = _stream_agent_attempt_chunks(
             run_context=run_context,
@@ -1835,9 +2142,20 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
         )
         async with closing_async_stream(attempt_stream):
             async for stream_chunk in attempt_stream:
+                state.snapshot_ready = True
                 yield stream_chunk
 
         record = state.terminal.record
+        goal_started = _approved_goal_started(run_context, record)
+        for event in _complete_denied_calls(state):
+            yield event
+        if paused is not None and record is not None:
+            metadata = _resumed_turn_metadata(record, goal_started=goal_started)
+            ctx = replace(ctx, matrix_run_metadata=metadata)
+            run.run_metadata = metadata
+            run.record.prompt_folded |= stored_turn_input(record.messages).prompt_folded
+            for chunk in _finish_paused_agent_run(state, record):
+                yield chunk
         if state.error is not None:
             if skipped := skip_unapproved_attempt(ctx.participation, reason="run_failed_before_decision"):
                 logger.error(
@@ -1849,7 +2167,7 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
             else:
                 failure_text, error_info = reply_error(
                     state.error,
-                    model_name=prepared_run.execution.runtime_model_name,
+                    model_name=prepared_run.runtime_model_name,
                     record=record,
                 )
                 # Below the text this attempt already streamed, the error starts a paragraph of its own.
@@ -1886,7 +2204,7 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
             yield AttemptResolved(
                 replace(
                     paused_attempt,
-                    runtime_model_name=prepared_run.execution.runtime_model_name,
+                    runtime_model_name=prepared_run.runtime_model_name,
                     tool_trace=(
                         paused_attempt.tool_trace
                         if show_tool_calls
@@ -1912,7 +2230,7 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
         )
         final_status = RunStatus.error if completed_without_output else RunStatus.completed
         empty_error_info = (
-            empty_reply_error_info(model_name=prepared_run.execution.runtime_model_name, record=record)
+            empty_reply_error_info(model_name=prepared_run.runtime_model_name, record=record)
             if completed_without_output
             else None
         )
@@ -1929,6 +2247,7 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
                 record=record,
                 tool_executions=tuple(record.tools or ()),
                 owner_run=restore_owner_run(record),
+                goal_started=goal_started,
                 # The reload's stop ends the turn, also when a model switch in the same batch asked for another attempt.
                 control_calls=control_calls,
                 completed_tools=tuple(state.completed_tools),

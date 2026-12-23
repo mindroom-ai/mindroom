@@ -10,23 +10,29 @@ from itertools import pairwise
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
+from mindroom import ai
 from mindroom import reply_lifecycle as rl
 from mindroom.approval.receipt import _build_approval_receipt
 from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision
 from mindroom.event_journal.approval_continuations import ApprovalAdvance, ApprovalContinuation
 from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.event_journal.replies import PreparedReplyRow, ReplyRowRequest
+from mindroom.llm.runs import RunRecord
 from mindroom.reply_presentation import Presentation, Segment, encode_presentation
 from mindroom.response_sources import ResponseSources
+from mindroom.response_turn import PausedAnswer, PausedRun, ResponseTurnContext, TurnResume
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from tests.support.turn_deps import unwrap_extracted_collaborator
 from tests.support.turn_inputs import message_origin
+from tests.turn_model_helpers import turn_model
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
 
     from mindroom.approval.continuation_runner import ApprovalContinuationRunner
     from mindroom.bot import AgentBot
+    from mindroom.config.main import Config
+    from mindroom.constants import RuntimePaths
     from mindroom.event_journal.store import PrincipalStore
     from mindroom.llm.provider import ModelRequest
     from mindroom.message_target import MessageTarget
@@ -45,6 +51,53 @@ RECEIPT_CALLS = (
 RECEIPT_TEXT = _build_approval_receipt(RECEIPT_CALLS)
 # Every receipt opens with this line; the model sees it as a message of its own.
 _RECEIPT_HEADER = RECEIPT_TEXT.splitlines()[0]
+
+
+async def resume_agent_attempt(
+    paused: RunRecord,
+    config: Config,
+    paths: RuntimePaths,
+    *,
+    agent_name: str,
+    calls: tuple[ApprovalCall, ...],
+    identity: ToolExecutionIdentity | None = None,
+) -> RunRecord:
+    """Continue a saved request through the agent response turn and return its finished run."""
+    required = tuple(sorted({call.toolkit_name for call in calls if call.approved and call.toolkit_name}))
+    result = await ai.ai_response(
+        ResponseTurnContext(
+            entity_label=agent_name,
+            session_id=paused.session_id,
+            run_id=paused.run_id,
+            correlation_id=paused.run_id,
+            reply_to_event_id=None,
+            room_id=identity.room_id if identity is not None else None,
+            thread_id=identity.resolved_thread_id if identity is not None else None,
+            requester_id=identity.requester_id if identity is not None else paused.user_id,
+            matrix_run_metadata=paused.metadata,
+            execution_identity=identity,
+            active_model_name="default",
+            supports_native_tool_approval=True,
+        ),
+        paths,
+        config,
+        resume=TurnResume(
+            paused=PausedRun(
+                record=paused,
+                model=turn_model(config, paths, agent_name),
+                calls=calls,
+                required_tool_names=required,
+                answer=PausedAnswer(text=paused.content or ""),
+                replay_history=True,
+            ),
+            include_folded_tool_outputs=False,
+        ),
+    )
+    assert result.failed is None, result.failed.reply.error
+    assert result.completed is not None
+    record = result.completed.record
+    assert isinstance(record, RunRecord)
+    return record
 
 
 def receipts(request: ModelRequest) -> list[str]:

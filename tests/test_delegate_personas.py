@@ -15,7 +15,6 @@ from mindroom.config.knowledge import KnowledgeBaseConfig
 from mindroom.config.models import ModelConfig
 from mindroom.constants import MAX_DELEGATION_DEPTH
 from mindroom.custom_tools.delegate import DelegateTools
-from mindroom.delegation import execution as delegation_execution
 from mindroom.delegation.lifecycle import prepare_child_turn
 from mindroom.delegation.personas import _inline_persona, follow_up_refusal
 from mindroom.delegation.sessions import reserve_subagent_turn, update_subagent_turn
@@ -448,8 +447,15 @@ async def test_native_resume_uses_frozen_persona_after_profile_delete(
         ],
     )
     ScriptedAgents({"leader": model}, by_session={identity.session_id: parent}).install(monkeypatch)
+    options = {"config": config, "runtime_paths": paths, "identity": identity}
+
+    paused = await respond("leader", "Delegate", **options, run_id="parent-run")
+    assert isinstance(paused, PausedAttempt)
+    state = DelegationState.from_metadata(stored_run("leader", "parent-run", **options).metadata)
+    profile.unlink()
+    approvals = _saved_approval_calls(state)
+
     resumed_knowledge: list[object] = []
-    # The child's resume resolves its knowledge through the delegation driver's import.
     resolve = resolve_agent_knowledge_access_async
 
     async def recording_resolve(*args: object, **kwargs: object) -> object:
@@ -459,14 +465,7 @@ async def test_native_resume_uses_frozen_persona_after_profile_delete(
             resumed_knowledge.append(kwargs.get("only"))
         return await resolve(*args, **kwargs)
 
-    monkeypatch.setattr(delegation_execution, "resolve_agent_knowledge_access_async", recording_resolve)
-    options = {"config": config, "runtime_paths": paths, "identity": identity}
-
-    paused = await respond("leader", "Delegate", **options, run_id="parent-run")
-    assert isinstance(paused, PausedAttempt)
-    state = DelegationState.from_metadata(stored_run("leader", "parent-run", **options).metadata)
-    profile.unlink()
-    approvals = _saved_approval_calls(state)
+    monkeypatch.setattr(ai_module, "resolve_agent_knowledge_access_async", recording_resolve)
     result = await resume(
         approval_executor(config, paths),
         paused,

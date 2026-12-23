@@ -57,6 +57,7 @@ from mindroom.session_storage.agent_storage import create_state_storage
 from mindroom.session_storage.store import ConversationStore
 from mindroom.session_storage.types import ConversationSession
 from mindroom.tool_system.events import FailedReply, ToolTraceEntry
+from mindroom.turn_model import TurnModel
 from tests.approval_continuation_helpers import answered_calls
 from tests.support.sessions import seed_session
 
@@ -1629,6 +1630,20 @@ def test_streaming_continuation_limit_yields_limit_message() -> None:
     assert "did not produce a final answer" in chunks[0]
 
 
+def _paused_resume(continuation_count: int) -> TurnResume:
+    return TurnResume(
+        paused=response_turn_module.PausedRun(
+            record=RunRecord(run_id="saved", status=RunStatus.paused),
+            model=TurnModel("default", "default", None, False),
+            calls=(),
+            required_tool_names=(),
+            answer=response_turn_module.PausedAnswer(),
+            replay_history=True,
+        ),
+        continuation_count=continuation_count,
+    )
+
+
 @pytest.mark.parametrize(("saved_count", "expected_attempts"), [(0, 4), (2, 2), (4, 0)])
 def test_resumed_continuation_uses_remaining_budget(saved_count: int, expected_attempts: int) -> None:
     """Restoring a model-switch continuation cannot reset the logical turn budget or leak stale text."""
@@ -1639,6 +1654,10 @@ def test_resumed_continuation_uses_remaining_budget(saved_count: int, expected_a
         _run: TurnRunState,
         continuation: TurnContinuationRunState,
     ) -> AsyncGenerator[str | AttemptResolved]:
+        if _run.paused is not None:
+            assert not prompts
+            yield AttemptResolved(restored)
+            return
         prompts.append(continuation.active_prompt)
         yield AttemptResolved(
             CompletedAttempt(attempt_run_id="fresh", tool_executions=(_model_switch_execution("after-toolcall"),)),
@@ -1652,7 +1671,7 @@ def test_resumed_continuation_uses_remaining_budget(saved_count: int, expected_a
     chunks = _run_turn(
         attempt,
         sinks=TurnSinks(on_completed=completed.append),
-        resume=TurnResume(attempt=restored, continuation_count=saved_count),
+        resume=_paused_resume(saved_count),
     )
     assert len(prompts) == expected_attempts
     assert all("MODEL SWITCH TOOL CALL COMPLETED" in prompt for prompt in prompts)
@@ -1672,6 +1691,9 @@ def test_resumed_continuation_preserves_count_on_next_pause() -> None:
         _run: TurnRunState,
         _continuation: TurnContinuationRunState,
     ) -> AsyncGenerator[str | AttemptResolved]:
+        if _run.paused is not None:
+            yield AttemptResolved(CompletedAttempt(tool_executions=(_model_switch_execution("after-toolcall"),)))
+            return
         yield AttemptResolved(
             response_turn_module.PausedAttempt(
                 session_id="session",
@@ -1685,10 +1707,7 @@ def test_resumed_continuation_preserves_count_on_next_pause() -> None:
         _run_turn(
             attempt,
             sinks=TurnSinks(on_completed=completed.append),
-            resume=TurnResume(
-                attempt=CompletedAttempt(tool_executions=(_model_switch_execution("after-toolcall"),)),
-                continuation_count=2,
-            ),
+            resume=_paused_resume(2),
         )
     assert raised.value.paused.continuation_count == 3
     assert completed == []

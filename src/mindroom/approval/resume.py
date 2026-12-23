@@ -2,46 +2,37 @@
 
 A resume replays the stored history a replay plan selects and continues the paused request with the decisions on
 exactly the calls it waits for; the loop refuses anything but exact coverage of those calls before it runs any of
-them. ``ResumeRunner`` resumes a rebuilt agent, for an approval or a delegated child, and a live turn continuing
-after its delegations calls ``resume_from_session`` with its own plan.
+them. Both approval resumes and live delegation continuations call ``resume_from_session`` with their replay plan.
 """
 
 from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
-from functools import cached_property
 from typing import TYPE_CHECKING, Protocol
 
 from mindroom.agent_loop.run import resume_agent
 from mindroom.agent_loop.spec import RunContext
 from mindroom.approval.placement import approval_binds_tool, worker_approval_digest
-from mindroom.approval.receipt_readers import add_approval_receipt_reader
 from mindroom.event_journal.approval_calls import approval_arguments_digest
-from mindroom.history.native import rebase_resumed_native_history, restore_native_history, with_native_history
-from mindroom.history.replay import configured_replay_plan
+from mindroom.history.native import rebase_resumed_native_history
 from mindroom.history.request_messages import build_resume_request, replayed_history
 from mindroom.history.tool_output_lookup import bind_tool_output_reader
 from mindroom.llm.request_context import RequestAttribution
-from mindroom.loop_hooks import HookTurn, agent_loop_hooks, offered_tool_output_version
-from mindroom.providers.pipeline.prompt_hold import prompt_hold_path
 from mindroom.response_turn import stream_with_llm_request_log_context
-from mindroom.run_storage import TerminalRecord, persist_into
+from mindroom.run_storage import TerminalRecord
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.context_scope import get_tool_runtime_context
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 
-    from mindroom.agent_loop.build import AgentBuild
-    from mindroom.agent_loop.model_loop import ContinueAfterTextHook, LoopHooks, LoopState
+    from mindroom.agent_loop.model_loop import LoopHooks
     from mindroom.agent_loop.run import Persist
     from mindroom.agent_loop.spec import AgentSpec
-    from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.event_journal.approval_calls import ApprovalCall
     from mindroom.history.tool_output_lookup import ToolOutputReader
-    from mindroom.history.turn_recorder import TurnRecorder
     from mindroom.history.types import (
         HistoryScope,
         MidTurnCompactionRequest,
@@ -50,16 +41,11 @@ if TYPE_CHECKING:
     )
     from mindroom.llm.events import RunEvent
     from mindroom.llm.messages import Message
-    from mindroom.llm.provider import ModelRequest, ModelSelected
+    from mindroom.llm.provider import ModelRequest
     from mindroom.llm.runs import AnyRunRecord, RunRecord, RunRequirement
     from mindroom.run_storage import RunStorage
-    from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 type ResumeEvents = Callable[[RunEvent], None]
-
-
-class _PrepareWire(Protocol):
-    async def __call__(self, spec: AgentSpec, hooks: LoopHooks, *, run: RunContext) -> tuple[AgentSpec, LoopHooks]: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -173,7 +159,6 @@ def resume_from_session(
     model_name: str,
     compaction_requests: dict[HistoryScope, MidTurnCompactionRequest] | None = None,
     tool_output_reader: ToolOutputReader | None = None,
-    prepare_wire: _PrepareWire | None = None,
 ) -> AsyncIterator[RunEvent]:
     """Resume ``paused`` where ``storage`` stores it with ``decisions``: the history ``plan`` replays, then the request.
 
@@ -201,35 +186,21 @@ def resume_from_session(
         history_settings=settings,
     )
 
-    def start(wire: AgentSpec, loop_hooks: LoopHooks, run: RunContext) -> AsyncIterator[RunEvent]:
-        return resume_agent(
-            wire,
-            paused,
-            request,
-            approved=decisions.approved,
-            denied=decisions.denied,
-            # An agent's run waits only for calls of its own; a result naming a member answers none of them.
-            external_results={
-                call_id: result for (member, call_id), result in decisions.external_results.items() if member is None
-            },
-            context=lambda _run_id: run,
-            hooks=loop_hooks,
-            persist=persist,
-            request_template=template,
-        )
-
-    run = context(paused.run_id)
-    if prepare_wire is None:
-        return start(spec, hooks, run)
-
-    async def bound(prepare: _PrepareWire) -> AsyncIterator[RunEvent]:
-        wire, loop_hooks = await prepare(spec, hooks, run=run)
-        events = start(wire, loop_hooks, run)
-        async with closing_async_stream(events):
-            async for event in events:
-                yield event
-
-    return bound(prepare_wire)
+    return resume_agent(
+        spec,
+        paused,
+        request,
+        approved=decisions.approved,
+        denied=decisions.denied,
+        # An agent's run waits only for calls of its own; a result naming a member answers none of them.
+        external_results={
+            call_id: result for (member, call_id), result in decisions.external_results.items() if member is None
+        },
+        context=context,
+        hooks=hooks,
+        persist=persist,
+        request_template=template,
+    )
 
 
 def with_resumed_turn_log_context[EventT](
@@ -280,124 +251,10 @@ async def forward_resume[R: AnyRunRecord](
     return finished.terminal(paused.run_id)
 
 
-@dataclass(frozen=True, kw_only=True)
-class ResumeRunner:
-    """Resumes one paused run of a rebuilt agent where ``storage`` stores it, with the hooks an agent turn installs.
-
-    A resume replays the history the configured policy selects from the stored session now, not a turn's narrowed
-    plan; the run's native history settings come from the paused request's last response. A resume that answers the
-    run's own paused calls with an approval's decisions makes the run a reader of that approval's receipt. The run
-    keeps one set of hooks for its whole life, so per-run hook state, such as the output-limit count or a failed
-    compaction's stop, carries across its delegation continuations.
-    """
-
-    build: AgentBuild
-    config: Config
-    runtime_paths: RuntimePaths
-    model_name: str
-    storage: RunStorage
-    user_id: str | None
-    execution_identity: ToolExecutionIdentity | None = None
-    turn_recorder: TurnRecorder | None = None
-    replay_stored_history: bool = True
-    steering: bool = False
-    """Whether the resumed run owns its reply, as a top-level approval's does; a delegated child's does not."""
-    continue_after_text: tuple[ContinueAfterTextHook, ...] = ()
-    checkpoints: bool = False
-    """Whether to checkpoint work before another request, including a goal's completion receipt."""
-    prepare_wire: _PrepareWire | None = None
-    on_usage_updated: Callable[[AnyRunRecord, Sequence[Message]], None] | None = None
-    """Receives the live record and messages as the resumed run's usage, model, or tool calls advance."""
-    on_login_fallback: Callable[[ModelSelected], None] | None = None
-
-    @cached_property
-    def _replay_plan(self) -> ResolvedReplayPlan:
-        return configured_replay_plan(
-            history_settings=self.build.history_settings,
-            estimated_tokens=0,
-            add_history_to_context=self.replay_stored_history,
-        )
-
-    @cached_property
-    def _compaction_requests(self) -> dict[HistoryScope, MidTurnCompactionRequest]:
-        return {}
-
-    @cached_property
-    def _tool_output_reader(self) -> ToolOutputReader:
-        # Live delegations keep this run's new folds, but approval entry must not expose earlier disk folds.
-        return bind_tool_output_reader(self.storage, replay_plan=self._replay_plan)
-
-    @cached_property
-    def _hooks(self) -> LoopHooks:
-        on_usage = self.on_usage_updated
-
-        def _note_usage(state: LoopState) -> None:
-            if on_usage is not None:
-                on_usage(state.record, state.messages)
-
-        return agent_loop_hooks(
-            self.build,
-            HookTurn(
-                config=self.config,
-                runtime_paths=self.runtime_paths,
-                model_name=self.model_name,
-                storage=self.storage,
-                replay_plan=self._replay_plan,
-                prompt_id=None,
-                execution_identity=self.execution_identity,
-                turn_recorder=self.turn_recorder,
-                checkpoints=self.checkpoints,
-                continue_after_text=self.continue_after_text,
-                on_usage_updated=_note_usage if on_usage is not None else None,
-                on_login_fallback=self.on_login_fallback,
-                pruned_tool_output_version=offered_tool_output_version(self.build.spec),
-            ),
-            steering=self.steering,
-        )
-
-    def events(self, paused: RunRecord, decisions: ResumeDecisions) -> AsyncIterator[RunEvent]:
-        """Resume ``paused`` with ``decisions``; the stream ends with ``RunFinished`` as ``resume_agent``'s does."""
-        build = self.build
-        native = restore_native_history(
-            build.spec.model,
-            persisted_run=paused,
-            session=self.storage.session if self.storage.scope is not None else None,
-            replay_plan=self._replay_plan,
-            history_settings=build.history_settings,
-        )
-        template = with_native_history(build.request_template, native)
-        if self.storage.store is not None and build.spec.model.capabilities.system_updates:
-            # The paused run was sent the prompt its conversation held: the resume's requests all send it, read only.
-            hold = prompt_hold_path(self.storage.store.path, self.storage.session.session_id)
-            template = replace(template, prompt_hold=hold, prompt_hold_pin=[])
-        if decisions.approved or decisions.denied:
-            add_approval_receipt_reader(paused.run_id)
-        events = resume_from_session(
-            build.spec,
-            paused,
-            decisions,
-            storage=self.storage,
-            settings=build.history_settings,
-            plan=self._replay_plan,
-            user_id=self.user_id,
-            hooks=self._hooks,
-            # A failed or cancelled resume stores its terminal row over the paused run on purpose: the resume ends its
-            # approval anyway (``_store_interrupted`` in ``agent_loop/run.py``).
-            persist=persist_into(None, self.storage),
-            request_template=template,
-            model_name=self.model_name,
-            compaction_requests=self._compaction_requests,
-            tool_output_reader=self._tool_output_reader,
-            prepare_wire=self.prepare_wire,
-        )
-        return with_resumed_turn_log_context(events)
-
-
 __all__ = [
     "ContinueRun",
     "ResumeDecisions",
     "ResumeEvents",
-    "ResumeRunner",
     "approval_decisions",
     "forward_resume",
     "resume_from_session",

@@ -36,7 +36,7 @@ from mindroom.ai import stream_agent_response as ai_stream_agent_response
 from mindroom.approval import execution as approval_execution
 from mindroom.approval import tool_owners as approval_tools
 from mindroom.approval.placement import approval_card_arguments
-from mindroom.approval.receipt_readers import approval_receipt_context
+from mindroom.approval.receipt_readers import add_approval_receipt_reader, approval_receipt_context
 from mindroom.approval.response import require_ordered_pause_presentation
 from mindroom.config.agent import AgentConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
@@ -539,7 +539,6 @@ async def test_recovered_model_switch_call_retains_response_lifecycle(
         builds.append(built)
         return built
 
-    monkeypatch.setattr(approval_execution, "create_agent", build)
     monkeypatch.setattr(ai, "create_agent", build)
     model = ScriptedModel([answer("Recovered with knowledge.")])
     install_model_providers(monkeypatch, {"default": model})
@@ -2006,14 +2005,17 @@ async def test_minimal_recovery_keeps_mode_media_and_uses_fresh_shell_grant(  # 
             return recovered
         responses.append(recovered.ctx)
         check_follow_up(recovered)
+        run_id = str(uuid4())
+        add_approval_receipt_reader(run_id)
         return await approval_execution._stream_continuation_turn(
             replace(
                 recovered.ctx,
+                run_id=run_id,
                 execution_identity=runtime.execution_identity,
                 show_tool_calls=recovered.presentation.show_tool_calls,
             ),
             recovered.presentation,
-            resume=TurnResume(continuation_count=recovered.initial_continuation_count),
+            resume=TurnResume(continuation_count=recovered.initial_continuation_count, predecessor=persisted),
             config=runtime.config,
             runtime_paths=runtime.runtime_paths,
             progress=publish,
@@ -2110,6 +2112,7 @@ async def test_minimal_recovery_keeps_mode_media_and_uses_fresh_shell_grant(  # 
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("agent_cli_api")
 @pytest.mark.parametrize("available", [True, False])
 @pytest.mark.parametrize("permitted", [True, False])
 async def test_generated_cli_approval_rebuilds_and_authorizes_exact_function(
@@ -2119,7 +2122,7 @@ async def test_generated_cli_approval_rebuilds_and_authorizes_exact_function(
     permitted: bool,
 ) -> None:
     """Generated approvals bypass toolkit restoration only, never rebuilt binding authorization."""
-    runtime = _helper_runtime(tmp_path, tools=["shell"])
+    runtime = _helper_runtime(tmp_path, cli_registry=TurnToolRegistry(), tools=["shell"])
     runtime = replace(
         runtime,
         tool_function_filter=lambda function: permitted or function.name != "search_knowledge_base",
@@ -2180,10 +2183,8 @@ async def test_generated_cli_approval_rebuilds_and_authorizes_exact_function(
         },
     )
     execution = _approval_execution(tmp_path, runtime, monkeypatch, _knowledge(searches) if available else None)
-    response = AsyncMock(
-        return_value=CompletedApprovalRun(response_text="Recovered generated call", metadata_content={}),
-    )
-    monkeypatch.setattr(approval_execution, "_stream_continuation_turn", response)
+    provider = ScriptedProvider(steps=["Recovered generated call"])
+    provider.install(monkeypatch)
 
     async def recover():
         return await execution.continue_run(
@@ -2197,14 +2198,14 @@ async def test_generated_cli_approval_rebuilds_and_authorizes_exact_function(
 
     if available and permitted:
         result = await recover()
-        assert result.response_text == "Recovered generated call"
+        assert result.response_text.endswith("Recovered generated call")
         assert searches == ["exact saved note"]
-        response.assert_awaited_once()
+        assert len(provider.requests) == 1
     else:
         with pytest.raises((ValueError, PermissionError)):
             await recover()
         assert searches == []
-        response.assert_not_awaited()
+        assert provider.requests == []
 
 
 @pytest.mark.asyncio
@@ -2302,8 +2303,8 @@ async def test_an_approved_call_of_an_implied_toolkit_runs_after_its_bash_stoppe
         cli_call=paused.cli_call,
     )
     execution = _approval_execution(tmp_path, runtime, monkeypatch, None)
-    response = AsyncMock(return_value=CompletedApprovalRun(response_text="Listed", metadata_content={}))
-    monkeypatch.setattr(approval_execution, "_stream_continuation_turn", response)
+    provider = ScriptedProvider(steps=["Listed"])
+    provider.install(monkeypatch)
 
     with tool_runtime_context(runtime):
         result = await execution.continue_run(
@@ -2315,11 +2316,12 @@ async def test_an_approved_call_of_an_implied_toolkit_runs_after_its_bash_stoppe
             system_enrichment_items=(),
         )
 
-    assert result.response_text == "Listed"
-    [follow_up] = response.await_args.args[0].transient_enrichment_items
-    assert "Exact saved tool attachments.attachment decision/result:" in follow_up.text
-    assert [entry.toolkit_name for entry in response.await_args.args[1].tool_trace] == ["attachments"]
-    assert '"status": "ok"' in follow_up.text
+    assert result.response_text.endswith("Listed")
+    [request] = provider.requests
+    text = "\n".join(message.get_content_string() for message in request.messages)
+    assert "Exact saved tool attachments.attachment decision/result:" in text
+    assert [entry.toolkit_name for entry in result.tool_trace] == ["attachments"]
+    assert '"status": "ok"' in text
 
 
 @pytest.mark.asyncio

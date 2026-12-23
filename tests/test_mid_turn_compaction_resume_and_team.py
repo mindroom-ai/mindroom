@@ -1,7 +1,7 @@
 """Mid-turn compaction across approval resumes and team runs, on the owned loop.
 
 The approval cases run one agent turn through ``run_agent`` under the hooks a reply installs, pause it on a gated
-call, and resume it through ``ResumeRunner`` as a saved approval does. The team cases drive the ``squad`` team of
+call, and resume the saved run through the agent response turn. The team cases drive the ``squad`` team of
 ``tests/team_turn_helpers.py`` through the team envelope, where the leader's and each member run's hooks compact
 their own loops.
 """
@@ -22,11 +22,11 @@ from mindroom.agent_loop.build import prompt_for_turn
 from mindroom.agent_loop.run import run_agent
 from mindroom.agent_loop.spec import RunContext
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
-from mindroom.approval.resume import ResumeDecisions, ResumeRunner, forward_resume, resume_from_session
+from mindroom.approval.resume import ResumeDecisions, forward_resume, resume_from_session
 from mindroom.config.approval import ApprovalRuleConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
-from mindroom.event_journal.approval_calls import ApprovalCall, approval_arguments_digest
+from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision, approval_arguments_digest
 from mindroom.history.replay import configured_replay_plan
 from mindroom.history.request_messages import TurnMessages, build_request, replayed_history
 from mindroom.history.storage import new_scope_session
@@ -53,6 +53,7 @@ from mindroom.tool_system.worker_routing import ToolExecutionIdentity, build_req
 from mindroom.usage.stats import collect_admin_usage
 from mindroom.usage.storage import COMPACTED_REQUESTS_METADATA_KEY, run_usage_snapshot
 from tests.agent_loop.helpers import external
+from tests.approval_continuation_helpers import resume_agent_attempt
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.fakes.summary_model import summary_model
 from tests.history_helpers import (
@@ -88,6 +89,7 @@ if TYPE_CHECKING:
 
     from mindroom.agent_loop.build import AgentBuild
     from mindroom.constants import RuntimePaths
+    from mindroom.history.types import ResolvedReplayPlan
     from mindroom.llm.events import RunEvent
     from mindroom.llm.provider import ModelRequest, StreamEvent
     from mindroom.session_storage.store import ConversationStore
@@ -141,7 +143,7 @@ class _ResumeProbeToolkit(Toolkit):
     """``probe`` returns one large result; ``approve_me`` waits for the requester under the test's approval rule."""
 
     def __init__(self) -> None:
-        super().__init__(name="probes", tools=[self.probe, self.approve_me])
+        super().__init__(name=RESUME_PROBE_TOOL, tools=[self.probe, self.approve_me])
 
     def probe(self) -> str:
         """Return one large tool result."""
@@ -184,18 +186,11 @@ class _Resumable:
     session: ConversationSession
     replays_history: bool
 
-    def runner(self) -> ResumeRunner:
-        """Return the resume as a saved approval runs it: on the session as the store holds it after the pause."""
+    def stored_runs(self) -> list[RunRecord]:
+        """Read the agent's saved runs instead of reusing the first leg's session."""
         session = self.store.load_session("session-1")
         assert session is not None
-        return ResumeRunner(
-            build=self.build,
-            config=self.config,
-            runtime_paths=self.runtime_paths,
-            model_name="default",
-            storage=RunStorage(self.store, session, TEST_AGENT_SCOPE),
-            user_id=None,
-        )
+        return [run for run in session.runs if isinstance(run, RunRecord)]
 
 
 def _resumable(
@@ -296,43 +291,59 @@ async def _pause(agent: _Resumable, *, ctx: RunContext | None = None) -> RunReco
     return paused
 
 
-def _approved(paused: RunRecord) -> ResumeDecisions:
-    """Approve every call the paused run waits for, as the requester's cards would."""
-    return ResumeDecisions(
-        approved=tuple(
-            ApprovalCall(
-                tool_call_id=str(tool.tool_call_id),
-                tool_name=tool.tool_name,
-                invoking_agent="test_agent",
-                toolkit_name=RESUME_PROBE_TOOL,
-                expires_at_ns=2**62,
-                arguments_digest=approval_arguments_digest(tool.tool_args),
-            )
-            for tool in paused.tools or ()
-            if tool.requires_confirmation
-        ),
+def _approved(paused: RunRecord) -> tuple[ApprovalCall, ...]:
+    """Approve every call the paused run waits for, as the requester would."""
+    return tuple(
+        ApprovalCall(
+            tool_call_id=tool.tool_call_id,
+            tool_name=tool.tool_name,
+            invoking_agent="test_agent",
+            toolkit_name=RESUME_PROBE_TOOL,
+            expires_at_ns=2**62,
+            arguments_digest=approval_arguments_digest(tool.tool_args),
+            decision=ApprovalDecision.APPROVED,
+        )
+        for tool in paused.tools or ()
+        if tool.requires_confirmation
     )
 
 
-async def _resume(agent: _Resumable, paused: RunRecord) -> RunRecord:
-    return await forward_resume(agent.runner().events(paused, _approved(paused)), None, paused=paused)
+async def _resume(
+    agent: _Resumable,
+    paused: RunRecord,
+    *,
+    identity: ToolExecutionIdentity | None = None,
+) -> RunRecord:
+    return await resume_agent_attempt(
+        paused,
+        agent.config,
+        agent.runtime_paths,
+        agent_name="test_agent",
+        calls=_approved(paused),
+        identity=identity,
+    )
 
 
-def _live_resume_events(
+def _resume_loop_events(
     agent: _Resumable,
     paused: RunRecord,
     decisions: ResumeDecisions,
     ctx: RunContext,
+    *,
+    live: bool = True,
+    plan: ResolvedReplayPlan | None = None,
 ) -> AsyncIterator[RunEvent]:
     build = agent.build
-    storage = RunStorage(agent.store, agent.session, TEST_AGENT_SCOPE)
+    session = agent.session if live else agent.store.load_session("session-1")
+    assert session is not None
+    storage = RunStorage(agent.store, session, TEST_AGENT_SCOPE)
     return resume_from_session(
         build.spec,
         paused,
         decisions,
         storage=storage,
         settings=build.history_settings,
-        plan=None,
+        plan=plan,
         user_id=ctx.user_id,
         hooks=agent_loop_hooks(
             build,
@@ -341,14 +352,14 @@ def _live_resume_events(
                 runtime_paths=agent.runtime_paths,
                 model_name="default",
                 storage=storage,
-                replay_plan=None,
+                replay_plan=plan,
                 prompt_id=None,
             ),
         ),
-        persist=persist_to(agent.store, agent.session),
+        persist=persist_to(agent.store, session),
         request_template=build.request_template,
         model_name="default",
-        compaction_requests=ctx.compaction_requests,
+        compaction_requests=ctx.compaction_requests if live else None,
     )
 
 
@@ -390,9 +401,7 @@ async def test_persisted_approval_resume_replays_honest_compaction_skip(
     )
     paused = await _pause(agent)
 
-    runner = agent.runner()
-    [stored] = runner.storage.session.runs
-    assert isinstance(stored, RunRecord)
+    [stored] = agent.stored_runs()
     assert stored.run_id == paused.run_id
     _assert_compaction_result(stored, MID_TURN_COMPACTION_QUEUED_TEXT)
     live = agent.config
@@ -402,7 +411,7 @@ async def test_persisted_approval_resume_replays_honest_compaction_skip(
         live.defaults.compaction.enabled = False
         live.models["summary"].context_window = None  # No text compaction policy, even for manual requests.
     with live_config_context(lambda: live):
-        finished = await forward_resume(runner.events(stored, _approved(stored)), None, paused=stored)
+        finished = await _resume(agent, stored)
 
     assert finished.status is RunStatus.completed
     assert not summary_calls.inputs
@@ -412,8 +421,7 @@ async def test_persisted_approval_resume_replays_honest_compaction_skip(
     assert result.tool_name == "compact_context"
     assert result.content == _PAUSE_SKIP
     _assert_compaction_result(finished, _PAUSE_SKIP)
-    [saved] = agent.runner().storage.session.runs
-    assert isinstance(saved, RunRecord)
+    [saved] = agent.stored_runs()
     assert saved.run_id == paused.run_id
     assert saved.status is RunStatus.completed
     _assert_compaction_result(saved, _PAUSE_SKIP)
@@ -436,8 +444,7 @@ async def test_manual_compaction_at_model_call_limit_is_saved_as_skipped(
     assert finished.loop_stop_reason == "max_model_calls"
     assert len(model.requests) == 1
     assert not summary_calls.inputs
-    [saved] = agent.runner().storage.session.runs
-    assert isinstance(saved, RunRecord)
+    [saved] = agent.stored_runs()
     _assert_compaction_result(saved, "Mid-turn compaction skipped: the run ended before compaction could run.")
     assert not any(is_compaction_status_message(message) for message in saved.messages)
 
@@ -452,6 +459,7 @@ async def test_parent_compaction_request_survives_only_live_delegation_continuat
     *,
     live: bool,
 ) -> None:
+    """Only the delegation loop that kept the in-memory queue can perform its compaction."""
     model = ScriptedModel(
         [
             calls(tool_call("probe", "proof")),
@@ -478,14 +486,9 @@ async def test_parent_compaction_request_survives_only_live_delegation_continuat
     _assert_compaction_result(paused, MID_TURN_COMPACTION_QUEUED_TEXT)
 
     decisions = ResumeDecisions(external_results={(None, "child"): "Child finished after approval"})
-    if live:
-        events = _live_resume_events(agent, paused, decisions, ctx)
-    else:
-        runner = agent.runner()
-        [stored] = runner.storage.session.runs
-        assert isinstance(stored, RunRecord)
-        paused = stored
-        events = runner.events(paused, decisions)
+    if not live:
+        [paused] = agent.stored_runs()
+    events = _resume_loop_events(agent, paused, decisions, ctx, live=live)
     finished = await forward_resume(events, None, paused=paused)
 
     assert finished.status is RunStatus.completed
@@ -503,8 +506,7 @@ async def test_parent_compaction_request_survives_only_live_delegation_continuat
         [result] = [message for message in resumed.messages if message.tool_call_id == "fold"]
         assert result.content == _PAUSE_SKIP
         _assert_compaction_result(finished, _PAUSE_SKIP)
-        [saved] = agent.runner().storage.session.runs
-        assert isinstance(saved, RunRecord)
+        [saved] = agent.stored_runs()
         _assert_compaction_result(saved, _PAUSE_SKIP)
 
 
@@ -518,6 +520,7 @@ async def test_compaction_requested_by_code_mode_with_sibling_approval(
     *,
     live: bool,
 ) -> None:
+    """A live loop keeps the queue from code mode, but a saved approval skips it."""
     pytest.importorskip("pydantic_monty")
     model = ScriptedModel(
         [
@@ -561,13 +564,12 @@ async def test_compaction_requested_by_code_mode_with_sibling_approval(
     [script] = [message for message in paused.messages if message.tool_name == "code_mode"]
     assert MID_TURN_COMPACTION_QUEUED_TEXT in script.get_content_string()
 
-    runner = agent.runner()
-    [stored] = runner.storage.session.runs
-    assert isinstance(stored, RunRecord)
-    events = (
-        _live_resume_events(agent, paused, _approved(paused), ctx) if live else runner.events(stored, _approved(stored))
-    )
-    finished = await forward_resume(events, None, paused=stored)
+    [stored] = agent.stored_runs()
+    if live:
+        events = _resume_loop_events(agent, paused, ResumeDecisions(approved=_approved(paused)), ctx)
+        finished = await forward_resume(events, None, paused=paused)
+    else:
+        finished = await _resume(agent, stored, identity=identity)
 
     assert finished.status is RunStatus.completed
     first, resumed = model.requests
@@ -629,10 +631,7 @@ async def test_resumed_run_compacts_before_its_first_request_from_its_paused_res
     )
     paused = await _pause(agent)
     build_model, fallback = _personal_fallback(agent.config, monkeypatch)
-    # A persisted approval resumes on a build made from the live settings.
-    build = replace(agent.build, history_settings=agent.config.resolve_scope("test_agent").history_settings)
-    runner = replace(agent.runner(), build=build, execution_identity=identity, user_id=identity.requester_id)
-    await forward_resume(runner.events(paused, _approved(paused)), None, paused=paused)
+    await _resume(agent, paused, identity=identity)
 
     assert _fallback_identities(build_model) == [identity]
     assert len(fallback.requests) == 1
@@ -733,28 +732,12 @@ async def test_a_continuation_on_the_turns_own_session_replays_no_run_the_fold_s
     before = len(model.requests)
     plan = configured_replay_plan(history_settings=agent.build.history_settings, estimated_tokens=0)
 
-    events = resume_from_session(
-        agent.build.spec,
+    events = _resume_loop_events(
+        agent,
         paused,
-        _approved(paused),
-        storage=RunStorage(store=agent.store, session=agent.session, scope=TEST_AGENT_SCOPE),
-        settings=agent.build.history_settings,
+        ResumeDecisions(approved=_approved(paused)),
+        RunContext(run_id=paused.run_id, session=agent.session),
         plan=plan,
-        user_id=None,
-        hooks=agent_loop_hooks(
-            agent.build,
-            HookTurn(
-                config=agent.config,
-                runtime_paths=agent.runtime_paths,
-                model_name="default",
-                storage=RunStorage(store=agent.store, session=agent.session, scope=TEST_AGENT_SCOPE),
-                replay_plan=plan,
-                prompt_id=None,
-            ),
-        ),
-        persist=persist_to(agent.store, agent.session),
-        request_template=agent.build.request_template,
-        model_name="default",
     )
     record = await forward_resume(events, None, paused=paused)
 
