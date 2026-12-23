@@ -193,3 +193,21 @@ async def test_failed_read_goes_to_host(
                 await dispatcher.run()
         await dispatcher.run()
         assert (offered.get_nowait(),) == queue()
+
+
+@pytest.mark.asyncio
+async def test_dispatchable_after_settling_without_a_notification(database: Path | ResolvedStoreDatabase) -> None:
+    """The next pass finds a wake that could not start while the previous turn settled."""
+    with closing(CoordinationStore(database)) as store:
+        scope = new_scope(store)
+        old = worker(store, scope, "w")
+        assert store.check_and_park(scope, "w", ("direct",), activation_id=old)
+        store.send(scope, "owner", ("w",), "wake")
+        claim = activation_of(store, scope, "w")
+        offered: asyncio.Queue[WakeClaim] = asyncio.Queue()
+        dispatcher = WakeDispatcher(store, offered.put)
+        await dispatcher.run()
+        assert offered.empty()
+        await asyncio.to_thread(store.settle_activation, scope, "w", old, outcome="completed")
+        await dispatcher.run()
+        assert offered.get_nowait() == claim

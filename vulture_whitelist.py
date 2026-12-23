@@ -505,12 +505,14 @@ _.check_and_park
 _.commit_cursor
 _.denied_wakes
 _.get_scope
+_.get_member
 _.has_waiting_scope
 _.last_summary
 _.list_members
 _.mark_awaiting_approval
 _.mark_running
 _.open_scope
+_.owner_calls
 _.read_history
 _.read_inbox
 _.conversation_state  # src/mindroom/tool_jobs/runtime.py
