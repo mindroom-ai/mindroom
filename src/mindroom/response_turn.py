@@ -52,7 +52,6 @@ from mindroom.logging_config import get_logger
 from mindroom.owner_run_options import owner_run_metadata
 from mindroom.run_metadata_keys import (
     AI_RUN_METADATA_KEY,
-    CONTINUED_RUNS_METADATA_KEY,
     MATRIX_EVENT_ID_METADATA_KEY,
     MATRIX_SEEN_EVENT_IDS_METADATA_KEY,
     MATRIX_SOURCE_EVENT_IDS_METADATA_KEY,
@@ -588,9 +587,8 @@ class TurnRunState:
     Attempt bodies must set ``run_metadata`` and ``turn_input`` once prepare
     finishes. Until the first preparation finishes, interruption recording uses
     rebuilt metadata and the original prompt's wake provenance, if any. They set
-    ``attempt`` once their attempt starts, which tells the driver
-    the attempt ran in the turn's scope; the driver drops it when the attempt is
-    spent, so an interruption before the next attempt starts records none of the
+    ``attempt`` when they prepare a run, so the driver can take an interruption
+    snapshot. The driver drops it when the attempt is spent, so an interruption before the next attempt starts records none of the
     spent attempt's partial output, whose finished calls ``prior_completed_tools``
     already carries.
     """
@@ -616,20 +614,7 @@ class TurnRunState:
     retry_messages: tuple[Message, ...] = ()
     attempt: _LiveAttempt | None = None
     paused: PausedRun | None = None
-    continued_run_ids: tuple[str, ...] = ()
     prior_login_fallback: FallbackLoginNotice | None = None
-
-    def with_continued_runs(self, metadata: dict[str, Any] | None) -> dict[str, Any] | None:
-        """Link a goal consent even when its provider returned no usage."""
-        if not self.continued_run_ids:
-            return metadata
-        metadata = dict(metadata or {})
-        metadata[CONTINUED_RUNS_METADATA_KEY] = list(
-            dict.fromkeys(
-                (*metadata.get(CONTINUED_RUNS_METADATA_KEY, ()), *self.continued_run_ids),
-            ),
-        )
-        return metadata
 
     @property
     def _can_retry_empty_reply(self) -> bool:
@@ -656,11 +641,7 @@ class TurnRunState:
 class CompletedAttempt:
     """One attempt that ran to a terminal provider response."""
 
-    # Final text the attempt's chunks did not stream: an approval resume's
-    # restored text, or a team's no-response line when its chunks showed
-    # nothing. The driver emits it once the attempt settles (an in-attempt
-    # yield would leak text that an empty-run retry or continuation is about
-    # to supersede).
+    # Text the driver emits only if this attempt ends the turn, such as a team's no-response line.
     response_text: str = ""
     replayable_text: str = ""
     has_visible_content: bool = False
@@ -935,7 +916,7 @@ def _raise_missing_stream_resolution(entity_label: str) -> NoReturn:
 def _interrupted_run_metadata(ctx: ResponseTurnContext, run: TurnRunState) -> dict[str, Any]:
     """Keep the best Matrix metadata available when an attempt is interrupted, rebuilt when prepare had not finished."""
     if run.run_metadata is not None:
-        return run.with_continued_runs(run.run_metadata) or {}
+        return run.run_metadata
     # Prepare had not finished, so the turn consumed no unseen events yet.
     return build_matrix_run_metadata(
         ctx.reply_to_event_id,
@@ -1228,7 +1209,6 @@ def _record_completed_turn(
         run_metadata=metadata,
         assistant_text=settle.recorded_text,
         completed_tools=(*run.prior_completed_tools, *settle.recorded_tools),
-        # A resumed run counts against a budget of its own, so only its record says it reached the limit.
         model_call_limit_reached=reason == "max_model_calls"
         or (run.model_call_budget is not None and run.model_call_budget.stop_reason == "max_model_calls"),
     )
@@ -1248,9 +1228,7 @@ class _CompletionSettle:
     # can differ from response_text (e.g. tool-rendered visible output).
     recorded_text: str = ""
     recorded_tools: tuple[ToolTraceEntry, ...] = ()
-    # Final text the turn's chunks did not stream: the empty-reply notice, a
-    # continuation limit message, or an approval resume's restored text; the
-    # driver emits it as a final chunk when non-empty.
+    # A final chunk, such as an empty-reply notice or a continuation limit message.
     response_text: str = ""
     # A quiet turn whose output holds no answer reports nothing: the driver
     # emits an empty final text, which replaces a document a team's chunks
@@ -1321,7 +1299,7 @@ def completed_attempt_followup(
     return _CompletedAttemptFollowup(continuation=decision.continuation, limit_message=decision.limit_message)
 
 
-def _settle_completed_attempt(  # noqa: C901
+def _settle_completed_attempt(
     ctx: ResponseTurnContext,
     run: TurnRunState,
     resolution: CompletedAttempt,
@@ -1368,8 +1346,6 @@ def _settle_completed_attempt(  # noqa: C901
             response_text=ai_runtime.EMPTY_RESPONSE_NOTICE,
         )
     if (next_attempt := followup.continuation) is not None:
-        if resolution.goal_started and resolution.run_id is not None:
-            run.continued_run_ids = (*run.continued_run_ids, resolution.run_id)
         _drop_spent_attempt(ctx, run, resolution)
         return _CompletionSettle(
             keep_going=True,
@@ -1381,7 +1357,7 @@ def _settle_completed_attempt(  # noqa: C901
             recorded = append_stream_text(shown, followup.limit_message, separate=True)
             settled = replace(settled, recorded_text=recorded, response_text=recorded[len(shown) :])
     elif ctx.allow_no_report_response and not resolution.replayable_text.strip():
-        # An approval resume already streamed its final text. Tool presentation is not semantic prose.
+        # Tool markers are not an answer.
         settled = replace(settled, response_text="", reports_nothing=True)
     return settled
 

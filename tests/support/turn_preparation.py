@@ -1,12 +1,15 @@
 """Prompt and history preparation helpers for test turns."""
 
-from __future__ import annotations
-
+from collections.abc import (
+    Sequence,
+)
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import TYPE_CHECKING, Any
 
 from mindroom import ai as mindroom_ai
+from mindroom.config.main import Config
 from mindroom.config.resolution import entity_model_name
+from mindroom.constants import RuntimePaths
 from mindroom.execution_preparation import _build_unseen_context_messages
 from mindroom.history.policy import resolve_history_preparation_inputs
 from mindroom.history.request_messages import TurnMessages
@@ -28,39 +31,17 @@ from mindroom.history.types import (
 )
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest
+from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
+from mindroom.response_turn import ResponseTurnContext
 from tests.fakes.scripted_model import estimate_only_model
 
 if TYPE_CHECKING:
-    from collections.abc import (
-        Mapping,
-        Sequence,
-    )
-    from pathlib import Path
-
-    from mindroom.agent_cli.turn import ContextDocument
-    from mindroom.agent_loop.build import AgentBuild
-    from mindroom.agent_loop.spec import AgentSpec
-    from mindroom.config.main import Config
-    from mindroom.constants import RuntimePaths
-    from mindroom.execution_preparation import PreparedExecutionContext
     from mindroom.llm.provider import ModelProvider
-    from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
-    from mindroom.response_turn import ResponseTurnContext
     from mindroom.session_storage.store import (
         ConversationStore,
     )
     from mindroom.session_storage.types import ConversationSession
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
-
-
-class PreparedPrompt(NamedTuple):
-    """The pieces of a fresh prompt tested before the run starts."""
-
-    build: AgentBuild
-    spec: AgentSpec
-    execution: PreparedExecutionContext
-    cli_context: Mapping[str, ContextDocument]
-    memory_copy: Path | None
 
 
 async def prepare_agent_and_prompt_for_test(
@@ -72,27 +53,26 @@ async def prepare_agent_and_prompt_for_test(
     scope_context: ScopeSessionContext | None = None,
     current_event_id: str | None = None,
     **turn_inputs: Any,  # noqa: ANN401
-) -> PreparedPrompt:
+) -> Any:  # noqa: ANN401
     """Prepare one agent turn through ``ai._prepare_agent_and_prompt`` with a plain top-level turn's inputs.
 
     ``turn_inputs`` names the ``ResponseTurnContext`` fields a test sets beyond ``prompt``; every other one keeps
     ``ctx``'s value.
     """
-    prepared = await mindroom_ai._prepare_agent_and_prompt(
+    return await mindroom_ai._prepare_agent_and_prompt(
         replace(ctx, prompt=prompt, **turn_inputs),
         runtime_paths=runtime_paths,
         config=config,
         scope_context=scope_context,
         current_event_id=current_event_id,
     )
-    return PreparedPrompt(*prepared)
 
 
 def build_unseen_context_messages_for_test(
     prompt: str,
     thread_history: Sequence[ResolvedVisibleMessage],
     **options: Any,  # noqa: ANN401
-) -> tuple[TurnMessages, list[str]]:
+) -> "tuple[TurnMessages, list[str]]":
     """Build one turn's unseen thread context through ``_build_unseen_context_messages`` with a plain reply's options.
 
     ``options`` names the options a test sets; the others take the values a thread reply without a sender, display
@@ -135,10 +115,10 @@ async def prepare_history_for_run_for_test(
     session_id: str | None,
     runtime_paths: RuntimePaths,
     config: Config,
-    execution_identity: ToolExecutionIdentity | None,
-    model: ModelProvider | None = None,
-    storage: ConversationStore | None = None,
-    session: ConversationSession | None = None,
+    execution_identity: "ToolExecutionIdentity | None",
+    model: "ModelProvider | None" = None,
+    storage: "ConversationStore | None" = None,
+    session: "ConversationSession | None" = None,
     history_settings: ResolvedHistorySettings | None = None,
     active_model_name: str | None = None,
     active_context_window: int | None = None,

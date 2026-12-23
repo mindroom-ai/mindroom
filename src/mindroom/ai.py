@@ -58,12 +58,11 @@ from mindroom.error_handling import empty_response_error_info, log_reply_error, 
 from mindroom.execution_preparation import (
     prepare_execution_context,
     prepared_history_with_scheduled_limit,
-    render_prepared_messages_text,
     transient_turn_messages,
 )
 from mindroom.failure_text import failure_text
 from mindroom.goal_mode import START_GOAL_TOOL_OFFER, is_goal_start
-from mindroom.history.interrupted_replay import TurnInput, stored_prompt_index, stored_turn_input
+from mindroom.history.interrupted_replay import TurnInput, stored_turn_input
 from mindroom.history.mid_turn_compaction import without_run_usage
 from mindroom.history.native import restore_native_history, with_native_history
 from mindroom.history.replay import compaction_marker, configured_replay_plan
@@ -132,7 +131,7 @@ from mindroom.response_turn import (
     stream_response_turn,
     stream_with_llm_request_log_context,
 )
-from mindroom.run_metadata_keys import GOAL_START_INVOCATION_METADATA_KEY
+from mindroom.run_metadata_keys import CONTINUED_RUNS_METADATA_KEY, GOAL_START_INVOCATION_METADATA_KEY
 from mindroom.run_storage import (
     RunStorage,
     TerminalRecord,
@@ -309,7 +308,8 @@ class _AgentAttempt:
         """
         state = self.stream_state
         record = state.terminal.record
-        if state.defer_snapshot and record is None:
+        # A delegation can announce itself before refusing the saved child's placement.
+        if record is None and state.defer_snapshot and (not state.announced_tool or state.error is not None):
             return TurnPartialSnapshot()
         return TurnPartialSnapshot(
             assistant_text=state.assistant_text,
@@ -334,7 +334,8 @@ class _StreamingAttemptState:
     terminal: TerminalRecord[RunRecord] = field(default_factory=partial(TerminalRecord, RunRecord))
     finished: bool = False
     defer_snapshot: bool = False
-    first_token_logged: bool = False
+    announced_tool: bool = False
+    streamed_text: bool = False
     error: Exception | None = None
     login_fallback: FallbackLoginCapture = field(default_factory=FallbackLoginCapture)
 
@@ -570,8 +571,7 @@ def _begin_attempt(
 ) -> tuple[RunStorage, _AgentAttempt]:
     """Record one prepared attempt on the turn's run state, and return where it is stored and its request."""
     prepared = run_context.prepared_run
-    metadata = run.with_continued_runs(run_context.metadata)
-    run.run_metadata = metadata
+    run.run_metadata = run_context.metadata
     run.turn_input = prepared.turn_input
     storage = bind_turn_session(
         run,
@@ -594,7 +594,7 @@ def _begin_attempt(
                 _before_persist_attempt(run, run_context, continuation, stream_state, record)
 
         storage = replace(storage, before_persist=before_persist)
-    metadata = with_prior_usage(metadata, run.prior_usage)
+    metadata = with_prior_usage(run_context.metadata, run.prior_usage)
     if (workflow_run_id := run_context.turn.workflow_run_id) is not None:
         metadata = {**(metadata or {}), "workflow_run_id": workflow_run_id}
     attempt = run.attempt = _AgentAttempt(
@@ -1101,6 +1101,17 @@ def build_turn_agent(
     )
 
 
+@dataclass(frozen=True)
+class _PreparedAgentPrompt:
+    """The fresh build, rendered prompt, and input planned around it."""
+
+    build: AgentBuild
+    spec: AgentSpec
+    execution: PreparedExecutionContext
+    cli_context: Mapping[str, ContextDocument]
+    memory_copy: Path | None
+
+
 @timed("system_prompt_assembly")
 async def _prepare_agent_and_prompt(
     ctx: ResponseTurnContext,
@@ -1112,7 +1123,7 @@ async def _prepare_agent_and_prompt(
     on_model_resolved: Callable[[str], None] | None = None,
     owner_effects: OwnerRunEffects = NO_OWNER_EFFECTS,
     inline_tool_approval: InlineToolApproval | None = None,
-) -> tuple[AgentBuild, AgentSpec, PreparedExecutionContext, Mapping[str, ContextDocument], Path | None]:
+) -> _PreparedAgentPrompt:
     """Prepare the agent build, this turn's system messages (stable, then turn), and its request input.
 
     Returns the prepared run input plus history bookkeeping for one agent turn. ``on_model_resolved`` hears the
@@ -1269,12 +1280,12 @@ async def _prepare_agent_and_prompt(
         agent=agent_name,
         full_prompt=execution.prompt_text,
     )
-    return (
-        build,
-        replace(build.spec, system_messages=system_messages),
-        execution,
-        cli_context,
-        memory_conversation.snapshot if memory_conversation is not None else None,
+    return _PreparedAgentPrompt(
+        build=build,
+        spec=replace(build.spec, system_messages=system_messages),
+        execution=execution,
+        cli_context=cli_context,
+        memory_copy=memory_conversation.snapshot if memory_conversation is not None else None,
     )
 
 
@@ -1339,7 +1350,7 @@ async def _prepare_agent_run_context(
         and (job_messages := await turn_start_job_context_messages())
     ):
         ctx = replace(ctx, runtime_context_messages=(*ctx.runtime_context_messages, *job_messages))
-    build, spec, execution, cli_context, memory_copy = await _prepare_agent_and_prompt(
+    prompt = await _prepare_agent_and_prompt(
         ctx,
         runtime_paths=runtime_paths,
         config=config,
@@ -1349,6 +1360,7 @@ async def _prepare_agent_run_context(
         owner_effects=owner_effects,
         inline_tool_approval=inline_tool_approval,
     )
+    build, execution = prompt.build, prompt.execution
     prepared_history = execution.prepared_history
     if pipeline_timing is not None:
         pipeline_timing.mark("history_ready", overwrite=True)
@@ -1384,7 +1396,7 @@ async def _prepare_agent_run_context(
         session_id=session_id,
         prepared_run=_PreparedAgentRun(
             build=build,
-            spec=spec,
+            spec=prompt.spec,
             runtime_model_name=execution.runtime_model_name,
             prepared_history=prepared_history,
             turn_input=TurnInput(
@@ -1394,8 +1406,8 @@ async def _prepare_agent_run_context(
             prompt_id=execution.turn.prompt.id,
             prompt_text=execution.prompt_text,
             request_template=with_native_history(build.request_template, prepared_history.native_history),
-            cli_context=cli_context,
-            memory_copy=memory_copy,
+            cli_context=prompt.cli_context,
+            memory_copy=prompt.memory_copy,
             checkpoints=not ctx.inline_tools,
             start=_start_fresh_attempt,
             run_input=execution.run_input(),
@@ -1520,13 +1532,7 @@ async def _prepare_paused_agent_run(
             prepared_history=replace(history, native_history=native),
             turn_input=turn_input,
             prompt_id=None,
-            prompt_text=render_prepared_messages_text(
-                [
-                    message
-                    for message in record.messages[: stored_prompt_index(record.messages) + 1]
-                    if message.role != "system"
-                ],
-            ),
+            prompt_text=turn_input.prompt_text or "",
             request_template=template,
             cli_context=minimal_context_documents(
                 build,
@@ -1558,7 +1564,7 @@ def _finish_paused_agent_run(state: _StreamingAttemptState, record: RunRecord) -
             state.tool_tracker.complete(tool.call)
             completed.add(tool.tool_call_id)
             yield ToolCompleted(tool.call)
-    if record.status is RunStatus.completed and not state.first_token_logged and (text := record.new_handover_content):
+    if record.status is RunStatus.completed and not state.streamed_text and (text := record.new_handover_content):
         state.assistant_text = append_stream_text(state.assistant_text, text, separate=True)
         yield TextDelta(text, separate=True)
 
@@ -1832,8 +1838,8 @@ async def _process_stream_events(  # noqa: C901, PLR0912
             if isinstance(event, TextDelta):
                 if not event.text:
                     continue
-                if not state.first_token_logged:
-                    state.first_token_logged = True
+                if not state.streamed_text:
+                    state.streamed_text = True
                     if pipeline_timing is not None:
                         pipeline_timing.mark("model_first_token")
                 state.separate_next_text |= event.separate
@@ -1951,8 +1957,7 @@ def stream_agent_response(
 
     ``ctx`` carries every input of the turn (``entity_label`` names the agent, ``session_id`` is required, and
     ``requester_id`` is the Matrix sender used for prompt attribution); ``sinks`` receives what the turn writes back,
-    and ``resume`` restores an attempt to settle, or counts the same-turn attempts spent and their usage, before the
-    first fresh request.
+    and ``resume`` supplies a paused first attempt or the state carried from earlier attempts.
     """
     return context_bound_async_stream(
         context_factory=lambda: _agent_response_scope(ctx, config),
@@ -2095,14 +2100,27 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
         )
         async with closing_async_stream(attempt_stream):
             async for stream_chunk in attempt_stream:
-                state.defer_snapshot = False
+                if isinstance(stream_chunk, ToolStarted):
+                    state.announced_tool = True
+                else:
+                    state.defer_snapshot = False
                 yield stream_chunk
 
         record = state.terminal.record
         tools = tuple(record.tools or ()) if record is not None else ()
+        goal_started = False
         if paused is not None and record is not None:
-            # A later attempt must see the delegation state as the resume settled it.
-            ctx = replace(ctx, matrix_run_metadata=record.metadata)
+            goal_started = _approved_goal_started(run_context, record)
+            metadata = record.metadata
+            if goal_started:
+                # Keep the consent linked even when the provider returned no usage.
+                metadata = dict(metadata or {})
+                metadata[CONTINUED_RUNS_METADATA_KEY] = [
+                    *metadata.get(CONTINUED_RUNS_METADATA_KEY, ()),
+                    record.run_id,
+                ]
+            ctx = replace(ctx, matrix_run_metadata=metadata)
+            run.run_metadata = metadata
             run.record.prompt_folded |= stored_turn_input(record.messages).prompt_folded
             for chunk in _finish_paused_agent_run(state, record):
                 yield chunk
@@ -2199,7 +2217,7 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
                 record=record,
                 tool_executions=tools,
                 owner_run=restore_owner_run(record),
-                goal_started=_approved_goal_started(run_context, record),
+                goal_started=goal_started,
                 # The reload's stop ends the turn, also when a model switch in the same batch asked for another attempt.
                 control_calls=control_calls,
                 completed_tools=tuple(state.completed_tools),

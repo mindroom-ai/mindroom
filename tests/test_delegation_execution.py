@@ -868,8 +868,7 @@ async def test_an_approval_resume_that_pauses_on_a_call_nothing_answers_fails(
 ) -> None:
     """A resumed run that pauses on an externally executed call no approval asks about fails the resume.
 
-    Only a delegation's call is answered outside the loop, so a plugin function marked for external execution
-    leaves the resumed run paused with nothing to resume it, as it fails a live turn.
+    Only a delegation's call is answered outside the loop. A failed reply keeps what it did before the dead end.
     """
     paths = _runtime_paths(tmp_path)
     config = _config(paths)
@@ -896,7 +895,8 @@ async def test_an_approval_resume_that_pauses_on_a_call_nothing_answers_fails(
     assert tools.handed_off == []
     stored = create_session_storage("code", config, paths, identity).get_run("run")
     assert stored is not None
-    assert stored.status is RunStatus.paused
+    assert stored.status is RunStatus.completed
+    assert is_interrupted_replay_run(stored)
     # The resume fails naming the waiting call before the reply's continuation runs.
     assert str(raised.value) == "agent run 'run' paused on ['hand_off'] without an approval to ask for"
 
