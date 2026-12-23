@@ -645,14 +645,24 @@ async def test_cdp_unavailable_falls_back_cleanly_and_detaches_on_error() -> Non
     assert detached is True
 
 
+async def _stall_frame_tree(method: str) -> None:
+    assert method == "Page.getFrameTree"
+    await asyncio.sleep(5.0)
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["warning", "snapshotWarning", "read", "hidden", "same-process"])
-async def test_cdp_iframe_timeout_keeps_main_frame_and_warns_only_for_unread_frames(
+@pytest.mark.parametrize(
+    "case",
+    ["ax-timeout", "observation", "read", "hidden", "same-process", "oopif-tree-timeout", "oopif-attach-error"],
+)
+async def test_cdp_iframe_warning_keeps_main_frame_and_warns_only_for_unread_frames(
     monkeypatch: pytest.MonkeyPatch,
     case: str,
 ) -> None:
-    """Warn on a stalled iframe, but not on read or deliberately excluded frames."""
-    slow = case in {"warning", "snapshotWarning"}
+    """Warn on a stalled or failed iframe read, but not on read or deliberately excluded frames."""
+    slow_ax = case in {"ax-timeout", "observation"}
+    oopif = case in {"oopif-tree-timeout", "oopif-attach-error"}
+    child_frames = [{"frame": {"id": "child", "url": "https://site.example/child"}, "childFrames": []}]
     clock = MagicMock(return_value=0.0)
     if case == "hidden":
         owner = bds.DomNodeInfo("iframe", "", "", None, False, None, False)
@@ -670,16 +680,14 @@ async def test_cdp_iframe_timeout_keeps_main_frame_and_warns_only_for_unread_fra
                 return {
                     "frameTree": {
                         "frame": {"id": "main", "url": "https://site.example/"},
-                        "childFrames": [
-                            {"frame": {"id": "child", "url": "https://site.example/child"}, "childFrames": []},
-                        ],
+                        "childFrames": [] if oopif else child_frames,
                     },
                 }
             if method == "DOMSnapshot.captureSnapshot":
                 return {"documents": [], "strings": []}
             if method == "Accessibility.getFullAXTree":
                 fid = (params or {}).get("frameId")
-                if fid == "child" and slow:
+                if fid == "child" and slow_ax:
                     await asyncio.sleep(5.0)
                 if case == "hidden" and fid == "main":
                     clock.return_value = 1.0  # The budget expires before the hidden child is considered.
@@ -700,11 +708,19 @@ async def test_cdp_iframe_timeout_keeps_main_frame_and_warns_only_for_unread_fra
         async def detach(self) -> None:
             pass
 
+    child_cdp = SimpleNamespace(send=AsyncMock(side_effect=_stall_frame_tree), detach=AsyncMock())
+    child_sessions = {
+        "same-process": RuntimeError(
+            "This frame does not have a separate CDP session, it is a part of the parent frame's session",
+        ),
+        "oopif-tree-timeout": child_cdp,
+        "oopif-attach-error": RuntimeError("Could not attach to target"),
+    }
     child = SimpleNamespace()
-    attach = AsyncMock(side_effect=[_PartialTimeoutCDP(), RuntimeError("no separate session")])
+    attach = AsyncMock(side_effect=[_PartialTimeoutCDP(), child_sessions.get(case)])
     page: Any = SimpleNamespace(
         context=SimpleNamespace(new_cdp_session=attach),
-        frames=[child] if case == "same-process" else [],
+        frames=[child] if case in child_sessions else [],
         main_frame=SimpleNamespace(),
         url="https://site.example/",
         title=AsyncMock(return_value="Site"),
@@ -715,7 +731,7 @@ async def test_cdp_iframe_timeout_keeps_main_frame_and_warns_only_for_unread_fra
 
     monkeypatch.setattr(ps, "capture_cdp_ax_snapshot", _fast_cdp)
     tab = BrowserTabState(target_id="tab-iframes", page=page)
-    snapshotter = page_act_schema.capture_observation_snapshot if case == "snapshotWarning" else capture_snapshot
+    snapshotter = page_act_schema.capture_observation_snapshot if case == "observation" else capture_snapshot
     try:
         snap = await snapshotter(tab)
     finally:
@@ -725,8 +741,10 @@ async def test_cdp_iframe_timeout_keeps_main_frame_and_warns_only_for_unread_fra
     assert ("Child Button" in snap["snapshot"]) == (case in {"read", "same-process"})
     warnings = {key: snap[key] for key in ("warning", "snapshotWarning") if key in snap}
     warning = "Some iframes could not be read and may be missing. A re-read may return them."
-    assert warnings == ({case: warning} if slow else {})
-    assert attach.await_count == (2 if case == "same-process" else 1)
+    warning_key = "snapshotWarning" if case == "observation" else "warning"
+    assert warnings == ({warning_key: warning} if slow_ax or oopif else {})
+    assert attach.await_count == (2 if case in child_sessions else 1)
+    assert child_cdp.detach.await_count == (1 if case == "oopif-tree-timeout" else 0)
 
 
 @pytest.mark.asyncio

@@ -531,7 +531,7 @@ async def _collect_child_branch(child: Frame, parent: _ParentSession, state: _Co
     try:
         cdp: CDPSession = await asyncio.wait_for(state.new_cdp_session(child), timeout=state.cfg.budget())
     except Exception as exc:
-        if isinstance(exc, TimeoutError):
+        if "does not have a separate cdp session" not in str(exc).lower():
             state.iframes_missing = True
         # A same-process frame has no separate session, but it can own OOPIFs of its own.
         await _collect_child_oopifs(child, parent, state)
