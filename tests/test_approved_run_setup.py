@@ -40,7 +40,7 @@ from mindroom.hooks.types import EnrichmentItem
 from mindroom.llm.errors import ModelOutputLimitError, ProviderError, RateLimited
 from mindroom.llm.media import Image
 from mindroom.llm.messages import Message, system_text
-from mindroom.llm.provider import Capabilities, TurnCompleted, UsageReported
+from mindroom.llm.provider import Capabilities, TextDelta, TurnCompleted, UsageReported
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.llm.usage import HelperUsage, MessageMetrics, RunMetrics, TokenCounts
 from mindroom.media_inputs import MediaInputs
@@ -757,13 +757,17 @@ async def test_a_switch_after_approval_does_not_repeat_a_folded_request(
         assert not any(message.images for message in request.messages)
 
 
+@pytest.mark.parametrize("started_reply", [False, True], ids=["before-text", "after-text"])
 async def test_a_stop_after_an_approved_switch_keeps_one_message_in_history(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    started_reply: bool,
 ) -> None:
     """Stopping a new attempt does not synthesize a second copy of the original prompt."""
     hold, working, _ = _Chat.blocked()
-    async with _chat(tmp_path, monkeypatch, _publish(), calls(_SWITCH), [Await(hold)], answer("Next.")) as chat:
+    attempt = [TextDelta(text="Checking."), Await(hold)] if started_reply else [Await(hold)]
+    async with _chat(tmp_path, monkeypatch, _publish(), calls(_SWITCH), attempt, answer("Next.")) as chat:
         chat.bot.config.agents["general"].tools = ["desk", PROBE_TOOL, "thread_model"]
         await chat.say(prompt="Please send these notes.")
         approval = asyncio.create_task(chat.decide(one=True))
@@ -777,6 +781,7 @@ async def test_a_stop_after_an_approved_switch_keeps_one_message_in_history(
         history = "\n".join(
             message.get_content_string() for message in chat.model.requests[-1].messages if message.from_history
         )
+        assert ("Checking." in history) is started_reply
         assert history.count("Please send these notes.") == 1
         assert history.count("<msg ") == history.count("</msg>") == 1
 

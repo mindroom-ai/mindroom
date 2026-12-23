@@ -1039,13 +1039,21 @@ def _persist_interrupted(
             and (delegations := (stored.metadata or {}).get(DELEGATION_STATE_KEY)) is not None
         ):
             record.run_metadata = {**(record.run_metadata or {}), DELEGATION_STATE_KEY: delegations}
-        recover = recover_stopped_run if stopped_by_user else recover_failed_run if recover_failure else None
-        if (
-            recover is not None
-            and record.run_id is not None
-            and recover(storage, session, record.run_id, response_event_id)
-        ):
-            return
+        if record.run_id is not None:
+            if stopped_by_user:
+                repeated_prompt = (
+                    run.paused is None and ctx.stored_turn_context is not None and not record.prompt_folded
+                )
+                if recover_stopped_run(
+                    storage,
+                    session,
+                    record.run_id,
+                    response_event_id,
+                    repeated_prompt=repeated_prompt,
+                ):
+                    return
+            elif recover_failure and recover_failed_run(storage, session, record.run_id, response_event_id):
+                return
         persist_interrupted_replay_snapshot(
             storage=storage,
             session=session,
