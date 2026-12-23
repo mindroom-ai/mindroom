@@ -549,6 +549,9 @@
         "input_tokens": 260,
         "window_tokens": 200000
       },
+      "prepared_context": {
+        "tokens": 4301
+      },
       "tools": {
         "count": 1
       }
@@ -578,6 +581,9 @@
         "input_tokens": 260,
         "window_tokens": 200000
       },
+      "prepared_context": {
+        "tokens": 4301
+      },
       "tools": {
         "count": 1
       }
@@ -606,6 +612,9 @@
       "context": {
         "input_tokens": 330,
         "window_tokens": 200000
+      },
+      "prepared_context": {
+        "tokens": 4309
       },
       "tools": {
         "count": 1
