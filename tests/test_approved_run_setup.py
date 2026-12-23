@@ -47,9 +47,11 @@ from mindroom.llm.usage import HelperUsage, MessageMetrics, RunMetrics, TokenCou
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.media_inputs import MediaInputs
 from mindroom.memory.functions import MemoryPromptParts
+from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.reply_lifecycle import ReplyState
 from mindroom.reply_presentation import decode_presentation
-from mindroom.run_metadata_keys import MATRIX_RESPONSE_EVENT_ID_METADATA_KEY
+from mindroom.response_sources import ResponseSources
+from mindroom.run_metadata_keys import MATRIX_RESPONSE_EVENT_ID_METADATA_KEY, MATRIX_SOURCE_EVENT_IDS_METADATA_KEY
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.schema import quote_identifier
 from mindroom.tool_system.authoring import Toolkit
@@ -976,19 +978,16 @@ async def test_approval_blanks_deleted_messages_without_cutting_until_the_next_t
         await chat.decide(one=True)
 
         _, paused, resumed = chat.model.requests
-        expected = [
-            replace(
-                message,
-                content=message.content.replace("Answered, then deleted.", "[message deleted]").replace(
-                    "Read, then deleted.", "[message deleted]"
-                ),
-            )
-            if message.role == "user" and isinstance(message.content, str)
-            else message
-            for message in paused.messages
-        ]
-        assert sum(message.get_content_string().count("[message deleted]") for message in expected) == 2
-        assert resumed.messages[: len(expected)] == tuple(expected)
+        expected = [message.to_dict() for message in paused.messages]
+        for message in expected:
+            if message["role"] == "user" and isinstance(content := message.get("content"), str):
+                if 'event_id="$context"' in content:
+                    start, _, _ = content.partition("<![CDATA[")
+                    message["content"] = f"{start}<![CDATA[[message deleted]]]></msg>"
+                elif 'event_id="$earlier"' in content:
+                    message["content"] = content.replace("Answered, then deleted.", "[message deleted]")
+        assert sum(str(message.get("content", "")).count("[message deleted]") for message in expected) == 2
+        assert [message.to_dict() for message in resumed.messages[: len(expected)]] == expected
         assert ("assistant", "Earlier answer.") in _sent(resumed)
         assert "Context that stays." in chat.last_request_text()
 
@@ -996,6 +995,56 @@ async def test_approval_blanks_deleted_messages_without_cutting_until_the_next_t
         assert "Earlier answer." not in chat.last_request_text()
         assert "[message deleted]" not in chat.last_request_text()
         assert len(chat.rows()) == 1
+
+
+async def test_approval_blanks_a_coalesced_message_and_drops_its_media(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Deleting the older source leaves the approval and the other source's words intact."""
+    photo = Image(url="https://example.test/photo.png")
+    older = render_msg_tag(sender=_USER, body="Photo to delete.", event_id="$photo")
+    latest = render_msg_tag(sender=_USER, body="Keep my words.", event_id="$event")
+    async with _chat(tmp_path, monkeypatch, _publish(), answer("Done.")) as chat:
+        sources = ("$event", "$photo")
+        await chat.bot.journal_principal().admit(_inbound("$photo", EventKind.MESSAGE, EventClass.ACTIONABLE))
+        await chat.say(
+            prompt=f"{older}\n{latest}",
+            current_prompt_is_structured=True,
+            sources=ResponseSources(pending_event_ids=sources, logical_source_event_ids=sources),
+            matrix_run_metadata={MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: list(sources)},
+            media=MediaInputs(images=(photo,)),
+        )
+        await _delete(chat, "$photo")
+        await chat.decide(one=True)
+
+        paused, resumed = chat.model.requests
+        [prompt] = [message for message in paused.messages if message.images]
+        assert prompt.images == (photo,)
+        assert resumed.messages[paused.messages.index(prompt)] == replace(
+            prompt,
+            content=prompt.get_content_string().replace("Photo to delete.", "[message deleted]"),
+            images=None,
+        )
+        assert (await chat.shown()).state is ReplyState.COMPLETED
+
+
+async def test_a_model_switch_after_approval_does_not_restore_deleted_text(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A switched model takes the blanked input from the store too."""
+    async with _chat(tmp_path, monkeypatch, _publish(), calls(_SWITCH), answer("Done.")) as chat:
+        chat.bot.config.agents["general"].tools = ["desk", PROBE_TOOL, "thread_model"]
+        context = ResolvedVisibleMessage.synthetic(sender=_USER, body="Delete these words.", event_id="$context")
+        await chat.say(thread_history=[context])
+        assert "Delete these words." in chat.last_request_text()
+        await _delete(chat, "$context")
+        await chat.decide(one=True)
+
+        assert len(chat.model.requests) == 3
+        assert "Delete these words." not in chat.last_request_text()
+        assert "[message deleted]" in chat.last_request_text()
 
 
 def _shell(call_id: str) -> list:

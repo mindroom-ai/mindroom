@@ -78,6 +78,7 @@ __all__ = [
     "legacy_event_ids",
     "read_fold_basis",
     "read_prefix_proof",
+    "redaction_candidates",
     "retire",
     "summarized_tool_call_ids",
 ]
@@ -531,6 +532,12 @@ def history_event_ids(
             (session_id, scope_key, session_id, scope_key),
         ).fetchall()
     return {row[0] for row in rows}
+
+
+def redaction_candidates(storage: ConversationStore, *, session_id: str, scope_key: str) -> set[str]:
+    """Read the events a redaction could cut at without loading any runs' messages."""
+    with storage.transaction(write=False) as connection:
+        return read_redaction_basis(connection, storage.names, session_id=session_id, scope_key=scope_key).candidates()
 
 
 def cut_at_event(
