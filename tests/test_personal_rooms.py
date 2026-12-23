@@ -237,6 +237,7 @@ class MatrixServer:
 
     async def room_invite(self, room_id: str, user_id: str, *, reason: str | None = None) -> object:
         """Record an invitation or simulate an unavailable server."""
+        del reason
         if self.fail_invite or user_id in self.refused_invites:
             return nio.RoomInviteError("retry", "M_UNKNOWN")
         self.set_member(room_id, user_id, "invite")
