@@ -84,7 +84,7 @@ from mindroom.history.session_context import (
     create_scope_session_storage,
     load_bound_scope_session,
 )
-from mindroom.history.types import HistoryScope, PreparedHistoryState, ResolvedReplayPlan
+from mindroom.history.types import CompactionDecision, HistoryScope, PreparedHistoryState, ResolvedReplayPlan
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.types import EVENT_JUDGMENT_COMPLETED, EVENT_TOOL_BEFORE_BATCH, EVENT_TOOL_BEFORE_CALL
 from mindroom.judgment.typesafe import _PINNED_MODEL
@@ -5089,7 +5089,10 @@ class TestTeamCompletion:
                 prompt=Message(role="user", content="Analyze this."),
             ),
             unseen_event_ids=[],
-            prepared_history=PreparedHistoryState(native_history=None),
+            prepared_history=PreparedHistoryState(
+                compaction_decision=CompactionDecision(mode="none", reason="missing_session"),
+                native_history=None,
+            ),
             runtime_model_name="default",
         )
         with (
@@ -5116,7 +5119,7 @@ class TestTeamCompletion:
         assert metadata is not None
         # The run records no route settings: nothing reads them, and the request log keeps them.
         assert {"tools_schema", "model_params"}.isdisjoint(metadata)
-        assert metadata[run_metadata_keys.AI_RUN_METADATA_KEY]["compaction"]["decision"] == "none"
+        assert metadata[run_metadata_keys.AI_RUN_METADATA_KEY]["compaction"]["reason"] == "missing_session"
 
     @pytest.mark.parametrize(
         ("mode", "expected"),
