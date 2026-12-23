@@ -1652,6 +1652,7 @@ visibility = [
     "mindroom.history.request_messages",
     "mindroom.history.run_checkpoint",
     "mindroom.workflow_runs.session_forks",
+    "mindroom.delegation.forking",
 ]
 
 [[modules]]
@@ -4551,6 +4552,7 @@ depends_on = [
     "mindroom.delegation.cost",
     "mindroom.delegation.execution",
     "mindroom.delegation.fork_policy",
+    "mindroom.delegation.forking",
     "mindroom.delegation.lifecycle",
     "mindroom.delegation.recovery",
     "mindroom.delegation.state",
@@ -4612,14 +4614,13 @@ path = "mindroom.workflow_runs.session_forks"
 depends_on = [
     "mindroom.delegation.state",
     "mindroom.delegation.fork_policy",
+    "mindroom.delegation.forking",
     "mindroom.delegation.storage",
     "mindroom.history.run_visibility",
     "mindroom.history.types",
     "mindroom.llm",
     "mindroom.native_compaction",
     "mindroom.session_storage.checkpoint",
-    "mindroom.session_storage.lanes",
-    "mindroom.session_storage.types",
     "mindroom.usage.turn",
     "mindroom.workflow_runs.models",
     "mindroom.workflow_runs.replay",
@@ -6013,6 +6014,7 @@ visibility = [
     "mindroom.providers.openai",
     "mindroom.token_counting.requests",
     "mindroom.workflow_runs.session_forks",
+    "mindroom.delegation.forking",
 ]
 
 [[modules]]
@@ -14730,11 +14732,29 @@ depends_on = [
 visibility = ["mindroom.orchestrator"]
 
 [[modules]]
+path = "mindroom.delegation.forking"
+depends_on = [
+    "mindroom.delegation.fork_policy",
+    "mindroom.delegation.state",
+    "mindroom.delegation.storage",
+    "mindroom.history.run_visibility",
+    "mindroom.history.types",
+    "mindroom.llm",
+    "mindroom.native_compaction",
+    "mindroom.session_storage.checkpoint",
+    "mindroom.session_storage.lanes",
+    "mindroom.session_storage.types",
+    "mindroom.usage.turn",
+]
+visibility = ["mindroom.workflow_runs.agent_nodes", "mindroom.workflow_runs.session_forks"]
+
+[[modules]]
 path = "mindroom.delegation.fork_policy"
 depends_on = ["mindroom.delegation.state", "mindroom.delegation.storage", "mindroom.workers.placements"]
 visibility = [
     "mindroom.ai",
     "mindroom.delegation.execution",
+    "mindroom.delegation.forking",
     "mindroom.delegation.workers",
     "mindroom.workflow_runs.agent_nodes",
     "mindroom.workflow_runs.nodes",
@@ -14980,6 +15000,7 @@ visibility = [
     "mindroom.delegation.recovery",
     "mindroom.orchestration.tool_job_runtime",
     "mindroom.workflow_runs.session_forks",
+    "mindroom.delegation.forking",
 ]
 
 [[modules]]

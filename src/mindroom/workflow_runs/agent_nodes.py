@@ -23,6 +23,7 @@ from mindroom.delegation.background import DELEGATION_VETOED_KEY, delegation_chi
 from mindroom.delegation.cost import SubagentCost, received_delegation_ids, stored_direct_runs, stored_receipts
 from mindroom.delegation.execution import delegation_call_job
 from mindroom.delegation.fork_policy import SessionForkError, fork_policy, validate_fork_policy
+from mindroom.delegation.forking import save_fork_seed
 from mindroom.delegation.lifecycle import (
     DelegationPendingError,
     NodeAdmissionRefusal,
@@ -105,7 +106,6 @@ from mindroom.workflow_runs.session_forks import (
     fork_seed_owner_links,
     pin_turn_history,
     prepare_session_turn,
-    save_fork_seed,
     verify_fork_history,
 )
 from mindroom.workflow_runs.store import SupersededAttemptError, WorkflowRunStoreError
