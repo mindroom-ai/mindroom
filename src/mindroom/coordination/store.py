@@ -124,7 +124,7 @@ class CoordinationStore:
         max_ping_pong_turns: int = 6,
     ) -> CoordScope:
         """Create an empty scope with an idle owner."""
-        validate_cost(max_cost_usd)
+        validate_cost(0.0 if max_cost_usd is None else max_cost_usd)
         scope_id = uuid4().hex
 
         def create(tx: Transaction) -> CoordScope:
@@ -167,7 +167,7 @@ class CoordinationStore:
         max_cost_usd: float | None = None,
     ) -> None:
         """Register a worker and claim its first turn in the same transaction."""
-        validate_cost(max_cost_usd)
+        validate_cost(0.0 if max_cost_usd is None else max_cost_usd)
         if name in (OWNER, SYSTEM) or not MEMBER_NAME.fullmatch(name):
             msg = f"Invalid worker name: {name}"
             raise CoordinationError(msg)

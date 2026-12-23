@@ -271,8 +271,8 @@ def addressed_to(event: CoordEvent, member: str) -> bool:
 
 
 def validate_cost(cost: float | None) -> None:
-    """Reject invalid costs while allowing an unset ceiling."""
-    if cost is not None and (not math.isfinite(cost) or cost < 0):
+    """Require a finite, nonnegative number."""
+    if not isinstance(cost, (int, float)) or not math.isfinite(cost) or cost < 0:
         msg = "Coordination cost must be finite and nonnegative"
         raise CoordinationError(msg)
 

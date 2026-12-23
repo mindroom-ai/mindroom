@@ -143,6 +143,8 @@ def test_worker_cannot_write_without_activation(store: CoordinationStore) -> Non
     ):
         with pytest.raises(StaleActivationError):
             operation()
+    with pytest.raises(StaleActivationError):
+        store.send(scope, "system", ("owner",), "not a writer")
     assert not store.read_history(scope)
 
 
