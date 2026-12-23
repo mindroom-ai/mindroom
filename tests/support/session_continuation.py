@@ -22,7 +22,6 @@ if TYPE_CHECKING:
     from mindroom.llm.events import RunEvent
     from mindroom.llm.runs import RunRecord
     from mindroom.run_storage import RunStorage
-    from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -35,7 +34,6 @@ class SessionContinuation:
     model_name: str
     storage: RunStorage
     user_id: str | None
-    execution_identity: ToolExecutionIdentity | None = None
 
     @cached_property
     def _plan(self) -> ResolvedReplayPlan:
@@ -56,10 +54,8 @@ class SessionContinuation:
                 storage=self.storage,
                 replay_plan=self._plan,
                 prompt_id=None,
-                execution_identity=self.execution_identity,
                 pruned_tool_output_version=offered_tool_output_version(self.build.spec),
             ),
-            steering=False,
         )
 
     def events(self, paused: RunRecord, decisions: ResumeDecisions) -> AsyncIterator[RunEvent]:

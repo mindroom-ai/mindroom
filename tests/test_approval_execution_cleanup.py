@@ -1,8 +1,7 @@
-"""Approval continuations clean up when a step fails: a team resume finalizes consumption, an agent one closes its run."""
+"""A team approval resume finalizes consumption when assembly fails."""
 
 from __future__ import annotations
 
-import asyncio
 from typing import TYPE_CHECKING
 from unittest.mock import MagicMock, patch
 
@@ -12,34 +11,15 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.history.session_context import ScopeSessionContext
 from mindroom.history.types import HistoryScope
-from mindroom.llm.provider import TextDelta
 from mindroom.llm.runs import RunStatus, TeamRunRecord
-from mindroom.response_turn import PausedAnswer
 from mindroom.session_storage.types import ConversationSession
 from mindroom.teams.resume import continue_paused_team_run
 from mindroom.teams.spec import TeamMode
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
-from tests.delegation_helpers import turn_tool_context
-from tests.fakes.scripted_model import ScriptedModel
 from tests.runtime_fixture_helpers import test_runtime_paths
-from tests.support.turn_mocks import install_model_providers
-from tests.test_approval_turn_continuation import (
-    _add,
-    _approval_execution,
-    _approved_add_continuation,
-    _paused_turn,
-    _usage_config,
-)
-from tests.test_approval_turn_continuation import (
-    _identity as _approval_identity,
-)
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
     from pathlib import Path
-
-    from mindroom.llm.provider import ModelRequest, StreamEvent
-    from mindroom.tool_system.events import StructuredStreamChunk
 
 
 def _identity() -> ToolExecutionIdentity:
@@ -113,44 +93,3 @@ async def test_team_approval_finalizes_consumption_after_member_assembly_fails(t
         )
 
     assert finalized == [True]
-
-
-@pytest.mark.asyncio
-async def test_an_agent_continuation_whose_publication_fails_closes_its_run_stream(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The model request is closed before a failure in the approval's progress callback escapes."""
-    closed = asyncio.Event()
-
-    class Model(ScriptedModel):
-        async def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:
-            if not self.requests:
-                async for event in super().stream(request):
-                    yield event
-                return
-            try:
-                yield TextDelta("Working.")
-                await asyncio.Event().wait()
-            finally:
-                closed.set()
-
-    paths, config = _usage_config(tmp_path)
-    identity = _approval_identity("publication-failure")
-    install_model_providers(monkeypatch, {"default": Model([_add("approved", 1, 1)])})
-    paused = await _paused_turn(config, paths, identity, "Add them.")
-
-    async def progress(chunk: StructuredStreamChunk) -> None:
-        if "Working." in chunk.content:
-            raise asyncio.CancelledError
-
-    with pytest.raises(asyncio.CancelledError):
-        await _approval_execution(tmp_path, config, paths).continue_run(
-            _approved_add_continuation(paused, identity, "approval-publication"),
-            paused_answer=PausedAnswer(text=paused.response_text, tool_trace=paused.tool_trace),
-            tool_context=turn_tool_context(config, paths, identity),
-            progress=progress,
-            quiet=False,
-            system_enrichment_items=(),
-        )
-    assert closed.is_set()

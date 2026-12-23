@@ -1119,6 +1119,9 @@ def _approved_add_continuation(
     paused: PausedAttempt,
     identity: ToolExecutionIdentity,
     approval_id: str,
+    *,
+    call_id: str = "approved",
+    request_body: str = "Add them.",
 ) -> ApprovalContinuation:
     """Return the claimed continuation of ``paused`` whose one call, the calculator's ``add`` of 2 and 3, is approved."""
     return approval_continuation(
@@ -1131,7 +1134,7 @@ def _approved_add_continuation(
         state="claimed",
         calls=(
             ApprovalCall(
-                "approved",
+                call_id,
                 "calculate",
                 "general",
                 2**62,
@@ -1140,8 +1143,9 @@ def _approved_add_continuation(
                 arguments_digest=approval_arguments_digest({"action": "add", "a": 2, "b": 3}),
             ),
         ),
-        request_body="Add them.",
+        request_body=request_body,
         show_tool_calls=False,
+        continuation_count=paused.continuation_count,
     )
 
 
@@ -1404,28 +1408,12 @@ async def _approve_add(
 
     The runner reads the paused run from storage alone, and resumes with ``system_enrichment_items``.
     """
-    continuation = continuation or approval_continuation(
-        approval_id=f"approval-{call_id}",
-        run_id=paused.run_id,
-        session_id=identity.session_id,
-        room_id=identity.room_id,
-        thread_id=identity.thread_id,
-        requester_id=identity.requester_id,
-        state="claimed",
-        calls=(
-            ApprovalCall(
-                call_id,
-                "calculate",
-                "general",
-                2**62,
-                decision=ApprovalDecision.APPROVED,
-                toolkit_name="calculator",
-                arguments_digest=approval_arguments_digest({"action": "add", "a": 2, "b": 3}),
-            ),
-        ),
+    continuation = continuation or _approved_add_continuation(
+        paused,
+        identity,
+        f"approval-{call_id}",
+        call_id=call_id,
         request_body=request_body,
-        show_tool_calls=False,
-        continuation_count=paused.continuation_count,
     )
     return await _approval_execution(tmp_path / call_id, config, paths).continue_run(
         continuation,
@@ -2503,3 +2491,44 @@ async def test_an_approval_resume_answers_its_original_requester_s_steer(
         assert any("newer message" in str(message.content) for message in model.requests[-1].messages)
         assert not notice.stopped_reply
     assert notice.active
+
+
+@pytest.mark.asyncio
+async def test_an_agent_continuation_whose_publication_fails_closes_its_run_stream(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The model request is closed before a failure in the approval's progress callback escapes."""
+    closed = asyncio.Event()
+
+    class Model(ScriptedModel):
+        async def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:
+            if not self.requests:
+                async for event in super().stream(request):
+                    yield event
+                return
+            try:
+                yield TextDelta("Working.")
+                await asyncio.Event().wait()
+            finally:
+                closed.set()
+
+    paths, config = _usage_config(tmp_path)
+    identity = _identity("publication-failure")
+    install_model_providers(monkeypatch, {"default": Model([_add("approved", 1, 1)])})
+    paused = await _paused_turn(config, paths, identity, "Add them.")
+
+    async def progress(chunk: StructuredStreamChunk) -> None:
+        if "Working." in chunk.content:
+            raise asyncio.CancelledError
+
+    with pytest.raises(asyncio.CancelledError):
+        await _approval_execution(tmp_path, config, paths).continue_run(
+            _approved_add_continuation(paused, identity, "approval-publication"),
+            paused_answer=PausedAnswer(text=paused.response_text, tool_trace=paused.tool_trace),
+            tool_context=turn_tool_context(config, paths, identity),
+            progress=progress,
+            quiet=False,
+            system_enrichment_items=(),
+        )
+    assert closed.is_set()

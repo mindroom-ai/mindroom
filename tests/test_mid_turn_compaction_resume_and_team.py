@@ -89,6 +89,7 @@ if TYPE_CHECKING:
 
     from mindroom.agent_loop.build import AgentBuild
     from mindroom.constants import RuntimePaths
+    from mindroom.history.types import ResolvedReplayPlan
     from mindroom.llm.events import RunEvent
     from mindroom.llm.provider import ModelRequest, StreamEvent
     from mindroom.session_storage.store import ConversationStore
@@ -330,6 +331,7 @@ def _resume_loop_events(
     ctx: RunContext,
     *,
     live: bool = True,
+    plan: ResolvedReplayPlan | None = None,
 ) -> AsyncIterator[RunEvent]:
     build = agent.build
     session = agent.session if live else agent.store.load_session("session-1")
@@ -341,7 +343,7 @@ def _resume_loop_events(
         decisions,
         storage=storage,
         settings=build.history_settings,
-        plan=None,
+        plan=plan,
         user_id=ctx.user_id,
         hooks=agent_loop_hooks(
             build,
@@ -350,7 +352,7 @@ def _resume_loop_events(
                 runtime_paths=agent.runtime_paths,
                 model_name="default",
                 storage=storage,
-                replay_plan=None,
+                replay_plan=plan,
                 prompt_id=None,
             ),
         ),
@@ -730,28 +732,12 @@ async def test_a_continuation_on_the_turns_own_session_replays_no_run_the_fold_s
     before = len(model.requests)
     plan = configured_replay_plan(history_settings=agent.build.history_settings, estimated_tokens=0)
 
-    events = resume_from_session(
-        agent.build.spec,
+    events = _resume_loop_events(
+        agent,
         paused,
         ResumeDecisions(approved=_approved(paused)),
-        storage=RunStorage(store=agent.store, session=agent.session, scope=TEST_AGENT_SCOPE),
-        settings=agent.build.history_settings,
+        RunContext(run_id=paused.run_id, session=agent.session),
         plan=plan,
-        user_id=None,
-        hooks=agent_loop_hooks(
-            agent.build,
-            HookTurn(
-                config=agent.config,
-                runtime_paths=agent.runtime_paths,
-                model_name="default",
-                storage=RunStorage(store=agent.store, session=agent.session, scope=TEST_AGENT_SCOPE),
-                replay_plan=plan,
-                prompt_id=None,
-            ),
-        ),
-        persist=persist_to(agent.store, agent.session),
-        request_template=agent.build.request_template,
-        model_name="default",
     )
     record = await forward_resume(events, None, paused=paused)
 

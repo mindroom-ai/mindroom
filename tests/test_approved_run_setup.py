@@ -59,7 +59,7 @@ from tests.minimal_agent_fixtures import (  # noqa: F401
     shell_cli_owner,
 )
 from tests.response_runner_helpers import _plain_request, _target
-from tests.scripted_agent_helpers import PROBE_TOOL, raising, registered_probe_tools, registered_toolkit
+from tests.scripted_agent_helpers import PROBE_TOOL, raising, registered_probe_tools, registered_toolkit, stored_runs
 from tests.streaming_metadata_helpers import ai_run
 from tests.support.turn_deps import unwrap_extracted_collaborator
 from tests.support.turn_mocks import install_model_providers
@@ -72,8 +72,11 @@ if TYPE_CHECKING:
 
     from mindroom.agent_loop.model_loop import LoopHooks, LoopState
     from mindroom.bot import AgentBot
+    from mindroom.delegation.state import DelegationChild
     from mindroom.llm.provider import ModelProvider, ModelRequest
+    from mindroom.reply_lifecycle import Reply
     from mindroom.session_storage.store import ConversationStore
+    from mindroom.tool_system.events import ToolTraceEntry
 
 pytestmark = pytest.mark.asyncio
 
@@ -186,17 +189,51 @@ class _Chat:
 
     def rows(self) -> list[RunRecord]:
         """Return the conversation's stored runs."""
-        store = create_session_storage("general", self.bot.config, self.bot.runtime_paths, None)
-        session = store.load_session(_target().session_id or "")
-        return [] if session is None else [run for run in session.runs if isinstance(run, RunRecord)]
+        runs = stored_runs(self.bot.config, self.bot.runtime_paths, _target().session_id or "")
+        return [run for run in runs if isinstance(run, RunRecord)]
+
+    def only_child(self) -> DelegationChild:
+        """Return the only child of the only reply run."""
+        [parent] = self.rows()
+        [child] = DelegationState.from_metadata(parent.metadata).children
+        return child
+
+    def last_request_text(self) -> str:
+        """Return the last request's conversation, without its system prompt."""
+        return "\n".join(text for _, text in _sent(self.model.requests[-1]))
+
+    async def _reply(self) -> Reply:
+        reply = await self.bot._reply_runtime.store.replies.for_sources(("$event",))
+        assert reply is not None
+        return reply
+
+    @staticmethod
+    def _trace(reply: Reply) -> list[ToolTraceEntry]:
+        return [entry for part in decode_presentation(reply.presentation).segments for entry in part.tool_trace]
+
+    async def trace(self) -> list[ToolTraceEntry]:
+        """Return the entries in the reply's stored presentation."""
+        return self._trace(await self._reply())
 
     async def shown(self) -> _Shown:
         """Return the reply as it shows now."""
-        reply = await self.bot._reply_runtime.store.replies.for_sources(("$event",))
-        assert reply is not None
-        segments = decode_presentation(reply.presentation).segments
-        trace = [(call.tool_call_id, call.type, bool(call.is_error)) for part in segments for call in part.tool_trace]
+        reply = await self._reply()
+        trace = [(call.tool_call_id, call.type, bool(call.is_error)) for call in self._trace(reply)]
         return _Shown(reply.state, _sent_bodies(self.bot)[-1], trace)
+
+    @staticmethod
+    def blocked() -> tuple[Callable[[], Awaitable[None]], asyncio.Event, asyncio.Event]:
+        """Return work that waits for cancellation, with signals for its start and exit."""
+        started, ended = asyncio.Event(), asyncio.Event()
+
+        async def hold() -> None:
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                ended.set()
+
+        return hold, started, ended
 
 
 def _inbound(event_id: str, kind: EventKind, event_class: EventClass, **source: object) -> InboundEvent:
@@ -264,8 +301,7 @@ def _add_helper(chat: _Chat, *turns: list) -> ScriptedModel:
 
 def _helper_store(chat: _Chat) -> tuple[ConversationStore, str]:
     """Return where the one subagent the reply started stores its runs, and its conversation."""
-    [parent] = chat.rows()
-    [child] = DelegationState.from_metadata(parent.metadata).children
+    child = chat.only_child()
     identity = child_execution_identity(child)
     return create_session_storage("helper", chat.bot.config, chat.bot.runtime_paths, identity), child.session_id
 
@@ -328,14 +364,7 @@ async def test_an_approved_and_a_denied_call_of_one_batch_each_reach_the_model_a
             [("one", "tool_call_completed", False), ("two", "tool_call_completed", True)],
         )
 
-        reply = await chat.bot._reply_runtime.store.replies.for_sources(("$event",))
-        assert reply is not None
-        [denied] = [
-            entry
-            for part in decode_presentation(reply.presentation).segments
-            for entry in part.tool_trace
-            if entry.tool_call_id == "two"
-        ]
+        [denied] = [entry for entry in await chat.trace() if entry.tool_call_id == "two"]
         assert denied.result_preview == "Not approved by requester"
 
 
@@ -512,11 +541,7 @@ async def test_a_shutdown_in_an_approved_run_stores_only_the_run_s_own_cancelled
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The process stops while the model answers: no turn record joins the run's row, and the message stays to answer."""
-    answering = asyncio.Event()
-
-    async def hold() -> None:
-        answering.set()
-        await asyncio.Event().wait()
+    hold, answering, _ = _Chat.blocked()
 
     async with _chat(tmp_path, monkeypatch, _publish(), [Await(hold)]) as chat:
         await chat.say()
@@ -580,13 +605,7 @@ async def test_a_failed_approved_child_keeps_each_tool_outcome_in_the_parent_tra
         await chat.decide(one=True, two=True)
 
         assert _DeskTools.ran == ["published notes"]
-        reply = await chat.bot._reply_runtime.store.replies.for_sources(("$event",))
-        assert reply is not None
-        trace = {
-            (entry.tool_call_id or "").rpartition(":")[2]: entry
-            for part in decode_presentation(reply.presentation).segments
-            for entry in part.tool_trace
-        }
+        trace = {(entry.tool_call_id or "").rpartition(":")[2]: entry for entry in await chat.trace()}
         assert trace["one"].type == trace["two"].type == "tool_call_completed"
         assert trace["one"].is_error is False
         assert trace["two"].is_error is True
@@ -633,11 +652,7 @@ async def test_a_denial_closes_the_pending_call_even_when_its_id_was_reused(
         await chat.decide(one=False)
 
         assert _DeskTools.ran == []
-        reply = await chat.bot._reply_runtime.store.replies.for_sources(("$event",))
-        assert reply is not None
-        first, denied = [
-            entry for part in decode_presentation(reply.presentation).segments for entry in part.tool_trace
-        ]
+        first, denied = await chat.trace()
         assert (first.tool_call_id, first.type, first.is_error) == ("one", "tool_call_completed", False)
         assert (denied.tool_call_id, denied.type, denied.is_error) == ("one", "tool_call_completed", True)
         assert denied.result_preview == "Not approved by requester"
@@ -725,21 +740,6 @@ async def test_an_approved_run_goes_on_from_the_request_that_paused(
         assert (paused.prompt_hold_pin, resumed.prompt_hold_pin) == (None, [])
 
 
-async def test_a_schedule_without_history_sends_none_after_its_approval(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A schedule's ``history_limit`` of 0 holds for the request its approval sends."""
-    async with _chat(tmp_path, monkeypatch, answer("Earlier."), _publish(), answer("Done.")) as chat:
-        await chat.say("$earlier")
-        await chat.say(scheduled_history_budget=ScheduledHistoryBudget(limit=0, source_event_id="$event"))
-        await chat.decide(one=True)
-
-        _earlier, paused, resumed = chat.model.requests
-        assert len(_sent(paused)) == 1
-        assert _sent(resumed)[:2] == [*_sent(paused), ("assistant", "Publishing.")]
-
-
 def _shell(call_id: str) -> list:
     """Return a turn whose shell command calls the calculator through `mindroom-agent`."""
     return calls(tool_call("run_shell_command", call_id, args="mindroom-agent tools call calculator calculate"))
@@ -795,21 +795,23 @@ async def test_a_shell_command_after_an_approval_still_calls_mindroom_agent(
         assert results["after"] == "completed"
 
 
+@pytest.mark.parametrize("limit", [0, 2])
 async def test_a_schedule_s_history_limit_holds_for_the_request_its_approval_sends(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    limit: int,
 ) -> None:
-    """With ``history_limit=2``, the request before the pause and the one after it hold the last two messages."""
+    """The request keeps the scheduled cap after its pause, including a cap of zero."""
     earlier = [answer(f"Answer {number}.") for number in range(3)]
     async with _chat(tmp_path, monkeypatch, *earlier, _publish(), answer("Done.")) as chat:
         for number in range(3):
             await chat.say(f"$earlier{number}")
-        await chat.say(scheduled_history_budget=ScheduledHistoryBudget(limit=2, source_event_id="$event"))
+        await chat.say(scheduled_history_budget=ScheduledHistoryBudget(limit=limit, source_event_id="$event"))
         await chat.decide(one=True)
 
         *_, paused, resumed = chat.model.requests
-        assert len(_sent(paused)) == 3
-        assert _sent(resumed)[:3] == _sent(paused)
+        assert len(_sent(paused)) == limit + 1
+        assert _sent(resumed)[: limit + 2] == [*_sent(paused), ("assistant", "Publishing.")]
 
 
 async def test_the_reply_after_a_stopped_approved_run_knows_what_the_run_did(
@@ -817,11 +819,7 @@ async def test_the_reply_after_a_stopped_approved_run_knows_what_the_run_did(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The user stops the reply while the model answers, after the approved call finished."""
-    answering = asyncio.Event()
-
-    async def hold() -> None:
-        answering.set()
-        await asyncio.Event().wait()
+    hold, answering, _ = _Chat.blocked()
 
     async with _chat(tmp_path, monkeypatch, _publish(), [Await(hold)], answer("Next.")) as chat:
         await chat.say()
@@ -834,7 +832,7 @@ async def test_the_reply_after_a_stopped_approved_run_knows_what_the_run_did(
 
         await chat.say("$next")
 
-        assert "published notes" in "\n".join(text for _role, text in _sent(chat.model.requests[-1]))
+        assert "published notes" in chat.last_request_text()
 
 
 async def test_only_the_fresh_reply_publishes_a_compaction_plan(
@@ -886,7 +884,7 @@ async def test_a_hook_failure_before_dispatch_leaves_the_unrun_call_out_of_histo
         assert "Reading." in (row.content or "")
         assert "read_file" not in (row.content or "")
         await chat.say("$next")
-        history = "\n".join(text for _, text in _sent(chat.model.requests[-1]))
+        history = chat.last_request_text()
         assert "Reading." in history
         assert "read_file" not in history
         if resumed:
@@ -907,7 +905,7 @@ async def test_a_denial_remains_the_call_result_after_an_unexpected_failure(
         assert (await chat.shown()).state is ReplyState.FAILED
         [row] = chat.rows()
         await chat.say("$next")
-        history = "\n".join(text for _, text in _sent(chat.model.requests[-1]))
+        history = chat.last_request_text()
         for replay in (row.content or "", history):
             assert "announced notes" in replay
             assert "Not approved by requester" in replay
@@ -921,14 +919,7 @@ async def test_stopping_a_reply_while_a_subagent_works_keeps_its_earlier_work(
     approved_child: bool,
 ) -> None:
     """Stop ends the subagent without losing the reply's text or completed tool call."""
-    working, ended = asyncio.Event(), asyncio.Event()
-
-    async def hold() -> None:
-        working.set()
-        try:
-            await asyncio.Event().wait()
-        finally:
-            ended.set()
+    hold, working, ended = _Chat.blocked()
 
     async with _chat(tmp_path, monkeypatch, _publish(), _delegate(), answer("Next.")) as chat:
         decided_call = "one"
@@ -936,10 +927,10 @@ async def test_stopping_a_reply_while_a_subagent_works_keeps_its_earlier_work(
             chat.bot.config.tool_approval = ToolApprovalConfig.model_validate(
                 {"rules": [{"match": "announce", "action": "require_approval"}]},
             )
-            _add_helper(chat, calls(tool_call("announce", "child", title="notes")), answer("Never sent."))
+            helper = _add_helper(chat, calls(tool_call("announce", "child", title="notes")), answer("Never sent."))
             decided_call = "child"
         else:
-            _add_helper(chat, [Await(hold)])
+            helper = _add_helper(chat, [Await(hold)])
         await chat.say()
         if approved_child:
             monkeypatch.setattr(_DeskTools, "during", hold)
@@ -951,52 +942,18 @@ async def test_stopping_a_reply_while_a_subagent_works_keeps_its_earlier_work(
             await asyncio.wait_for(approval, _SETTLE_SECONDS)
 
         assert ended.is_set()
+        if approved_child:
+            assert len(helper.requests) == 1
         assert (await chat.shown()).state is ReplyState.CANCELLED
-        [parent] = chat.rows()
-        [child] = DelegationState.from_metadata(parent.metadata).children
-        assert child.status == "cancelled"
+        assert chat.only_child().status == "cancelled"
         rows = _helper_rows(chat)
         assert rows
         assert all(row.status is not RunStatus.paused for row in rows)
 
         await chat.say("$next")
-        history = "\n".join(text for _, text in _sent(chat.model.requests[-1]))
+        history = chat.last_request_text()
         assert "Publishing." in history
         assert "published notes" in history
-
-
-async def test_stopping_a_reply_ends_its_approved_subagent(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Stop reaches the approved child before the parent has resumed its model loop."""
-    working, ended = asyncio.Event(), asyncio.Event()
-
-    async def hold() -> None:
-        working.set()
-        try:
-            await asyncio.Event().wait()
-        finally:
-            ended.set()
-
-    async with _chat(tmp_path, monkeypatch, _delegate(), answer("Never sent.")) as chat:
-        helper = _add_helper(chat, _publish(), answer("Never sent."))
-        await chat.say()
-        monkeypatch.setattr(_DeskTools, "during", hold)
-        approval = asyncio.create_task(chat.decide(one=True))
-        await asyncio.wait_for(working.wait(), _SETTLE_SECONDS)
-        await chat.stop()
-        await asyncio.wait_for(approval, _SETTLE_SECONDS)
-
-        assert ended.is_set()
-        assert len(helper.requests) == 1
-        assert (await chat.shown()).state is ReplyState.CANCELLED
-        [parent] = chat.rows()
-        [child] = DelegationState.from_metadata(parent.metadata).children
-        assert child.status == "cancelled"
-        rows = _helper_rows(chat)
-        assert rows
-        assert all(row.status is not RunStatus.paused for row in rows)
 
 
 async def test_an_approved_subagent_renders_its_task_once_after_a_model_switch(
