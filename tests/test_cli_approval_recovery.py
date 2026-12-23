@@ -433,7 +433,7 @@ async def test_cli_worker_follow_up_uses_its_approved_inherited_environment(tmp_
                     authorize=AsyncMock(),
                     progress=None,
                 )
-            assert isinstance(result, cli_approval_recovery.CliFollowUpTurn)
+            assert isinstance(result, cli_approval_recovery.ApprovalTurn)
             assert "ran" in result.ctx.runtime_context_messages[0].get_content_string()
 
     assert len(contexts) == 2
@@ -1049,7 +1049,7 @@ async def test_restart_resolves_hidden_call_and_never_replays_parent(
             authorize=authorize,
             progress=publish,
         )
-    assert isinstance(follow_up, cli_approval_recovery.CliFollowUpTurn)
+    assert isinstance(follow_up, cli_approval_recovery.ApprovalTurn)
     assert follow_up.ctx.prompt_meta.runtime_event is None
     # The turn after the recovered call answers the event its tools answer, which a routed turn's source is not.
     assert follow_up.ctx.reply_to_event_id == runtime.reply_to_event_id != continuation.source_event_ids[0]
@@ -1198,7 +1198,7 @@ async def test_a_later_save_of_the_recovered_session_keeps_the_state_the_recover
             authorize=authorize,
             progress=None,
         )
-    assert isinstance(follow_up, cli_approval_recovery.CliFollowUpTurn)
+    assert isinstance(follow_up, cli_approval_recovery.ApprovalTurn)
 
     await persist_to(store, session)(RunRecord(run_id="later", session_id="session", agent_id="helper"))
 
@@ -1285,7 +1285,7 @@ async def test_restart_settles_outer_bash_approval_without_running_it(
             authorize=AsyncMock(),
             progress=None,
         )
-    assert isinstance(follow_up, cli_approval_recovery.CliFollowUpTurn)
+    assert isinstance(follow_up, cli_approval_recovery.ApprovalTurn)
     trace = follow_up.presentation.tool_trace
     assert [(entry.tool_call_id, entry.type) for entry in trace] == [("bash", "tool_call_completed")]
     assert not marker.exists()
@@ -1489,7 +1489,7 @@ async def test_a_recovered_approval_saves_no_tool_call_its_fold_already_summariz
     assert "folded shell output" not in saved
     assert "nested tool output" not in saved
     assert BACKGROUND_JOBS_FOLLOW_UP_PROMPT not in saved
-    assert isinstance(follow_up, cli_approval_recovery.CliFollowUpTurn)
+    assert isinstance(follow_up, cli_approval_recovery.ApprovalTurn)
     assert follow_up.ctx.prompt.startswith("[SYSTEM NOTICE - HISTORY COMPACTED]")
     assert BACKGROUND_JOBS_FOLLOW_UP_PROMPT not in follow_up.ctx.prompt
 
@@ -1564,7 +1564,7 @@ async def test_recovered_hidden_delegation_keeps_a_new_anchor_for_a_reused_call_
         paused_answer: PausedAnswer,
         *,
         approved: bool,
-    ) -> CompletedApprovalRun | PausedAttempt | cli_approval_recovery.CliFollowUpTurn:
+    ) -> CompletedApprovalRun | PausedAttempt | cli_approval_recovery.ApprovalTurn:
         assert pause.cli_call is not None
         [tool] = pause.tools
         continuation = approval_continuation(
@@ -1629,7 +1629,7 @@ async def test_recovered_hidden_delegation_keeps_a_new_anchor_for_a_reused_call_
         approved=False,
     )
 
-    assert isinstance(continued, cli_approval_recovery.CliFollowUpTurn)
+    assert isinstance(continued, cli_approval_recovery.ApprovalTurn)
     completed_trace = continued.presentation.tool_trace
     assert [(entry.tool_call_id, entry.type) for entry in completed_trace] == [
         (first.tool_call_id, "tool_call_completed"),
@@ -1969,7 +1969,7 @@ async def test_minimal_recovery_keeps_mode_media_and_uses_fresh_shell_grant(  # 
     owner_effects = await resume_owner_run(persisted)
     build = _with_toolkit(_minimal_build(runtime, owner_tool_offers=owner_effects.owner_tool_offers), media_toolkit)
 
-    def check_follow_up(follow_up: cli_approval_recovery.CliFollowUpTurn) -> None:
+    def check_follow_up(follow_up: cli_approval_recovery.ApprovalTurn) -> None:
         assert follow_up.ctx.agent_mode == "minimal"
         assert follow_up.ctx.owner_run == owner
         assert follow_up.ctx.delegation_depth == delegation_depth
@@ -2011,7 +2011,7 @@ async def test_minimal_recovery_keeps_mode_media_and_uses_fresh_shell_grant(  # 
             authorize=authorize,
             progress=publish,
         )
-        if not isinstance(recovered, cli_approval_recovery.CliFollowUpTurn):
+        if not isinstance(recovered, cli_approval_recovery.ApprovalTurn):
             return recovered
         responses.append(recovered.ctx)
         check_follow_up(recovered)

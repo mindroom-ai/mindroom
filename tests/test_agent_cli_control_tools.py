@@ -785,7 +785,7 @@ async def test_hidden_child_pause_reuses_native_resume(tmp_path, monkeypatch, mo
                 assert [entry.toolkit_name for entry in result.tool_trace] == ["delegate", "report", "report"]
                 assert all(entry.parent_bash_call_id == "bash-parent" for entry in result.tool_trace)
             else:
-                assert isinstance(result, cli_approval_recovery.CliFollowUpTurn)
+                assert isinstance(result, cli_approval_recovery.ApprovalTurn)
                 trace = result.presentation.tool_trace
                 assert len(trace) == 2
                 assert all(entry.type == "tool_call_completed" for entry in trace)

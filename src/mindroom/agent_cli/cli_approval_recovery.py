@@ -65,12 +65,12 @@ if TYPE_CHECKING:
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.tool_function import ToolValue
 
-__all__ = ["CliFollowUpTurn", "continue_cli_approval"]
+__all__ = ["ApprovalTurn", "continue_cli_approval"]
 
 
 @dataclass(frozen=True)
-class CliFollowUpTurn:
-    """The fresh minimal turn that reports a recovered hidden call's decision or result."""
+class ApprovalTurn:
+    """A prepared turn that reports an approved call's decision or result."""
 
     ctx: ResponseTurnContext
     presentation: CollectedStreamPresentation
@@ -90,7 +90,7 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
     progress: ProgressPublisher | None,
     run_child: ChildResponseRunner | None = None,
     turn: ResponseTurnContext | None = None,
-) -> CompletedApprovalRun | PausedAttempt | CliFollowUpTurn:
+) -> CompletedApprovalRun | PausedAttempt | ApprovalTurn:
     """Execute the exact approved hidden call; the old Bash process never resumes.
 
     The fresh model turn that reports the result is returned for the caller to
@@ -378,10 +378,10 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
             tool_trace=tuple(presentation.tool_trace),
         )
     switch = decision.continuation
-    held = turn.media or MediaInputs()
+    sources = (turn.media or MediaInputs(), *completed_messages)
     # Denied, outer-Bash and delegated outcomes changed the presentation without a live event.
     await presentation.publish(progress)
-    return CliFollowUpTurn(
+    return ApprovalTurn(
         ctx=replace(
             turn,
             matrix_run_metadata=deepcopy(persisted.metadata),
@@ -398,23 +398,19 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
             delegation_depth=payload.delegation_depth,
             media=MediaInputs(
                 images=(
-                    *held.images,
-                    *(item for message in completed_messages for item in message.images or ()),
+                    *(item for source in sources for item in source.images or ()),
                     *(item for media in media_results for item in media.images),
                 ),
                 audio=(
-                    *held.audio,
-                    *(item for message in completed_messages for item in message.audio or ()),
+                    *(item for source in sources for item in source.audio or ()),
                     *(item for media in media_results for item in media.audios),
                 ),
                 videos=(
-                    *held.videos,
-                    *(item for message in completed_messages for item in message.videos or ()),
+                    *(item for source in sources for item in source.videos or ()),
                     *(item for media in media_results for item in media.videos),
                 ),
                 files=(
-                    *held.files,
-                    *(item for message in completed_messages for item in message.files or ()),
+                    *(item for source in sources for item in source.files or ()),
                     *(item for media in media_results for item in media.files),
                 ),
             ),

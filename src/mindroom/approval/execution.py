@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from mindroom.agent_cli.approval import CliApprovalCall
-from mindroom.agent_cli.cli_approval_recovery import CliFollowUpTurn, continue_cli_approval
+from mindroom.agent_cli.cli_approval_recovery import ApprovalTurn, continue_cli_approval
 from mindroom.ai import build_turn_agent, run_delegated_child_response, stream_agent_response
 from mindroom.ai_policy import entity_ai_policy_scope, with_ai_policy_scope
 from mindroom.ai_run_metadata import ai_run_error_from_metadata, model_payload
@@ -337,9 +337,6 @@ def _check_resume_thread_placement(
         persisted.check_thread_worker_key(live_context.worker_target().thread_worker_key)
 
 
-type _ApprovalTurn = tuple[ResponseTurnContext, CollectedStreamPresentation, TurnResume]
-
-
 @dataclass(frozen=True)
 class AgentApprovalExecution:
     """Rebuild and continue one persisted paused agent run."""
@@ -482,7 +479,7 @@ class AgentApprovalExecution:
                     tool_context = replace(tool_context, cli_approval_handler=handler)
                 with tool_runtime_context(tool_context):
                     if cli_call is not None:
-                        recovered = await self._prepare_cli_turn(
+                        prepared = await self._prepare_cli_turn(
                             ctx,
                             continuation,
                             cli_call,
@@ -497,11 +494,10 @@ class AgentApprovalExecution:
                             subagent_cost=subagent_cost,
                             telemetry=telemetry,
                         )
-                        if not isinstance(recovered, tuple):
-                            return recovered
-                        ctx, presentation, resume = recovered
+                        if not isinstance(prepared, ApprovalTurn):
+                            return prepared
                     else:
-                        ctx, presentation, resume = await self._prepare_native_turn(
+                        prepared = await self._prepare_native_turn(
                             ctx,
                             continuation,
                             persisted,
@@ -515,9 +511,9 @@ class AgentApprovalExecution:
                             turn_recorder=turn_recorder,
                         )
                     return await _stream_continuation_turn(
-                        ctx,
-                        presentation,
-                        resume=resume,
+                        prepared.ctx,
+                        prepared.presentation,
+                        resume=prepared.resume,
                         config=config,
                         runtime_paths=self.runtime_paths,
                         progress=progress,
@@ -586,7 +582,7 @@ class AgentApprovalExecution:
         progress: ProgressPublisher | None,
         subagent_cost: SubagentCost,
         telemetry: TurnTelemetry | None,
-    ) -> _ApprovalTurn | CompletedApprovalRun | PausedAttempt:
+    ) -> ApprovalTurn | CompletedApprovalRun | PausedAttempt:
         """Recover the hidden call itself before starting a fresh turn to report its result."""
         owner_effects = await resume_owner_run(persisted)
         build = await asyncio.to_thread(
@@ -617,11 +613,11 @@ class AgentApprovalExecution:
                 ),
                 progress=progress,
             )
-        if not isinstance(recovered, CliFollowUpTurn):
+        if not isinstance(recovered, ApprovalTurn):
             return recovered
         run_id = str(uuid4())
         add_approval_receipt_reader(run_id)
-        return replace(recovered.ctx, run_id=run_id), recovered.presentation, recovered.resume
+        return replace(recovered, ctx=replace(recovered.ctx, run_id=run_id))
 
     @staticmethod
     async def _prepare_native_turn(
@@ -637,7 +633,7 @@ class AgentApprovalExecution:
         progress: ProgressPublisher | None,
         proposal: tuple[OwnerRun, ApprovalCall] | None,
         turn_recorder: TurnRecorder | None,
-    ) -> _ApprovalTurn:
+    ) -> ApprovalTurn:
         """Restore the visible reply and continue its stored run as the first attempt."""
         turn_input = stored_turn_input(persisted.messages)
         folded = turn_input.prompt_folded or bool(turn_recorder and turn_recorder.prompt_folded)
@@ -659,10 +655,10 @@ class AgentApprovalExecution:
             preview_limits=config.defaults.tool_trace_preview.to_limits(),
         )
         await presentation.publish(progress)
-        return (
-            ctx,
-            presentation,
-            TurnResume(
+        return ApprovalTurn(
+            ctx=ctx,
+            presentation=presentation,
+            resume=TurnResume(
                 paused=PausedRun(
                     record=persisted,
                     model=model,
