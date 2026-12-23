@@ -1618,15 +1618,18 @@ async def test_a_denied_team_call_never_runs_and_the_live_and_final_reply_show_i
         model_name = "default"
 
     assert "🔧 `touch` [1] ⏳" in paused.response_text
-    progress: list[StructuredStreamChunk] = []
+    live_denial, answered_after_denial = asyncio.Event(), asyncio.Event()
 
     async def publish(chunk: StructuredStreamChunk) -> None:
-        progress.append(chunk)
+        trace = chunk.tool_trace or ()
+        if any(entry.tool_call_id == "call-touch" and entry.type == "tool_call_completed" for entry in trace):
+            assert_denied(trace)
+            assert "🔧 `touch` [1] ⏳" not in chunk.content
+            live_denial.set()
 
     async def check_live_denial() -> None:
-        assert progress
-        assert_denied(progress[-1].tool_trace or ())
-        assert "🔧 `touch` [1] ⏳" not in progress[-1].content
+        await asyncio.wait_for(live_denial.wait(), 5)
+        answered_after_denial.set()
 
     def assert_denied(trace: Sequence[ToolTraceEntry]) -> None:
         [call] = [entry for entry in trace if entry.tool_call_id == "call-touch"]
@@ -1642,6 +1645,7 @@ async def test_a_denied_team_call_never_runs_and_the_live_and_final_reply_show_i
     )
 
     assert isinstance(result, CompletedApprovalRun)
+    assert answered_after_denial.is_set()
     assert ProbeToolkit.calls == []
     assert model.requests[-1].messages[-1].content == "Declined by requester"
     assert_denied(result.tool_trace)
