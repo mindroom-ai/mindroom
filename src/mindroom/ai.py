@@ -175,9 +175,7 @@ if TYPE_CHECKING:
     from mindroom.delegation.state import DelegationChild
     from mindroom.event_journal.approval_calls import ApprovalCall
     from mindroom.execution_preparation import PreparedExecutionContext
-    from mindroom.history.tool_output_lookup import ToolOutputReader
     from mindroom.history.turn_recorder import TurnRecorder
-    from mindroom.history.types import MidTurnCompactionRequest
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
     from mindroom.llm.events import RunEvent
     from mindroom.llm.provider import ModelProvider, ModelRequest, ModelSelected
@@ -261,7 +259,7 @@ def _initial_agent_continuation(ctx: ResponseTurnContext) -> TurnContinuationRun
 
 
 type _RunStart = Callable[
-    [_TurnRunContinuation, _AgentAttempt, RunContext],
+    [_TurnRunContinuation, _AgentAttempt],
     Awaitable[tuple[AsyncIterator[RunEvent], Sequence[ApprovalCall] | None]],
 ]
 
@@ -282,7 +280,6 @@ class _PreparedAgentRun:
     memory_copy: Path | None
     checkpoints: bool
     start: _RunStart
-    run_input: list[Message] = field(default_factory=list)
     before_persist: Callable[[AnyRunRecord], Awaitable[None]] | None = None
 
 
@@ -290,7 +287,6 @@ class _PreparedAgentRun:
 class _AgentAttempt:
     """Inputs and identity for one agent run attempt, and the partial output it has shown."""
 
-    run_input: list[Message]
     run_id: str
     stream_state: _StreamingAttemptState
     # The metadata its run's record stores, including prior attempts' usage and workflow attribution when present.
@@ -606,7 +602,6 @@ def _begin_attempt(
     if (workflow_run_id := run_context.turn.workflow_run_id) is not None:
         metadata = {**(metadata or {}), "workflow_run_id": workflow_run_id}
     attempt = run.attempt = _AgentAttempt(
-        run_input=prepared.run_input,
         run_id=continuation.active_run_id or str(uuid4()),
         stream_state=stream_state,
         metadata=metadata,
@@ -757,10 +752,9 @@ async def _start_agent_run(
         hooks=hooks,
         storage=storage,
         terminal=terminal,
-        compaction_requests=run.compaction_requests,
-        tool_output_reader=run.tool_output_reader,
+        run=run,
     )
-    events, driver_calls = await prepared.start(continuation, attempt, run)
+    events, driver_calls = await prepared.start(continuation, attempt)
     driven = drive_delegation_stream(
         events,
         record_type=RunRecord,
@@ -795,8 +789,7 @@ class _TurnRunContinuation:
     hooks: LoopHooks
     storage: RunStorage
     terminal: TerminalRecord[RunRecord]
-    compaction_requests: dict[HistoryScope, MidTurnCompactionRequest] | None = None
-    tool_output_reader: ToolOutputReader | None = None
+    run: RunContext
 
     def events(self, paused: RunRecord, decisions: ResumeDecisions) -> AsyncIterator[RunEvent]:
         """Resume ``paused`` with ``decisions``; the stream ends as ``resume_from_session``'s does."""
@@ -815,24 +808,24 @@ class _TurnRunContinuation:
             hooks=self.hooks,
             persist=persist_into(self.terminal, self.storage),
             request_template=prepared.request_template,
-            compaction_requests=self.compaction_requests,
-            tool_output_reader=self.tool_output_reader,
+            compaction_requests=self.run.compaction_requests,
+            tool_output_reader=self.run.tool_output_reader,
         )
 
 
 async def _start_fresh_attempt(
+    run_input: list[Message],
     continuation: _TurnRunContinuation,
     attempt: _AgentAttempt,
-    run: RunContext,
 ) -> tuple[AsyncIterator[RunEvent], None]:
     return run_agent(
         continuation.spec,
-        attempt.run_input,
-        ctx=run,
+        run_input,
+        ctx=continuation.run,
         hooks=continuation.hooks,
         persist=persist_into(continuation.terminal, continuation.storage),
         request_template=continuation.run_context.prepared_run.request_template,
-        metadata=run.metadata,
+        metadata=continuation.run.metadata,
         prior_provider_calls=attempt.prior_provider_calls,
     ), None
 
@@ -1301,21 +1294,17 @@ async def _prepare_agent_and_prompt(
 
 async def _prepare_agent_run_context(
     ctx: ResponseTurnContext,
+    run: TurnRunState,
+    sinks: TurnSinks,
     continuation: TurnContinuationRunState,
     *,
     session_id: str,
-    continuation_count: int = 0,
     runtime_paths: RuntimePaths,
     config: Config,
-    scope_context: ScopeSessionContext | None,
-    turn_recorder: TurnRecorder,
-    on_model_resolved: Callable[[str], None] | None = None,
-    model_call_budget: ModelCallBudget | None = None,
-    loop_control: TurnLoopControl | None = None,
-    retry_messages: tuple[Message, ...] = (),
-    inline_tool_approval: InlineToolApproval | None = None,
 ) -> _AgentRunContext:
     """Prepare one attempt of an agent response, as its ``continuation`` state asks, through metadata assembly."""
+    continuation_count = run.continuation_count
+    model_call_budget = run.model_call_budget
     model_name = continuation.active_model_name or ctx.active_model_name
     owner = continuation.owner_run if ctx.delegation_depth == 0 else None
     owner_effects = resolve_owner_run(owner)
@@ -1335,11 +1324,11 @@ async def _prepare_agent_run_context(
     ctx = replace(
         ctx,
         prompt=continuation.active_prompt,
-        runtime_context_messages=(*ctx.runtime_context_messages, *retry_messages),
+        runtime_context_messages=(*ctx.runtime_context_messages, *run.take_retry_messages()),
         live_vision=ctx.live_vision
         if not continuation_count and not ctx.delegation_depth and model_name == ctx.active_model_name
         else None,
-        prompt_meta=EMPTY_META if turn_recorder.prompt_folded else ctx.prompt_meta,
+        prompt_meta=EMPTY_META if run.record.prompt_folded else ctx.prompt_meta,
         model_prompt=continuation.active_model_prompt,
         current_timestamp_ms=continuation.active_current_timestamp_ms,
         current_prompt_is_structured=continuation.active_current_prompt_is_structured,
@@ -1364,11 +1353,11 @@ async def _prepare_agent_run_context(
         ctx,
         runtime_paths=runtime_paths,
         config=config,
-        scope_context=scope_context,
+        scope_context=run.scope_context,
         current_event_id=continuation.active_current_event_id,
-        on_model_resolved=on_model_resolved,
+        on_model_resolved=sinks.on_model_resolved,
         owner_effects=owner_effects,
-        inline_tool_approval=inline_tool_approval,
+        inline_tool_approval=sinks.inline_tool_approval,
     )
     build, execution = prompt.build, prompt.execution
     prepared_history = execution.prepared_history
@@ -1420,28 +1409,27 @@ async def _prepare_agent_run_context(
             cli_context=prompt.cli_context,
             memory_copy=prompt.memory_copy,
             checkpoints=not ctx.inline_tools,
-            start=_start_fresh_attempt,
-            run_input=execution.run_input(),
+            start=partial(_start_fresh_attempt, execution.run_input()),
         ),
         owner_effects=owner_effects,
         metadata=metadata,
         config=config,
         runtime_paths=runtime_paths,
-        turn_recorder=turn_recorder,
+        turn_recorder=run.record,
         model_call_budget=model_call_budget,
-        loop_control=loop_control,
+        loop_control=sinks.loop_control,
     )
 
 
 async def _prepare_paused_agent_run(
     ctx: ResponseTurnContext,
     run: TurnRunState,
+    sinks: TurnSinks,
     paused: PausedRun,
     state: _StreamingAttemptState,
     *,
     config: Config,
     runtime_paths: RuntimePaths,
-    loop_control: TurnLoopControl | None,
 ) -> _AgentRunContext:
     """Rebuild the tools but keep the stored request and model."""
     record = paused.record
@@ -1508,7 +1496,6 @@ async def _prepare_paused_agent_run(
     async def start(
         continuation: _TurnRunContinuation,
         _attempt: _AgentAttempt,
-        _run: RunContext,
     ) -> tuple[AsyncIterator[RunEvent], Sequence[ApprovalCall] | None]:
         if paused.before_resume is not None:
             await paused.before_resume(build)
@@ -1549,7 +1536,7 @@ async def _prepare_paused_agent_run(
         runtime_paths=runtime_paths,
         turn_recorder=run.record,
         model_call_budget=run.model_call_budget,
-        loop_control=loop_control,
+        loop_control=sinks.loop_control,
     )
 
 
@@ -2096,27 +2083,21 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
                 run_context = await _prepare_paused_agent_run(
                     ctx,
                     run,
+                    sinks,
                     paused,
                     state,
                     config=config,
                     runtime_paths=runtime_paths,
-                    loop_control=sinks.loop_control,
                 )
             else:
                 run_context = await _prepare_agent_run_context(
                     ctx,
+                    run,
+                    sinks,
                     continuation_state,
                     session_id=session_id,
-                    runtime_paths=runtime_paths,
                     config=config,
-                    scope_context=run.scope_context,
-                    turn_recorder=run.record,
-                    on_model_resolved=sinks.on_model_resolved,
-                    model_call_budget=run.model_call_budget,
-                    continuation_count=run.continuation_count,
-                    loop_control=sinks.loop_control,
-                    retry_messages=run.take_retry_messages(),
-                    inline_tool_approval=sinks.inline_tool_approval,
+                    runtime_paths=runtime_paths,
                 )
         except Exception as e:
             if skipped := skip_unapproved_attempt(ctx.participation, reason="preparation_failed"):
