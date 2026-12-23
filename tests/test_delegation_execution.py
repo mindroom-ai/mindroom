@@ -18,7 +18,7 @@ from dataclasses import replace
 from functools import partial
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Never
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -2436,6 +2436,8 @@ async def test_a_child_record_reports_the_usage_of_its_resumed_run_and_the_attem
         assert isinstance(paused, PausedAttempt)
         parent = _parent_record(config, paths, identity, paused.run_id)
         [child] = DelegationState.from_metadata(parent.metadata).children
+        note_run = AsyncMock(wraps=lifecycle.note_child_run_id)
+        monkeypatch.setattr("mindroom.ai.note_child_run_id", note_run)
         result = await _approve_the_child_s_pending_call(config, paths, paused, "card-0")
 
     assert isinstance(result, CompletedApprovalRun)
@@ -2448,6 +2450,7 @@ async def test_a_child_record_reports_the_usage_of_its_resumed_run_and_the_attem
         store = create_session_storage("code", config, paths, child_execution_identity(child))
         before, final = store.list_runs(child.session_id)
         assert before.run_id == child.run_id != final.run_id
+        assert [call.args[1] for call in note_run.await_args_list] == [final.run_id]
         assert before.content == "Writing the report.\n\nSwitching models."
         assert final.content == "child result"
 

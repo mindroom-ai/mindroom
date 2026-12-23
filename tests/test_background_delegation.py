@@ -16,7 +16,7 @@ from contextlib import asynccontextmanager, contextmanager
 from dataclasses import asdict, replace
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
@@ -795,11 +795,11 @@ async def test_a_childs_gated_call_skips_its_card_only_inside_the_requesters_aut
 
 
 @pytest.mark.asyncio
-async def test_a_resumed_child_runs_under_the_policy_current_when_it_resumes(
+async def test_a_resumed_child_runs_under_the_policy_current_when_it_resumes(  # noqa: PLR0915
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A child resumed after its approvals is rebuilt under the current policy, so a rule a reload added gates it."""
+    """The resume uses the policy it checked, even when another reload happens before the build."""
     paths = _runtime_paths(tmp_path)
     write_rule = ApprovalRuleConfig(match="write_report", action="require_approval")
     delete_rule = ApprovalRuleConfig(match="delete_report", action="require_approval")
@@ -833,6 +833,20 @@ async def test_a_resumed_child_runs_under_the_policy_current_when_it_resumes(
         config_provider=lambda: live[0],
     )
 
+    newer = current.model_copy(deep=True)
+    newer.agents["code"].display_name = "Renamed after approval checks"
+    required_tool_names = delegation_execution.required_approval_tool_names
+
+    async def reload_after_checks(*args: Any, **kwargs: Any) -> tuple[str, ...]:  # noqa: ANN401
+        names = await required_tool_names(*args, **kwargs)
+        assert kwargs["config"] is current
+        live[0] = newer
+        return names
+
+    monkeypatch.setattr(delegation_execution, "required_approval_tool_names", reload_after_checks)
+    builds = Mock(wraps=ai.build_turn_agent)
+    monkeypatch.setattr(ai, "build_turn_agent", builds)
+
     async def approve() -> None:
         await asyncio.wait_for(cards.posted.wait(), JOB_TEST_TIMEOUT)
         cards.decision.set_result(BackgroundApprovalDecision("approved", None))
@@ -851,6 +865,13 @@ async def test_a_resumed_child_runs_under_the_policy_current_when_it_resumes(
                 await approving
             assert result.status is RunStatus.completed
             assert "Child done" in str(answer_of(result, "first").content)
+            checked_builds = [
+                call.args[1]
+                for call in builds.call_args_list
+                if call.kwargs.get("require_persona_tool_routes") is False
+            ]
+            assert checked_builds
+            assert all(checked is current for checked in checked_builds)
             # The resumed child was built under the reloaded policy, so its newly gated call asked first.
             assert [card[2] for card in cards.requested] == ["write_report", "delete_report"]
             assert reports.effects == ["written", "deleted"]

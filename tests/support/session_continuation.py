@@ -7,7 +7,6 @@ from functools import cached_property
 from typing import TYPE_CHECKING
 
 from mindroom.approval.resume import ResumeDecisions, resume_from_session
-from mindroom.history.native import restore_native_history, with_native_history
 from mindroom.history.replay import configured_replay_plan
 from mindroom.loop_hooks import HookTurn, agent_loop_hooks, offered_tool_output_version
 from mindroom.run_storage import persist_into
@@ -66,13 +65,6 @@ class SessionContinuation:
     def events(self, paused: RunRecord, decisions: ResumeDecisions) -> AsyncIterator[RunEvent]:
         """Resume from the session, not the mutable state of the fixture's original loop."""
         build, storage = self.build, self.storage
-        native = restore_native_history(
-            build.spec.model,
-            persisted_run=paused,
-            session=storage.session if storage.scope is not None else None,
-            replay_plan=self._plan,
-            history_settings=build.history_settings,
-        )
         return resume_from_session(
             build.spec,
             paused,
@@ -83,6 +75,6 @@ class SessionContinuation:
             user_id=self.user_id,
             hooks=self._hooks,
             persist=persist_into(None, storage),
-            request_template=with_native_history(build.request_template, native),
+            request_template=build.request_template,
             model_name=self.model_name,
         )
