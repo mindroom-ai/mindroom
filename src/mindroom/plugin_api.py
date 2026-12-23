@@ -473,7 +473,7 @@ __all__ = [
 ]
 
 
-def build_embedder(config: Config, runtime_paths: RuntimePaths) -> Embedder:
+def build_embedder(config: Config, runtime_paths: RuntimePaths) -> Embedder:  # privata: ignore — public plugin API.
     """Build the embedder configured under ``memory.embedder``, or raise if it cannot be built."""
     from mindroom.embeddings.factory import create_configured_embedder  # noqa: PLC0415
 
