@@ -96,8 +96,9 @@ continue_subagent(subagent_id: str, message: str, model: str | None = None) -> s
 The child starts with no history from the caller's conversation but keeps its own configured tools, workspace, memory, and tool policy.
 Include the relevant facts, constraints, and expected output in `task`, because the child cannot see the caller's conversation.
 `title` (keyword-only) names the run in a few words for people watching it, such as MindRoom Chat's background jobs bar; it must not be blank, it is shown on one line of at most 80 characters, and follow-ups keep it. Every call must pass it, including calls through `mindroom-agent` and the MCP gateway, which refuse a call without it as invalid arguments.
-For a fresh start without `fork_of`, omitting `agent_name` selects the caller itself, which still requires its own name in `delegate_to`.
+Omitting `agent_name` selects the caller itself, which still requires its own name in `delegate_to`.
 Set `model` to an alias from `models:`, or `name@level` for one of its [reasoning levels](../configuration/models.md#reasoning-levels), to override the child's model; it takes precedence over thread and room model choices.
+A fresh child without `model` uses normal model selection.
 Set `minimal=True` to run the child in [minimal mode](agent-cli.md#minimal-subagents), which saves tokens when the child does not need its full system prompt.
 Set `dedicated_worker=True` to run the child's worker tools in a worker of its own; see [Dedicated Workers](#dedicated-workers).
 The caller waits for the child to finish and receives its answer, a stable `Subagent ID`, and an audit reference.
@@ -130,8 +131,13 @@ A child turn that runs inside its parent's reply is reported as interrupted inst
 Use `run_subagent(fork_of=<subagent_id>, ...)` to try another direction without changing the source.
 It copies all completed turns by default; pass `at_turn=1` to copy only through the first completed turn.
 If a stop or restart cut a turn short but its work was kept in the child's history, it counts as a turn and the fork copies it.
-A fork uses the same agent and inherits its model, mode, persona, and worker settings unless you override the options that can change.
-The source must be settled and belong to the same caller, requester, and conversation; workflow-owned sessions cannot be forked this way.
+Name the source's agent in `agent_name` unless it is the caller itself.
+If the source uses a dedicated worker or sandbox, specify the worker options for the fork, or explicitly opt out with `dedicated_worker=False` or `sandbox=False` as appropriate.
+The fork keeps the source's model, mode, and persona unless you override them.
+Passing `system_prompt`, `tools`, `skills`, `knowledge`, or `profile` replaces the source's persona as a whole.
+The fork's model reads the copied history within its usual [history limits](../configuration/history.md), so a model with a small context window may not see all of it.
+The source must be settled and belong to the same caller, requester, and conversation.
+A session forked by a workflow script cannot be forked this way.
 If the selected history is unavailable, compacted, pruned, has a provider checkpoint, or is missing tool results or media, the fork is refused rather than starting with partial history.
 Try an earlier cut if only later turns have missing content, or start a fresh child with the context it needs.
 A fork copies messages, not files: a dedicated worker or sandbox starts fresh, with any explicitly shared workspace or mounts still shared.
@@ -157,6 +163,7 @@ continue_subagent(
 )
 
 run_subagent(
+    agent_name="research",
     fork_of="<returned-subagent-id>",
     at_turn=1,
     title="Revisit queue tradeoffs",
