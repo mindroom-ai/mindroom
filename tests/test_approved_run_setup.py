@@ -17,7 +17,6 @@ from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
-from structlog.testing import capture_logs
 
 from mindroom.agent_cli.cli_shell_window import STANDARD_CLI_NOTE
 from mindroom.agent_cli.protocol import ToolCallOperation
@@ -612,32 +611,37 @@ async def test_a_failed_approved_child_keeps_each_tool_outcome_in_the_parent_tra
         assert "Tool dispatch stopped." in (trace["two"].result_preview or "")
 
 
-async def test_a_switch_that_completed_before_the_pause_does_not_exhaust_the_resumed_turn(
+@pytest.mark.parametrize("subagent", [False, True], ids=["reply", "subagent"])
+async def test_a_switch_in_the_gated_batch_continues_on_the_new_model_after_approval(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    subagent: bool,
 ) -> None:
-    """The last available model call answers; the old switch does not spend another attempt."""
+    """A switch that finished before the pause still stops the batch after its last call is approved."""
     switch = tool_call("thread_model", "switch", action="switch", model_name="large", when="after-toolcall")
-    batch = calls(switch, tool_call("publish", "one", title="notes"), content="Publishing.")
-    async with _chat(tmp_path, monkeypatch, batch, answer("Done.")) as chat:
-        chat.bot.config.agents["general"].max_model_calls_per_turn = 2
+    batch = calls(switch, tool_call("publish", "one", title="notes"))
+    turns = [_delegate(), answer("The helper published.")] if subagent else [batch]
+    async with _chat(tmp_path, monkeypatch, *turns) as chat:
+        large = chat.providers["large"] = ScriptedModel([answer("Published on large.")])
+        if subagent:
+            old = _add_helper(chat, batch)
+            chat.bot.config.agents["helper"].tools = ["desk", PROBE_TOOL, "thread_model"]
+        else:
+            old = chat.model
+            chat.bot.config.agents["general"].max_model_calls_per_turn = 2
         await chat.say()
-        [paused] = chat.rows()
-        assert any(tool.stop_after_call for tool in paused.tools or ())
-        # Keep the switch receipt but let the model answer after the restored batch.
-        store = create_session_storage("general", chat.bot.config, chat.bot.runtime_paths, None)
-        assert paused.session_id is not None
-        session = store.load_session(paused.session_id)
-        assert session is not None
-        paused.messages = [replace(message, stop_after_tool_call=False) for message in paused.messages]
-        assert store.save_run(session, paused, record_usage=False) == "written"
-        with capture_logs() as logs:
-            await chat.decide(one=True)
+        await chat.decide(one=True)
 
         assert _DeskTools.ran == ["published notes"]
-        assert len(chat.model.requests) == 2
-        assert (await chat.shown()).body.endswith("Done.")
-        assert not any(entry["event"] == "model_call_limit_reached" for entry in logs)
+        assert len(old.requests) == len(large.requests) == 1
+        shown = await chat.shown()
+        assert shown.state is ReplyState.COMPLETED
+        if subagent:
+            assert "Published on large." in chat.last_request_text()
+            assert shown.body.endswith("The helper published.")
+        else:
+            assert shown.body.endswith("Published on large.")
 
 
 async def test_a_denial_closes_the_pending_call_even_when_its_id_was_reused(

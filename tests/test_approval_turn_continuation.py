@@ -963,48 +963,6 @@ async def test_an_empty_last_attempt_completes_an_approved_response_only_for_a_q
 
 
 @pytest.mark.asyncio
-async def test_a_completed_call_from_before_the_pause_cannot_switch_the_resumed_reply(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A stored receipt can name a switch without the resumed attempt having made it."""
-    paths, config = _usage_config(tmp_path)
-    config.agents["general"].tools.append(ToolConfigEntry(name="sleep"))
-    identity = _identity("earlier-switch")
-    model = _CheckedModel([_call("sleep", "earlier", seconds=0), _add("approved", 1, 1), answer("Five.")])
-    install_model_providers(monkeypatch, {"default": model})
-    paused = await _paused_turn(config, paths, identity, "Add them.", show_tool_calls=False)
-    store = create_session_storage("general", config, paths, identity)
-    session = store.load_session(identity.session_id)
-    row = store.get_run(paused.run_id)
-    assert session is not None
-    assert isinstance(row, RunRecord)
-    assert row.tools is not None
-    previous, waiting = row.tools
-    earlier_switch = replace(
-        previous,
-        tool_name="thread_model",
-        stop_after_call=True,
-        result=json.dumps(
-            {
-                "tool": "thread_model",
-                "action": "switch",
-                "status": "ok",
-                "model": "large",
-                "when": "after-toolcall",
-            },
-        ),
-    )
-    assert store.save_run(session, replace(row, tools=[earlier_switch, waiting]), record_usage=False) == "written"
-
-    result = await _approve_add(tmp_path, config, paths, identity, paused, "approved")
-    assert isinstance(result, CompletedApprovalRun)
-    assert result.response_text == "Five."
-    assert len(model.requests) == 3
-    assert [run.run_id for run in stored_runs(config, paths, identity.session_id)] == [paused.run_id]
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", ["finish", "pause", "pause-without-start"])
 async def test_approved_run_streams_progress_from_its_saved_presentation(
     tmp_path: Path,

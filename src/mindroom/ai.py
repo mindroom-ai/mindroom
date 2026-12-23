@@ -505,15 +505,6 @@ def _attempt_request_log_context(run_context: _AgentRunContext) -> dict[str, obj
     )
 
 
-def _attempt_tool_executions(record: AnyRunRecord | None, paused: PausedRun | None) -> tuple[ToolExecution, ...]:
-    """Return this attempt's calls. A resume updates the waiting slots and appends new calls."""
-    tools = record.tools or () if record is not None else ()
-    if paused is None:
-        return tuple(tools)
-    earlier = paused.record.tools or ()
-    return tuple(tool for index, tool in enumerate(tools) if index >= len(earlier) or earlier[index].is_paused)
-
-
 def _before_persist_attempt(
     run: TurnRunState,
     run_context: _AgentRunContext,
@@ -539,7 +530,7 @@ def _before_persist_attempt(
         run,
         continuation,
         is_empty=is_empty,
-        tool_executions=_attempt_tool_executions(record, run.paused),
+        tool_executions=record.tools or (),
         control_calls=controls,
         goal_started=_approved_goal_started(run_context, record),
     )
@@ -2132,7 +2123,6 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
                 yield stream_chunk
 
         record = state.terminal.record
-        tools = _attempt_tool_executions(record, paused)
         goal_started = _approved_goal_started(run_context, record)
         if paused is not None and record is not None:
             metadata = _resumed_turn_metadata(record, goal_started=goal_started)
@@ -2230,7 +2220,7 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
                 run_id=record.run_id,
                 attempt_run_id=attempt.run_id,
                 record=record,
-                tool_executions=tools,
+                tool_executions=tuple(record.tools or ()),
                 owner_run=restore_owner_run(record),
                 goal_started=goal_started,
                 # The reload's stop ends the turn, also when a model switch in the same batch asked for another attempt.
