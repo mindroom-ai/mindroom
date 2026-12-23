@@ -210,7 +210,7 @@ async def test_bulk_cancellation_reaches_hidden_scope_members(tmp_path: Path, ro
             async with asyncio.timeout(JOB_TEST_TIMEOUT):
                 await runtime.cancel_stopped_reply("reply")
                 await wait_for_status(runtime, "ordinary", "running")
-        await wait_for_status(runtime, "member", "cancelled")
+        await asyncio.wait_for(wait_for_status(runtime, "member", "cancelled"), JOB_TEST_TIMEOUT)
     finally:
         await runtime.shutdown()
 
