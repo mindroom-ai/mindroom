@@ -234,7 +234,7 @@ Set `triggers.script_check_runtime` to choose how new or replaced checks run.
 Monty checks cannot access the host filesystem or network directly; use permitted `tool()` calls instead.
 The runtime is saved when the watch is created or its code is replaced and never changed during a tick; existing watches without a saved runtime keep using CPython.
 
-`watch_script` reports the second consecutive poll failure; [`watch_pr`](#watching-github-pull-requests-actionwatch_pr) posts a passive notice on the first.
+`watch_script` and [`watch_pr`](#watching-github-pull-requests-actionwatch_pr) report the second consecutive poll failure.
 For a deterministic script failure, MindRoom can wake the executing agent if it is also the target, the rooms match, and the target is not draft-only.
 The agent may diagnose the redacted error and propose a fix or disablement, but cannot edit the trigger; confirm the proposal in a human reply.
 After two such wakes without a successful tick (including across edits and re-enables), further failures produce passive notices.
@@ -646,7 +646,8 @@ Use `triggers_write(action="watch_pr", repo="owner/repo", number=..., events=...
   Webhook-backed watches schedule follow-up checks while an otherwise passing result is waiting for mergeability to resolve, a new head to settle, or an active suite to finish.
   CI notifications fire only for subsequent transitions, not for the seeded baseline.
 - **Auth modes (`auth_mode`):** Uses the watch owner's connected GitHub credentials (`"app"` or `"token"`), falling back to `"anonymous"` only when no owner credentials exist. Unreadable owner credential stores fail closed and never downgrade to anonymous requests.
-- **Health notices:** Both delivery modes post passive failure and recovery notices for GitHub poll errors, even when the successful poll closes the watch.
+- **Health notices:** Both delivery modes post a passive notice on the second consecutive GitHub poll failure and a recovery notice on the next successful poll, even if it closes the watch.
+  An isolated failure and its recovery are silent.
 - **Auto-disable (`pr_closed`):** When `auto_disable_on_close=True` (default), closing or merging the PR disables the watch with `disabled_reason="pr_closed"` once any terminal firing settles (or immediately if close/merge is not subscribed). Retired `pr_closed` watches do not consume `max_reactive_triggers_per_owner` or `max_github_pr_watches_per_owner`, and re-enabling enforces both quotas and silently re-seeds the checkpoint.
 
 External event-source watch turns cannot change triggers, create or change schedules, run pre-approved calls, or mint callbacks. They can still use granted read tools, including listing schedules. Slack watch turns also cannot write to Slack.
