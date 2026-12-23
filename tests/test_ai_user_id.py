@@ -1926,9 +1926,12 @@ class TestUserIdPassthrough:
 
         assert response.text == "Finished the task."
         assert prepare.await_count == 2
-        assert prepare.await_args_list[0].args[0].model_prompt == "test\n\nUse attachment att_1."
-        assert prepare.await_args_list[1].args[0].model_prompt == "Use attachment att_1."
-        assert "Continue the same task" in prepare.await_args_list[1].args[0].prompt
+        first, switched = (call.args[0] for call in prepare.await_args_list)
+        assert first.prompt == switched.prompt == "test"
+        assert first.model_prompt == switched.model_prompt == "test\n\nUse attachment att_1."
+        [notice] = switched.runtime_context_messages
+        assert notice.meta.runtime_event == "notice"
+        assert "Continue the same task" in notice.get_content_string()
         assert run_ids[0] == "run-1"
         assert len(run_ids) == 2
         assert run_ids[1] != "run-1"
