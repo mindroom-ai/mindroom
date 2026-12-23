@@ -35,10 +35,14 @@ describe('HouseFilm', () => {
 
   it('sets the first frame and opens the dialog before starting playback', () => {
     let openOnPlay = false
-    play.mockImplementationOnce(async () => { openOnPlay = dialog().hasAttribute('open') })
+    let posterOnPlay: string | null = null
+    play.mockImplementationOnce(async () => {
+      openOnPlay = dialog().hasAttribute('open')
+      posterOnPlay = film().getAttribute('poster')
+    })
     fireEvent.click(button())
 
-    expect(film()).toHaveAttribute('poster', '/house/film.avif')
+    expect(posterOnPlay).toBe('/house/film.avif')
     expect(openOnPlay).toBe(true)
     expect(play).toHaveBeenCalledTimes(1)
   })
@@ -60,6 +64,18 @@ describe('HouseFilm', () => {
     fireEvent.click(dialog().firstElementChild!)
     expect(dialog()).not.toHaveAttribute('open')
     expect(pause.mock.contexts).toEqual([film()])
+  })
+
+  it('reloads a failed film on reopening, but not on a normal press', () => {
+    const load = jest.spyOn(HTMLMediaElement.prototype, 'load').mockImplementation(() => {})
+    fireEvent.click(button())
+    expect(load).not.toHaveBeenCalled()
+
+    Object.defineProperty(film(), 'error', { value: { code: 2 } })
+    fireEvent.click(within(dialog()).getByRole('button', { name: 'Close the film' }))
+    fireEvent.click(button())
+
+    expect(load.mock.contexts).toEqual([film()])
   })
 
   it('pauses another video before starting the house film', () => {

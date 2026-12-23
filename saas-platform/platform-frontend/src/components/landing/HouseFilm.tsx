@@ -22,6 +22,8 @@ export function HouseFilm({ className }: { className: string }) {
           // Browsers fetch a poster even in a closed dialog, so set it on the click.
           video.poster = '/house/film.avif'
           dialogRef.current?.showModal()
+          // Playback cannot retry a failed load.
+          if (video.error) video.load()
           // If playback is blocked, leave the native controls available.
           video.play().catch(() => {})
         }}
@@ -34,7 +36,7 @@ export function HouseFilm({ className }: { className: string }) {
         ref={dialogRef}
         aria-label="The MindRoom film"
         onClose={() => videoRef.current?.pause()}
-        className="size-full max-h-none max-w-none overscroll-contain bg-night/95 [--focus-ring:var(--color-brand-200)] backdrop:bg-transparent open:grid open:place-items-center landscape:px-14"
+        className="size-full max-h-none max-w-none bg-night/95 [--focus-ring:var(--color-brand-200)] backdrop:bg-transparent open:grid open:place-items-center landscape:px-16"
       >
         <div className="absolute inset-0" onClick={() => dialogRef.current?.close()} />
         <video
