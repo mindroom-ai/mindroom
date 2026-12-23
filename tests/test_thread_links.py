@@ -42,9 +42,17 @@ async def test_catalog_offers_action_scoped_thread_links(context: ToolRuntimeCon
     assert set(toolkit.functions) == {"thread_links"}
 
 
-async def test_tool_writes_local_halves_once_and_can_unlink_either_way(server: ThreadLinksMatrix) -> None:
-    """An incomplete write stays invisible and a complete pair works in default shared-history rooms."""
+@pytest.mark.parametrize("audience", ["matching", "different-members", "world-readable"])
+async def test_tool_writes_local_halves_once_and_can_unlink_either_way(
+    server: ThreadLinksMatrix,
+    audience: str,
+) -> None:
+    """An incomplete write stays invisible and a complete pair works regardless of the audiences."""
     work, notes = server.rooms
+    if audience != "matching":
+        server.add_distinct_members()
+    if audience == "world-readable":
+        server.rooms[work].history_visibility = "world_readable"
     await server.message(work, "$planning")
     await server.message(notes, "$notes")
     await server.message(notes, "$reply", **{"m.relates_to": {"rel_type": "m.thread", "event_id": "$notes"}})
@@ -81,6 +89,8 @@ async def test_tool_writes_local_halves_once_and_can_unlink_either_way(server: T
         }
     assert (await server.tool())["links"] == []
     assert not (await server.tool("unlink", room_id=work, thread_id="$planning"))["changed"]
+    server.context = replace(server.context, target=MessageTarget.resolve(work, "$planning", None))
+    assert (await server.tool())["links"] == []
 
 
 async def test_links_room_v3_event_ids(server: ThreadLinksMatrix) -> None:
@@ -247,7 +257,7 @@ async def test_ignores_self_link_markers(server: ThreadLinksMatrix) -> None:
 
 @pytest.mark.parametrize(
     "denial",
-    ["requester-left", "new-reader", "old-root", "old-marker", "unknown", "contact", "public-output"],
+    ["requester-left", "agent-left", "old-root", "old-marker", "unknown", "contact"],
 )
 async def test_cross_room_list_withholds_inaccessible_links(server: ThreadLinksMatrix, denial: str) -> None:
     """Neither roots nor old markers can be disclosed by a targeted or broad list."""
@@ -260,27 +270,15 @@ async def test_cross_room_list_withholds_inaccessible_links(server: ThreadLinksM
     assert (await server.tool(**target))["links"]
     state = room_state_from_room(server.rooms[notes])
     server.state_overrides[notes] = state
-    if denial == "requester-left":
-        state.events = [event for event in state.events if event.get("state_key") != server.context.requester_id]
-    elif denial == "new-reader":
-        server.rooms[work].add_member("@actual_code:localhost", "Code", None)
+    if denial in ("requester-left", "agent-left"):
+        user_id = server.context.requester_id if denial == "requester-left" else server.context.client.user_id
+        state.events = [event for event in state.events if event.get("state_key") != user_id]
     elif denial in ("old-root", "old-marker"):
-        state.events.append(
-            {
-                "type": "m.room.history_visibility",
-                "state_key": "",
-                "origin_server_ts": 5,
-                "content": {"history_visibility": "joined"},
-            },
-        )
-        member = next(event for event in state.events if event.get("state_key") == "@actual_general:localhost")
-        member["origin_server_ts"] = 150
+        _join_at(server, notes, 150)
         if denial == "old-marker":
             server.events[notes, "$notes"]["origin_server_ts"] = 200
     elif denial == "unknown":
         state.events = []
-    elif denial == "public-output":
-        server.rooms[work].history_visibility = "world_readable"
     else:
         record = ContactRecord(
             id="example-contact",
@@ -302,9 +300,15 @@ async def test_cross_room_list_withholds_inaccessible_links(server: ThreadLinksM
     assert not (await server.tool()).get("links")
     targeted = await server.tool(**target)
     assert not targeted.get("links")
-    if denial != "old-marker":
+    if denial == "old-marker":
+        assert targeted["status"] == "ok"
+        assert targeted["links"] == []
+    else:
         assert targeted["status"] == "error"
         assert targeted["message"] == "No accessible current thread or distinct counterpart."
+        assert (await server.tool("link", **target))["status"] == "error"
+    assert not (await server.tool("unlink", **target)).get("changed")
+    assert server.attempts == []
     assert "$notes" not in json.dumps(targeted)
 
 
@@ -456,8 +460,12 @@ async def test_never_writes_plaintext_to_unverified_room(encrypted_server: Threa
     assert server.attempts == []
 
 
-async def test_unlink_does_not_mirror_a_marker_hidden_from_its_local_audience(server: ThreadLinksMatrix) -> None:
-    """A visible root does not make a prior marker visible to a later member."""
+@pytest.mark.parametrize("peer_full", [False, True], ids=["has-space", "at-limit"])
+async def test_unlink_mirrors_when_peer_has_space_even_if_a_later_member_cannot_see_its_marker(
+    server: ThreadLinksMatrix,
+    peer_full: bool,
+) -> None:
+    """Only capacity, not a late joiner, can prevent mirroring a readable link."""
     work, notes = server.rooms
     await server.message(work, "$planning")
     await server.message(notes, "$notes")
@@ -470,8 +478,12 @@ async def test_unlink_does_not_mirror_a_marker_hidden_from_its_local_audience(se
     next(event for event in state.events if event.get("state_key") == late)["origin_server_ts"] = 250
     server.state_overrides[notes] = state
     server.events[notes, "$notes"]["origin_server_ts"] = 300
+    if peer_full:
+        marker = server.fixture["manualHalves"][1]
+        for i in range(98):
+            await server.ingest({**marker, "event_id": f"$malformed-{i}", "content": {**marker["content"], "v": 0}})
     assert (await server.tool("unlink", room_id=notes, thread_id="$notes"))["changed"]
-    assert [room for room, _, _ in server.attempts] == [work]
+    assert [room for room, _, _ in server.attempts] == ([work] if peer_full else [work, notes])
     assert (await server.tool())["links"] == []
 
 
@@ -544,26 +556,18 @@ async def test_link_writes_reserve_unlinks_within_raw_relation_limit(server: Thr
     assert not (await server.tool("unlink", thread_id="$second"))["changed"]  # Exactly 99, still complete.
 
 
-@pytest.mark.parametrize("joined", [True, False])
-async def test_cross_room_list_checks_live_audience_with_lazy_membership(
-    server: ThreadLinksMatrix,
-    joined: bool,
-) -> None:
-    """An audience member missing from Sliding Sync may still be joined at the server."""
-    work, notes = server.rooms
-    reader = "@reader:example.org"
-    server.rooms[work].add_member(reader, "Reader", None)
-    counterpart = server.rooms[notes]
-    if joined:
-        counterpart.add_member(reader, "Reader", None)
-    server.state_overrides[notes] = room_state_from_room(counterpart)
-    counterpart.members_synced = False
-    counterpart.users.pop(reader, None)
+async def test_same_room_link_ignores_a_late_joiners_history(server: ThreadLinksMatrix) -> None:
+    """A join cutoff for someone other than the requester does not hide a root or marker."""
+    work, _ = server.rooms
     await server.message(work, "$planning")
-    await server.message(notes, "$notes")
-    for half in server.fixture["manualHalves"]:
-        await server.ingest(half)
-    expected = [{"room_id": notes, "thread_id": "$notes"}] if joined else []
-    targeted = await server.tool(room_id=notes, thread_id="$notes")
-    assert targeted.get("links", []) == expected
-    assert (await server.tool())["links"] == expected
+    await server.message(work, "$same-room")
+    late = "@late:example.org"
+    server.rooms[work].add_member(late, "Late", None)
+    _join_at(server, work, 50)
+    next(event for event in server.state_overrides[work].events if event.get("state_key") == late)[
+        "origin_server_ts"
+    ] = 200
+    assert (await server.tool("link", thread_id="$same-room"))["changed"]
+    assert (await server.tool())["links"] == [{"room_id": work, "thread_id": "$same-room"}]
+    assert (await server.tool("unlink", thread_id="$same-room"))["changed"]
+    assert (await server.tool())["links"] == []

@@ -47,11 +47,12 @@ Counts report only the visible results returned.
 `thread_move` also enforces the requester’s room history visibility: it only copies a source thread the requester can read in full.
 It does not copy thread tags to the destination.
 Tags stay on the source thread, where resolving it ends any active snooze.
-Agent-side thread-link reads and writes, including automatic links after `matrix_message` sends, require a human requester joined to both rooms.
-Agent reads and writes verify that both roots and the markers used as evidence fall within the requester’s and output audience’s Matrix history visibility, not that those users have the historical encryption keys.
-V2 link markers record the opposite room ID and thread root ID in room history without copying message text.
+Agent-side thread-link reads and writes, including automatic links after `matrix_message` sends, require both the agent and the original human requester to be currently joined to both rooms and stay within the tool’s room policy scope.
+The requester must be able to see both roots and the markers used as evidence under Matrix history visibility; the audiences of the rooms do not have to match.
+Members who can read a link marker can see the other room’s ID and thread root ID even if they aren’t in that room; the marker contains no message text or room name.
+An authorized agent can list those IDs, but a link grants no access to the other room or its messages.
 A link from an encrypted room to an unencrypted room stores the encrypted room’s ID and thread root ID in the clear in the unencrypted room.
-Unlink markers carry no peer selectors, and MindRoom mirrors them only where the audience could read the original marker.
+Unlink markers carry no peer selectors.
 Contact rooms are excluded.
 
 ## Protecting the primary from worker code

@@ -33,16 +33,20 @@ async def _message(server: ThreadLinksMatrix, **args: Any) -> dict[str, Any]:  #
         return json.loads(await MatrixMessageTools().matrix_message(**args))
 
 
-@pytest.mark.parametrize("remote", [False, True])
+@pytest.mark.parametrize("destination", ["same-room", "different-members", "world-readable"])
 @pytest.mark.parametrize("new_thread", [False, True])
 async def test_successful_sends_share_the_tool_pair_and_can_be_unlinked(
     server: ThreadLinksMatrix,
-    remote: bool,
+    destination: str,
     new_thread: bool,
 ) -> None:
     """A send creates the same silent, deduplicated pair that the tool reads and removes."""
     work, notes = server.rooms
-    dest = notes if remote else work
+    dest = work if destination == "same-room" else notes
+    if dest == notes:
+        server.add_distinct_members()
+    if destination == "world-readable":
+        server.rooms[dest].history_visibility = "world_readable"
     await server.message(work, "$planning")
     await server.message(dest, "$notes")
     server.context = replace(server.context, turn_restrictions=TurnRestrictions(frozenset({"slack_write"})))
@@ -98,7 +102,7 @@ async def test_encrypted_send_automatically_links_threads(encrypted_server: Thre
     assert (await server.tool())["links"] == [{"room_id": notes, "thread_id": result["event_id"]}]
 
 
-@pytest.mark.parametrize("scenario", ["timeline", "ordinary-reply", "source-timeline", "not-a-root", "privacy"])
+@pytest.mark.parametrize("scenario", ["timeline", "ordinary-reply", "source-timeline", "not-a-root"])
 async def test_sends_without_two_authorized_distinct_roots_do_not_link(
     server: ThreadLinksMatrix,
     scenario: str,
@@ -116,8 +120,6 @@ async def test_sends_without_two_authorized_distinct_roots_do_not_link(
         server.context = replace(server.context, target=MessageTarget.resolve(work, None, None))
     elif scenario == "not-a-root":
         server.context = replace(server.context, target=MessageTarget.resolve(work, "$missing", None))
-    else:
-        server.rooms[notes].add_member("@other:example.org", "Other", None)
     result = await _message(server, action="send", room_id=dest, thread_id=target, message="Allowed message")
     assert result["status"] == "ok", result
     assert [kind for _, kind, _ in server.attempts] == ["m.room.message"]
