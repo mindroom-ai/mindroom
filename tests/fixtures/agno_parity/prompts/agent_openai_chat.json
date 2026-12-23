@@ -187,6 +187,10 @@
                 "type": "string",
                 "description": "Follow-up instructions or question."
               },
+              "model": {
+                "type": "string",
+                "description": "Switch this child from this turn on (name or name@level, as in run_subagent)."
+              },
               "mindroom_output_path": {
                 "anyOf": [
                   {
@@ -246,7 +250,7 @@
         },
         {
           "name": "run_subagent",
-          "description": "Fresh child; allowed: researcher. Keeps configured tools/workspace/memory, not this conversation. Waits inline; no new Matrix thread. Returns answer, stable subagent ID and audit ref. Continue with continue_subagent; model/mode/prompt persist. Matrix approvals pause the child.",
+          "description": "New child; allowed: researcher. Keeps configured tools/workspace/memory, not this conversation. Waits inline; no new Matrix thread. Returns answer, stable subagent ID and audit ref. Continue with continue_subagent. Matrix approvals pause the child.",
           "parameters": {
             "type": "object",
             "properties": {
@@ -269,6 +273,14 @@
               "max_cost_usd": {
                 "type": "number",
                 "description": "Optional USD limit for this child turn, checked between model requests."
+              },
+              "fork_of": {
+                "type": "string",
+                "description": "Settled subagent ID or prefix. Copies completed turns; keeps model, mode, and persona unless overridden."
+              },
+              "at_turn": {
+                "type": "integer",
+                "description": "Last completed turn to copy (1-based; omit for all)."
               },
               "mindroom_output_path": {
                 "anyOf": [

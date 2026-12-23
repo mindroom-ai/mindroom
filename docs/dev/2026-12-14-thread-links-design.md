@@ -24,13 +24,21 @@ A keyed send replay does not create links or repair missing halves.
 Pairing is bounded and best-effort; it runs after delivery and outside the keyed-send lock so marker I/O cannot block another send's receipt.
 Fork history and pasted links do not create links.
 
-Agent operations require policy scope and a snapshot showing both rooms unencrypted and the original human requester joined to both.
+Agent operations require policy scope, known encryption state, and a snapshot showing the original human requester joined to both rooms.
 V2 link markers intentionally store raw peer room and thread root IDs, not conversation text.
-Reads and writes still check that the current requester and output audience, including managed agents, can read both roots and the markers used as evidence.
+Encrypted rooms use the same V2 payload inside `m.room.encrypted`, with `m.relates_to` and push suppression on the envelope.
+Reads and writes check Matrix history visibility for the current requester and output audience, including managed agents, for both roots and the markers used as evidence.
 Because each half names the opposite root, a link write requires both audiences to be able to read both roots.
-There is no atomic guard against membership, encryption, or history policy changes between the snapshot and marker writes.
+Before creating a pair, verify that nio can write in both rooms so a stale encryption cache does not leave a lone half.
+If a snapshot reports encryption but nio has not synced it, the write fails rather than sending plaintext.
+There is no atomic guard against unseen membership, encryption, or history policy changes between the snapshot and marker writes.
 Mirror an unlink only when its destination can read the original marker.
-Readers use root relations rather than scanning recent room history, so verification does not depend on which rooms are cached or how old a marker is.
+Readers use root relations rather than scanning room history, so verification does not depend on which rooms are cached.
+In encrypted rooms, the reader scans the newest 300 references, matching the Chat window, and counts only readable link markers toward the 100-marker capacity limit.
+Older markers outside that window are not listed, and unrelated references inside it do not consume marker capacity.
+Wire and decrypted relations must agree, and legacy plaintext markers in the window still count.
+Undecryptable markers are skipped, and an undecryptable root cannot be verified.
 An unverified focus is an error, and peers that cannot be verified are omitted from unfiltered lists.
-Verification fails closed at 100 raw marker relations; a new agent link reserves its own marker and one future unlink per outstanding local ID, including incomplete halves.
+Unencrypted rooms retain the typed query and fail closed at 100 returned relations.
+In either room type, a new agent link reserves its own marker and one future unlink per outstanding local ID, including incomplete halves.
 This protects sequential agent writes without an index or persistent state; concurrent or external writes can exhaust the bound.

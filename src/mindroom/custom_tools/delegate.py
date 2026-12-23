@@ -16,6 +16,8 @@ from mindroom.config.worker_backend import scratch_workers_enabled
 from mindroom.custom_tools._model_catalog import format_model_catalog
 from mindroom.delegation.cost import receive_subagent_cost
 from mindroom.delegation.direct import run_direct_child_turn
+from mindroom.delegation.fork_policy import SessionForkError
+from mindroom.delegation.forking import seed_fork_child
 from mindroom.delegation.lifecycle import (
     authorize_delegation,
     budget_for_child_admission,
@@ -34,8 +36,8 @@ from mindroom.delegation.steering import (
     SteeringReceipt,
     find_owned_steering_channel,
 )
-from mindroom.delegation.storage import freeze_delegation_storage
-from mindroom.delegation.targets import minimal_mode_refusal, resolve_follow_up_target, resolve_fresh_target
+from mindroom.delegation.storage import delegation_storage_matches
+from mindroom.delegation.targets import minimal_mode_refusal, resolve_follow_up_target, resolve_run_subagent_target
 from mindroom.delegation.workers import (
     dedicated_worker_refusal,
     parse_delegation_sandbox,
@@ -64,6 +66,7 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.delegation.forking import SubagentForkCut
     from mindroom.delegation.state import DelegationChild, DelegationExecutor, SubagentPersona
     from mindroom.delegation.steering import SteeringChannel
     from mindroom.delegation.targets import DelegationTarget
@@ -167,7 +170,7 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
             self_copy=self._authoring,
         )
         note = (
-            f"Omit model on self-copies to use {default} unless the profile sets it."
+            f"Fresh self-copy default: {default} (unless the profile sets it)."
             if self._authoring and default is not None
             else ""
         )
@@ -257,10 +260,10 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
             mode = "No new Matrix thread. " if not mode else "Waits inline; no new Matrix thread. "
         workspace = " except in dedicated scratch" if self._scratch_workers and self._dedicated_workers else ""
         return (
-            f"Fresh child; allowed: {available_targets}. "
+            f"New child; allowed: {available_targets}. "
             f"Keeps configured tools/workspace/memory{workspace}, not this conversation. "
-            f"{mode}Returns answer, stable subagent ID and audit ref. Continue with continue_subagent; "
-            "model/mode/prompt persist." + (" Matrix approvals pause the child." if matrix else "")
+            f"{mode}Returns answer, stable subagent ID and audit ref. Continue with continue_subagent. "
+            + ("Matrix approvals pause the child." if matrix else "")
         )
 
     async def run_subagent(
@@ -268,7 +271,7 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
         task: str,
         agent_name: str | None = None,
         model: str | None = None,
-        minimal: bool = False,
+        minimal: bool | None = None,
         system_prompt: str | None = None,
         tools: list[str] | None = None,
         skills: list[str] | None = None,
@@ -282,6 +285,8 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
         *,
         title: str | None = None,
         max_cost_usd: float | None = None,
+        fork_of: str | None = None,
+        at_turn: int | None = None,
     ) -> str | ToolOutcome | ToolOutputFileHandled:
         """Run a fresh subagent and return its response.
 
@@ -303,6 +308,8 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
             mount_read_only: Read-only mount (requires mount_dir).
             title: 3-6 word title shown to observers.
             max_cost_usd: Optional USD limit for this child turn, checked between model requests.
+            fork_of: Settled subagent ID or prefix. Copies completed turns; keeps model, mode, and persona unless overridden.
+            at_turn: Last completed turn to copy (1-based; omit for all).
 
         """
         return await self._run_direct(
@@ -324,6 +331,8 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
                 "mount_dir": mount_dir,
                 "mount_read_only": mount_read_only,
                 "max_cost_usd": max_cost_usd,
+                "fork_of": fork_of,
+                "at_turn": at_turn,
             },
         )
 
@@ -335,7 +344,12 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
             raise RuntimeError(msg)
         return identity
 
-    async def continue_subagent(self, subagent_id: str, message: str) -> str | ToolOutcome | ToolOutputFileHandled:
+    async def continue_subagent(
+        self,
+        subagent_id: str,
+        message: str,
+        model: str | None = None,
+    ) -> str | ToolOutcome | ToolOutputFileHandled:
         """Send a follow-up to an existing subagent and wait for its answer.
 
         Reuses history, tools, workspace, and memory; `subagent_id` belongs to this caller and conversation and persists across restarts (wait for prior turn/approvals first; current permissions apply). Returns answer, same subagent ID, and new audit ref.
@@ -343,12 +357,16 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
         Args:
             subagent_id: Subagent ID (or unique >=8-hex prefix) from run_subagent/continue_subagent.
             message: Follow-up instructions or question.
+            model: Switch this child from this turn on (name or name@level, as in run_subagent).
 
         Returns:
             The child's answer, stable subagent ID, and this turn's audit reference, or an error.
 
         """
-        return await self._run_direct(CONTINUE_SUBAGENT, {"subagent_id": subagent_id, "message": message})
+        return await self._run_direct(
+            CONTINUE_SUBAGENT,
+            {"subagent_id": subagent_id, "message": message, "model": model},
+        )
 
     async def steer_subagent(self, subagent_id: str, message: str) -> str:
         """Queue context or redirection for a running subagent's next model step without cancelling or losing progress.
@@ -397,8 +415,7 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
         )
         if isinstance(auth, str):
             return auth
-        bindings = channel.storage_bindings
-        if any(name not in auth.agents for name in bindings) or bindings != freeze_delegation_storage(auth, bindings):
+        if not delegation_storage_matches(auth, channel.storage_bindings):
             return "Subagent storage scope changed; cannot steer this subagent."
         outcome = channel.enqueue(message)
         if isinstance(outcome, SteeringReceipt):
@@ -474,9 +491,11 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
         prepared = await self._prepare(function_name, arguments)
         if isinstance(prepared, str):
             return prepared
-        child, config, parent_run_id = prepared
+        child, config, parent_run_id, fork = prepared
         if function_name == CONTINUE_SUBAGENT:
             arguments = {**arguments, "subagent_id": child.subagent_id}
+        if fork is not None:
+            arguments = {**arguments, "fork_of": fork.source_subagent_id}
         return executor.build_job(
             child,
             job_id=job_id,
@@ -489,6 +508,7 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
             config=config,
             runtime_paths=self._runtime_paths,
             refresh_scheduler=self._refresh_scheduler,
+            fork=fork,
         )
 
     async def _target(self, function_name: str, arguments: Mapping[str, object]) -> DelegationTarget | str:
@@ -501,9 +521,10 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
                 runtime_paths=self._runtime_paths,
                 depth=self._delegation_depth,
             )
-        return resolve_fresh_target(
+        return await resolve_run_subagent_target(
             arguments,
             caller_name=self._agent_name,
+            owner=current_execution_identity(),
             config=self._config,
             runtime_paths=self._runtime_paths,
             depth=self._delegation_depth,
@@ -515,8 +536,8 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
         self,
         function_name: str,
         arguments: Mapping[str, object],
-    ) -> tuple[DelegationChild, Config, str | None] | str:
-        """Resolve and authorize one call's child and prepare its turn: the child, its live config, and parent run."""
+    ) -> tuple[DelegationChild, Config, str | None, SubagentForkCut | None] | str:
+        """Authorize and prepare the turn, including any history to copy before it starts."""
         budget, remaining, scope_key = budget_for_child_admission(self._config)
         if budget is not None and remaining <= 0:
             return budget.child_refusal(scope_key)
@@ -536,7 +557,7 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
             execution_identity=self._execution_identity,
             depth=self._delegation_depth,
             model=target.model,
-            saved_model=target.previous_child.requested_model_name if target.previous_child is not None else None,
+            saved_model=target.saved_model,
         )
         if isinstance(config, str):
             return config
@@ -581,8 +602,9 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
             worker_resource_profile=target.resource_profile,
             worker_sandbox=target.sandbox,
             max_cost_usd=max_cost_usd,
+            fork=target.fork,
         )
-        return child, config, parent.context.run_id if parent is not None else None
+        return child, config, parent.context.run_id if parent is not None else None, target.fork
 
     async def _run_direct(
         self,
@@ -597,8 +619,10 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
         if executor is None or executor.run_direct_child is None:
             msg = "Direct delegation requires a direct child response runner"
             raise RuntimeError(msg)
-        child, config, parent_run_id = prepared
+        child, config, parent_run_id, fork = prepared
         try:
+            if fork is not None:
+                await seed_fork_child(child, fork, config, self._runtime_paths)
             result = await run_direct_child_turn(
                 child,
                 owner=self._caller_identity(),
@@ -608,7 +632,7 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
                 refresh_scheduler=self._refresh_scheduler,
                 run_child=executor.run_direct_child,
             )
-        except SubagentSessionError as error:
+        except (SessionForkError, SubagentSessionError) as error:
             return ToolOutcome(content=str(error), is_error=True)
         # The turn that made this call receives what the settled child cost.
         direct = child if self._delegation_depth else None

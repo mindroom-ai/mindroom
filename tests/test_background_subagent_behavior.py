@@ -8,11 +8,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 import time
 from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass, field, replace
 from typing import TYPE_CHECKING, Any
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from structlog.testing import capture_logs
@@ -30,11 +31,13 @@ from mindroom.delegation import recovery as delegation_recovery
 from mindroom.delegation.activity import ActivityFeed
 from mindroom.delegation.background import delegation_child
 from mindroom.delegation.continuation import _calls_account
+from mindroom.delegation.hooks import after_delegation as hooks_after_delegation
 from mindroom.delegation.hooks import before_delegation as hooks_before_delegation
 from mindroom.delegation.lifecycle import reserve_child_turn
 from mindroom.delegation.recovery import read_child_run
 from mindroom.delegation.sessions import SUBAGENT_BUSY, SubagentSessionError
-from mindroom.delegation.state import RESTART_INTERRUPTION_REASON, TERMINAL_CHILD_STATUSES
+from mindroom.delegation.state import RESTART_INTERRUPTION_REASON, TERMINAL_CHILD_STATUSES, child_execution_identity
+from mindroom.delegation.storage import open_child_storage
 from mindroom.delegation.targets import resolve_follow_up_target
 from mindroom.event_journal.approval_calls import BackgroundApprovalDecision, CallKey, tool_job_run_id
 from mindroom.event_journal.approval_cards import ApprovalDecisionMetadata
@@ -48,6 +51,7 @@ from mindroom.reactive_triggers.store import ReactiveTriggerStoreError
 from mindroom.response_sources import ResponseSources
 from mindroom.response_turn import pending_approval_requirements
 from mindroom.runtime_resolution import resolve_agent_runtime
+from mindroom.session_storage import store as conversation_store
 from mindroom.tool_jobs.client_cancel import cancel_stopped_reply_jobs
 from mindroom.tool_jobs.control import current_job_id
 from mindroom.tool_jobs.conversation import current_source_turn
@@ -60,7 +64,13 @@ from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_function import POLICY_CONFIRMATION_APPROVAL_TYPE
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from tests.access_schema_support import with_responder_access
-from tests.delegation_helpers import ScriptedAgents, _delegate_runtime_context, _runtime_paths, registered_report_tool
+from tests.delegation_helpers import (
+    ScriptedAgents,
+    _delegate_runtime_context,
+    _runtime_paths,
+    registered_report_tool,
+    subagent_id_from_result,
+)
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.reply_span_helpers import reply_span, seed_finished_reply
 from tests.scripted_agent_helpers import PROBE_TOOL, registered_probe_tools
@@ -91,7 +101,7 @@ if TYPE_CHECKING:
     from mindroom.approval.tool_approval import BackgroundScriptToolOrigin
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.delegation.state import DelegationChild
+    from mindroom.delegation.state import DelegationChild, DelegationHookState
     from mindroom.delegation.targets import DelegationTarget
     from mindroom.reply_scope import SpanHandle
     from mindroom.tool_jobs.runtime import BackgroundJob
@@ -313,9 +323,9 @@ async def test_a_waiting_parent_reads_the_childs_answer_and_a_follow_up_continue
     await conversation.open(answer("First answer"), answer("Second answer"))
     try:
         reply = await conversation.reply(_delegate("first"), answer("Done"))
-        first = json.loads(str(answer_of(reply, "first").content))
-        assert first["result"] == "First answer"
-        subagent_id = first["receipt"].rsplit("Subagent ID: ", 1)[1].strip()
+        first = answer_of(reply, "first").content
+        assert json.loads(str(first))["result"] == "First answer"
+        subagent_id = subagent_id_from_result(first)
         follow_up = calls(tool_call("continue_subagent", "again", subagent_id=subagent_id, message="And now?"))
         second = json.loads(str(answer_of(await conversation.reply(follow_up, answer("Done")), "again").content))
         assert second["result"] == "Second answer"
@@ -1545,6 +1555,146 @@ async def test_a_subagent_that_restarts_keep_cutting_short_stops_continuing(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("veto", [False, True], ids=["copy-fails", "hook-veto"])
+async def test_fork_job_does_not_leave_history_if_it_cannot_start(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    veto: bool,
+) -> None:
+    """A veto saves nothing, and a failed save runs the after hook and ends the job cleanly."""
+    conversation = _Conversation(tmp_path, monkeypatch)
+    conversation.config.models["default"] = ModelConfig(provider="openai", id="test-source")
+    await conversation.open(answer("Source evidence"), answer("More evidence"))
+    try:
+        source = await conversation.reply(_delegate("source"), answer("Source ready"))
+        subagent_id = subagent_id_from_result(answer_of(source, "source").content)
+        follow_up = tool_call("continue_subagent", "next", subagent_id=subagent_id, message="Find more")
+        await conversation.reply(calls(follow_up), answer("Source done"))
+        write = conversation_store._write_run
+        seed_writes = []
+
+        def refuse_second(*args: Any, **kwargs: Any) -> object:  # noqa: ANN401 - forward the storage writer's arguments
+            session_id = args[2]
+            if session_id.startswith("delegate:"):
+                seed_writes.append(session_id)
+                if len(seed_writes) == 2:
+                    msg = "test second seed write failure"
+                    raise sqlite3.OperationalError(msg)
+            return write(*args, **kwargs)
+
+        monkeypatch.setattr(conversation_store, "_write_run", refuse_second)
+        after = AsyncMock(wraps=hooks_after_delegation)
+        monkeypatch.setattr(delegation_execution, "after_delegation", after)
+        if veto:
+
+            async def block(**kwargs: Any) -> DelegationHookState:  # noqa: ANN401 - forward the hook's argument map
+                state = await hooks_before_delegation(**kwargs)
+                state.blocked_result = "Fork vetoed."
+                return state
+
+            monkeypatch.setattr(delegation_execution, "before_delegation", block)
+        fork = tool_call(
+            "run_subagent",
+            "fork",
+            task="Branch",
+            agent_name="code",
+            fork_of=subagent_id,
+            background_after=0,
+        )
+        response = await conversation.reply(calls(fork), answer("Parent done"))
+        payload = str(answer_of(response, "fork").content)
+        # A fast failure may reach the parent directly rather than releasing its wait with an ID.
+        [job] = [
+            job for job in conversation.runtime.retained_jobs() if delegation_child(job).subagent_id != subagent_id
+        ]
+        await wait_for_status(conversation.runtime, job.job_id, "failed")
+        job = await conversation.job(job.job_id)
+        assert job.result == ("Fork vetoed." if veto else "Cannot fork: could not save the copied history.")
+        assert job.job_id in payload or job.result in payload
+        after.assert_awaited_once()
+        child = delegation_child(job)
+        assert seed_writes == ([] if veto else [child.session_id, child.session_id])
+        store = open_child_storage(conversation.config, conversation.paths, child_execution_identity(child))
+        assert store.load_session(child.session_id) is None
+        assert len(conversation.agents.models["code"].requests) == 2
+    finally:
+        await conversation.close()
+
+
+@pytest.mark.asyncio
+async def test_fork_history_is_durable_when_the_job_first_reserves_its_handle(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A crash just after reservation can continue the job, but only with its copied history."""
+    conversation = _Conversation(tmp_path, monkeypatch)
+    conversation.config.models["default"] = ModelConfig(provider="openai", id="test-source")
+    conversation.config.models["other"] = ModelConfig(provider="anthropic", id="test-branch")
+    caller = conversation.config.agents["leader"]
+    caller.allowed_subagent_models = ["default"]
+    await conversation.open(answer("Source evidence"), answer("After restart"), answer("Switched"))
+    reserved = asyncio.Event()
+    copied = []
+
+    async def stop_after_reservation(
+        child: DelegationChild,
+        *,
+        owner: ToolExecutionIdentity,
+        runtime_paths: RuntimePaths,
+    ) -> None:
+        await reserve_child_turn(child, owner=owner, runtime_paths=runtime_paths)
+        store = open_child_storage(conversation.config, conversation.paths, child_execution_identity(child))
+        copied.extend(
+            m.content for run in store.list_runs(child.session_id) for m in run.messages if m.role == "assistant"
+        )
+        reserved.set()
+        await asyncio.Event().wait()
+
+    try:
+        source = await conversation.reply(_delegate("source"), answer("Source ready"))
+        subagent_id = subagent_id_from_result(answer_of(source, "source").content)
+        with monkeypatch.context() as patch:
+            patch.setattr(delegation_execution, "reserve_child_turn", stop_after_reservation)
+            fork_call = tool_call(
+                "run_subagent",
+                "fork",
+                task="Use the evidence",
+                agent_name="code",
+                fork_of=subagent_id,
+                background_after=0,
+            )
+            fork = await conversation.reply(calls(fork_call), answer("Fork launched"))
+            job_id = json.loads(str(answer_of(fork, "fork").content))["job_id"]
+            await asyncio.wait_for(reserved.wait(), JOB_TEST_TIMEOUT)
+            assert copied == ["Source evidence"]
+        await conversation.kill(settle=False)
+        await wait_for_status(conversation.runtime, job_id, "completed")
+        job = await conversation.job(job_id)
+        assert str(job.result).startswith("After restart")
+        assert job.adapter["restart_continuations"] == 1
+        request = conversation.agents.models["code"].requests[-1]
+        assert [m.content for m in request.messages if m.role == "assistant"] == ["Source evidence"]
+        follow = calls(
+            tool_call(
+                "continue_subagent",
+                "switch",
+                subagent_id=job.adapter["child"]["subagent_id"],
+                message="Switch",
+                model="other",
+            ),
+        )
+        denied = await conversation.reply(follow, answer("Denied"))
+        assert "model is not allowed" in str(answer_of(denied, "switch").content)
+        assert len(conversation.agents.models["code"].requests) == 2
+        caller.allowed_subagent_models = ["default", "other"]
+        switched = await conversation.reply(follow, answer("Allowed"))
+        assert "Switched" in str(answer_of(switched, "switch").content)
+        assert "other" in conversation.agents.built_models
+    finally:
+        await conversation.close()
+
+
+@pytest.mark.asyncio
 async def test_a_restart_before_the_continuation_reserved_its_turn_continues_the_job_once(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2041,8 +2191,7 @@ async def test_two_follow_ups_to_one_subagent_in_one_step_run_once(
     await conversation.open(answer("First answer"), [Await(release.wait), *answer("Follow-up answer")], answer("Never"))
     try:
         reply = await conversation.reply(_delegate("first"), answer("Done"))
-        first = json.loads(str(answer_of(reply, "first").content))
-        subagent_id = first["receipt"].rsplit("Subagent ID: ", 1)[1].strip()
+        subagent_id = subagent_id_from_result(answer_of(reply, "first").content)
         monkeypatch.setattr(delegate_tools, "resolve_follow_up_target", resolve_together)
         monkeypatch.setattr(delegation_execution, "reserve_child_turn", reserve_new)
         record = await conversation.reply(
