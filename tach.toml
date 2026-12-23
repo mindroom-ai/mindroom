@@ -3010,6 +3010,9 @@ depends_on = [
     "mindroom.agent_descriptions",
     "mindroom.custom_tools._model_catalog",
     "mindroom.delegation.direct",
+    "mindroom.delegation.background",
+    "mindroom.delegation.fork_policy",
+    "mindroom.delegation.forking",
     "mindroom.delegation.lifecycle",
     "mindroom.delegation.personas",
     "mindroom.delegation.sessions",
@@ -14746,7 +14749,13 @@ depends_on = [
     "mindroom.session_storage.types",
     "mindroom.usage.turn",
 ]
-visibility = ["mindroom.delegation.targets", "mindroom.workflow_runs.agent_nodes", "mindroom.workflow_runs.session_forks"]
+visibility = [
+    "mindroom.custom_tools.delegate",
+    "mindroom.delegation.execution",
+    "mindroom.delegation.targets",
+    "mindroom.workflow_runs.agent_nodes",
+    "mindroom.workflow_runs.session_forks",
+]
 
 [[modules]]
 path = "mindroom.delegation.fork_policy"
@@ -14754,6 +14763,7 @@ depends_on = ["mindroom.delegation.state", "mindroom.delegation.storage", "mindr
 visibility = [
     "mindroom.ai",
     "mindroom.delegation.execution",
+    "mindroom.custom_tools.delegate",
     "mindroom.delegation.forking",
     "mindroom.delegation.targets",
     "mindroom.delegation.workers",
@@ -14807,6 +14817,7 @@ depends_on = [
     "mindroom.turn_model",
     "mindroom.delegation.cost",
     "mindroom.delegation.fork_policy",
+    "mindroom.delegation.forking",
     "mindroom.logging_config",
     "mindroom.redaction",
     "mindroom.workers.placements",
@@ -16418,6 +16429,7 @@ depends_on = [
     "mindroom.logging_config",
 ]
 visibility = [
+    "mindroom.custom_tools.delegate",
     "mindroom.delegation.execution",
     "mindroom.delegation.recovery",
     "mindroom.orchestration.tool_job_runtime",

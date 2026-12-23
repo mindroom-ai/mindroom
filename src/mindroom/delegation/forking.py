@@ -35,9 +35,11 @@ __all__ = [
     "copy_refusal_reason",
     "prepare_fork_seed",
     "save_fork_seed",
+    "seed_fork_child",
     "verify_subagent_fork_history",
 ]
 
+_FORK_TURN_CONTINUES = "_fork_turn_continues"
 _HISTORY_UNAVAILABLE = "Cannot fork or continue this branch: its exact session history is unavailable or compacted."
 
 
@@ -124,13 +126,34 @@ async def save_fork_seed(
         raise SessionForkError(_HISTORY_UNAVAILABLE) from exc
 
 
+async def seed_fork_child(child: DelegationChild, cut: SubagentForkCut, config: Config, paths: RuntimePaths) -> None:
+    """Save a new subagent's history before its handle can be recovered."""
+
+    def prepare() -> list[RunRecord]:
+        rows = []
+        for turn in cut.turns:
+            copied = prepare_fork_seed(child, turn)
+            # Keep the boundary on a fork of this fork without inheriting billing links.
+            for run in copied[1:]:
+                run.metadata = {_FORK_TURN_CONTINUES: True}
+            rows.extend(copied)
+        return rows
+
+    runs = await asyncio.to_thread(prepare)
+    try:
+        await save_fork_seed(child, config, paths, runs)
+    except SessionForkError as exc:
+        msg = "Cannot fork subagent: could not save the copied history."
+        raise SessionForkError(msg) from exc
+
+
 @dataclass(frozen=True)
 class SubagentForkCut:
     """A verified prefix of one subagent's completed turns."""
 
     source: DelegationChild
     at_turn: int
-    runs: tuple[RunRecord, ...]
+    turns: tuple[tuple[RunRecord, ...], ...]
 
 
 def _completed_turns(session: ConversationSession, requester_id: str) -> list[list[RunRecord]]:
@@ -148,7 +171,10 @@ def _completed_turns(session: ConversationSession, requester_id: str) -> list[li
         ):
             msg = "Cannot fork subagent: its replay contains an unsettled or mismatched run."
             raise SessionForkError(msg)
-        if not turn_ids.intersection(predecessor_run_ids(run.metadata)):
+        if not turn_ids or not (
+            (run.metadata or {}).get(_FORK_TURN_CONTINUES) is True
+            or turn_ids.intersection(predecessor_run_ids(run.metadata))
+        ):
             turns.append([])
             turn_ids.clear()
         turns[-1].append(run)
@@ -179,13 +205,13 @@ def _read_subagent_fork_history(
     if not 1 <= selected <= len(turns):
         msg = f"Cannot fork subagent at turn {selected}: only {len(turns)} completed turn(s) available."
         raise SessionForkError(msg)
-    runs = tuple(run for turn in turns[:selected] for run in turn)
+    prefix = tuple(tuple(turn) for turn in turns[:selected])
     pruned = history_scope_state_from_metadata(session.metadata).pruned_tool_output_map()
-    for run in runs:
+    for run in (run for turn in prefix for run in turn):
         if reason := copy_refusal_reason(run, pruned):
             msg = f"Cannot fork subagent: its session history contains {reason}."
             raise SessionForkError(msg)
-    return SubagentForkCut(source, selected, runs)
+    return SubagentForkCut(source, selected, prefix)
 
 
 async def verify_subagent_fork_history(

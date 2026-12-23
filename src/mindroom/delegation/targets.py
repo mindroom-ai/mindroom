@@ -159,10 +159,11 @@ async def resolve_delegation_target(
                 execution_identity=caller_identity,
             ).workspace.root
 
-        resolved = resolve_fresh_target(
+        resolved = await resolve_run_subagent_target(
             args,
             retained=retained,
             caller_name=caller_identity.agent_name,
+            owner=caller_identity,
             config=config,
             runtime_paths=runtime_paths,
             depth=depth,
@@ -267,11 +268,12 @@ async def resolve_follow_up_target(
     return lookup.refusal
 
 
-async def resolve_run_subagent_target(
+async def resolve_run_subagent_target(  # noqa: PLR0911
     args: Mapping[str, object],
     *,
     retained: DelegationChild | None = None,
-    owner: ToolExecutionIdentity,
+    caller_name: str,
+    owner: ToolExecutionIdentity | None,
     config: Config,
     runtime_paths: RuntimePaths,
     depth: int,
@@ -288,6 +290,8 @@ async def resolve_run_subagent_target(
         if at_turn is not None:
             return "Cannot delegate: at_turn requires fork_of."
     else:
+        if owner is None:
+            return "Cannot fork subagent: requester authorization is unavailable."
         if not isinstance(fork_of, str) or not fork_of.strip():
             return "Cannot delegate: fork_of must be a subagent ID string."
         if at_turn is not None and (isinstance(at_turn, bool) or not isinstance(at_turn, int) or at_turn < 1):
@@ -312,7 +316,7 @@ async def resolve_run_subagent_target(
         args,
         retained=retained,
         source=source,
-        caller_name=owner.agent_name,
+        caller_name=caller_name,
         config=config,
         runtime_paths=runtime_paths,
         depth=depth,

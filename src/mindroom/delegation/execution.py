@@ -22,7 +22,8 @@ from mindroom.approval.tool_owners import required_approval_tool_names, validate
 from mindroom.delegation.audit import record_undelivered_child_steering
 from mindroom.delegation.background import DELEGATION_VETOED_KEY, child_snapshot, delegation_job, delegation_outcome
 from mindroom.delegation.cost import SubagentCost, receive_subagent_cost, subagent_cost_metadata
-from mindroom.delegation.fork_policy import FORK_POLICY, executed_fork_policy, validate_fork_policy
+from mindroom.delegation.fork_policy import FORK_POLICY, SessionForkError, executed_fork_policy, validate_fork_policy
+from mindroom.delegation.forking import seed_fork_child
 from mindroom.delegation.hooks import after_delegation, before_delegation
 from mindroom.delegation.job_approvals import request_child_approvals
 from mindroom.delegation.lifecycle import (
@@ -1327,13 +1328,17 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
     )
     if isinstance(target, str):
         return resolve_result(target, failed=True)
-    approval_args = (
-        {**(tool.tool_args or {}), "subagent_id": target.previous_child.subagent_id}
+    approval_args = tool.tool_args
+    normalized = (
+        {"subagent_id": target.previous_child.subagent_id}
         if target.previous_child is not None
-        else tool.tool_args
+        else {"fork_of": target.fork.source.subagent_id}
+        if target.fork is not None
+        else {}
     )
-    if target.previous_child is not None:
-        args = {**args, "subagent_id": target.previous_child.subagent_id}
+    if normalized:
+        args = {**args, **normalized}
+        approval_args = {**(approval_args or {}), **normalized}
 
     # Recheck current authorization and output policy, including resumed calls.
     previous_child = retained or target.previous_child
@@ -1448,6 +1453,8 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
             worker_resource_profile=target.resource_profile,
             worker_sandbox=target.sandbox,
             max_cost_usd=max_cost_usd,
+            forked_from_subagent_id=target.fork.source.subagent_id if target.fork else None,
+            forked_at_turn=target.fork.at_turn if target.fork else None,
         )
         state.children.append(child)
     channel = ParentChannelState()
@@ -1464,6 +1471,8 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
             )
             try:
                 if fresh:
+                    if target.fork is not None:
+                        await seed_fork_child(child, target.fork, authorization, runtime_paths)
                     await start_child_turn(
                         child,
                         parent_run_id=caller_run_id,
@@ -1530,13 +1539,12 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
             except Exception as error:
                 # The cause reaches the parent model and the child's record, so credentials in it are redacted.
                 reason = redact_sensitive_text(failure_text(error))
-                await interrupt_child(
-                    child,
-                    config=config,
-                    runtime_paths=runtime_paths,
-                    reason=reason,
-                    status="failed",
+                settle = (
+                    finish_child_turn
+                    if isinstance(error, SessionForkError) and not child.record_locator
+                    else interrupt_child
                 )
+                await settle(child, config=config, runtime_paths=runtime_paths, reason=reason, status="failed")
                 if child_calls is not None and on_event is not None:
                     _settle_pending_child_tools(previous.pending_tools, on_event, reason=reason)
             await persist(state)

@@ -451,7 +451,11 @@ async def test_follow_up_model_override_replaces_the_saved_choice(
     config, paths, owner = restricted_config, _runtime_paths(tmp_path), _identity()
     config.models["plain"] = ModelConfig(provider="anthropic", id="test-alternate")
     set_thread_model_override(
-        paths, thread_id="$thread", model_name="default@high", entity_names=("worker",), config=config
+        paths,
+        thread_id="$thread",
+        model_name="default@high",
+        entity_names=("worker",),
+        config=config,
     )
     child_model = ScriptedModel([answer("First"), answer("Switched"), answer("Still switched")])
     providers = ScriptedAgents({"worker": child_model, "leader": ScriptedModel([])})
@@ -461,12 +465,12 @@ async def test_follow_up_model_override_replaces_the_saved_choice(
     leader = DelegatingLeader(config, paths, owner, providers)
     tools = DelegateTools("leader", paths, config, tmp_path, owner, delegation_executor=default_delegation_executor())
 
-    async def follow(turn: str, **options: object) -> str:
+    async def follow(turn: str, *, model: str | None = None) -> str:
         if native:
-            call = tool_call("continue_subagent", turn, subagent_id=subagent_id, message=turn, **options)
+            call = tool_call("continue_subagent", turn, subagent_id=subagent_id, message=turn, model=model)
             run = await leader.reply(calls(call), answer("Done"), run_id=turn)
             return str(answer_of(run, turn).content)
-        result = await tools._run_direct("continue_subagent", {"subagent_id": subagent_id, "message": turn, **options})
+        result = await tools.continue_subagent(subagent_id, turn, model=model)
         return direct_failure_text(result) if isinstance(result, ToolOutcome) else str(result)
 
     with tool_runtime_context(context):
@@ -547,7 +551,10 @@ def test_tool_schemas_only_add_the_self_copy_note_when_configured(tmp_path: Path
     assert "Omit model on self-copies" not in delegate + workflow
     config.agents["leader"].default_subagent_model = "default"
     note = "Omit model on self-copies to use default unless the profile sets it."
-    assert descriptions() == (f"{delegate} {note}", f"{workflow}\n{note}")
+    assert descriptions() == (
+        f"{delegate} Fresh self-copy default: default (unless the profile sets it).",
+        f"{workflow}\n{note}",
+    )
     config.agents["leader"].delegate_to = ["worker"]
     assert descriptions() == (delegate.replace(" [self-copy default]", ""), f"{workflow}\n{note}")
 

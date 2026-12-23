@@ -204,9 +204,10 @@ class TestDelegateTools:
         """Continuation has two required string arguments, without a conditional target."""
         function = toolkit_offers(tools, "continue_subagent")
         assert function.parameters["required"] == ["subagent_id", "message"]
-        assert set(function.parameters["properties"]) == {"subagent_id", "message"}
+        assert set(function.parameters["properties"]) == {"subagent_id", "message", "model"}
         assert function.parameters["properties"]["subagent_id"]["type"] == "string"
         assert function.parameters["properties"]["message"]["type"] == "string"
+        assert "as in run_subagent" in function.parameters["properties"]["model"]["description"]
 
     def test_instructions_contain_agent_descriptions(self, tools: DelegateTools) -> None:
         """Test that toolkit instructions describe available delegation targets."""
@@ -221,11 +222,10 @@ class TestDelegateTools:
         """Test that the model-visible function description includes delegation targets."""
         function = toolkit_offers(tools, "run_subagent")
         assert function.description is not None
-        assert "Fresh child; allowed: code, research." in function.description
+        assert "New child; allowed: code, research." in function.description
         assert "tools/workspace/memory, not this conversation" in function.description
         assert "Waits inline; no new Matrix thread." in function.description
-        assert "model/mode/prompt persist" in function.description
-        assert "omit/null for yourself if allowed" in function.parameters["properties"]["agent_name"]["description"]
+        assert "omit for source agent or yourself" in function.parameters["properties"]["agent_name"]["description"]
 
     @pytest.mark.asyncio
     async def test_delegate_to_unknown_agent(self, tools: DelegateTools) -> None:

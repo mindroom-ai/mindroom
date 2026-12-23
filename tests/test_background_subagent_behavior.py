@@ -34,7 +34,8 @@ from mindroom.delegation.hooks import before_delegation as hooks_before_delegati
 from mindroom.delegation.lifecycle import reserve_child_turn
 from mindroom.delegation.recovery import read_child_run
 from mindroom.delegation.sessions import SUBAGENT_BUSY, SubagentSessionError
-from mindroom.delegation.state import RESTART_INTERRUPTION_REASON, TERMINAL_CHILD_STATUSES
+from mindroom.delegation.state import RESTART_INTERRUPTION_REASON, TERMINAL_CHILD_STATUSES, child_execution_identity
+from mindroom.delegation.storage import open_child_storage
 from mindroom.delegation.targets import resolve_follow_up_target
 from mindroom.event_journal.approval_calls import BackgroundApprovalDecision, CallKey, tool_job_run_id
 from mindroom.event_journal.approval_cards import ApprovalDecisionMetadata
@@ -1542,6 +1543,60 @@ async def test_a_subagent_that_restarts_keep_cutting_short_stops_continuing(
             assert len(conversation.agents.models["code"].requests) == 3
         finally:
             await conversation.close()
+
+
+@pytest.mark.asyncio
+async def test_fork_history_is_durable_when_the_job_first_reserves_its_handle(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A crash just after reservation can continue the job, but only with its copied history."""
+    conversation = _Conversation(tmp_path, monkeypatch)
+    conversation.config.models["default"] = ModelConfig(provider="openai", id="test-source")
+    await conversation.open(answer("Source evidence"), answer("After restart"))
+    reserved = asyncio.Event()
+    copied = []
+
+    async def stop_after_reservation(
+        child: DelegationChild,
+        *,
+        owner: ToolExecutionIdentity,
+        runtime_paths: RuntimePaths,
+    ) -> None:
+        await reserve_child_turn(child, owner=owner, runtime_paths=runtime_paths)
+        store = open_child_storage(conversation.config, conversation.paths, child_execution_identity(child))
+        copied.extend(
+            m.content for run in store.list_runs(child.session_id) for m in run.messages if m.role == "assistant"
+        )
+        reserved.set()
+        await asyncio.Event().wait()
+
+    try:
+        source = await conversation.reply(_delegate("source"), answer("Source ready"))
+        subagent_id = json.loads(str(answer_of(source, "source").content))["receipt"].split("Subagent ID: ")[1]
+        with monkeypatch.context() as patch:
+            patch.setattr(delegation_execution, "reserve_child_turn", stop_after_reservation)
+            fork_call = tool_call(
+                "run_subagent",
+                "fork",
+                task="Use the evidence",
+                agent_name="code",
+                fork_of=subagent_id,
+                background_after=0,
+            )
+            fork = await conversation.reply(calls(fork_call), answer("Fork launched"))
+            job_id = json.loads(str(answer_of(fork, "fork").content))["job_id"]
+            await asyncio.wait_for(reserved.wait(), JOB_TEST_TIMEOUT)
+            assert copied == ["Source evidence"]
+        await conversation.kill(settle=False)
+        await wait_for_status(conversation.runtime, job_id, "completed")
+        job = await conversation.job(job_id)
+        assert str(job.result).startswith("After restart")
+        assert job.adapter["restart_continuations"] == 1
+        request = conversation.agents.models["code"].requests[-1]
+        assert [m.content for m in request.messages if m.role == "assistant"] == ["Source evidence"]
+    finally:
+        await conversation.close()
 
 
 @pytest.mark.asyncio
