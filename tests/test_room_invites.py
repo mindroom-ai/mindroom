@@ -3197,6 +3197,5 @@ async def test_an_invite_uses_nio(reason: str | None) -> None:
     client = make_matrix_client_mock()
     client.room_invite.return_value = nio.RoomInviteResponse()
     assert await invite_to_room(client, "!room:example.org", "@alice:example.org", reason=reason)
-    kwargs = {} if reason is None else {"reason": reason}
-    client.room_invite.assert_awaited_once_with("!room:example.org", "@alice:example.org", **kwargs)
+    client.room_invite.assert_awaited_once_with("!room:example.org", "@alice:example.org", reason=reason)
     client._send.assert_not_awaited()

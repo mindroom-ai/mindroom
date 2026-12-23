@@ -235,7 +235,7 @@ class MatrixServer:
         )
         return nio.JoinedMembersResponse([nio.RoomMember(user_id, None, None) for user_id in users], room_id)
 
-    async def room_invite(self, room_id: str, user_id: str) -> object:
+    async def room_invite(self, room_id: str, user_id: str, *, reason: str | None = None) -> object:
         """Record an invitation or simulate an unavailable server."""
         if self.fail_invite or user_id in self.refused_invites:
             return nio.RoomInviteError("retry", "M_UNKNOWN")
@@ -1380,8 +1380,8 @@ async def test_access_revoke_during_invite_prevents_admin_grant(
     owner = service(tmp_path, server, monkeypatch, requester_admin=True)
     original = server.room_invite
 
-    async def invite(room_id: str, user_id: str) -> object:
-        result = await original(room_id, user_id)
+    async def invite(room_id: str, user_id: str, *, reason: str | None = None) -> object:
+        result = await original(room_id, user_id, reason=reason)
         owner.runtime.config.agents["helper"].access.users = []
         return result
 
@@ -1444,10 +1444,10 @@ async def test_cleanup_waits_for_an_in_flight_create_but_not_the_rest_of_onboard
         await create_returns.wait()
         return response
 
-    async def stalled_invite(room_id: str, user_id: str) -> object:
+    async def stalled_invite(room_id: str, user_id: str, *, reason: str | None = None) -> object:
         invite_started.set()
         await invite_returns.wait()
-        return await invite(room_id, user_id)
+        return await invite(room_id, user_id, reason=reason)
 
     monkeypatch.setattr(server, "room_create", join_before_alias_resolves)
     monkeypatch.setattr(server, "room_invite", stalled_invite)
@@ -3059,8 +3059,8 @@ async def test_initial_join_rechecks_history_after_invitation(tmp_path: Path, mo
     original_invite = server.room_invite
     admin_calls = 0
 
-    async def expose_after_invite(room_id: str, user_id: str) -> object:
-        response = await original_invite(room_id, user_id)
+    async def expose_after_invite(room_id: str, user_id: str, *, reason: str | None = None) -> object:
+        response = await original_invite(room_id, user_id, reason=reason)
         await server.room_put_state(room_id, "m.room.history_visibility", {"history_visibility": "world_readable"})
         return response
 
@@ -3119,8 +3119,8 @@ async def test_initial_join_preserves_departure_during_invitation(
     original_invite = server.room_invite
     admin_calls = 0
 
-    async def depart_after_invite(room_id: str, user_id: str) -> object:
-        response = await original_invite(room_id, user_id)
+    async def depart_after_invite(room_id: str, user_id: str, *, reason: str | None = None) -> object:
+        response = await original_invite(room_id, user_id, reason=reason)
         server.set_member(room_id, user_id, "leave")
         return response
 

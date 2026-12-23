@@ -88,11 +88,7 @@ async def invite_to_room(
     reason: str | None = None,
 ) -> bool:
     """Invite a user to a room, with a ``reason`` the invitee reads before deciding to join."""
-    response = (
-        await client.room_invite(room_id, user_id)
-        if reason is None
-        else await client.room_invite(room_id, user_id, reason=reason)
-    )
+    response = await client.room_invite(room_id, user_id, reason=reason)
     if isinstance(response, nio.RoomInviteResponse):
         logger.info("matrix_room_invited", room_id=room_id, user_id=user_id)
         return True
