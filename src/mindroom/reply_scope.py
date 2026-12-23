@@ -34,7 +34,6 @@ from mindroom.event_journal.replies import (
 )
 from mindroom.final_delivery import Cancelled, Completed, Failed, FailureCause
 from mindroom.history.reply_compactions import ReplyCompactions
-from mindroom.llm.events import ReportedCall
 from mindroom.logging_config import get_logger
 from mindroom.redaction import redact_sensitive_text
 from mindroom.reply_ai_run_progress import ReplyAiRunProgress
@@ -62,7 +61,6 @@ from mindroom.tool_system.events import (
     ToolTraceEntry,
     deserialize_tool_trace,
     format_tool_combined,
-    format_tool_completed_event,
     serialize_tool_trace,
 )
 from mindroom.tool_system.tool_function import ToolOutcome, ToolValue
@@ -317,7 +315,7 @@ async def recorded_pending_tool_calls(
         for span_id, entries in (await store.tool_calls_by_span(query_span_ids)).items()
     }
     refusals = tuple(
-        format_tool_completed_event(ReportedCall(call_id, name, None, reason, True))
+        ToolTraceEntry("tool_call_completed", name, result_preview=reason, tool_call_id=call_id, is_error=True)
         for (call_id, name), reason in (unapproved or {}).items()
     )
     return {

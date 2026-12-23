@@ -757,7 +757,6 @@ depends_on = [
     "mindroom.tool_system.tool_function",
     "mindroom.background_tasks",
     "mindroom.final_delivery",
-    "mindroom.llm",
     "mindroom.logging_config",
     "mindroom.redaction",
     "mindroom.turn_restrictions",
