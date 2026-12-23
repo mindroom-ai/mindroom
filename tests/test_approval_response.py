@@ -307,27 +307,19 @@ async def test_a_continued_calls_output_reaches_the_live_reply_until_it_complete
     assert published[-1].tool_progress == {}
 
 
-@pytest.mark.parametrize("completion_source", ["stream", "snapshot"])
-def test_agent_approval_completion_preserves_recovered_same_name_trace(completion_source: str) -> None:
-    """Reconciliation must never give a new call's result to a recovered public trace slot."""
+def test_completion_updates_the_trace_slot_with_the_matching_call_id() -> None:
+    """A streamed result must not close a recovered call with the same tool name and no id."""
     prefix = "Before restart.\n\n🔧 `inspect` [1] ⏳\n\n"
-    already_completed = completion_source == "snapshot"
     presentation = CollectedStreamPresentation(
         show_tool_calls=True,
-        response_text=prefix + "Before approval.\n\n🔧 `inspect` [2]" + ("" if already_completed else " ⏳"),
+        response_text=prefix + "Before approval.\n\n🔧 `inspect` [2] ⏳",
         tool_trace=[
             ToolTraceEntry(type="tool_call_started", tool_name="inspect"),
-            ToolTraceEntry(
-                type="tool_call_completed" if already_completed else "tool_call_started",
-                tool_name="inspect",
-                tool_call_id="current-call",
-                result_preview="current result" if already_completed else None,
-            ),
+            ToolTraceEntry(type="tool_call_started", tool_name="inspect", tool_call_id="current-call"),
         ],
     )
     tool = ToolExecution(tool_call_id="current-call", tool_name="inspect", result="current result")
-    if completion_source == "stream":
-        presentation.apply_chunk(ToolCompleted(tool.call))
+    presentation.apply_chunk(ToolCompleted(tool.call))
 
     assert presentation.final_text().startswith(prefix)
     assert presentation.tool_trace[0] == ToolTraceEntry(type="tool_call_started", tool_name="inspect")

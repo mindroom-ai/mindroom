@@ -795,7 +795,7 @@ async def test_a_childs_gated_call_skips_its_card_only_inside_the_requesters_aut
 
 
 @pytest.mark.asyncio
-async def test_a_resumed_child_runs_under_the_policy_current_when_it_resumes(  # noqa: PLR0915
+async def test_a_resumed_child_uses_the_policy_it_checked_before_a_reload(  # noqa: PLR0915
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
