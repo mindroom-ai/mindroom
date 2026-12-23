@@ -480,19 +480,17 @@ class CoordinationStore:
 
     def has_waiting_scope(self, key: ConversationKey) -> bool:
         """Look up an unfinished worker in the given conversation."""
-        thread = "s.thread_id IS NULL" if key.thread_id is None else "s.thread_id = ?"
-        params = () if key.thread_id is None else (clean_text(key.thread_id),)
         return bool(
             self._db.rows(
-                f"""SELECT 1 FROM coord_scopes s JOIN coord_members m ON s.scope_id = m.scope_id
+                """SELECT 1 FROM coord_scopes s JOIN coord_members m ON s.scope_id = m.scope_id
                 WHERE s.recipient = ? AND s.room_id = ? AND s.requester_user_id = ? AND s.silent = ?
                 AND s.status = 'open' AND m.status IN ('queued', 'running', 'awaiting_approval', 'parked')
-                AND {thread} LIMIT 1""",  # noqa: S608
+                AND s.thread_id IS NOT DISTINCT FROM ? LIMIT 1""",
                 clean_text(key.recipient),
                 clean_text(key.room_id),
                 clean_text(key.requester_id),
                 int(key.silent),
-                *params,
+                clean_text(key.thread_id),
             ),
         )
 
