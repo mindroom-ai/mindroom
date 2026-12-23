@@ -405,10 +405,9 @@ async def drive_run[R: AnyRunRecord](  # noqa: C901, PLR0912
 
     ``spec`` supplies the model, the tools (its ``functions``), and the tool-call limit; ``record`` is the agent
     or team run the loop fills; ``entry`` is work the run does before the loop (a team resume's paused members), and
-    ``resumed`` holds a resume's decided requirements, which the loop answers before its first request. The spec's
-    toolkits connect and run-bound tools bind before ``entry`` unless tools are disabled for the turn.
-    Denials are reported before either setup step.
-    Both close after ``RunFinished`` or cancellation.
+    ``resumed`` holds a resume's decided requirements, which the loop answers before its first request. The denied
+    ones are reported before anything that can take long or fail. The spec's toolkits connect and run-bound tools
+    bind before ``entry`` unless tools are disabled for the turn. Both close after ``RunFinished`` or cancellation.
     """
     # The clock reading the run's duration counts from: a resume continues the paused run's duration, and however this
     # leg ends, once or again after a terminal store fails, its duration is the time since then.
