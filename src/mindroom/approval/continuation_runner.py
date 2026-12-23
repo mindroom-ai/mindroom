@@ -57,12 +57,14 @@ from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.cancellation import classify_cancel_source, current_task_is_process_shutdown
 from mindroom.contacts.turns import contact_admission
 from mindroom.delegation.recovery import cancel_approval_delegations
+from mindroom.delegation.state import member_call_id
 from mindroom.delivery_gateway import (
     EditTextRequest,
     FinalDeliveryRequest,
     SendTextRequest,
 )
 from mindroom.error_handling import StructuredReplyError, describe_reply_error, model_error_labels
+from mindroom.event_journal.approval_calls import ApprovalDecision
 from mindroom.event_journal.approval_continuations import (
     ApprovalAdvance,
     ApprovalContinuation,
@@ -95,7 +97,7 @@ from mindroom.hooks.types import (
     TurnOutcome,
 )
 from mindroom.interactive import InteractiveMetadata
-from mindroom.llm.runs import RunRecord, TeamRunRecord
+from mindroom.llm.runs import RunRecord, TeamRunRecord, denial_note_for
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.matrix.presence import should_use_streaming
 from mindroom.matrix.provenance import TurnOutput
@@ -2027,6 +2029,14 @@ class ApprovalContinuationRunner:
             note=_FAILURE_NOTES.get(failure.kind, NoteKind.ERROR),
             text=failure.reason,
             target=continuation_target(current),
+            unapproved={
+                (member_call_id(call.invoking_agent, call.tool_call_id), call.tool_name): (
+                    call.reason
+                    or (denial_note_for(None) if call.decision is ApprovalDecision.DENIED else failure.reason)
+                )
+                for call in current.calls
+                if not call.approved
+            },
             model_name=current.runtime_model_name,
             error_info=failure.error_info if failure.kind is ApprovalFailureKind.ERROR else None,
             turn_restrictions=current.origin.restrictions,

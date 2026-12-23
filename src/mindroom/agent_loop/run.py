@@ -25,7 +25,7 @@ from mindroom.agent_loop.tools import NestedToolHost, PreparedTools
 from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.failure_text import failure_text
 from mindroom.goal_mode import persist_goal_outcome
-from mindroom.llm.events import RunFinished
+from mindroom.llm.events import RunFinished, ToolCompleted
 from mindroom.llm.messages import is_own_model_message, is_point_in_time_notice
 from mindroom.llm.runs import EMPTY_PROVIDER_CALLS, RUN_LOOP_STOP_REASON, RunRecord, RunStatus, run_tool_executions
 from mindroom.llm.usage import RunMetrics
@@ -389,7 +389,7 @@ def _settle_interrupted(hooks: LoopHooks, messages: list[Message], record: AnyRu
             logger.exception("interrupted_run_loop_end_failed", run_id=record.run_id)
 
 
-async def drive_run[R: AnyRunRecord](
+async def drive_run[R: AnyRunRecord](  # noqa: C901, PLR0912
     spec: AgentSpec,
     record: R,
     messages: list[Message],
@@ -405,9 +405,9 @@ async def drive_run[R: AnyRunRecord](
 
     ``spec`` supplies the model, the tools (its ``functions``), and the tool-call limit; ``record`` is the agent
     or team run the loop fills; ``entry`` is work the run does before the loop (a team resume's paused members), and
-    ``resumed`` holds a resume's decided requirements, which the loop answers before its first request. The spec's
-    toolkits connect and run-bound tools bind before ``entry`` unless tools are disabled for the turn.
-    Both close after ``RunFinished`` or cancellation.
+    ``resumed`` holds a resume's decided requirements, which the loop answers before its first request. The denied
+    ones are reported before anything that can take long or fail. The spec's toolkits connect and run-bound tools
+    bind before ``entry`` unless tools are disabled for the turn. Both close after ``RunFinished`` or cancellation.
     """
     # The clock reading the run's duration counts from: a resume continues the paused run's duration, and however this
     # leg ends, once or again after a terminal store fails, its duration is the time since then.
@@ -420,6 +420,8 @@ async def drive_run[R: AnyRunRecord](
     run_closes.push_async_callback(close_toolkits, closes)  # Toolkit connections close last.
     try:
         hooks = _start_run(spec, record, ctx, hooks, resuming=resumed is not None)
+        for call in (r.tool_execution.call for r in resumed or () if r.confirmation is False):
+            yield ToolCompleted(call)
         tools, nested_host = await _prepare_run_tools(spec, ctx, record, hooks, closes, run_closes, started=started)
         if entry is not None:
             await entry()

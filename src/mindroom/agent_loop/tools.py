@@ -486,7 +486,7 @@ def failed_answer(
     """Return the tool message that answers a call the loop did not run, marked failed so Claude and Gemini read it as one.
 
     The loop answers this way a call to a tool it does not offer, one whose arguments cannot be decoded, one past the
-    per-turn limit, one of a tool that keeps failing, one the output limit cut off, and one whose approval was denied.
+    per-turn limit, one of a tool that keeps failing, and one the output limit cut off.
     """
     return Message(
         role="tool",
@@ -577,7 +577,7 @@ def tool_result_content(result: str | None, *, is_error: bool | None) -> str | N
 
 
 def tool_result_message(execution: ToolExecution, media: ToolValue | None = None) -> Message:
-    """Return the tool message that answers ``execution`` with its recorded result.
+    """Return the tool message that answers ``execution`` with its recorded answer.
 
     ``media`` is the tool value whose media the message carries, including checked media on a failed outcome
     (exceptions and withheld results carry empty media). A success without text says so (``tool_result_content``).
@@ -590,7 +590,7 @@ def tool_result_message(execution: ToolExecution, media: ToolValue | None = None
         files = list(media.files) or None
     return Message(
         role="tool",
-        content=tool_result_content(execution.result, is_error=execution.is_error),
+        content=tool_result_content(execution.answer, is_error=execution.is_error),
         tool_call_id=execution.tool_call_id,
         tool_name=execution.tool_name,
         tool_args=execution.tool_args,

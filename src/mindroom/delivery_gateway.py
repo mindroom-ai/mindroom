@@ -1598,6 +1598,7 @@ class DeliveryGateway:
         error_info: Mapping[str, Any] | None = None,
         turn_restrictions: TurnRestrictions | None = None,
         silent_schedule: Mapping[str, str] | None = None,
+        unapproved: Mapping[tuple[str, str], str] | None = None,
     ) -> bool:
         """Show a failed approval's note on the reply it paused; ``text`` is an error note's.
 
@@ -1607,12 +1608,13 @@ class DeliveryGateway:
         """
 
         async def compose() -> _NoteRow | bool:
+            replies = self.deps.outbox.replies
             while True:
-                reply = await self.deps.outbox.replies.for_event(event_id)
+                reply = await replies.for_event(event_id)
                 assert reply is not None, "a continuation's paused reply exists while the continuation does"
                 if reply.current_span_id is None or not await self._end_span_left_behind(reply, reply.current_span_id):
                     break
-            span = await self.deps.outbox.replies.span(reply.last_span_id)
+            span = await replies.span(reply.last_span_id)
             assert span is not None, "a reply's last span exists"
             final = await self.deps.outbox.load_matrix_delivery(delivery_id=span.delivery_id, stage=DeliveryStage.FINAL)
             if final is not None:
@@ -1635,7 +1637,8 @@ class DeliveryGateway:
             presentation = _shown_before(reply, matching_handle)
             if turn_restrictions is not None:
                 presentation = presentation.with_turn_restrictions(turn_restrictions)
-            shown = await self._note_presentation(reply.reply_id, presentation, approval_note)
+            recorded = await recorded_pending_tool_calls(replies, reply.reply_id, presentation, unapproved=unapproved)
+            shown = _with_note(presentation, approval_note, recorded_by_span=recorded)
             state = ReplyState.CANCELLED if shown_note is NoteKind.CANCELLED else ReplyState.FAILED
             write = approval_note_write(
                 reply,

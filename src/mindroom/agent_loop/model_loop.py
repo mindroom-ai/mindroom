@@ -30,7 +30,6 @@ from mindroom.agent_loop.tools import (
     count_tool_refusals,
     decline_planned_call,
     dispatch_tool_calls,
-    failed_answer,
     failing_tool_stop_text,
     ignored_refusal,
     media_follow_up,
@@ -1036,23 +1035,16 @@ async def _answer_resumed(
     """Answer the requirements a resume decided, in order, as the rest of the batch the run paused in.
 
     Approved calls run from their stored arguments and announce themselves as tool events, unless the resumed turn
-    disables tools, in which case they answer with a refusal without dispatching. Denied calls answer with their note;
-    external results answer as they are. Calls that ran and external results count toward their tools' failures as in
-    any batch; the paused batch counted none of them, since a gate pauses every
-    call of its function. The run then stops, pauses, or continues as after any batch: a member that paused once more
-    leaves the record waiting, so the loop sends no request.
+    disables tools, in which case they report a refusal without dispatching. Denied calls were reported at run start
+    and answer with their note; external results answer as they are. Calls that ran and external results count toward
+    their tools' failures as in any batch. The run then stops, pauses, or continues as after any batch: a member that
+    paused once more leaves the record waiting, so the loop sends no request.
     """
     results: list[Message] = []
     answered: list[ToolExecution] = []
     for requirement in decided:
         execution = requirement.tool_execution
-        if execution.confirmed is True and state.no_tools:
-            execution.is_error = True
-            execution.counts_as_tool_failure = False
-            execution.requires_confirmation = False
-            execution.result = NO_TOOLS_DENIAL_MESSAGE
-            results.append(tool_result_message(execution))
-        elif execution.confirmed is True:
+        if execution.confirmed and not state.no_tools:
             # The decision has been taken and covers the call whatever gate its function has now, so the dispatcher
             # runs it without asking again.
             function = replace(state.offered.functions[execution.tool_name], gate=None)
@@ -1073,22 +1065,17 @@ async def _answer_resumed(
                         results.append(item[1])
             yield ToolCompleted(execution.call)
             answered.append(execution)
-        elif execution.confirmed is False:
-            execution.is_error = True
-            execution.requires_confirmation = False
-            results.append(
-                failed_answer(
-                    execution.tool_call_id,
-                    execution.tool_name,
-                    requirement.denial_note,
-                    tool_args=execution.tool_args,
-                    stop_after_tool_call=execution.stop_after_call,
-                ),
-            )
-        if execution.external_execution_required:
+        else:
+            if execution.external_execution_required:
+                execution.external_execution_required = False
+                answered.append(execution)
+            else:
+                execution.requires_confirmation = False
+                if execution.confirmed:
+                    execution.is_error = True
+                    execution.result = NO_TOOLS_DENIAL_MESSAGE
+                    yield ToolCompleted(execution.call)
             results.append(tool_result_message(execution))
-            execution.external_execution_required = False
-            answered.append(execution)
     _count_batch_failures(state.record, answered, nested_host)
     progress.paused = _waits_for_decision(state.record)
     async for event in _settle_batch(results, state, progress, hooks.on_resume_entry):

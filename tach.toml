@@ -2017,6 +2017,7 @@ depends_on = [
     "mindroom.approval.failure",
     "mindroom.approval.manager",
     "mindroom.delegation.recovery",
+    "mindroom.delegation.state",
     "mindroom.approval.receipt_readers",
     "mindroom.approval.response",
     "mindroom.matrix_content_keys",
