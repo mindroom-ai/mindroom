@@ -260,7 +260,7 @@
               },
               "agent_name": {
                 "type": "string",
-                "description": "Target (omit for source agent or yourself)."
+                "description": "Target (omit/null for yourself if allowed)."
               },
               "model": {
                 "type": "string",
@@ -276,7 +276,7 @@
               },
               "fork_of": {
                 "type": "string",
-                "description": "Settled subagent ID or unique prefix. Inherits options and copies history, not files."
+                "description": "Settled subagent ID or prefix. Copies completed turns; keeps model, mode, and persona unless overridden."
               },
               "at_turn": {
                 "type": "integer",

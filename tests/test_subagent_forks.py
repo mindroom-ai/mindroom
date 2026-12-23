@@ -559,7 +559,10 @@ async def test_fork_requires_explicit_worker_choices(
     ScriptedAgents({"leader": model}).install(monkeypatch)
     with idle_worker_cleanup_owner(), tool_runtime_context(context):
         result = await toolkit.run_subagent(
-            "Branch", fork_of=source.subagent_id, dedicated_worker=dedicated, sandbox=sandbox,
+            "Branch",
+            fork_of=source.subagent_id,
+            dedicated_worker=dedicated,
+            sandbox=sandbox,
         )
     if refused:
         expected = 'dedicated_worker=true, resource_profile="large"'

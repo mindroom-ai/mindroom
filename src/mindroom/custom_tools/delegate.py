@@ -292,7 +292,7 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
 
         Args:
             task: Self-contained task with context, constraints, and expected output.
-            agent_name: Target (omit for source agent or yourself).
+            agent_name: Target (omit/null for yourself if allowed).
             model: Model name or name@level override.
             minimal: Short prompt with on-demand tools.
             system_prompt: On a self-copy, replace your role/instructions.
@@ -308,7 +308,7 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
             mount_read_only: Read-only mount (requires mount_dir).
             title: 3-6 word title shown to observers.
             max_cost_usd: Optional USD limit for this child turn, checked between model requests.
-            fork_of: Settled subagent ID or unique prefix. Inherits options and copies history, not files.
+            fork_of: Settled subagent ID or prefix. Copies completed turns; keeps model, mode, and persona unless overridden.
             at_turn: Last completed turn to copy (1-based; omit for all).
 
         """

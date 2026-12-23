@@ -225,7 +225,7 @@ class TestDelegateTools:
         assert "New child; allowed: code, research." in function.description
         assert "tools/workspace/memory, not this conversation" in function.description
         assert "Waits inline; no new Matrix thread." in function.description
-        assert "omit for source agent or yourself" in function.parameters["properties"]["agent_name"]["description"]
+        assert "omit/null for yourself if allowed" in function.parameters["properties"]["agent_name"]["description"]
 
     @pytest.mark.asyncio
     async def test_delegate_to_unknown_agent(self, tools: DelegateTools) -> None:

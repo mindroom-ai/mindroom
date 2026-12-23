@@ -287,7 +287,7 @@ class DelegationChild:
     workflow_fork_policy: str | None = None
     # LEGACY_COMPAT: Older child snapshots have no subagent fork provenance.
     # Legacy format: Child handle, run, or job snapshots without forked_from_subagent_id and forked_at_turn.
-    # Last legacy release: v2026.12.614; the next, unreleased format writes both fields.
+    # Last legacy release: v2026.12.615; the next, unreleased format writes both fields.
     # Handling: Missing fields default to None, preserving an ordinary subagent's lineage.
     # Coverage: tests/test_legacy_delegation_snapshots.py::test_every_reader_reads_a_rewritten_snapshot_as_the_release_before_the_rewrite_did.
     forked_from_subagent_id: str | None = None
