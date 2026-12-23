@@ -14,6 +14,7 @@ from mindroom.coordination.models import (
     BudgetExhaustedError,
     CoordEventKind,
     CoordinationError,
+    MemberNotFoundError,
     MemberStatus,
     ScopeClosedError,
     StaleActivationError,
@@ -292,7 +293,7 @@ def test_initial_denial_rolls_back_and_later_denial_deduplicates(store: Coordina
     denials = [
         event.payload for event in store.read_history(scope) if event.event_kind == CoordEventKind.BUDGET_EXHAUSTED
     ]
-    assert [(event["member"], event["reason"]) for event in denials] == [("w", "scope_wake_limit")]
+    assert denials == [{"member": "w", "reason": "scope_wake_limit", "wake_count": 1}]
     assert store.get_scope(scope).total_wakes == 1
 
 
@@ -415,6 +416,8 @@ def test_text_parity(store: CoordinationStore) -> None:
     assert store.read_history(scope, topic="\x00")[0] == result.event
     store.set_state(scope, "owner", "x\x00", {"\ud800": ["\x00"]})
     assert store.get_state(scope, "x\ufffd").value == {"\ufffd": ["\ufffd"]}
+    with pytest.raises(MemberNotFoundError, match="w\ufffd"):
+        store.send(scope, "owner", ("w\x00",), "no recipient")
 
 
 @pytest.mark.parametrize("commit", [False, True])
@@ -443,14 +446,20 @@ def test_owner_calls_mark_running_and_source(store: CoordinationStore) -> None:
     """Only designated events call; the owner never runs as a worker."""
     scope = new_scope(store, source_event_id="open")
     assert store.get_scope(scope).source_event_id == "open"
+    store.add_member(scope, "other", "helper", request={})
+    assert store.get_scope(scope).source_event_id == "open"
     with pytest.raises(CoordinationError, match="owner"):
         store.check_and_park(scope, "owner", ("direct",), activation_id="no-turn")
+    with pytest.raises(CoordinationError, match="owner", check=lambda error: type(error) is CoordinationError):
+        store.cancel_member(scope, "owner")
     (claim,) = store.add_member(scope, "w", "helper", request={}, source_event_id="add").wakes
     assert store.get_scope(scope).source_event_id == "add"
     store.mark_running(scope, "w", claim.activation_id, subagent_id="original")
     store.mark_running(scope, "w", claim.activation_id, subagent_id="ignore")
     assert store.get_member(scope, "w").subagent_id == "original"
     store.send(scope, "owner", ("*",), "owner send", source_event_id="send")
+    assert store.get_scope(scope).source_event_id == "send"
+    store.send(scope, "owner", ("*",), "follow-up")
     assert store.get_scope(scope).source_event_id == "send"
     broadcast = store.send(scope, "w", ("*",), "to all", activation_id=claim.activation_id)
     dm = store.send(scope, "w", ("owner",), "question", activation_id=claim.activation_id)

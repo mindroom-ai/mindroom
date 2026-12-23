@@ -114,13 +114,15 @@ class Transaction:
             msg = f"Coordination scope is closed: {self.scope_id}"
             raise ScopeClosedError(msg) if activation_id is None else StaleActivationError(msg)
 
-    def fence(self, name: str, activation_id: str, *allowed: MemberStatus) -> CoordMember:
+    def fence(self, name: str, activation_id: str, *allowed: MemberStatus, settling: bool = False) -> CoordMember:
         """Require the current activation in one of the given states."""
         self.require_open(activation_id)
         try:
             member = self.member(name)
         except MemberNotFoundError as exc:
             raise StaleActivationError(str(exc)) from exc
+        if settling and member.settling_activation_id == activation_id:
+            return member
         if member.active_activation_id != activation_id or member.status not in allowed:
             msg = f"Stale activation for {name}"
             raise StaleActivationError(msg)
@@ -177,14 +179,14 @@ class Transaction:
             denial = WakeDenied(name, reason)
             if denial not in self.denials:
                 self.denials.append(denial)
-            payload: dict[str, JsonValue] = {"member": name, "reason": reason, "generation": member.generation}
+            payload: dict[str, JsonValue] = {"member": name, "reason": reason, "wake_count": member.wake_count}
             if not any(event.payload == payload for event in self.events(kind=CoordEventKind.BUDGET_EXHAUSTED)):
                 self.emit(CoordEventKind.BUDGET_EXHAUSTED, SYSTEM, (OWNER,), body=reason, payload=payload)
             return
         activation = self.new_id()
         self.update_member(
             name,
-            "status = 'queued', active_activation_id = ?, generation = generation + 1, wake_count = wake_count + 1, last_wake_sender = ?, ping_pong_streak = ?",
+            "status = 'queued', active_activation_id = ?, wake_count = wake_count + 1, last_wake_sender = ?, ping_pong_streak = ?",
             activation,
             sender,
             streak,
@@ -195,7 +197,7 @@ class Transaction:
             (self.now, self.scope_id, name),
         )
         self.unsubscribe(name)
-        self.claims.append(WakeClaim(self.scope_id, name, activation, member.generation + 1))
+        self.claims.append(WakeClaim(self.scope_id, name, activation))
 
     def unsubscribe(self, name: str) -> None:
         """Remove the member's wait, if any."""
@@ -255,7 +257,7 @@ class Transaction:
             for member in self.members():
                 if member.role != MemberRole.WORKER:
                     continue
-                if (member.status == MemberStatus.PARKED and self._matches(event, member)) or (
+                if (member.status == MemberStatus.PARKED and self._matches(event, member.member_name)) or (
                     member.status in (MemberStatus.COMPLETED, MemberStatus.FAILED)
                     and addressed_to(event, member.member_name)
                 ):
@@ -268,17 +270,16 @@ class Transaction:
         assert row is not None
         return row["seq"]
 
-    def _matches(self, event: CoordEvent, member: CoordMember) -> bool:
+    def _matches(self, event: CoordEvent, name: str) -> bool:
         row = self.sql(
-            "SELECT conditions_json FROM coord_subscriptions WHERE scope_id = ? AND member_name = ? AND generation = ? AND after_seq < ?",
-            member.member_name,
-            member.generation,
+            "SELECT conditions_json FROM coord_subscriptions WHERE scope_id = ? AND member_name = ? AND after_seq < ?",
+            name,
             event.seq,
         ).fetchone()
         return row is not None and wakes(
             tuple(map(WakeCondition.parse, json.loads(row["conditions_json"]))),
             event,
-            member.member_name,
+            name,
         )
 
     def check_quiescence(self) -> None:
@@ -374,7 +375,7 @@ class Transaction:
         self.update_scope("status = ?, closed_at = ?", status, self.now)
         self.execute(
             """UPDATE coord_members SET status = CASE WHEN status IN ('completed', 'failed', 'cancelled') THEN status
-               ELSE 'cancelled' END, generation = generation + 1, active_activation_id = NULL,
+               ELSE 'cancelled' END, active_activation_id = NULL,
                settling_activation_id = NULL, updated_at = ? WHERE scope_id = ?""",
             (self.now, self.scope_id),
         )

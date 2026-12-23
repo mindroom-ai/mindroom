@@ -191,7 +191,8 @@ class CoordinationStore:
             tx.claim(member, OWNER)
             if tx.denials:
                 raise BudgetExhaustedError(tx.denials[0].reason)
-            tx.update_scope("source_event_id = ?", clean_text(source_event_id))
+            if source_event_id is not None:
+                tx.update_scope("source_event_id = ?", clean_text(source_event_id))
             return tx.result(Effects())
 
         return self._write(scope_id, add)
@@ -272,7 +273,7 @@ class CoordinationStore:
             def append() -> SendResult:
                 if sender != SYSTEM:
                     tx.member(sender)
-                targets = tuple(dict.fromkeys(recipients))
+                targets = tuple(dict.fromkeys(map(clean_text, recipients)))
                 if not targets:
                     msg = "A message needs a recipient"
                     raise CoordinationError(msg)
@@ -280,7 +281,7 @@ class CoordinationStore:
                     if target != "*" and tx.member(target).status == Status.CANCELLED:
                         msg = f"Member is cancelled: {target}"
                         raise CoordinationError(msg)
-                if sender == OWNER:
+                if sender == OWNER and source_event_id is not None:
                     tx.update_scope("source_event_id = ?", clean_text(source_event_id))
                 return SendResult(
                     tx.emit(
@@ -316,7 +317,6 @@ class CoordinationStore:
                 if not parsed and deadline_ms is None:
                     msg = "A park needs a condition or deadline"
                     raise CoordinationError(msg)
-                member = tx.member(member_name)
                 after, _ = tx.cursor(member_name)
                 unread = (event for event in tx.events(after) if visible(event, member_name))
                 page = tuple(islice(unread, limit))
@@ -324,26 +324,23 @@ class CoordinationStore:
                     wakes(parsed, event, member_name) for event in unread
                 ):
                     tx.stage(member_name, page)
-                    return ParkResult(False, member.generation, unread_events=page)
-                generation = member.generation + 1
+                    return ParkResult(False, unread_events=page)
                 tx.update_member(
                     member_name,
-                    "status = 'parked', active_activation_id = NULL, settling_activation_id = ?, generation = ?",
+                    "status = 'parked', active_activation_id = NULL, settling_activation_id = ?",
                     activation_id,
-                    generation,
                 )
                 tx.sql(
-                    """INSERT INTO coord_subscriptions (scope_id, member_name, generation, conditions_json, after_seq,
-                       deadline_ms, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                    """INSERT INTO coord_subscriptions (scope_id, member_name, conditions_json, after_seq,
+                       deadline_ms, created_at) VALUES (?, ?, ?, ?, ?, ?)""",
                     member_name,
-                    generation,
                     json.dumps(list(map(str, parsed))),
                     after,
                     deadline_ms,
                     tx.now,
                 )
                 tx.check_quiescence()
-                return ParkResult(True, generation)
+                return ParkResult(True)
 
             return tx.operation(member_name, activation_id, "park", clean_text(op_id), _PARK, park)
 

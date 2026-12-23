@@ -44,7 +44,7 @@ CREATE TABLE coord_members (
     scope_id TEXT COLLATE "C" NOT NULL REFERENCES coord_scopes ON DELETE CASCADE,
     member_name TEXT COLLATE "C" NOT NULL, subagent_id TEXT, agent_name TEXT NOT NULL, request_json TEXT NOT NULL,
     role TEXT COLLATE "C" NOT NULL DEFAULT 'worker', status TEXT COLLATE "C" NOT NULL,
-    generation BIGINT NOT NULL DEFAULT 0, active_activation_id TEXT COLLATE "C", settling_activation_id TEXT COLLATE "C",
+    active_activation_id TEXT COLLATE "C", settling_activation_id TEXT COLLATE "C",
     wake_count BIGINT NOT NULL DEFAULT 0, spent_cost_usd DOUBLE PRECISION NOT NULL DEFAULT 0, max_cost_usd DOUBLE PRECISION,
     last_wake_sender TEXT COLLATE "C", ping_pong_streak BIGINT NOT NULL DEFAULT 0,
     last_summary TEXT, last_error TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY (scope_id, member_name)
@@ -66,7 +66,7 @@ CREATE TABLE coord_state (
     updated_by TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY (scope_id, state_key)
 );
 CREATE TABLE coord_subscriptions (
-    scope_id TEXT COLLATE "C" NOT NULL, member_name TEXT COLLATE "C" NOT NULL, generation BIGINT NOT NULL,
+    scope_id TEXT COLLATE "C" NOT NULL, member_name TEXT COLLATE "C" NOT NULL,
     conditions_json TEXT NOT NULL, after_seq BIGINT NOT NULL, deadline_ms BIGINT, created_at TEXT NOT NULL,
     PRIMARY KEY (scope_id, member_name), FOREIGN KEY (scope_id, member_name) REFERENCES coord_members ON DELETE CASCADE
 );

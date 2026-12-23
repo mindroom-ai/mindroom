@@ -140,7 +140,6 @@ class CoordMember:
     request: dict[str, JsonValue]
     role: MemberRole
     status: MemberStatus
-    generation: int
     active_activation_id: str | None
     settling_activation_id: str | None
     wake_count: int
@@ -177,7 +176,6 @@ class WakeClaim:
     scope_id: str
     member_name: str
     activation_id: str
-    generation: int
 
 
 @dataclass(frozen=True)
@@ -209,7 +207,6 @@ class ParkResult(Effects):
     """A new subscription or the next page of unread events."""
 
     parked: bool
-    generation: int
     unread_events: tuple[CoordEvent, ...] = ()
 
 

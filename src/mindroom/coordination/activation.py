@@ -7,8 +7,8 @@ from typing import TYPE_CHECKING
 from mindroom.coordination.models import (
     OWNER,
     CoordEventKind,
+    CoordinationError,
     Effects,
-    MemberNotFoundError,
     MemberStatus,
     ScopeStatus,
     StaleActivationError,
@@ -60,20 +60,13 @@ def settle(
     error: str | None,
 ) -> Effects:
     """Record cost, clear the fence, and queue another turn if there is late mail."""
-    tx.require_open(activation_id)
-    try:
-        member = tx.member(name)
-    except MemberNotFoundError as exc:
-        raise StaleActivationError(str(exc)) from exc
-    settling = member.settling_activation_id == activation_id
-    if not settling:
-        tx.fence(name, activation_id, *ACTIVE)
+    member = tx.fence(name, activation_id, *ACTIVE, settling=True)
     tx.update_scope("spent_cost_usd = spent_cost_usd + ?", cost)
     tx.update_member(name, "spent_cost_usd = spent_cost_usd + ?", cost)
-    if settling:
+    if member.settling_activation_id == activation_id:
         tx.update_member(name, "settling_activation_id = NULL")
         if member.active_activation_id is not None and member.status == MemberStatus.QUEUED:
-            tx.claims.append(WakeClaim(tx.scope_id, name, member.active_activation_id, member.generation))
+            tx.claims.append(WakeClaim(tx.scope_id, name, member.active_activation_id))
     else:
         _finish(tx, name, outcome, summary=clean_text(summary), error=clean_text(error), activation_id=activation_id)
         if outcome == MemberStatus.COMPLETED:
@@ -95,7 +88,7 @@ def cancel(tx: Transaction, name: str, reason: str) -> Effects:
     member = tx.member(name)
     if name == OWNER:
         msg = "The owner is not a worker"
-        raise StaleActivationError(msg)
+        raise CoordinationError(msg)
     if member.status not in TERMINAL:
         tx.update_member(name, "settling_activation_id = NULL")
         _finish(tx, name, "cancelled", error=clean_text(reason), activation_id=member.active_activation_id)
@@ -116,7 +109,7 @@ def _finish(
     """End a turn and tell members waiting for it."""
     tx.update_member(
         name,
-        "status = ?, active_activation_id = NULL, generation = generation + 1, last_summary = ?, last_error = ?",
+        "status = ?, active_activation_id = NULL, last_summary = ?, last_error = ?",
         outcome,
         summary,
         error,
@@ -143,7 +136,7 @@ def recover(tx: Transaction, continuing: Collection[str]) -> Effects:
     if interrupted:
         tx.check_quiescence()
     tx.claims[:] = [
-        WakeClaim(tx.scope_id, member.member_name, active, member.generation)
+        WakeClaim(tx.scope_id, member.member_name, active)
         for member in tx.members()
         if member.status == MemberStatus.QUEUED
         and member.settling_activation_id is None

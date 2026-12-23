@@ -63,7 +63,7 @@ def _check_parked(
             if any(wakes((WakeCondition.parse("any"),), event, member.member_name) for event in unread):
                 assert any(
                     event.event_kind == CoordEventKind.BUDGET_EXHAUSTED
-                    and event.payload.get("generation") == member.generation
+                    and event.payload.get("wake_count") == member.wake_count
                     and event.payload.get("member") == member.member_name
                     for event in history
                 )
