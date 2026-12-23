@@ -29,12 +29,16 @@ V2 link markers intentionally store raw peer room and thread root IDs, not conve
 Encrypted rooms use the same V2 payload inside `m.room.encrypted`, with `m.relates_to` and push suppression on the envelope.
 Reads and writes check Matrix history visibility for the current requester and output audience, including managed agents, for both roots and the markers used as evidence.
 Because each half names the opposite root, a link write requires both audiences to be able to read both roots.
+Before creating a pair, verify that nio can write in both rooms so a stale encryption cache does not leave a lone half.
 If a snapshot reports encryption but nio has not synced it, the write fails rather than sending plaintext.
 There is no atomic guard against unseen membership, encryption, or history policy changes between the snapshot and marker writes.
 Mirror an unlink only when its destination can read the original marker.
-Readers use root relations rather than scanning recent room history, so verification does not depend on which rooms are cached or how old a marker is.
-In encrypted rooms, the reader queries all references, decrypts where possible, and filters by marker type so it can also read older plaintext markers.
+Readers use root relations rather than scanning room history, so verification does not depend on which rooms are cached.
+In encrypted rooms, the reader scans the newest 300 references, matching the Chat window, and counts only readable link markers toward the 100-marker capacity limit.
+Older markers outside that window are not listed, and unrelated references inside it do not consume marker capacity.
+Wire and decrypted relations must agree, and legacy plaintext markers in the window still count.
 Undecryptable markers are skipped, and an undecryptable root cannot be verified.
 An unverified focus is an error, and peers that cannot be verified are omitted from unfiltered lists.
-Verification fails closed at 100 returned relations; a new agent link reserves its own marker and one future unlink per outstanding local ID, including incomplete halves.
+Unencrypted rooms retain the typed query and fail closed at 100 returned relations.
+In either room type, a new agent link reserves its own marker and one future unlink per outstanding local ID, including incomplete halves.
 This protects sequential agent writes without an index or persistent state; concurrent or external writes can exhaust the bound.

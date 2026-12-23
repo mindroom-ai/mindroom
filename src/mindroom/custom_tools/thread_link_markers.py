@@ -36,11 +36,28 @@ __all__ = [
 ]
 
 _RELATION_LIMIT = 100
+_ENCRYPTED_SCAN_LIMIT = 3 * _RELATION_LIMIT
 _RELATION_DEADLINE = 10.0
 
 
 class ThreadLinkError(ValueError):
     """A link pair could not be authorized, verified, or written."""
+
+
+def _marker_write_allowed(access: LinkAccess, room_id: str, *, encrypted: bool) -> bool:
+    """Require nio's current cache to support the intended wire encryption."""
+    if not encrypted:
+        return not access.cached_encrypted(room_id)
+    client = access.context.client
+    cached = client.rooms.get(room_id)
+    return cached is not None and cached.encrypted and client.olm is not None
+
+
+async def _writable_encryption(access: LinkAccess, room_id: str) -> bool | None:
+    if (room := await access.room(room_id)) is None:
+        return None
+    encrypted = room[0].encrypted or access.cached_encrypted(room_id)
+    return encrypted if _marker_write_allowed(access, room_id, encrypted=encrypted) else None
 
 
 async def _write_marker(
@@ -53,29 +70,20 @@ async def _write_marker(
     peer: Endpoint | None = None,
 ) -> bool:
     room_id = endpoint.room_id
-    room = await access.room(room_id)
-    if room is None:
+    encrypted = await _writable_encryption(access, room_id)
+    if encrypted is None:
         return False
-    encrypted = room[0].encrypted or access.cached_encrypted(room_id)
-    client = access.context.client
-
-    def write_allowed() -> bool:
-        if encrypted:
-            # Nio chooses the wire event type from its sync cache, not our state snapshot.
-            cached = client.rooms.get(room_id)
-            return cached is not None and cached.encrypted
-        return not access.cached_encrypted(room_id)
 
     try:
         async with asyncio.timeout(_RELATION_DEADLINE):
             delivered = await send_message_result(
-                client,
+                access.context.client,
                 room_id,
                 {**link_content(LinkMarker(op, link_id, endpoint.thread_id, peer)), SUPPRESS_PUSH_KEY: True},
                 provenance=TurnOutput(restrictions),
                 message_type=LINK_EVENT_TYPE,
                 wire_event_type="m.room.encrypted" if encrypted else LINK_EVENT_TYPE,
-                write_allowed=write_allowed,
+                write_allowed=lambda: _marker_write_allowed(access, room_id, encrypted=encrypted),
             )
     except (*LINK_READ_ERRORS, TimeoutError):
         return False
@@ -94,8 +102,6 @@ class _LinkRecord:
 
 
 def _marker(endpoint: Endpoint, source: dict[str, Any]) -> _LinkRecord | None:
-    if source.get("type") != LINK_EVENT_TYPE:
-        return None
     content = source.get("content")
     if (
         not isinstance(content, dict)
@@ -112,13 +118,15 @@ def _marker(endpoint: Endpoint, source: dict[str, Any]) -> _LinkRecord | None:
 
 
 async def _read_local_markers(access: LinkAccess, endpoint: Endpoint) -> tuple[set[_LinkRecord], int | None]:
-    """Read root relations and their raw count, or None for an unverified snapshot."""
+    """Read root markers and their capacity count, or None for an unverified snapshot."""
     records: set[_LinkRecord] = set()
     try:
         if (room := await access.room(endpoint.room_id)) is None:
             return set(), None
         # Encrypted markers only expose the relation on the wire, not their custom event type.
         encrypted = room[0].encrypted or access.cached_encrypted(endpoint.room_id)
+        scan_limit = _ENCRYPTED_SCAN_LIMIT if encrypted else _RELATION_LIMIT
+        marker_count = 0
         async with (
             asyncio.timeout(_RELATION_DEADLINE),
             aclosing(
@@ -131,17 +139,22 @@ async def _read_local_markers(access: LinkAccess, endpoint: Endpoint) -> tuple[s
                 ),
             ) as events,
         ):
-            # The SDK limit is per page. A truncated snapshot cannot prove a pair is active.
-            for count in range(_RELATION_LIMIT):
+            for count in range(scan_limit):
                 event = await anext(events, None)
                 if event is None:
-                    return records, count
+                    return records, marker_count if encrypted else count
                 readable = access.timeline_event(endpoint.room_id, event)
-                if readable is None or (record := _marker(endpoint, readable.source)) is None:
+                if readable is None or readable.source.get("type") != LINK_EVENT_TYPE:
+                    continue
+                marker_count += 1
+                if (record := _marker(endpoint, readable.source)) is None:
                     continue
                 # An older, invisible marker must not invalidate unrelated fresh pairs. A
                 # known invisible unlink can still suppress its own ID without exposing it.
                 records.add(replace(record, visible=await access.visible(endpoint.room_id, record.timestamp)))
+            if encrypted:
+                # Newest first: the window cannot omit a newer unlink for a link we read.
+                return records, marker_count
     except (*LINK_READ_ERRORS, TimeoutError):
         pass
     return set(), None
@@ -180,8 +193,8 @@ def _active_link_ids(
 
 async def collect_thread_links(access: LinkAccess, focus: Endpoint, other: Endpoint | None) -> list[dict[str, str]]:
     """List only peers proven by direct reads of both roots and their markers."""
-    local, raw_count = await _read_local_markers(access, focus)
-    if raw_count is None:
+    local, local_count = await _read_local_markers(access, focus)
+    if local_count is None:
         msg = "Could not verify this thread's link records."
         raise ThreadLinkError(msg)
 
@@ -222,10 +235,10 @@ async def collect_thread_links(access: LinkAccess, focus: Endpoint, other: Endpo
     return [{"room_id": peer.room_id, "thread_id": peer.thread_id} for peer in sorted(verified)]
 
 
-def _has_link_capacity(records: set[_LinkRecord], raw_count: int) -> bool:
+def _has_link_capacity(records: set[_LinkRecord], marker_count: int) -> bool:
     # Reserve a future unlink per uncanceled ID, even for invisible or incomplete halves.
     linked = {record.marker.id for record in records if record.marker.op == "link"}
-    return raw_count + len(linked - _canceled_ids(records)) + 2 < _RELATION_LIMIT
+    return marker_count + len(linked - _canceled_ids(records)) + 2 < _RELATION_LIMIT
 
 
 async def _write_link_pair(
@@ -234,6 +247,10 @@ async def _write_link_pair(
     other: Endpoint,
     restrictions: TurnRestrictions,
 ) -> None:
+    for room_id in dict.fromkeys((focus.room_id, other.room_id)):
+        if await _writable_encryption(access, room_id) is None:
+            msg = "Could not confirm both halves of the link."
+            raise ThreadLinkError(msg)
     link_id = new_link_id()
     if not (
         await _write_marker(access, focus, "link", link_id, restrictions, peer=other)

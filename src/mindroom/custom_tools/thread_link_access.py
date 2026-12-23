@@ -89,9 +89,14 @@ class LinkAccess:
         if not isinstance(event, nio.Event) or room_timeline_event_source(event, room_id) is None:
             return None
         if isinstance(event, nio.MegolmEvent):
+            wire_relation = event.source["content"].get("m.relates_to", ...)
             event.room_id = room_id  # Room-scoped relations may omit room_id.
             event = readable_event(self.context.client, event)
-            if event is None or room_timeline_event_source(event, room_id) is None:
+            if (
+                event is None
+                or room_timeline_event_source(event, room_id) is None
+                or event.source["content"].get("m.relates_to", ...) != wire_relation
+            ):
                 return None
         return event
 

@@ -531,6 +531,12 @@ async def _send_resolved_message(
     transient_failure_recoverable: bool = False,
 ) -> MatrixSendOutcome:
     """Prepare and send one message with the room encryption its caller resolved after any upload it references."""
+    current_event_type = "m.room.encrypted" if room_encrypted and message_type != "m.reaction" else message_type
+    if wire_event_type is not None and current_event_type != wire_event_type:
+        return MatrixDeliveryFailure(
+            MatrixDeliveryFailureKind.ENCRYPTION_GUARD,
+            "Room encryption changed the expected event type",
+        )
     emit_timing_event(
         "Matrix send timing",
         phase="prepare_start",

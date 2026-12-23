@@ -339,6 +339,79 @@ async def test_link_list_unlink_encrypted_threads(encrypted_server: ThreadLinksM
     assert (await server.tool())["links"] == []
 
 
+@pytest.mark.parametrize("noise_count", [110, 300])
+async def test_encrypted_links_scan_a_bounded_window_of_references(
+    encrypted_server: ThreadLinksMatrix,
+    noise_count: int,
+) -> None:
+    """Other encrypted references use scan space, not marker capacity."""
+    server = encrypted_server
+    work, notes = server.rooms
+    server.encrypt_room(work)
+    await server.message(work, "$planning")
+    await server.message(notes, "$notes")
+    target = {"room_id": notes, "thread_id": "$notes"}
+    assert (await server.tool("link", **target))["changed"]
+    for index in range(noise_count):
+        if index % 90 == 0:
+            server.encrypt_room(work)
+        await server.message(
+            work,
+            f"$scheduled-{index}",
+            **{
+                "m.relates_to": {
+                    "rel_type": "m.reference",
+                    "event_id": "$planning",
+                },
+            },
+        )
+    result = await server.tool()
+    assert result.get("links") == ([target] if noise_count < 300 else []), result
+    assert (await server.tool("unlink", **target))["changed"] == (noise_count < 300)
+    assert (await server.tool("link", **target))["changed"]
+    assert (await server.tool())["links"] == [target]
+
+
+async def test_encrypted_links_still_limit_marker_capacity(encrypted_server: ThreadLinksMatrix) -> None:
+    """A readable snapshot with 100 actual markers is full, not unverifiable."""
+    server = encrypted_server
+    work, notes = server.rooms
+    server.encrypt_room(work)
+    await server.message(work, "$planning")
+    await server.message(notes, "$notes")
+    marker = server.fixture["unlink"]
+    marker["content"]["m.relates_to"]["event_id"] = "$planning"
+    for index in range(100):
+        if index == 90:
+            server.encrypt_room(work)
+        await server.ingest(server.encrypted_event({**marker, "room_id": work, "event_id": f"$unlink-{index}"}))
+    assert (await server.tool())["links"] == []
+    result = await server.tool("link", room_id=notes, thread_id="$notes")
+    assert result["message"] == "A thread has reached its link marker limit."
+    assert server.attempts == []
+
+
+@pytest.mark.parametrize("wire_relation", [None, {"rel_type": "m.thread", "event_id": "$notes"}])
+async def test_encrypted_root_cannot_disagree_with_its_wire_relation(
+    encrypted_server: ThreadLinksMatrix,
+    wire_relation: dict[str, str] | None,
+) -> None:
+    """An empty inner relation is not evidence of a root if the envelope disagrees."""
+    server = encrypted_server
+    work, notes = server.rooms
+    server.encrypt_room(notes)
+    await server.message(work, "$planning")
+    await server.message(notes, "$notes")
+    await server.message(notes, "$reply", **{"m.relates_to": {}})
+    content = server.events[notes, "$reply"]["content"]
+    if wire_relation is None:
+        del content["m.relates_to"]
+    else:
+        content["m.relates_to"] = wire_relation
+    assert (await server.tool("link", room_id=notes, thread_id="$reply"))["status"] == "error"
+    assert server.attempts == []
+
+
 async def test_encrypted_room_skips_undecryptable_markers_and_roots(encrypted_server: ThreadLinksMatrix) -> None:
     """An unreadable marker cannot prove a pair or hide an older plaintext pair."""
     server = encrypted_server
@@ -364,21 +437,22 @@ async def test_encrypted_room_skips_undecryptable_markers_and_roots(encrypted_se
     assert (await server.tool())["status"] == "error"
 
 
-@pytest.mark.parametrize("state", ["unknown", "stale-clear-cache"])
+@pytest.mark.parametrize("state", ["unknown", "stale-clear-cache", "stale-counterpart"])
 async def test_never_writes_plaintext_to_unverified_room(encrypted_server: ThreadLinksMatrix, state: str) -> None:
     """Fresh encryption evidence must not be overridden by a stale clear nio room."""
     server = encrypted_server
-    work, _ = server.rooms
-    server.encrypt_room(work)
+    work, notes = server.rooms
+    dest = notes if state == "stale-counterpart" else work
+    server.encrypt_room(dest)
     await server.message(work, "$planning")
-    await server.message(work, "$notes")
-    snapshot = room_state_from_room(server.rooms[work])
-    server.state_overrides[work] = snapshot
-    server.rooms[work].encrypted = False
+    await server.message(dest, "$notes")
+    snapshot = room_state_from_room(server.rooms[dest])
+    server.state_overrides[dest] = snapshot
+    server.rooms[dest].encrypted = False
     server.context.client.encrypted_rooms.clear()
     if state == "unknown":
         snapshot.events = []
-    assert (await server.tool("link", thread_id="$notes"))["status"] == "error"
+    assert (await server.tool("link", room_id=dest, thread_id="$notes"))["status"] == "error"
     assert server.attempts == []
 
 
