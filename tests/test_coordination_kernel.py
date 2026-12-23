@@ -15,7 +15,6 @@ from mindroom.coordination.models import (
     CoordinationError,
     MemberNotFoundError,
     MemberStatus,
-    ScopeClosedError,
     StaleActivationError,
     StateWriteResult,
     WakeClaim,
@@ -177,29 +176,6 @@ def test_park_wake_settle(store: CoordinationStore) -> None:
         store.settle_activation(scope, "w", turn, outcome="failed", cost_usd=0.5)
     assert store.get_member(scope, "w").spent_cost_usd == 0.5
     assert not any(event.event_kind == CoordEventKind.MEMBER_FAILED for event in store.read_history(scope))
-
-
-def test_cancel_fences_every_write(store: CoordinationStore) -> None:
-    """A cancelled activation cannot act; a closed scope still permits reads."""
-    scope = new_scope(store)
-    turn = worker(store, scope, "w")
-    store.cancel_member(scope, "w")
-    before = store.read_history(scope)
-    for call in (
-        lambda: store.send(scope, "w", ("*",), "stale", activation_id=turn, op_id="new"),
-        lambda: store.set_state(scope, "w", "key", 1, activation_id=turn),
-        lambda: store.commit_cursor(scope, "w", 0, activation_id=turn),
-        lambda: store.check_and_park(scope, "w", ("direct",), activation_id=turn),
-        lambda: store.settle_activation(scope, "w", turn, outcome="completed"),
-    ):
-        with pytest.raises(StaleActivationError):
-            call()
-    assert store.read_history(scope) == before
-    store.close_scope(scope)
-    with pytest.raises(StaleActivationError):
-        store.send(scope, "w", ("*",), "stale", activation_id=turn)
-    with pytest.raises(ScopeClosedError):
-        store.send(scope, "owner", ("*",), "closed")
 
 
 def test_replay_before_fence(store: CoordinationStore) -> None:
@@ -507,17 +483,3 @@ def test_eventless_worker_claim_rearms_quiescence(store: CoordinationStore) -> N
     second = worker(store, scope, "b")
     assert store.check_and_park(scope, "b", ("direct",), activation_id=second)
     assert [event.event_kind for event in store.read_history(scope)] == [CoordEventKind.SCOPE_QUIESCENT] * 2
-
-
-def test_worker_cannot_write_without_activation(store: CoordinationStore) -> None:
-    """A worker must present its running activation for every turn write."""
-    scope = new_scope(store)
-    worker(store, scope, "w")
-    for operation in (
-        lambda: store.send(scope, "w", ("owner",), "mail"),
-        lambda: store.set_state(scope, "w", "key", 1),
-        lambda: store.commit_cursor(scope, "w", 0),
-    ):
-        with pytest.raises(StaleActivationError):
-            operation()
-    assert not store.read_history(scope)

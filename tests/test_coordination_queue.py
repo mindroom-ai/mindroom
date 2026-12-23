@@ -1,4 +1,4 @@
-"""Checks that the engine finds persisted activations without return values."""
+"""Check durable queue delivery and activation fences."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Literal
 
 import pytest
 
+from mindroom.coordination.models import ScopeClosedError, StaleActivationError
 from mindroom.coordination.store import CoordinationStore
 from mindroom.coordination.wake import WakeEngine
 from tests.support.postgres import postgres_schema_target
@@ -312,3 +313,40 @@ async def test_continuing_activation_stays_accepted_while_blocked(database: Path
             engine.notify()
             await poll.ready()
             assert claim.activation_id not in engine._dispatches
+
+
+def test_cancel_fences_every_write(store: CoordinationStore) -> None:
+    """A cancelled activation cannot act; a closed scope still permits reads."""
+    scope = new_scope(store)
+    turn = worker(store, scope, "w")
+    store.cancel_member(scope, "w")
+    before = store.read_history(scope)
+    for call in (
+        lambda: store.send(scope, "w", ("*",), "stale", activation_id=turn, op_id="new"),
+        lambda: store.set_state(scope, "w", "key", 1, activation_id=turn),
+        lambda: store.commit_cursor(scope, "w", 0, activation_id=turn),
+        lambda: store.check_and_park(scope, "w", ("direct",), activation_id=turn),
+        lambda: store.settle_activation(scope, "w", turn, outcome="completed"),
+    ):
+        with pytest.raises(StaleActivationError):
+            call()
+    assert store.read_history(scope) == before
+    store.close_scope(scope)
+    with pytest.raises(StaleActivationError):
+        store.send(scope, "w", ("*",), "stale", activation_id=turn)
+    with pytest.raises(ScopeClosedError):
+        store.send(scope, "owner", ("*",), "closed")
+
+
+def test_worker_cannot_write_without_activation(store: CoordinationStore) -> None:
+    """A worker must present its running activation for every turn write."""
+    scope = new_scope(store)
+    worker(store, scope, "w")
+    for operation in (
+        lambda: store.send(scope, "w", ("owner",), "mail"),
+        lambda: store.set_state(scope, "w", "key", 1),
+        lambda: store.commit_cursor(scope, "w", 0),
+    ):
+        with pytest.raises(StaleActivationError):
+            operation()
+    assert not store.read_history(scope)

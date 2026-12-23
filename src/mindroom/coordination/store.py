@@ -263,8 +263,6 @@ class CoordinationStore:
         """Write a message and claim any wakes it triggers."""
 
         def append(tx: Transaction) -> SendResult:
-            if sender != SYSTEM:
-                tx.member(sender)
             targets = tuple(dict.fromkeys(map(clean_text, recipients)))
             if not targets:
                 msg = "A message needs a recipient"
