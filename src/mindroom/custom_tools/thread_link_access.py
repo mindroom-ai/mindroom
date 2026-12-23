@@ -19,6 +19,7 @@ from mindroom.matrix.client_visible_messages import (
     is_visible_room_message,
     room_timeline_event_source,
 )
+from mindroom.matrix.conversation_hydration import readable_event
 from mindroom.matrix.event_info import EventInfo
 from mindroom.matrix.history_visibility import is_valid_history_timestamp
 from mindroom.matrix.room_thread_pages import RoomThreadsPageError, raw_room_event
@@ -51,15 +52,13 @@ class LinkAccess:
     _events: dict[tuple[str, str], dict[str, Any] | None] = field(default_factory=dict)
 
     def cached_encrypted(self, room_id: str) -> bool:
-        """Treat either sync encryption signal as a denial, even after a clear snapshot."""
+        """Recognize encryption reported by sync, even after a clear snapshot."""
         client = self.context.client
         cached = client.rooms.get(room_id)
         return room_id in client.encrypted_rooms or (cached is not None and cached.encrypted)
 
     async def room(self, room_id: str) -> tuple[RoomAudience, RoomReadHistoryWindow] | None:
-        """Require a proven clear room, tool read scope, and current requester membership."""
-        if self.cached_encrypted(room_id):
-            return None
+        """Require known room state, tool read scope, and current requester membership."""
         if room_id not in self._rooms:
             self._rooms[room_id] = await self._read_room(room_id)
         return self._rooms[room_id]
@@ -78,21 +77,31 @@ class LinkAccess:
             audience = await read_room_audience(ctx.client, room_id)
         except LINK_READ_ERRORS:
             return None
-        if audience is None or audience.encrypted or ctx.client.user_id not in audience.history.joined_members:
+        if audience is None or ctx.client.user_id not in audience.history.joined_members:
             return None
         if not (audience.history.joined_members.keys() & equivalent_requester_ids(ctx.requester_id, config, paths)):
             return None
         return audience, RoomReadHistoryWindow(ctx, room_id, audience.history, _for_requester=True)
 
-    @staticmethod
-    def event_source(room_id: str, event: nio.Event | BadEventType | None) -> dict[str, Any] | None:
-        """Accept only original cleartext timeline events, never decrypted history."""
-        if not isinstance(event, nio.Event) or isinstance(event, nio.MegolmEvent) or event.decrypted:
+    def timeline_event(self, room_id: str, event: nio.Event | BadEventType | None) -> nio.Event | None:
+        """Read a non-redacted timeline event, decrypting wire events with available keys."""
+        # Check the envelope first: nio does not carry redaction metadata forward when decrypting.
+        if not isinstance(event, nio.Event) or room_timeline_event_source(event, room_id) is None:
             return None
-        return room_timeline_event_source(event, room_id)
+        if isinstance(event, nio.MegolmEvent):
+            wire_relation = event.source["content"].get("m.relates_to", ...)
+            event.room_id = room_id  # Room-scoped relations may omit room_id.
+            event = readable_event(self.context.client, event)
+            if (
+                event is None
+                or room_timeline_event_source(event, room_id) is None
+                or event.source["content"].get("m.relates_to", ...) != wire_relation
+            ):
+                return None
+        return event
 
     async def visible(self, room_id: str, timestamp: object, *, output_room_id: str | None = None) -> bool:
-        """Check requester and output audience history for clear evidence."""
+        """Check requester and output audience history for link evidence."""
         output_room_id = self.context.room_id if output_room_id is None else output_room_id
         if room_id == output_room_id:
             source = output = await self.room(room_id)
@@ -136,15 +145,15 @@ class LinkAccess:
         return None
 
     def _message_source(self, room_id: str, event: nio.Event | BadEventType | None) -> dict[str, Any] | None:
-        source = self.event_source(room_id, event)
+        event = self.timeline_event(room_id, event)
         if (
-            source is not None
+            event is not None
             and (is_visible_room_message(event) or is_visible_poll_start_event(event))
-            and isinstance(content := source.get("content"), dict)
+            and isinstance(content := event.source.get("content"), dict)
             # Derived summaries can require a full (potentially encrypted) history walk.
             and not is_thread_summary_content(content)
         ):
-            return source
+            return event.source
         return None
 
     async def root(self, endpoint: Endpoint, *, output_room_id: str | None = None) -> dict[str, Any] | None:

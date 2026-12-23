@@ -206,15 +206,14 @@ def _collect_authorized_destination_audience(
     config: Config,
     runtime_paths: RuntimePaths,
     *,
-    parent_room_id: str,
     parent_state: RoomAudience,
     destination_states: Mapping[str, RoomAudience | None],
     include_managed: bool = False,
 ) -> set[frozenset[str]] | None:
-    """Validate encryption, visibility, and audience for every destination room."""
+    """Validate visibility and audience for every destination room."""
     parent_joined = parent_state.history.joined_members.keys()
     audience: set[frozenset[str]] = set()
-    for room_id, destination in destination_states.items():
+    for destination in destination_states.values():
         if (
             destination is None
             or client.user_id not in destination.history.joined_members
@@ -227,12 +226,6 @@ def _collect_authorized_destination_audience(
                 if not parent_ids:
                     return None
                 audience.add(parent_ids)
-        parent_room = cached_room(client, parent_room_id)
-        if parent_state.encrypted or (parent_room is not None and parent_room.encrypted):
-            # Delivery still trusts the nio cache when populated; a stale clear entry is unsafe.
-            dest_room = cached_room(client, room_id)
-            if not destination.encrypted or (dest_room is not None and not dest_room.encrypted):
-                return None
     return audience
 
 
@@ -245,7 +238,7 @@ async def room_audience_has_history(
     output: tuple[str, RoomAudience],
     timestamp: int,
 ) -> bool:
-    """Check audience history for a link between rooms already verified as clear."""
+    """Check Matrix history visibility for a link, not possession of room keys."""
     source_room_id, source_state = source
     output_room_id, output_state = output
     if source_room_id == output_room_id:
@@ -260,7 +253,6 @@ async def room_audience_has_history(
             client,
             config,
             runtime_paths,
-            parent_room_id=source_room_id,
             parent_state=source_state,
             destination_states={output_room_id: output_state},
             include_managed=True,
@@ -325,11 +317,21 @@ async def authorize_cross_room_fork_access(
         client,
         config,
         runtime_paths,
-        parent_room_id=hop.parent_room_id,
         parent_state=parent_state,
         destination_states={room_id: room_states[room_id] for room_id in destination_room_ids},
     )
-    if destination_audience is None:
+    parent_room = cached_room(client, hop.parent_room_id)
+    encrypted_parent = parent_state.encrypted or (parent_room is not None and parent_room.encrypted)
+    # Delivery still trusts the nio cache when populated; a stale clear entry is unsafe.
+    if destination_audience is None or (
+        encrypted_parent
+        and any(
+            (destination := room_states[room_id]) is None
+            or not destination.encrypted
+            or ((dest_room := cached_room(client, room_id)) is not None and not dest_room.encrypted)
+            for room_id in destination_room_ids
+        )
+    ):
         return _DENIED
     allow_segment = None
     if not parent_state.history.has_initial_visibility:
