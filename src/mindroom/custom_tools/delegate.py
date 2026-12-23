@@ -36,7 +36,7 @@ from mindroom.delegation.steering import (
     SteeringReceipt,
     find_owned_steering_channel,
 )
-from mindroom.delegation.storage import freeze_delegation_storage
+from mindroom.delegation.storage import delegation_storage_matches
 from mindroom.delegation.targets import minimal_mode_refusal, resolve_follow_up_target, resolve_run_subagent_target
 from mindroom.delegation.workers import (
     dedicated_worker_refusal,
@@ -415,8 +415,7 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
         )
         if isinstance(auth, str):
             return auth
-        bindings = channel.storage_bindings
-        if any(name not in auth.agents for name in bindings) or bindings != freeze_delegation_storage(auth, bindings):
+        if not delegation_storage_matches(auth, channel.storage_bindings):
             return "Subagent storage scope changed; cannot steer this subagent."
         outcome = channel.enqueue(message)
         if isinstance(outcome, SteeringReceipt):

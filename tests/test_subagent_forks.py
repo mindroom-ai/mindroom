@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from mindroom.config.agent import AgentConfig
+from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.models import ModelConfig, ReasoningConfig
 from mindroom.custom_tools.delegate import DelegateTools
 from mindroom.delegation.lifecycle import prepare_child_turn
@@ -22,6 +22,7 @@ from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.native_compaction import AFTER_CHECKPOINT_KEY
 from mindroom.run_metadata_keys import CONTINUED_RUNS_METADATA_KEY
+from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.session_storage.types import ConversationSession
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.worker_routing import agent_workspace_root_path
@@ -465,7 +466,7 @@ async def test_authored_forks_inherit_options_but_not_permissions(
         assert capped.persona is not None
         assert capped.persona.tools == ("shell",)
         caller.tools = ["shell"]
-        assert "no longer available" in direct_failure_text(await tools.run_subagent("Fork", fork_of=source))
+        assert "calculator" in direct_failure_text(await tools.run_subagent("Fork", fork_of=source))
     assert len(model.requests) == 5
 
 
@@ -497,34 +498,51 @@ async def test_prompt_only_caller_does_not_author_an_unmodified_fork(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("sandboxed", "dedicated", "sandbox", "refused"),
+    ("sandboxed", "scratch", "dedicated", "sandbox", "mount", "expected"),
     [
-        (False, None, None, True),
-        (True, None, None, True),
-        (True, True, None, True),
-        (True, False, None, False),
-        (True, None, False, False),
+        (True, False, None, None, None, "refused"),
+        (True, False, True, None, None, "refused"),
+        (True, False, None, None, "inputs", "sandbox"),
+        (True, False, None, False, None, "normal"),
+        (True, False, False, None, None, "normal"),
+        (True, True, True, None, None, "sandbox"),
+        (False, False, None, None, None, "normal"),
+        (False, False, None, False, None, "normal"),
     ],
-    ids=["dedicated-omitted", "sandbox-omitted", "worker-only", "leave-worker", "leave-sandbox"],
+    ids=[
+        "omitted",
+        "worker-only",
+        "mount",
+        "leave-sandbox",
+        "leave-worker",
+        "scratch",
+        "plain-worker",
+        "plain-sandbox-false",
+    ],
 )
-async def test_fork_requires_explicit_worker_choices(
+async def test_fork_only_requires_explicit_sandbox_exit(
     fork_tools: _ForkTools,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     sandboxed: bool,
+    scratch: bool,
     dedicated: bool | None,
     sandbox: bool | None,
-    refused: bool,
+    mount: str | None,
+    expected: str,
 ) -> None:
-    """A fork never silently inherits or leaves a sandbox or dedicated placement."""
+    """Use the call's normal placement without silently leaving a sandbox."""
     caller = fork_tools.config.agents["leader"]
-    caller.tools = caller.worker_tools = ["shell"]
+    caller.tools = ["shell"]
+    caller.worker_tools = [] if scratch else ["shell"]
     caller.worker_scope = "user_agent"
     caller.named_workers = 2
     caller.dedicated_subagent_workers = True
+    scratch_env = {"MINDROOM_KUBERNETES_SCRATCH_WORKER_URL_TEMPLATE": "https://{worker}.example.org"}
     paths = replace(
         fork_tools.paths,
         process_env={
+            **(scratch_env if scratch else {}),
             "MINDROOM_WORKER_BACKEND": "kubernetes",
             "MINDROOM_WORKER_CLEANUP_INTERVAL_SECONDS": "30",
         },
@@ -539,7 +557,10 @@ async def test_fork_requires_explicit_worker_choices(
         delegation_executor=default_delegation_executor(),
     )
     f = replace(fork_tools, paths=paths, context=context, tools=toolkit)
-    saved_sandbox = WorkerSandboxConfig("inputs", mount_read_only=True) if sandboxed else None
+    if mount is not None:
+        workspace = resolve_agent_runtime("leader", f.config, paths, execution_identity=f.owner).workspace.root
+        (workspace / mount).mkdir(parents=True)
+    saved_sandbox = WorkerSandboxConfig() if sandboxed else None
     source = await f.reserve_source(agent_name="leader", dedicated=True, sandbox=saved_sandbox)
     store = f.storage(source)
     session = ConversationSession(session_id=source.session_id, kind="agent", owner_id="leader")
@@ -563,13 +584,68 @@ async def test_fork_requires_explicit_worker_choices(
             fork_of=source.subagent_id,
             dedicated_worker=dedicated,
             sandbox=sandbox,
+            mount_dir=mount,
         )
-    if refused:
-        expected = 'dedicated_worker=true, resource_profile="large"'
-        if sandboxed:
-            expected += ', sandbox=true, mount_dir="inputs", mount_read_only=true'
-        assert expected in direct_failure_text(result)
+    if expected == "refused":
+        assert "it runs in a sandbox" in direct_failure_text(result)
         assert not model.requests
     else:
         child = await f.child(subagent_id_from_result(result))
-        assert (child.dedicated_worker, child.worker_sandbox) == (False, None)
+        assert child.dedicated_worker is (expected == "sandbox")
+        assert child.worker_sandbox == (WorkerSandboxConfig(mount) if expected == "sandbox" else None)
+
+
+@pytest.mark.asyncio
+async def test_fork_can_replace_a_persona_with_a_tool_the_caller_lost(
+    fork_tools: _ForkTools,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A new persona can run, but inheriting the revoked tool is still refused."""
+    f = fork_tools
+    f.config.agents["leader"].tools = ["calculator"]
+    live = f.config
+    context = replace(f.context, config_provider=lambda: live)
+    model = ScriptedModel([answer("Source"), answer("Replacement")])
+    ScriptedAgents({"leader": model}).install(monkeypatch)
+    with tool_runtime_context(context):
+        source = subagent_id_from_result(
+            await f.tools.run_subagent(
+                "Start",
+                system_prompt="Check arithmetic",
+                tools=["calculator"],
+            ),
+        )
+        live = f.config.model_copy(deep=True)
+        live.agents["leader"].tools = []
+        result = await f.tools.run_subagent("Branch", fork_of=source, system_prompt="Explain the conclusion")
+        assert "Replacement" in str(result), result
+        refused = await f.tools.run_subagent("Branch", fork_of=source)
+    assert "calculator" in direct_failure_text(refused)
+    assert len(model.requests) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fork", [True, False], ids=["fork", "follow-up"])
+async def test_delegation_lookup_refuses_a_source_whose_storage_moved_since_build(
+    fork_tools: _ForkTools,
+    monkeypatch: pytest.MonkeyPatch,
+    fork: bool,
+) -> None:
+    """A stale toolkit cannot copy or continue private history into a different storage scope."""
+    f = fork_tools
+    f.config.agents["worker"].private = AgentPrivateConfig(per="user", root="private_notes")
+    live = f.config
+    context = replace(f.context, config_provider=lambda: live)
+    model = ScriptedModel([answer("Private evidence"), answer("Must not run")])
+    ScriptedAgents({"worker": model}).install(monkeypatch)
+    with tool_runtime_context(context):
+        source = subagent_id_from_result(await f.tools.run_subagent("Start", agent_name="worker"))
+        live = f.config.model_copy(deep=True)
+        live.agents["worker"].private = None
+        result = (
+            await f.tools.run_subagent("Branch", agent_name="worker", fork_of=source)
+            if fork
+            else await f.tools.continue_subagent(source, "Follow up")
+        )
+    assert len(model.requests) == 1
+    assert direct_failure_text(result) == "Subagent storage scope changed; start a new subagent."

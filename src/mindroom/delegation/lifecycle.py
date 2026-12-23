@@ -64,6 +64,7 @@ from mindroom.delegation.state import (
 from mindroom.delegation.steering import format_steering_message
 from mindroom.delegation.storage import (
     delegation_storage_config,
+    delegation_storage_matches,
     freeze_delegation_storage,
     open_child_storage,
     read_child_predecessor_calls,
@@ -1255,11 +1256,7 @@ def reauthorize_child(
         saved_model=child.requested_model_name,
         grant=delegation_grant(child),
     )
-
-    if not isinstance(authorized, str) and (
-        any(name not in authorized.agents for name in child.storage_bindings)
-        or child.storage_bindings != freeze_delegation_storage(authorized, child.storage_bindings)
-    ):
+    if not isinstance(authorized, str) and not delegation_storage_matches(authorized, child.storage_bindings):
         return SUBAGENT_STORAGE_CHANGED
     return authorized
 
