@@ -1311,7 +1311,7 @@ async def test_a_denied_call_answers_with_its_note_as_a_failed_call_that_keeps_i
 
     events, _ = await run_loop(spec(model, gated(echo)), messages, record=record, resumed=[requirement])
 
-    assert events == [LoopEnded(paused=False)]
+    assert events == [ToolCompleted(execution.call), LoopEnded(paused=False)]
     assert model.requests == []
     denial = messages[-1]
     assert (denial.role, denial.tool_call_id, denial.tool_name, denial.tool_args, denial.content) == (

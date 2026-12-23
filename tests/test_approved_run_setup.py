@@ -64,7 +64,7 @@ from tests.streaming_metadata_helpers import ai_run
 from tests.support.turn_deps import unwrap_extracted_collaborator
 from tests.support.turn_mocks import install_model_providers
 from tests.test_reply_records_approvals import _approval_bot
-from tests.test_reply_records_turns import _sent_bodies, _stop
+from tests.test_reply_records_turns import _last_trace_events, _sent_bodies, _stop
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable
@@ -215,6 +215,17 @@ class _Chat:
         """Return the entries in the reply's stored presentation."""
         return self._trace(await self._reply())
 
+    async def wait_for_shown_denial(self, tool: str) -> None:
+        """Wait for the last Matrix edit to show a denial while the work is still held."""
+        async with asyncio.timeout(_SETTLE_SECONDS):
+            while True:
+                [call] = [entry for entry in _last_trace_events(self.bot) if entry["tool_name"] == tool]
+                if call["type"] == "tool_call_completed":
+                    assert call["is_error"] is True
+                    assert call["result_preview"] == "Not approved by requester"
+                    return
+                await asyncio.sleep(0.01)
+
     async def shown(self) -> _Shown:
         """Return the reply as it shows now."""
         reply = await self._reply()
@@ -342,9 +353,23 @@ async def test_an_approved_and_a_denied_call_of_one_batch_each_reach_the_model_a
         tool_call("announce", "two", title="notes"),
         content="Go.",
     )
+    release, working = asyncio.Event(), asyncio.Event()
+
+    async def hold() -> None:
+        working.set()
+        await release.wait()
+
+    monkeypatch.setattr("mindroom.approval.continuation_runner.should_use_streaming", AsyncMock(return_value=True))
     async with _chat(tmp_path, monkeypatch, batch, answer("Published only.")) as chat:
         await chat.say()
-        await chat.decide(one=True, two=False)
+        monkeypatch.setattr(_DeskTools, "during", hold)
+        approval = asyncio.create_task(chat.decide(one=True, two=False))
+        try:
+            await asyncio.wait_for(working.wait(), _SETTLE_SECONDS)
+            await chat.wait_for_shown_denial("announce")
+        finally:
+            release.set()
+            await asyncio.wait_for(approval, _SETTLE_SECONDS)
 
         assert _DeskTools.ran == ["published notes"]
         paused, resumed = chat.model.requests
@@ -958,14 +983,21 @@ async def test_stopping_a_reply_while_a_subagent_works_keeps_its_earlier_work(
         assert "published notes" in history
 
 
-@pytest.mark.parametrize("child_denied", [False, True], ids=["reply-call", "child-call"])
+@pytest.mark.parametrize(
+    ("child_denied", "streaming"),
+    [(False, False), (True, False), (True, True)],
+    ids=["reply-call", "child-call", "streamed-child-call"],
+)
 async def test_a_stop_leaves_the_denial_in_the_next_request(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     *,
     child_denied: bool,
+    streaming: bool,
 ) -> None:
-    """Stopping during a subagent's work must not make a denied call look like it ran."""
+    """The live reply and a stopped reply distinguish a denial from a tool that ran."""
+    monkeypatch.setattr("mindroom.approval.continuation_runner.should_use_streaming", AsyncMock(return_value=streaming))
+    tool = "publish" if child_denied else "announce"
     hold, working, ended = _Chat.blocked()
     batch = calls(tool_call("announce", "two", title="notes"), tool_call("publish", "one", title="notes"))
     turns = [_delegate()] if child_denied else [batch, _delegate()]
@@ -977,19 +1009,55 @@ async def test_a_stop_leaves_the_denial_in_the_next_request(
         approval = asyncio.create_task(chat.decide(**decisions))
         try:
             await asyncio.wait_for(working.wait(), _SETTLE_SECONDS)
-            await chat.stop()
+            if streaming:
+                await chat.wait_for_shown_denial(tool)
         finally:
+            await chat.stop()
             await asyncio.wait_for(approval, _SETTLE_SECONDS)
 
         assert ended.is_set()
         assert (await chat.shown()).state is ReplyState.CANCELLED
         assert _DeskTools.ran == ([] if child_denied else ["published notes"])
+        [denial] = [entry for entry in _last_trace_events(chat.bot) if entry["tool_name"] == tool]
+        assert (denial["type"], denial["is_error"], denial["result_preview"]) == (
+            "tool_call_completed",
+            True,
+            "Not approved by requester",
+        )
         await chat.say("$next")
         history = chat.last_request_text()
-        tool = "publish" if child_denied else "announce"
-        assert f"The `{tool}` tool failed" in history
+        assert history.count(f"The `{tool}` tool failed") == 1
         assert "Not approved by requester" in history
         assert f"The `{tool}` tool was still running" not in history
+        assert history.count("The `run_subagent` tool ") == 1
+        assert history.count("The `publish` tool finished") == (0 if child_denied else 1)
+
+
+@pytest.mark.parametrize("child", [False, True], ids=["reply-call", "child-call"])
+async def test_a_stop_while_waiting_for_approval_shows_the_call_never_ran(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    child: bool,
+) -> None:
+    """An unanswered approval never started its tool, even when requested by a subagent."""
+    async with _chat(tmp_path, monkeypatch, _delegate() if child else _publish()) as chat:
+        if child:
+            _add_helper(chat, _publish())
+        await chat.say()
+        await chat.stop()
+        runner = unwrap_extracted_collaborator(chat.bot._response_runner)
+        await runner.handoff_approval_source("$event")
+        await runner.inbox.wait_for_source_owned_inbox_responses()
+
+        assert (await chat.shown()).state is ReplyState.CANCELLED
+        assert _DeskTools.ran == []
+        [call] = [entry for entry in _last_trace_events(chat.bot) if entry["tool_name"] == "publish"]
+        assert (call["type"], call["is_error"], call["result_preview"]) == (
+            "tool_call_completed",
+            True,
+            "Tool approval request ended because the reply was stopped.",
+        )
 
 
 async def test_an_approved_subagent_renders_its_task_once_after_a_model_switch(

@@ -883,7 +883,9 @@ async def test_a_denied_call_resumes_into_a_completed_run_that_answers_it_with_t
             model_calls=2,
         ),
     )
-    assert not any(isinstance(event, ToolStarted | ToolCompleted) for event in events)
+    [denial] = [event for event in events if isinstance(event, ToolStarted | ToolCompleted)]
+    assert isinstance(denial, ToolCompleted)
+    assert (denial.call.tool_call_id, denial.call.result, denial.call.is_error) == ("call-multiply", reason, True)
     assert model.requests[0].messages[-1].content == "Alice declined the multiplication."
 
 
@@ -1135,7 +1137,7 @@ async def test_a_second_resume_answers_only_the_calls_it_decided(second_decision
     assert tool_messages[0].content == "3"
     assert tool_messages[1].content == ("7" if second_decision == "approve" else "no")
     assert [event.call.tool_call_id for event in events if isinstance(event, ToolStarted | ToolCompleted)] == (
-        ["c2", "c2"] if second_decision == "approve" else []
+        ["c2", "c2"] if second_decision == "approve" else ["c2"]
     )
     assert [(tool.tool_call_id, tool.confirmed) for tool in third.tools or ()] == [
         ("c1", True),
@@ -1264,6 +1266,35 @@ async def test_resume_entry_hooks_run_after_the_decided_results_and_the_loop_con
     assert [event.call.tool_call_id for event in events if isinstance(event, ToolCompleted)] == ["c1", "c2"]
     assert record.metrics is not None
     assert record.metrics.tokens.total_tokens == 6
+
+
+@pytest.mark.asyncio
+async def test_a_resume_reports_denials_before_running_approved_calls_but_answers_in_batch_order() -> None:
+    paused = _paused_record(_gated_add("c1"), _gated_add("c2"))
+    paused.messages[-1].tool_calls = [tool_call("add", call_id, a=1, b=2) for call_id in ("c1", "c2")]
+    model = ScriptedModel([answer("Three.")])
+    events, record, _ = await _resume(
+        spec(model, gated(add)),
+        paused,
+        approved=[_approval("c1", "add", {"a": 1, "b": 2})],
+        denied={"c2": "Declined."},
+    )
+
+    assert [
+        (type(event), event.call.tool_call_id) for event in events if isinstance(event, ToolStarted | ToolCompleted)
+    ] == [
+        (ToolCompleted, "c2"),
+        (ToolStarted, "c1"),
+        (ToolCompleted, "c1"),
+    ]
+    assert [
+        (message.tool_call_id, message.content) for message in model.requests[0].messages if message.role == "tool"
+    ] == [
+        ("c1", '{"sum": 3}'),
+        ("c2", "Declined."),
+    ]
+    assert record.tools is not None
+    assert record.tools[1].result is None
 
 
 @pytest.mark.asyncio

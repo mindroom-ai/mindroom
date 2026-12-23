@@ -71,11 +71,13 @@ from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.declarations import ToolCategory, ToolFileAccess, ToolManagedInitArg
 from mindroom.tool_system.events import FailedReply, StructuredStreamChunk, tool_markers_in_text
 from mindroom.tool_system.invocation import ToolCallContext, run_tool_call
+from mindroom.tool_system.owner_tools import OwnerToolOffer
 from mindroom.tool_system.registration import register_tool_with_metadata
 from mindroom.tool_system.runtime_context import current_execution_identity, detached_tool_scope
 from mindroom.tool_system.tool_function import ToolFunction
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from mindroom.turn_record import SourceDisposition
+from tests.agent_loop.helpers import gated
 from tests.agent_tool_helpers import UnansweredCallTools
 from tests.ai_user_id_helpers import _install_inert_post_response_effects
 from tests.approval_continuation_helpers import (
@@ -122,7 +124,7 @@ from tests.turn_dispatch_helpers import nothing_else_queued
 from tests.usage_helpers import usage_rows
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Mapping
+    from collections.abc import AsyncIterator, Mapping, Sequence
     from contextlib import AbstractContextManager
     from pathlib import Path
 
@@ -1593,26 +1595,62 @@ async def test_each_approval_of_a_chained_team_approval_reaches_the_runs_it_resu
 
 
 @pytest.mark.asyncio
-async def test_a_denied_member_call_never_runs_and_the_member_answers_the_denial(
+@pytest.mark.parametrize("agent", ["checker", "squad"], ids=["member", "leader"])
+async def test_a_denied_team_call_never_runs_and_the_live_and_final_reply_show_it_as_denied(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    agent: str,
 ) -> None:
-    team, raised = await _pause_on_the_checker(tmp_path, monkeypatch)
-    team.models["default"] = ScriptedModel([answer("The checker declined.", usage(50, 5))])
-    team.models["checker-model"] = ScriptedModel([answer("I did not touch it.")])
+    if agent == "checker":
+        team, raised = await _pause_on_the_checker(tmp_path, monkeypatch, show_tool_calls=True)
+        paused = raised.paused
+        model_name = "checker-model"
+        team.models["default"] = ScriptedModel([answer("The checker declined.", usage(50, 5))])
+    else:
+        monkeypatch.setattr(
+            "mindroom.teams.members.tool_output_offer",
+            lambda: OwnerToolOffer(gated(ProbeToolkit().touch)),
+        )
+        team = squad_turn(tmp_path, monkeypatch, leader=[calls(tool_call("touch", "call-touch", label="dangerous"))])
+        with pytest.raises(ResponsePausedForApproval) as raised_leader:
+            await team.stream(show_tool_calls=True)
+        paused = raised_leader.value.paused
+        model_name = "default"
 
+    assert "🔧 `touch` [1] ⏳" in paused.response_text
+    progress: list[StructuredStreamChunk] = []
+
+    async def publish(chunk: StructuredStreamChunk) -> None:
+        progress.append(chunk)
+
+    async def check_live_denial() -> None:
+        assert progress
+        assert_denied(progress[-1].tool_trace or ())
+        assert "🔧 `touch` [1] ⏳" not in progress[-1].content
+
+    def assert_denied(trace: Sequence[ToolTraceEntry]) -> None:
+        [call] = [entry for entry in trace if entry.tool_call_id == "call-touch"]
+        assert (call.type, call.is_error, call.result_preview) == ("tool_call_completed", True, "Declined by requester")
+
+    model = team.models[model_name] = ScriptedModel([[Await(check_live_denial), *answer("I did not touch it.")]])
     result = await team.resume(
-        raised.paused,
+        paused,
         approved=False,
-        approvals=(member_approval("call-touch", "dangerous"),),
+        approvals=(member_approval("call-touch", "dangerous", agent=agent),),
+        show_tool_calls=True,
+        progress=publish,
     )
 
     assert isinstance(result, CompletedApprovalRun)
     assert ProbeToolkit.calls == []
-    assert team.models["checker-model"].requests[-1].messages[-1].content == "Declined by requester"
-    _, [member] = team.stored_runs()
-    assert member.tools is not None
-    assert (member.tools[0].confirmed, member.tools[0].is_error) == (False, True)
+    assert model.requests[-1].messages[-1].content == "Declined by requester"
+    assert_denied(result.tool_trace)
+    assert "⏳" not in result.response_text
+    leader, members = team.stored_runs()
+    answered = members[0] if agent == "checker" else leader
+    assert answered.tools is not None
+    [call] = [tool for tool in answered.tools if tool.tool_call_id == "call-touch"]
+    assert (call.confirmed, call.is_error) == (False, True)
 
 
 @pytest.mark.asyncio
