@@ -18,7 +18,7 @@ from mindroom.event_journal.models import (
 from mindroom.hooks.context import MessageEnvelope
 from mindroom.message_target import MessageTarget
 from mindroom.tool_jobs.conversation_key import ConversationKey
-from mindroom.tool_jobs.runtime import job_turn_restrictions, parent_channel
+from mindroom.tool_jobs.runtime import ConversationState, job_turn_restrictions, parent_channel
 from mindroom.turn_origin import SenderKind, TurnIntent, TurnOrigin, TurnTrust
 from mindroom.turn_restrictions import UNATTENDED_TURN_RESTRICTIONS, TurnRestrictions
 
@@ -201,14 +201,13 @@ async def _has_working_jobs_for_conversation(
 ) -> bool:
     """Return whether the conversation stays in Working due to active or pending follow-up jobs.
 
-    Returns False immediately when any matching conversation job awaits human approval so the
-    conversation surfaces in Needs You. Returns True when any other non-terminal depth-0 job
-    is active, or when unconsumed ended jobs will trigger a new follow-up turn.
+    Approval takes priority over work. A parked scope does not keep the conversation Working, but an unread
+    result can still trigger a follow-up turn.
     """
     state = await runtime.conversation_working_state(key)
-    if state.awaiting_approval:
+    if state.state is ConversationState.NEEDS_YOU:
         return False
-    if state.has_active:
+    if state.state is ConversationState.WORKING:
         return True
     pending = follow_up_jobs(state.ended_jobs)
     if not pending:

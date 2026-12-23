@@ -14,7 +14,7 @@ from mindroom.event_journal.tool_jobs import TERMINAL_STATUSES
 from mindroom.logging_config import get_logger
 from mindroom.matrix.event_types import BACKGROUND_JOBS_EVENT_TYPE
 from mindroom.matrix.state_failures import StateFailure, state_failure
-from mindroom.tool_jobs.runtime import is_workflow_node_job
+from mindroom.tool_jobs.runtime import is_scope_member_job, is_scope_owned_job
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Mapping, Sequence
@@ -92,7 +92,7 @@ def _jobs_state_content(
         job
         for job in jobs
         if job.status not in TERMINAL_STATUSES
-        and not is_workflow_node_job(job)
+        and not is_scope_owned_job(job)
         and (
             job.status != "running"
             or job.job_id not in awaited
@@ -225,7 +225,7 @@ class JobStatePublisher:
         ended = {pair for pair in ended_rooms if pair not in self._published}
         groups: dict[tuple[str, str], list[BackgroundJob]] = {pair: [] for pair in (*self._non_empty, *ended)}
         for job in jobs:
-            if job.owner.room_id is None:
+            if job.owner.room_id is None or is_scope_member_job(job):
                 continue
             pair = (job.owner.recipient, job.owner.room_id)
             if job.status not in TERMINAL_STATUSES:

@@ -12,6 +12,7 @@ from contextlib import asynccontextmanager, suppress
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
+from enum import StrEnum
 from functools import partial
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
@@ -43,6 +44,7 @@ from mindroom.event_journal.tool_jobs import (
     TERMINAL_STATUSES,
     ToolJobExistsError,
     ToolJobSnapshotUpdate,
+    is_scope_member_payload,
     is_workflow_node_payload,
     job_delegation_id_from_payload,
     tool_job_updated_at_us,
@@ -94,6 +96,7 @@ __all__ = [
     "AcknowledgeWait",
     "BackgroundJob",
     "BackgroundOutcome",
+    "ConversationState",
     "EncodedResultPayload",
     "JobAccessError",
     "JobClaim",
@@ -107,6 +110,8 @@ __all__ = [
     "call_job_id",
     "describe_job",
     "format_job_handle",
+    "is_scope_member_job",
+    "is_scope_owned_job",
     "is_workflow_node_job",
     "job_summary",
     "job_turn_restrictions",
@@ -414,6 +419,16 @@ def is_workflow_node_job(job: BackgroundJob) -> bool:
     return is_workflow_node_payload(job.kind, job.adapter)
 
 
+def is_scope_member_job(job: BackgroundJob) -> bool:
+    """Return whether a coordination scope owns this job."""
+    return is_scope_member_payload(job.adapter)
+
+
+def is_scope_owned_job(job: BackgroundJob) -> bool:
+    """Return whether a workflow or coordination scope reports this job instead of the conversation."""
+    return is_workflow_node_job(job) or is_scope_member_job(job)
+
+
 def waited_for_approval(job: BackgroundJob) -> bool:
     """Return whether the job is a workflow run's call whose agent asked for approvals and still waits for some.
 
@@ -435,13 +450,32 @@ def _stopped_while_working(job: BackgroundJob) -> bool:
     )
 
 
+class ConversationState(StrEnum):
+    """The most pressing state of a conversation's background work."""
+
+    IDLE = "idle"
+    WORKING = "working"
+    WAITING = "waiting"
+    NEEDS_YOU = "needs_you"
+
+
 @dataclass(frozen=True, slots=True)
 class _ConversationWorkingState:
-    """One conversation's live approval, active-job, and unconsumed ended-job state."""
+    """One conversation's approvals, work, parked scopes and unread job results."""
 
     awaiting_approval: bool = False
     has_active: bool = False
+    has_waiting: bool = False
     ended_jobs: tuple[BackgroundJob, ...] = ()
+
+    @property
+    def state(self) -> ConversationState:
+        """Put a request for input first, and active work ahead of a parked scope."""
+        if self.awaiting_approval:
+            return ConversationState.NEEDS_YOU
+        if self.has_active:
+            return ConversationState.WORKING
+        return ConversationState.WAITING if self.has_waiting else ConversationState.IDLE
 
 
 @dataclass(frozen=True, slots=True)
@@ -790,7 +824,7 @@ def _conversation_key(owner: ToolExecutionIdentity) -> tuple[str, str | None, st
 
 
 def _ended_room_key(job: BackgroundJob | None) -> tuple[str, str] | None:
-    if job is None or job.status not in TERMINAL_STATUSES or job.owner.room_id is None:
+    if job is None or job.status not in TERMINAL_STATUSES or job.owner.room_id is None or is_scope_member_job(job):
         return None
     return (job.owner.recipient, job.owner.room_id)
 
@@ -802,7 +836,7 @@ def _follow_up_candidate_key(job: BackgroundJob | None) -> ConversationKey | Non
         or job.depth != 0
         or job.consumed
         or job.is_service
-        or is_workflow_node_job(job)
+        or is_scope_owned_job(job)
     ):
         return None
     return _follow_up_key(job)
@@ -819,6 +853,7 @@ def _active_parent_entries(
         if entry.claim is None
         and entry.job.status in _RUNNING_STATUSES
         and PARENT_CHANNEL_KEY in entry.job.adapter
+        and not is_scope_member_job(entry.job)
         and include(parent_channel(entry.job))
     )
 
@@ -998,6 +1033,7 @@ class ToolJobRuntime:
         # Reads whether a job's reply recorded a Stop since the job began; the reply's record is a Stop's authority.
         self._reply_stopped = reply_stopped
         self._workflow_cost = workflow_cost
+        self._waiting_scope_checker: Callable[[ConversationKey], Awaitable[bool]] | None = None
         self._entries: dict[str, _Entry] = {}
         # Conversation lookups read this instead of scanning every entry; `_add_entry` and `_remove_entry` keep it.
         # Jobs are keyed by their recipient, room, thread, and requester.
@@ -1058,7 +1094,7 @@ class ToolJobRuntime:
         return tuple(entry.job for entry in self._live.values())
 
     def ended_rooms(self) -> frozenset[tuple[str, str]]:
-        """Return every ``(recipient, room_id)`` pair that currently retains at least one terminal job."""
+        """Return every room and recipient that may still have a terminal job in the published state."""
         return frozenset(self._ended_room_counts) | self._cold_ended_rooms
 
     async def has_job(self, job_id: str) -> bool:
@@ -1499,7 +1535,7 @@ class ToolJobRuntime:
             for entry in entries.values()
             if entry.interruption is not None
             and entry.job.status in _RUNNING_STATUSES
-            and not is_workflow_node_job(entry.job)
+            and not is_scope_owned_job(entry.job)
             and self._grant(entry.job) == "allowed"
         )
 
@@ -2079,7 +2115,7 @@ class ToolJobRuntime:
             group = self._by_conversation.get(_conversation_key(owner), {})
             hot_ids = set(group)  # Even invisible hot jobs shadow their saved rows.
             for entry in group.values():
-                if _returned_inline(entry) or is_workflow_node_job(entry.job) or not self._visible(entry, owner, depth):
+                if _returned_inline(entry) or is_scope_owned_job(entry.job) or not self._visible(entry, owner, depth):
                     continue
                 job = entry.job
                 snapshot = self._snapshot_fields(entry)
@@ -2417,10 +2453,10 @@ class ToolJobRuntime:
                     logger.exception("Tool job revocation failed", job_id=entry.job.job_id)
 
     async def cancel_stopped_reply(self, reply_id: str) -> None:
-        """Refuse a stopped reply's jobs every later approval, and cancel those waiting on cards, which denies them.
+        """Cancel a stopped reply's scope members and jobs waiting on cards, and refuse later approvals.
 
-        A job whose approved call already runs keeps running; any other is cancelled when it next asks or is answered.
-        A job a restart continued is such a job again. One that still waits to be continued ends when its turn to
+        Other jobs already running keep running until they next ask for approval. A job that continued after a
+        restart is such a job again. One that still waits to be continued ends when its turn to
         continue comes (`continue_stopped`), and no later restart continues a stopped reply's job (`_keeps`).
         """
         stopped = [entry for entry in self._entries.values() if entry.job.reply_id == reply_id]
@@ -2429,7 +2465,10 @@ class ToolJobRuntime:
             entry.control.reply_stopped = True
         async with self._lock:
             for entry in stopped:
-                if entry.job.status == "awaiting_approval" and not self._shutting_down:
+                job = entry.job
+                if not self._shutting_down and (
+                    job.status == "awaiting_approval" or (is_scope_member_job(job) and job.status in _RUNNING_STATUSES)
+                ):
                     await self._request_cancel(entry)
 
     async def _request_cancel(
@@ -2539,7 +2578,7 @@ class ToolJobRuntime:
             and not job.returned_inline
             and entry.claim is None
             and not job.is_service
-            and not is_workflow_node_job(job)
+            and not is_scope_owned_job(job)
             and self._grant(job) == "allowed"
             and (
                 DETACHED_WORKFLOW_ADMISSION not in job.adapter or "workflow" in job.adapter or entry.provisional_handle
@@ -2572,13 +2611,12 @@ class ToolJobRuntime:
             ]
         return tuple(sorted(ended, key=lambda job: (job.created_at, job.job_id)))
 
-    async def conversation_working_state(self, key: ConversationKey) -> _ConversationWorkingState:
-        """Inspect one conversation's approval, active-job, and unconsumed ended-job state.
+    def set_waiting_scope_checker(self, checker: Callable[[ConversationKey], Awaitable[bool]] | None) -> None:
+        """Register the lookup for parked scopes when a conversation has no active work."""
+        self._waiting_scope_checker = checker
 
-        Any matching job waiting on approval (including a workflow-node child) marks
-        ``awaiting_approval=True`` immediately so the conversation surfaces in Needs You.
-        Only non-service, non-workflow-node depth-0 jobs count toward active work or follow-ups.
-        """
+    async def conversation_working_state(self, key: ConversationKey) -> _ConversationWorkingState:
+        """Read one conversation's jobs, then check for parked scopes outside the runtime lock."""
         async with self._lock:
             if self._closed:
                 return _ConversationWorkingState()
@@ -2590,13 +2628,19 @@ class ToolJobRuntime:
                 status = entry.job.status
                 if status == "awaiting_approval":
                     return _ConversationWorkingState(awaiting_approval=True)
-                if entry.job.depth != 0 or entry.job.is_service or is_workflow_node_job(entry.job):
-                    continue
+                public_work = entry.job.depth == 0 and not entry.job.is_service and not is_scope_owned_job(entry.job)
                 if status not in TERMINAL_STATUSES:
-                    has_active = True
-                elif not entry.job.consumed and entry.claim is None and self._grant(entry.job) == "allowed":
+                    has_active |= public_work or is_scope_member_job(entry.job)
+                elif (
+                    public_work
+                    and not entry.job.consumed
+                    and entry.claim is None
+                    and self._grant(entry.job) == "allowed"
+                ):
                     ended.append(entry.job)
-            return _ConversationWorkingState(has_active=has_active, ended_jobs=tuple(ended))
+        checker = self._waiting_scope_checker
+        has_waiting = not has_active and checker is not None and await checker(key)
+        return _ConversationWorkingState(has_active=has_active, has_waiting=has_waiting, ended_jobs=tuple(ended))
 
     async def active_job_count(self, key: ConversationKey) -> int:
         """Count this conversation's visible, non-terminal top-level background work without claiming it."""
@@ -2607,7 +2651,7 @@ class ToolJobRuntime:
                 and entry.job.depth == 0
                 and not entry.job.is_service
                 and not _returned_inline(entry)
-                and not is_workflow_node_job(entry.job)
+                and not is_scope_owned_job(entry.job)
                 and self._grant(entry.job) == "allowed"
                 and job_visible_to_current_follow_up(entry.job)
                 for entry in self._by_conversation.get(_owner_bucket(key), {}).values()

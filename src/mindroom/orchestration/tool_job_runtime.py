@@ -67,6 +67,7 @@ from mindroom.tool_jobs.runtime import (
     JobGrant,
     JobRecoveryBlockedError,
     ToolJobRuntime,
+    is_scope_member_job,
     is_workflow_node_job,
     parent_channel,
     register_background_runtime,
@@ -671,7 +672,11 @@ class ToolJobRuntimeCoordinator:
             enabled = self.config_provider().background_tool_jobs.enabled
             ended_rooms = runtime.ended_rooms()
             if not enabled:
-                ended_rooms |= {(j.owner.recipient, j.owner.room_id) for j in live if j.owner.room_id is not None}
+                ended_rooms |= {
+                    (j.owner.recipient, j.owner.room_id)
+                    for j in live
+                    if j.owner.room_id is not None and not is_scope_member_job(j)
+                }
             try:
                 async with asyncio.timeout(_SHUTDOWN_PUBLICATION_TIMEOUT_SECONDS):
                     await self._publisher.publish(

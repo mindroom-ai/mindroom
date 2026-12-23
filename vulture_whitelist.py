@@ -498,3 +498,5 @@ _._update_options
 _._update_tools
 _.pts  # aiortc's encoder reads the PyAV media clock.
 _.time_base  # aiortc's encoder reads the PyAV media clock.
+
+_.set_waiting_scope_checker  # Hook for coordination runtime wiring (src/mindroom/tool_jobs/runtime.py)

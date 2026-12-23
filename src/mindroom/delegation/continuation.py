@@ -39,6 +39,7 @@ from mindroom.delegation.state import (
     interrupted_by_restart,
 )
 from mindroom.delegation.workers import validate_sandbox_child
+from mindroom.event_journal.tool_jobs import SCOPE_MEMBER_PAYLOAD_KEY
 from mindroom.history.interrupted_replay import render_stopped_attempt
 from mindroom.history.run_checkpoint import INTERRUPTED_CALL_RESULT, is_recovered_run
 from mindroom.run_metadata_keys import RECEIVED_DELEGATIONS_KEY
@@ -287,8 +288,9 @@ async def _record_continuation_adapter(
         spec.adapter.update({key: value for key, value in job.adapter.items() if key != "child"})
         return
     spec.adapter.update({_CONTINUATIONS_KEY: continuations, _PROMPT_KEY: prompt})
-    if PARENT_CHANNEL_KEY in job.adapter:
-        spec.adapter[PARENT_CHANNEL_KEY] = job.adapter[PARENT_CHANNEL_KEY]
+    for key in (PARENT_CHANNEL_KEY, SCOPE_MEMBER_PAYLOAD_KEY):
+        if key in job.adapter:
+            spec.adapter[key] = job.adapter[key]
     if carried_cost is None:
         # The job stays the call of its workflow run, which reads what each run of the call used and did.
         spec.adapter[SPENT_RUNS_KEY] = [*dict.fromkeys([*job.adapter.get(SPENT_RUNS_KEY, ()), child.run_id])]

@@ -18,6 +18,7 @@ if TYPE_CHECKING:
     from .upgrades import SchemaInspector
 
 __all__ = [
+    "SCOPE_MEMBER_PAYLOAD_KEY",
     "TERMINAL_STATUSES",
     "ListableToolJob",
     "SavedToolJob",
@@ -25,6 +26,7 @@ __all__ = [
     "ToolJobSnapshotUpdate",
     "accept",
     "delete",
+    "is_scope_member_payload",
     "is_workflow_node_payload",
     "job_delegation_id_from_payload",
     "load_all",
@@ -47,6 +49,7 @@ __all__ = [
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 # Statuses after which execution has ended for good, with an outcome a reply can retrieve.
 TERMINAL_STATUSES = frozenset({"completed", "failed", "cancelled", "denied", "interrupted"})
+SCOPE_MEMBER_PAYLOAD_KEY = "coord_scope_id"
 _BACKFILL_BATCH_SIZE = 1000
 _LOAD_ALL_SQL = "SELECT job_id, job_json FROM tool_jobs"
 _BACKFILL_FIRST_PAGE_SQL = "SELECT job_id, job_json FROM tool_jobs WHERE session_id IS NULL ORDER BY job_id LIMIT ?"
@@ -113,6 +116,11 @@ def is_workflow_node_payload(kind: object, adapter: object) -> bool:
     """Return whether a tool-job payload represents one call of a workflow run."""
     child = _delegation_child(kind, adapter)
     return child is not None and bool(child.get("workflow_run_id"))
+
+
+def is_scope_member_payload(adapter: object) -> bool:
+    """Return whether a tool-job adapter names the coordination scope that owns it."""
+    return isinstance(adapter, dict) and bool(adapter.get(SCOPE_MEMBER_PAYLOAD_KEY))
 
 
 def job_delegation_id_from_payload(kind: object, adapter: object) -> str | None:
@@ -187,6 +195,7 @@ def _extract_metadata(job_json: str) -> tuple[object, ...]:
         and raw.get("consumed") is True
         and kind != "workflow"
         and not is_workflow_node_payload(kind, adapter)
+        and not is_scope_member_payload(adapter)
     )
     return (
         cold,
@@ -321,7 +330,7 @@ def load_all(transaction: Transaction) -> tuple[SavedToolJob, ...]:
 
 
 def load_startup(transaction: Transaction) -> tuple[SavedToolJob, ...]:
-    """Return only active, unconsumed, workflow, or workflow-node jobs in ID order."""
+    """Return active, unconsumed, workflow, workflow-node and scope member jobs in ID order."""
     return _saved_jobs(
         transaction.fetchall("SELECT job_id, job_json FROM tool_jobs WHERE NOT cold ORDER BY job_id/*bytes*/"),
     )

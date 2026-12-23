@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, cast
 from mindroom.event_journal.tool_jobs import TERMINAL_STATUSES
 from mindroom.requester_identity import is_managed_entity_id
 from mindroom.tool_jobs.instances import get_background_runtime
-from mindroom.tool_jobs.runtime import describe_job, is_workflow_node_job
+from mindroom.tool_jobs.runtime import describe_job, is_scope_member_job, is_scope_owned_job, is_workflow_node_job
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -124,16 +124,23 @@ async def cancel_stopped_reply_jobs(runtime_paths: RuntimePaths, reply_id: str) 
 
 
 def conversation_jobs(runtime: ToolJobRuntime, *, room_id: str, thread_id: str | None) -> list[BackgroundJob]:
-    """Return the live jobs of every entity in one thread, or in the whole room for ``None``, oldest first.
+    """List the live public jobs in one thread, or the whole room for ``None``, oldest first."""
+    return _conversation_jobs(runtime, room_id=room_id, thread_id=thread_id, include_members=False)
 
-    The jobs of a workflow run's calls are left out: the run is the job a person lists and cancels.
-    """
+
+def _conversation_jobs(
+    runtime: ToolJobRuntime,
+    *,
+    room_id: str,
+    thread_id: str | None,
+    include_members: bool,
+) -> list[BackgroundJob]:
     return sorted(
         (
             job
             for job in runtime.retained_jobs()
             if job.status not in TERMINAL_STATUSES
-            and not is_workflow_node_job(job)
+            and not (is_workflow_node_job(job) if include_members else is_scope_owned_job(job))
             and job.owner.room_id == room_id
             and thread_id in {None, job.owner.resolved_thread_id}
         ),
@@ -168,7 +175,7 @@ async def cancel_jobs_command(
     """Cancel the jobs a chat command names that its sender may stop, and describe what it cancelled."""
     prefix = request.job_id
     if prefix is None:
-        targets = conversation_jobs(runtime, room_id=room_id, thread_id=request.thread_id)
+        targets = _conversation_jobs(runtime, room_id=room_id, thread_id=request.thread_id, include_members=True)
     else:
         # A job ID, or any start of one, names one job, wherever in the room it runs.
         targets = [
@@ -183,4 +190,7 @@ async def cancel_jobs_command(
         return "No running background job here has that ID; `/jobs` lists them."
     for job in allowed:
         await runtime.request_cancel(job.job_id)
-    return "Cancelling " + ", ".join(describe_job(job, short=True) for job in allowed) + "."
+    described = [describe_job(job, short=True) for job in allowed if not is_scope_member_job(job)]
+    if len(described) != len(allowed):
+        described.append("coordination work")
+    return "Cancelling " + ", ".join(described) + "."
