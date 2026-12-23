@@ -23381,4 +23381,4 @@ expose = ["CoordinationStore"]
 
 [[interfaces]]
 from = ["mindroom.coordination.wake"]
-expose = ["WakeEngine"]
+expose = ["WakeDispatcher"]

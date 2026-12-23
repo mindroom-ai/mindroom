@@ -447,11 +447,6 @@ class CoordinationStore:
         """Fire timers still due in this scope under the scope lock."""
         return self._write(scope_id, Transaction.fire_timers, self.clock_ms())
 
-    def earliest_deadline_ms(self) -> int | None:
-        """Read the next persisted deadline, if any."""
-        (row,) = self._db.rows("SELECT MIN(deadline_ms) AS deadline FROM coord_subscriptions")
-        return row["deadline"]
-
     def recover(self, continuing: Collection[str]) -> None:
         """Recover open scopes once the host knows which jobs will continue."""
         rows = self._db.rows("SELECT scope_id FROM coord_scopes WHERE status = 'open' ORDER BY scope_id")

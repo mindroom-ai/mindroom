@@ -214,7 +214,11 @@ class _Walk:
         workers = self.workers()
         assert sum(member.spent_cost_usd for member in workers) == pytest.approx(self.scope_cost, abs=1e-12)
         self.check_workers(workers, history)
-        quiet = not any(member.status in _ACTIVE for member in workers) and self.store.earliest_deadline_ms() is None
+        has_deadline = self.store._db.rows(
+            "SELECT 1 FROM coord_subscriptions WHERE scope_id = ? AND deadline_ms IS NOT NULL LIMIT 1",
+            self.scope,
+        )
+        quiet = not any(member.status in _ACTIVE for member in workers) and not has_deadline
         cancelled_last = cancelled and not any(member.status == MemberStatus.PARKED for member in workers)
         if workers and quiet and not self.was_quiet and not cancelled_last:
             assert any(event.event_kind == CoordEventKind.SCOPE_QUIESCENT for event in new), "owner not told"
