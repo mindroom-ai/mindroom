@@ -1154,9 +1154,6 @@ def _drop_spent_attempt(ctx: ResponseTurnContext, run: TurnRunState, resolution:
     if not resolution.is_empty:
         event = None if run.record.prompt_folded else wake_prompt_event(ctx.prompt_meta)
         run.turn_input = TurnInput(prompt_runtime_event=event)
-        if run.paused is not None and ctx.stored_turn_context is not None:
-            # The spent approval run already keeps the original message; don't synthesize it on Stop again.
-            run.record.user_message = ""
     if (record := resolution.record) is not None:
         run.prior_provider_calls = carry_provider_calls(record)
         run.prior_usage = merge_usage(run.prior_usage, carry_usage(record))
