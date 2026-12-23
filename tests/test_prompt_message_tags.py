@@ -57,6 +57,6 @@ def test_blank_msg_tags_preserves_attributes_other_tags_and_wrappers() -> None:
     note = render_msg_tag(sender="@ash:x", event_id=event_id, body="[message deleted]")
     content = f"Header\n<messages>{kept}\n{deleted}\n{note}</messages>"
     expected = f"Header\n<messages>{kept}\n{note}\n{note}</messages>"
-    assert blank_msg_tags(content, {event_id}) == (expected, {event_id: True})
-    assert blank_msg_tags(expected, {event_id}) == (expected, {event_id: False})
-    assert blank_msg_tags(content, {"$absent"}) == (content, {})
+    assert blank_msg_tags(content, {event_id}) == expected
+    assert blank_msg_tags(expected, {event_id}) == expected
+    assert blank_msg_tags(content, {"$absent"}) is None

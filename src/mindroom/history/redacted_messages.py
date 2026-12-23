@@ -1,4 +1,7 @@
-"""Blank deleted Matrix messages in the stored conversation before an approval resumes."""
+"""Blank deleted text without cutting away the waiting run.
+
+The next ordinary reply cuts the history, including what the agent wrote, did, or summarized.
+"""
 
 from __future__ import annotations
 
@@ -7,7 +10,6 @@ from functools import partial
 from typing import TYPE_CHECKING
 
 from mindroom.history.interrupted_replay import stored_turn_input
-from mindroom.history.summary_message import is_compaction_summary
 from mindroom.prompt_message_tags import DELETED_MESSAGE_NOTE, blank_msg_tags
 from mindroom.session_storage.codec import source_event_ids
 from mindroom.session_storage.lanes import run_session_storage_operation
@@ -16,6 +18,7 @@ from mindroom.session_storage.summary_rows import redaction_candidates
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping
 
+    from mindroom.llm.messages import Message
     from mindroom.session_storage.store import ConversationStore
 
 __all__ = ["blank_redacted_messages"]
@@ -24,38 +27,36 @@ __all__ = ["blank_redacted_messages"]
 async def blank_redacted_messages(
     open_store: Callable[[], ConversationStore],
     session_id: str,
-    scope_key: str,
-    waiting_run_id: str,
     redacted_history_events: Callable[[tuple[str, ...]], Awaitable[Mapping[str, str | None]]],
+    *,
+    waiting_run_id: str,
 ) -> list[str]:
-    """Blank text without cutting the waiting run; leave event provenance for the next ordinary turn."""
+    """Blank deleted Matrix messages in the stored runs and return the IDs the journal marked deleted."""
     in_lane = partial(run_session_storage_operation, open_store, session_id=session_id)
-    candidates = await in_lane(partial(redaction_candidates, session_id=session_id, scope_key=scope_key))
-    if candidates and (deleted := await redacted_history_events(tuple(sorted(candidates)))):
-        return await in_lane(partial(_blank_runs, session_id, waiting_run_id, set(deleted)))
+    event_ids = await in_lane(partial(redaction_candidates, session_id=session_id))
+    if event_ids and (deleted := await redacted_history_events(tuple(sorted(event_ids)))):
+        await in_lane(partial(_blank_runs, session_id=session_id, deleted=set(deleted), waiting_run_id=waiting_run_id))
+        return sorted(deleted)
     return []
 
 
-def _blank_runs(session_id: str, waiting_run_id: str, deleted: set[str], store: ConversationStore) -> list[str]:
+def _blank_runs(store: ConversationStore, *, session_id: str, deleted: set[str], waiting_run_id: str) -> None:
     if (session := store.load_session(session_id)) is None:
-        return []
-    blanked: set[str] = set()
+        return
     for run in session.runs:
-        answered = deleted & source_event_ids(run.metadata) if run.run_id != waiting_run_id else set()
+        answered = run.run_id != waiting_run_id and not deleted.isdisjoint(source_event_ids(run.metadata))
         prompt = stored_turn_input(run.messages).prompt if answered else None
-        messages, changed = list(run.messages), set()
-        for i, message in enumerate(run.messages):
-            if message.role != "user" or not isinstance(message.content, str) or is_compaction_summary(message):
-                continue
-            content, matches = blank_msg_tags(message.content, deleted)
-            missing = answered - matches.keys() if message is prompt else set()
-            if missing:
-                content = DELETED_MESSAGE_NOTE
-            if content != message.content:
-                # Media has no per-event attribution within a stored message, so drop it all.
-                messages[i] = replace(message, content=content, images=None, audio=None, videos=None, files=None)
-                changed.update(event_id for event_id, did_change in matches.items() if did_change)
-                changed.update(missing)
-        if changed and store.save_interrupted_record(session, replace(run, messages=messages)) == "written":
-            blanked.update(changed)
-    return sorted(blanked)
+        messages = [_blanked(message, deleted, whole=message is prompt) for message in run.messages]
+        if messages != run.messages:
+            store.save_interrupted_record(session, replace(run, messages=messages))
+
+
+def _blanked(message: Message, deleted: set[str], *, whole: bool) -> Message:
+    if message.role != "user" or not isinstance(message.content, str):
+        return message
+    # A rerun or an answered question can show the message under another event's ID.
+    content = blank_msg_tags(message.content, deleted) or (DELETED_MESSAGE_NOTE if whole else message.content)
+    if content == message.content:
+        return message
+    # Nothing records which media came with each event in a stored message, so drop it all.
+    return replace(message, content=content, images=None, audio=None, videos=None, files=None)

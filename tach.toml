@@ -5834,7 +5834,6 @@ visibility = ["mindroom.session_storage.legacy_agno3_conversion"]
 path = "mindroom.history.summary_message"
 depends_on = ["mindroom.llm"]
 visibility = [
-    "mindroom.history.redacted_messages",
     "mindroom.history.native_checkpoint",
     "mindroom.history.conversation_text",
     "mindroom.history.interrupted_replay",
@@ -6227,7 +6226,6 @@ depends_on = ["mindroom.run_metadata_keys", "mindroom.history.tool_pruning"]
 path = "mindroom.history.redacted_messages"
 depends_on = [
     "mindroom.history.interrupted_replay",
-    "mindroom.history.summary_message",
     "mindroom.prompt_message_tags",
     "mindroom.session_storage.codec",
     "mindroom.session_storage.lanes",

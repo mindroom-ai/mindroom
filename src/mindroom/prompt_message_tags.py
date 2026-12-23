@@ -13,7 +13,7 @@ DELETED_MESSAGE_NOTE = "[message deleted]"
 _CDATA_END = "]]>"
 _CDATA_END_ESCAPED = "]]]]><![CDATA[>"
 _MSG_TAG = re.compile(r"<msg\b([^>]*)><!\[CDATA\[(.*?)\]\]></msg>", re.DOTALL)
-_EVENT_ID_ATTR = re.compile(r"""\A(?:\s+[\w-]+=(?:"[^"]*"|'[^']*'))*?\s+event_id=(["'])(.*?)\1""")
+_EVENT_ID_ATTR = re.compile(r"""\A\s+event_id=(["'])(.*?)\1""")
 _FROM_ATTR = re.compile(r"""\bfrom=(["'])(.*?)\1""")
 _DISPLAY_NAME_ATTR = re.compile(r"""\bdisplay_name=(["'])(.*?)\1""")
 _CONTAINER_TAG = re.compile(r"</?(?:messages|queued_messages|conversation)>")
@@ -74,16 +74,16 @@ def parse_msg_tags(content: str, *, default_sender: str) -> list[tuple[str, str 
     return tagged or [(default_sender, None, _CONTAINER_TAG.sub("", content))]
 
 
-def blank_msg_tags(content: str, event_ids: set[str]) -> tuple[str, dict[str, bool]]:
-    """Blank matching tag bodies and report which event IDs matched and whether each changed."""
-    matches: dict[str, bool] = {}
+def blank_msg_tags(content: str, event_ids: set[str]) -> str | None:
+    """Blank matching tag bodies, or return None if no tag names a deleted message."""
+    found = False
 
     def blank(match: re.Match[str]) -> str:
-        attr = _EVENT_ID_ATTR.match(match[1])
-        if attr is None or (event_id := html.unescape(attr[2])) not in event_ids:
+        nonlocal found
+        if (attr := _EVENT_ID_ATTR.match(match[1])) is None or html.unescape(attr[2]) not in event_ids:
             return match[0]
-        changed = match[2] != DELETED_MESSAGE_NOTE
-        matches[event_id] = matches.get(event_id, False) or changed
+        found = True
         return f"<msg{match[1]}><![CDATA[{DELETED_MESSAGE_NOTE}]]></msg>"
 
-    return _MSG_TAG.sub(blank, content), matches
+    blanked = _MSG_TAG.sub(blank, content)
+    return blanked if found else None

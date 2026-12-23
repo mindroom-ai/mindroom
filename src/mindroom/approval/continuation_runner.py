@@ -1550,13 +1550,11 @@ class ApprovalContinuationRunner:
         recorder: TurnRecorder | None = None,
         progress: ProgressPublisher | None,
     ) -> CompletedApprovalRun | PausedAttempt:
-        scope_key, open_store = self._continuation_storage(continuation)
         if blanked := await blank_redacted_messages(
-            open_store,
+            self._continuation_storage(continuation),
             continuation.session_id,
-            scope_key,
-            continuation.run_id,
             partial(self.deps.redacted_history_events, target),
+            waiting_run_id=continuation.run_id,
         ):
             self.deps.logger.info("approval_messages_blanked", approval_id=continuation.approval_id, event_ids=blanked)
         execution_identity = continuation.execution_identity
@@ -1845,7 +1843,7 @@ class ApprovalContinuationRunner:
         slot.handle = handle
         return claimed
 
-    def _continuation_storage(self, continuation: ApprovalContinuation) -> tuple[str, Callable[[], ConversationStore]]:
+    def _continuation_storage(self, continuation: ApprovalContinuation) -> Callable[[], ConversationStore]:
         config = self.deps.runtime.config
         scope = continuation.history_scope or (
             HistoryScope(kind="agent", scope_id=continuation.entity_name)
@@ -1857,7 +1855,7 @@ class ApprovalContinuationRunner:
                 requester_user_id=continuation.execution_identity.requester_id,
             )
         )
-        return scope.key, partial(
+        return partial(
             create_scope_session_storage,
             scope=scope,
             config=config,
@@ -1869,9 +1867,8 @@ class ApprovalContinuationRunner:
         """Read the continuation's run and spent attempts in its own session."""
         config = self.deps.runtime.config
         try:
-            _, open_store = self._continuation_storage(continuation)
             store, record = await run_session_storage_operation(
-                open_store,
+                self._continuation_storage(continuation),
                 lambda opened: (opened, _read_continuation_run(continuation, opened)),
                 session_id=continuation.session_id,
             )

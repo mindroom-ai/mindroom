@@ -1439,7 +1439,7 @@ async def test_blanking_deleted_prompts_preserves_order_and_only_writes_once(sto
         return {"$deleted": None}
 
     async def blank() -> list[str]:
-        return await blank_redacted_messages(lambda: store, "s1", _AGENT, "waiting", redacted)
+        return await blank_redacted_messages(lambda: store, "s1", redacted, waiting_run_id="waiting")
 
     with patch.object(
         ConversationStore,
@@ -1449,7 +1449,7 @@ async def test_blanking_deleted_prompts_preserves_order_and_only_writes_once(sto
     ) as save:
         assert await blank() == ["$deleted"]
         assert save.call_count == 2
-        assert await blank() == []
+        assert await blank() == ["$deleted"]
         assert save.call_count == 2
 
     assert _query(store, query, "s1") == ordering
