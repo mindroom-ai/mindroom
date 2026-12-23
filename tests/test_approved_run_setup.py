@@ -23,6 +23,7 @@ from mindroom.agent_cli.cli_shell_window import STANDARD_CLI_NOTE
 from mindroom.agent_cli.protocol import ToolCallOperation
 from mindroom.agent_cli.shell_contract import current_agent_cli_shell_env
 from mindroom.agent_loop import model_loop
+from mindroom.agent_loop.tools import dispatch_tool_calls
 from mindroom.approval.execution import AgentApprovalExecution
 from mindroom.config.agent import AgentConfig
 from mindroom.config.approval import ToolApprovalConfig
@@ -523,11 +524,10 @@ async def test_a_stop_while_the_agent_is_built_again_leaves_the_run_stored_as_pa
         approval = asyncio.create_task(chat.decide(one=True))
         try:
             await asyncio.wait_for(building.wait(), _SETTLE_SECONDS)
-            stopping = asyncio.create_task(chat.stop())
-            await asyncio.wait({stopping}, timeout=0.2)
+            stopping = await _stop(chat.bot, "$sent1", 5)
         finally:
             release.set()
-        await stopping
+        await asyncio.wait_for(stopping, _SETTLE_SECONDS)
         await approval
 
         assert _DeskTools.ran == []
@@ -589,13 +589,12 @@ async def test_a_failed_approved_child_keeps_each_tool_outcome_in_the_parent_tra
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The call that finished keeps its result, and the call the failed run cut short gets the reason."""
-    original = model_loop.dispatch_tool_calls
 
     def dispatch(planned, **kwargs):  # noqa: ANN001, ANN202, ANN003
         if any(item.execution.tool_call_id == "two" and item.execution.confirmed for item in planned):
             msg = "Tool dispatch stopped."
             raise RuntimeError(msg)
-        return original(planned, **kwargs)
+        return dispatch_tool_calls(planned, **kwargs)
 
     monkeypatch.setattr(model_loop, "dispatch_tool_calls", dispatch)
     batch = calls(tool_call("publish", "one", title="notes"), tool_call("announce", "two", title="notes"))

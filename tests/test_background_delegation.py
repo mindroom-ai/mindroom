@@ -27,6 +27,7 @@ from mindroom.agent_loop.spec import RunContext, UnstoredSession
 from mindroom.agents import create_agent
 from mindroom.approval import manager as approval_manager
 from mindroom.approval.auto_approve_windows import start_auto_approve
+from mindroom.approval.tool_owners import required_approval_tool_names
 from mindroom.cancellation import request_task_cancel
 from mindroom.config.agent import AgentConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
@@ -835,10 +836,9 @@ async def test_a_resumed_child_uses_the_policy_it_checked_before_a_reload(  # no
 
     newer = current.model_copy(deep=True)
     newer.agents["code"].display_name = "Renamed after approval checks"
-    required_tool_names = delegation_execution.required_approval_tool_names
 
     async def reload_after_checks(*args: Any, **kwargs: Any) -> tuple[str, ...]:  # noqa: ANN401
-        names = await required_tool_names(*args, **kwargs)
+        names = await required_approval_tool_names(*args, **kwargs)
         assert kwargs["config"] is current
         live[0] = newer
         return names
