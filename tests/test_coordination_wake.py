@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import closing
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
@@ -110,7 +110,10 @@ async def test_cancelled_dispatch_does_not_block_healthy_offer(database: Path | 
 
 
 @pytest.mark.asyncio
-async def test_dispatch_six_failures_back_off_using_store_clock(database: Path | ResolvedStoreDatabase) -> None:
+async def test_dispatch_six_failures_back_off_using_store_clock(
+    database: Path | ResolvedStoreDatabase,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Not-ready offers do not spend an attempt; six actual failures end the activation."""
     now = 1_000
     with closing(CoordinationStore(database, clock_ms=lambda: now)) as store:
@@ -126,6 +129,18 @@ async def test_dispatch_six_failures_back_off_using_store_clock(database: Path |
                 raise DispatchNotReadyError(msg)
             raise RuntimeError(msg)
 
+        settle = store.settle_activation
+        settlement_attempts = 0
+
+        def fail_settlement_once(*args: Any, **kwargs: Any) -> None:  # noqa: ANN401 - Forward the settlement parameters.
+            nonlocal settlement_attempts
+            settlement_attempts += 1
+            if settlement_attempts == 1:
+                msg = "settlement unavailable"
+                raise OSError(msg)
+            settle(*args, **kwargs)
+
+        monkeypatch.setattr(store, "settle_activation", fail_settlement_once)
         dispatcher = WakeDispatcher(store, dispatch)
         for _ in range(9):
             await dispatcher.run()
@@ -137,6 +152,11 @@ async def test_dispatch_six_failures_back_off_using_store_clock(database: Path |
             now += 1
             await dispatcher.run()
             assert attempts == 10 + extra
+        assert settlement_attempts == 1
+        assert store.get_member(scope, "w").status == MemberStatus.QUEUED
+        await dispatcher.run()
+        assert attempts == 14
+        assert settlement_attempts == 2
         assert store.get_member(scope, "w").status == MemberStatus.FAILED
         assert store.owner_calls() == ((scope, 2),)
         assert not store.queued_claims()

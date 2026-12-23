@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import math
 import time
 from datetime import UTC, datetime
 from itertools import islice
@@ -32,6 +31,7 @@ from mindroom.coordination.models import (
     WakeCondition,
     clean_json,
     clean_text,
+    validate_cost,
     visible,
     wakes,
 )
@@ -54,12 +54,6 @@ if TYPE_CHECKING:
 _SEND = TypeAdapter(SendResult)
 _PARK = TypeAdapter(bool)
 _STATE = TypeAdapter(StateWriteResult)
-
-
-def _validate_cost(cost: float | None) -> None:
-    if cost is not None and (not math.isfinite(cost) or cost < 0):
-        msg = "Coordination cost must be finite and nonnegative"
-        raise CoordinationError(msg)
 
 
 class CoordinationStore:
@@ -130,7 +124,7 @@ class CoordinationStore:
         max_ping_pong_turns: int = 6,
     ) -> CoordScope:
         """Create an empty scope with an idle owner."""
-        _validate_cost(max_cost_usd)
+        validate_cost(max_cost_usd)
         scope_id = uuid4().hex
 
         def create(tx: Transaction) -> CoordScope:
@@ -173,11 +167,10 @@ class CoordinationStore:
         max_cost_usd: float | None = None,
     ) -> None:
         """Register a worker and claim its first turn in the same transaction."""
+        validate_cost(max_cost_usd)
         if name in (OWNER, SYSTEM) or not MEMBER_NAME.fullmatch(name):
             msg = f"Invalid worker name: {name}"
             raise CoordinationError(msg)
-
-        _validate_cost(max_cost_usd)
 
         def add(tx: Transaction) -> None:
             tx.require_open()
@@ -238,7 +231,7 @@ class CoordinationStore:
         error: str | None = None,
     ) -> None:
         """Record turn cost once and release a parked or terminal activation."""
-        _validate_cost(cost_usd)
+        validate_cost(cost_usd)
         if outcome not in TERMINAL:
             msg = "Invalid activation settlement"
             raise CoordinationError(msg)

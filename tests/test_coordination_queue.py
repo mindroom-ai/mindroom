@@ -8,7 +8,13 @@ from typing import TYPE_CHECKING, Literal
 
 import pytest
 
-from mindroom.coordination.models import CoordEventKind, CoordinationError, ScopeClosedError, StaleActivationError
+from mindroom.coordination.models import (
+    CoordEventKind,
+    CoordinationError,
+    MemberStatus,
+    ScopeClosedError,
+    StaleActivationError,
+)
 from mindroom.coordination.store import CoordinationStore
 from mindroom.coordination.wake import WakeDispatcher
 from mindroom.tool_jobs.conversation_key import ConversationKey
@@ -234,3 +240,70 @@ def test_costs_must_be_finite_and_nonnegative(store: CoordinationStore, cost: fl
         store.settle_activation(scope, "w", activation, outcome="completed", cost_usd=cost)
     assert store.get_member(scope, "w").active_activation_id == activation
     assert not store.read_history(scope)
+
+
+def test_cancelling_one_of_two_quiet_workers_does_not_repeat_quiescence(store: CoordinationStore) -> None:
+    """A quiet scope is not reported again merely because one waiter is cancelled."""
+    scope = new_scope(store)
+    a = worker(store, scope, "a")
+    b = worker(store, scope, "b")
+    assert store.check_and_park(scope, "a", ("direct",), activation_id=a)
+    assert store.check_and_park(scope, "b", ("direct",), activation_id=b)
+    ((_, told),) = store.owner_calls()
+    store.read_inbox(scope, "owner")
+    store.commit_cursor(scope, "owner", told)
+    store.cancel_member(scope, "a")
+    assert store.get_member(scope, "b").status == MemberStatus.PARKED
+    assert not store.owner_calls()
+
+
+def test_cancelling_last_live_worker_without_waiters_does_not_call_owner(store: CoordinationStore) -> None:
+    """The owner already knows why there is no work after explicitly stopping it."""
+    scope = new_scope(store)
+    worker(store, scope, "w")
+    store.cancel_member(scope, "w")
+    assert not store.owner_calls()
+    assert store.read_history(scope)[-1].event_kind == CoordEventKind.MEMBER_CANCELLED
+
+
+def test_completed_worker_does_not_keep_scope_waiting(store: CoordinationStore) -> None:
+    """A completed worker may be reopened but does not keep the conversation waiting."""
+    scope = new_scope(store)
+    activation = worker(store, scope, "w")
+    store.settle_activation(scope, "w", activation, outcome="completed")
+    assert not store.has_waiting_scope(ConversationKey("team", "room", None, "user", False))
+
+
+@pytest.mark.parametrize("work", ["timer", "queue", "running"])
+def test_closed_scope_has_no_work(store: CoordinationStore, work: str) -> None:
+    """Closed scopes do not leave a timer, a queued activation, or interrupted work."""
+    scope = new_scope(store)
+    if work == "queue":
+        store.add_member(scope, "w", "helper", request={})
+    else:
+        turn = worker(store, scope, "w")
+        if work == "timer":
+            store.check_and_park(scope, "w", (), activation_id=turn, deadline_ms=0)
+    store.close_scope(scope)
+    before = store.read_history(scope)
+    if work == "queue":
+        assert not store.queued_claims()
+    elif work == "timer":
+        assert not store.due_scopes()
+        store.fire_timers(scope)
+    else:
+        store.recover(set())
+        assert store.get_member(scope, "w").status == MemberStatus.CANCELLED
+    assert store.read_history(scope) == before
+
+
+def test_owner_calls_only_match_exact_recipient_names(store: CoordinationStore) -> None:
+    """The owner is not called by a broadcast, self mail, or a similarly named worker."""
+    scope = new_scope(store)
+    active = worker(store, scope, "w")
+    store.add_member(scope, "Owner", "helper", request={})
+    store.send(scope, "w", ("Owner",), "not for the owner", activation_id=active)
+    store.send(scope, "owner", ("owner",), "self mail")
+    assert not store.owner_calls()
+    note = store.send(scope, "w", ("Owner", "owner"), "for both", activation_id=active).event
+    assert store.owner_calls() == ((scope, note.seq),)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass
 from enum import StrEnum
@@ -267,6 +268,13 @@ def wakes(conditions: tuple[WakeCondition, ...], event: CoordEvent, member: str)
 def addressed_to(event: CoordEvent, member: str) -> bool:
     """Whether this is a peer message explicitly addressed to the member."""
     return event.event_kind == CoordEventKind.MESSAGE and member in event.recipients and event.sender != member
+
+
+def validate_cost(cost: float | None) -> None:
+    """Reject invalid costs while allowing an unset ceiling."""
+    if cost is not None and (not math.isfinite(cost) or cost < 0):
+        msg = "Coordination cost must be finite and nonnegative"
+        raise CoordinationError(msg)
 
 
 def clean_text[T: (str, str | None)](value: T) -> T:
