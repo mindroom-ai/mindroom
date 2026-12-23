@@ -194,9 +194,8 @@ def note_prepared_history_timing(
     prepared_history: PreparedHistoryState,
 ) -> None:
     """Attach reply-level history metadata to the dispatch timing summary."""
-    if pipeline_timing is None:
+    if pipeline_timing is None or (decision := prepared_history.compaction_decision) is None:
         return
-    decision = prepared_history.compaction_decision
     pipeline_timing.note(
         compaction_decision=decision.mode,
         compaction_reply_outcome=prepared_history.compaction_reply_outcome,

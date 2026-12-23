@@ -438,7 +438,6 @@ def _attempt_run_metadata_builder(
     record: AnyRunRecord,
     status: RunStatus,
     *,
-    prepared_history: PreparedHistoryState | None,
     error_info: Mapping[str, Any] | None = None,
 ) -> Callable[[], dict[str, Any]]:
     """Return how to render this attempt if it ends the turn."""
@@ -450,7 +449,7 @@ def _attempt_run_metadata_builder(
         model_name=prepared.runtime_model_name,
         session_id=run_context.session_id,
         status=status,
-        prepared_history=prepared_history,
+        prepared_history=prepared.prepared_history,
         error_info=error_info,
         ended_for_follow_up=reply_ended_for_follow_up(),
     )
@@ -2126,12 +2125,6 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
             yield AttemptResolved(HandledAttempt(FailedReply(text, e), error_info=error_info))
             return
         prepared_run = run_context.prepared_run
-        # The paused attempt restored history instead of planning compaction.
-        build_metadata = partial(
-            _attempt_run_metadata_builder,
-            run_context,
-            prepared_history=prepared_run.prepared_history if paused is None else None,
-        )
         earlier_completions = len(state.completed_tools)
         storage, attempt = _begin_attempt(run, run_context, continuation_state, stream_state=state)
         on_usage_updated = _prepare_live_ai_run_hook(
@@ -2187,7 +2180,8 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
                 yield AttemptResolved(
                     HandledAttempt(
                         FailedReply(append_stream_text(shown, failure_text, separate=True)[len(shown) :], state.error),
-                        build_run_metadata=build_metadata(
+                        build_run_metadata=_attempt_run_metadata_builder(
+                            run_context,
                             record if record is not None else attempt.preflight_record(),
                             RunStatus.error,
                             error_info=error_info,
@@ -2262,7 +2256,8 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
                 # The reload's stop ends the turn, also when a model switch in the same batch asked for another attempt.
                 control_calls=control_calls,
                 completed_tools=tuple(state.completed_tools),
-                build_run_metadata=build_metadata(
+                build_run_metadata=_attempt_run_metadata_builder(
+                    run_context,
                     record,
                     final_status,
                     error_info=empty_error_info,

@@ -347,6 +347,7 @@ def test_seed_from_paused_preserves_prepared_context_tokens_unit(tmp_path: Path)
     prepared_metadata = build_prepared_history_metadata_content(
         PreparedHistoryState(prepared_context_tokens=9_876, native_history=None),
     )
+    assert "compaction" not in prepared_metadata[AI_RUN_METADATA_KEY]
     paused_agent = RunRecord(
         run_id="r-paused",
         session_id="s1",

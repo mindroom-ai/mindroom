@@ -802,6 +802,7 @@ async def test_only_the_fresh_reply_publishes_a_compaction_plan(
         resumed = ai_run(chat.bot.client.room_send.await_args.kwargs["content"])
         assert resumed is not None
         assert "compaction" not in resumed
+        assert resumed["prepared_context"]["tokens"] > 0
 
 
 @pytest.mark.parametrize("resumed", [False, True], ids=["fresh", "after-approval"])
