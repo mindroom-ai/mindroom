@@ -29,6 +29,7 @@ from mindroom.history.types import owner_scope
 from mindroom.hooks.types import EnrichmentItem
 from mindroom.llm.events import ToolCallOrigin, ToolCompleted, ToolStarted
 from mindroom.llm.message_meta import EMPTY_META, MessageMeta
+from mindroom.llm.runs import is_parked_turn
 from mindroom.media_inputs import MediaInputs
 from mindroom.owner_run_options import owner_run_metadata, restore_owner_run
 from mindroom.response_turn import (
@@ -219,6 +220,7 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
 
     result = "Bash was interrupted and its saved command was not resumed."
     controls: list[ReportedCall] = []
+    parked = is_parked_turn(persisted.tools or ())
     await presentation.publish(progress)
     try:
         if runtime_context.turn_restrictions.no_tools:
@@ -312,11 +314,13 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
                         else:
                             presentation.complete_tool(event.call, origin=call_origin())
                             result = str(event.call.result or "")
+                            parked |= event.turn_disposition is not None
                         if event.kind == "continuation_required":
                             controls.append(event.call)
                         await presentation.publish(progress)
             if recovery_owner is not None:
                 controls = recovery_owner.control_calls
+                parked |= recovery_owner.turn_disposition is not None
     except ResponsePausedForApproval as pause:
         return replace(pause.paused, continuation_count=continuation.continuation_count)
     finally:
@@ -363,13 +367,18 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
         ),
     )
     count = continuation.continuation_count
-    decision = continuation_decision_from_tools(controls, original_prompt=prompt, continuation_count=count)
+    decision = continuation_decision_from_tools(
+        () if parked else controls,
+        original_prompt=prompt,
+        continuation_count=count,
+    )
     # A config reload that refused a call of the command, in this recovery or before the restart as the saved run
     # records, ends the turn, as it ends a live minimal turn.
     stopped = reload_stop_text(controls)
     ending = stopped or (persisted.metadata or {}).get(CONFIG_RELOAD_CALL) or decision.limit_message
-    if ending is not None:
-        presentation.append_text(ending)
+    if ending is not None or parked:
+        if ending is not None:
+            presentation.append_text(ending)
         return CompletedApprovalRun(
             response_text=presentation.final_text(),
             metadata_content={},

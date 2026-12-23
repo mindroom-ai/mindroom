@@ -94,7 +94,7 @@ class BatchCheckpoint:
             tool_args=deepcopy(call.execution.tool_args),
             is_error=outcome.is_error,
             result=outcome.content,
-            stop_after_call=outcome.stop_after_call,
+            stop_after_call=outcome.turn_disposition is not None,
             turn_disposition=outcome.turn_disposition,
         )
         batch.executions[call_id] = execution

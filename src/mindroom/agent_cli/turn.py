@@ -285,7 +285,7 @@ class LiveTurnTools(TurnToolBridge):
         # Retired attempt catalogs that open shell windows still call through, closed with this owner.
         self._retired_catalogs: list[PreparedAgentToolCatalog] = []
         self.control_calls: list[ReportedCall] = []
-        self._turn_disposition: TurnDisposition | None = None
+        self.turn_disposition: TurnDisposition | None = None
         self._close_task: asyncio.Task[None] | None = None
         self.close_for_shutdown = False
         self._shutting_down = False
@@ -747,7 +747,7 @@ class LiveTurnTools(TurnToolBridge):
             return ToolOutcome(
                 content=str(exc),
                 stop_after_call=self._stops_run,
-                turn_disposition=self._turn_disposition,
+                turn_disposition=self.turn_disposition,
                 is_error=True,
             )
 
@@ -794,7 +794,7 @@ class LiveTurnTools(TurnToolBridge):
             outcome = tool_outcome(
                 _with_media(ToolValue(content="" if result is None else result), media_results),
                 stop_after_call=self._stops_run,
-                turn_disposition=self._turn_disposition,
+                turn_disposition=self.turn_disposition,
                 is_error=bool(terminal.call.is_error),
                 counts_as_tool_failure=terminal.counts_as_tool_failure,
                 saved_output=terminal.saved_output,
@@ -1114,13 +1114,13 @@ class LiveTurnTools(TurnToolBridge):
 
     @property
     def _stops_run(self) -> bool:
-        return self._turn_disposition is not None or bool(self.control_calls)
+        return self.turn_disposition is not None or bool(self.control_calls)
 
     def _check_control(self, event: AgentToolCallEvent) -> None:
         if isinstance(event, AgentToolCallStep):
             # Fence while the call still owns the catalog lock. Calls already running can drain.
             if event.turn_disposition is not None:
-                self._turn_disposition = event.turn_disposition
+                self.turn_disposition = event.turn_disposition
             elif event.kind == "continuation_required":
                 self.control_calls.append(event.call)
 
@@ -1475,7 +1475,7 @@ class LiveTurnTools(TurnToolBridge):
             self._context = dict(context)
         self.checkpoint = BatchCheckpoint(catalog)
         self.control_calls = []
-        self._turn_disposition = None
+        self.turn_disposition = None
         self._binding_retired = False
 
     async def close(self) -> None:

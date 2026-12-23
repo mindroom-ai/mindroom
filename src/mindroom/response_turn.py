@@ -47,7 +47,14 @@ from mindroom.llm.errors import QUOTA_EXHAUSTED, ModelOutputLimitError, Provider
 from mindroom.llm.message_meta import EMPTY_META, MessageMeta
 from mindroom.llm.messages import wake_prompt_event
 from mindroom.llm.request_context import bind_llm_request_log_context
-from mindroom.llm.runs import EMPTY_PROVIDER_CALLS, RUN_LOOP_STOP_REASON, RunRequirement, RunStatus, ToolExecution
+from mindroom.llm.runs import (
+    EMPTY_PROVIDER_CALLS,
+    RUN_LOOP_STOP_REASON,
+    RunRequirement,
+    RunStatus,
+    ToolExecution,
+    is_parked_turn,
+)
 from mindroom.logging_config import get_logger
 from mindroom.owner_run_options import owner_run_metadata
 from mindroom.run_metadata_keys import (
@@ -1253,7 +1260,11 @@ def completed_attempt_followup(
 ) -> _CompletedAttemptFollowup:
     """Use the same follow-up rules before persisting an attempt and when settling it."""
     budget = run.model_call_budget
-    if reload_stop_text(control_calls) or (budget is not None and budget.stops_response):
+    if (
+        is_parked_turn(tool_executions)
+        or reload_stop_text(control_calls)
+        or (budget is not None and budget.stops_response)
+    ):
         return _CompletedAttemptFollowup()
     if is_empty:
         quiet = ctx.allow_no_report_response or ai_runtime.reply_ended_for_follow_up()
