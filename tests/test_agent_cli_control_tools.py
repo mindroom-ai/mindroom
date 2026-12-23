@@ -237,7 +237,7 @@ async def test_control_stops_batch_and_settles_admitted_work(tmp_path, raises) -
     assert second["status"] == "cancelled"
     assert "continuation" in second["outcome"].lower()
     assert second["parent_bash_call_id"] == "bash-0"
-    decision = continuation_decision_from_tools(owner.control_calls, original_prompt="task", continuation_count=0)
+    decision = continuation_decision_from_tools(owner.control_calls, continuation_count=0)
     assert (None if decision.continuation is None else decision.continuation.model_name) == (None if raises else "next")
     await owner.close()
 

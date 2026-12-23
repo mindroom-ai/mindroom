@@ -55,15 +55,7 @@ def _ctx() -> ResponseTurnContext:
 
 
 def _continuation() -> TurnContinuationRunState:
-    return TurnContinuationRunState.initial(
-        prompt="hello",
-        model_prompt=None,
-        current_timestamp_ms=None,
-        current_prompt_is_structured=False,
-        current_event_id=None,
-        run_id="run-1",
-        continuation_model_prompt_tail="",
-    )
+    return TurnContinuationRunState(active_run_id="run-1")
 
 
 class _Partial:

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 
@@ -13,13 +12,7 @@ if TYPE_CHECKING:
     from mindroom.llm.events import ReportedCall
     from mindroom.llm.runs import ToolExecution
 
-__all__ = [
-    "TURN_CONTINUATION_LIMIT",
-    "AttemptContinuation",
-    "continuation_decision_from_tools",
-    "stopped_calls",
-    "strip_model_switch_notice",
-]
+__all__ = ["TURN_CONTINUATION_LIMIT", "AttemptContinuation", "continuation_decision_from_tools", "stopped_calls"]
 
 TURN_CONTINUATION_LIMIT = 4
 _MODEL_SWITCH_FUNCTION_NAME = "thread_model"
@@ -28,22 +21,13 @@ _MODEL_SWITCH_NOTICE = (
     "The previous model step switched this thread to `{model}` with timing `after-toolcall`. "
     "Continue the same task with `{model}` now. Do not repeat the model switch."
 )
-# When the switch preceded tagging, the notice is inside CDATA, before any model-only attachment notes.
-_MODEL_SWITCH_NOTICE_PATTERN = re.compile(
-    r"(?:\A|\n\n|(?<=<!\[CDATA\[))"
-    + re.escape(_MODEL_SWITCH_NOTICE)
-    .replace(r"\{model\}", r"(?P<model>[^\n`]+)", 1)
-    .replace(r"\{model\}", r"(?P=model)")
-    + r"(?=\Z|(?:\n\n.*?)?\]\]></msg>\Z)",
-    re.DOTALL,
-)
 
 
 @dataclass(frozen=True)
 class AttemptContinuation:
     """The next attempt in the same turn, optionally on a new model."""
 
-    prompt: str
+    notice: str | None = None
     model_name: str | None = None
     requested_model_name: str | None = None
 
@@ -93,17 +77,6 @@ def _switched_model(call: ReportedCall) -> tuple[str, str] | None:
     return None
 
 
-def _model_switch_continuation_prompt(original_prompt: str, *, model_name: str) -> str:
-    """Append the hidden instruction that resumes a stopped model-switch call."""
-    prefix = f"{original_prompt}\n\n" if original_prompt else ""
-    return prefix + _MODEL_SWITCH_NOTICE.format(model=model_name)
-
-
-def strip_model_switch_notice(prompt: str) -> str:
-    """Remove an earlier attempt's generated notice, without touching a quoted heading or the message tag."""
-    return _MODEL_SWITCH_NOTICE_PATTERN.sub("", prompt, count=1)
-
-
 def _model_switch_limit_message(*, model_name: str) -> str:
     """Return visible fallback text when repeated model switches do not converge."""
     return (
@@ -124,7 +97,6 @@ def stopped_calls(tools: Iterable[ToolExecution]) -> list[ReportedCall]:
 def continuation_decision_from_tools(
     tools: Sequence[ReportedCall] | None,
     *,
-    original_prompt: str,
     continuation_count: int,
     goal_started: bool = False,
 ) -> _TurnContinuationDecision:
@@ -141,7 +113,7 @@ def continuation_decision_from_tools(
                 limit_message="Goal mode was approved, but this turn reached its continuation limit.",
             )
         # The activated goal is supplied as ephemeral context, not written into the user's prompt.
-        return _TurnContinuationDecision(continuation=AttemptContinuation(prompt=original_prompt))
+        return _TurnContinuationDecision(continuation=AttemptContinuation())
     if not switched:
         return _TurnContinuationDecision()
     model_name, requested_model_name = switched[-1]
@@ -149,7 +121,7 @@ def continuation_decision_from_tools(
         return _TurnContinuationDecision(limit_message=_model_switch_limit_message(model_name=model_name))
     return _TurnContinuationDecision(
         continuation=AttemptContinuation(
-            prompt=_model_switch_continuation_prompt(original_prompt, model_name=model_name),
+            notice=_MODEL_SWITCH_NOTICE.format(model=model_name),
             model_name=model_name,
             requested_model_name=requested_model_name,
         ),

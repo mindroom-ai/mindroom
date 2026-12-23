@@ -1073,6 +1073,7 @@ visibility = [
 [[modules]]
 path = "mindroom.response_turn"
 depends_on = [
+    "mindroom.hooks.enrichment",
     "mindroom.media_inputs",
     "mindroom.approval.placement",
     "mindroom.agent_cli.session",

@@ -184,15 +184,7 @@ def _driven_team_stream(
             ctx,
             adapter,
             sinks,
-            continuation=TurnContinuationRunState.initial(
-                prompt=ctx.prompt,
-                model_prompt=None,
-                current_timestamp_ms=None,
-                current_prompt_is_structured=ctx.current_prompt_is_structured,
-                current_event_id=ctx.reply_to_event_id,
-                run_id=ctx.run_id,
-                continuation_model_prompt_tail="",
-            ),
+            continuation=TurnContinuationRunState(active_run_id=ctx.run_id),
         )
 
     return team_response_stream

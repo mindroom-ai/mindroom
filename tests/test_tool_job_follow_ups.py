@@ -151,15 +151,7 @@ async def _drive_jobs_turn(
         user_message=prompt,
         unexpected_error_text=str,
     )
-    continuation = TurnContinuationRunState.initial(
-        prompt=prompt,
-        model_prompt=None,
-        current_timestamp_ms=None,
-        current_prompt_is_structured=False,
-        current_event_id=None,
-        run_id="run-1",
-        continuation_model_prompt_tail="",
-    )
+    continuation = TurnContinuationRunState(active_run_id="run-1")
     ctx = replace(make_turn_context(**ctx_overrides), background_tool_jobs=True)
     return "".join(
         [chunk async for chunk in stream_response_turn(ctx, adapter, TurnSinks(), continuation=continuation)],

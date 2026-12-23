@@ -179,16 +179,8 @@ def _ctx(**overrides: object) -> ResponseTurnContext:
     return ResponseTurnContext(**values)
 
 
-def _continuation(prompt: str = "hello") -> TurnContinuationRunState:
-    return TurnContinuationRunState.initial(
-        prompt=prompt,
-        model_prompt=None,
-        current_timestamp_ms=None,
-        current_prompt_is_structured=False,
-        current_event_id=None,
-        run_id="run-1",
-        continuation_model_prompt_tail="",
-    )
+def _continuation() -> TurnContinuationRunState:
+    return TurnContinuationRunState(active_run_id="run-1")
 
 
 # The reply a failed attempt hands the driver, which the driver yields as the turn's last chunk.
@@ -586,7 +578,7 @@ async def test_stopping_a_wake_during_scope_load_keeps_its_runtime_provenance(
                 ctx,
                 replace(adapter, user_message=ctx.prompt),
                 TurnSinks(stopped_by_user=lambda: True),
-                continuation=_continuation(ctx.prompt),
+                continuation=_continuation(),
             ),
         ),
     )
@@ -1047,7 +1039,7 @@ async def test_a_second_cancel_waits_for_the_interrupted_record_store(monkeypatc
 def test_continuation_advances_and_resets_turn_state(wake_folded: bool) -> None:
     """A model-switch attempt is dropped, and the turn reruns with the continuation prompt."""
     recorder = _FakeTurnRecorder()
-    prompts: list[str] = []
+    notices: list[str | None] = []
     live_at_start: list[object] = []
     prior_tools_at_start: list[tuple[ToolTraceEntry, ...]] = []
     first_trace = _trace("thread_model")
@@ -1059,8 +1051,8 @@ def test_continuation_advances_and_resets_turn_state(wake_folded: bool) -> None:
         live_at_start.append(run.attempt)
         prior_tools_at_start.append(run.prior_completed_tools)
         run.attempt = _FixedAttempt()
-        prompts.append(continuation.active_prompt)
-        if len(prompts) == 1:
+        notices.append(continuation.notice)
+        if len(notices) == 1:
             run.record.record_folded_tool_calls((), prompt_folded=wake_folded)
             return CompletedAttempt(
                 attempt_run_id="run-1",
@@ -1077,15 +1069,13 @@ def test_continuation_advances_and_resets_turn_state(wake_folded: bool) -> None:
     chunks = _run_turn(
         _streamed(_attempt),
         sinks=TurnSinks(turn_recorder=recorder),
-        continuation=_continuation("original ask"),
+        continuation=_continuation(),
     )
 
     assert chunks == ["notice:final"]
-    assert len(prompts) == 2
-    assert prompts[0] == "original ask"
-    notice = "[SYSTEM NOTICE - MODEL SWITCH TOOL CALL COMPLETED]"
-    assert prompts[1].startswith(notice if wake_folded else f"original ask\n\n{notice}")
-    assert ("original ask" in prompts[1]) is not wake_folded
+    assert len(notices) == 2
+    assert notices[0] is None
+    assert (notices[1] or "").startswith("[SYSTEM NOTICE - MODEL SWITCH TOOL CALL COMPLETED]")
     assert live_at_start == [None, None]
     # The continuation dropped the spent attempt and carries its finished tools into the next one.
     assert prior_tools_at_start == [(), (first_trace,)]
@@ -1120,7 +1110,7 @@ def test_a_stop_between_continuation_attempts_records_the_turn_under_the_attempt
 
     monkeypatch.setattr(response_turn_module, "persist_interrupted_replay_snapshot", _persist)
     with pytest.raises(asyncio.CancelledError):
-        _run_turn(_streamed(_attempt), continuation=_continuation("original ask"))
+        _run_turn(_streamed(_attempt), continuation=_continuation())
 
     first, second, starting = run_ids
     assert first == "run-1"
@@ -1166,7 +1156,7 @@ def test_a_stop_before_the_next_attempt_keeps_the_thread_messages_no_stored_turn
         _run_turn(
             _streamed(_attempt),
             ctx=_ctx(prompt_meta=MessageMeta(runtime_event="wake" if wake else None)),
-            continuation=_continuation("original ask"),
+            continuation=_continuation(),
         )
 
     [(_run_id, snapshot)] = persisted
@@ -1208,23 +1198,14 @@ def test_an_empty_run_s_retry_runs_under_a_run_id_of_its_own() -> None:
     chunks = _run_turn(
         _streamed(_attempt),
         sinks=TurnSinks(turn_recorder=recorder),
-        continuation=TurnContinuationRunState.initial(
-            prompt=BACKGROUND_JOBS_FOLLOW_UP_PROMPT,
-            model_prompt=None,
-            current_timestamp_ms=1_700_000_000_000,
-            current_prompt_is_structured=True,
-            current_event_id="$wake",
-            run_id="run-1",
-            continuation_model_prompt_tail="",
-        ),
+        continuation=TurnContinuationRunState(active_run_id="run-1"),
     )
 
     assert chunks == ["notice:Answer."]
     first, retry = attempts
     assert first.active_run_id == "run-1"
     assert retry.active_run_id not in (None, "run-1")
-    assert retry.active_prompt.startswith("[SYSTEM NOTICE - EMPTY RESPONSE RETRY]")
-    assert replace(retry, active_run_id=first.active_run_id, active_prompt=first.active_prompt) == first
+    assert replace(retry, active_run_id=first.active_run_id) == first
     assert recorder.run_id == retry.active_run_id
 
 
@@ -1246,7 +1227,7 @@ def test_after_toolcall_switch_selects_new_continuation_model(hidden: bool) -> N
             )
         return CompletedAttempt(response_text="final", replayable_text="final", has_visible_content=True)
 
-    chunks = _run_turn(_streamed(_attempt), continuation=_continuation("original ask"))
+    chunks = _run_turn(_streamed(_attempt), continuation=_continuation())
 
     assert chunks == ["notice:final"]
     assert active_models == [None, "large"]
@@ -1537,7 +1518,7 @@ def test_streaming_no_report_empty_run_signals_empty_completion_without_retry() 
 @pytest.mark.parametrize("hidden", [False, True])
 def test_streaming_continuation_advances_then_finishes(hidden: bool) -> None:
     """A streamed model-switch attempt is dropped, and the turn continues and streams the second attempt."""
-    prompts: list[str] = []
+    notices: list[str | None] = []
     live_at_start: list[object] = []
 
     async def _attempt(
@@ -1546,8 +1527,8 @@ def test_streaming_continuation_advances_then_finishes(hidden: bool) -> None:
     ) -> AsyncGenerator[str | AttemptResolved]:
         live_at_start.append(run.attempt)
         run.attempt = _FixedAttempt()
-        prompts.append(continuation.active_prompt)
-        if len(prompts) == 1:
+        notices.append(continuation.notice)
+        if len(notices) == 1:
             yield "switching models"
             yield AttemptResolved(
                 CompletedAttempt(
@@ -1560,11 +1541,11 @@ def test_streaming_continuation_advances_then_finishes(hidden: bool) -> None:
         yield "final answer"
         yield AttemptResolved(CompletedAttempt(replayable_text="final answer", has_visible_content=True))
 
-    chunks = _run_turn(_attempt, continuation=_continuation("original ask"))
+    chunks = _run_turn(_attempt, continuation=_continuation())
 
     assert chunks == ["switching models", "final answer"]
-    assert len(prompts) == 2
-    assert "MODEL SWITCH TOOL CALL COMPLETED" in prompts[1]
+    assert len(notices) == 2
+    assert "MODEL SWITCH TOOL CALL COMPLETED" in (notices[1] or "")
     assert live_at_start == [None, None]
 
 
@@ -1647,7 +1628,7 @@ def _paused_resume(continuation_count: int) -> TurnResume:
 @pytest.mark.parametrize(("saved_count", "expected_attempts"), [(0, 4), (2, 2), (4, 0)])
 def test_resumed_continuation_uses_remaining_budget(saved_count: int, expected_attempts: int) -> None:
     """Restoring a model-switch continuation cannot reset the logical turn budget or leak stale text."""
-    prompts: list[str] = []
+    notices: list[str | None] = []
     completed: list[CompletedAttempt] = []
 
     async def attempt(
@@ -1655,10 +1636,10 @@ def test_resumed_continuation_uses_remaining_budget(saved_count: int, expected_a
         continuation: TurnContinuationRunState,
     ) -> AsyncGenerator[str | AttemptResolved]:
         if _run.paused is not None:
-            assert not prompts
+            assert not notices
             yield AttemptResolved(restored)
             return
-        prompts.append(continuation.active_prompt)
+        notices.append(continuation.notice)
         yield AttemptResolved(
             CompletedAttempt(attempt_run_id="fresh", tool_executions=(_model_switch_execution("after-toolcall"),)),
         )
@@ -1673,8 +1654,8 @@ def test_resumed_continuation_uses_remaining_budget(saved_count: int, expected_a
         sinks=TurnSinks(on_completed=completed.append),
         resume=_paused_resume(saved_count),
     )
-    assert len(prompts) == expected_attempts
-    assert all("MODEL SWITCH TOOL CALL COMPLETED" in prompt for prompt in prompts)
+    assert len(notices) == expected_attempts
+    assert all("MODEL SWITCH TOOL CALL COMPLETED" in (notice or "") for notice in notices)
     assert len(chunks) == 1
     assert "did not produce a final answer" in chunks[0]
     assert "stale" not in chunks[0]

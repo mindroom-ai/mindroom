@@ -73,7 +73,6 @@ from mindroom.history.types import HistoryScope, PreparedHistoryState
 from mindroom.hooks.enrichment import render_enrichment_block, render_system_enrichment_block
 from mindroom.knowledge.utils import resolve_agent_knowledge_access_async
 from mindroom.llm.events import ReportedCall, RunFinished, ToolCompleted, ToolProgress, ToolStarted
-from mindroom.llm.message_meta import EMPTY_META
 from mindroom.llm.messages import Message, is_parent_steering_message, render_transient_context, wake_prompt_event
 from mindroom.llm.prompt_cache import PromptCachePolicy
 from mindroom.llm.provider import ReasoningDelta, ReasoningReset, TextDelta
@@ -239,23 +238,6 @@ def _model_prompt_tail_after_raw_prompt(*, raw_prompt: str, model_prompt: str | 
     if raw_prompt and normalized_model_prompt_tail.startswith(f"{normalized_raw_prompt}\n\n"):
         return normalized_model_prompt_tail[len(normalized_raw_prompt) + 2 :].lstrip()
     return model_prompt_tail
-
-
-def _initial_agent_continuation(ctx: ResponseTurnContext) -> TurnContinuationRunState:
-    """Build the initial continuation state for one agent response turn."""
-    return TurnContinuationRunState.initial(
-        prompt=ctx.prompt,
-        model_prompt=ctx.model_prompt,
-        current_timestamp_ms=ctx.current_timestamp_ms,
-        current_prompt_is_structured=ctx.current_prompt_is_structured,
-        current_event_id=ctx.reply_to_event_id,
-        run_id=ctx.run_id,
-        owner_run=ctx.owner_run,
-        continuation_model_prompt_tail=_model_prompt_tail_after_raw_prompt(
-            raw_prompt=ctx.prompt,
-            model_prompt=ctx.model_prompt,
-        ),
-    )
 
 
 type _RunStart = Callable[
@@ -510,7 +492,6 @@ def _attempt_request_log_context(run_context: _AgentRunContext) -> dict[str, obj
 def _before_persist_attempt(
     run: TurnRunState,
     run_context: _AgentRunContext,
-    continuation: TurnContinuationRunState,
     state: _StreamingAttemptState,
     record: AnyRunRecord,
 ) -> None:
@@ -530,7 +511,6 @@ def _before_persist_attempt(
     followup = completed_attempt_followup(
         run_context.turn,
         run,
-        continuation,
         is_empty=is_empty,
         tool_executions=record.tools or (),
         control_calls=controls,
@@ -588,7 +568,7 @@ def _begin_attempt(
             if prepared.before_persist is not None:
                 await prepared.before_persist(record)
             if settles_limits:
-                _before_persist_attempt(run, run_context, continuation, stream_state, record)
+                _before_persist_attempt(run, run_context, stream_state, record)
 
         storage = replace(storage, before_persist=before_persist)
     metadata = with_prior_usage(run_context.metadata, run.prior_usage)
@@ -1317,15 +1297,15 @@ async def _prepare_agent_run_context(
         reusable = None
     ctx = replace(
         ctx,
-        prompt=continuation.active_prompt,
         runtime_context_messages=(*ctx.runtime_context_messages, *run.take_retry_messages()),
         live_vision=ctx.live_vision
         if not continuation_count and not ctx.delegation_depth and model_name == ctx.active_model_name
         else None,
-        prompt_meta=EMPTY_META if run.record.prompt_folded else ctx.prompt_meta,
-        model_prompt=continuation.active_model_prompt,
-        current_timestamp_ms=continuation.active_current_timestamp_ms,
-        current_prompt_is_structured=continuation.active_current_prompt_is_structured,
+        model_prompt=(
+            _model_prompt_tail_after_raw_prompt(raw_prompt=ctx.prompt, model_prompt=ctx.model_prompt) or None
+            if run.record.prompt_folded
+            else ctx.model_prompt
+        ),
         active_model_name=model_name,
         reusable_build=reusable
         if not owner_effects.owner_tool_offers and model_name == ctx.active_model_name
@@ -1343,12 +1323,13 @@ async def _prepare_agent_run_context(
         and (job_messages := await turn_start_job_context_messages())
     ):
         ctx = replace(ctx, runtime_context_messages=(*ctx.runtime_context_messages, *job_messages))
+    ctx = continuation.attempt_context(ctx, folded=run.record.prompt_folded)
     prompt = await _prepare_agent_and_prompt(
         ctx,
         runtime_paths=runtime_paths,
         config=config,
         scope_context=run.scope_context,
-        current_event_id=continuation.active_current_event_id,
+        current_event_id=ctx.reply_to_event_id,
         on_model_resolved=sinks.on_model_resolved,
         owner_effects=owner_effects,
         inline_tool_approval=sinks.inline_tool_approval,
@@ -2280,7 +2261,6 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
         adapter,
         sinks,
         resume=resume,
-        continuation=_initial_agent_continuation(ctx),
         runtime_paths=runtime_paths,
     )
     # Close the driver generator deterministically when this wrapper unwinds so

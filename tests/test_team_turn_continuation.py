@@ -168,7 +168,10 @@ async def test_a_continuation_on_the_session_s_first_turn_replays_the_first_atte
     [first_prompt] = [str(message.content) for message in first.messages if message.role == "user"]
     assert first_prompt in contents[:-1]
     assert "Switching." in contents
-    assert CONTINUATION_MARK in contents[-1]
+    current, notice = continued.messages[-2:]
+    assert current.get_content_string() == first_prompt
+    assert notice.meta.runtime_event == "notice"
+    assert CONTINUATION_MARK in notice.get_content_string()
     session = team.storage.load_session(SESSION_ID)
     assert session is not None
     run_ids = [run.run_id for run in session.runs if isinstance(run, TeamRunRecord)]
@@ -487,7 +490,7 @@ async def test_each_attempt_logs_the_prompt_it_sent(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The request log of a continuation attempt names the continuation prompt, not the original message."""
+    """The request log names the same user request in both attempts, separately from the switch notice."""
     logged: list[object] = []
 
     async def log_prompt() -> None:
@@ -503,8 +506,7 @@ async def test_each_attempt_logs_the_prompt_it_sent(
 
     await team.respond(message=PROMPT)
 
-    assert logged[0] == PROMPT
-    assert CONTINUATION_MARK in str(logged[1])
+    assert logged == [PROMPT, PROMPT]
 
 
 @pytest.mark.asyncio

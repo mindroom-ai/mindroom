@@ -16,7 +16,7 @@ from mindroom.history.run_visibility import replays_in_scope
 from mindroom.history.summary_message import compaction_summary_message, is_scope_summary, summary_follows
 from mindroom.history.tool_pruning import apply_pruned_tool_outputs
 from mindroom.history.types import history_scope_state_from_metadata
-from mindroom.llm.messages import is_continuation_notice, is_point_in_time_notice, is_queued_notice_message
+from mindroom.llm.messages import is_continuation_notice, is_point_in_time_notice, is_queued_notice_message, media_items
 from mindroom.logging_config import get_logger
 
 if TYPE_CHECKING:
@@ -53,11 +53,12 @@ class TurnMessages:
         return replace(self, prompt=replace(self.prompt, history_content=prompt))
 
     def in_request_order(self) -> tuple[Message, ...]:
-        """Send context, ephemeral instructions, the prompt, then the remaining transient context."""
+        """Send context and ephemeral instructions, the prompt if present, then the remaining transient context."""
+        prompt = (self.prompt,) if self.prompt.content is not None or any(media_items(self.prompt)) else ()
         return (
             *self.context,
             *(m for m in self.transient if m.ephemeral),
-            self.prompt,
+            *prompt,
             *(m for m in self.transient if not m.ephemeral),
         )
 

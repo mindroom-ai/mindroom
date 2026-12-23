@@ -619,13 +619,9 @@ class AgentApprovalExecution:
             )
         if not isinstance(recovered, CliFollowUpTurn):
             return recovered
-        resume = TurnResume(
-            continuation_count=recovered.initial_continuation_count,
-            predecessor=persisted,
-        )
         run_id = str(uuid4())
         add_approval_receipt_reader(run_id)
-        return replace(recovered.ctx, run_id=run_id), recovered.presentation, resume
+        return replace(recovered.ctx, run_id=run_id), recovered.presentation, recovered.resume
 
     @staticmethod
     async def _prepare_native_turn(

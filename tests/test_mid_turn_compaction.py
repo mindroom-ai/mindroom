@@ -1149,10 +1149,12 @@ async def test_model_switch_and_empty_retry_keep_the_wake_and_handoff_not_replay
     for request in (switched, retry):
         assert any(is_compaction_summary(message) for message in request.messages) is scoped
         events = [message.meta.runtime_event for message in request.messages if is_consumable_runtime_event(message)]
-        assert events == ([] if scoped else ["wake", "handoff"])
+        assert events == (["notice"] if scoped else ["wake", "handoff", "notice"])
         texts = [message.get_content_string() for message in request.messages]
-        [prompt] = [text for text in texts if "MODEL SWITCH" in text]
-        assert (BACKGROUND_JOBS_FOLLOW_UP_PROMPT in prompt) is not scoped
+        [notice] = [m for m in request.messages if '<item key="model_switch"' in m.get_content_string()]
+        assert notice.meta.runtime_event == "notice"
+        assert BACKGROUND_JOBS_FOLLOW_UP_PROMPT not in notice.get_content_string()
+        assert any(BACKGROUND_JOBS_FOLLOW_UP_PROMPT in text for text in texts) is not scoped
         assert any(handoff in text for text in texts) is not scoped
         assert all("EMPTY RESPONSE RETRY" not in text for text in texts)
 
@@ -1197,18 +1199,18 @@ async def test_interrupted_switch_attempt_keeps_its_own_compacted_prompt(
         await ai_response(ctx, paths, config, sinks=TurnSinks(turn_recorder=recorder))
 
     assert recorder.prompt_folded
-    _, compacted = alternate.requests
-    prompt, standing, summary, *_ = [message for message in compacted.messages if message.role != "system"]
-    assert "MODEL SWITCH TOOL CALL COMPLETED" in prompt.get_content_string()
+    switched, compacted = alternate.requests
+    assert switched.messages[-1].meta.runtime_event == "notice"
+    assert "MODEL SWITCH TOOL CALL COMPLETED" in switched.messages[-1].get_content_string()
+    standing, summary, *_ = [message for message in compacted.messages if message.role != "system"]
     assert standing.is_turn_context
-    assert summary_follows(prompt)
     assert summary_follows(standing)
     assert is_scope_summary(summary)
+    assert all("MODEL SWITCH TOOL CALL COMPLETED" not in m.get_content_string() for m in compacted.messages)
     snapshot = recorder.interrupted_snapshot()
-    assert snapshot.user_message == prompt.get_content_string()
-    assert snapshot.user_message_is_structured
-    assert snapshot.turn_input.scope_summary_follows
-    assert not snapshot.turn_input.prompt_folded
+    assert snapshot.user_message == ""
+    assert snapshot.turn_input.standing_before_summary == (standing,)
+    assert snapshot.turn_input.prompt_folded
 
 
 @pytest.mark.asyncio

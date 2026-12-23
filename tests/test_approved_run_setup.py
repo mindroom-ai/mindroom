@@ -694,13 +694,15 @@ async def test_a_new_attempt_after_approval_keeps_the_request(
         assert 'display_name="Riley"' in text
         assert "Attachment: photo.png (att_photo)" in text
         if not goal:
-            assert "SYSTEM NOTICE" in text.split("</msg>", 1)[1]
+            notice = request.messages[request.messages.index(prompt) + 2]
+            assert notice.meta.runtime_event == "notice"
+            assert "with `large` now" in notice.get_content_string()
         for item in ("Room: field notes.", "Recall: keep reports short."):
             assert sum(message.get_content_string().count(item) for message in request.messages) == 1
         assert [call.kwargs.get("recall", True) for call in recall.await_args_list] == [True, False]
 
 
-@pytest.mark.parametrize("first_approved", [False, True], ids=["inside-cdata", "outside-tag"])
+@pytest.mark.parametrize("first_approved", [False, True], ids=["fresh-first-switch", "approved-first-switch"])
 @pytest.mark.parametrize("follow_up", ["goal", "switch"])
 async def test_a_later_approval_replaces_the_previous_switch_notice(
     tmp_path: Path,
@@ -722,26 +724,30 @@ async def test_a_later_approval_replaces_the_previous_switch_notice(
         after = [calls(tool_call("thread_model", "back", action="switch", model_name="default", when="after-toolcall"))]
     async with _chat(tmp_path, monkeypatch, *before, calls(_SWITCH), second_pause, *after, answer("Done.")) as chat:
         chat.bot.config.agents["general"].tools = ["desk", PROBE_TOOL, "thread_model"]
-        await chat.say(prompt=prompt, model_prompt=f"{prompt}\n\n{note}")
+        await chat.say(prompt=prompt, model_prompt=f"{prompt}\n\n{note}", current_timestamp_ms=1_700_000_000_000)
         if first_approved:
             await chat.decide(one=True)
-        paused = chat.last_request_text().rsplit("Current message:", 1)[1]
-        assert (paused.index("with `large` now") > paused.index("</msg>")) is first_approved
+        first, paused = chat.model.requests[0], chat.model.requests[-1]
+        [original] = [m for m in first.messages if m.role == "user" and not m.is_turn_context]
+        [restored, notice] = [m for m in paused.messages if m.role == "user" and not m.from_history]
+        assert restored.content == original.content
+        assert notice.meta.runtime_event == "notice"
+        assert "with `large` now" in notice.get_content_string()
         await chat.decide(two=True)
 
         assert (await chat.shown()).state is ReplyState.COMPLETED
         final_request = chat.model.requests[-1 if follow_up == "switch" else -2]
-        [current] = [
-            m.get_content_string()
-            for m in final_request.messages
-            if m.role == "user" and not m.from_history and not m.is_turn_context
-        ]
-        assert prompt in current
-        assert note in current
-        assert "with `large` now" not in current
-        assert current.count(heading) == (2 if follow_up == "switch" else 1)
+        user = [m for m in final_request.messages if m.role == "user" and not m.from_history]
+        [current] = [m for m in user if not m.is_turn_context]
+        assert current.content == original.content
+        notices = [m for m in user if m.meta.runtime_event == "notice"]
         if follow_up == "switch":
-            assert "with `default` now" in current.split("</msg>", 1)[1]
+            [notice] = notices
+            assert notice.get_content_string().count(heading) == 1
+            assert "with `default` now" in notice.get_content_string()
+            assert "with `large` now" not in notice.get_content_string()
+        else:
+            assert not notices
 
 
 async def test_model_switch_after_approval_keeps_the_relay_author(
@@ -761,7 +767,9 @@ async def test_model_switch_after_approval_keeps_the_relay_author(
             ),
         )
         await chat.decide(one=True)
-        assert f'from="{relay}"' in chat.model.requests[-1].messages[-1].get_content_string()
+        current, notice = chat.model.requests[-1].messages[-2:]
+        assert f'from="{relay}"' in current.get_content_string()
+        assert notice.meta.runtime_event == "notice"
 
 
 async def test_a_switch_after_approval_does_not_repeat_a_folded_request(
@@ -799,6 +807,8 @@ async def test_a_switch_after_approval_does_not_repeat_a_folded_request(
         assert "The field notes were reviewed." in chat.last_request_text()
         assert prompt not in chat.last_request_text()
         assert not any(message.images for message in request.messages)
+        assert not any(m.role == "user" and not m.from_history and not m.is_turn_context for m in request.messages)
+        assert request.messages[-1].meta.runtime_event == "notice"
 
 
 async def test_a_switch_without_approval_does_not_retag_coalesced_messages(
@@ -810,9 +820,10 @@ async def test_a_switch_without_approval_does_not_retag_coalesced_messages(
     async with _chat(tmp_path, monkeypatch, calls(_SWITCH), answer("Done.")) as chat:
         chat.bot.config.agents["general"].tools = ["desk", PROBE_TOOL, "thread_model"]
         await chat.say(prompt=block, current_prompt_is_structured=True)
-        current = chat.model.requests[-1].messages[-1].get_content_string()
-        assert current.count("<msg ") == current.count("</msg>") == 2
-        assert "SYSTEM NOTICE" in current.split(block, 1)[1]
+        current, notice = chat.model.requests[-1].messages[-2:]
+        assert current.get_content_string() == f"Current message:\n{block}"
+        assert notice.meta.runtime_event == "notice"
+        assert "MODEL SWITCH TOOL CALL COMPLETED" in notice.get_content_string()
 
 
 async def test_a_denial_closes_the_pending_call_even_when_its_id_was_reused(
