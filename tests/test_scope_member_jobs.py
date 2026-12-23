@@ -184,12 +184,13 @@ async def test_bulk_cancellation_reaches_hidden_scope_members(tmp_path: Path, ro
             reply_id="reply",
         )
         if route == "command":
-            await cancel_jobs_command(
+            message = await cancel_jobs_command(
                 runtime,
                 room_id=owner.room_id,
                 request=JobCancelRequest(None, None),
                 may_cancel=lambda _job: True,
             )
+            assert message == "Cancelling coordination work."
         elif route == "event":
             await _cancel_event(tmp_path, {"all": True})
         elif route == "leave":
@@ -279,3 +280,31 @@ async def test_hidden_jobs_do_not_form_publication_groups_or_shutdown_rooms(tmp_
         bot.client.room_put_state.assert_not_awaited()
     finally:
         await runtime.shutdown()
+
+
+async def test_consumed_scope_member_is_not_cold_after_restart(tmp_path: Path) -> None:
+    """The scope still owns the outcome of an ended member after it was consumed."""
+    runtime = await tool_job_runtime(tmp_path)
+    owner = job_owner()
+
+    async def finish() -> BackgroundOutcome:
+        return BackgroundOutcome("completed", "done")
+
+    try:
+        for job_id, adapter in (("member", _SCOPE), ("ordinary", {})):
+            await start_job(runtime, job_id, owner=owner, depth=0, tool_name="work", adapter=adapter, operation=finish)
+            waited = await runtime.wait(job_id, owner=owner, depth=0)
+            await runtime.acknowledge_wait(job_id, waited.claim)
+    finally:
+        await runtime.shutdown()
+
+    restored = await tool_job_runtime(tmp_path)
+    try:
+        await restored.recover()
+        member = restored.retained_job("member")
+        assert member is not None
+        assert member.status == "completed"
+        assert member.consumed
+        assert restored.retained_job("ordinary") is None
+    finally:
+        await restored.shutdown()

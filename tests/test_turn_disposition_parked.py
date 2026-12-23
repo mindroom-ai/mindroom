@@ -159,6 +159,8 @@ async def test_a_cli_park_fences_later_calls_and_parks_the_bash_run(tmp_path: Pa
     running, parked = asyncio.Event(), asyncio.Event()
 
     async def run_shell_command(args: str) -> str:
+        if args == "rebuilt":
+            return "Next attempt ran"
         if args == "sibling":
             running.set()
             await parked.wait()
@@ -203,6 +205,15 @@ async def test_a_cli_park_fences_later_calls_and_parks_the_bash_run(tmp_path: Pa
         async with asyncio.timeout(5):
             record = await run_bash_batch(owner, *commands)
         assert not owner.control_calls
+        await owner.retire_binding()
+        rebuilt = await _catalog(tmp_path, [toolkit(run_shell_command, name="shell")])
+        rebuilt.store = create_agent_state_storage("helper", tmp_path)
+        owner.bind_catalog(rebuilt)
+        async with asyncio.timeout(5):
+            next_record = await run_bash_batch(owner, "rebuilt")
+        (next_bash,) = next_record.tools or ()
+        assert next_bash.result == "Next attempt ran"
+        assert next_bash.turn_disposition is None
     finally:
         await owner.close()
 
