@@ -203,8 +203,10 @@ const navLinkClass = 'text-[0.9375rem] font-[550] whitespace-nowrap hover:underl
 const titleClass = 'font-display font-bold leading-[1.02] tracking-[-0.035em] text-balance'
 const ctaClass = 'items-center justify-center gap-2 whitespace-nowrap font-[650] transition-colors'
 const primaryCtaClass = 'bg-brand-600 text-white hover:bg-brand-700 dark:bg-brand-400 dark:text-brand-950 dark:hover:bg-brand-300'
-const secondaryCtaClass = 'bg-white/55 hover:bg-white/75 dark:bg-white/10 dark:ring-1 dark:ring-white/20 dark:ring-inset dark:hover:bg-white/15'
+const secondaryCtaClass = 'bg-white/55 hover:bg-white/75 dark:ring-1 dark:ring-white/20 dark:ring-inset'
 const heroCtaClass = `inline-flex ${ctaClass} h-[50px] rounded-[14px] px-[22px]`
+// At night these buttons lie on the bright horizon and the waves, so their ground is dark.
+const heroSecondaryCtaClass = `${heroCtaClass} ${secondaryCtaClass} dark:bg-brand-950/60 dark:hover:bg-brand-950/75`
 // Pixel spacing keeps the nav within a phone viewport when browser text is enlarged.
 const navContainerClass = 'mx-auto max-w-7xl px-[20px] lg:px-8'
 const navCtaClass = `${ctaClass} h-10 rounded-xl px-[12px] text-[0.9375rem] sm:px-4`
@@ -512,7 +514,7 @@ export default function LandingPage() {
             <Link href="/auth/login" className="hidden whitespace-nowrap rounded-md px-3 py-2 text-[0.9375rem] font-[550] hover:bg-white/55 dark:hover:bg-white/10 md:inline-flex">
               Sign in
             </Link>
-            <a href={chatHref} className={`hidden sm:inline-flex ${navCtaClass} ${secondaryCtaClass}`}>
+            <a href={chatHref} className={`hidden sm:inline-flex ${navCtaClass} ${secondaryCtaClass} dark:bg-white/10 dark:hover:bg-white/15`}>
               <MessageSquare className="h-4 w-4" />
               Open Chat
             </a>
@@ -545,16 +547,16 @@ export default function LandingPage() {
                   Get started
                   <ArrowRight className="h-4 w-4" />
                 </a>
-                <a href={githubUrl} target="_blank" rel="noopener noreferrer" className={`${heroCtaClass} ${secondaryCtaClass}`}>
+                <a href={githubUrl} target="_blank" rel="noopener noreferrer" className={heroSecondaryCtaClass}>
                   View on GitHub
                 </a>
-                <HouseFilm className={`${heroCtaClass} ${secondaryCtaClass}`} />
+                <HouseFilm className={heroSecondaryCtaClass} />
               </div>
             </div>
           </div>
           <PaintedHouse />
         </div>
-        <div className="paint bg-[#1d5566] text-[0.9375rem] font-[550] text-cream [--focus-ring:var(--color-cream)] dark:bg-[#0c2c40]">
+        <div className="paint bg-[#215867] text-[0.9375rem] font-[550] text-cream [--focus-ring:var(--color-cream)] dark:bg-[#0c2c40]">
           <div className={`${containerClass} flex flex-wrap items-center justify-between gap-x-7 gap-y-2 pt-[18px] pb-[22px]`}>
             <ul className="flex flex-wrap gap-x-7 gap-y-2">
               {heroFacts.map((fact) => <li key={fact}>{fact}</li>)}
