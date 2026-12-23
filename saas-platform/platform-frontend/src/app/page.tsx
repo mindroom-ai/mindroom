@@ -3,6 +3,7 @@
 import Link from 'next/link'
 import { Fragment, type CSSProperties, type ReactNode, useEffect, useRef, useState } from 'react'
 import { DarkModeToggle } from '@/components/DarkModeToggle'
+import { HouseFilm } from '@/components/landing/HouseFilm'
 import { PaintedHouse } from '@/components/landing/PaintedHouse'
 import { ProductFilm } from '@/components/landing/ProductFilm'
 import { ProductPreview } from '@/components/landing/ProductPreview'
@@ -547,6 +548,7 @@ export default function LandingPage() {
                 <a href={githubUrl} target="_blank" rel="noopener noreferrer" className={`${heroCtaClass} ${secondaryCtaClass}`}>
                   View on GitHub
                 </a>
+                <HouseFilm className={`${heroCtaClass} ${secondaryCtaClass}`} />
               </div>
             </div>
           </div>

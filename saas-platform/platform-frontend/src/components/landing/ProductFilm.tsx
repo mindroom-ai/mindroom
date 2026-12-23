@@ -61,7 +61,7 @@ export function ProductFilm({ cover }: { cover: ReactNode }) {
           >
             <span className="flex min-h-12 max-w-full translate-y-1/2 items-center gap-2 rounded-full bg-brand-600 px-4 py-2 text-center text-sm font-semibold text-white shadow-[0_12px_30px_-10px_rgba(17,24,39,0.55)] motion-safe:transition-transform motion-safe:group-hover:scale-105 sm:min-h-[60px] sm:gap-3 sm:px-7 sm:text-base dark:bg-brand-400 dark:text-brand-950">
               <Play className="h-4 w-4 shrink-0 fill-current" />
-              Play the MindRoom film
+              See the app in action
               <span aria-hidden="true" className="font-normal tabular-nums">{FILM_LENGTH}</span>
             </span>
           </button>
