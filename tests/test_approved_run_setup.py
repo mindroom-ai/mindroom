@@ -726,7 +726,6 @@ async def test_an_approved_run_goes_on_from_the_request_that_paused(
                 sender=_USER,
                 origin_server_ts=2,
                 content={},
-                replaces_event_id=None,
                 redacts_event_id="$earlier",
             ),
         )
@@ -957,6 +956,40 @@ async def test_stopping_a_reply_while_a_subagent_works_keeps_its_earlier_work(
         history = chat.last_request_text()
         assert "Publishing." in history
         assert "published notes" in history
+
+
+@pytest.mark.parametrize("child_denied", [False, True], ids=["reply-call", "child-call"])
+async def test_a_stop_leaves_the_denial_in_the_next_request(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    child_denied: bool,
+) -> None:
+    """Stopping during a subagent's work must not make a denied call look like it ran."""
+    hold, working, ended = _Chat.blocked()
+    batch = calls(tool_call("announce", "two", title="notes"), tool_call("publish", "one", title="notes"))
+    turns = [_delegate()] if child_denied else [batch, _delegate()]
+    async with _chat(tmp_path, monkeypatch, *turns, answer("Next.")) as chat:
+        child_turns = [_publish(), [Await(hold)]] if child_denied else [[Await(hold)]]
+        _add_helper(chat, *child_turns)
+        await chat.say()
+        decisions = {"one": False} if child_denied else {"one": True, "two": False}
+        approval = asyncio.create_task(chat.decide(**decisions))
+        try:
+            await asyncio.wait_for(working.wait(), _SETTLE_SECONDS)
+            await chat.stop()
+        finally:
+            await asyncio.wait_for(approval, _SETTLE_SECONDS)
+
+        assert ended.is_set()
+        assert (await chat.shown()).state is ReplyState.CANCELLED
+        assert _DeskTools.ran == ([] if child_denied else ["published notes"])
+        await chat.say("$next")
+        history = chat.last_request_text()
+        tool = "publish" if child_denied else "announce"
+        assert f"The `{tool}` tool failed" in history
+        assert "Not approved by requester" in history
+        assert f"The `{tool}` tool was still running" not in history
 
 
 async def test_an_approved_subagent_renders_its_task_once_after_a_model_switch(

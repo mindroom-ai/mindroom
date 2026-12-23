@@ -72,13 +72,13 @@ from mindroom.history.tool_output_lookup import bind_tool_output_reader
 from mindroom.history.types import HistoryScope, PreparedHistoryState
 from mindroom.hooks.enrichment import render_enrichment_block, render_system_enrichment_block
 from mindroom.knowledge.utils import resolve_agent_knowledge_access_async
-from mindroom.llm.events import RunFinished, ToolCompleted, ToolProgress, ToolStarted
+from mindroom.llm.events import ReportedCall, RunFinished, ToolCompleted, ToolProgress, ToolStarted
 from mindroom.llm.message_meta import EMPTY_META
 from mindroom.llm.messages import Message, is_parent_steering_message, render_transient_context, wake_prompt_event
 from mindroom.llm.prompt_cache import PromptCachePolicy
 from mindroom.llm.provider import ReasoningDelta, ReasoningReset, TextDelta
 from mindroom.llm.request_context import RequestAttribution, bind_llm_request_log_context
-from mindroom.llm.runs import EMPTY_PROVIDER_CALLS, RunRecord, RunStatus
+from mindroom.llm.runs import EMPTY_PROVIDER_CALLS, RunRecord, RunStatus, denial_note_for
 from mindroom.logging_config import get_logger
 from mindroom.loop_hooks import HookTurn, agent_loop_hooks, offered_tool_output_version
 from mindroom.memory.entrypoint_snapshots import ConversationRef, entrypoint_snapshot_path
@@ -306,6 +306,7 @@ class _AgentAttempt:
         record = state.terminal.record
         if record is None and not state.snapshot_ready:
             return TurnPartialSnapshot()
+        _complete_denied_calls(state)
         return TurnPartialSnapshot(
             assistant_text=state.assistant_text,
             completed_tools=tuple(state.completed_tools),
@@ -322,6 +323,7 @@ _render_system_enrichment_context = timed("system_prompt_assembly.system_enrichm
 
 @dataclass
 class _StreamingAttemptState:
+    approval_calls: Sequence[ApprovalCall] = ()
     assistant_text: str = ""
     separate_next_text: bool = False
     observed_tool_calls: int = 0
@@ -1562,8 +1564,28 @@ def _restore_paused_agent_output(state: _StreamingAttemptState, paused: PausedRu
                 state.tool_tracker.complete(tool.call)
 
 
+def _complete_denied_calls(state: _StreamingAttemptState) -> list[ToolCompleted]:
+    """Close rejected approvals even if the loop or a delegated child never reported them."""
+    denied = {call.tool_call_id: call for call in state.approval_calls if not call.approved}
+    events = []
+    for pending in tuple(state.pending_tools):
+        if (decision := denied.get(pending.tool_call_id or "")) is None:
+            continue
+        stored = pending.trace_entry.call
+        call = ReportedCall(
+            decision.tool_call_id,
+            pending.tool_name,
+            stored.tool_args if stored is not None else None,
+            result=denial_note_for(decision.reason),
+            is_error=True,
+        )
+        state.tool_tracker.complete(call)
+        events.append(ToolCompleted(call))
+    return events
+
+
 def _finish_paused_agent_run(state: _StreamingAttemptState, record: RunRecord) -> Iterator[TextDelta | ToolCompleted]:
-    """Show stored results and final text the resumed loop did not stream."""
+    """Show outcomes the loop did not stream, such as a refusal under no-tools mode or a saved delegation result."""
     latest = {tool.tool_call_id: tool for tool in record.tools or ()}
     answered = answered_delegation_calls(record)
     for pending in tuple(state.pending_tools):
@@ -2066,6 +2088,7 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
         nonlocal ctx
         paused = run.paused
         state = _StreamingAttemptState(
+            approval_calls=paused.calls if paused is not None else (),
             snapshot_ready=paused is None,
             tool_tracker=StreamingToolTracker(preview_limits=config.defaults.tool_trace_preview.to_limits()),
         )
@@ -2124,6 +2147,8 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
 
         record = state.terminal.record
         goal_started = _approved_goal_started(run_context, record)
+        for event in _complete_denied_calls(state):
+            yield event
         if paused is not None and record is not None:
             metadata = _resumed_turn_metadata(record, goal_started=goal_started)
             ctx = replace(ctx, matrix_run_metadata=metadata)
