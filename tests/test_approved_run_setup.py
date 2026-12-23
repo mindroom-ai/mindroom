@@ -21,6 +21,7 @@ import pytest
 from mindroom.agent_cli.cli_shell_window import STANDARD_CLI_NOTE
 from mindroom.agent_cli.protocol import ToolCallOperation
 from mindroom.agent_cli.shell_contract import current_agent_cli_shell_env
+from mindroom.agent_loop import model_loop
 from mindroom.approval.execution import AgentApprovalExecution
 from mindroom.config.agent import AgentConfig
 from mindroom.config.approval import ToolApprovalConfig
@@ -543,6 +544,41 @@ async def test_a_subagent_s_run_stays_stored_as_paused_while_its_approved_call_r
         assert (await chat.shown()).body.endswith("The helper published.")
 
 
+async def test_a_failed_approved_child_keeps_each_tool_outcome_in_the_parent_trace(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The call that finished keeps its result, and the call the failed run cut short gets the reason."""
+    original = model_loop.dispatch_tool_calls
+
+    def dispatch(planned, **kwargs):  # noqa: ANN001, ANN202, ANN003
+        if any(item.execution.tool_call_id == "two" and item.execution.confirmed for item in planned):
+            msg = "Tool dispatch stopped."
+            raise RuntimeError(msg)
+        return original(planned, **kwargs)
+
+    monkeypatch.setattr(model_loop, "dispatch_tool_calls", dispatch)
+    batch = calls(tool_call("publish", "one", title="notes"), tool_call("announce", "two", title="notes"))
+    async with _chat(tmp_path, monkeypatch, _delegate(), answer("The helper stopped.")) as chat:
+        _add_helper(chat, batch)
+        await chat.say()
+        await chat.decide(one=True, two=True)
+
+        assert _DeskTools.ran == ["published notes"]
+        reply = await chat.bot._reply_runtime.store.replies.for_sources(("$event",))
+        assert reply is not None
+        trace = {
+            (entry.tool_call_id or "").rpartition(":")[2]: entry
+            for part in decode_presentation(reply.presentation).segments
+            for entry in part.tool_trace
+        }
+        assert trace["one"].type == trace["two"].type == "tool_call_completed"
+        assert trace["one"].is_error is False
+        assert trace["two"].is_error is True
+        assert "published notes" in (trace["one"].result_preview or "")
+        assert "Tool dispatch stopped." in (trace["two"].result_preview or "")
+
+
 async def test_a_second_pause_goes_on_from_the_first_and_shows_everything_once(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -673,20 +709,7 @@ def _tool_results(request: ModelRequest) -> dict[str | None, str]:
 
 
 @pytest.mark.usefixtures("agent_cli_api")
-@pytest.mark.parametrize(
-    "runs",
-    [
-        "reply",
-        pytest.param(
-            "subagent",
-            marks=pytest.mark.xfail(
-                strict=True,
-                raises=AssertionError,
-                reason="A resumed run binds no agent CLI for its shell.",
-            ),
-        ),
-    ],
-)
+@pytest.mark.parametrize("runs", ["reply", "subagent"])
 async def test_a_shell_command_after_an_approval_still_calls_mindroom_agent(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -882,21 +905,7 @@ def _helper_usage(store: ConversationStore) -> list[str]:
     return [session_id for session_id, usage in rows if json.loads(usage).get("kind") == "memory_extraction"]
 
 
-@pytest.mark.parametrize(
-    "gated",
-    [
-        pytest.param(
-            True,
-            marks=pytest.mark.xfail(
-                strict=True,
-                raises=AssertionError,
-                reason="A subagent an approval resumes keeps the usage owner of the reply that waits for it.",
-            ),
-            id="approved",
-        ),
-        pytest.param(False, id="without-approval"),
-    ],
-)
+@pytest.mark.parametrize("gated", [True, False], ids=["approved", "without-approval"])
 async def test_a_subagent_s_helper_model_is_charged_to_its_own_conversation(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

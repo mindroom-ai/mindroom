@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 from mindroom import agents
-from mindroom.approval.resume import ResumeDecisions, ResumeRunner, forward_resume
+from mindroom.approval.resume import ResumeDecisions, forward_resume
 from mindroom.config.approval import ApprovalRuleConfig
 from mindroom.config.main import Config
 from mindroom.config.models import CompactionConfig
@@ -35,6 +35,7 @@ from tests.history_helpers import _team_session, record_native_checkpoint
 from tests.identity_helpers import entity_ids
 from tests.providers.openai_family_support import responses_adapter
 from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths
+from tests.support.session_continuation import SessionContinuation
 from tests.support.sessions import seed_session
 from tests.support.turn_mocks import install_model_providers
 from tests.team_turn_helpers import SESSION_ID, delegate, member_approval, squad_turn
@@ -212,7 +213,7 @@ async def _resume(
     session = new_scope_session(session_id="session-1", scope=HistoryScope(kind="agent", scope_id="general"))
     for run in (*history, paused):
         store.save_run(session, run, record_usage=False)
-    runner = ResumeRunner(
+    runner = SessionContinuation(
         build=build,
         config=config,
         runtime_paths=paths,
@@ -417,7 +418,7 @@ async def test_agent_resume_derives_basis_with_intervening_turn_or_falls_back_wh
     session = new_scope_session(session_id="session-1", scope=scope)
     for run in (earlier, paused, intervening):
         store.save_run(session, run, record_usage=False)
-    runner = ResumeRunner(
+    runner = SessionContinuation(
         build=build,
         config=config,
         runtime_paths=paths,

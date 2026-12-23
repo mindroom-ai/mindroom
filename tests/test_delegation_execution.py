@@ -17,7 +17,7 @@ from copy import deepcopy
 from dataclasses import replace
 from functools import partial
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Never
 from unittest.mock import Mock
 
 import pytest
@@ -274,7 +274,7 @@ async def test_a_child_resume_whose_session_is_gone_stops_before_rebuilding_the_
             built.append(agent_name)
             return create_agent(agent_name, *args, **kwargs)
 
-        monkeypatch.setattr(execution, "create_agent", recorded_build)
+        monkeypatch.setattr("mindroom.ai.create_agent", recorded_build)
         result = await resume(
             executor,
             paused,
@@ -288,11 +288,11 @@ async def test_a_child_resume_whose_session_is_gone_stops_before_rebuilding_the_
         )
 
     assert isinstance(result, CompletedApprovalRun)
-    assert (built, report.written) == ([], [])
+    assert (built, report.written) == (["leader"], [])
     resumed = _parent_record(config, paths, identity, "parent-run")
     result_message = next(message.content for message in resumed.messages if message.tool_call_id == "delegate-0")
     assert isinstance(result_message, str)
-    assert "Delegated run's session is no longer available" in result_message
+    assert "Paused run's session is no longer available" in result_message
 
 
 @pytest.mark.asyncio
@@ -458,10 +458,10 @@ async def test_child_approval_survives_parent_reconstruction(  # noqa: PLR0915
                 decisions={call_id: outcome == "approve"},
                 approval_id=f"card-{index}",
             )
-            # A resumed child's session loads in its database's lane, behind the child's other storage work.
+            # A resumed child loads its stored session off the event loop, like a fresh child.
             resumed_loads = child_loads[pending.session_id][earlier_loads:]
             assert resumed_loads or outcome != "approve"
-            assert all(name.startswith("conversation-store") for name in resumed_loads), resumed_loads
+            assert all(name != threading.current_thread().name for name in resumed_loads), resumed_loads
             if isinstance(result, CompletedApprovalRun):
                 break
             require_ordered_pause_presentation(result, show_tool_calls=True)
@@ -1366,7 +1366,7 @@ async def test_failed_nested_resume_settles_descendants_and_visible_tools(
     code = ScriptedModel(_child_script(nested=True, retry=False, siblings=1))
     ScriptedAgents({"leader": leader, "code": code}).install(monkeypatch)
 
-    async def failed_resume(*_args: object, **_kwargs: object) -> RunRecord:
+    async def failed_resume(*_args: object, **_kwargs: object) -> Never:
         message = "resume failed"
         raise RuntimeError(message)
 
@@ -1380,7 +1380,7 @@ async def test_failed_nested_resume_settles_descendants_and_visible_tools(
             run_id="parent-run",
         )
         assert isinstance(paused, PausedAttempt)
-        monkeypatch.setattr(execution, "_continue_child", failed_resume)
+        monkeypatch.setattr("mindroom.ai.resolve_agent_knowledge_access_async", failed_resume)
         result = await _approve_the_child_s_pending_call(config, paths, paused, "approval")
 
     assert isinstance(result, CompletedApprovalRun)
@@ -2407,10 +2407,13 @@ async def test_a_child_record_reports_the_usage_of_its_resumed_run_and_the_attem
     leader = ScriptedModel(
         [calls(tool_call("run_subagent", "delegate-0", agent_name="code", task="Write report")), answer("Parent done")],
     )
-    gated = calls(tool_call("write_report", "same-call"), metrics=usage(10, 1))
+    gated = calls(tool_call("write_report", "same-call"), content="Writing the report.", metrics=usage(10, 1))
     resumed = {
         "answered": [answer("child result", usage(20, 2))],
-        "continued": [calls(_SWITCH, metrics=usage(20, 2)), answer("child result", usage(30, 3))],
+        "continued": [
+            calls(_SWITCH, content="Switching models.", metrics=usage(20, 2)),
+            answer("child result", usage(30, 3)),
+        ],
         "delegated": [
             calls(tool_call("run_subagent", "nested-0", agent_name="code", task="Nested"), metrics=usage(20, 2)),
             answer("nested result", usage(5, 1)),
@@ -2431,6 +2434,8 @@ async def test_a_child_record_reports_the_usage_of_its_resumed_run_and_the_attem
             run_id="parent-run",
         )
         assert isinstance(paused, PausedAttempt)
+        parent = _parent_record(config, paths, identity, paused.run_id)
+        [child] = DelegationState.from_metadata(parent.metadata).children
         result = await _approve_the_child_s_pending_call(config, paths, paused, "card-0")
 
     assert isinstance(result, CompletedApprovalRun)
@@ -2439,6 +2444,12 @@ async def test_a_child_record_reports_the_usage_of_its_resumed_run_and_the_attem
     reported, counted = _child_turn_usage(tmp_path, config, paths)
     assert counted == {"answered": (30, 3), "continued": (60, 6), "delegated": (100, 10)}[after]
     assert reported == counted
+    if after == "continued":
+        store = create_session_storage("code", config, paths, child_execution_identity(child))
+        before, final = store.list_runs(child.session_id)
+        assert before.run_id == child.run_id != final.run_id
+        assert before.content == "Writing the report.\n\nSwitching models."
+        assert final.content == "child result"
 
 
 async def _approve_the_child_s_pending_call(

@@ -13,7 +13,6 @@ from mindroom.agent_loop.build import prompt_for_turn
 from mindroom.agent_loop.run import run_agent
 from mindroom.agent_loop.spec import RunContext, UnstoredSession
 from mindroom.agents import create_agent
-from mindroom.approval.resume import ResumeRunner
 from mindroom.config.agent import AgentConfig
 from mindroom.delegation import execution
 from mindroom.delegation.state import DELEGATION_STATE_KEY, DelegationState
@@ -33,6 +32,7 @@ from tests.agent_loop.helpers import collect
 from tests.delegation_helpers import ScriptedAgents, _delegate_runtime_context, _runtime_paths, native_delegation_config
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import entity_ids
+from tests.support.session_continuation import SessionContinuation
 from tests.test_delegation_direct_audit import _identity
 from tests.turn_model_helpers import turn_model
 
@@ -334,7 +334,7 @@ async def test_a_consumer_failure_during_the_continuation_stores_the_cancelled_p
             ),
         )
         assert paused.status is RunStatus.paused
-        runner = ResumeRunner(
+        runner = SessionContinuation(
             build=build,
             config=config,
             runtime_paths=paths,

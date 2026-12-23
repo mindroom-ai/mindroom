@@ -160,6 +160,7 @@ from mindroom.turn_continuation import TURN_CONTINUATION_LIMIT
 from mindroom.turn_model import ModelScope, TurnModel, resolve_turn_model
 from mindroom.turn_restrictions import restamp_derived_turn_restrictions
 from mindroom.usage.turn import with_prior_usage
+from mindroom.usage.turn_storage import prior_approval_provider_calls
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
@@ -284,6 +285,7 @@ class _PreparedAgentRun:
     start: _RunStart
     run_input: list[Message] = field(default_factory=list)
     before_persist: Callable[[AnyRunRecord], Awaitable[None]] | None = None
+    before_resume: Callable[[AgentBuild], Awaitable[None]] | None = None
 
 
 @dataclass(frozen=True)
@@ -750,6 +752,8 @@ async def _start_agent_run(
         compaction_requests=run.compaction_requests,
         tool_output_reader=run.tool_output_reader,
     )
+    if prepared.before_resume is not None:
+        await prepared.before_resume(build)
     events, driver_calls = prepared.start(continuation, attempt, run)
     driven = drive_delegation_stream(
         events,
@@ -1056,6 +1060,7 @@ def build_turn_agent(
     inline_tool_approval: InlineToolApproval | None = None,
     required_tool_names: tuple[str, ...] = (),
     owns_run_tools: bool = True,
+    require_persona_tool_routes: bool = True,
 ) -> AgentBuild:
     """Build the agent and its tool surface from the response it owns."""
     return create_agent(
@@ -1078,6 +1083,7 @@ def build_turn_agent(
         agent_cli_in_shell=ctx.agent_cli_in_shell,
         inline_tools=ctx.inline_tools,
         persona=ctx.persona,
+        require_persona_tool_routes=require_persona_tool_routes,
         tool_names=ctx.tool_names,
         worker_sandbox=ctx.worker_sandbox,
         owns_run_tools=owns_run_tools,
@@ -1379,6 +1385,7 @@ async def _prepare_agent_run_context(
         metadata = dict(metadata or {}) | {"agent_mode": "minimal"}
     if ctx.workflow_run_id is not None and (observation := running_child_run()) is not None:
         child = observation.child
+        metadata.pop(FORK_POLICY, None)
         if child.workflow_fork_policy is None:
             allowed = config.get_agent(child.caller_agent_name).allowed_subagent_models
             requested = continuation.requested_model_name
@@ -1420,7 +1427,7 @@ async def _prepare_agent_run_context(
     )
 
 
-async def _prepare_paused_agent_run(
+async def _prepare_paused_agent_run(  # noqa: C901 - one setup for all paused attempts
     ctx: ResponseTurnContext,
     run: TurnRunState,
     paused: PausedRun,
@@ -1433,6 +1440,9 @@ async def _prepare_paused_agent_run(
     """Rebuild the tools but keep the stored request and model."""
     record = paused.record
     scope = run.scope
+    if scope.session is None:
+        msg = "Paused run's session is no longer available"
+        raise RuntimeError(msg)
     owner_effects = await resume_owner_run(record)
     model_name = paused.model.model_name
     _, build = await build_agent_off_loop(
@@ -1445,19 +1455,16 @@ async def _prepare_paused_agent_run(
                 runtime_model=paused.model,
                 owner_effects=owner_effects,
                 required_tool_names=paused.required_tool_names,
+                require_persona_tool_routes=False,
             ),
         ),
         agent_name=ctx.entity_label,
     )
-    if paused.before_persist is not None and not is_goal_start(build.spec.model_functions.get("start_goal")):
-        msg = "The native goal proposal is no longer offered."
-        raise RuntimeError(msg)
-    validate_approval_tool_owners(
-        tool_owners_by_agent(build),
-        own_approved_calls(record, paused.calls),
-        pending_approval_requirements(record),
-        runtime_paths,
-    )
+    if (observation := running_child_run()) is not None and observation.owns(record):
+        earlier = observation.earlier_calls
+        record.prior_provider_calls = (
+            earlier if earlier is not None else await prior_approval_provider_calls(record, scope.storage)
+        )
     metadata = record.metadata
     if (tool_context := get_tool_runtime_context()) is not None and tool_context.turn_restrictions.no_tools:
         metadata = dict(metadata or {})
@@ -1510,6 +1517,16 @@ async def _prepare_paused_agent_run(
         run.record.user_message = turn_input.prompt_text
         run.record.user_message_is_structured = True
 
+    async def check_before_resume(build: AgentBuild) -> None:
+        if paused.before_resume is not None:
+            await paused.before_resume(build)
+        validate_approval_tool_owners(
+            tool_owners_by_agent(build),
+            own_approved_calls(record, paused.calls),
+            pending_approval_requirements(record),
+            runtime_paths,
+        )
+
     def start(
         continuation: _TurnRunContinuation,
         _attempt: _AgentAttempt,
@@ -1539,9 +1556,10 @@ async def _prepare_paused_agent_run(
             if build.surface.mode == "minimal"
             else {},
             memory_copy=None,
-            checkpoints=bool(owner_effects.continue_after_text),
+            checkpoints=paused.checkpoints or bool(owner_effects.continue_after_text),
             start=start,
             before_persist=paused.before_persist,
+            before_resume=check_before_resume,
         ),
         owner_effects=owner_effects,
         metadata=metadata,
@@ -1577,7 +1595,7 @@ def _finish_paused_agent_run(state: _StreamingAttemptState, record: RunRecord) -
         yield TextDelta(text, separate=True)
 
 
-async def run_delegated_child_response(
+async def run_delegated_child_response(  # noqa: C901 - owns the delegated response envelope
     child: DelegationChild,
     *,
     prompt: str,
@@ -1586,29 +1604,29 @@ async def run_delegated_child_response(
     refresh_scheduler: KnowledgeRefreshScheduler | None,
     supports_native_tool_approval: bool = True,
     approval_config: Config | None = None,
-    predecessor: RunRecord | None = None,
+    paused: PausedRun | None = None,
     correlation_id: str | None = None,
     tool_function_filter: Callable[[ToolFunction], bool] | None = None,
 ) -> str:
     """Execute the normal response envelope for a prepared child owned by either adapter.
 
-    The native delegation driver resumes a child that pauses for approval; the direct delegate tool, which cannot,
-    passes ``supports_native_tool_approval=False``. A minimal child cannot pause for approval: approval-gated tools
-    stay hidden from it, so no adapter ever has to resume it natively. ``predecessor`` is the resumed run whose model
-    switch starts this envelope, and carries what the child's turn has used so far.
+    A paused child uses the config that the delegation driver already authorized.
     A detached caller can supply ``correlation_id`` and ``tool_function_filter`` explicitly; neither grants authority.
     """
     identity = child_execution_identity(child)
-    authorized_config = reauthorize_child(
-        child,
-        prompt,
-        config=config,
-        runtime_paths=runtime_paths,
-        execution_identity=replace(identity, agent_name=child.caller_agent_name),
-    )
-    validate_fork_policy(child, authorized_config)
-    if isinstance(authorized_config, str):
-        return authorized_config
+    authorized_config = config
+    caller = replace(identity, agent_name=child.caller_agent_name)
+    if paused is None:
+        authorized_config = reauthorize_child(
+            child,
+            prompt,
+            config=config,
+            runtime_paths=runtime_paths,
+            execution_identity=caller,
+        )
+        validate_fork_policy(child, authorized_config)
+        if isinstance(authorized_config, str):
+            return authorized_config
     # A caller's pre-approval overlay replaces the live config for the child's run.
     active_config = approval_config if approval_config is not None else authorized_config
     if active_config is not authorized_config:
@@ -1645,7 +1663,7 @@ async def run_delegated_child_response(
         room_id=identity.room_id,
         thread_id=identity.resolved_thread_id,
         requester_id=identity.requester_id,
-        matrix_run_metadata=None,
+        matrix_run_metadata=paused.record.metadata if paused is not None else None,
         active_model_name=child.model_name,
         transient_enrichment_items=(
             () if knowledge is None else tuple(append_knowledge_availability_enrichment((), knowledge.unavailable))
@@ -1673,6 +1691,8 @@ async def run_delegated_child_response(
 
     async def on_attempt_start(run_id: str, model_name: str) -> None:
         nonlocal requested_model_name
+        if paused is not None and run_id == paused.record.run_id:
+            return
         await note_child_run_id(
             child,
             run_id,
@@ -1681,6 +1701,18 @@ async def run_delegated_child_response(
             requested_model_name=requested_model_name,
         )
         requested_model_name = None
+        if paused is not None:
+            # A model switch is a new attempt and must still be authorized on the live route.
+            live = reauthorize_child(
+                child,
+                prompt,
+                config=config,
+                runtime_paths=runtime_paths,
+                execution_identity=caller,
+            )
+            validate_fork_policy(child, live)
+            if isinstance(live, str):
+                raise RuntimeError(live)
 
     sinks = TurnSinks(
         # Delegation recovery records a child's interruption.
@@ -1701,11 +1733,17 @@ async def run_delegated_child_response(
             active_config,
             sinks=sinks,
             resume=TurnResume(
-                predecessor=predecessor,
-                model_calls=predecessor.model_calls_before_resume if predecessor is not None else 0,
-                include_folded_tool_outputs=predecessor is None,
+                paused=paused,
+                model_calls=paused.record.model_calls_before_resume if paused is not None else 0,
+                include_folded_tool_outputs=paused is None,
             ),
         )
+    if (
+        paused is not None
+        and result.failed is not None
+        and (observation is None or observation.current_record() is None)
+    ):
+        raise result.failed.reply.error
     if observation is not None:
         if result.completed is not None and result.completed.status is RunStatus.error:
             reason = (

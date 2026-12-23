@@ -21,7 +21,7 @@ from mindroom.approval.tool_owners import (
 )
 from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost
 from mindroom.error_handling import StructuredReplyError
-from mindroom.goal_mode import START_GOAL_TOOL_OFFER
+from mindroom.goal_mode import START_GOAL_TOOL_OFFER, is_goal_start
 from mindroom.helper_usage import helper_usage_context
 from mindroom.history.interrupted_replay import stored_turn_input
 from mindroom.history.run_checkpoint import wake_was_folded
@@ -71,6 +71,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable
     from contextlib import AbstractAsyncContextManager
 
+    from mindroom.agent_loop.build import AgentBuild
     from mindroom.ai import AIStreamChunk
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
@@ -167,6 +168,12 @@ def _approved_goal_start(
     if len(arguments) != 1 or not isinstance(goal, str) or not goal.strip():
         return None
     return OwnerRun(OwnerRunOption.GOAL, invocation, objective=goal.strip()), call
+
+
+async def _check_goal_offer(build: AgentBuild) -> None:
+    if not is_goal_start(build.spec.model_functions.get(_GOAL_START.name)):
+        msg = "The native goal proposal is no longer offered."
+        raise RuntimeError(msg)
 
 
 async def _stamp_goal_start(
@@ -583,6 +590,7 @@ class AgentApprovalExecution:
                                 required_tool_names=required_tool_names,
                                 answer=paused_answer,
                                 replay_history=not continuation.history_replay_disabled,
+                                before_resume=_check_goal_offer if proposal else None,
                                 before_persist=partial(_stamp_goal_start, continuation, *proposal)
                                 if proposal
                                 else None,

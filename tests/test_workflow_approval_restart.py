@@ -19,7 +19,7 @@ import pytest_asyncio
 from mindroom.approval import manager as approval_manager
 from mindroom.budgets.run_budget import lookup_workflow_budget_binding
 from mindroom.config.approval import ApprovalRuleConfig
-from mindroom.delegation import continuation, execution, recovery
+from mindroom.delegation import continuation, recovery
 from mindroom.delegation.background import delegation_child
 from mindroom.delegation.fork_policy import FORK_POLICY
 from mindroom.delegation.lifecycle import child_own_usage, note_child_run_id
@@ -393,18 +393,20 @@ async def test_fork_approval_cannot_resume_on_replaced_endpoint(gated: WorkflowS
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("changed", "restart"),
-    [(False, False), (True, False), (True, True)],
-    ids=["same-policy", "reload", "restart"],
+    ("changed", "restart", "switch"),
+    [(False, False, False), (True, False, False), (True, True, False), (True, False, True)],
+    ids=["same-policy", "reload", "restart", "reload-and-switch"],
 )
 async def test_ordinary_approval_resume_cannot_attest_to_mixed_fork_history(
     gated: WorkflowStack,
     changed: bool,
     restart: bool,
+    switch: bool,
 ) -> None:
     """An ordinary approval still runs, but restoring the old config cannot make mixed history forkable."""
     cards: _Cards = gated.cards  # type: ignore[attr-defined]
     cards.node_key = "@1"
+    switch_call = configure_model_switch(gated) if switch else None
     config = live = gated.context.config
     gated.context = replace(gated.context, config_provider=lambda: live)
     gated.child_script(calls(tool_call("append", "held", line="approved")))
@@ -437,7 +439,10 @@ async def test_ordinary_approval_resume_cannot_attest_to_mixed_fork_history(
         assert (live is not config) == changed
         live = config
 
-    gated.child_script([Await(restore_original), *answer("source finding")])
+    if switch_call is not None:
+        gated.child_script([Await(restore_original), *calls(switch_call)], answer("source finding"))
+    else:
+        gated.child_script([Await(restore_original), *answer("source finding")])
     if restart:
         await gated.continue_agents()
         assert await gated.recover() == [gated.run_id]
@@ -478,11 +483,13 @@ async def test_fork_rechecks_authorized_route_after_approved_model_switch(
     ) -> None:
         nonlocal live
         await note_child_run_id(child, run_id, paths, model_name=model_name, requested_model_name=requested_model_name)
+        if requested_model_name != "alternate":
+            return
         assert model_name == "alternate"
         live = config.model_copy(deep=True)
         live.models["alternate"].host = "https://replacement.example.test"
 
-    monkeypatch.setattr(execution, "note_child_run_id", reload_after_switch)
+    monkeypatch.setattr("mindroom.ai.note_child_run_id", reload_after_switch)
     await gated.result("@0", "session", {"name": "parent", "model": "default"})
     await gated.result("@1", "turn", ask("@0", 1, "Investigate"))
     await gated.result("@2", "session", fork("@0", 1, "branch"))

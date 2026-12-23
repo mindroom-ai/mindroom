@@ -20,7 +20,6 @@ from mindroom.agent_loop.spec import AgentSpec, RunContext, UnstoredSession
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.agents import create_agent
 from mindroom.ai_runtime import queued_notice_after_tool_batch
-from mindroom.approval.resume import ResumeRunner
 from mindroom.bot import AgentBot
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.agent import AgentConfig, TeamConfig
@@ -80,6 +79,7 @@ from tests.fakes.scripted_model import ScriptedModel
 from tests.identity_helpers import entity_ids
 from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths
 from tests.support.approvals import FakeApprovalTransport
+from tests.support.session_continuation import SessionContinuation
 from tests.turn_model_helpers import turn_model
 
 if TYPE_CHECKING:
@@ -1134,7 +1134,7 @@ class DelegatingLeader:
     async def drive(self, record: RunRecord, run_child: ChildResponseRunner) -> RunRecord:
         """Advance ``record``'s delegations with ``run_child`` and continue the leader with their results."""
         assert self.build is not None
-        runner = ResumeRunner(
+        runner = SessionContinuation(
             build=self.build,
             config=self.config,
             runtime_paths=self.paths,

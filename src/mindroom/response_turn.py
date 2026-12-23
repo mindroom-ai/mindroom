@@ -681,6 +681,8 @@ class PausedRun:
     required_tool_names: tuple[str, ...]
     answer: PausedAnswer
     replay_history: bool
+    checkpoints: bool = False
+    before_resume: Callable[[AgentBuild], Awaitable[None]] | None = None
     before_persist: Callable[[AnyRunRecord], Awaitable[None]] | None = None
 
 

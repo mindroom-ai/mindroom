@@ -1,7 +1,7 @@
 """Mid-turn compaction across approval resumes and team runs, on the owned loop.
 
 The approval cases run one agent turn through ``run_agent`` under the hooks a reply installs, pause it on a gated
-call, and resume it through ``ResumeRunner`` as a saved approval does. The team cases drive the ``squad`` team of
+call, and resume it through the session as a saved approval does. The team cases drive the ``squad`` team of
 ``tests/team_turn_helpers.py`` through the team envelope, where the leader's and each member run's hooks compact
 their own loops.
 """
@@ -22,7 +22,7 @@ from mindroom.agent_loop.build import prompt_for_turn
 from mindroom.agent_loop.run import run_agent
 from mindroom.agent_loop.spec import RunContext
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
-from mindroom.approval.resume import ResumeDecisions, ResumeRunner, forward_resume, resume_from_session
+from mindroom.approval.resume import ResumeDecisions, forward_resume, resume_from_session
 from mindroom.config.approval import ApprovalRuleConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
@@ -70,6 +70,7 @@ from tests.history_helpers import (
 )
 from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths
 from tests.scripted_agent_helpers import registered_toolkit
+from tests.support.session_continuation import SessionContinuation
 from tests.support.sessions import seed_session
 from tests.support.turn_mocks import install_model_providers
 from tests.team_turn_helpers import (
@@ -184,11 +185,11 @@ class _Resumable:
     session: ConversationSession
     replays_history: bool
 
-    def runner(self) -> ResumeRunner:
+    def runner(self) -> SessionContinuation:
         """Return the resume as a saved approval runs it: on the session as the store holds it after the pause."""
         session = self.store.load_session("session-1")
         assert session is not None
-        return ResumeRunner(
+        return SessionContinuation(
             build=self.build,
             config=self.config,
             runtime_paths=self.runtime_paths,

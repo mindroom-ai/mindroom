@@ -878,9 +878,9 @@ async def test_sibling_can_exhaust_workflow_during_approval_setup(
         assert budget.total_spend_usd == pytest.approx(0.45)
         release.set()
         assert (await gated.settled(sibling)).state == "completed"
-        return Mock(knowledge=None)
+        return Mock(knowledge=None, unavailable=())
 
-    monkeypatch.setattr(execution, "resolve_agent_knowledge_access_async", resolve_after_sibling)
+    monkeypatch.setattr("mindroom.ai.resolve_agent_knowledge_access_async", resolve_after_sibling)
     await cards.decide("held")
     await gated.until(lambda: _node(gated).state not in LIVE_NODE_STATES)
 

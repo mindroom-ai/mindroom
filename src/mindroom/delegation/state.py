@@ -17,7 +17,8 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
-    from mindroom.llm.runs import RunRecord, RunRequirement
+    from mindroom.llm.runs import RunRequirement
+    from mindroom.response_turn import PausedRun
     from mindroom.tool_jobs.runtime import JobSpec, ToolJobRuntime
     from mindroom.tool_system.tool_function import ToolFunction
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
@@ -551,11 +552,11 @@ class ChildResponseRunner(Protocol):
         config: Config,
         runtime_paths: RuntimePaths,
         refresh_scheduler: KnowledgeRefreshScheduler | None,
-        predecessor: RunRecord | None = None,
+        paused: PausedRun | None = None,
     ) -> str:
         """Execute a child response in its retained scope, reporting exact run IDs.
 
-        ``predecessor`` is the resumed run whose model switch starts a replacement response.
+        ``paused`` supplies the stored first attempt when an approval continues it.
         """
         ...
 
