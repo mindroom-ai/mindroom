@@ -320,7 +320,7 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
                         await presentation.publish(progress)
             if recovery_owner is not None:
                 controls = recovery_owner.control_calls
-                parked |= recovery_owner.turn_disposition is not None
+                parked |= recovery_owner.parked_bash_call_id is not None
     except ResponsePausedForApproval as pause:
         return replace(pause.paused, continuation_count=continuation.continuation_count)
     finally:

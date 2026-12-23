@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from dataclasses import replace
 from typing import TYPE_CHECKING
@@ -147,12 +148,20 @@ async def test_park_survives_a_file_receipt_or_withheld_result(tmp_path: Path, *
 
 
 @pytest.mark.asyncio
-async def test_a_cli_park_fences_later_calls_and_parks_the_bash_run(tmp_path: Path) -> None:
-    """The native transcript records a parked Bash outcome, not a model switch."""
+@pytest.mark.parametrize("sibling", [False, True])
+async def test_a_cli_park_fences_later_calls_and_parks_the_bash_run(tmp_path: Path, *, sibling: bool) -> None:
+    """Only the Bash that called the parking tool records its disposition, even if a sibling is still running."""
     call_id = str(uuid4())
+    running, parked = asyncio.Event(), asyncio.Event()
 
     async def run_shell_command(args: str) -> str:
+        if args == "sibling":
+            running.set()
+            await parked.wait()
+            return "Sibling finished"
         assert args == "park"
+        if sibling:
+            await running.wait()
         await owner.operation(
             operation=ToolCallOperation(
                 operation="tools.call",
@@ -175,6 +184,7 @@ async def test_a_cli_park_fences_later_calls_and_parks_the_bash_run(tmp_path: Pa
                 ),
                 window=cli_window(),
             )
+        parked.set()
         return str(receipt["outcome"])
 
     catalog = await _catalog(
@@ -185,7 +195,9 @@ async def test_a_cli_park_fences_later_calls_and_parks_the_bash_run(tmp_path: Pa
     owner = _owner(catalog)
     owner.shell_env = AgentCliShellEnv("http://127.0.0.1:9", "test-grant")
     try:
-        record = await run_bash_batch(owner, "park")
+        commands = ("sibling", "park") if sibling else ("park",)
+        async with asyncio.timeout(5):
+            record = await run_bash_batch(owner, *commands)
         assert not owner.control_calls
     finally:
         await owner.close()
@@ -193,7 +205,9 @@ async def test_a_cli_park_fences_later_calls_and_parks_the_bash_run(tmp_path: Pa
     assert record.status is RunStatus.completed
     assert not any(tool.is_error for tool in record.tools or ()), [tool.result for tool in record.tools or ()]
     assert record.content is None
-    [bash] = record.tools or []
+    *siblings, bash = record.tools or []
+    assert [tool.result for tool in siblings] == (["Sibling finished"] if sibling else [])
+    assert all(tool.turn_disposition is None for tool in siblings)
     assert bash.turn_disposition is TurnDisposition.PARKED
     assert bash.stop_after_call
     assert bash.result == _PARKED
