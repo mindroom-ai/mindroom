@@ -181,7 +181,7 @@ async def test_valid_claim_invites_answers_and_posts_notice(harness: Harness) ->
     invite, code = harness.sent_invite()
     result = await harness.claim(ALICE, code)
     assert result == {"version": 1, "request_id": "r1", "status": "invited", "room_id": ROOM}
-    harness.client.room_invite.assert_awaited_once_with(ROOM, ALICE, share_history=False)
+    harness.client.room_invite.assert_awaited_once_with(ROOM, ALICE)
     (notice,) = harness.notices
     assert notice["body"] == f"Invite for alice@example.com (approved by {BAS}) was used by {ALICE}."
     assert notice["msgtype"] == "m.notice"
@@ -262,7 +262,7 @@ async def test_second_account_is_rejected(harness: Harness) -> None:
     _invite, code = harness.sent_invite()
     await harness.claim(ALICE, code)
     assert (await harness.claim(MALLORY, code) or {})["status"] == "rejected"
-    harness.client.room_invite.assert_awaited_once_with(ROOM, ALICE, share_history=False)
+    harness.client.room_invite.assert_awaited_once_with(ROOM, ALICE)
 
 
 @pytest.mark.asyncio
@@ -272,7 +272,7 @@ async def test_restart_between_bind_and_invite(harness: Harness) -> None:
     assert store.bind_claim(harness.paths, invite.id, ALICE)
     assert (await harness.claim(MALLORY, code) or {})["status"] == "rejected"
     assert (await harness.claim(ALICE, code) or {})["status"] == "invited"
-    harness.client.room_invite.assert_awaited_once_with(ROOM, ALICE, share_history=False)
+    harness.client.room_invite.assert_awaited_once_with(ROOM, ALICE)
 
 
 @pytest.mark.asyncio
@@ -426,8 +426,7 @@ async def test_overlapping_claims_send_one_invite(harness: Harness) -> None:
     _invite, code = harness.sent_invite()
     release = asyncio.Event()
 
-    async def slow_invite(_room: str, _user: str, *, share_history: bool) -> nio.RoomInviteResponse:
-        assert not share_history
+    async def slow_invite(_room: str, _user: str) -> nio.RoomInviteResponse:
         await release.wait()
         return nio.RoomInviteResponse()
 
