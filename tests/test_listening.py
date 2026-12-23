@@ -207,7 +207,7 @@ class _Hydrator:
 
     store: PrincipalStore
     resolve_refreshes: AsyncMock = field(default_factory=AsyncMock)
-    ensure_hydrated: AsyncMock = field(default_factory=AsyncMock)
+    _ensure_hydrated: AsyncMock = field(default_factory=AsyncMock)
     repair_room_history = ConversationHydrator.repair_room_history
 
 
@@ -1102,8 +1102,8 @@ async def test_a_reload_governs_every_turn_that_starts_after_it(
         del room_id, thread_id
         current["config"] = reloaded
 
-    hydrator = listening.bot.conversation_reader.hydrator
-    cast("AsyncMock", hydrator.ensure_hydrated).side_effect = reload_while_the_lobby_is_read
+    hydrator = cast("_Hydrator", listening.bot.conversation_reader.hydrator)
+    hydrator._ensure_hydrated.side_effect = reload_while_the_lobby_is_read
 
     await service._poll_once(T0 + 100)
 
@@ -1619,8 +1619,8 @@ async def test_a_sync_gap_repaired_after_newer_messages_arrived_is_heard(listeni
         assert (room_id, thread_id) == (ROOM, None)
         await listening.say("$in-gap", 20)
 
-    hydrator = listening.bot.conversation_reader.hydrator
-    cast("AsyncMock", hydrator.ensure_hydrated).side_effect = repair
+    hydrator = cast("_Hydrator", listening.bot.conversation_reader.hydrator)
+    hydrator._ensure_hydrated.side_effect = repair
 
     await listening.service._poll_once(T0 + 100)
 
