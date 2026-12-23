@@ -3715,6 +3715,7 @@ visibility = ["mindroom.api.client_api"]
 [[modules]]
 path = "mindroom.api.client_api"
 depends_on = [
+    "mindroom.api.personal_status",
     "mindroom.api.agent_activity",
     "mindroom.api.agent_profiles",
     "mindroom.api.agent_terminals",
@@ -6789,6 +6790,10 @@ depends_on = [
 [[modules]]
 path = "mindroom.reply_turn.enrichment"
 depends_on = [
+    "mindroom.config.resolution",
+    "mindroom.personal_status.store",
+    "mindroom.requester_identity",
+    "mindroom.timestamp_formatting",
     "mindroom.contacts.turns",
     "mindroom.authorization",
     "mindroom.managed_room_notice",
@@ -6803,6 +6808,7 @@ depends_on = [
     "mindroom.reply_lifecycle",
     "mindroom.teams.presentation",
     "mindroom.tool_system.events",
+    "mindroom.turn_origin",
     "mindroom.user_turn_time",
     "mindroom.memory.prompting",
     "mindroom.hooks.enrichment",
@@ -6822,6 +6828,7 @@ expose = [
     "interrupted_attempt_model_prompt",
     "matrix_message_target_item",
     "merge_fork_parent_display_names",
+    "personal_status_items",
     "prepare_memory_and_model_context",
     "thread_fork_item",
     "with_matrix_message_target",
@@ -7481,6 +7488,8 @@ visibility = ["mindroom.reply_turn.enrichment"]
 path = "mindroom.timestamp_formatting"
 depends_on = []
 visibility = [
+    "mindroom.commands.now_command",
+    "mindroom.reply_turn.enrichment",
     "mindroom.bot",
     "mindroom.edit_regenerator",
     "mindroom.execution_preparation",
@@ -10403,6 +10412,7 @@ depends_on = ["mindroom.commands.parsing", "mindroom.tool_system.plugin_imports"
 [[modules]]
 path = "mindroom.commands.handler"
 depends_on = [
+    "mindroom.commands.now_command",
     "mindroom.commands.goal_commands",
     "mindroom.command_registry",
     "mindroom.matrix.guarded_rooms",
@@ -19983,6 +19993,7 @@ path = "mindroom.tools.native_helpers"
 depends_on = []
 visibility = [
     "mindroom.custom_tools.reminders",
+    "mindroom.custom_tools.personal_status",
     "mindroom.custom_tools.agent_manager",
     "mindroom.custom_tools.atlassian",
     "mindroom.custom_tools.calculator",
@@ -21349,6 +21360,7 @@ depends_on = [
 path = "mindroom.custom_tools.tool_payloads"
 depends_on = ["mindroom.tool_system.context_scope"]
 visibility = [
+    "mindroom.custom_tools.personal_status",
     "mindroom.custom_tools.thread_links",
     "mindroom.custom_tools.polls",
     "mindroom.custom_tools.reminders",
@@ -23106,6 +23118,48 @@ visibility = [
     "mindroom.orchestration.workflow_runtime",
     "mindroom.reply_turn.workflow",
     "mindroom.turn_plan",
+]
+
+[[modules]]
+path = "mindroom.api.personal_status"
+depends_on = [
+    "mindroom.api.config_lifecycle",
+    "mindroom.constants",
+    "mindroom.personal_status.store",
+    "mindroom.plugin_http",
+    "mindroom.requester_identity",
+]
+
+[[modules]]
+path = "mindroom.commands.now_command"
+depends_on = [
+    "mindroom.personal_status.store",
+    "mindroom.requester_identity",
+    "mindroom.timestamp_formatting",
+]
+
+[[modules]]
+path = "mindroom.custom_tools.personal_status"
+depends_on = [
+    "mindroom.custom_tools.tool_payloads",
+    "mindroom.entity_resolution",
+    "mindroom.personal_status.store",
+    "mindroom.requester_identity",
+    "mindroom.tool_system.authoring",
+    "mindroom.tools.native_helpers",
+    "mindroom.turn_restrictions",
+]
+
+[[modules]]
+path = "mindroom.personal_status.store"
+depends_on = ["mindroom.constants", "mindroom.durable_write", "mindroom.file_locks"]
+
+[[modules]]
+path = "mindroom.tools.personal_status"
+depends_on = [
+    "mindroom.custom_tools.personal_status",
+    "mindroom.tool_system.declarations",
+    "mindroom.tool_system.registration",
 ]
 
 [[modules]]

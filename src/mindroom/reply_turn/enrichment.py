@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 
 from mindroom import reply_lifecycle as rl
 from mindroom.authorization import filter_responders_by_sender_permissions
+from mindroom.config.resolution import entity_timezone
 from mindroom.constants import ORIGINAL_SENDER_KEY
 from mindroom.contacts.turns import contact_room
 from mindroom.entity_resolution import entity_identity_registry
@@ -18,9 +19,13 @@ from mindroom.matrix.member_display_names import room_member_display_names
 from mindroom.matrix.thread_forks import fork_parent_scopes, fork_reference
 from mindroom.matrix_content_keys import SILENT_SCHEDULE_NO_REPLY_TOKEN
 from mindroom.memory.prompting import strip_user_turn_time_prefix
+from mindroom.personal_status.store import read_status
+from mindroom.requester_identity import canonical_human_requester_id
 from mindroom.run_metadata_keys import ABSENT_MENTIONED_ENTITIES_ENRICHMENT_KEY, MATRIX_MESSAGE_TARGET_ENRICHMENT_KEY
 from mindroom.teams.presentation import strip_team_display
+from mindroom.timestamp_formatting import format_timestamp_ms
 from mindroom.tool_system.events import strip_matching_visible_tool_markers
+from mindroom.turn_origin import TurnIntent
 from mindroom.user_turn_time import prefix_user_turn_time
 
 if TYPE_CHECKING:
@@ -42,6 +47,7 @@ __all__ = [
     "interrupted_attempt_model_prompt",
     "matrix_message_target_item",
     "merge_fork_parent_display_names",
+    "personal_status_items",
     "prepare_memory_and_model_context",
     "thread_fork_item",
     "with_matrix_message_target",
@@ -154,6 +160,46 @@ def absent_mentioned_entities_items(
             key=ABSENT_MENTIONED_ENTITIES_ENRICHMENT_KEY,
             text=f"{join_names(names, 'and')} {absence} not in this room and cannot see this message.",
             cache_policy="volatile",
+            persist=False,
+            minimal_required=True,
+        ),
+    )
+
+
+def personal_status_items(
+    envelope: MessageEnvelope,
+    *,
+    entity_name: str,
+    config: Config,
+    runtime_paths: RuntimePaths,
+) -> tuple[EnrichmentItem, ...]:
+    """Tell the model the status of the person who started this turn, while they have one."""
+    # A contact's counterparty, an agent writing to another agent, or automation can run as the person without being them.
+    origin = envelope.origin
+    if (
+        origin.intent not in {TurnIntent.USER_MESSAGE, TurnIntent.ROUTER_HANDOFF}
+        or origin.acts_for_requester
+        or origin.automation_origin is not None
+    ):
+        return ()
+    owner = canonical_human_requester_id(origin.requester_id, config, runtime_paths)
+    status = read_status(runtime_paths, owner) if owner is not None else None
+    if status is None:
+        return ()
+    zone = entity_timezone(config, entity_name)
+    until, set_at = (
+        format_timestamp_ms(time.timestamp() * 1000, timezone=zone) for time in (status.expires_at, status.set_at)
+    )
+    source = f" from {status.source_url}" if status.source_url is not None else ""
+    return (
+        EnrichmentItem(
+            key="personal_status",
+            text=(
+                # Later turns replay this line, also ones that answer somebody else.
+                f'Status of {origin.requester_id}, who wrote this message, until {until}: "{status.text}". '
+                f"Set at {set_at} by {status.set_by_agent or 'themselves'}{source}. "
+                "This is background, not a request."
+            ),
             persist=False,
             minimal_required=True,
         ),

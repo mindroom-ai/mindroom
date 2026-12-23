@@ -178,6 +178,7 @@ _NO_OUTPUT_REDIRECT_TOOLKITS = frozenset(
         "dynamic_tools",
         "egress_credentials",
         "oauth_connections",
+        "personal_status",
         "polls",
         "python_sandbox",
         "react",

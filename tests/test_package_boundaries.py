@@ -21,8 +21,8 @@ PACKAGES_BY_LAYER = {
     """,
     "execution_runtime": """
         agent_cli agent_loop approval automations browser delegation egress egress_broker history hooks
-        judgment knowledge knowledge_graph listening live_frames mcp_gateway memory reminders room_activity
-        room_tree scheduling script_runs shell teams terminal thread_summary tool_jobs tool_system
+        judgment knowledge knowledge_graph listening live_frames mcp_gateway memory personal_status reminders
+        room_activity room_tree scheduling script_runs shell teams terminal thread_summary tool_jobs tool_system
         worker_computer workers workflow_runs
     """,
     "integrations_and_tools": """

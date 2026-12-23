@@ -24,6 +24,7 @@ from mindroom.commands.encryption_commands import handle_e2ee_command, handle_en
 from mindroom.commands.goal_commands import handle_goal_command
 from mindroom.commands.mode_commands import handle_mode_command
 from mindroom.commands.model_commands import handle_model_command, handle_structured_model_command
+from mindroom.commands.now_command import handle_now_command
 from mindroom.commands.parsing import Command, CommandType, get_compact_command_entries
 from mindroom.commands.reply_mode_commands import handle_reply_mode_command
 from mindroom.commands.room_model_commands import handle_room_model_command
@@ -760,6 +761,16 @@ async def handle_command(  # noqa: C901, PLR0912, PLR0915
             requester_user_id=requester_user_id,
             logger=context.logger,
             membership_index=context.agent_reply_memberships,
+        )
+
+    elif command.type == CommandType.NOW:
+        response_text = handle_now_command(
+            command.args.get("args_text", ""),
+            config=context.config,
+            runtime_paths=context.runtime_paths,
+            requester_user_id=requester_user_id,
+            room_id=room.room_id,
+            event_id=event.event_id,
         )
 
     elif command.type == CommandType.ENCRYPT:
