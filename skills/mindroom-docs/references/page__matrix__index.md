@@ -100,8 +100,9 @@ Enable end-to-end encryption for the current room.
 `!encrypt confirm` enables encryption and is restricted to Matrix room admins.
 A MindRoom account in the room also needs permission to change room state; otherwise the command answers `I need moderator rights in this room to enable encryption.`, and a room admin can enable encryption from their own Matrix client.
 Any other failure asks you to run the command again.
-Invitees can read earlier encrypted messages if the room’s history setting is `shared` or `world_readable` and the inviter’s app or agent shares the keys.
-Joining without an invite does not share keys, and messages sent while history was `invited` or `joined`, or by agents before this version, are not shared.
+People invited to an encrypted room later can read earlier messages if the room's history setting is `shared` or `world_readable`: the inviter's app or MindRoom account passes on the keys.
+Messages sent while the setting was `invited` or `joined` stay hidden from them, and so do messages agents sent before MindRoom supported this.
+People who join without an invite cannot read earlier messages.
 
 ### `!e2ee`
 

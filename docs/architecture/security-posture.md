@@ -61,9 +61,12 @@ Contact rooms are excluded.
 ## Encrypted history sharing
 
 An inviter's Matrix app or agent can share encrypted history in rooms set to `shared` or `world_readable`, and only cross-signed devices send and receive the key bundles.
-The received keys are the inviter's word: they never mark a message as verified, and MindRoom uses that cleartext as history, not as new work.
-MindRoom's own rooms use `invited` history visibility, and email invites share no keys.
-Agents mark each message key as shareable according to the room's history setting when using it; keys for messages agents sent before this version have no mark and are not shared.
+The received keys are the inviter's word: they never mark a message as verified.
+Messages from before the join never start work.
+Personal rooms and the rooms of agents people create use `invited` history visibility.
+Ordinary managed rooms inherit the homeserver's default, `shared` on Synapse and Tuwunel.
+Email invites share no keys.
+Agents mark each message key as shareable according to the room's history setting when using it; keys for messages agents sent before MindRoom supported this have no mark and are not shared.
 
 ## Protecting the primary from worker code
 
