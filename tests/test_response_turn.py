@@ -27,6 +27,7 @@ from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunRequirement, RunStatus, TeamRunRecord, ToolExecution
 from mindroom.llm.usage import RunMetrics, TokenCounts
+from mindroom.owner_run_options import OwnerRun, OwnerRunOption
 from mindroom.participation import ParticipationGate
 from mindroom.participation_hook import _external_decision_messages
 from mindroom.prompts import BACKGROUND_JOBS_FOLLOW_UP_PROMPT
@@ -177,10 +178,6 @@ def _ctx(**overrides: object) -> ResponseTurnContext:
     }
     values.update(overrides)
     return ResponseTurnContext(**values)
-
-
-def _continuation() -> TurnContinuationRunState:
-    return TurnContinuationRunState(active_run_id="run-1")
 
 
 # The reply a failed attempt hands the driver, which the driver yields as the turn's last chunk.
@@ -418,7 +415,6 @@ async def _collect_turn(
     *,
     ctx: ResponseTurnContext | None = None,
     sinks: TurnSinks | None = None,
-    continuation: TurnContinuationRunState | None = None,
     resume: TurnResume | None = None,
     runtime_paths: constants.RuntimePaths | None = None,
     **adapter_options: object,
@@ -429,7 +425,6 @@ async def _collect_turn(
             ctx or _ctx(),
             _streaming_adapter(attempt, **adapter_options),
             sinks or TurnSinks(),
-            continuation=continuation or _continuation(),
             resume=resume,
             runtime_paths=runtime_paths,
         ),
@@ -493,7 +488,6 @@ async def test_helper_usage_owner_stays_inside_attempt_across_task_handoff(finis
         _ctx(),
         _streaming_adapter(streamed_attempt, load_scope=lambda: scope),
         TurnSinks(),
-        continuation=_continuation(),
     )
     try:
         assert await anext(stream) == "first"
@@ -578,7 +572,6 @@ async def test_stopping_a_wake_during_scope_load_keeps_its_runtime_provenance(
                 ctx,
                 replace(adapter, user_message=ctx.prompt),
                 TurnSinks(stopped_by_user=lambda: True),
-                continuation=_continuation(),
             ),
         ),
     )
@@ -1020,7 +1013,6 @@ async def test_a_second_cancel_waits_for_the_interrupted_record_store(monkeypatc
                 _ctx(),
                 _streaming_adapter(_streamed(_attempt)),
                 TurnSinks(),
-                continuation=_continuation(),
             ),
         ),
     )
@@ -1069,7 +1061,6 @@ def test_continuation_advances_and_resets_turn_state(wake_folded: bool) -> None:
     chunks = _run_turn(
         _streamed(_attempt),
         sinks=TurnSinks(turn_recorder=recorder),
-        continuation=_continuation(),
     )
 
     assert chunks == ["notice:final"]
@@ -1081,6 +1072,16 @@ def test_continuation_advances_and_resets_turn_state(wake_folded: bool) -> None:
     assert prior_tools_at_start == [(), (first_trace,)]
     # The final recording carries the first attempt's tools plus the second's.
     assert recorder.completed_calls[-1]["completed_tools"] == [first_trace, _trace("sleep")]
+
+
+def test_a_folded_goal_attempt_gets_the_shared_stand_in() -> None:
+    """An active goal does not suppress the runtime's replacement for a folded wake."""
+    owner = OwnerRun(OwnerRunOption.GOAL, "invocation", objective="Review the notes.")
+    ctx = _ctx(prompt=BACKGROUND_JOBS_FOLLOW_UP_PROMPT, owner_run=owner)
+    attempt = TurnContinuationRunState(ctx.run_id, owner_run=owner).attempt_context(ctx, folded=True)
+    assert attempt.prompt.startswith("[SYSTEM NOTICE - HISTORY COMPACTED]")
+    assert attempt.current_prompt_is_structured
+    assert attempt.owner_run == owner
 
 
 def test_a_stop_between_continuation_attempts_records_the_turn_under_the_attempt_it_was_starting(
@@ -1110,7 +1111,7 @@ def test_a_stop_between_continuation_attempts_records_the_turn_under_the_attempt
 
     monkeypatch.setattr(response_turn_module, "persist_interrupted_replay_snapshot", _persist)
     with pytest.raises(asyncio.CancelledError):
-        _run_turn(_streamed(_attempt), continuation=_continuation())
+        _run_turn(_streamed(_attempt))
 
     first, second, starting = run_ids
     assert first == "run-1"
@@ -1156,7 +1157,6 @@ def test_a_stop_before_the_next_attempt_keeps_the_thread_messages_no_stored_turn
         _run_turn(
             _streamed(_attempt),
             ctx=_ctx(prompt_meta=MessageMeta(runtime_event="wake" if wake else None)),
-            continuation=_continuation(),
         )
 
     [(_run_id, snapshot)] = persisted
@@ -1198,7 +1198,6 @@ def test_an_empty_run_s_retry_runs_under_a_run_id_of_its_own() -> None:
     chunks = _run_turn(
         _streamed(_attempt),
         sinks=TurnSinks(turn_recorder=recorder),
-        continuation=TurnContinuationRunState(active_run_id="run-1"),
     )
 
     assert chunks == ["notice:Answer."]
@@ -1227,7 +1226,7 @@ def test_after_toolcall_switch_selects_new_continuation_model(hidden: bool) -> N
             )
         return CompletedAttempt(response_text="final", replayable_text="final", has_visible_content=True)
 
-    chunks = _run_turn(_streamed(_attempt), continuation=_continuation())
+    chunks = _run_turn(_streamed(_attempt))
 
     assert chunks == ["notice:final"]
     assert active_models == [None, "large"]
@@ -1433,7 +1432,6 @@ def test_streaming_external_cancel_records_snapshot_partials(
             _ctx(),
             _streaming_adapter(_attempt),
             TurnSinks(turn_recorder=recorder),
-            continuation=_continuation(),
         ):
             # A comprehension would lose the chunks yielded before the cancel.
             collected.append(chunk)  # noqa: PERF401
@@ -1541,7 +1539,7 @@ def test_streaming_continuation_advances_then_finishes(hidden: bool) -> None:
         yield "final answer"
         yield AttemptResolved(CompletedAttempt(replayable_text="final answer", has_visible_content=True))
 
-    chunks = _run_turn(_attempt, continuation=_continuation())
+    chunks = _run_turn(_attempt)
 
     assert chunks == ["switching models", "final answer"]
     assert len(notices) == 2
@@ -1894,7 +1892,6 @@ def test_streaming_aclose_runs_cleanup_and_records_the_stopped_turn(
             _ctx(),
             _streaming_adapter(_attempt),
             TurnSinks(turn_recorder=recorder),
-            continuation=_continuation(),
         )
         assert await anext(stream) == "first"
         await stream.aclose()

@@ -46,7 +46,6 @@ from mindroom.response_turn import (
     CompletedAttempt,
     HandledAttempt,
     TurnAdapter,
-    TurnContinuationRunState,
     TurnPartialSnapshot,
     stream_response_turn,
 )
@@ -184,7 +183,6 @@ def _driven_team_stream(
             ctx,
             adapter,
             sinks,
-            continuation=TurnContinuationRunState(active_run_id=ctx.run_id),
         )
 
     return team_response_stream

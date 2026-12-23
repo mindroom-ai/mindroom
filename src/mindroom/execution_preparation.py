@@ -410,7 +410,7 @@ def render_current_prompt(
 
 
 def _messages_with_current_prompt(
-    prompt: str | None,
+    prompt: str,
     *,
     context_messages: Sequence[Message] = (),
     transient_context_messages: Sequence[Message] = (),
@@ -424,19 +424,15 @@ def _messages_with_current_prompt(
     member_display_names: Mapping[str, str] = _NO_MEMBER_DISPLAY_NAMES,
 ) -> TurnMessages:
     """Return the canonical live turn: its context messages, the current user prompt, and its transient context."""
-    current_prompt = (
-        render_current_prompt(
-            prompt,
-            config=config,
-            timezone=timezone,
-            sender_id=current_sender_id,
-            timestamp_ms=current_timestamp_ms,
-            event_id=current_event_id,
-            structured=current_prompt_is_structured,
-            member_display_names=member_display_names,
-        )
-        if prompt is not None
-        else None
+    current_prompt = render_current_prompt(
+        prompt,
+        config=config,
+        timezone=timezone,
+        sender_id=current_sender_id,
+        timestamp_ms=current_timestamp_ms,
+        event_id=current_event_id,
+        structured=current_prompt_is_structured,
+        member_display_names=member_display_names,
     )
     return TurnMessages(
         prompt=Message(role="user", content=current_prompt, meta=prompt_meta),
@@ -457,7 +453,7 @@ def render_prepared_messages_text(messages: Sequence[Message]) -> str:
 
 
 def _build_unseen_context_messages(
-    prompt: str | None,
+    prompt: str,
     thread_history: Sequence[ResolvedVisibleMessage],
     *,
     transient_context_messages: Sequence[Message],
@@ -518,7 +514,7 @@ def _build_unseen_context_messages(
 
 
 def _build_thread_history_messages(
-    prompt: str | None,
+    prompt: str,
     thread_history: Sequence[ResolvedVisibleMessage] | None,
     *,
     transient_context_messages: Sequence[Message],
@@ -886,7 +882,7 @@ async def prepare_execution_context(
     request_template: ModelRequest,
     system_messages: Sequence[Message],
     history_settings: ResolvedHistorySettings,
-    prompt: str | None,
+    prompt: str,
     transient_context_messages: Sequence[Message],
     response_sender_id: str | None,
     current_event_id: str | None,
@@ -906,7 +902,6 @@ async def prepare_execution_context(
     trim (``_frame_holding_attachments``). A fallback thread replay stands in for persisted replay, so the history
     plan's request limit bounds it too.
     """
-    prompt = None if ctx.omit_prompt else prompt
     request = request_template.without_tools() if turn_disallows_tools() else request_template
     frame = partial(RequestFrame, request, tuple(system_messages))
     sizer = request_sizer(model, config, runtime_model.model_name)

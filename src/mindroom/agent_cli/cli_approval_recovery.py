@@ -340,9 +340,8 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
         or await wake_was_folded(store, session.session_id, owner_scope(session), continuation.source_event_ids)
     )
     turn = turn_with_stored_prompt(turn, turn_input, folded=wake_folded)
-    prompt = turn.prompt
     snapshot = build_interrupted_replay_snapshot(
-        user_message=prompt,
+        user_message=turn.prompt,
         user_message_is_structured=turn.current_prompt_is_structured,
         partial_text=paused_answer.text,
         completed_tools=completed_trace,
@@ -379,10 +378,6 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
             tool_trace=tuple(presentation.tool_trace),
         )
     switch = decision.continuation
-    if wake_folded and switch is None:
-        prompt = (
-            "[SYSTEM NOTICE - CLI APPROVAL RECOVERY] Continue from the compacted history and saved tool outcome above."
-        )
     held = turn.media or MediaInputs()
     # Denied, outer-Bash and delegated outcomes changed the presentation without a live event.
     await presentation.publish(progress)
@@ -399,8 +394,6 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
                     event="notice",
                 ),
             ),
-            prompt=prompt,
-            omit_prompt=turn.omit_prompt and not prompt,
             reusable_build=build if switch is None else None,
             delegation_depth=payload.delegation_depth,
             media=MediaInputs(

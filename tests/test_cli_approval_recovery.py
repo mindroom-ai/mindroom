@@ -47,7 +47,7 @@ from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision
 from mindroom.goal_mode import GOAL_CONTINUATION_NOTICE_TEXT, GOAL_INSTRUCTIONS
 from mindroom.history.conversation_text import is_draft_run
 from mindroom.history.storage import read_fold_basis, update_pruned_tool_outputs
-from mindroom.history.summary_message import compaction_summary_message, is_scope_summary
+from mindroom.history.summary_message import compaction_summary_message, is_scope_summary, summary_follows
 from mindroom.history.turn_recorder import TurnRecorder
 from mindroom.history.types import HistoryScope
 from mindroom.hooks.types import EnrichmentItem
@@ -1490,7 +1490,7 @@ async def test_a_recovered_approval_saves_no_tool_call_its_fold_already_summariz
     assert "nested tool output" not in saved
     assert BACKGROUND_JOBS_FOLLOW_UP_PROMPT not in saved
     assert isinstance(follow_up, cli_approval_recovery.CliFollowUpTurn)
-    assert follow_up.ctx.prompt.startswith("[SYSTEM NOTICE - CLI APPROVAL RECOVERY]")
+    assert follow_up.ctx.prompt.startswith("[SYSTEM NOTICE - HISTORY COMPACTED]")
     assert BACKGROUND_JOBS_FOLLOW_UP_PROMPT not in follow_up.ctx.prompt
 
 
@@ -2776,7 +2776,9 @@ async def test_a_chained_cli_approval_recovers_the_folded_wake_on_the_new_model(
     notice_key = '<item key="cli_approval_recovery"'
     assert any(notice_key in text for text in texts)
     assert not any(notice_key in message.get_content_string() for message in compacted.messages)
-    summary, *_ = [message for message in compacted.messages if message.role != "system"]
+    stand_in, summary, *_ = [message for message in compacted.messages if message.role != "system"]
+    assert "HISTORY COMPACTED" in stand_in.get_content_string()
+    assert summary_follows(stand_in)
     assert is_scope_summary(summary)
     assert all("MODEL SWITCH TOOL CALL COMPLETED" not in m.get_content_string() for m in compacted.messages)
     ready = await approve_generation()
@@ -2836,10 +2838,11 @@ async def test_a_chained_cli_approval_recovers_the_folded_wake_on_the_new_model(
     _, _, recovered = alternate.requests
     assert instruction.text in system_text(recovered.messages)
     replay = [message for message in recovered.messages if message.role != "system"]
-    assert is_scope_summary(replay[0])
-    assert replay[0].content == summary.content
+    assert replay[0].content == stand_in.content
+    assert is_scope_summary(replay[1])
+    assert replay[1].content == summary.content
     assert any(
-        not m.from_history and "[SYSTEM NOTICE - CLI APPROVAL RECOVERY]" in m.get_content_string() for m in replay[1:]
+        not m.from_history and "[SYSTEM NOTICE - HISTORY COMPACTED]" in m.get_content_string() for m in replay[2:]
     )
     assert sum(notice_key in m.get_content_string() for m in replay) == 1
     assert all(wake not in message.get_content_string() for message in recovered.messages)

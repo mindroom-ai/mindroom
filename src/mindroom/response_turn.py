@@ -319,18 +319,7 @@ class TurnContinuationRunState:
     def attempt_context(self, ctx: ResponseTurnContext, *, folded: bool) -> ResponseTurnContext:
         """Add the attempt's notice; never resend the wake a fold already summarized."""
         if folded:
-            omit = self.notice is not None or (self.owner_run is not None and not self.owner_run.fulfilled)
-            ctx = replace(
-                ctx,
-                omit_prompt=omit,
-                media=None,
-                prompt_meta=EMPTY_META,
-                prompt=""
-                if omit
-                else (
-                    "[SYSTEM NOTICE - EMPTY RESPONSE RETRY] Continue and complete your reply from the compacted history above."
-                ),
-            )
+            ctx = _without_folded_request(ctx)
         if self.notice is None:
             return ctx
         notice = runtime_enrichment_message("model_switch", self.notice, event="notice")
@@ -408,8 +397,6 @@ class ResponseTurnContext:
     # The current message: what the requester wrote, and the model-facing prompt around it when it differs.
     prompt: str = ""
     model_prompt: str | None = None
-    # A fold already summarized the prompt; context and tool media can still be sent.
-    omit_prompt: bool = False
     preserve_raw_prompt: bool = False
     prompt_meta: MessageMeta = EMPTY_META
     current_timestamp_ms: float | None = None
@@ -450,6 +437,23 @@ class ResponseTurnContext:
         return self.execution_identity is not None and self.execution_identity.channel in ("openai_compat", "headless")
 
 
+_FOLDED_REQUEST = (
+    "[SYSTEM NOTICE - HISTORY COMPACTED] Continue and complete your reply from the compacted history above."
+)
+
+
+def _without_folded_request(ctx: ResponseTurnContext) -> ResponseTurnContext:
+    """Let a neutral line stand in for the request that the summary already covers."""
+    return replace(
+        ctx,
+        prompt=_FOLDED_REQUEST,
+        model_prompt=None,
+        media=None,
+        prompt_meta=EMPTY_META,
+        current_prompt_is_structured=True,
+    )
+
+
 def turn_with_stored_prompt(
     ctx: ResponseTurnContext,
     stored: TurnInput,
@@ -461,7 +465,7 @@ def turn_with_stored_prompt(
     A missing or folded prompt is not sent again.
     """
     if folded or (prompt := stored.prompt) is None:
-        return replace(ctx, prompt="", omit_prompt=True, stored_turn_context=())
+        return _without_folded_request(replace(ctx, stored_turn_context=()))
     return replace(
         ctx,
         prompt=prompt.get_content_string(),
@@ -1378,7 +1382,6 @@ async def stream_response_turn[ChunkT](
     adapter: TurnAdapter[ChunkT],
     sinks: TurnSinks,
     *,
-    continuation: TurnContinuationRunState | None = None,
     resume: TurnResume | None = None,
     runtime_paths: RuntimePaths | None = None,
 ) -> AsyncGenerator[ChunkT | FailedReply]:
@@ -1402,8 +1405,6 @@ async def stream_response_turn[ChunkT](
             ctx,
             adapter,
             sinks,
-            continuation=continuation
-            or TurnContinuationRunState(ctx.run_id, owner_run=ctx.owner_run, notice=resume.notice),
             cli_lifetime=lifetime,
             resume=resume,
             runtime_paths=runtime_paths,
@@ -1422,7 +1423,6 @@ async def _stream_response_turn[ChunkT](  # noqa: C901, PLR0912, PLR0915
     adapter: TurnAdapter[ChunkT],
     sinks: TurnSinks,
     *,
-    continuation: TurnContinuationRunState,
     cli_lifetime: CliTurnLifetime,
     resume: TurnResume,
     runtime_paths: RuntimePaths | None = None,
@@ -1433,6 +1433,7 @@ async def _stream_response_turn[ChunkT](  # noqa: C901, PLR0912, PLR0915
     turn, so a consumer that closes the stream right after cannot leave it unsettled, and a consumer that closes it
     earlier (a Stop that lands in the streamer, a delivery failure) leaves the turn recorded as stopped.
     """
+    continuation = TurnContinuationRunState(ctx.run_id, owner_run=ctx.owner_run, notice=resume.notice)
     # A replay's run metadata holds what the attempts a restart cut short spent, as a resume names its paused run's.
     prior_usage = prior_usage_by_run(ctx.matrix_run_metadata)
     prior_calls = sinks.prior_provider_calls

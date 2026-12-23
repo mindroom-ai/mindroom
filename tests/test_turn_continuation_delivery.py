@@ -100,7 +100,6 @@ def _stream_turn(
             unexpected_error_text=str,
         ),
         sinks,
-        continuation=TurnContinuationRunState(active_run_id=None),
     )
 
 

@@ -833,7 +833,9 @@ async def test_a_switch_after_approval_does_not_repeat_a_folded_request(
         assert "The field notes were reviewed." in chat.last_request_text()
         assert prompt not in chat.last_request_text()
         assert not any(message.images for message in request.messages)
-        assert not any(m.role == "user" and not m.from_history and not m.is_turn_context for m in request.messages)
+        [stand_in] = [m for m in request.messages if m.role == "user" and not m.from_history and not m.is_turn_context]
+        assert "[SYSTEM NOTICE - HISTORY COMPACTED]" in stand_in.get_content_string()
+        assert "<msg" not in stand_in.get_content_string()
         assert request.messages[-1].meta.runtime_event == "notice"
 
 

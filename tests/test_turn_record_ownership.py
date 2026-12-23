@@ -54,10 +54,6 @@ def _ctx() -> ResponseTurnContext:
     )
 
 
-def _continuation() -> TurnContinuationRunState:
-    return TurnContinuationRunState(active_run_id="run-1")
-
-
 class _Partial:
     """A running attempt that has shown some text and finished one call."""
 
@@ -135,7 +131,6 @@ async def test_a_consumer_that_stops_reading_leaves_the_turn_recorded_as_stopped
         _ctx(),
         _adapter(_showing_text_then_waiting),
         TurnSinks(turn_recorder=record, response_event_id=lambda: "$shown"),
-        continuation=_continuation(),
     )
 
     assert await anext(stream) == "partial answer"
@@ -167,7 +162,6 @@ async def test_a_stopped_turn_whose_row_cannot_be_stored_still_stops(monkeypatch
         _ctx(),
         _adapter(_showing_text_then_waiting),
         TurnSinks(turn_recorder=record),
-        continuation=_continuation(),
     )
 
     assert await anext(stream) == "partial answer"
@@ -186,7 +180,6 @@ async def test_a_process_shutdown_records_nothing_so_replay_continues_the_reply(
             _ctx(),
             _adapter(_showing_text_then_waiting),
             TurnSinks(turn_recorder=record),
-            continuation=_continuation(),
         )
         async for _chunk in stream:
             shown.set()
@@ -217,7 +210,6 @@ async def test_a_failure_is_recorded_before_its_text_reaches_the_consumer(stored
         _ctx(),
         _adapter(_failing),
         TurnSinks(turn_recorder=record),
-        continuation=_continuation(),
     )
     assert await anext(stream) == failure
     await stream.aclose()
@@ -244,7 +236,6 @@ async def test_a_completed_turn_is_not_recorded_again_when_its_consumer_closes(s
         _ctx(),
         _adapter(_completing),
         TurnSinks(turn_recorder=record),
-        continuation=_continuation(),
     )
     assert [chunk async for chunk in stream] == ["the answer"]
     await stream.aclose()
@@ -276,7 +267,6 @@ async def test_a_turn_is_recorded_completed_before_its_final_text_reaches_the_co
         _ctx(),
         _adapter(_completing_with_final_text),
         TurnSinks(turn_recorder=record),
-        continuation=_continuation(),
     )
     assert await anext(stream) == "notice:the answer"
     assert record.outcome == "completed"
@@ -293,7 +283,6 @@ async def test_a_turn_whose_interruption_has_another_owner_is_recorded_but_not_s
         _ctx(),
         _adapter(_showing_text_then_waiting),
         TurnSinks(turn_recorder=record, persist_interrupted=False),
-        continuation=_continuation(),
     )
     await anext(stream)
     await stream.aclose()
@@ -308,7 +297,6 @@ async def test_a_team_turn_stores_its_interrupted_row_as_the_team_s(stored: _Sto
         _ctx(),
         _adapter(_showing_text_then_waiting, kind="team"),
         TurnSinks(),
-        continuation=_continuation(),
     )
     await anext(stream)
     await stream.aclose()

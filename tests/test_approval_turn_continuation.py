@@ -1730,7 +1730,9 @@ async def test_a_model_switch_after_approval_does_not_repeat_a_folded_wake(
     notice = fresh.messages[-1]
     assert notice.meta.runtime_event == "notice"
     assert "MODEL SWITCH TOOL CALL COMPLETED" in notice.get_content_string()
-    assert not any(m.role == "user" and not m.from_history and not m.is_turn_context for m in fresh.messages)
+    [stand_in] = [m for m in fresh.messages if m.role == "user" and not m.from_history and not m.is_turn_context]
+    assert "HISTORY COMPACTED" in stand_in.get_content_string()
+    assert "<msg" not in stand_in.get_content_string()
     if not restarted:
         assert any(message.meta.compaction_summary == "run" for message in resumed.messages)
     for request in (resumed, fresh):

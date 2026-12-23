@@ -140,13 +140,6 @@ type TeamStreamChunk = str | StructuredStreamChunk | FailedReply
 # ---------------------------------------------------------------------------
 
 
-async def _with_job_context(ctx: ResponseTurnContext) -> ResponseTurnContext:
-    """Collect the team's job messages before appending any attempt notice."""
-    if job_messages := await turn_start_job_context_messages():
-        return replace(ctx, runtime_context_messages=(*ctx.runtime_context_messages, *job_messages))
-    return ctx
-
-
 @with_ai_policy_scope(lambda *, config, built, **_: built.ai_policy_scope(config))
 async def _prepare_materialized_team_execution(
     ctx: ResponseTurnContext,
@@ -165,6 +158,8 @@ async def _prepare_materialized_team_execution(
     """Prepare one built team's turn, and return what its leader is sent and the run's metadata."""
     spec = built.spec
     leader = spec.leader
+    if job_messages := await turn_start_job_context_messages():
+        ctx = replace(ctx, runtime_context_messages=(*ctx.runtime_context_messages, *job_messages))
     transient_turn_context = render_transient_context(
         (render_enrichment_block(list(ctx.transient_enrichment_items)),),
     )
@@ -394,7 +389,7 @@ async def detached_team_events(
             owner_run=owner_run,
         )
         prepared, run_metadata = await _prepare_materialized_team_execution(
-            await _with_job_context(ctx),
+            ctx,
             scope_context=scope_context,
             built=built,
             owner_effects=owner_effects,
@@ -643,8 +638,7 @@ class _TeamTurn:
                 owner_tool_offers=owner_effects.owner_tool_offers,
             ),
         )
-        ctx = await _with_job_context(replace(self.ctx, owner_run=owner))
-        ctx = continuation_state.attempt_context(ctx, folded=run.record.prompt_folded)
+        ctx = continuation_state.attempt_context(replace(self.ctx, owner_run=owner), folded=run.record.prompt_folded)
         prepared, run_metadata = await _prepare_materialized_team_execution(
             ctx,
             scope_context=run.scope,

@@ -1298,11 +1298,6 @@ async def _prepare_agent_run_context(
         live_vision=ctx.live_vision
         if not continuation_count and not ctx.delegation_depth and model_name == ctx.active_model_name
         else None,
-        model_prompt=(
-            _model_prompt_tail_after_raw_prompt(raw_prompt=ctx.prompt, model_prompt=ctx.model_prompt) or None
-            if run.record.prompt_folded
-            else ctx.model_prompt
-        ),
         active_model_name=model_name,
         reusable_build=reusable
         if not owner_effects.owner_tool_offers and model_name == ctx.active_model_name
@@ -1310,6 +1305,7 @@ async def _prepare_agent_run_context(
         owner_run=owner,
         goal_start_invocation=proposal,
     )
+    ctx = continuation.attempt_context(ctx, folded=run.record.prompt_folded)
     pipeline_timing = ctx.pipeline_timing
     if pipeline_timing is not None:
         pipeline_timing.mark("ai_prepare_start", overwrite=True)
@@ -1320,7 +1316,6 @@ async def _prepare_agent_run_context(
         and (job_messages := await turn_start_job_context_messages())
     ):
         ctx = replace(ctx, runtime_context_messages=(*ctx.runtime_context_messages, *job_messages))
-    ctx = continuation.attempt_context(ctx, folded=run.record.prompt_folded)
     prompt = await _prepare_agent_and_prompt(
         ctx,
         runtime_paths=runtime_paths,
