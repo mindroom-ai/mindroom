@@ -397,11 +397,16 @@ importlib.import_module({module!r})
     _run_script(probe)
 
 
-def test_plugin_api_defers_memory_storage() -> None:
-    """Importing public memory contracts must not import the concrete adapters."""
+def test_plugin_api_defers_memory_storage_and_embedder_construction() -> None:
+    """Importing public contracts must not load memory storage or the embedder factory."""
     _assert_probe_clean(
         "mindroom.plugin_api",
-        ("mindroom.memory.file_backend", "mindroom.memory._mem0_backend", "mindroom.memory._backend"),
+        (
+            "mindroom.memory.file_backend",
+            "mindroom.memory._mem0_backend",
+            "mindroom.memory._backend",
+            "mindroom.embeddings.factory",
+        ),
     )
 
 

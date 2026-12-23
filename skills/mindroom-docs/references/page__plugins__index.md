@@ -11,7 +11,7 @@ Choose a task or match the URL fragment:
   `#plugin-api-versions` `#plugin-structure` `#manifest-format`
 
 - Write plugin tools: `page__plugins__write-plugin-tools.md`
-  `#tools-module` `#minimal-example` `#decorator-fields` `#approval-aliases` `#dependencies` `#configfield` `#managed-init-args` `#agent-files` `#tool-runtime-context` `#planning-provider-tool-batches` `#redacting-credentials` `#calling-a-configured-model` `#fetching-public-urls` `#dispatch-time-worker-targets` `#importing-once-per-worker`
+  `#tools-module` `#minimal-example` `#decorator-fields` `#approval-aliases` `#dependencies` `#configfield` `#managed-init-args` `#agent-files` `#tool-runtime-context` `#planning-provider-tool-batches` `#redacting-credentials` `#calling-a-configured-model` `#embedding-with-a-configured-model` `#fetching-public-urls` `#dispatch-time-worker-targets` `#importing-once-per-worker`
 
 - Register OAuth providers: `page__plugins__register-oauth-providers.md`
   `#oauth-providers` `#additional-google-workspaces` `#google-cloud-tools` `#additional-atlassian-connections`

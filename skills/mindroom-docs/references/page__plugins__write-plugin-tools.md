@@ -529,6 +529,26 @@ The provider uses the model entry's credentials, base URL, and request settings.
 With `schema`, `result.content` is an instance of that model, or the raw text when the answer does not parse; without it, `result.content` is the answer text.
 Each call is one request with no tools and no conversation history.
 
+### Embedding with a configured model
+
+`build_embedder(config, runtime_paths)` returns an `Embedder` for `memory.embedder` and raises if AI policy blocks it or it cannot be constructed.
+A successful build does not prove that the credentials work or the host is reachable; those failures can also surface when embedding.
+Construction can block while loading a provider SDK or a local model.
+AI policy is checked at construction, so build one embedder per operation rather than sharing one across agents or config reloads.
+
+```python
+import asyncio
+
+from mindroom.plugin_api import Config, Embedder, RuntimePaths, build_embedder
+
+
+async def embed_texts(config: Config, runtime_paths: RuntimePaths) -> tuple[list[float], list[list[float]]]:
+    embedder: Embedder = await asyncio.to_thread(build_embedder, config, runtime_paths)
+    (query,) = await embedder.aembed(["When does the library open?"], purpose="query")
+    documents = await embedder.aembed(["The library opens at 9.", "The park opens at dawn."], purpose="document")
+    return query, documents
+```
+
 ### Fetching public URLs
 
 To download a page or file from a URL a model or user supplied, use `fetch_public_url` from `mindroom.plugin_api` in async code, or `fetch_public_url_sync` in synchronous code that runs off the event loop, such as a synchronous tool:

@@ -25,6 +25,7 @@ from mindroom.command_registry import CommandContext, command
 from mindroom.config.main import Config
 from mindroom.constants import ROUTER_AGENT_NAME, VOICE_PREFIX, RuntimePaths, resolve_config_relative_path
 from mindroom.dispatch_source import ACTIVE_THREAD_FOLLOW_UP_SOURCE_KIND, TRUSTED_INTERNAL_RELAY_SOURCE_KIND
+from mindroom.embeddings.base import Embedder
 from mindroom.entity_directory import ManagedEntity, entity_directory
 from mindroom.event_sources import (
     EventSource,
@@ -298,6 +299,7 @@ __all__ = [
     "CurrentCall",
     "CustomEventContext",
     "Done",
+    "Embedder",
     "EnrichmentItem",
     "EventSource",
     "EventSourceAccessDenial",
@@ -420,6 +422,7 @@ __all__ = [
     "atlassian_connection_oauth_provider",
     "automation",
     "automation_threads",
+    "build_embedder",
     "build_model_provider",
     "build_oauth_connect_instruction",
     "canonical_human_requester_id",
@@ -468,3 +471,10 @@ __all__ = [
     "write_agent_file",
     "write_file_within_root",
 ]
+
+
+def build_embedder(config: Config, runtime_paths: RuntimePaths) -> Embedder:
+    """Build the embedder configured under ``memory.embedder``, or raise if it cannot be built."""
+    from mindroom.embeddings.factory import create_configured_embedder  # noqa: PLC0415
+
+    return create_configured_embedder(config, runtime_paths)

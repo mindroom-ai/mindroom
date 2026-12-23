@@ -224,6 +224,7 @@ It does not parse `SKILL.md` contents or evaluate skill eligibility, and it does
 
 `PLUGIN_API_VERSION` in `mindroom.plugin_api` is the version, as `(major, minor)`, of what this page and [Hooks](hooks.md) let plugins use: the manifest format, and the names they say to import from `mindroom.plugin_api` and the other modules they name.
 A change that only adds to the API bumps the minor version, so a plugin written for an earlier minor of the same major keeps working.
+Plugin API 1.73 adds [`build_embedder` and `Embedder`](#embedding-with-a-configured-model).
 Plugin API 1.72 adds [`tool_approval_arguments`](#deciding-approvals-from-a-plugin), [`answer_interactive_question`](#answering-interactive-questions-from-a-plugin), and [`ResponseResult.interactive_prompt` and `revision_event_id`](hooks.md#message-objects).
 Plugin API 1.71 adds optional `ProviderCall.codex_usage_scope`, an opaque key for retained personal Codex usage attribution.
 It does not contain requester IDs, connection names, or credentials.
@@ -835,6 +836,26 @@ Pass a model name from `config.yaml` to `build_model_provider` instead to call a
 The provider uses the model entry's credentials, base URL, and request settings.
 With `schema`, `result.content` is an instance of that model, or the raw text when the answer does not parse; without it, `result.content` is the answer text.
 Each call is one request with no tools and no conversation history.
+
+### Embedding with a configured model
+
+`build_embedder(config, runtime_paths)` returns an `Embedder` for `memory.embedder` and raises if AI policy blocks it or it cannot be constructed.
+A successful build does not prove that the credentials work or the host is reachable; those failures can also surface when embedding.
+Construction can block while loading a provider SDK or a local model.
+AI policy is checked at construction, so build one embedder per operation rather than sharing one across agents or config reloads.
+
+```python
+import asyncio
+
+from mindroom.plugin_api import Config, Embedder, RuntimePaths, build_embedder
+
+
+async def embed_texts(config: Config, runtime_paths: RuntimePaths) -> tuple[list[float], list[list[float]]]:
+    embedder: Embedder = await asyncio.to_thread(build_embedder, config, runtime_paths)
+    (query,) = await embedder.aembed(["When does the library open?"], purpose="query")
+    documents = await embedder.aembed(["The library opens at 9.", "The park opens at dawn."], purpose="document")
+    return query, documents
+```
 
 ### Fetching public URLs
 
