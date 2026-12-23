@@ -49,6 +49,7 @@ from mindroom.llm.messages import wake_prompt_event
 from mindroom.llm.request_context import bind_llm_request_log_context
 from mindroom.llm.runs import EMPTY_PROVIDER_CALLS, RUN_LOOP_STOP_REASON, RunRequirement, RunStatus, ToolExecution
 from mindroom.logging_config import get_logger
+from mindroom.media_inputs import MediaInputs
 from mindroom.owner_run_options import owner_run_metadata
 from mindroom.run_metadata_keys import (
     AI_RUN_METADATA_KEY,
@@ -97,7 +98,6 @@ if TYPE_CHECKING:
     from mindroom.llm.runs import AnyRunRecord, ProviderCalls, RunRecord
     from mindroom.llm.usage import Decoded, RunMetrics
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
-    from mindroom.media_inputs import MediaInputs
     from mindroom.memory.contracts import MemoryExposure
     from mindroom.owner_run_options import OwnerRun
     from mindroom.participation import ParticipationGate
@@ -343,7 +343,6 @@ class TurnContinuationRunState:
             active_prompt=next_attempt.prompt,
             active_model_prompt=self.continuation_model_prompt_tail or None,
             active_current_timestamp_ms=None,
-            active_current_prompt_is_structured=False,
             active_current_event_id=None,
             active_model_name=next_attempt.model_name or self.active_model_name,
             requested_model_name=(
@@ -405,6 +404,8 @@ class ResponseTurnContext:
     active_event_ids: frozenset[str] = frozenset()
     transient_enrichment_items: tuple[EnrichmentItem, ...] = ()
     runtime_context_messages: tuple[Message, ...] = ()
+    # None means this turn has not restored a request, even one with no standing context.
+    stored_turn_context: tuple[Message, ...] | None = None
     live_vision: LiveVision | None = field(default=None, repr=False, compare=False)
     system_enrichment_items: tuple[EnrichmentItem, ...] = ()
     allow_no_report_response: bool = False
@@ -471,6 +472,36 @@ class ResponseTurnContext:
     def outside_matrix(self) -> bool:
         """Whether the turn answers the OpenAI-compatible API or a headless run, which omit Matrix sender attribution."""
         return self.execution_identity is not None and self.execution_identity.channel in ("openai_compat", "headless")
+
+
+def turn_with_stored_prompt(
+    ctx: ResponseTurnContext,
+    stored: TurnInput,
+    *,
+    folded: bool,
+    fallback_prompt: str,
+) -> ResponseTurnContext:
+    """Give a turn that continues a stored run the prompt, media, and standing context that run was sent.
+
+    A prompt a fold already summarized is not sent again.
+    """
+    if folded:
+        return replace(ctx, prompt="", stored_turn_context=())
+    if (prompt := stored.prompt) is None:
+        return replace(ctx, prompt=fallback_prompt)
+    return replace(
+        ctx,
+        prompt=prompt.get_content_string(),
+        current_prompt_is_structured=True,
+        prompt_meta=MessageMeta(runtime_event=stored.prompt_runtime_event),
+        media=MediaInputs.from_optional(
+            audio=prompt.audio,
+            images=prompt.images,
+            files=prompt.files,
+            videos=prompt.videos,
+        ),
+        stored_turn_context=tuple(replace(message, meta=EMPTY_META) for message in stored.standing),
+    )
 
 
 def detached_turn_context(
@@ -1125,6 +1156,9 @@ def _drop_spent_attempt(ctx: ResponseTurnContext, run: TurnRunState, resolution:
     if not resolution.is_empty:
         event = None if run.record.prompt_folded else wake_prompt_event(ctx.prompt_meta)
         run.turn_input = TurnInput(prompt_runtime_event=event)
+        if run.paused is not None and ctx.stored_turn_context is not None:
+            # The spent approval run already keeps the original message; don't synthesize it on Stop again.
+            run.record.user_message = ""
     if (record := resolution.record) is not None:
         run.prior_provider_calls = carry_provider_calls(record)
         run.prior_usage = merge_usage(run.prior_usage, carry_usage(record))

@@ -1322,7 +1322,10 @@ async def test_a_recovered_approval_keeps_the_thread_messages_its_paused_turn_re
             },
             messages=[
                 earlier,
-                Message(role="user", content="Current message:\nHello"),
+                Message(
+                    role="user",
+                    content=f'<msg event_id="$source" from="{runtime.requester_id}"><![CDATA[Hello]]></msg>',
+                ),
                 Message(role="user", content="Jobs: none.", is_turn_context=True),
                 Message(role="assistant", tool_calls=[bash_call]),
             ],
@@ -1692,7 +1695,12 @@ async def _checkpointed_batch(
         assert assistant.tool_calls is not None
         assistant.tool_calls.append(tool_call("complete_goal", "goal-receipt"))
         planned.append(completion)
-    state = checkpoint_loop_state([assistant], catalog.run, record)
+    prompt = Message(
+        role="user",
+        content="recover actual request",
+        images=[Image(url="https://example.test/request.png")],
+    )
+    state = checkpoint_loop_state([prompt, assistant], catalog.run, record)
     await checkpoint.capture(state, planned)
     checkpoint.complete("call_completed", ToolOutcome(content="completed sibling result", images=(sibling_image,)))
     completed_receipt = None
@@ -2090,6 +2098,9 @@ async def test_minimal_recovery_keeps_mode_media_and_uses_fresh_shell_grant(  # 
         receipt = next(message for message in persisted.messages if message.tool_call_id == "goal-receipt")
         assert receipt.get_content_string() in "\n".join(message.get_content_string() for message in first.messages)
     assert sibling_image.url in str(first.messages)
+    assert [image.url for message in first.messages for image in message.images or ()].count(
+        "https://example.test/request.png",
+    ) == 1
     assert "completed sibling result" in str(first.messages)
     assert "interrupted" in str(first.messages)
     assert effects == (

@@ -67,7 +67,7 @@ class TurnInput:
     metadata marks seen, and ``summary`` the summary the run's own fold made, usually after the prompt. An unread wake
     can follow that summary instead.
     ``scope_summary_follows`` says a fold into the scope's summary marked the stored prompt, so that summary replays
-    right after it.
+    right after it. ``prompt`` and ``standing`` are the prompt message, media included, and the turn context sent with it.
     """
 
     context: tuple[Message, ...] = ()
@@ -77,7 +77,13 @@ class TurnInput:
     prompt_folded: bool = False
     prompt_runtime_event: Literal["wake"] | None = None
     summary_before_prompt: bool = False
-    prompt_text: str | None = None
+    prompt: Message | None = None
+    standing: tuple[Message, ...] = ()
+
+    @property
+    def prompt_text(self) -> str | None:
+        """Return the stored prompt as the model read it."""
+        return self.prompt.get_content_string() if self.prompt is not None else None
 
 
 NO_TURN_INPUT = TurnInput()
@@ -117,7 +123,8 @@ def stored_turn_input(messages: Sequence[Message]) -> TurnInput:
         summary=summary,
         scope_summary_follows=prompt is not None and summary_follows(prompt),
         prompt_folded=not before_summary and (bool(standing_before_summary) or bool(summary)),
-        prompt_text=prompt.get_content_string() if prompt is not None else None,
+        prompt=prompt,
+        standing=tuple(m for m in turn_input if is_standing_turn_context(m)),
         prompt_runtime_event=wake_prompt_event(prompt.meta if prompt is not None else None),
         summary_before_prompt=(
             prompt is not None and bool(summary) and turn_input.index(summary[-1]) < turn_input.index(prompt)

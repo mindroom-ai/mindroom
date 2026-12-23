@@ -35,11 +35,15 @@ from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.event_journal.projection import ProjectedEvent
 from mindroom.helper_usage import get_helper_usage_owner, record_helper_usage
 from mindroom.history.run_checkpoint import FAILED_TURN_NOTE
+from mindroom.history.summary_message import compaction_summary_message
+from mindroom.hooks.types import EnrichmentItem
 from mindroom.llm.errors import ModelOutputLimitError, ProviderError, RateLimited
+from mindroom.llm.media import Image
 from mindroom.llm.messages import Message, system_text
 from mindroom.llm.provider import Capabilities, TurnCompleted, UsageReported
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.llm.usage import HelperUsage, MessageMetrics, RunMetrics, TokenCounts
+from mindroom.media_inputs import MediaInputs
 from mindroom.memory.functions import MemoryPromptParts
 from mindroom.reply_lifecycle import ReplyState
 from mindroom.reply_presentation import decode_presentation
@@ -58,10 +62,11 @@ from tests.minimal_agent_fixtures import (  # noqa: F401
     settled_receipt,
     shell_cli_owner,
 )
-from tests.response_runner_helpers import _plain_request, _target
+from tests.response_runner_helpers import _envelope, _plain_request, _target
 from tests.scripted_agent_helpers import PROBE_TOOL, raising, registered_probe_tools, registered_toolkit, stored_runs
 from tests.streaming_metadata_helpers import ai_run
 from tests.support.turn_deps import unwrap_extracted_collaborator
+from tests.support.turn_inputs import message_origin
 from tests.support.turn_mocks import install_model_providers
 from tests.test_reply_records_approvals import _approval_bot
 from tests.test_reply_records_turns import _sent_bodies, _stop
@@ -642,6 +647,144 @@ async def test_a_switch_in_the_gated_batch_continues_on_the_new_model_after_appr
             assert shown.body.endswith("The helper published.")
         else:
             assert shown.body.endswith("Published on large.")
+
+
+_SWITCH = tool_call("thread_model", "switch", action="switch", model_name="large", when="after-toolcall")
+
+
+@pytest.mark.parametrize("follow_up", ["goal", "switch"])
+async def test_a_new_attempt_after_approval_keeps_the_request(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    follow_up: str,
+) -> None:
+    """The fresh attempt takes the stored model input, not the Matrix envelope's body."""
+    goal = follow_up == "goal"
+    before = (
+        [calls(tool_call("start_goal", "one", goal="Describe the photo."))] if goal else [_publish(), calls(_SWITCH)]
+    )
+    after = [calls(tool_call("complete_goal", "finish", status="achieved"))] if goal else []
+
+    async def prompt_parts(*_args: object, recall: bool = True, **_kwargs: object) -> MemoryPromptParts:
+        return MemoryPromptParts(transient_turn_context="Recall: keep reports short." if recall else "")
+
+    recall = AsyncMock(side_effect=prompt_parts)
+    monkeypatch.setattr("mindroom.ai.build_memory_prompt_parts", recall)
+    photo = Image(url="https://example.test/photo.png", id="att_photo")
+    async with _chat(tmp_path, monkeypatch, *before, *after, answer("Done.")) as chat:
+        chat.bot.config.agents["general"].tools = ["desk", PROBE_TOOL, "thread_model"]
+        await chat.say(
+            prompt="Describe this photo.",
+            model_prompt="Describe this photo.\n\nAttachment: photo.png (att_photo)",
+            member_display_names={_USER: "Riley"},
+            media=MediaInputs(images=(photo,)),
+            transient_enrichment_items=(EnrichmentItem(key="room_note", text="Room: field notes."),),
+        )
+        await chat.decide(one=True)
+
+        assert (await chat.shown()).state is ReplyState.COMPLETED
+        request = chat.model.requests[len(before)]
+        current = [message for message in request.messages if message.role == "user" and not message.from_history]
+        [prompt] = [message for message in current if "Describe this photo." in message.get_content_string()]
+        assert [image.id for message in request.messages for image in message.images or ()] == [photo.id]
+        text = prompt.get_content_string()
+        assert text.count("<msg ") == text.count("</msg>") == 1
+        assert 'display_name="Riley"' in text
+        assert "Attachment: photo.png (att_photo)" in text
+        if not goal:
+            assert "SYSTEM NOTICE" in text.split("</msg>", 1)[1]
+        for item in ("Room: field notes.", "Recall: keep reports short."):
+            assert sum(message.get_content_string().count(item) for message in request.messages) == 1
+        assert [call.kwargs.get("recall", True) for call in recall.await_args_list] == [True, False]
+
+
+async def test_model_switch_after_approval_keeps_the_relay_author(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The persisted tag attributes the relayed request to its author, not the approver."""
+    async with _chat(tmp_path, monkeypatch, _publish(), calls(_SWITCH), answer("Done.")) as chat:
+        chat.bot.config.agents["general"].tools = ["desk", PROBE_TOOL, "thread_model"]
+        relay = "@mindroom_helper:localhost"
+        envelope = _envelope(_target(reply_to_event_id="$event"))
+        await chat.say(
+            prompt="A relayed request.",
+            response_envelope=replace(
+                envelope,
+                origin=message_origin(sender_id=relay, requester_id=_USER, sender_entity_name="helper"),
+            ),
+        )
+        await chat.decide(one=True)
+        assert f'from="{relay}"' in chat.model.requests[-1].messages[-1].get_content_string()
+
+
+async def test_a_switch_after_approval_does_not_repeat_a_folded_request(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A folded prompt and its media stay summarized in the next attempt."""
+    prompt = "Describe the field notes."
+    photo = Image(url="https://example.test/field.png")
+    async with _chat(tmp_path, monkeypatch, _publish(), calls(_SWITCH), answer("Done.")) as chat:
+        chat.bot.config.agents["general"].tools = ["desk", PROBE_TOOL, "thread_model"]
+        envelope = _envelope(_target(reply_to_event_id="$event"))
+        await chat.say(
+            prompt=prompt,
+            media=MediaInputs(images=(photo,)),
+            response_envelope=replace(envelope, body=prompt),
+        )
+        [paused] = chat.rows()
+        # Model the checkpoint left by a mid-turn fold that covered the prompt before the approval paused.
+        summary = compaction_summary_message("The field notes were reviewed.", run_local=True)
+        stored = [summary if message.images else message for message in paused.messages]
+        store = create_session_storage("general", chat.bot.config, chat.bot.runtime_paths, None)
+        session = store.load_session(paused.session_id)
+        assert session is not None
+        assert store.save_run(session, replace(paused, messages=stored), record_usage=False) == "written"
+        await chat.decide(one=True)
+
+        request = chat.model.requests[-1]
+        assert "The field notes were reviewed." in chat.last_request_text()
+        assert prompt not in chat.last_request_text()
+        assert not any(message.images for message in request.messages)
+
+
+async def test_a_stop_after_an_approved_switch_keeps_one_message_in_history(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Stopping a new attempt does not synthesize a second copy of the original prompt."""
+    hold, working, _ = _Chat.blocked()
+    async with _chat(tmp_path, monkeypatch, _publish(), calls(_SWITCH), [Await(hold)], answer("Next.")) as chat:
+        chat.bot.config.agents["general"].tools = ["desk", PROBE_TOOL, "thread_model"]
+        await chat.say(prompt="Please send these notes.")
+        approval = asyncio.create_task(chat.decide(one=True))
+        try:
+            await asyncio.wait_for(working.wait(), _SETTLE_SECONDS)
+            await chat.stop()
+        finally:
+            await asyncio.wait_for(approval, _SETTLE_SECONDS)
+        assert (await chat.shown()).state is ReplyState.CANCELLED
+        await chat.say("$next")
+        history = "\n".join(
+            message.get_content_string() for message in chat.model.requests[-1].messages if message.from_history
+        )
+        assert history.count("Please send these notes.") == 1
+        assert history.count("<msg ") == history.count("</msg>") == 1
+
+
+async def test_a_switch_without_approval_does_not_retag_coalesced_messages(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A switch notice does not wrap an already structured prompt in another tag."""
+    block = f'<msg from="{_USER}"><![CDATA[One.]]></msg>\n<msg from="{_USER}"><![CDATA[Two.]]></msg>'
+    async with _chat(tmp_path, monkeypatch, calls(_SWITCH), answer("Done.")) as chat:
+        chat.bot.config.agents["general"].tools = ["desk", PROBE_TOOL, "thread_model"]
+        await chat.say(prompt=block, current_prompt_is_structured=True)
+        current = chat.model.requests[-1].messages[-1].get_content_string()
+        assert current.count("<msg ") == current.count("</msg>") == 2
+        assert "SYSTEM NOTICE" in current.split(block, 1)[1]
 
 
 async def test_a_denial_closes_the_pending_call_even_when_its_id_was_reused(

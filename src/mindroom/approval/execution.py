@@ -27,7 +27,6 @@ from mindroom.history.interrupted_replay import stored_turn_input
 from mindroom.history.run_checkpoint import wake_was_folded
 from mindroom.history.session_context import ScopeSessionContext
 from mindroom.history.types import HistoryScope
-from mindroom.llm.message_meta import EMPTY_META, MessageMeta
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.owner_run_options import (
     OwnerRun,
@@ -51,6 +50,7 @@ from mindroom.response_turn import (
     TurnSinks,
     collect_streamed_response_content,
     own_approved_calls,
+    turn_with_stored_prompt,
 )
 from mindroom.run_metadata_keys import GOAL_START_INVOCATION_METADATA_KEY
 from mindroom.run_storage import scope_run_storage
@@ -654,12 +654,7 @@ class AgentApprovalExecution:
             )
         if folded and turn_recorder is not None:
             turn_recorder.prompt_folded = True
-        runtime_event = turn_input.prompt_runtime_event
-        ctx = replace(
-            ctx,
-            prompt="" if folded else continuation.request_body,
-            prompt_meta=MessageMeta(runtime_event=runtime_event) if runtime_event and not folded else EMPTY_META,
-        )
+        ctx = turn_with_stored_prompt(ctx, turn_input, folded=folded, fallback_prompt=continuation.request_body)
         presentation = CollectedStreamPresentation(
             show_tool_calls=ctx.show_tool_calls,
             response_text=paused_answer.text,

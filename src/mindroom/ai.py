@@ -965,6 +965,7 @@ async def _prepare_turn_memory(
         runtime_paths,
         execution_identity=ctx.execution_identity,
         conversation=conversation,
+        recall=ctx.stored_turn_context is None,
     )
 
 

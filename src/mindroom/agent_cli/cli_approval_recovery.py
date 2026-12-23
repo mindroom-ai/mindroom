@@ -28,7 +28,6 @@ from mindroom.history.tool_output_lookup import bind_tool_output_reader
 from mindroom.history.types import owner_scope
 from mindroom.hooks.types import EnrichmentItem
 from mindroom.llm.events import ToolCallOrigin, ToolCompleted, ToolStarted
-from mindroom.llm.message_meta import EMPTY_META, MessageMeta
 from mindroom.media_inputs import MediaInputs
 from mindroom.owner_run_options import owner_run_metadata, restore_owner_run
 from mindroom.response_turn import (
@@ -38,6 +37,7 @@ from mindroom.response_turn import (
     ResponsePausedForApproval,
     ResponseTurnContext,
     apply_exact_approval_decisions,
+    turn_with_stored_prompt,
 )
 from mindroom.session_storage.store import write_with_session_state
 from mindroom.tool_system.agent_tool_calls import AgentToolCallMedia, AgentToolCallStep, execute_agent_tool_call
@@ -334,13 +334,15 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
         if entry.tool_call_id not in known_ids:
             (completed_trace if entry.type == "tool_call_completed" else interrupted_trace).append(entry)
     turn_input = stored_turn_input(persisted.messages)
-    wake_folded = continuation.origin.intent is TurnIntent.JOB_FOLLOW_UP and (
-        turn_input.prompt_folded
-        or await wake_was_folded(store, session.session_id, owner_scope(session), continuation.source_event_ids)
+    wake_folded = turn_input.prompt_folded or (
+        continuation.origin.intent is TurnIntent.JOB_FOLLOW_UP
+        and await wake_was_folded(store, session.session_id, owner_scope(session), continuation.source_event_ids)
     )
-    prompt = "" if wake_folded else continuation.request_body
+    turn = turn_with_stored_prompt(turn, turn_input, folded=wake_folded, fallback_prompt=continuation.request_body)
+    prompt = turn.prompt
     snapshot = build_interrupted_replay_snapshot(
-        user_message=continuation.request_body,
+        user_message=prompt,
+        user_message_is_structured=turn.current_prompt_is_structured,
         partial_text=paused_answer.text,
         completed_tools=completed_trace,
         interrupted_tools=interrupted_trace,
@@ -380,12 +382,12 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
         prompt = (
             "[SYSTEM NOTICE - CLI APPROVAL RECOVERY] Continue from the compacted history and saved tool outcome above."
         )
+    held = turn.media or MediaInputs()
     # Denied, outer-Bash and delegated outcomes changed the presentation without a live event.
     await presentation.publish(progress)
     return CliFollowUpTurn(
         ctx=replace(
             turn,
-            prompt_meta=EMPTY_META if wake_folded else MessageMeta(runtime_event=turn_input.prompt_runtime_event),
             matrix_run_metadata=deepcopy(persisted.metadata),
             active_model_name=active_model_name if switch is None else switch.model_name,
             transient_enrichment_items=(
@@ -400,18 +402,22 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
             delegation_depth=payload.delegation_depth,
             media=MediaInputs(
                 images=(
+                    *held.images,
                     *(item for message in completed_messages for item in message.images or ()),
                     *(item for media in media_results for item in media.images),
                 ),
                 audio=(
+                    *held.audio,
                     *(item for message in completed_messages for item in message.audio or ()),
                     *(item for media in media_results for item in media.audios),
                 ),
                 videos=(
+                    *held.videos,
                     *(item for message in completed_messages for item in message.videos or ()),
                     *(item for media in media_results for item in media.videos),
                 ),
                 files=(
+                    *held.files,
                     *(item for message in completed_messages for item in message.files or ()),
                     *(item for media in media_results for item in media.files),
                 ),

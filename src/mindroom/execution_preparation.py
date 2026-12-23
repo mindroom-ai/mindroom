@@ -444,7 +444,7 @@ def _messages_with_current_prompt(
 def transient_turn_messages(ctx: ResponseTurnContext, standing: str) -> tuple[Message, ...]:
     """Place standing context before the runtime's separate turn-start messages."""
     stem = (Message(role="user", content=standing, is_turn_context=True),) if standing else ()
-    return (*stem, *ctx.runtime_context_messages)
+    return (*(ctx.stored_turn_context or ()), *stem, *ctx.runtime_context_messages)
 
 
 def render_prepared_messages_text(messages: Sequence[Message]) -> str:
@@ -913,7 +913,9 @@ async def prepare_execution_context(
     )
     attachment_context = _ThreadAttachmentContext(storage_path=runtime_paths.storage_root, room_id=ctx.room_id)
     # Outside Matrix no message has a sender to name.
-    current_sender_id = None if ctx.outside_matrix else ctx.current_sender_id or ctx.requester_id
+    current_sender_id = (
+        None if ctx.outside_matrix or ctx.stored_turn_context is not None else ctx.current_sender_id or ctx.requester_id
+    )
     pipeline_timing = ctx.pipeline_timing
     thread_history = _without_untrusted_authorship_claims(ctx.thread_history, config, runtime_paths)
     history_boundary_event_id = ctx.history_boundary_event_id or ctx.reply_to_event_id

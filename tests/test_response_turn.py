@@ -1181,7 +1181,7 @@ def test_an_interrupted_retry_keeps_its_stored_prompt_verbatim_after_the_wake_fo
     recorder = TurnRecorder(
         user_message=BACKGROUND_JOBS_FOLLOW_UP_PROMPT,
         prompt_folded=True,
-        turn_input=TurnInput(prompt_text=saved_prompt),
+        turn_input=TurnInput(prompt=Message(role="user", content=saved_prompt)),
     )
 
     snapshot = recorder.interrupted_snapshot()
