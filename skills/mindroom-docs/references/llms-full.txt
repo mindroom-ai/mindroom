@@ -21325,7 +21325,7 @@ Its scripts run in a dedicated worker when a worker backend is configured, and n
 Without a worker backend they run as a child process of the primary, as the primary's operating-system user, only on Linux and only when `defaults.allow_shell_without_worker` is `true` or the sandbox mode is local; that is the operator's existing statement that code may run there ([Workflows](https://docs.mindroom.chat/tools/workflows/#where-the-script-runs)).
 Scheduled `script_check` triggers (`triggers_write(action="watch_script", ...)`) keep `triggers` at `executes_code=False` so `triggers`-only agents never gain code execution or workspace write authority.
 Authoring a `script_check` trigger requires `triggers.enabled`, `reactive_enabled`, and `script_check_enabled`, an agent configured with `triggers` plus `script` or `workflow`, a direct-agent Matrix turn (refusing team-transport authoring, unattended automation including router-relayed scheduled turns tracked via `com.mindroom.automation_origin`, event-source watch turns, tool-filtered turns, tool-restricted personas, detached or background-script/workflow contexts, and non-Matrix turns), and a supported runtime.
-Only CPython checks require the same process placement as `workflow`; `auto` preserves a dedicated worker when configured, while Monty does not need CPython placement and exposes no direct host file, network, or process access to guest code.
+Only CPython checks require the same process placement as `workflow`; Monty exposes no direct host file, network, or process access to guest code.
 An `update` with `source` or `path` replaces a script check's code only from a human turn with its executing agent in its source room.
 `watch_script` and code-bearing `update` calls are judged under `script_write` approval rules and cannot receive timed approval grants; metadata-only updates do not inherit those rules.
 Each tick uses the runtime saved at authoring, without mid-tick fallback, and rechecks policy, applicable process placement, executing-agent capability, live owner membership in the source room, and owner reply authority.
@@ -25774,7 +25774,7 @@ See [Code Mode](https://docs.mindroom.chat/tools/code-mode/#choose-the-right-pyt
 
 Set `triggers.script_check_runtime` to choose how new or replaced checks run.
 
-- `auto`: keeps CPython on dedicated Docker or Kubernetes workers; otherwise tries Monty and uses CPython only if the source cannot load in Monty and existing placement permits CPython.
+- `auto`: tries Monty first on every deployment and uses CPython only if Monty is unavailable or cannot load the source, and placement permits CPython.
 - `monty`: uses the Python subset from the `python-sandbox` extra on Linux and macOS, without a dedicated worker for the check itself.
 - `worker`: uses CPython on a supported dedicated worker, or in Linux local mode when `defaults.allow_shell_without_worker: true` or explicit local mode permits it.
 

@@ -227,7 +227,7 @@ See [Code Mode](tools/code-mode.md#choose-the-right-python-mode) for a compariso
 
 Set `triggers.script_check_runtime` to choose how new or replaced checks run.
 
-- `auto`: keeps CPython on dedicated Docker or Kubernetes workers; otherwise tries Monty and uses CPython only if the source cannot load in Monty and existing placement permits CPython.
+- `auto`: tries Monty first on every deployment and uses CPython only if Monty is unavailable or cannot load the source, and placement permits CPython.
 - `monty`: uses the Python subset from the `python-sandbox` extra on Linux and macOS, without a dedicated worker for the check itself.
 - `worker`: uses CPython on a supported dedicated worker, or in Linux local mode when `defaults.allow_shell_without_worker: true` or explicit local mode permits it.
 

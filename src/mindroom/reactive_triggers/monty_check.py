@@ -6,7 +6,6 @@ import asyncio
 import json
 from typing import TYPE_CHECKING
 
-from mindroom.config.worker_backend import WorkerBackendError, worker_backend_kind
 from mindroom.monty_runtime import drive_monty, resolve_monty_binary
 from mindroom.reactive_triggers.script_check import (
     MAX_SCRIPT_CHECK_RESULT_BYTES,
@@ -19,7 +18,6 @@ from mindroom.reactive_triggers.script_check import (
 from mindroom.reactive_triggers.script_check_health import SCRIPT_CHECK_AGENT_ERROR, SCRIPT_CHECK_MODULE_LOAD_TOOL_ERROR
 from mindroom.script_runs.broker import script_check_receipt_error_code
 from mindroom.script_runs.launch_contract import MAX_SCRIPT_TOOL_REQUEST_BYTES
-from mindroom.script_runs.manager import script_execution_uses_worker
 from mindroom.script_runs.models import ScriptCallState, ScriptToolGrant
 from mindroom.script_sdk import json_wire_arguments
 
@@ -180,19 +178,13 @@ async def resolve_script_check_source(
     agent_name: str,
     read_source: Callable[[], Awaitable[bytes]],
 ) -> tuple[str, str, ScriptCheckRuntime]:
-    """Resolve and validate authoring source, preserving a dedicated worker by default."""
+    """Resolve and validate authoring source, trying Monty first in auto mode."""
     policy = config.triggers
     selected = policy.script_check_runtime
-    try:
-        use_monty = selected != "worker"
-        if selected == "auto" and worker_backend_kind(runtime_paths).dedicated:
-            use_monty = not script_execution_uses_worker(runtime_paths, worker_backend_configured=True)
-    except WorkerBackendError as exc:
-        raise ValueError(str(exc)) from exc
-    if not use_monty and (failure := check_script_check_access(config, runtime_paths, agent_name)):
+    if selected == "worker" and (failure := check_script_check_access(config, runtime_paths, agent_name)):
         raise ValueError(failure.message)
     source, digest = validate_script_check_source(await read_source())
-    if not use_monty:
+    if selected == "worker":
         return source, digest, "worker"
     try:
         await _probe_monty_script_check_source(source, timeout_seconds=policy.script_check_timeout_seconds)

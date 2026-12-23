@@ -52,7 +52,11 @@ from mindroom.reactive_triggers.models import (
     TriggerEvent,
     TriggerTargetSpec,
 )
-from mindroom.reactive_triggers.monty_check import MontyScriptCheckError, _probe_monty_script_check_source
+from mindroom.reactive_triggers.monty_check import (
+    MontyScriptCheckError,
+    _probe_monty_script_check_source,
+    resolve_script_check_source,
+)
 from mindroom.reactive_triggers.script_check import check_script_check_access, validate_script_check_source
 from mindroom.reactive_triggers.store import ReactiveTriggerStore
 from mindroom.router.relay import _router_handoff_extra_content
@@ -1319,7 +1323,8 @@ async def test_unsupported_worker_backend_rejected_at_create_and_reenable(tmp_pa
     ("setting", "dedicated", "allow_local", "source", "expected"),
     [
         ("auto", False, False, "poll_tool = tool\n" + _SRC, "monty"),
-        ("auto", True, False, _SRC, "worker"),
+        ("auto", True, False, _SRC, "monty"),
+        ("auto", True, False, "import socket\n" + _SRC, "worker"),
         ("monty", True, False, _SRC, "monty"),
         ("worker", False, False, _SRC, "Route this agent to a worker"),
         ("worker", True, False, "builtins_ref = __builtins__\n" + _SRC, "worker"),
@@ -1373,23 +1378,29 @@ async def test_watch_script_runtime_selection(
 
 
 @pytest.mark.asyncio
-async def test_watch_script_auto_honors_local_execution_override(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Docker configuration does not prevent Monty when local mode overrides placement."""
+async def test_auto_script_check_validates_backend_only_on_fallback(tmp_path: Path) -> None:
+    """An invalid worker backend is irrelevant to Monty, but explained when CPython is needed."""
     pytest.importorskip("pydantic_monty")
-    monkeypatch.setattr(script_manager_module, "background_script_supervision_supported", lambda: False)
     ctx, _ = _make_ctx(
         tmp_path,
-        worker_placement_mode=True,
         allow_local=False,
-        extra_env={"MINDROOM_SANDBOX_EXECUTION_MODE": "local"},
+        extra_env={"MINDROOM_WORKER_BACKEND": "invalid"},
         script_check_runtime="auto",
     )
-    result = await _call(TriggersTools(), ctx, action="watch_script", prompt="Notify", source=_SRC)
-    assert result["status"] == "ok", result
-    assert result["trigger"]["source"]["runtime"] == "monty"
+    _, _, runtime = await resolve_script_check_source(
+        ctx.config,
+        ctx.runtime_paths,
+        ctx.agent_name,
+        AsyncMock(return_value=_SRC.encode()),
+    )
+    assert runtime == "monty"
+    with pytest.raises(ValueError, match="Unsupported worker backend: invalid"):
+        await resolve_script_check_source(
+            ctx.config,
+            ctx.runtime_paths,
+            ctx.agent_name,
+            AsyncMock(return_value=("import socket\n" + _SRC).encode()),
+        )
 
 
 @pytest.mark.asyncio
