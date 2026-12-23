@@ -1,6 +1,5 @@
 @import "tailwindcss";
 @import "../components/glass/liquidGlass.css";
-@import "../components/landing/paintedHouse.css";
 
 @custom-variant dark (&:where(.dark, .dark *));
 
