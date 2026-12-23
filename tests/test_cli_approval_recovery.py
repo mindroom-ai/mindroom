@@ -435,7 +435,7 @@ async def test_cli_worker_follow_up_uses_its_approved_inherited_environment(tmp_
                     progress=None,
                 )
             assert isinstance(result, cli_approval_recovery.CliFollowUpTurn)
-            assert "ran" in result.ctx.transient_enrichment_items[0].text
+            assert "ran" in result.ctx.runtime_context_messages[0].get_content_string()
 
     assert len(contexts) == 2
     assert contexts[-1] == (
@@ -1086,7 +1086,7 @@ async def test_restart_resolves_hidden_call_and_never_replays_parent(
         # The hidden call's own start and completion reach the continued reply live.
         assert published[-1].tool_trace[0].type == "tool_call_completed"
     assert effects == (["exact\nargument"] if executed else [])
-    notice = follow_up.ctx.transient_enrichment_items[0].text
+    notice = follow_up.ctx.runtime_context_messages[0].get_content_string()
     assert "interrupted" in notice
     assert ((control_result if control else "action result") if executed else denial) in notice
     saved = store.get_run("run")
@@ -1289,7 +1289,9 @@ async def test_restart_settles_outer_bash_approval_without_running_it(
     trace = follow_up.presentation.tool_trace
     assert [(entry.tool_call_id, entry.type) for entry in trace] == [("bash", "tool_call_completed")]
     assert not marker.exists()
-    assert ("saved command was not resumed" if approved else denial) in follow_up.ctx.transient_enrichment_items[0].text
+    assert ("saved command was not resumed" if approved else denial) in follow_up.ctx.runtime_context_messages[
+        0
+    ].get_content_string()
 
 
 @pytest.mark.asyncio
@@ -2771,11 +2773,12 @@ async def test_a_chained_cli_approval_recovers_the_folded_wake_on_the_new_model(
     texts = [message.get_content_string() for message in switched.messages]
     assert any("MODEL SWITCH TOOL CALL COMPLETED" in text for text in texts)
     assert all(wake not in text for text in texts)
-    prompt, standing, summary, *_ = [message for message in compacted.messages if message.role != "system"]
+    notice_key = '<item key="cli_approval_recovery"'
+    assert any(notice_key in text for text in texts)
+    assert not any(notice_key in message.get_content_string() for message in compacted.messages)
+    prompt, summary, *_ = [message for message in compacted.messages if message.role != "system"]
     assert "MODEL SWITCH TOOL CALL COMPLETED" in prompt.get_content_string()
-    assert standing.is_turn_context
     assert summary_follows(prompt)
-    assert summary_follows(standing)
     assert is_scope_summary(summary)
     ready = await approve_generation()
     assert ready.approval_id == gen1.approval_id
@@ -2834,10 +2837,11 @@ async def test_a_chained_cli_approval_recovers_the_folded_wake_on_the_new_model(
     _, _, recovered = alternate.requests
     assert instruction.text in system_text(recovered.messages)
     replay = [message for message in recovered.messages if message.role != "system"]
-    assert [(m.content, m.meta, m.is_turn_context) for m in replay[:3]] == [
-        (m.content, m.meta, m.is_turn_context) for m in (prompt, standing, summary)
+    assert [(m.content, m.meta, m.is_turn_context) for m in replay[:2]] == [
+        (m.content, m.meta, m.is_turn_context) for m in (prompt, summary)
     ]
     assert any(
-        not m.from_history and "[SYSTEM NOTICE - CLI APPROVAL RECOVERY]" in m.get_content_string() for m in replay[3:]
+        not m.from_history and "[SYSTEM NOTICE - CLI APPROVAL RECOVERY]" in m.get_content_string() for m in replay[2:]
     )
+    assert sum(notice_key in m.get_content_string() for m in replay) == 1
     assert all(wake not in message.get_content_string() for message in recovered.messages)

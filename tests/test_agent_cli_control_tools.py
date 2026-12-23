@@ -795,7 +795,7 @@ async def test_hidden_child_pause_reuses_native_resume(tmp_path, monkeypatch, mo
                 assert trace[1].result_preview is not None
                 assert "report written" in trace[1].result_preview
                 assert "⏳" not in result.presentation.final_text()
-                assert "child done" in result.ctx.transient_enrichment_items[0].text
+                assert "child done" in result.ctx.runtime_context_messages[0].get_content_string()
         else:
 
             async def run_window():
