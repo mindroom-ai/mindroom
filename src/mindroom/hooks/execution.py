@@ -119,9 +119,6 @@ _pending_judgments: set[asyncio.Task[None]] = set()
 _dropped_judgments = count(1)
 _EMIT_DEPTH: ContextVar[int] = ContextVar("mindroom_hook_emit_depth", default=0)
 
-type _TransformContext = BeforeResponseContext | FinalResponseTransformContext
-type _TransformDraft = ResponseDraft | FinalResponseDraft
-
 
 @dataclass(frozen=True, slots=True)
 class _HookInvocationResult:
@@ -926,18 +923,14 @@ async def emit_transform(
     event_name: str,
     context: BeforeResponseContext,
 ) -> ResponseDraft:
-    """Run transformer hooks serially and return the final draft."""
-    return cast(
-        "ResponseDraft",
-        await _emit_serial_transform(
-            registry,
-            event_name,
-            context,
-            copy_on_write=False,
-            preserve_failed_draft=True,
-            continue_on_cancelled=False,
-        ),
-    )
+    """Run before-response hooks serially and return the final draft, with the changes a failed hook made."""
+    draft = context.draft
+    for hook in await _eligible_hooks(registry, event_name, context):
+        bound = cast("BeforeResponseContext", _bind_hook_context(registry, hook, replace(context, draft=draft)))
+        invocation = await _invoke_hook(hook, bound)
+        # The changes a failed hook made to the draft stay.
+        draft = invocation.value if invocation.succeeded and isinstance(invocation.value, type(draft)) else bound.draft
+    return draft
 
 
 async def emit_final_response_transform(
@@ -945,61 +938,21 @@ async def emit_final_response_transform(
     event_name: str,
     context: FinalResponseTransformContext,
 ) -> FinalResponseDraft:
-    """Run final-response transform hooks serially with best-effort isolation."""
-    return cast(
-        "FinalResponseDraft",
-        await _emit_serial_transform(
-            registry,
-            event_name,
-            context,
-            copy_on_write=True,
-            preserve_failed_draft=False,
-            continue_on_cancelled=True,
-        ),
-    )
-
-
-def _next_transform_draft(
-    current_draft: _TransformDraft,
-    hook_context: _TransformContext,
-    invocation: _HookInvocationResult,
-    *,
-    preserve_failed_draft: bool,
-) -> _TransformDraft:
-    if not invocation.succeeded:
-        return hook_context.draft if preserve_failed_draft else current_draft
-    if isinstance(invocation.value, type(current_draft)):
-        return invocation.value
-    return hook_context.draft
-
-
-async def _emit_serial_transform(
-    registry: HookRegistry,
-    event_name: str,
-    context: _TransformContext,
-    *,
-    copy_on_write: bool,
-    preserve_failed_draft: bool,
-    continue_on_cancelled: bool,
-) -> _TransformDraft:
-    current_draft = context.draft
+    """Run final-response hooks serially and return the final draft, without what a failed or cancelled hook changed."""
+    draft = context.draft
     for hook in await _eligible_hooks(registry, event_name, context):
-        hook_draft = deepcopy(current_draft) if copy_on_write else current_draft
-        hook_context = cast("_TransformContext", _bind_hook_context(registry, hook, replace(context, draft=hook_draft)))
+        bound = cast(
+            "FinalResponseTransformContext",
+            _bind_hook_context(registry, hook, replace(context, draft=deepcopy(draft))),
+        )
         try:
-            invocation = await _invoke_hook(hook, hook_context)
+            invocation = await _invoke_hook(hook, bound)
         except asyncio.CancelledError:
-            if not continue_on_cancelled:
-                raise
-            hook_context.logger.warning(
+            bound.logger.warning(
                 "Hook execution cancelled during best-effort response transform",
                 correlation_id=context.correlation_id,
             )
             continue
-        current_draft = _next_transform_draft(
-            current_draft,
-            hook_context,
-            invocation,
-            preserve_failed_draft=preserve_failed_draft,
-        )
-    return current_draft
+        if invocation.succeeded:
+            draft = invocation.value if isinstance(invocation.value, type(draft)) else bound.draft
+    return draft
