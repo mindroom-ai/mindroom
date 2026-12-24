@@ -20,7 +20,6 @@ from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.auth import AuthorizationConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, ModelPricing, ModelPricingTier
-from mindroom.constants import RuntimePaths, resolve_runtime_paths
 from mindroom.helper_usage import HelperUsageOwner, record_helper_usage
 from mindroom.llm.message_meta import MessageMeta, ModelProvenance
 from mindroom.llm.messages import Message
@@ -51,9 +50,12 @@ from mindroom.usage.stats_storage import (
 from mindroom.usage.storage import SYSTEM_USAGE_ENTITY
 from tests.runtime_fixture_helpers import test_runtime_paths
 from tests.support.sessions import persist_runs, persist_session
+from tests.support.usage import usage_paths
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping
+
+    from mindroom.constants import RuntimePaths
 
 ALICE = "@alice:example.test"
 BOB = "@bob:example.test"
@@ -95,14 +97,6 @@ def _config() -> Config:
     )
 
 
-def _paths(tmp_path: Path) -> RuntimePaths:
-    return resolve_runtime_paths(
-        config_path=tmp_path / "config.yaml",
-        storage_path=tmp_path / "storage",
-        process_env={},
-    )
-
-
 def _source(scope: str = "shared_agent") -> UsageStorageSource:
     agent = None if scope == "team" else "code"
     return UsageStorageSource(
@@ -116,7 +110,7 @@ def _source(scope: str = "shared_agent") -> UsageStorageSource:
 
 
 def _provider(config: Config, tmp_path: Path, model_name: str) -> str:
-    return build_model_provider(config, _paths(tmp_path), model_name).identity.provider
+    return build_model_provider(config, usage_paths(tmp_path), model_name).identity.provider
 
 
 def _run(
@@ -179,7 +173,7 @@ def _wire(
 
 
 def _spend(config: Config, tmp_path: Path) -> object:
-    paths = _paths(tmp_path)
+    paths = usage_paths(tmp_path)
     return collect_monthly_spend(config, paths, NOW, model_prices(config))
 
 
@@ -303,7 +297,7 @@ def test_spend_charges_team_members_and_helpers_to_the_requester(
 def test_spend_prices_usage_recorded_through_session_storage(tmp_path: Path) -> None:
     """Usage written by real session storage must match the price table's model identities."""
     config = _config()
-    paths = _paths(tmp_path)
+    paths = usage_paths(tmp_path)
     model = build_model_provider(config, paths, "astra").identity
     storage = create_session_storage("code", config, paths, None)
     metrics = RunMetrics(
@@ -369,7 +363,7 @@ def test_spend_charges_a_resumed_run_for_its_requests_this_month(
             tiers=[ModelPricingTier(above_input_tokens=100_000, input=5, output=0)],
         ),
     )
-    paths = _paths(tmp_path)
+    paths = usage_paths(tmp_path)
     model = model_identity(config.models[model_name])
     started = int(datetime(2026, 9, 24, tzinfo=UTC).timestamp())
     resumed = int(datetime(2026, 10, 1, tzinfo=UTC).timestamp())
@@ -592,7 +586,7 @@ def test_monthly_spend_uses_supplied_rates_at_retained_request_boundaries(
         input_includes_cache=True,
     )
 
-    assert collect_monthly_spend(config, _paths(tmp_path), NOW, {key: supplied}).spend_usd == {
+    assert collect_monthly_spend(config, usage_paths(tmp_path), NOW, {key: supplied}).spend_usd == {
         ALICE: pytest.approx(0.64),
     }
 
@@ -603,7 +597,7 @@ async def test_anthropic_memory_extraction_charges_and_exports_one_request(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     config = _config()
-    paths = _paths(tmp_path)
+    paths = usage_paths(tmp_path)
     model = "claude-sonnet-5-6"
     config.models["extraction"] = ModelConfig(
         provider="anthropic",
@@ -687,7 +681,7 @@ def test_retained_dispatch_keeps_billable_request_boundaries(
     identity = model_identity(sdk_model)
     key = (identity.provider, identity.id)
     run = _requested_run("sdk", (NOW, key, total_input))
-    paths = _paths(tmp_path)
+    paths = usage_paths(tmp_path)
     if known_inputs is None:
         # Older sessions may have a dated snapshot but no attempts at all.
         _wire(monkeypatch, {_source(): (run,)})
@@ -730,7 +724,7 @@ def test_retained_dispatch_keeps_billable_request_boundaries(
 def test_spend_matches_pricing_the_full_admin_report(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Collecting only per-requester daily usage prices exactly what the admin report's daily rows hold."""
     config = _config()
-    paths = _paths(tmp_path)
+    paths = usage_paths(tmp_path)
     astra = (_provider(config, tmp_path, "astra"), "gpt-6-astra")
     luna = (_provider(config, tmp_path, "luna"), "gpt-6-luna")
     local = (_provider(config, tmp_path, "local"), "qwen3.8:27b")
@@ -883,7 +877,7 @@ def test_retained_tiers_price_requests_not_daily_totals(
         "mindroom.usage.stats.iter_usage_storage_rows",
         lambda *_a, **_kw: iter([_usage_row(source, run)]),
     )
-    paths = _paths(tmp_path)
+    paths = usage_paths(tmp_path)
     (day,), _ = _daily_usage(config, (source,))
     (model,) = day.model_breakdown
     assert model.cost_usd == pytest.approx(expected)
@@ -925,7 +919,7 @@ def test_live_and_scans_keep_attempts_alongside_logical_usage(
         output=2,
         tiers=[ModelPricingTier(above_input_tokens=100 if logical_input < 200 else 100_000, input=5, output=10)],
     )
-    paths = _paths(tmp_path)
+    paths = usage_paths(tmp_path)
     key = (_provider(config, tmp_path, "astra"), "gpt-6-astra")
     totals = TokenCounts(input_tokens=logical_input, output_tokens=calls_with_tokens[0][1]).with_totals()
     calls = [
@@ -985,7 +979,7 @@ def test_reconciled_retained_request_exports_beside_extra_interrupted_spend(
 ) -> None:
     config = _config()
     config.models["astra"].pricing = ModelPricing(input=1, output=2)
-    paths = _paths(tmp_path)
+    paths = usage_paths(tmp_path)
     key = (_provider(config, tmp_path, "astra"), "gpt-6-astra")
     run = _requested_run("mixed", (NOW, key, 100))
     completed = ProviderCall(
@@ -1092,7 +1086,7 @@ def test_reconciled_retained_claude_requests_keep_matched_proof(
     interrupted = replace(singleton, provider_attempt_id="extra-spend", outcome="interrupted")
     _wire(monkeypatch, {_source(): (replace(run, provider_calls=(singleton, split, legacy, interrupted)),)})
 
-    report = collect_admin_usage(config=_config(), runtime_paths=_paths(tmp_path), include_requests=True)
+    report = collect_admin_usage(config=_config(), runtime_paths=usage_paths(tmp_path), include_requests=True)
     assert [(row.created_at, row.totals.input_tokens) for row in report.request_breakdown] == [
         (split_at.timestamp(), 60),
         (split_at.timestamp(), 100),
@@ -1135,7 +1129,7 @@ def test_equal_sized_dispatches_keep_their_own_completion_dates(
     )
     source = _source()
     _wire(monkeypatch, {source: (replace(run, provider_calls=(long, short)),)})
-    paths = _paths(tmp_path)
+    paths = usage_paths(tmp_path)
     days, _ = _daily_usage(config, (source,))
     assert [day.date for day in days] == ["2026-09-30", "2026-10-01"]
     assert [day.model_breakdown[0].cost_usd for day in days] == pytest.approx([0.12, 0.60])
@@ -1206,7 +1200,7 @@ def test_retained_revalues_corrected_dispatch_but_live_honors_settled_quote(
     run = replace(_requested_run("corrected", (NOW, key, 120_000)), provider_calls=calls)
     source = _source()
     _wire(monkeypatch, {source: (run,)})
-    paths = _paths(tmp_path)
+    paths = usage_paths(tmp_path)
     assert collect_monthly_spend(config, paths, NOW, prices).spend_usd == {ALICE: pytest.approx(0.36)}
     (day,), _ = _daily_usage(config, (source,))
     assert day.model_breakdown[0].cost_usd == pytest.approx(0.36)
@@ -1214,7 +1208,7 @@ def test_retained_revalues_corrected_dispatch_but_live_honors_settled_quote(
 
 def test_all_admin_views_share_one_dated_interpretation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     config = _config()
-    paths = _paths(tmp_path)
+    paths = usage_paths(tmp_path)
     run = _requested_run("only", (NOW, ("OpenAI", "gpt-6-astra"), 120_000))
     _wire(monkeypatch, {_source(): (run,)})
     seen = []

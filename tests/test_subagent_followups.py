@@ -1,4 +1,4 @@
-"""Subagent follow-ups retain history and native approval ownership."""
+"""Subagent follow-ups retain history and scope."""
 
 from __future__ import annotations
 
@@ -18,11 +18,11 @@ from mindroom.config.models import BackgroundToolJobsConfig, DefaultsConfig, Mod
 from mindroom.constants import subagent_sessions_dir
 from mindroom.custom_tools.delegate import DelegateTools
 from mindroom.delegation import sessions
-from mindroom.delegation.recovery import load_settled_subagent
-from mindroom.delegation.state import DelegationState
 from mindroom.durable_write import write_json_file_durable
+from mindroom.history.session_context import create_scope_session_storage
+from mindroom.history.types import HistoryScope
 from mindroom.llm.runs import RunStatus
-from mindroom.response_turn import PausedAttempt
+from mindroom.response_turn import CompletedApprovalRun, PausedAttempt
 from mindroom.tool_jobs.instances import pin_background_tool_jobs
 from mindroom.tool_jobs.runtime import register_background_runtime
 from mindroom.tool_system.runtime_context import tool_runtime_context
@@ -33,7 +33,7 @@ from tests.delegation_helpers import (
     ScriptedAgents,
     _delegate_runtime_context,
     _runtime_paths,
-    _saved_approval_calls,
+    approval_calls_for,
     approval_executor,
     default_delegation_executor,
     direct_failure_text,
@@ -130,16 +130,16 @@ def test_child_scratch_does_not_replace_worker_tmpdir(tmp_path: Path, placement:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("execution", ["direct", "native", "team", "excluded"])
+@pytest.mark.parametrize("execution", ["direct", "inline", "team", "excluded"])
 @pytest.mark.parametrize("model", [None, "alternate"])
-async def test_followup_reuses_child_history_after_parent_reconstruction(  # noqa: C901, PLR0915
+async def test_followup_reuses_child_history_after_parent_reconstruction(  # noqa: PLR0915
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     execution: str,
     model: str | None,
 ) -> None:
     """A new parent/toolkit can continue the same child and obtain a separate audit turn."""
-    native = execution != "direct"
+    in_loop = execution != "direct"
     config = Config(
         background_tool_jobs=BackgroundToolJobsConfig(enabled=execution == "excluded", exclude_toolkits=["delegate"]),
         agents={"leader": AgentConfig(display_name="Leader", delegate_to=["leader"], tools=["calculator"])},
@@ -151,9 +151,9 @@ async def test_followup_reuses_child_history_after_parent_reconstruction(  # noq
         },
         memory={"backend": "none"},
         tool_approval={
-            "rules": [{"match": name, "action": "require_approval"} for name in ("calculate", "continue_subagent")],
+            "rules": [{"match": name, "action": "require_approval"} for name in ("continue_subagent",)],
         }
-        if native
+        if in_loop
         else {},
     )
     paths = _runtime_paths(tmp_path)
@@ -182,7 +182,7 @@ async def test_followup_reuses_child_history_after_parent_reconstruction(  # noq
             execution_identity=identity,
             delegation_executor=default_delegation_executor(),
         )
-        if not native:
+        if not in_loop:
             if name == "run_subagent":
                 direct_result = await toolkit.run_subagent(task=str(args["task"]), model=model)
             else:
@@ -208,29 +208,9 @@ async def test_followup_reuses_child_history_after_parent_reconstruction(  # noq
                 if execution == "team"
                 else await respond("leader", "Work", **options, run_id=run_id)
             )
-            pause_count = 0
-            while isinstance(reply, PausedAttempt):
-                pause_count += 1
-                assert pause_count <= 2
-                state = DelegationState.from_metadata(stored_run(entity, run_id, **options).metadata)
-                assert state.pending_agent_name == "leader"
-                if state.pending_child_id is not None:
-                    paused_child = state.children[0]
-                    handle_path = paths.storage_root / "subagent_sessions" / f"{paused_child.subagent_id}.json"
-                    handle = json.loads(handle_path.read_text())
-                    handle["child"]["status"] = "running"
-                    handle_path.write_text(json.dumps(handle))
-                    restored = await load_settled_subagent(
-                        str(paused_child.subagent_id),
-                        # A team member's subagent belongs to the member answering through the team.
-                        owner=replace(identity, transport_agent_name="squad") if execution == "team" else identity,
-                        config=config,
-                        runtime_paths=paths,
-                        depth=0,
-                    )
-                    assert restored.status == "paused"
-                    assert restored.model_name == (model or "default")
-                approvals = _saved_approval_calls(state)
+            if name == "continue_subagent":
+                assert isinstance(reply, PausedAttempt)
+                approvals = approval_calls_for(reply, default_agent="leader", toolkit_names={name: "delegate"})
                 decisions = {call.tool_call_id: True for call in approvals}
                 if execution == "team":
                     resumed = await resume_team("squad", reply, approvals, **options, decisions=decisions)
@@ -243,15 +223,24 @@ async def test_followup_reuses_child_history_after_parent_reconstruction(  # noq
                         **options,
                         decisions=decisions,
                     )
-                reply = resumed if isinstance(resumed, PausedAttempt) else resumed.response_text
-            assert pause_count == (2 if name == "continue_subagent" else 0)
+                assert isinstance(resumed, CompletedApprovalRun)
+            else:
+                assert isinstance(reply, str)
             record = stored_run(entity, run_id, **options)
             assert record.status is RunStatus.completed
             if runtime is not None:
                 assert await runtime.list_jobs(owner=identity, depth=0) == []
             if execution == "team":
-                delegated = DelegationState.from_metadata(record.metadata).children[0]
-                return f"{delegated.result}\nSubagent ID: {delegated.subagent_id}"
+                store = create_scope_session_storage(
+                    scope=HistoryScope(kind="team", scope_id=entity),
+                    config=config,
+                    runtime_paths=paths,
+                    execution_identity=identity,
+                )
+                session = store.load_session(identity.session_id)
+                assert session is not None
+                [member] = [run for run in session.runs if run.parent_run_id == record.run_id]
+                return next(str(tool.result) for tool in member.tools or () if tool.tool_name == name)
             return next(str(tool.result) for tool in record.tools or () if tool.tool_name == name)
         finally:
             if runtime is not None:
@@ -266,6 +255,7 @@ async def test_followup_reuses_child_history_after_parent_reconstruction(  # noq
         handle_path = paths.storage_root / "subagent_sessions" / f"{subagent_id}.json"
         handle = json.loads(handle_path.read_text())
         handle["child"]["status"] = "running"
+        handle["child"]["parent_requirement_id"] = "retired-parent-wait"
         handle["child"]["result"] = None
         handle_path.write_text(json.dumps(handle))
         second = await invoke("continue_subagent", subagent_id=subagent_id, message="Recall the word and add 1 + 2")

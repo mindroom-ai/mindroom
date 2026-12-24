@@ -16,7 +16,6 @@ from structlog.testing import capture_logs
 
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
-from mindroom.config.plugin import PluginEntryConfig
 from mindroom.constants import HOOK_MESSAGE_RECEIVED_DEPTH_KEY, ORIGINAL_SENDER_KEY, ROUTER_AGENT_NAME
 from mindroom.hooks.context import (
     AfterAnswerContext,
@@ -65,6 +64,7 @@ from mindroom.tool_system.runtime_context import custom_event_scope, emit_custom
 from tests.authorization_helpers import (
     make_test_tool_runtime_context,
 )
+from tests.bot_helpers import _hook_plugin as _plugin
 from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
     make_conversation_reader_mock,
@@ -90,20 +90,6 @@ def _config(tmp_path: Path) -> Config:
         ),
         runtime_paths,
     )
-
-
-def _plugin(name: str, callbacks: list[object], settings: dict[str, object] | None = None) -> object:
-    return type(
-        "PluginStub",
-        (),
-        {
-            "name": name,
-            "discovered_hooks": tuple(callbacks),
-            "discovered_automations": (),
-            "entry_config": PluginEntryConfig(path=f"./plugins/{name}", settings=settings or {}),
-            "plugin_order": 0,
-        },
-    )()
 
 
 def _envelope(
@@ -416,8 +402,8 @@ async def test_emit_collect_discards_failed_hook_items(
 
 
 @pytest.mark.asyncio
-async def test_emit_transform_keeps_previous_draft_when_one_hook_fails(tmp_path: Path) -> None:
-    """Transformer failures should not discard changes from earlier hooks."""
+async def test_emit_transform_keeps_draft_changes_when_one_hook_fails(tmp_path: Path) -> None:
+    """A failed before-response hook keeps the changes of earlier hooks and those it made before failing."""
 
     @hook(EVENT_MESSAGE_BEFORE_RESPONSE, priority=10)
     async def append_one(ctx: BeforeResponseContext) -> None:
@@ -425,7 +411,7 @@ async def test_emit_transform_keeps_previous_draft_when_one_hook_fails(tmp_path:
 
     @hook(EVENT_MESSAGE_BEFORE_RESPONSE, priority=20)
     async def fail_midway(ctx: BeforeResponseContext) -> None:
-        del ctx
+        ctx.draft.response_text += " two"
         raise RuntimeError
 
     @hook(EVENT_MESSAGE_BEFORE_RESPONSE, priority=30)
@@ -436,7 +422,7 @@ async def test_emit_transform_keeps_previous_draft_when_one_hook_fails(tmp_path:
 
     result = await emit_transform(registry, EVENT_MESSAGE_BEFORE_RESPONSE, _before_response_context(tmp_path))
 
-    assert result.response_text == "start one three"
+    assert result.response_text == "start one two three"
 
 
 @pytest.mark.asyncio

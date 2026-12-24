@@ -543,7 +543,6 @@ class MatrixDeliveryView(_MembershipEpochView):
         result: Mapping[str, object] | None = None,
         event_type: str = "m.room.message",
         edits_event_id: str | None = None,
-        permanent_failure_reason: str | None = None,
     ) -> str | None:
         """Record delivery intent, or refuse it as an answer to a membership that ended.
 
@@ -564,7 +563,6 @@ class MatrixDeliveryView(_MembershipEpochView):
             response_intent=response_intent,
             result=result,
             edits_event_id=edits_event_id,
-            permanent_failure_reason=permanent_failure_reason,
         )
 
     async def enqueue_final_answer(
@@ -579,7 +577,6 @@ class MatrixDeliveryView(_MembershipEpochView):
         result: Mapping[str, object] | None = None,
         event_type: str = "m.room.message",
         edits_event_id: str | None = None,
-        permanent_failure_reason: str | None = None,
     ) -> FinalAnswerEnqueue | None:
         """Record a non-AI FINAL answer and hand its turn from the journal to the outbox, in one transaction.
 
@@ -600,7 +597,6 @@ class MatrixDeliveryView(_MembershipEpochView):
             response_intent=response_intent,
             result=result,
             edits_event_id=edits_event_id,
-            permanent_failure_reason=permanent_failure_reason,
             turn_key=turn_key,
         )
 

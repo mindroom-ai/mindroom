@@ -12,12 +12,12 @@ import httpx
 import nio
 import pytest
 
-from mindroom.agent_cli.delegation import approval_calls_for_cli_pause
 from mindroom.agent_cli.events import emit_cli_suspension
 from mindroom.agent_cli.minimal_agent import prepare_minimal_catalog
 from mindroom.agent_cli.protocol import ToolCallOperation
 from mindroom.agent_loop.spec import RunContext
 from mindroom.ai import ai_response
+from mindroom.approval.response import identify_approval_tools, plan_approval_calls
 from mindroom.approval.tool_owners import authorize_prepared_tool_call
 from mindroom.authorization import is_sender_allowed_for_responder
 from mindroom.bot_runtime_view import BotRuntimeState
@@ -58,7 +58,7 @@ from tests.access_schema_support import (
     member_event,
     with_responder_access,
 )
-from tests.approval_continuation_helpers import approval_continuation
+from tests.approval_continuation_helpers import approval_continuation, decided_calls
 from tests.auxiliary_shell_helpers import (  # noqa: F401 - pytest fixtures
     _room_granted_reply,
     _shell,
@@ -551,6 +551,15 @@ async def test_approved_auxiliary_shell_and_followup_use_the_rebuilt_worker(  # 
             assert not posts
             assert (paused.cli_call is not None) is minimal
             assert paused.tools[0].tool_args == initial
+            plan = await plan_approval_calls(
+                identify_approval_tools(paused, default_agent_name="code"),
+                config=config,
+                runtime_paths=paths,
+                requester_id=reply.requester_id,
+                toolkit_owners=paused.toolkit_owners,
+                room_id=reply.room_id,
+                thread_id=reply.resolved_thread_id,
+            )
             continuation = approval_continuation(
                 run_id=paused.run_id,
                 session_id=reply.session_id,
@@ -562,12 +571,7 @@ async def test_approved_auxiliary_shell_and_followup_use_the_rebuilt_worker(  # 
                 state="claimed",
                 origin=origin,
                 cli_call=paused.cli_call,
-                calls=approval_calls_for_cli_pause(
-                    paused,
-                    "code",
-                    tuple(RunRequirement(replace(wait.tool_execution, confirmed=True)) for wait in paused.requirements),
-                    paths,
-                ),
+                calls=decided_calls(plan.calls, {tool.tool_call_id: True for tool in plan.tools}),
             )
             journal = EventJournalStore.open_sqlite(tmp_path / "approval.sqlite3")
             try:

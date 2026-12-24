@@ -6,15 +6,12 @@ from __future__ import annotations
 
 import copy
 import json
-from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 import pytest
-from google.oauth2.credentials import Credentials as GoogleOAuthCredentials
 from googleapiclient.errors import HttpError
 from httplib2 import Response
 
-from mindroom import constants
 from mindroom import tools as _mindroom_tools  # noqa: F401  # registers built-in tool metadata
 from mindroom.config.main import Config
 from mindroom.credentials.manager import CredentialsManager
@@ -22,37 +19,12 @@ from mindroom.custom_tools.google_docs import GoogleDocsTools
 from mindroom.oauth.google import google_oauth_provider
 from mindroom.tool_system.tool_access import validate_tool_arguments
 from mindroom.tool_system.toolkits import rename_toolkit_functions
-from mindroom.tool_system.worker_routing import ToolExecutionIdentity, resolve_worker_target
 from tests.agent_tool_helpers import toolkit_offers
+from tests.google_test_support import FakeGoogleRequest, runtime_paths, valid_credentials, worker_target
 from tests.oauth_test_utils import publish_oauth_credentials
 
 if TYPE_CHECKING:
     from pathlib import Path
-
-    from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
-
-
-def _valid_credentials() -> GoogleOAuthCredentials:
-    return GoogleOAuthCredentials(
-        token="valid-access-token",  # noqa: S106
-        refresh_token="valid-refresh-token",  # noqa: S106
-        token_uri="https://oauth2.googleapis.com/token",  # noqa: S106
-        client_id="client-id",
-        client_secret="client-secret",  # noqa: S106
-        scopes=("scope",),
-        expiry=datetime(2100, 1, 1, tzinfo=UTC),
-    )
-
-
-class _FakeDocsRequest:
-    def __init__(self, response: dict[str, object], error: Exception | None = None) -> None:
-        self._response = response
-        self._error = error
-
-    def execute(self) -> dict[str, object]:
-        if self._error is not None:
-            raise self._error
-        return self._response
 
 
 class _FakeDocumentsResource:
@@ -62,18 +34,18 @@ class _FakeDocumentsResource:
         self.batch_update_calls: list[dict[str, object]] = []
         self.batch_update_error: Exception | None = None
 
-    def create(self, *, body: dict[str, object]) -> _FakeDocsRequest:
+    def create(self, *, body: dict[str, object]) -> FakeGoogleRequest:
         self.create_bodies.append(body)
-        return _FakeDocsRequest(
+        return FakeGoogleRequest(
             {
                 "documentId": "created-doc",
                 "title": body["title"],
             },
         )
 
-    def get(self, **kwargs: object) -> _FakeDocsRequest:
+    def get(self, **kwargs: object) -> FakeGoogleRequest:
         self.get_calls.append(kwargs)
-        return _FakeDocsRequest(
+        return FakeGoogleRequest(
             {
                 "documentId": kwargs["documentId"],
                 "title": "Plan",
@@ -102,9 +74,9 @@ class _FakeDocumentsResource:
             },
         )
 
-    def batchUpdate(self, **kwargs: object) -> _FakeDocsRequest:  # noqa: N802
+    def batchUpdate(self, **kwargs: object) -> FakeGoogleRequest:  # noqa: N802
         self.batch_update_calls.append(kwargs)
-        return _FakeDocsRequest(
+        return FakeGoogleRequest(
             {
                 "documentId": kwargs["documentId"],
                 "replies": [{"replaceAllText": {"occurrencesChanged": 2}}],
@@ -121,35 +93,12 @@ class _FakeDocsService:
         return self.documents_resource
 
 
-def _runtime_paths(tmp_path: Path, extra_env: dict[str, str] | None = None) -> constants.RuntimePaths:
-    return constants.resolve_runtime_paths(
-        storage_path=tmp_path / "mindroom_data",
-        process_env={
-            "MINDROOM_PUBLIC_URL": "https://mindroom.example.test",
-            **(extra_env or {}),
-        },
-    )
-
-
-def _worker_target() -> ResolvedWorkerTarget:
-    identity = ToolExecutionIdentity(
-        channel="matrix",
-        agent_name="general",
-        requester_id="@alice:example.org",
-        room_id="!room:example.org",
-        thread_id=None,
-        resolved_thread_id=None,
-        session_id=None,
-    )
-    return resolve_worker_target("user_agent", "general", execution_identity=identity)
-
-
 def _connected_tool(tmp_path: Path, **kwargs: object) -> tuple[GoogleDocsTools, _FakeDocsService]:
     tool = GoogleDocsTools(
-        runtime_paths=_runtime_paths(tmp_path),
+        runtime_paths=runtime_paths(tmp_path),
         credentials_manager=CredentialsManager(tmp_path / "credentials"),
         worker_target=None,
-        creds=_valid_credentials(),
+        creds=valid_credentials("scope"),
         **kwargs,
     )
     service = _FakeDocsService()
@@ -159,9 +108,9 @@ def _connected_tool(tmp_path: Path, **kwargs: object) -> tuple[GoogleDocsTools, 
 
 def test_google_docs_missing_credentials_returns_scoped_connect_instruction(tmp_path: Path) -> None:
     tool = GoogleDocsTools(
-        runtime_paths=_runtime_paths(tmp_path),
+        runtime_paths=runtime_paths(tmp_path),
         credentials_manager=CredentialsManager(tmp_path / "credentials"),
-        worker_target=_worker_target(),
+        worker_target=worker_target(),
     )
 
     result = json.loads(tool.google_docs_read("document-id"))
@@ -182,7 +131,7 @@ def test_google_docs_tokens_stay_separate_from_dashboard_settings(tmp_path: Path
         worker_target=None,
     )
     tool = GoogleDocsTools(
-        runtime_paths=_runtime_paths(tmp_path),
+        runtime_paths=runtime_paths(tmp_path),
         credentials_manager=manager,
         worker_target=None,
     )
@@ -729,7 +678,7 @@ def test_google_docs_agent_config_accepts_inline_operation_flags() -> None:
 def test_google_docs_service_account_env_uses_primary_runtime_auth(tmp_path: Path) -> None:
     service_account_path = tmp_path / "service-account.json"
     tool = GoogleDocsTools(
-        runtime_paths=_runtime_paths(
+        runtime_paths=runtime_paths(
             tmp_path,
             {"GOOGLE_SERVICE_ACCOUNT_FILE": str(service_account_path)},
         ),

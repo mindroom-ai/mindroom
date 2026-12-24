@@ -72,7 +72,6 @@ def enqueue_delivery(
     response_intent: Mapping[str, object] | None = None,
     result: Mapping[str, object] | None,
     edits_event_id: str | None,
-    permanent_failure_reason: str | None = None,
     edit_target_pending: bool = False,
     reply_id: str | None = None,
     span_id: str | None = None,
@@ -149,7 +148,6 @@ def enqueue_delivery(
         result=result,
         edits_event_id=edits_event_id,
         edit_target_pending=edit_target_pending,
-        permanent_failure_reason=permanent_failure_reason,
         reply_id=reply_id,
         span_id=span_id,
         reply_sequence=reply_sequence,
@@ -169,7 +167,6 @@ def enqueue_final_answer(
     response_intent: Mapping[str, object] | None = None,
     result: Mapping[str, object] | None,
     edits_event_id: str | None,
-    permanent_failure_reason: str | None,
     turn_key: str | None,
 ) -> FinalAnswerEnqueue | None:
     """Record a FINAL answer and settle what its bound turn answers; a refusal settles nothing.
@@ -190,7 +187,6 @@ def enqueue_final_answer(
         response_intent=response_intent,
         result=result,
         edits_event_id=edits_event_id,
-        permanent_failure_reason=permanent_failure_reason,
     )
     if transaction_id is None:
         return None

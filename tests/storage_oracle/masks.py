@@ -24,7 +24,6 @@ from dataclasses import dataclass, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, override
 
-from mindroom.delegation.state import DELEGATION_STATE_KEY
 from mindroom.history.storage import has_queued_force_compaction
 from mindroom.llm.messages import Message, is_queued_notice_message
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
@@ -50,7 +49,6 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
     from pathlib import Path
 
-    from mindroom.delegation.state import DelegationState
     from mindroom.history.interrupted_replay import InterruptedReplaySnapshot
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.session_storage.types import ConversationSession
@@ -59,8 +57,17 @@ if TYPE_CHECKING:
     from tests.storage_oracle.determinism import Determinism
 
 
+RETIRED_DELEGATION_MASKS = {
+    "external_wait_flag_not_read": "Tool rows drop external_execution_required; the loop no longer waits for a "
+    "delegation result supplied from outside the call",
+    "delegation_snapshot_not_read": "Run metadata drops mindroom_delegation; child progress and approvals no longer "
+    "resume from a snapshot on the parent run",
+}
+
+
 # Each deliberate difference, by name, and where the design decides it.
 MASKS: dict[str, str] = {
+    **RETIRED_DELEGATION_MASKS,
     "tables_exist_at_open": "spec v4 3.13: opening a store creates every table",
     "outcome_names": "the v2 operations name their results differently; no behavior changes",
     "visible_run_is_final": "spec v4 3.15, row 1: any visible run is final for P1",
@@ -71,10 +78,7 @@ MASKS: dict[str, str] = {
     "history_copies_not_stored": "spec v4 3.15, row 6",
     "fold_stores_cancelled_row": "spec v4 3.15, row 7",
     "first_stored_by_fold_sorts_at_fold": "spec v4 3.15, row 8",
-    "minimal_mode_delegation_patches_checkpoint": "spec v4 3.15, row 10",
     "stored_copy_hides_folded_messages": "spec v4 3.15, row 11",
-    "delegation_state_is_a_key_patch": "spec v4 3.6 and 3.7 (v4 change 2): a record that is not paused, or is final, "
-    "gets only its delegation key; 3.15 lists only the minimal-mode case",
     "folded_calls_go_with_their_run": "not in spec v4: a discarded or retired fold owner's folded calls go with its "
     "message rows, while its fold row stays",
     "force_request_only_in_metadata": "decision 5 (W9): a manual compaction request is only the metadata flag, with no "
@@ -91,7 +95,7 @@ MASKS: dict[str, str] = {
     "summary_requests_name_their_model": "#3109 item 6: a compaction summary's usage row names the model that answered "
     "its request, as its run does",
     "paused_calls_stored_once": "#3106 item 2: a run stores each paused call once, as its tool execution, and no "
-    "requirements beside it; a converted delegation call keeps its requirement's id as its pause id",
+    "requirements beside it",
     "resumes_leave_out_the_paused_reply_s_notice": "#3108: a paused run's resume request leaves out the queued-message "
     "notice the paused run holds, which the reply that paused was given",
     "queued_notices_stored_once": "#3108: a reply stores each queued-message notice once, as its run held it; nothing "
@@ -100,7 +104,6 @@ MASKS: dict[str, str] = {
     "seen, so a redaction no longer rewrites the metadata to drop them",
 }
 _NON_VISIBLE = frozenset(NON_VISIBLE_RUN_STATUS_VALUES)
-_MISSING = object()
 # Where the Agno-layout store's runtime also queued a manual compaction request: a list of scope keys in the state.
 _PENDING_KEY = "mindroom_pending_compaction_scope_keys"
 
@@ -304,9 +307,8 @@ class MaskedBackend(StoreBackend):
         self.fold_rows: set[str] = set()
         self.orphans: dict[str, dict[str, Any]] = {}
         self.placed: dict[str, float] = {}
-        # Changes only the v2 store made: reply links, delegation keys, and interrupted records of covered runs.
+        # Changes only the v2 store made: reply links and interrupted records of covered runs.
         self.link_only: set[str] = set()
-        self.delegation_only: dict[str, object] = {}
         self.replaced_covered: dict[str, dict[str, Any]] = {}
         # The Agno-layout store's queued request: per session by ``id``, in the stored row, and the latest time only
         # its writes moved the row's update time to.
@@ -405,7 +407,6 @@ class MaskedBackend(StoreBackend):
             self.old_messages,
             self.embedded,
             self.placed,
-            self.delegation_only,
             self.replaced_covered,
         ):
             for run_id in [run_id for run_id in held if run_id not in rows]:
@@ -596,49 +597,6 @@ class MaskedBackend(StoreBackend):
         return self._old_notice_rewrite(notice_rewrites.recover(self._old_view_runs(session.runs)))
 
     @override
-    def persist_delegation(self, session: ConversationSession, record: AnyRunRecord, state: DelegationState) -> object:
-        run_id, paused = record.run_id, record.status is RunStatus.paused
-        stored = self.store.get_run(run_id)
-        key_before = (stored.metadata or {}).get(DELEGATION_STATE_KEY, _MISSING) if stored is not None else _MISSING
-        covered, fenced = self._covered(run_id), self._fenced(record)
-        result = self._persist_delegation(session, record, state)
-        if result == "written":
-            self._wrote(record)
-            return None
-        if result == "removed" or fenced:
-            return None
-        if covered:
-            # The old store refused the whole save as frozen; the v2 store patched the key onto the final run.
-            patched = self.store.get_run(run_id)
-            assert patched is not None
-            assert (patched.metadata or {})[DELEGATION_STATE_KEY] == state.to_dict()
-            self.delegation_only.setdefault(run_id, key_before)
-            self.used.add("delegation_state_is_a_key_patch")
-            return None
-        reason = f"the Agno-layout store saved {run_id}'s delegation record whole over what it held"
-        if paused:
-            # P1 refused a paused copy of a visible run, which the old store wrote over it.
-            self._diverge("visible_run_is_final", reason)
-        elif record.status is RunStatus.running:
-            # The checkpoint row keeps its status and messages, and gains the delegation key.
-            checkpoint = self.store.get_run(run_id)
-            assert checkpoint is not None
-            assert checkpoint.status is not RunStatus.running
-            assert (checkpoint.metadata or {})[DELEGATION_STATE_KEY] == state.to_dict()
-            self._diverge(
-                "minimal_mode_delegation_patches_checkpoint",
-                f"the live record of {run_id} replaced its checkpoint row in the Agno-layout store",
-            )
-        elif not result:
-            self._diverge("delegation_state_is_a_key_patch", f"the Agno-layout store stored {run_id} again")
-        else:
-            written = {**record.to_dict(), "messages": _old_kept(_dicts(record), record.status.value)}
-            if self._old_list_entry(run_id) != self._old_requirements(written):
-                self._diverge("delegation_state_is_a_key_patch", reason)
-            self.used.add("delegation_state_is_a_key_patch")
-        return None
-
-    @override
     def save_interrupted(
         self,
         session: ConversationSession,
@@ -815,12 +773,6 @@ class MaskedBackend(StoreBackend):
         metadata = data.get("metadata")
         if run_id in self.link_only and isinstance(metadata, dict):
             metadata.pop(MATRIX_RESPONSE_EVENT_ID_METADATA_KEY, None)
-        if run_id in self.delegation_only and isinstance(metadata, dict):
-            old_key = self.delegation_only[run_id]
-            if old_key is _MISSING:
-                metadata.pop(DELEGATION_STATE_KEY, None)
-            else:
-                metadata[DELEGATION_STATE_KEY] = old_key
         return self._old_requirements(data)
 
     def _old_requirements(self, data: dict[str, Any]) -> dict[str, Any]:
@@ -828,14 +780,8 @@ class MaskedBackend(StoreBackend):
 
         The driver's names give them: an agent run's latest gated call, as ``<call id>.req``; a member run's one gated
         call, as ``<run id>.req``; and a team run that paused on a member, a copy of that member's call naming the
-        member, approved once the team run no longer waits. The old store's delegation state listed its pending
-        calls a second time, and the driver's states list none.
+        member, approved once the team run no longer waits.
         """
-        state = (data.get("metadata") or {}).get(DELEGATION_STATE_KEY)
-        if isinstance(state, dict) and "pending_requirements" not in state:
-            assert state["pending_tools"] == []
-            state["pending_requirements"] = []
-            self.used.add("paused_calls_stored_once")
         for member in data.get("member_responses") or []:
             self._old_requirements(member)
         tools = data.get("tools") or []
@@ -1067,4 +1013,4 @@ class MaskedBackend(StoreBackend):
         return dict(sorted(folded.items()))
 
 
-__all__ = ["MASKS", "Diverged", "MaskedBackend", "untag_summary_requests"]
+__all__ = ["MASKS", "RETIRED_DELEGATION_MASKS", "Diverged", "MaskedBackend", "untag_summary_requests"]

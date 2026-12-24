@@ -242,13 +242,6 @@ type AfterToolBatchHook = Callable[[list[Message], Sequence[Message]], Awaitable
 type TurnProgressHook = Callable[[LoopState], None]
 
 
-class RunStartHook(Protocol):
-    """Observe a run before its tools connect."""
-
-    def __call__(self, record: AnyRunRecord, run: RunContext, /, *, resuming: bool) -> None:
-        """Prepare the run record, including on a resume."""
-
-
 class LoopEndHook(Protocol):
     """Observe the live messages and record before the caller persists them."""
 
@@ -304,8 +297,6 @@ class TurnLoopControl(Protocol):
 class LoopHooks:
     """The extension points of one loop, each fired at a fixed stage.
 
-    - ``on_run_start``: called with the record and run after restoring the call budget and before connecting tools,
-      with ``resuming`` distinguishing a resume from a new run.
     - ``before_request``: awaited in order before every model request, after the request cap; a hook may rewrite
       ``state.messages`` in place (mid-turn compaction), append to them (the approval receipt), or end the loop
       (participation, the skill review's budget).
@@ -352,7 +343,6 @@ class LoopHooks:
       messages, record, and run, with flags for pauses, interruptions, and whether trailing results are still unsent.
     """
 
-    on_run_start: RunStartHook | None = None
     before_request: tuple[BeforeRequestHook, ...] = ()
     rewrite_request: RewriteRequestHook | None = None
     optional_input: OptionalInputHook | None = None
@@ -1000,7 +990,7 @@ async def _dispatch_waves(
                     if hooks.after_partial_dispatch is not None and (remaining or stage < max(waves)):
                         await hooks.after_partial_dispatch(state, executed)
             if any(call.execution.is_paused for call in wave) or any(
-                id(req.tool_execution) not in native_gates and not req.is_resolved()
+                id(req.tool_execution) not in native_gates and req.needs_confirmation
                 for req in state.record.requirements
             ):
                 break
@@ -1054,11 +1044,9 @@ async def _answer_resumed(
 ) -> AsyncIterator[ToolStarted | ToolProgress | ToolCompleted | TextDelta]:
     """Answer the requirements a resume decided, in order, as the rest of the batch the run paused in.
 
-    Approved calls run from their stored arguments and announce themselves as tool events, unless the resumed turn
-    disables tools, in which case they report a refusal without dispatching. Denied calls were reported at run start
-    and answer with their note; external results answer as they are. Calls that ran and external results count toward
-    their tools' failures as in any batch. The run then stops, pauses, or continues as after any batch: a member that
-    paused once more leaves the record waiting, so the loop sends no request.
+    Approved calls run from their stored arguments, emit tool events, and count toward the tool failure limit.
+    If the turn disables tools, approved calls report a refusal instead. Denied calls were reported at run start
+    and answer with their denial note.
     """
     results: list[Message] = []
     answered: list[ToolExecution] = []
@@ -1086,15 +1074,11 @@ async def _answer_resumed(
             yield ToolCompleted(execution.call)
             answered.append(execution)
         else:
-            if execution.external_execution_required:
-                execution.external_execution_required = False
-                answered.append(execution)
-            else:
-                execution.requires_confirmation = False
-                if execution.confirmed:
-                    execution.is_error = True
-                    execution.result = NO_TOOLS_DENIAL_MESSAGE
-                    yield ToolCompleted(execution.call)
+            execution.requires_confirmation = False
+            if execution.confirmed:
+                execution.is_error = True
+                execution.result = NO_TOOLS_DENIAL_MESSAGE
+                yield ToolCompleted(execution.call)
             results.append(tool_result_message(execution))
     _count_batch_failures(state.record, answered, nested_host)
     progress.paused = _waits_for_decision(state.record)
@@ -1119,7 +1103,7 @@ def _entity(record: AnyRunRecord) -> str | None:
 
 
 def _waits_for_decision(record: AnyRunRecord) -> bool:
-    return any(not requirement.is_resolved() for requirement in record.requirements)
+    return any(requirement.needs_confirmation for requirement in record.requirements)
 
 
 async def _answer_batch(
@@ -1588,7 +1572,6 @@ __all__ = [
     "RetryEmptyOutput",
     "RewriteRequestHook",
     "RewriteToolCalls",
-    "RunStartHook",
     "SendRequest",
     "StopText",
     "StreamSteerHook",

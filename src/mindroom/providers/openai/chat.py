@@ -293,7 +293,7 @@ class ChatAdapter:
         if for_dispatch and request.overrides.warm_cache_only and not takes_automatic_markers(kwargs):
             reason = "authored_cache_markers"
             raise WarmCacheUnavailableError(reason)
-        return request_kwargs_with_prompt_cache(kwargs, cache_control, system_texts(request.messages))
+        return request_kwargs_with_prompt_cache(kwargs, cache_control, system_texts(request.messages), request)
 
     def _attribute_rejected_media(
         self,

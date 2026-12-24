@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, patch
@@ -21,9 +22,9 @@ from mindroom.config.models import DefaultsConfig, ModelConfig, RouterConfig, St
 from mindroom.final_delivery import Cancelled
 from mindroom.history.reply_compactions import ReplyCompactions
 from mindroom.history.types import CompactionLifecycleStart
-from mindroom.live_frames.frames import LIVE_CHECKPOINT_KEY, LIVE_EVENT_TYPE, LiveDocs, fitted_tools
+from mindroom.live_frames.frames import LIVE_CHECKPOINT_KEY, LIVE_EVENT_TYPE, LiveDocs, fitted_tools, live_frame
 from mindroom.live_frames.publisher import LivePublisher
-from mindroom.live_frames.transport import LiveSendOutcome, frame_fits
+from mindroom.live_frames.transport import LiveSendOutcome, frame_fits, frame_plaintext_size
 from mindroom.llm.events import ReportedCall, ToolCompleted, ToolProgress, ToolStarted
 from mindroom.llm.provider import ReasoningDelta, TextDelta
 from mindroom.llm.provider import TextDelta as ProviderTextDelta
@@ -1292,7 +1293,8 @@ async def test_a_delta_too_big_for_the_estimate_becomes_a_fitted_snapshot_or_goe
 ) -> None:
     """An oversized delta is replaced by a snapshot that fits; when none fits, the delta goes out and the fit stays."""
     monkeypatch.setattr(publisher_module, "_SNAPSHOT_INTERVAL_SECONDS", float("inf"))
-    publisher = LivePublisher(client=_encrypted_client(), room_id=_ROOM_ID)
+    client = _encrypted_client()
+    publisher = LivePublisher(client=client, room_id=_ROOM_ID)
 
     def docs(count: int) -> LiveDocs:
         return LiveDocs(
@@ -1305,24 +1307,29 @@ async def test_a_delta_too_big_for_the_estimate_becomes_a_fitted_snapshot_or_goe
 
     await publisher._send_next("$reply", docs(10))
     # Deltas look too big; snapshots fit once the oldest five lost their previews.
-    monkeypatch.setattr(
-        publisher,
-        "_fits",
-        lambda frame: "snapshot" in frame and "args_preview" not in frame["snapshot"]["tools"][4],
+    five_bare = live_frame(
+        reply_event_id="$reply",
+        publisher_id=publisher.publisher_id,
+        seq=1,
+        snapshot=replace(docs(11), tools=fitted_tools(docs(11).tools, bare=5)),
     )
+    limit, _ = frame_plaintext_size(client, _ROOM_ID, five_bare, event_type=LIVE_EVENT_TYPE)
+    monkeypatch.setattr(publisher_module, "frame_fits", lambda *_args, **_kwargs: False)
+    monkeypatch.setattr(publisher_module, "plaintext_size_fits", lambda size, *, encrypted: size <= limit)  # noqa: ARG005
     await publisher._send_next("$reply", docs(11))
     assert "snapshot" in frames.sent[-1]
     assert frames.sent[-1]["seq"] == 1
     assert publisher.bare == 5
 
     # Nothing fits: the delta goes out as it is, and the fit is not widened by the failed search.
-    monkeypatch.setattr(publisher, "_fits", lambda _frame: False)
+    monkeypatch.setattr(publisher_module, "plaintext_size_fits", lambda *_args, **_kwargs: False)
     await publisher._send_next("$reply", docs(12))
     assert [index for index, _ in frames.sent[-1]["delta"]["tools"]["set"]] == [11]
     assert publisher.bare == 5
 
     # A failed send makes the next frame a snapshot.
-    monkeypatch.setattr(publisher, "_fits", lambda _frame: True)
+    monkeypatch.setattr(publisher_module, "frame_fits", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(publisher_module, "plaintext_size_fits", lambda *_args, **_kwargs: True)
     frames.outcomes = [LiveSendOutcome.RETRY]
     await publisher._send_next("$reply", docs(13))
     await publisher._send_next("$reply", docs(13))

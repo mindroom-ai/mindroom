@@ -15,7 +15,6 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, cast, override
 
-from mindroom.delegation.execution import _persist_delegation_state
 from mindroom.history.interrupted_replay import persist_interrupted_replay_snapshot
 from mindroom.history.storage import (
     append_compaction_chunk,
@@ -54,10 +53,9 @@ from tests.support.sessions import delete_runs, seed_session_state
 
 if TYPE_CHECKING:
     import sqlite3
-    from collections.abc import Collection, Mapping, Sequence
+    from collections.abc import Collection, Sequence
     from pathlib import Path
 
-    from mindroom.delegation.state import DelegationState
     from mindroom.history.interrupted_replay import InterruptedReplaySnapshot
     from mindroom.history.types import HistoryScope
     from mindroom.llm.runs import AnyRunRecord
@@ -91,22 +89,10 @@ class _Writes:
     """
 
     store: ConversationStore
-    results: list[tuple[AnyRunRecord | None, SaveOutcome | bool]] = field(default_factory=list)
+    results: list[tuple[AnyRunRecord, SaveOutcome]] = field(default_factory=list)
 
     def __getattr__(self, name: str) -> object:
         return getattr(self.store, name)
-
-    def save_run(
-        self,
-        session: ConversationSession,
-        run: AnyRunRecord,
-        *,
-        record_usage: bool,
-        state: dict[str, Any] | None = None,
-    ) -> SaveOutcome:
-        outcome = self.store.save_run(session, run, record_usage=record_usage, state=state)
-        self.results.append((run, outcome))
-        return outcome
 
     def save_interrupted_record(
         self,
@@ -118,18 +104,6 @@ class _Writes:
         outcome = self.store.save_interrupted_record(session, record, state=state)
         self.results.append((record, outcome))
         return outcome
-
-    def patch_run_metadata(
-        self,
-        session_id: str,
-        run_id: str,
-        changes: Mapping[str, Any],
-        *,
-        session: ConversationSession | None = None,
-    ) -> bool:
-        patched = self.store.patch_run_metadata(session_id, run_id, changes, session=session)
-        self.results.append((None, patched))
-        return patched
 
 
 def edit_cut(store: ConversationStore, scope: HistoryScope, event_id: str) -> bool:
@@ -267,25 +241,6 @@ class StoreBackend(Driver):
         return "unchanged"
 
     @override
-    def persist_delegation(self, session: ConversationSession, record: AnyRunRecord, state: DelegationState) -> object:
-        self._persist_delegation(session, record, state)
-        return None
-
-    def _persist_delegation(
-        self,
-        session: ConversationSession,
-        record: AnyRunRecord,
-        state: DelegationState,
-    ) -> SaveOutcome | bool:
-        """Run ``_persist_delegation_state``; return its last write's result: a full save's outcome or whether P2 hit."""
-        writes = _Writes(self.store)
-        asyncio.run(_persist_delegation_state(cast("ConversationStore", writes), session, record, state))
-        saved, result = writes.results[-1]
-        if result == "written" and saved is not None:
-            self._written(saved)
-        return result
-
-    @override
     def save_interrupted(
         self,
         session: ConversationSession,
@@ -313,7 +268,6 @@ class StoreBackend(Driver):
             state=state,
         )
         [(record, outcome)] = writes.results
-        assert record is not None
         if outcome == "written":
             self._written(record)
         return record, outcome

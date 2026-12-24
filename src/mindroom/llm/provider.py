@@ -279,6 +279,7 @@ class ModelRequest:
     )
     # Only a targeted inline-file retry needs its unchanged dispatch route stamped on success.
     stamp_inline_retry_route: bool = field(default=False, compare=False, repr=False)
+    cache_anchor_id: str | None = field(default=None, compare=False, repr=False)
     prompt_hold: Path | None = None
     prompt_hold_pin: list[dict[str, Any] | None] | None = None
     optional_tail_id: str | None = None

@@ -5581,8 +5581,8 @@ async def test_continuation_tool_context_preserves_original_correlation_id(tmp_p
         receipt = approval_receipt._context.get()
         assert receipt is not None
         # The paused run the continuation names reads the receipt.
-        assert set(receipt.readers) == {continuation.run_id}
-        receipts.append(_build_approval_receipt(receipt.readers[continuation.run_id]))
+        assert receipt.readers == {continuation.run_id}
+        receipts.append(_build_approval_receipt(receipt.calls))
         return CompletedApprovalRun(response_text="done", metadata_content={})
 
     with (

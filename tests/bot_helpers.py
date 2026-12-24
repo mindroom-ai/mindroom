@@ -16,7 +16,7 @@ from mindroom.attachments.storage import AttachmentRecord, register_local_attach
 from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
-from mindroom.config.plugin import PluginEntryConfig
+from mindroom.config.plugin import HookOverrideConfig, PluginEntryConfig
 from mindroom.constants import (
     VOICE_RAW_AUDIO_FALLBACK_KEY,
     RuntimePaths,
@@ -502,14 +502,21 @@ def _mock_managed_bot() -> MagicMock:
     return bot
 
 
-def _hook_plugin(name: str, callbacks: list[object]) -> SimpleNamespace:
+def _hook_plugin(
+    name: str,
+    callbacks: Sequence[object],
+    *,
+    plugin_order: int = 0,
+    settings: dict[str, object] | None = None,
+    hooks: dict[str, HookOverrideConfig] | None = None,
+) -> SimpleNamespace:
     """Create a minimal plugin stub for hook registry tests."""
     return SimpleNamespace(
         name=name,
         discovered_hooks=tuple(callbacks),
         discovered_automations=(),
-        entry_config=PluginEntryConfig(path=f"./plugins/{name}"),
-        plugin_order=0,
+        entry_config=PluginEntryConfig(path=f"./plugins/{name}", settings=settings or {}, hooks=hooks or {}),
+        plugin_order=plugin_order,
     )
 
 

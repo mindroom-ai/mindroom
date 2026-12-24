@@ -89,7 +89,7 @@ from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from mindroom.usage.storage import run_usage_snapshot
 from tests.access_schema_support import with_responder_access
 from tests.agent_loop.helpers import add, collect, context, gated, run_loop, spec, toolkit
-from tests.delegation_helpers import ScriptedAgents, _runtime_paths, native_delegation_config, respond
+from tests.delegation_helpers import ScriptedAgents, _runtime_paths, inline_delegation_config, respond
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.history_helpers import compact_runs
 from tests.identity_helpers import entity_ids
@@ -376,7 +376,6 @@ async def test_a_failed_approval_resume_does_not_duplicate_results_after_tool_me
                 build_resume_request(paused=paused.messages, summary=None, history=[]),
                 approved=(approved,),
                 denied={},
-                external_results={},
                 context=context,
                 hooks=NO_HOOKS,
                 persist=persist,
@@ -793,7 +792,7 @@ async def test_a_run_that_continued_after_a_subagent_answered_keeps_checkpointin
     """Without tool jobs a parent pauses for its subagent and continues as a resumed leg, which checkpoints too."""
     paths = _runtime_paths(tmp_path)
     config = with_responder_access(
-        native_delegation_config(
+        inline_delegation_config(
             {
                 "leader": AgentConfig(display_name="Leader", delegate_to=["child"], tools=[PROBE_TOOL]),
                 "child": AgentConfig(display_name="Child"),

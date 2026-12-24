@@ -35,9 +35,7 @@ if TYPE_CHECKING:
     from mindroom.agent_loop.build import AgentBuild
     from mindroom.agent_loop.model_loop import LoopHooks
     from mindroom.agent_loop.spec import AgentSpec, RunContext
-    from mindroom.delegation.state import ChildResponseRunner
     from mindroom.hooks.types import EnrichmentItem
-    from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
     from mindroom.llm.runs import RunRecord
     from mindroom.response_turn import ResponseTurnContext
     from mindroom.run_storage import RunStorage
@@ -306,8 +304,6 @@ def bind_minimal_owner(
     response_context: ResponseTurnContext,
     context_documents: Mapping[str, ContextDocument],
     delegation_depth: int,
-    refresh_scheduler: KnowledgeRefreshScheduler | None,
-    run_child: ChildResponseRunner | None = None,
 ) -> LiveTurnTools:
     """Bind the real managed turn to ``catalog``: its owner and grant on the first attempt, its catalog afterwards."""
     sandbox_only = build.surface.worker_sandbox is not None
@@ -322,10 +318,8 @@ def bind_minimal_owner(
         context_documents=context_documents,
         output_file_policy=build.surface.output_file_policy,
         delegation_depth=delegation_depth,
-        refresh_scheduler=refresh_scheduler,
         reload_ends_run=True,
         sandbox_only=sandbox_only,
-        run_child=run_child,
     )
 
 
@@ -339,8 +333,6 @@ async def minimal_attempt(
     response_context: ResponseTurnContext,
     context_documents: Mapping[str, ContextDocument],
     delegation_depth: int,
-    refresh_scheduler: KnowledgeRefreshScheduler | None,
-    run_child: ChildResponseRunner | None = None,
 ) -> tuple[AgentSpec, LoopHooks]:
     """Bind the attempt's CLI owner, then return the spec and hooks with the provider-facing tools.
 
@@ -366,8 +358,6 @@ async def minimal_attempt(
             response_context=response_context,
             context_documents=context_documents,
             delegation_depth=delegation_depth,
-            refresh_scheduler=refresh_scheduler,
-            run_child=run_child,
         )
     except BaseException as exc:
         await catalog.close()
