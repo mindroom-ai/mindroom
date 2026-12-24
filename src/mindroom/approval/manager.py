@@ -77,6 +77,7 @@ __all__ = [
     "UnverifiableApprovalCardError",
     "approval_action_authorized",
     "approval_card_store",
+    "build_full_event_arguments",
     "exact_approval_preview",
     "get_approval_store",
     "initialize_approval_store",
@@ -181,7 +182,7 @@ def _raw_arguments_json_bytes(arguments: dict[str, Any]) -> int:
     return len(json.dumps(arguments, ensure_ascii=False, default=repr).encode("utf-8", "surrogatepass"))
 
 
-def _build_full_event_arguments(arguments: dict[str, Any], placeholders: dict[str, str]) -> dict[str, Any] | None:
+def build_full_event_arguments(arguments: dict[str, Any], placeholders: dict[str, str]) -> dict[str, Any] | None:
     """Return the complete redacted arguments, or ``None`` when a reviewer could not see all of them.
 
     The size cap applies to the raw arguments, so redaction itself never makes a card unapprovable.
@@ -208,7 +209,7 @@ class _EventArguments:
 def _build_event_arguments(arguments: dict[str, Any]) -> _EventArguments:
     # One placeholder mapping per card, so a token has the same number in the preview and the full copy.
     placeholders: dict[str, str] = {}
-    full = _build_full_event_arguments(arguments, placeholders)
+    full = build_full_event_arguments(arguments, placeholders)
     return _EventArguments(preview=_build_event_arguments_preview(arguments, placeholders), full=full)
 
 

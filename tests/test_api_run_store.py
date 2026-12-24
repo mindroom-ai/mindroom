@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from typing import TYPE_CHECKING
 
 import pytest
 
 from mindroom.event_journal.api_runs import ApiRunStore
+from mindroom.event_journal.approval_calls import ApprovalCall
 
 if TYPE_CHECKING:
     from mindroom.event_journal.store import EventJournalStore
@@ -114,3 +116,53 @@ async def test_run_text_is_storable(journal_store: EventJournalStore) -> None:
     assert row is not None
     assert row.output == row.error == "a�b?c"
     assert (await runs.events(row.id, 0))[0].data == {"text": row.output}
+
+
+async def test_pending_run_approvals_are_fenced_and_retained(journal_store: EventJournalStore) -> None:
+    """A waiting takeover is not a restart; a decision and its event commit only once."""
+    runs = journal_store.api_runs
+    run, _ = await runs.submit("old", "person", "person", None, "agent", "go")
+    call = ApprovalCall("pause", "write", "agent", time.time_ns() + 60_000_000_000)
+    assert await runs.ask(run.id, "old", "person", [(call, {})]) == 1
+    (claimed,) = await runs.take_over("new")
+    assert (claimed.state, claimed.restarts, claimed.idle_restarts) == ("waiting", 0, 0)
+    assert await runs.decide(run.id, "old", "pause", "approved", None, "person") == ("unowned", None)
+    assert await runs.decide(run.id, "new", "pause", "approved", None, "person") == ("accepted", 2)
+    assert await runs.decide(run.id, "new", "pause", "approved", None, "person") == ("accepted", None)
+    assert await runs.decide(run.id, "new", "pause", "denied", None, "person") == ("conflict", None)
+    assert await runs.open_approvals(run.id) == []
+    current = await runs.get(run.id, "person")
+    assert current is not None
+    assert current.state == "running"
+    assert [(e.kind, e.data["approval_id"]) for e in await runs.events(run.id, 0)] == [
+        ("approval_requested", "pause"),
+        ("approval_decided", "pause"),
+    ]
+    assert await runs.cancel(run.id, "new", "person") is not None
+    assert await runs.end(run.id, "new", "cancelled")
+    assert await runs.decide(run.id, "new", "pause", "approved", None, "person") == ("accepted", None)
+    assert await runs.decide(run.id, "new", "pause", "denied", None, "person") == ("conflict", None)
+
+
+async def test_expire_and_cancel_run_approvals(journal_store: EventJournalStore) -> None:
+    """A late answer records expiry, and ending a cancelled wait denies any other open call."""
+    runs = journal_store.api_runs
+    run, _ = await runs.submit("owner", "person", "person", None, "agent", "go")
+    expired = ApprovalCall("expired", "write", "agent", time.time_ns() - 1)
+    pending = ApprovalCall("pending", "write", "agent", time.time_ns() + 60_000_000_000)
+    assert await runs.ask(run.id, "owner", "person", [(expired, {}), (pending, {})]) == 2
+    assert await runs.decide(run.id, "owner", "expired", "approved", None, "person") == ("conflict", 3)
+    assert await runs.cancel(run.id, "owner", "person") is not None
+    assert await runs.decide(run.id, "owner", "pending", "denied", None, "person") == ("conflict", None)
+    assert await runs.end(run.id, "owner", "cancelled")
+    answers = await runs.approval_answers(run.id, ("expired", "pending"))
+    assert [(call.decision, call.human_approval_required) for call in answers] == [
+        ("expired", False),
+        ("denied", False),
+    ]
+    assert await runs.decide(run.id, "owner", "pending", "denied", None, "person") == ("conflict", None)
+    await journal_store.backend.write(
+        lambda tx: tx.execute("UPDATE api_runs SET ended_at=? WHERE id=?", ("2000-01-01", run.id)),
+    )
+    await runs.submit("owner", "person", "person", None, "agent", "go")
+    assert await runs.approval_answers(run.id, ("expired", "pending")) == ()

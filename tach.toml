@@ -1106,6 +1106,7 @@ depends_on = [
     "mindroom.usage.turn",
 ]
 visibility = [
+    "mindroom.api.run_approvals",
     "mindroom.api.run_service",
     "mindroom.agent_cli.delegation",
     "mindroom.agent_cli.turn",
@@ -1779,6 +1780,7 @@ depends_on = [
     "mindroom.reply_lifecycle",
 ]
 visibility = [
+    "mindroom.api.run_approvals",
     "mindroom.orchestrator",
     "mindroom.approval.continuation_runner",
     "mindroom.approval.response",
@@ -1962,6 +1964,7 @@ depends_on = [
     "mindroom.authorization",
 ]
 visibility = [
+    "mindroom.api.run_approvals",
     "mindroom.ai",
     "mindroom.workflow_runs.peer_delivery",
     "mindroom.custom_tools.code_mode",
@@ -2021,6 +2024,7 @@ depends_on = [
     "mindroom.tool_approval_grants",
 ]
 visibility = [
+    "mindroom.api.run_approvals",
     "mindroom.approval.continuation_runner",
     "mindroom.delegation.job_approvals",
     "mindroom.response_runner",
@@ -3443,14 +3447,32 @@ depends_on = [
 ]
 
 [[modules]]
+path = "mindroom.api.run_approvals"
+depends_on = [
+    "mindroom.approval.manager",
+    "mindroom.approval.placement",
+    "mindroom.approval.response",
+    "mindroom.approval.tool_owners",
+    "mindroom.background_tasks",
+    "mindroom.redaction",
+    "mindroom.response_turn",
+    "mindroom.tool_system.plugins",
+    "mindroom.turn_model",
+]
+visibility = ["mindroom.api.run_service"]
+
+[[modules]]
 path = "mindroom.api.run_service"
 depends_on = [
     "mindroom.ai",
     "mindroom.ai_run_metadata",
     "mindroom.api.app_state",
     "mindroom.api.openai_compat",
+    "mindroom.api.run_approvals",
     "mindroom.authorization",
+    "mindroom.background_tasks",
     "mindroom.budgets.pricing",
+    "mindroom.shell.background_scope",
     "mindroom.cancellation",
     "mindroom.delegation.continuation",
     "mindroom.delegation.cost",
@@ -19413,6 +19435,7 @@ visibility = [
 path = "mindroom.shell.background_scope"
 depends_on = ["mindroom.shell.registry", "mindroom.background_tasks"]
 visibility = [
+    "mindroom.api.run_service",
     "mindroom.api.sandbox_runner",
     "mindroom.delegation.lifecycle",
     "mindroom.matrix_rtc.call_tools",

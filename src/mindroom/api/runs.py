@@ -1,4 +1,4 @@
-"""Submit, read, follow and cancel detached agent runs."""
+"""Submit, read, follow, approve and cancel detached agent runs."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import asyncio
 import json
 from contextlib import suppress
 from time import monotonic
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -29,6 +29,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
     from mindroom.api.run_service import RunService
+    from mindroom.config.main import Config
     from mindroom.event_journal.api_runs import ApiRun
 
 __all__ = ["router"]
@@ -40,6 +41,28 @@ class _Input(BaseModel):
     model_config = ConfigDict(extra="forbid")
     agent: str
     input: str
+
+
+class _Decision(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    decision: Literal["approved", "denied"]
+    reason: str | None = None
+
+
+async def _access(request: Request, agent: str, requester: str | None, config: Config) -> JSONResponse | None:
+    snapshot = bind_current_request_snapshot(request)
+    authority = requester_authority(request.app, requester, config, snapshot.runtime_paths)
+    try:
+        if isinstance(authority, JSONResponse) or not requester_allows_model(
+            agent,
+            authority,
+            require_resolved_membership=True,
+        ):
+            return error_response(403, "Requester is not authorized for this agent", code="permission_denied")
+    except ReplyMembershipPendingError:
+        await app_state(request.app).runtime.refresh_agent_reply_memberships_when_needed()
+        return error_response(503, "Room membership is still loading; try again", error_type="server_error")
+    return None
 
 
 def _caller(request: Request) -> tuple[str, str | None] | JSONResponse:
@@ -56,11 +79,12 @@ def _caller(request: Request) -> tuple[str, str | None] | JSONResponse:
 async def _public(service: RunService, row: ApiRun, status: int = 200) -> JSONResponse:
     fields = ("id", "agent", "state", "restarts", "last_event", "output", "error", "cost_usd", "created_at", "ended_at")
     data = {key: getattr(row, key) for key in fields}
+    data["approvals"] = await service.store.open_approvals(row.id) if row.state == "waiting" else []
     return JSONResponse(dict(data, unknown_calls=await service.store.unknown_calls(row)), status_code=status)
 
 
 @router.post("")
-async def _submit(request: Request) -> JSONResponse:  # noqa: C901, PLR0911 - ordered admission refusals
+async def _submit(request: Request) -> JSONResponse:  # noqa: PLR0911 - ordered admission refusals
     """Start one agent independently of the client's connection."""
     caller = _caller(request)
     if isinstance(caller, JSONResponse):
@@ -82,17 +106,8 @@ async def _submit(request: Request) -> JSONResponse:  # noqa: C901, PLR0911 - or
     if row is None:
         if not agent_is_offered(body.agent, config):
             return error_response(404, "Agent is not offered on /v1", code="model_not_found")
-        authority = requester_authority(request.app, caller[1], config, snapshot.runtime_paths)
-        try:
-            if isinstance(authority, JSONResponse) or not requester_allows_model(
-                body.agent,
-                authority,
-                require_resolved_membership=True,
-            ):
-                return error_response(403, "Requester is not authorized for this agent", code="permission_denied")
-        except ReplyMembershipPendingError:
-            await app_state(request.app).runtime.refresh_agent_reply_memberships_when_needed()
-            return error_response(503, "Room membership is still loading; try again", error_type="server_error")
+        if (refusal := await _access(request, body.agent, caller[1], config)) is not None:
+            return refusal
         try:
             row, created = await run_coroutine_until_complete(service.submit(*caller, key, body.agent, body.input))
         except RuntimeError:
@@ -117,6 +132,33 @@ async def _get_run(request: Request, run_id: str) -> JSONResponse:
     """Read the caller's run."""
     found = await _lookup(request, run_id)
     return found if isinstance(found, JSONResponse) else await _public(*found)
+
+
+@router.post("/{run_id}/approvals/{approval_id}")
+async def _decide(request: Request, run_id: str, approval_id: str) -> JSONResponse:  # noqa: PLR0911
+    """Save the human run owner's decision about one exact call."""
+    found = await _lookup(request, run_id)
+    if isinstance(found, JSONResponse):
+        return found
+    service, row = found
+    if (config := bind_current_request_snapshot(request).runtime_config) is None:
+        return error_response(503, "Run service is not ready", error_type="server_error")
+    try:
+        body = _Decision.model_validate_json(await request.body())
+    except ValidationError:
+        return error_response(400, "Invalid request body")
+    if not agent_is_offered(row.agent, config):
+        return error_response(403, "Agent is no longer offered on /v1", code="permission_denied")
+    if (refusal := await _access(request, row.agent, row.requester_id, config)) is not None:
+        return refusal
+    outcome = await run_coroutine_until_complete(service.decide(row, approval_id, body.decision, body.reason))
+    if outcome == "unowned":
+        return error_response(503, "Run service is not ready", error_type="server_error")
+    if outcome == "conflict":
+        return error_response(409, "Approval cannot accept this decision")
+    if outcome == "accepted" and (current := await service.store.get(run_id, row.caller)) is not None:
+        return await _public(service, current)
+    return error_response(404, "Approval not found")
 
 
 @router.post("/{run_id}/cancel")

@@ -181,7 +181,7 @@ Unmapped keys and unauthenticated callers can use every available model but cann
 
 ## Limitations
 
-- **Fewer tools than in Matrix**: `/v1` hides tool functions matched by a required [tool approval](https://docs.mindroom.chat/tool-approval/#tools-that-cannot-pause-for-approval) rule, including script rules, because approval cards need a Matrix room.
+- **Fewer tools than in Matrix**: `/v1/chat/completions` hides tool functions that could require [tool approval](https://docs.mindroom.chat/tool-approval/#tools-that-cannot-pause-for-approval), including under script rules; [the Run API](https://docs.mindroom.chat/run-api/#approve-a-tool-call) can ask a mapped human requester for approval.
   It also hides tools that need a live Matrix room, such as `scheduler`, `matrix_message`, and `todo`, and every [`attachments`](https://docs.mindroom.chat/attachments/#viewing-content) function but `view_file`.
 - **No requester-private agents**: see [Model selection](#model-selection).
 - **Partial token usage**: only non-streaming responses report `usage`.
