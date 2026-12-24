@@ -17,11 +17,13 @@ from urllib.parse import quote
 
 import nio
 import pytest
+import pytest_asyncio
 import yaml
 from nio.crypto.attachments import encrypt_attachment
 
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.config.main import Config
+from mindroom.conversation_resolver import ConversationResolver
 from mindroom.event_journal import journal, views
 from mindroom.event_journal.identity import journal_principal_id
 from mindroom.event_journal.models import DepartureSource, EventClass, EventKind, HydrationPolicy
@@ -33,7 +35,7 @@ from mindroom.matrix.conversation_hydration import (
     HYDRATED_PROMPT_WINDOW_MESSAGES,
     ConversationHydrator,
 )
-from mindroom.matrix.conversation_reads import ConversationReader
+from mindroom.matrix.conversation_reads import ConversationReader, complete_thread_history
 from mindroom.matrix.journal_ingress import _inbound_event
 from mindroom.matrix.projected_events import projected_event
 from mindroom.matrix_content_keys import STREAM_STATUS_COMPLETED, STREAM_STATUS_KEY, STREAM_STATUS_PENDING
@@ -46,7 +48,9 @@ from mindroom.thread_export.projected_history import (
     fetch_projected_thread_history,
 )
 from mindroom.thread_export.service import export_threads_to_sources
+from mindroom.thread_summary.state import TruncatedThreadHistoryError, load_complete_thread_history
 from mindroom.tool_system.events import ToolTraceEntry, build_tool_trace_content, tool_markers_out_of_text
+from tests.journal_helpers import record_room_history_recovery
 from tests.journal_membership_helpers import admit_room_membership
 from tests.runtime_fixture_helpers import (
     TEST_ACCESS_TOKEN,
@@ -1093,6 +1097,61 @@ async def test_a_thread_that_fits_the_window_is_complete_and_exports(router: Pri
     messages = await export(projection)
 
     assert bodies(messages) == ["root", "message-0", "message-1", "message-2", "message-3", "message-4"]
+
+
+@pytest_asyncio.fixture
+async def thread_with_missed_redaction(router: PrincipalStore) -> tuple[FakeHomeserver, ConversationReader]:
+    """Cache a reply whose redaction fell outside the room recovery's budget."""
+    homeserver = FakeHomeserver()
+    root = raw(ROOT, "root", ts=100)
+    deleted = raw("$deleted:example.org", "deleted reply", ts=200, thread_id=ROOT)
+    reply = raw("$reply:example.org", "visible reply", ts=300, thread_id=ROOT)
+    serve_thread(homeserver, root, [deleted, reply])
+    reader = prompt_reader_for(router, homeserver, window_messages=50)
+    await reader.read_strict(room_id=ROOM, thread_id=ROOT, limit=50)
+
+    recovery = await record_room_history_recovery(router, ROOM)
+    del homeserver.events[deleted["event_id"]]
+    serve_thread(homeserver, root, [reply])
+    await router.settle_room_history_recovery(
+        recovery,
+        exhausted_server=False,
+        unreadable=False,
+        attempted_policy_rank=HydrationPolicy.EXPORT,
+        expected_membership_epoch=await router.membership_epoch(ROOM),
+    )
+    homeserver.reset_counts()
+    return homeserver, reader
+
+
+async def test_a_truncated_room_recovery_stops_exports_but_not_replies(
+    router: PrincipalStore,
+    thread_with_missed_redaction: tuple[FakeHomeserver, ConversationReader],
+) -> None:
+    """A fresh thread walk restores replies without making a missed deletion safe to copy."""
+    homeserver, reader = thread_with_missed_redaction
+    resolver = ConversationResolver(deps=Mock(conversation_reader=reader))
+    history = await resolver.fetch_thread_history(ROOM, ROOT, include_cross_room_forks=False)
+    assert homeserver.relation_calls > 0
+    assert history.is_full_history
+    assert bodies(list(history)) == ["root", "deleted reply", "visible reply"]
+
+    homeserver.reset_counts()
+    planning = await resolver._dispatch_thread_snapshot(ROOM, ROOT, include_cross_room_forks=False)
+    assert planning.is_full_history
+    assert not (await complete_thread_history(reader, ROOM, ROOT)).is_full_history
+    assert homeserver.history_calls == 0
+    with pytest.raises(_ThreadExportIncompleteError):
+        await export(reader_for(router, homeserver))
+
+
+async def test_summary_loader_refuses_a_thread_with_a_missed_redaction(
+    thread_with_missed_redaction: tuple[FakeHomeserver, ConversationReader],
+) -> None:
+    """Summaries cannot use a thread walk as proof that its cached messages still exist."""
+    _, reader = thread_with_missed_redaction
+    with pytest.raises(TruncatedThreadHistoryError):
+        await load_complete_thread_history(reader, ROOM, ROOT)
 
 
 async def test_a_thread_the_prompt_path_already_hydrated_still_exports_whole(

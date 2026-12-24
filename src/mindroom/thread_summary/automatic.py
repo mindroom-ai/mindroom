@@ -488,16 +488,14 @@ async def read_countable_thread_history(
 
     An automatic pass records the counted size as its baseline on every outcome
     except an untitled thread's failed generation pass (which sets a short retry
-    cooldown instead), so it must not run at all on a count it cannot trust. Both reasons it
-    cannot are handled the same way -- the history is unavailable, or it is a
-    page of a longer thread -- because both leave the pass with no number worth
-    recording.
+    cooldown instead), so it skips unavailable or incomplete history rather
+    than recording a count it cannot trust.
     """
     try:
         return await load_complete_thread_history(conversation_reader, room_id, thread_id)
     except TruncatedThreadHistoryError:
         logger.info(
-            "Skipping thread summary for a thread longer than one projected page",
+            "Skipping thread summary: complete thread history unavailable",
             room_id=room_id,
             thread_id=thread_id,
         )

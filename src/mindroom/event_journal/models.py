@@ -430,7 +430,7 @@ class RefreshRequest:
 class ConversationPage:
     """One bounded page of a conversation.
 
-    ``messages`` never contains a message whose visible revision was redacted;
+    ``messages`` never contains a message with a recorded redaction of its visible revision;
     such a message appears in ``refresh_pending`` instead. A caller that must
     not omit content resolves the refresh and reads again, and a caller that
     must not block ignores it. Neither can see the redacted revision.
@@ -441,6 +441,8 @@ class ConversationPage:
     next_cursor: ConversationCursor | None
     # Read alongside the messages: a later, wider walk cannot certify this page.
     hydration_truncated: bool = False
+    # A thread walk cannot discover redactions missed by room recovery.
+    room_recovery_truncated: bool = False
 
 
 @dataclass(frozen=True, slots=True)

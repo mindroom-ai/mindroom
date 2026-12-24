@@ -1163,7 +1163,7 @@ class TestCompletenessRequirement:
             return page
 
         monkeypatch.setattr(ConversationReader, "read_strict", read_then_finish_walk)
-        history = await complete_thread_history(reader, ROOM, "$root")
+        history = await complete_thread_history(reader, ROOM, "$root", allow_truncated_room_recovery=True)
         assert not history.is_full_history
         assert not await alice.conversation_hydration_was_truncated(room_id=ROOM, thread_id="$root")
 

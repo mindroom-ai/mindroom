@@ -121,10 +121,9 @@ def projected_thread_history(
 ) -> ThreadHistoryResult:
     """Render one projected page as the history shape the prompt path consumes.
 
-    ``complete`` is the caller's guarantee, not something the page can report:
-    a strict read has hydrated and resolved every refresh, a non-blocking read
-    has done neither. It stays separate because a page that omitted a message
-    and a conversation that never had one look identical from here.
+    ``complete`` applies the caller's history requirements to the page's
+    hydration state and any known source degradation. Pending refreshes and
+    pagination make the result incomplete for every caller.
     """
     messages = projected_visible_messages(page)
     diagnostics = (
@@ -499,23 +498,24 @@ async def complete_thread_history(
     reader: ConversationReader,
     room_id: str,
     thread_id: str,
+    *,
+    allow_truncated_room_recovery: bool = False,
 ) -> ThreadHistoryResult:
-    """Return one thread's history, strictly read and bounded, for a caller outside the turn path.
+    """Return one thread's history, strictly read and bounded.
 
     ``is_full_history`` says whether the page is the whole thread.
 
-    Summaries, schedulers, and Matrix tools all want the same thing the prompt
-    path wants -- a conversation with nothing missing from it -- without also
-    wanting the resolver's thread-identity machinery.
+    Turns can rely on a complete thread walk after the gap. Copies and
+    summaries must also rule out missed redactions: a thread walk can find
+    surviving messages, but cannot tell which cached messages were deleted.
     """
     page = await reader.read_strict(
         room_id=room_id,
         thread_id=thread_id,
         limit=HYDRATED_PROMPT_WINDOW_MESSAGES,
     )
-    # A strict read proves nothing is pending. It does not prove the walk that
-    # populated the conversation reached the beginning of it.
-    return projected_thread_history(page, complete=not page.hydration_truncated)
+    recovery_blocks_history = page.room_recovery_truncated and not allow_truncated_room_recovery
+    return projected_thread_history(page, complete=not (page.hydration_truncated or recovery_blocks_history))
 
 
 async def refetched_thread_history(

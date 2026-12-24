@@ -489,7 +489,7 @@ class ConversationResolver:
         # when a message is missing, so it blocks. A non-blocking read runs
         # before the turn is accepted, so it never waits on the homeserver.
         if mode is ThreadReadMode.STRICT:
-            return await complete_thread_history(reader, room_id, thread_id)
+            return await complete_thread_history(reader, room_id, thread_id, allow_truncated_room_recovery=True)
         # A non-blocking read is still complete when the conversation was
         # already hydrated and nothing is pending -- completeness is a property
         # of what is known, not of how hard the caller was willing to work for

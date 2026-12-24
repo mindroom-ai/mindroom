@@ -177,8 +177,8 @@ def read_conversation(
     budget, and then carries a cursor exactly as a full page does. Its rows are
     sized first and only the ones that fit are loaded.
 
-    Both queries read one snapshot, the read transaction's, so the content
-    loaded is exactly what the page was sized on.
+    Sizing, content, and hydration flags use the same read snapshot, so a
+    later walk or room repair cannot certify this page.
     """
     if limit <= 0:
         msg = "A conversation read requires a positive limit"
@@ -212,16 +212,13 @@ def read_conversation(
         if rows and (trimmed or kept < len(sizes) or len(sizes) == limit)
         else None
     )
+    hydration = _current_hydration(transaction, principal_id, room_id=room_id, thread_id=thread_id)
     return ConversationPage(
         messages=tuple(reversed(messages)),
         refresh_pending=tuple(refresh_pending),
         next_cursor=next_cursor,
-        hydration_truncated=conversation_hydration_was_truncated(
-            transaction,
-            principal_id,
-            room_id=room_id,
-            thread_id=thread_id,
-        ),
+        hydration_truncated=_hydration_was_truncated(hydration, thread_id),
+        room_recovery_truncated=hydration is not None and hydration["recovery_state"] == "truncated",
     )
 
 
@@ -717,7 +714,7 @@ def _current_hydration(
 
     A repairable recovery obligation withholds every marker in the room so the
     next read enters the repair path. A truncated obligation leaves its bounded
-    context readable, but cannot certify completeness. A marker an older walk
+    context readable, but cannot certify completeness for copies. A marker an older walk
     version earned speaks for nothing, so the next read walks again.
     """
     row = transaction.fetchone(
@@ -754,6 +751,14 @@ def _current_hydration(
 def _needs_thread_walk(row: Row, thread_id: str | None) -> bool:
     """A truncated room walk cannot fill a gap in an older thread marker."""
     return thread_id is not None and row["gap_revision"] is not None and row["walk_revision"] != row["gap_revision"]
+
+
+def _hydration_was_truncated(row: Row | None, thread_id: str | None) -> bool:
+    if row is None:
+        return False
+    if not row["complete"]:
+        return True
+    return row["recovery_state"] is not None if thread_id is None else _needs_thread_walk(row, thread_id)
 
 
 def conversation_is_hydrated(
@@ -885,11 +890,7 @@ def conversation_hydration_was_truncated(
     entire thread independently. That proves nothing about the room timeline.
     """
     row = _current_hydration(transaction, principal_id, room_id=room_id, thread_id=thread_id)
-    if row is None:
-        return False
-    if not row["complete"]:
-        return True
-    return row["recovery_state"] is not None if thread_id is None else _needs_thread_walk(row, thread_id)
+    return _hydration_was_truncated(row, thread_id)
 
 
 def mark_conversation_hydrated(
