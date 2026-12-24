@@ -735,6 +735,50 @@ async def test_denied_minimal_goal_resume_can_read_enrichment(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("approved", [False, True], ids=["resumed", "new-goal"])
+async def test_volatile_hook_context_in_resumed_and_new_goal_runs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    card_publication: Callable[[AgentBot], asyncio.Queue[tuple[int, dict[str, object]]]],
+    *,
+    approved: bool,
+) -> None:
+    """A resumed run keeps its original hook note; a fresh goal run gets the updated note."""
+    runtime = _helper_runtime(tmp_path, tools=["calculator"])
+    model = ScriptedModel(
+        [
+            calls(tool_call("start_goal", "goal", goal="Check the deployment.")),
+            *([calls(tool_call("complete_goal", "receipt", status="achieved"))] if approved else []),
+            answer("Done."),
+        ],
+    )
+    bot, request, _ctx = _approval_reply(runtime, model, "standard", monkeypatch)
+    notes = iter(("Original hook note.", "Refreshed hook note."))
+
+    @hook(EVENT_SYSTEM_ENRICH)
+    async def add_context(ctx: SystemEnrichContext) -> None:
+        ctx.add_instruction("goal_note", next(notes))
+
+    hooks = bot.orchestrator.hook_registry_state
+    hooks.registry = hooks.registry.with_callbacks((add_context,))
+    cards = card_publication(bot)
+    runner = unwrap_extracted_collaborator(bot._response_runner)
+    await runner.generate_response(replace(request, correlation_id=runtime.correlation_id))
+    assert cards.get_nowait()[1]["tool_name"] == "start_goal"
+    waiting = await bot.journal_principal().approvals.approval_continuation_for_source("$goal-source")
+    assert waiting is not None
+    ready = await _accept_published_call(bot, waiting, approved=approved)
+    result = await _resume_claimed(bot, ready, runtime)
+
+    assert isinstance(result.ending, Completed)
+    expected_notes = ("Original", "Refreshed", "Refreshed") if approved else ("Original", "Original")
+    for sent, expected in zip(model.requests, expected_notes, strict=True):
+        [context] = [message for message in sent.messages if 'key="goal_note"' in message.get_content_string()]
+        assert context.is_turn_context
+        assert f"{expected} hook note." in context.get_content_string()
+
+
+@pytest.mark.asyncio
 @pytest.mark.usefixtures("agent_cli_api")
 async def test_reloaded_minimal_native_resume_reports_why_it_stopped(
     tmp_path: Path,

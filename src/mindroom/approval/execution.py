@@ -363,6 +363,7 @@ class AgentApprovalExecution:
         progress: ProgressPublisher | None,
         system_enrichment_items: tuple[EnrichmentItem, ...],
         quiet: bool,
+        system_hook_turn_items: tuple[EnrichmentItem, ...] = (),
         cli_approval_scope: AbstractAsyncContextManager[
             Callable[[PausedAttempt], Awaitable[tuple[RunRequirement, ...]]]
         ]
@@ -456,6 +457,8 @@ class AgentApprovalExecution:
             show_tool_calls=continuation.show_tool_calls,
             supports_native_tool_approval=True,
             system_enrichment_items=system_enrichment_items,
+            transient_enrichment_items=system_hook_turn_items,
+            system_hook_turn_items=system_hook_turn_items,
             allow_no_report_response=quiet,
             refresh_scheduler=self.refresh_scheduler(),
             knowledge=knowledge,

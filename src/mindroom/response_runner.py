@@ -1383,6 +1383,7 @@ class ResponseRunner:
                 ),
             ),
             system_enrichment_items=tuple(request.system_enrichment_items),
+            system_hook_turn_items=request.system_hook_turn_items,
             # A no-report turn may end empty without retrying or posting an answer.
             allow_no_report_response=request.allows_no_report,
             scheduled_history_budget=request.scheduled_history_budget,

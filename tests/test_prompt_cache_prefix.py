@@ -14,6 +14,9 @@ import pytest
 from mindroom import dispatch_source
 from mindroom.agent_modes import set_agent_mode
 from mindroom.config.models import ToolConfigEntry
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.registry import HookRegistry
+from mindroom.hooks.types import EVENT_SYSTEM_ENRICH, EnrichmentItem
 from mindroom.llm.prompt_cache import FIXED_5M_PROMPT_CACHE
 from mindroom.llm.provider import Capabilities
 from mindroom.personal_status.store import new_status, save_status
@@ -22,7 +25,9 @@ from mindroom.runtime_resolution import resolve_shared_agent_state_root
 from mindroom.tool_jobs.conversation_key import ConversationKey
 from mindroom.tool_jobs.follow_ups import follow_up_envelope
 from mindroom.turn_origin import TurnIntent, classify_turn_origin
-from tests.fakes.scripted_model import ScriptedModel, answer
+from tests.bot_helpers import _hook_plugin
+from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
+from tests.identity_helpers import persist_entity_accounts
 from tests.minimal_agent_fixtures import agent_cli_api  # noqa: F401 - pytest fixture
 from tests.response_runner_helpers import _noop_typing, _plain_request, _target
 from tests.runtime_fixture_helpers import runtime_paths_for
@@ -34,6 +39,7 @@ from tests.test_reply_records_turns import _streaming_bot
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from mindroom.hooks.context import SystemEnrichContext
     from mindroom.llm.provider import ModelRequest
     from mindroom.turn_origin import TurnOrigin
 
@@ -115,10 +121,26 @@ def _first_change(previous: ModelRequest, current: ModelRequest) -> str | None:
     return None
 
 
+def _assert_hook_notes(requests: list[ModelRequest], notes: dict[str, str]) -> None:
+    for index in (1, 2, 3):
+        previous, current = requests[index - 1 : index + 1]
+        appended = current.messages[len(previous.messages) :]
+        note = notes.get(f"Message {index}")
+        if note:
+            [context] = [m for m in appended if note in m.get_content_string()]
+            assert context.is_turn_context
+            assert appended.index(context) > next(
+                n for n, m in enumerate(appended) if f"Message {index}" in m.get_content_string()
+            )
+            assert sum(m.get_content_string().count(note) for m in current.messages) == 1
+        else:
+            assert all('key="changing_note"' not in m.get_content_string() for m in appended)
+
+
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("agent_cli_api")
 @pytest.mark.parametrize("mode", ["agent", "team", "minimal"])
-async def test_every_turn_extends_the_prompt_cache_prefix(  # noqa: PLR0915 - one conversation and its prefix checks
+async def test_every_turn_extends_the_prompt_cache_prefix(  # noqa: C901, PLR0915 - one conversation and its prefix checks
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     mode: str,
@@ -134,10 +156,19 @@ async def test_every_turn_extends_the_prompt_cache_prefix(  # noqa: PLR0915 - on
         ToolConfigEntry(name=tool) for tool in ("matrix_message", "scheduler", "shell", "thread_tags", "delegate")
     ]
     paths = runtime_paths_for(bot.config)
+    persist_entity_accounts(bot.config, paths)
     if mode == "minimal":
         state_root = resolve_shared_agent_state_root(bot.agent_name, paths)
         set_agent_mode(paths, state_root, bot.agent_name, _target(thread_id="$root").session_id, "minimal")
     count = len(origins)
+    notes = {"Message 1": "First hook note", "Message 2": "Updated hook note"}
+
+    @hook(EVENT_SYSTEM_ENRICH)
+    async def add_note(ctx: SystemEnrichContext) -> EnrichmentItem | None:
+        text = notes.get(ctx.envelope.body)
+        return EnrichmentItem(key="changing_note", text=text, minimal_required=True) if text else None
+
+    bot.orchestrator.hook_registry_state.registry = HookRegistry.from_plugins([_hook_plugin("notes", [add_note])])
     model = ScriptedModel(
         [answer(f"Answer {index}") for index in range(2 * count + 1)],
         capabilities=Capabilities(prompt_cache=FIXED_5M_PROMPT_CACHE),
@@ -188,6 +219,8 @@ async def test_every_turn_extends_the_prompt_cache_prefix(  # noqa: PLR0915 - on
                 changes.append(f"{failing_turn}: {entering or leaving}")
 
     assert not changes, "Prompt cache prefix changed:\n" + "\n".join(changes)
+    _assert_hook_notes(model.requests, notes)
+
     for number, status in status_by_turn.items():
         current, following = model.requests[2 * number + 1 : 2 * number + 3]
         appended = "\n".join(m.get_content_string() for m in following.messages[len(current.messages) :])
@@ -201,3 +234,49 @@ async def test_every_turn_extends_the_prompt_cache_prefix(  # noqa: PLR0915 - on
             before, silent = model.requests[2 * number : 2 * number + 2]
             appended = "\n".join(m.get_content_string() for m in silent.messages[len(before.messages) :])
             assert appended.count('key="silent_schedule_delivery"') == 1
+
+
+@pytest.mark.asyncio
+async def test_volatile_hook_note_follows_each_team_member_task(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A team member sees the hook once in the transient context after its task."""
+    bot = await _streaming_bot(tmp_path)
+    note = "Read the incident log before answering."
+    task = "Summarize the incident."
+
+    @hook(EVENT_SYSTEM_ENRICH)
+    async def add_note(ctx: SystemEnrichContext) -> None:
+        ctx.add_instruction("incident", note)
+
+    hooks = bot.orchestrator.hook_registry_state
+    hooks.registry = hooks.registry.with_callbacks((add_note,))
+    model = ScriptedModel(
+        [
+            calls(tool_call("delegate_task_to_member", "delegate", member_id=bot.agent_name, task=task)),
+            answer("Member answer."),
+            answer("Team answer."),
+        ],
+    )
+    install_model_providers(monkeypatch, {"default": model})
+    runner = unwrap_extracted_collaborator(bot._response_runner)
+    with patch_response_runner_module(
+        should_use_streaming=AsyncMock(return_value=False),
+        typing_indicator=_noop_typing,
+    ):
+        assert (
+            await runner.generate_team_response_helper(
+                _plain_request(_target()),
+                member_names=[bot.agent_name],
+                team_mode="coordinate",
+            )
+            == Owned()
+        )
+
+    _, member, _ = model.requests
+    task_message, context = [message for message in member.messages if message.role == "user"]
+    assert task_message.get_content_string() == task
+    assert context.is_turn_context
+    assert note in context.get_content_string()
+    assert sum(message.get_content_string().count(note) for message in member.messages) == 1
