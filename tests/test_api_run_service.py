@@ -128,8 +128,14 @@ async def test_service_runs_one_agent_and_records_its_answer_and_calls(
             events = await store.api_runs.events(row.id, 0)
             assert [event.kind for event in events] == ["message", "tool_started", "tool_finished", "message", "ended"]
             assert [event.number for event in events] == list(range(1, 6))
-            assert events[1].data["call_id"] == events[2].data["call_id"]
-            assert "contents of note" in events[2].data["result"]
+            call_id = events[1].data["call_id"]
+            assert events[1].data == {"call_id": call_id, "tool": "read_file", "arguments": "path=note"}
+            assert events[2].data == {
+                "call_id": call_id,
+                "tool": "read_file",
+                "failed": False,
+                "result": "contents of note",
+            }
 
 
 @pytest.mark.asyncio

@@ -755,7 +755,6 @@ depends_on = [
     "mindroom.tool_system.call_record",
     "mindroom.tool_system.context_scope",
     "mindroom.tool_system.events",
-    "mindroom.tool_system.tool_function",
     "mindroom.background_tasks",
     "mindroom.final_delivery",
     "mindroom.logging_config",
@@ -3493,7 +3492,6 @@ depends_on = [
     "mindroom.tool_system.context_scope",
     "mindroom.tool_system.events",
     "mindroom.tool_system.runtime_context",
-    "mindroom.tool_system.tool_function",
     "mindroom.usage.settlement",
     "mindroom.usage.turn",
     "mindroom.session_storage.lanes",
@@ -11441,7 +11439,7 @@ visibility = [
 
 [[modules]]
 path = "mindroom.tool_system.call_record"
-depends_on = ["mindroom.tool_system.tool_function"]
+depends_on = ["mindroom.tool_system.events", "mindroom.tool_system.tool_function"]
 visibility = [
     "mindroom.api.run_service",
     "mindroom.custom_tools.code_mode",

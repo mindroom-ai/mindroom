@@ -49,11 +49,10 @@ from mindroom.response_activity import ActiveResponseIdentity
 from mindroom.response_turn import ResponsePausedForApproval, TurnResume, TurnSinks
 from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.shell.background_scope import ShellBackgroundScope, bind_shell_background_scope
-from mindroom.tool_system.call_record import recording_tool_calls
+from mindroom.tool_system.call_record import format_recorded_tool_call, recording_tool_calls
 from mindroom.tool_system.context_scope import detached_requester_context
-from mindroom.tool_system.events import ToolTraceEntry, format_tool_combined
+from mindroom.tool_system.events import ToolTraceEntry
 from mindroom.tool_system.runtime_context import detached_tool_scope, live_config_context
-from mindroom.tool_system.tool_function import ToolOutcome, ToolValue
 from mindroom.usage.settlement import price_run_usage
 from mindroom.usage.turn import with_prior_usage
 
@@ -182,20 +181,15 @@ class _Calls:
 
     async def started(self, tool_name: str, args: Mapping[str, object]) -> str:
         call_id = uuid4().hex
-        _, trace = format_tool_combined(tool_name, dict(args), None, preview_limits=self.limits)
+        trace = format_recorded_tool_call(tool_name, args, None, self.limits)
         arguments, _ = replace(trace, call=ReportedCall(call_id, tool_name, dict(args))).public_previews()
         await self.live.emit("tool_started", {"call_id": call_id, "tool": tool_name, "arguments": arguments})
         return call_id
 
     async def finished(self, call_id: str, tool_name: str, args: Mapping[str, object], result: object) -> None:
-        failed = isinstance(result, BaseException) or (isinstance(result, ToolOutcome) and result.is_error)
-        if isinstance(result, BaseException):
-            result = f"{type(result).__name__}: {result}"
-        elif isinstance(result, ToolValue):
-            result = result.content
-        _, trace = format_tool_combined(tool_name, dict(args), result, is_error=failed, preview_limits=self.limits)
+        trace = format_recorded_tool_call(tool_name, args, result, self.limits)
         _, preview = replace(trace, call=ReportedCall(call_id, tool_name, dict(args))).public_previews()
-        data = {"call_id": call_id, "tool": tool_name, "failed": failed, "result": preview}
+        data = {"call_id": call_id, "tool": tool_name, "failed": trace.is_error, "result": preview}
         try:
             await self.live.emit("tool_finished", data)
         except Exception:
