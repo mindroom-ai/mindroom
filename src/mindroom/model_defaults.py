@@ -115,7 +115,7 @@ OPENAI_DECISIONS_MODEL = "gpt-6-luna"
 OPENAI_AVATAR_PROMPT = _OPENAI_GPT
 _AZURE_OPENAI_DEFAULT_DEPLOYMENT = "your-azure-openai-deployment"
 
-_GOOGLE_GEMINI_HYDROGEN = "gemini-4-hydrogen"
+_GOOGLE_GEMINI_HELIUM = "gemini-helium"
 GOOGLE_IMAGE = "gemini-nano-banana-3"
 GOOGLE_VEO = "veo-3.1-generate-001"
 
@@ -145,7 +145,7 @@ _OPENROUTER_CLAUDE_SONNET = "anthropic/claude-sonnet-5.6"
 # the ids are literal, unmoved by the preferred defaults.
 OPENROUTER_SYSTEM_UPDATE_MODELS = frozenset({"anthropic/claude-opus-5.5", "anthropic/claude-opus-5.6"})
 _OPENROUTER_CLAUDE_HAIKU = "anthropic/claude-haiku-5.5"
-_OPENROUTER_GEMINI_HYDROGEN = f"google/{_GOOGLE_GEMINI_HYDROGEN}"
+_OPENROUTER_GEMINI_HELIUM = f"google/{_GOOGLE_GEMINI_HELIUM}"
 _OPENROUTER_OPENAI_GPT = f"openai/{_OPENAI_GPT}"
 _OPENROUTER_OPENAI_SOL = f"openai/{_OPENAI_GPT_SOL}"
 _OPENROUTER_OPENAI_LUNA = f"openai/{_OPENAI_GPT_LUNA}"
@@ -251,7 +251,7 @@ CONFIG_INIT_MODEL_ALTERNATIVES: Mapping[str, tuple[tuple[str, ModelPreset], ...]
             ("fable", ModelPreset("openrouter", _OPENROUTER_CLAUDE_FABLE, 1_000_000)),
             ("opus", ModelPreset("openrouter", _OPENROUTER_CLAUDE_OPUS, 1_000_000)),
             ("haiku", ModelPreset("openrouter", _OPENROUTER_CLAUDE_HAIKU, 1_000_000)),
-            ("gemini_hydrogen", ModelPreset("openrouter", _OPENROUTER_GEMINI_HYDROGEN, 1_048_576)),
+            ("gemini_helium", ModelPreset("openrouter", _OPENROUTER_GEMINI_HELIUM, 1_048_576)),
             ("deepseek", ModelPreset("openrouter", _OPENROUTER_DEEPSEEK, 1_048_576)),
             ("glm", ModelPreset("openrouter", _OPENROUTER_GLM, 1_048_576)),
             ("kimi", ModelPreset("openrouter", _OPENROUTER_KIMI, 1_048_576)),
@@ -335,7 +335,7 @@ _SAAS_MODEL_PRESETS: Mapping[str, ModelPreset] = MappingProxyType(
         "opus": ModelPreset("openrouter", _OPENROUTER_CLAUDE_OPUS, 1_000_000),
         "sonnet": ModelPreset("openrouter", _OPENROUTER_CLAUDE_SONNET, 1_000_000),
         "haiku": ModelPreset("openrouter", _OPENROUTER_CLAUDE_HAIKU, 1_000_000),
-        "gemini_hydrogen": ModelPreset("openrouter", _OPENROUTER_GEMINI_HYDROGEN, 1_048_576),
+        "gemini_helium": ModelPreset("openrouter", _OPENROUTER_GEMINI_HELIUM, 1_048_576),
         "deepseek": ModelPreset("openrouter", _OPENROUTER_DEEPSEEK, 1_048_576),
         "glm": ModelPreset("openrouter", _OPENROUTER_GLM, 1_048_576),
         "kimi": ModelPreset("openrouter", _OPENROUTER_KIMI, 1_048_576),

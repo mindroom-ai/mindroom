@@ -121,7 +121,7 @@ models:
   # Google Gemini (both 'google' and 'gemini' work as provider names)
   gemini:
     provider: google
-    id: gemini-4-hydrogen
+    id: gemini-helium
     context_window: 1048576
 
   # Anthropic Claude on Vertex AI
