@@ -105,7 +105,7 @@ def _upgrade_projected_event_type(transaction: Transaction, inspector: SchemaIns
 
 # LEGACY_COMPAT: room tenures written without a history import counter.
 # Legacy format: room_membership had no history_generation column.
-# Last legacy release: v2026.12.621 at the history sharing branch point.
+# Last legacy release: v2026.12.655, before room history sharing.
 # Handling: add the column in place; existing rooms have not consumed any imports.
 # Coverage: tests/test_journal_upgrade_boundary.py::test_upgrade_adds_room_history_generation.
 def _upgrade_history_generation(transaction: Transaction, inspector: SchemaInspector) -> None:
