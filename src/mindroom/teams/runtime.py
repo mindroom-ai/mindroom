@@ -125,10 +125,9 @@ def continue_team(
 
     ``messages`` is the leader's resume request, built from ``paused`` as ``build_resume_request`` builds it, and
     ``context`` returns the context of the run with a given id, which the resume calls with ``paused``'s.
-    The caller builds each member whose paused run will resume (``TeamMember.ensure_built``).
-    Every call the team waits for must be covered
-    exactly, as ``resume_agent`` requires, and every decision must name a waiting call, else ``ValueError`` here
-    before anything runs.
+    The caller builds each member whose paused run will resume (``TeamMember.ensure_built``). Every call the team waits
+    for must be covered exactly, as ``resume_agent`` requires, and every decision must name a waiting call, else
+    ``ValueError`` here before anything runs.
     A member whose resumed run ends answers the delegation call that waited on it (``answer_delegation``), even while
     another member still waits, so the leader reads every member's result once none waits; a member that pauses
     again keeps the team paused, waiting on its new calls, and the leader sends no request.

@@ -173,10 +173,9 @@ class PreparedAgentToolCatalog:
     Tools run under ``authority``: the agent's Matrix runtime or its headless requester and identity.
     ``run`` identifies the turn and holds the session its calls share. ``store`` stores that session's checkpoints.
     ``record`` is the live run once its first tool batch is planned, or the stored run an approval resumes.
-    ``middleware`` is the build's tool-call policy,
-    which every call runs through, and ``max_tool_calls_per_turn`` bounds the calls of one turn. The toolkits it
-    connects, the ones a run reaches only through it and every deferred toolkit it materializes, stay connected until
-    it closes.
+    ``middleware`` is the build's tool-call policy, which every call runs through, and ``max_tool_calls_per_turn``
+    bounds the calls of one turn. The toolkits it connects, the ones a run reaches only through it and every deferred
+    toolkit it materializes, stay connected until it closes.
     """
 
     run: RunContext
