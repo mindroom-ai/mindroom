@@ -23,6 +23,8 @@ from mindroom.session_storage.store import persist_to as store_persist_to
 from mindroom.tool_system.authoring import Toolkit, tool
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.scripted_agent_helpers import registered_toolkit
+from tests.support.crash_process import finish_script, launch_script, stop_at_barrier
+from tests.support.crash_process import hold_for_kill as _hold
 from tests.support.turn_mocks import install_model_providers
 from tests.test_api_run_service import (
     IDENTITY,
@@ -39,11 +41,6 @@ if TYPE_CHECKING:
 
     from mindroom.event_journal.api_runs import ApiRun
     from mindroom.llm.runs import AnyRunRecord
-
-
-async def _hold() -> None:
-    print("ready to kill", flush=True)
-    await asyncio.Event().wait()
 
 
 _IN_FLIGHT_APPROVALS = {"approval_running", "approval_failed_checkpoint"}
@@ -176,45 +173,14 @@ async def _child(root: Path, mode: str, *, restart: bool) -> None:  # noqa: C901
                     await stop.wait()
 
 
-async def _launch(root: Path, mode: str, stage: str) -> asyncio.subprocess.Process:
-    return await asyncio.create_subprocess_exec(
-        sys.executable,
-        "-m",
-        "tests.test_api_run_crash",
-        str(root),
-        mode,
-        stage,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.STDOUT,
-    )
-
-
 async def _kill_at_barrier(root: Path, mode: str, stage: str) -> None:
-    process = await _launch(root, mode, stage)
-    try:
-        assert process.stdout is not None
-        logs = []
-        while (line := await process.stdout.readline()) != b"ready to kill\n":
-            assert line, b"".join(logs).decode()
-            logs.append(line)
-    finally:
-        if process.returncode is None:
-            if mode == "child_term":
-                process.terminate()
-            else:
-                process.kill()
-        assert await process.wait() == (0 if mode == "child_term" else -signal.SIGKILL)
+    process = await launch_script("tests.test_api_run_crash", root, mode, stage)
+    sig = signal.SIGTERM if mode == "child_term" else signal.SIGKILL
+    assert await stop_at_barrier(process, sig) == (0 if mode == "child_term" else -signal.SIGKILL)
 
 
 async def _finish_process(root: Path, mode: str) -> None:
-    process = await _launch(root, mode, "restart")
-    try:
-        log, _ = await process.communicate()
-        assert process.returncode == 0, log.decode()
-    finally:
-        if process.returncode is None:
-            process.kill()
-            await process.wait()
+    await finish_script(await launch_script("tests.test_api_run_crash", root, mode, "restart"))
 
 
 async def _crash_and_restart(tmp_path: Path, mode: str) -> None:
