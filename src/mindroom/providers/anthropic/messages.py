@@ -108,7 +108,6 @@ from mindroom.providers.assistant_turn import (
     stamp_finished_turn,
     turn_end,
 )
-from mindroom.providers.cache_ladder import cache_breakpoints
 from mindroom.providers.claude_wire_blocks import SERVER_TOOL_USE_BLOCK_TYPE, TOOL_SEARCH_RESULT_BLOCK_TYPE, as_dict
 from mindroom.providers.credentials import model_api_key
 from mindroom.providers.errors import (
@@ -570,35 +569,6 @@ class ClaudeProvider:
         if output_format is not None:
             params["output_config"] = {**(params.get("output_config") or {}), "format": output_format}
         return params
-
-    def _takes_system_update(self, request: ModelRequest) -> bool:
-        """Return whether the request caches its system prompt and any updates fit between the rendered turns.
-
-        The hold checks the original request, then checks again if it places updates. Attachments carry no markers
-        and do not change turn roles, so reading them is left to the send.
-        """
-        if not request.overrides.prompt_cache:
-            return False
-        bare = [replace(message, images=None, audio=None, videos=None, files=None) for message in request.messages]
-        unmarked = replace(
-            request,
-            messages=bare,
-            compact_on_demand=False,
-            overrides=replace(request.overrides, prompt_cache=False),
-        )
-        body = sdk_request_body(self._request_body(unmarked).kwargs, _SDK_OPTION_KEYS)
-        turns = body["messages"]
-        return (
-            bool(body.get("system"))
-            and not any(cache_breakpoints(messages=turns, tools=body.get("tools")))
-            and all(
-                index > 0
-                and turns[index - 1]["role"] == "user"
-                and (index == len(turns) - 1 or turns[index + 1]["role"] == "assistant")
-                for index, turn in enumerate(turns)
-                if turn["role"] == "system"
-            )
-        )
 
     def request_tokens(self, request: ModelRequest, *, start: int = 0) -> int:
         """Estimate what ``request`` gives the model, from the body ``stream`` sends for it."""
@@ -1230,7 +1200,7 @@ def build_provider(model_config: ModelConfig, runtime_paths: RuntimePaths) -> Cl
         and settings.effective_cache_ttl() == "1h"
         and not settings.has_body_overrides(("system", "messages", "cache_control"))
     ):
-        capabilities = replace(capabilities, system_updates=provider._takes_system_update)
+        capabilities = replace(capabilities, system_updates=lambda request: request.overrides.prompt_cache)
     return replace(provider, capabilities=capabilities)
 
 

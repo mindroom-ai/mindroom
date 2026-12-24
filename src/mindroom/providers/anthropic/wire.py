@@ -179,15 +179,22 @@ def format_claude_messages(
 
 
 def _merged_turns(turns: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Merge consecutive same-role turns; two assistant turns share one message only without the earlier thinking."""
+    """Merge same-role turns; any system updates between user turns stay after the merged user turn."""
     merged: list[dict[str, Any]] = []
+    prior_turn = -1
     for turn in turns:
-        if merged and turn["role"] != "system" and merged[-1]["role"] == turn["role"]:
-            previous = merged[-1]["content"]
-            if turn["role"] == "assistant":
+        role = turn["role"]
+        if role == "system":
+            # An empty or thinking-only answer can leave updates between two user turns.
+            merged.append(turn)
+            continue
+        if prior_turn >= 0 and merged[prior_turn]["role"] == role:
+            previous = merged[prior_turn]["content"]
+            if role == "assistant":
                 previous = [block for block in previous if block.get("type") not in _THINKING_BLOCK_TYPES]
-            merged[-1] = {"role": turn["role"], "content": [*previous, *turn["content"]]}
+            merged[prior_turn] = {"role": role, "content": [*previous, *turn["content"]]}
         else:
+            prior_turn = len(merged)
             merged.append(turn)
     return merged
 

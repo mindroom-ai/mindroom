@@ -11,8 +11,8 @@ This applies to eligible Claude Opus models on Anthropic's direct API and OpenRo
 One rule decides it, here and nowhere else: a request is sent the held prompt and its updates only if the file was
 written for the same cache route, tools, and settings, was used within the cache lifetime, holds as many system
 messages as the request, and every anchor it stores (the digest of the first replayed message, and of the messages before
-each update) matches the request's messages, and the updates fit between the rendered turns. Any other request is
-sent exactly as it was built, and the hold starts over from it if it can be fingerprinted.
+each update) matches the request's messages. Any other request is sent exactly as it was built, and the hold starts
+over from it if it can be fingerprinted.
 So a request whose conversation a compaction or a history limit rewrote sends its own prompt, and one that replays
 the same messages, such as a retry or a resumed run, sends the same held prompt and updates.
 
@@ -259,19 +259,12 @@ def _plan(inner: ModelProvider, request: ModelRequest, state: _State | None) -> 
     replay = request.native_compaction
     replayed = rest if replay is None else native_replay(rest, replay.route).messages
     first = _anchors(replayed, [1])[0]
-    takes = inner.capabilities.system_updates
-    assert takes is not None  # _holds
     if state is not None:
-        continued = None
         with suppress(KeyError, TypeError, ValueError, IndexError):
             continued = _continued(state, route, system, rest, first)
-        # A read-only request continues the hold only as it is, without an update it would have to add.
-        if (
-            continued is not None
-            and (continued[1] is state or request.prompt_hold_pin is None)
-            and (not continued[1]["updates"] or takes(replace(request, messages=continued[0])))
-        ):
-            return continued
+            # A read-only request continues the hold only as it is, without an update it would have to add.
+            if continued is not None and (continued[1] is state or request.prompt_hold_pin is None):
+                return continued
     if request.prompt_hold_pin is not None:
         return None
     return messages, {"route": route, "system": texts, "current": texts, "first": first, "updates": []}

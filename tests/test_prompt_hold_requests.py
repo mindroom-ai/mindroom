@@ -71,6 +71,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.llm.provider import ModelProvider, StreamEvent
     from mindroom.response_turn import PausedAttempt, ResponseTurnContext
+    from tests.providers.golden_support import SentRequest
 
 _DIRECT = ("anthropic", "vertexai_claude", "bedrock_claude")
 _DIRECT_OPUS = "claude-opus-5-6"
@@ -398,11 +399,13 @@ def _next_prompt(request: ModelRequest, answer: Message, *, prompt: str, rule: s
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("blocks", [[], [_THINKING]], ids=["empty", "thinking-only"])
-async def test_claude_restarts_the_hold_when_the_answer_after_an_update_does_not_replay(
+@pytest.mark.parametrize("next_rule", [None, _GREEN], ids=["unchanged", "edited"])
+async def test_claude_merges_user_turns_around_an_update_when_the_answer_does_not_replay(
     tmp_path: Path,
     blocks: list[dict[str, Any]],
+    next_rule: str | None,
 ) -> None:
-    """Without a replayed assistant turn, an update would wrongly precede another user turn."""
+    """The two user turns merge before the updates when no replayed assistant turn separates them."""
     okay = _default_answer("anthropic")
     wire = Wire(okay, sse_reply(blocks), okay)
     model = pipeline_provider(route_provider("anthropic", tmp_path, wire, id=_DIRECT_OPUS, extra_kwargs=_CACHE))
@@ -412,10 +415,17 @@ async def test_claude_restarts_the_hold_when_the_answer_after_an_update_does_not
     reply = await claude_turn(model, first)
     edited = _next_prompt(first, reply.message, prompt="Second", rule=_VIOLET)
     missing = await claude_turn(model, edited)
-    assert len(_updates(wire.body())) == 1
-    await claude_turn(model, _next_prompt(edited, missing.message, prompt="Third"))
-    assert _system_texts(wire.body()) == [_VIOLET]
-    assert _updates(wire.body()) == []
+    [update] = _updates(wire.body())
+    await claude_turn(model, _next_prompt(edited, missing.message, prompt="Third", rule=next_rule))
+    body = wire.body()
+    assert _system_texts(body) == [_AMBER]
+    assert [turn["role"] for turn in body["messages"]] == ["user", "assistant", "user", "system"] + ["system"] * bool(
+        next_rule,
+    )
+    assert [block["text"] for block in body["messages"][2]["content"]] == ["Second", "Third"]
+    assert _updates(body)[0] == update
+    if next_rule is not None:
+        assert f"+{next_rule}" in _updates(body)[-1][1].splitlines()
 
 
 @pytest.mark.asyncio
@@ -486,9 +496,15 @@ def _extra_body(**body: Any) -> dict[str, Any]:  # noqa: ANN401 - any wire value
             "anthropic",
             _DIRECT_OPUS,
             _extra_body(
-                tools=[{"name": "add", "input_schema": {"type": "object"}, "cache_control": {"type": "ephemeral"}}],
+                tools=[
+                    {
+                        "name": "add",
+                        "input_schema": {"type": "object"},
+                        "cache_control": {"type": "ephemeral", "ttl": "1h"},
+                    },
+                ],
             ),
-            False,
+            True,
         ),
         ("anthropic", _DIRECT_OPUS, _extra_body(model="claude-haiku-5-5"), False),
         ("anthropic", "claude-haiku-5-5", _extra_body(model="claude-opus-5-5"), True),
@@ -511,6 +527,8 @@ async def test_claude_only_holds_a_prompt_for_an_eligible_wire_route(
     await claude_turn(model, _next_prompt(first, answer.message, prompt="Second", rule=_VIOLET))
     assert bool(_updates(wire.body())) is eligible
     assert (tmp_path / "hold.json").exists() is eligible
+    if eligible:
+        assert wire.body()["system"][0]["cache_control"] == {"type": "ephemeral", "ttl": "1h"}
 
 
 @pytest.mark.asyncio
@@ -1349,38 +1367,69 @@ async def test_usage_reported_for_a_request_sent_as_built_sizes_only_requests_se
     assert 7000 < size.tokens < 8500
 
 
-async def _summaries(root: Path, monkeypatch: pytest.MonkeyPatch, question: str) -> tuple[int, list[int]]:
-    """Edit the prompt at length before each of twelve turns; return the folds made and the updates each turn sent."""
-    conversation = _Conversation.start(root, monkeypatch)
-    conversation.config.defaults.compaction.threshold_tokens = 26_000
+async def _summaries(
+    root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    question: str,
+    provider: str = "openrouter",
+) -> tuple[int, list[int]]:
+    """Edit the prompt before each turn; return the folds attempted and the updates each reply was sent."""
+    direct = provider == "anthropic"
+    conversation = _Conversation.start(root, monkeypatch, provider=provider, model_id=_DIRECT_OPUS if direct else _OPUS)
+    conversation.config.defaults.compaction.threshold_tokens = 22_000 if direct else 26_000
     folds: list[None] = []
 
     async def summarize(*_args: object, **_kwargs: object) -> str:
         folds.append(None)
         return "Short summary."
 
+    def reported(request: SentRequest) -> httpx.Response:
+        body = json.loads(request.content)
+        # Approximate the actual wire input, including held updates, and report both cached and uncached tokens.
+        tokens = len(json.dumps([body["system"], body["messages"], body.get("tools")])) // 3
+        usage = {"input_tokens": tokens // 5, "cache_read_input_tokens": tokens - tokens // 5, "output_tokens": 5}
+        if "compaction" in body:
+            folds.append(None)
+            signed = {
+                "type": "compaction",
+                "content": "Short summary.",
+                "signature": "signed",
+                "encrypted_content": "opaque",
+            }
+            return httpx.Response(200, json=claude_message([signed], stop_reason="compaction", usage=usage))
+        return sse_reply(_assistant()["content"], usage=usage)
+
     monkeypatch.setattr("mindroom.history.summarizer.generate_compaction_summary", summarize)
-    await conversation.turn("First question")
+    if direct:
+        conversation.wire.replies = [reported]
+        monkeypatch.setattr(conversation, "respond", conversation.wire.respond)
+    await conversation.turn("First question" + (" Explain this clearly." * 1_200 if direct else ""))
+    if direct:
+        assert "compact-2026-09-04" in conversation.wire.requests[-1].headers["anthropic-beta"]
     told: list[int] = []
     for revision in range(12):
         conversation.write_rules(f"- Revision {revision}." + " Remain accurate and concise." * 190)
-        [body] = await conversation.turn(f"Question {revision}.{question}")
-        told.append(len(_updates(body)))
+        bodies = await conversation.turn(f"Question {revision}.{question}")
+        told.append(len(_updates(bodies[-1])))
     return len(folds), told
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["openrouter", "anthropic"])
 async def test_a_prompt_edited_every_turn_folds_no_history_a_conversation_without_a_hold_keeps(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    provider: str,
 ) -> None:
     """Updates are sent again by every request; once they alone would fold the history, the hold starts over."""
     with monkeypatch.context() as unheld:
         unheld.setattr("mindroom.ai._with_prompt_hold", lambda _ctx, build, _scope: build)
-        assert await _summaries(tmp_path / "unheld", monkeypatch, "") == (0, [0] * 12)
-    folds, told = await _summaries(tmp_path / "held", monkeypatch, "")
-    # More updates than main kept, no fold, and a turn that sent the current prompt in its place.
-    assert (folds, max(told) > 8, 0 in told) == (0, True, True)
+        assert await _summaries(tmp_path / "unheld", monkeypatch, "", provider) == (0, [0] * 12)
+    folds, told = await _summaries(tmp_path / "held", monkeypatch, "", provider)
+    assert folds == 0
+    # The edits accumulate updates until a turn sends the current prompt in their place.
+    assert max(told) > (0 if provider == "anthropic" else 8), told
+    assert 0 in told, told
 
 
 @pytest.mark.asyncio
