@@ -450,16 +450,17 @@ async def _continuation_prompt(
         return sent if child.workflow_run_id is None else None
     if not is_recovered_run(run):
         return None if run.tools else sent
-    account = _calls_account(run, config) if run.tools else ()
+    guidance, account = _calls_account(run, config) if run.tools else ("", "")
     # The prompt of a workflow run's call is sent whole: what it asks for may stand at its end.
-    return continuation_prompt(sent, account, config, clip=child.workflow_run_id is None)
+    return continuation_prompt(sent, guidance, account, config, clip=child.workflow_run_id is None)
 
 
-def continuation_prompt(sent: str, account: Sequence[str], config: Config, *, clip: bool = True) -> str:
+def continuation_prompt(sent: str, guidance: str, account: str, config: Config, *, clip: bool = True) -> str:
     """Tell the agent to continue its original task with the account of the interrupted turn."""
     task = f"{sent[:_MAX_TASK_CHARACTERS]}…" if clip and len(sent) > _MAX_TASK_CHARACTERS else sent
     note = config.get_prompt("SUBAGENT_RESTART_CONTINUATION_PROMPT")
-    return "\n\n".join(part for part in (note, f"<interrupted_task>\n{task}\n</interrupted_task>", *account) if part)
+    head = " ".join(part for part in (note, guidance) if part)
+    return "\n\n".join(part for part in (head, f"<interrupted_task>\n{task}\n</interrupted_task>", account) if part)
 
 
 def _calls_account(run: RunRecord, config: Config) -> tuple[str, str]:

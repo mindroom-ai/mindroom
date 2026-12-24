@@ -515,12 +515,12 @@ class RunService:
         if paused:
             return _Resumed(prompt, metadata, recovered.cost, recovered.unknown, paused=paused)
         attempt = recovered.attempt
-        account: tuple[str, ...] = stopped_attempt_account(_recorded_trace(calls), partial_text="")
+        guidance, account = stopped_attempt_account(_recorded_trace(calls), partial_text="")
         identity = api_execution_identity(row.agent, row.requester_id, row.session_id, self.paths)
         if unknown and (handles := await settle_detached_subagents(identity, config, self.paths)):
-            account = (*account, handles)
-        if any(account):
+            account = f"{account}\n\n{handles}"
+        if account:
             base = "Continue from the compacted history." if attempt.prompt_folded else prompt
-            prompt = continuation_prompt(base, account, config)
+            prompt = continuation_prompt(base, guidance, account, config)
         metadata.update(attempt.continuation_metadata(recovered.receipts))
         return _Resumed(prompt, metadata, recovered.cost, recovered.unknown, attempt.model_calls)

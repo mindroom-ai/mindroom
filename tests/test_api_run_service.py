@@ -28,6 +28,7 @@ from mindroom.hooks.decorators import hook
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelIdentity, TextDelta, TurnCompleted
 from mindroom.llm.runs import RunRequirement, ToolExecution, joined_texts
+from mindroom.prompts import SUBAGENT_RESTART_CONTINUATION_PROMPT
 from mindroom.response_turn import PausedAttempt
 from mindroom.shell import policy as shell_policy
 from mindroom.tool_system.authoring import Toolkit, tool
@@ -194,8 +195,10 @@ async def test_service_shutdown_leaves_run_and_restart_carries_cost(
             assert events[3].data == {"unknown_calls": []}
             assert joined_texts([event.data["text"] for event in events if event.kind == "message"]) == ended.output
             prompt = next_model.requests[0].messages[-1].get_content_string()
-            assert "do not call a finished tool with side effects again" in prompt
-            assert "a read-only call whose shortened result is not enough may run again" in prompt
+            instruction = prompt.split("\n\n", 1)[0]
+            assert instruction.startswith(f"{SUBAGENT_RESTART_CONTINUATION_PROMPT} It already made")
+            assert "do not call a finished tool with side effects again" in instruction
+            assert "a read-only call whose shortened result is not enough may run again" in instruction
         await resumed.close()
 
 
