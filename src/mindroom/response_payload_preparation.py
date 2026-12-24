@@ -26,7 +26,11 @@ from mindroom.inbound_turn_normalizer import (
 from mindroom.matrix.agent_authored import carries_agent_authored_marker
 from mindroom.matrix.client_visible_messages import latest_visible_sources
 from mindroom.matrix.thread_history_result import ThreadHistoryResult
-from mindroom.reply_turn.enrichment import absent_mentioned_entities_items, personal_status_items
+from mindroom.reply_turn.enrichment import (
+    absent_mentioned_entities_items,
+    personal_status_items,
+    with_silent_schedule_delivery,
+)
 from mindroom.reply_turn.request import correlation_id_for_request
 from mindroom.room_settings import room_instructions_item
 from mindroom.thread_utils import unjoined_mentions_in_sources
@@ -351,7 +355,11 @@ class ResponsePayloadPreparer:
             request,
             system_enrichment_items=system_items,
             transient_enrichment_items=(*request.transient_enrichment_items, *status_items, *volatile),
-            member_enrichment_items=volatile if target_member_names is not None else (),
+            member_enrichment_items=(
+                with_silent_schedule_delivery(volatile, request.response_envelope)
+                if target_member_names is not None
+                else ()
+            ),
         )
 
     async def _build_payload(

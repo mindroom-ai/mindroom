@@ -67,7 +67,6 @@ from mindroom.response_turn import (
     stream_response_turn,
     stream_with_llm_request_log_context,
 )
-from mindroom.run_metadata_keys import SILENT_SCHEDULE_DELIVERY_ENRICHMENT_KEY
 from mindroom.run_storage import bind_turn_session, scope_run_storage
 from mindroom.shell.background_scope import ShellBackgroundScope, bind_shell_background_scope
 from mindroom.teams.attempt import TeamAttempt
@@ -633,11 +632,7 @@ class _TeamTurn:
                 configured_team_name=self.configured_team_name,
                 timezone=self.timezone,
                 system_enrichment=render_system_enrichment_block(self.ctx.system_enrichment_items),
-                member_enrichment_items=[
-                    item
-                    for item in self.ctx.transient_enrichment_items
-                    if item in self.ctx.member_enrichment_items or item.key == SILENT_SCHEDULE_DELIVERY_ENRICHMENT_KEY
-                ],
+                member_enrichment_items=self.ctx.member_enrichment_items,
                 owner_tool_offers=owner_effects.owner_tool_offers,
             ),
         )

@@ -16,7 +16,7 @@ from mindroom.agent_modes import set_agent_mode
 from mindroom.config.models import ToolConfigEntry
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.registry import HookRegistry
-from mindroom.hooks.types import EVENT_SYSTEM_ENRICH, EnrichmentItem
+from mindroom.hooks.types import EVENT_MESSAGE_ENRICH, EVENT_SYSTEM_ENRICH, EnrichmentItem
 from mindroom.llm.prompt_cache import FIXED_5M_PROMPT_CACHE
 from mindroom.llm.provider import Capabilities
 from mindroom.personal_status.store import new_status, save_status
@@ -35,11 +35,12 @@ from tests.support.turn_deps import unwrap_extracted_collaborator
 from tests.support.turn_inputs import message_origin
 from tests.support.turn_mocks import install_model_providers, patch_response_runner_module
 from tests.test_reply_records_turns import _streaming_bot
+from tests.test_system_enrich import _message_turn
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from mindroom.hooks.context import SystemEnrichContext
+    from mindroom.hooks.context import MessageEnrichContext, SystemEnrichContext
     from mindroom.llm.provider import ModelRequest
     from mindroom.turn_origin import TurnOrigin
 
@@ -241,18 +242,22 @@ async def test_volatile_hook_note_follows_each_team_member_task(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A team member sees the hook once in the transient context after its task."""
+    """A member gets a system hook item once, even when a message hook returns an equal item."""
     bot = await _streaming_bot(tmp_path)
     note = "Read the incident log before answering."
     task = "Summarize the incident."
 
+    @hook(EVENT_MESSAGE_ENRICH)
+    async def message_note(ctx: MessageEnrichContext) -> None:
+        ctx.add_metadata("incident", note, persist=False)
+
     @hook(EVENT_SYSTEM_ENRICH)
-    async def add_note(ctx: SystemEnrichContext) -> None:
-        ctx.add_instruction("incident", note)
+    async def system_note(ctx: SystemEnrichContext) -> EnrichmentItem:
         ctx.add_instruction("room_instructions", "An attempt to claim the reserved key.")
+        return EnrichmentItem(key="incident", text=note, persist=False)
 
     hooks = bot.orchestrator.hook_registry_state
-    hooks.registry = hooks.registry.with_callbacks((add_note,))
+    hooks.registry = hooks.registry.with_callbacks((message_note, system_note))
     model = ScriptedModel(
         [
             calls(tool_call("delegate_task_to_member", "delegate", member_id=bot.agent_name, task=task)),
@@ -268,7 +273,7 @@ async def test_volatile_hook_note_follows_each_team_member_task(
     ):
         assert (
             await runner.generate_team_response_helper(
-                _plain_request(_target()),
+                _message_turn(),
                 member_names=[bot.agent_name],
                 team_mode="coordinate",
             )
@@ -280,7 +285,8 @@ async def test_volatile_hook_note_follows_each_team_member_task(
         for request in model.requests
         for message in request.messages
     )
-    _, member, _ = model.requests
+    leader, member, _ = model.requests
+    assert sum(message.get_content_string().count(note) for message in leader.messages) == 2
     task_message, context = [message for message in member.messages if message.role == "user"]
     assert task_message.get_content_string() == task
     assert context.is_turn_context

@@ -25369,6 +25369,7 @@ async def inject_room_tags(ctx: SystemEnrichContext) -> None:
 ```
 
 Use `cache_policy="volatile"` (the default) for instructions that may change between turns: they go in transient context after the message, cost their tokens on each turn that includes them, and leave the earlier prompt cache intact.
+Later turns, including replies to other people, still see volatile instructions where they were sent, so name the person or message each instruction applies to.
 Use `cache_policy="stable"` for instructions that rarely change: they go in the system prompt, and changing them makes the provider read the conversation again.
 `persist` does not control placement for `system:enrich`.
 The keys `matrix_message_target` and `room_instructions` are reserved; MindRoom replaces or drops hook items that use them.
@@ -25377,7 +25378,6 @@ The keys `matrix_message_target` and `room_instructions` are reserved; MindRoom 
 
 In [minimal mode](https://docs.mindroom.chat/tools/agent-cli/), system enrichment and `persist=False` message enrichment are available to the agent through the CLI's enrichment context document instead of the prompt.
 Return an `EnrichmentItem` with `minimal_required=True` when the item must stay in the prompt without a tool call; `ctx.add_metadata()` and `ctx.add_instruction()` cannot set this flag.
-Optional transient items are not included in the enrichment document when resuming after approval.
 Persisted message enrichment and standard mode are unaffected.
 
 ```python

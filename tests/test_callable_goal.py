@@ -41,7 +41,7 @@ from mindroom.history.run_checkpoint import is_recovered_run, link_response_even
 from mindroom.history.storage import remove_history_of_redacted_events
 from mindroom.history.types import HistoryScope
 from mindroom.hooks.decorators import hook
-from mindroom.hooks.types import EVENT_SYSTEM_ENRICH, EVENT_TOOL_AFTER_CALL, EVENT_TOOL_BEFORE_CALL
+from mindroom.hooks.types import EVENT_SYSTEM_ENRICH, EVENT_TOOL_AFTER_CALL, EVENT_TOOL_BEFORE_CALL, EnrichmentItem
 from mindroom.llm.events import ReportedCall
 from mindroom.llm.messages import system_text
 from mindroom.llm.runs import RunRecord, RunStatus
@@ -687,15 +687,17 @@ async def test_denied_minimal_goal_resume_enrichment_document(
     card_publication: Callable[[AgentBot], asyncio.Queue[tuple[int, dict[str, object]]]],
     cache_policy: Literal["stable", "volatile"],
 ) -> None:
-    """The resumed Bash can read optional stable instructions, but not optional transient context."""
+    """The resumed Bash can read optional hook instructions; required ones are already inline."""
     registry = TurnToolRegistry()
     runtime = _helper_runtime(tmp_path, cli_registry=registry, tools=["shell"])
     marker = "The deployment log is in the workspace."
+    required = "Report from the deployment log."
     command = "mindroom-agent context read enrichment"
 
     @hook(EVENT_SYSTEM_ENRICH)
-    async def add_context(ctx: SystemEnrichContext) -> None:
+    async def add_context(ctx: SystemEnrichContext) -> EnrichmentItem:
         ctx.add_instruction("deployment_log", marker, cache_policy=cache_policy)
+        return EnrichmentItem(key="deployment_report", text=required, minimal_required=True)
 
     async def shell(args: str, kill_after: int = 120, tail: int = 100) -> str:  # noqa: ARG001
         assert args == command
@@ -731,7 +733,9 @@ async def test_denied_minimal_goal_resume_enrichment_document(
     result = await _resume_claimed(bot, ready, runtime)
 
     tool_results = "\n".join(m.get_content_string() for m in model.requests[-1].messages if m.role == "tool")
-    assert (marker in tool_results) is (cache_policy == "stable")
+    assert marker in tool_results
+    assert required not in tool_results
+    assert sum(m.get_content_string().count(required) for m in model.requests[-1].messages) == 1
     assert all(marker not in system_text(sent.messages) for sent in model.requests)
     assert isinstance(result.ending, Completed)
 
