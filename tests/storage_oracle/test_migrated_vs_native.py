@@ -43,7 +43,7 @@ _STORED_DIFFERENTLY = frozenset(
         "link_reaches_any_stored_run",
         "fold_stores_cancelled_row",
         "first_stored_by_fold_sorts_at_fold",
-        "minimal_mode_delegation_patches_checkpoint",
+        "delegation_snapshot_not_read",
         "folded_calls_go_with_their_run",
         "force_request_only_in_metadata",
         "queued_notices_stored_once",
@@ -73,8 +73,8 @@ def _pair(path: Path, root: Path, determinism: Determinism) -> tuple[Scenario, S
     native = StoreBackend(root / "native", scenario.kind, determinism)
     converted = StoreBackend(root / "converted", scenario.kind, determinism)
     for action in scenario.actions:
-        native.apply(action)
-        converted.apply(action)
+        native.replay_recorded(action)
+        converted.replay_recorded(action)
     with replacing_database(converted.database) as connection:
         connection.executescript(path.with_suffix(".sql").read_text(encoding="utf-8"))
     converted.open_store()

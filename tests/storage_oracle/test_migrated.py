@@ -18,7 +18,6 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from mindroom.delegation.state import DELEGATION_FUNCTIONS
 from mindroom.history.summary_message import is_scope_summary
 from mindroom.history.types import HistoryScope
 from mindroom.llm.messages import Message, is_queued_notice_message
@@ -37,7 +36,7 @@ from tests.llm.agno_dict_helpers import PAUSED_NOTICE_OPENINGS
 from tests.storage_oracle.actions import Scenario
 from tests.storage_oracle.backend import SESSION_ID
 from tests.storage_oracle.determinism import deterministic
-from tests.storage_oracle.masks import readers_in_creation_order
+from tests.storage_oracle.masks import RETIRED_DELEGATION_MASKS, readers_in_creation_order
 from tests.storage_oracle.observe import observe
 from tests.storage_oracle.record import (
     FIXTURES,
@@ -62,6 +61,7 @@ _INPUTS = {
     },
 }
 MASKS: dict[str, str] = {
+    **RETIRED_DELEGATION_MASKS,
     "row_ids_fill_the_record": "spec v4 3.1 and the v2 codec: a run row's ids win, so a record without a session id "
     "reads with its row's",
     "history_copies_not_stored": "spec v4 3.15, row 6, and 4.5: a stored run's history copies are dropped",
@@ -84,8 +84,7 @@ MASKS: dict[str, str] = {
     "readers_follow_the_log": "background readers list a conversation's turns in log order, not in creation order",
     "history_state_is_the_owners_one_value": "layout version 7: the owner's force flag and preserved seen ids, kept per "
     "scope, become one metadata value, and other scopes' entries go (``mindroom.session_storage.legacy_scope_metadata``)",
-    "paused_calls_stored_once": "#3106 item 2: a paused run's requirements fold into the calls they copy, a delegation "
-    "call keeping its requirement's id as its pause id, and delegation state lists its pending calls once "
+    "paused_calls_stored_once": "#3106 item 2: a paused run's requirements fold into the calls they copy "
     "(``mindroom.session_storage.legacy_run_requirements``)",
     "silence_flag_not_stored": "#3106: a paused delegation's ``external_execution_silent`` is read as absent "
     "(``ToolExecution.from_dict``)",
@@ -204,7 +203,6 @@ _END_STATES_STORED_REQUIREMENTS = (
     "generated/0",
     "generated/11",
     "generated/12",
-    "generated/13",
     "generated/14",
     "generated/16",
     "generated/17",
@@ -215,10 +213,8 @@ _END_STATES_STORED_REQUIREMENTS = (
     "generated/26",
     "generated/27",
     "generated/29",
-    "generated/3",
     "generated/30",
     "generated/32",
-    "generated/34",
     "generated/35",
     "generated/37",
     "generated/38",
@@ -227,8 +223,24 @@ _END_STATES_STORED_REQUIREMENTS = (
     "generated/5",
     "generated/6",
     "generated/7",
+    "named/delegation_state_after_continuation",
     "named/stale_paused_copy",
     "named/team_pause_advanced",
+)
+# The recorded inputs with tool rows, and the subset with retired delegation snapshots.
+_INPUTS_WITH_EXTERNAL_WAIT_FLAG = (
+    *_STORED_REQUIREMENTS,
+    "goldens/team_panel",
+)
+_INPUTS_WITH_DELEGATION_SNAPSHOT = ("goldens/agent_code", "goldens/agent_code__before_run-delegation-approved")
+# These generated sequences have no tool rows in their recorded end state.
+_END_STATES_WITHOUT_EXTERNAL_WAIT_FLAG = frozenset(f"generated/{seed}" for seed in (18, 19, 23, 28, 33, 36, 9))
+_END_STATES_WITH_DELEGATION_SNAPSHOT = frozenset(
+    {
+        *(f"generated/{seed}" for seed in (3, 13, 16, 22, 24, 34)),
+        "named/cli_delegate_then_complete",
+        "named/delegation_state_after_continuation",
+    },
 )
 # Where an older release also queued a manual compaction request: the scope keys listed in the session state.
 _PENDING_KEY = "mindroom_pending_compaction_scope_keys"
@@ -519,51 +531,29 @@ def _members_join_team(recorded: dict[str, Any], used: set[str]) -> None:
             used.add("members_of_members_join_their_team")
 
 
-def _waits(call: dict[str, Any]) -> bool:
-    return bool(call.get("requires_confirmation") or call.get("external_execution_required"))
-
-
-def _paused_call_ids(runs: list[dict[str, Any]]) -> dict[tuple[str, str], list[str]]:
-    """Return the ids each paused run's waiting requirements give its calls, by ``(run id, call id)`` in call order.
-
-    A paused run's own requirements name its calls, and a paused team run's copies name its paused members' calls,
-    which fold after the members' own; a resolved requirement leaves its call as stored.
-    """
-    paused = {run["run_id"] for run in runs if run.get("status") == RunStatus.paused.value}
-    entries = [
-        (run["run_id"], entry) for run in runs if run["run_id"] in paused for entry in run.get("requirements") or []
-    ]
-    ids: dict[tuple[str, str], list[str]] = {}
-    for copies in (False, True):
-        for run_id, entry in entries:
-            owner = entry.get("member_run_id") or run_id
-            if (owner != run_id) is copies and owner in paused and _waits(entry["tool_execution"]):
-                named = ids.setdefault((owner, entry["tool_execution"]["tool_call_id"]), [])
-                if entry["id"] not in named:
-                    named.append(entry["id"])
-    return ids
-
-
 def _paused_calls_stored_once(recorded: dict[str, Any], observed: dict[str, Any], used: set[str]) -> None:
-    """Show each recorded run's paused calls stored once: a delegation call takes its requirement's id, no copy stays."""
+    """Show each recorded run's paused calls stored once, without its separate requirements list."""
     for run in _runs(observed):
         assert "requirements" not in run, run["run_id"]
-        assert "pending_requirements" not in ((run.get("metadata") or {}).get("mindroom_delegation") or {})
-    runs = _runs(recorded)
-    ids = _paused_call_ids(runs)
-    for run in runs:
+    for run in _runs(recorded):
         if run.pop("requirements", None) is not None:
             used.add("paused_calls_stored_once")
-        state = (run.get("metadata") or {}).get("mindroom_delegation")
-        if isinstance(state, dict) and state.pop("pending_requirements", None) is not None:
-            used.add("paused_calls_stored_once")
-        unclaimed = {key: list(named) for key, named in ids.items() if key[0] == run["run_id"]}
-        for tool in run.get("tools") or []:
-            named = unclaimed.get((run["run_id"], tool["tool_call_id"]))
-            if named and _waits(tool):
-                pause_id = named.pop(0)
-                if tool["tool_name"] in DELEGATION_FUNCTIONS and tool.get("external_execution_required"):
-                    tool["pause_id"] = pause_id
+
+
+def _drop_retired_delegation_fields(recorded: dict[str, Any], observed: dict[str, Any], used: set[str]) -> None:
+    """Compare old runs without the external wait flag and the parent-side delegation snapshot."""
+    for run in _runs(observed):
+        assert "mindroom_delegation" not in (run.get("metadata") or {}), run["run_id"]
+        assert all("external_execution_required" not in tool for tool in run.get("tools") or ()), run["run_id"]
+    for run in _runs(recorded):
+        metadata = run.get("metadata") or {}
+        if "mindroom_delegation" in metadata:
+            del metadata["mindroom_delegation"]
+            used.add("delegation_snapshot_not_read")
+        for tool in run.get("tools") or ():
+            if "external_execution_required" in tool:
+                del tool["external_execution_required"]
+                used.add("external_wait_flag_not_read")
 
 
 def _states(observed: dict[str, Any]) -> list[dict[str, Any]]:
@@ -661,6 +651,7 @@ def _mask_session(
     _embedded_members(recorded, used)
     _members_join_team(recorded, used)
     _paused_calls_stored_once(recorded, observed, used)
+    _drop_retired_delegation_fields(recorded, observed, used)
     return created
 
 
@@ -707,7 +698,14 @@ def test_a_converted_input_shows_its_recording_but_for_named_masks(name: str, tm
     observed = with_defaults(observe_database(text, tmp_path / "converted", facts.extra_run_ids()))
     used = _masked(text, recorded, observed, facts, tmp_path / "expected")
     assert first_difference(recorded, observed) is None, first_difference(recorded, observed)
-    assert used == _PINS.get(name, set()) | ({"paused_calls_stored_once"} if name in _STORED_REQUIREMENTS else set())
+    expected = _PINS.get(name, set()).copy()
+    if name in _STORED_REQUIREMENTS:
+        expected.add("paused_calls_stored_once")
+    if name in _INPUTS_WITH_EXTERNAL_WAIT_FLAG:
+        expected.add("external_wait_flag_not_read")
+    if name in _INPUTS_WITH_DELEGATION_SNAPSHOT:
+        expected.add("delegation_snapshot_not_read")
+    assert used == expected
 
 
 @pytest.mark.parametrize("path", SEQUENCES, ids=sequence_id)
@@ -727,10 +725,15 @@ def test_a_converted_end_state_shows_its_last_recorded_observables_but_for_named
     _unminted(final)
     _unminted(observed)
     assert first_difference(final, observed) is None, first_difference(final, observed)
-    stored_requirements = (
-        {"paused_calls_stored_once"} if sequence_id(path) in _END_STATES_STORED_REQUIREMENTS else set()
-    )
-    assert used == _END_STATE_PINS.get(sequence_id(path), frozenset()) | stored_requirements
+    name = sequence_id(path)
+    expected = set(_END_STATE_PINS.get(name, frozenset()))
+    if name in _END_STATES_STORED_REQUIREMENTS:
+        expected.add("paused_calls_stored_once")
+    if name not in _END_STATES_WITHOUT_EXTERNAL_WAIT_FLAG:
+        expected.add("external_wait_flag_not_read")
+    if name in _END_STATES_WITH_DELEGATION_SNAPSHOT:
+        expected.add("delegation_snapshot_not_read")
+    assert used == expected
 
 
 def test_a_fold_run_a_retirement_removed_converts_without_a_row(tmp_path: Path) -> None:
@@ -775,4 +778,16 @@ def test_every_mask_is_used_and_every_pin_names_an_input() -> None:
     assert set(_END_STATES_STORED_REQUIREMENTS) <= {sequence_id(path) for path in SEQUENCES}
     # The guard keeps the test right once the pinned tuple empties.
     stored_requirements = {"paused_calls_stored_once"} if _STORED_REQUIREMENTS else set()  # ty: ignore[redundant-condition]
-    assert set().union(*_PINS.values(), *_END_STATE_PINS.values(), stored_requirements) == set(MASKS)
+    assert set(_INPUTS_WITH_EXTERNAL_WAIT_FLAG) <= _INPUTS.keys()
+    assert set(_INPUTS_WITH_DELEGATION_SNAPSHOT) <= _INPUTS.keys()
+    assert {sequence_id(path) for path in SEQUENCES} >= (
+        _END_STATES_WITHOUT_EXTERNAL_WAIT_FLAG | _END_STATES_WITH_DELEGATION_SNAPSHOT
+    )
+    assert set().union(
+        *_PINS.values(),
+        *_END_STATE_PINS.values(),
+        stored_requirements,
+        RETIRED_DELEGATION_MASKS,
+    ) == set(
+        MASKS,
+    )

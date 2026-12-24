@@ -314,6 +314,23 @@ class Driver(ABC):
         self.step += 1
         return self._handlers[action.kind](action)
 
+    def replay_recorded(self, action: Action) -> object:
+        """Replay an old workload without the retired writes to parent-run delegation state."""
+        if action.kind not in {"cli_delegate", "delegation_state"}:
+            return self.apply(action)
+        if action.kind == "cli_delegate" and self.kind == "agent" and self.turn is None:
+            # A delegation from idle first opened a CLI batch. That batch is still a checkpoint.
+            self.apply(replace(action, kind="checkpoint"))
+            return None
+        self.determinism.at(self.step)
+        self.step += 1
+        if action.kind == "cli_delegate":
+            if self.kind == "team":
+                return "agent-only"
+            return "busy" if self.turn is not None and not self.turn.cli else None
+        candidates = self._waiting() if action.index % 2 == 0 else self.resumed
+        return None if candidates else "no-run"
+
     def known_run_ids(self) -> list[str]:
         """Return every run id the driver made, top-level runs first, in creation order."""
         return [*self.created, *(member for members in self.members.values() for member in members)]
