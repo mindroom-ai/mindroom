@@ -19,9 +19,7 @@ def loop_hook_examples() -> str:
     """Return the two complete model-loop examples exactly as published."""
     docs = (Path(__file__).resolve().parents[2] / "docs/hooks.md").read_text(encoding="utf-8")
     return "\n".join(
-        next(
-            block for block in re.findall(r"```python\n(.*?)```", docs, re.DOTALL) if f"async def {name}(ctx):" in block
-        )
+        next(block for block in re.findall(r"```python\n(.*?)```", docs, re.DOTALL) if f"async def {name}(" in block)
         for name in ("compact", "stop_when_checked")
     )
 
@@ -33,7 +31,7 @@ NEXT_REQUEST = "Review the notes now."
 def review_steps() -> list[list[ScriptStep]]:
     """Make the first result cross the threshold, then finish after two more tool batches."""
     return [
-        calls(tool_call("echo", "big", text="draft detail " * 850)),
+        calls(tool_call("echo", "big", text="draft detail " * 350)),
         calls(tool_call("echo", "small", text="Small result")),
         calls(tool_call("echo", "last", text="Last result")),
         answer("Review in progress."),

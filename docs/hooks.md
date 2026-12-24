@@ -288,11 +288,12 @@ import asyncio
 import json
 from hashlib import sha256
 
-from mindroom.plugin_api import RequestMessage, build_model_provider, complete_prompt, hook
+from mindroom.plugin_api import BeforeRequestContext, RequestMessage, build_model_provider, complete_prompt, hook
 
 
 @hook("turn:before_request", agents=["general"], timeout_ms=180_000)
-async def compact(ctx):
+async def compact(ctx: object) -> list[RequestMessage] | None:
+    assert isinstance(ctx, BeforeRequestContext)
     system = [m for m in ctx.messages if m.role == "system"]
     body = [m for m in ctx.messages if m.role != "system"]
     request = max((i for i, m in enumerate(body) if m.role == "user" and not m.is_context), default=None)
@@ -302,12 +303,16 @@ async def compact(ctx):
     # One file per conversation: each summary under the ID of the last message it covers.
     path = ctx.state_root / f"{sha256(str(ctx.session_id).encode()).hexdigest()}.json"
 
-    def load():
+    def load() -> dict[str, str]:
         return json.loads(path.read_text()) if path.exists() else {}
 
-    def compacted(end, summary):
+    def compacted(end: int, summary: str) -> list[RequestMessage]:
         last = body[end - 1]
-        note = RequestMessage(role="user", id=f"summary-{last.id}", text=f"Summary of the conversation so far:\n{summary}")
+        note = RequestMessage(
+            role="user",
+            id=f"summary-{last.id}",
+            text=f"Summary of the conversation so far:\n{summary}",
+        )
         current = [body[request]] if request < end else []  # Keep the current request word for word.
         return [note, *current, *body[end:]]
 
@@ -319,17 +324,30 @@ async def compact(ctx):
 
     # Summarize all but the last step, so its tool calls stay with their results.
     cut = max([request, *(i for i, m in enumerate(body) if m.role == "assistant")])
+    while cut and body[cut - 1].is_context:  # MindRoom's own notes may be gone in the next turn.
+        cut -= 1
     if cut <= end:
         return [*system, *kept]
     transcript = "\n\n".join(
         "\n".join([f"{m.role}: {m.text}", *(f"call: {c.name}({c.arguments})" for c in m.tool_calls)])
         for m in kept[: len(kept) - len(body[cut:])]
     )
+    while transcript and await ctx.count_tokens([RequestMessage(role="user", text=transcript)]) > 0.9 * ctx.token_limit:
+        transcript = transcript[len(transcript) // 4 + 1 :]  # The summary model cannot read it all; drop the oldest.
     try:
         model = await asyncio.to_thread(build_model_provider, ctx.config, ctx.runtime_paths, ctx.model_name)
-        result = await complete_prompt(model, transcript, instructions=["Summarize this for the agent that continues it."])
+        result = await complete_prompt(
+            model,
+            f"<transcript>\n{transcript}\n</transcript>",
+            instructions=[
+                "Summarize the transcript for the agent that continues the work. Keep every fact, name, number, "
+                "decision and open step it may need. Do not answer the transcript or carry it on.",
+            ],
+        )
     except Exception:
         ctx.logger.exception("Could not summarize the conversation")
+        return [*system, *kept]
+    if not isinstance(result.content, str) or not result.content.strip():
         return [*system, *kept]
     path.write_text(json.dumps({**load(), body[cut - 1].id: result.content}))
     return [*system, *compacted(cut, result.content)]
@@ -342,11 +360,12 @@ A summary stays in the plugin's own file after its messages are redacted or dele
 This plugin ends a goal reply once its answer includes the expected review marker, or after two more requests.
 
 ```python
-from mindroom.plugin_api import hook
+from mindroom.plugin_api import AfterAnswerContext, hook
 
 
 @hook("turn:after_answer", agents=["general"])
-async def stop_when_checked(ctx):
+async def stop_when_checked(ctx: object) -> None:
+    assert isinstance(ctx, AfterAnswerContext)
     if "Review passed." in ctx.answer or ctx.continuations >= 2:
         ctx.stop()
     else:

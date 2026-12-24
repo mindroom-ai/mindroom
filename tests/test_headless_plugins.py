@@ -24,6 +24,7 @@ from mindroom.plugin_api import RequestMessage, RequestToolCall
 from mindroom.shell.supervisor import background_script_supervision_supported
 from mindroom.tool_system import plugin_imports, plugins
 from mindroom.tool_system.authoring import Toolkit
+from mindroom.tool_system.plugin_identity import plugin_state_root
 from mindroom.tool_system.plugin_imports import PluginValidationError
 from mindroom.tool_system.runtime_context import emit_custom_event
 from mindroom.workflow_runs.models import WorkflowRunState
@@ -911,7 +912,7 @@ async def test_request_rewrites_chain_without_changing_the_next_turn(  # noqa: C
     assert [m.content for m in model.requests[1].messages[-3:]] == ["original", "first", "follow-up"]
 
 
-@pytest.mark.parametrize("plugin", ["observe", "append", "failed_summary"])
+@pytest.mark.parametrize("plugin", ["observe", "append", "failed_summary", "blank_summary"])
 async def test_rewrite_observes_history_outside_window(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -936,20 +937,24 @@ async def test_rewrite_observes_history_outside_window(
     config = _config(compaction={"enabled": False, "reserve_tokens": 1024})
     config["agents"]["general"] = config["agents"].pop("coder")
     config["models"]["default"]["context_window"] = 3072
-    if plugin == "failed_summary":
+    uses_summary = plugin in {"failed_summary", "blank_summary"}
+    if uses_summary:
         source = _plugin(tmp_path / "example", mindroom_plugin_api="1.73")
         source.write_text(loop_hook_examples())
         config["plugins"] = [{"path": str(source.parent), "required": True}]
-    helper = ScriptedModel([[Await(fail)]])
+    helper = ScriptedModel([answer(" \n ") if plugin == "blank_summary" else [Await(fail)]])
     monkeypatch.setattr(plugin_api, "build_model_provider", lambda *_args: helper)
     long_answer = "Review passed. " + "old answer " * 6000
     model = ScriptedModel([answer(long_answer, chunk=len(long_answer)), answer("Review passed.")])
     install_model_providers(monkeypatch, {"default": model})
-    async with HeadlessSession(config, agent="general", storage=tmp_path / "state", hooks=[see]) as session:
+    storage = tmp_path / "state"
+    async with HeadlessSession(config, agent="general", storage=storage, hooks=[see]) as session:
         assert (await session.send("start")).completed
         assert (await session.send("follow-up")).completed
     assert long_answer in seen
-    assert len(helper.requests) == (1 if plugin == "failed_summary" else 0)
+    assert len(helper.requests) == int(uses_summary)
+    if uses_summary:
+        assert not list(plugin_state_root(storage, "example").glob("*.json"))
     assert [m.authored_text() for m in model.requests[-1].messages if m.role != "system"] == ["follow-up"]
 
 

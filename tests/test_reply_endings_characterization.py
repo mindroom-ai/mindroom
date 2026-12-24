@@ -123,6 +123,8 @@ from mindroom.run_metadata_keys import (
     CONTINUED_RUNS_METADATA_KEY,
     MATRIX_RESPONSE_EVENT_ID_METADATA_KEY,
 )
+from mindroom.session_storage.agent_storage import create_session_storage
+from mindroom.session_storage.types import ConversationSession
 from mindroom.streaming import _flush_phase_boundary_if_needed
 from mindroom.teams.resume import continued_team_pause
 from mindroom.tool_system.authoring import Toolkit
@@ -165,6 +167,7 @@ from tests.support.loop_hook_examples import (
     summary_model,
 )
 from tests.support.plugins import publish_hook_plugin
+from tests.support.sessions import seed_session
 from tests.support.turn_deps import (
     install_runtime_journal_support,
     unwrap_extracted_collaborator,
@@ -5631,7 +5634,12 @@ async def test_stop_while_a_continuation_request_is_pending(
     assert any(notice in m.authored_text() for m in run.messages) is dispatched
 
 
-async def test_docs_loop_plugins_in_room_goal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("stored_history", [False, True], ids=["tool_results", "oversized_replay"])
+async def test_docs_loop_plugins_in_room_goal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stored_history: bool,
+) -> None:
     """The same published plugins reduce the room request and leave its goal open after stopping."""
     turn = await _turn(
         tmp_path,
@@ -5639,7 +5647,11 @@ async def test_docs_loop_plugins_in_room_goal(tmp_path: Path, monkeypatch: pytes
         streaming=False,
         seed_source=False,
         tools=[_ECHO_TOOL],
-        scripts={"default": review_steps()},
+        scripts={
+            "default": [answer("Review passed."), answer("Review passed. Notes checked.")]
+            if stored_history
+            else review_steps(),
+        },
     )
     cfg = turn.bot.config
     cfg.models["default"].context_window = 4096
@@ -5651,10 +5663,46 @@ async def test_docs_loop_plugins_in_room_goal(tmp_path: Path, monkeypatch: pytes
     registry = publish_hook_plugin(cfg, turn.bot.runtime_paths, "loop-examples", iter_module_hooks(module)).hooks
     turn.bot.orchestrator.hook_registry_state.registry = registry
 
+    oldest = "Discarded opening"
+    durable_answer = "The latest ledger records 7 entries."
+    if stored_history:
+        store = create_session_storage("general", cfg, turn.bot.runtime_paths, execution_identity=None)
+        session_id = _target(thread_id=_SOURCE).session_id
+        prior = RunRecord(
+            run_id="prior-review",
+            agent_id="general",
+            session_id=session_id,
+            status=RunStatus.completed,
+            messages=[
+                Message(role="user", content=oldest + " old notes" * 5000),
+                Message(role="assistant", content=durable_answer),
+            ],
+        )
+        seed_session(store, ConversationSession(session_id=session_id, kind="agent", owner_id="general", runs=[prior]))
+
     await _send_goal(turn, 0, f"/goal {FIRST_REQUEST}")
     await _send_goal(turn, 1, NEXT_REQUEST)
 
-    assert_compacted_review(turn.models["default"].requests, helper, room=True)
+    requests = turn.models["default"].requests
+    if stored_history:
+        [summary_request] = helper.requests
+        transcript = summary_request.messages[-1].authored_text()
+        assert helper.request_tokens(summary_request) <= 3072
+        assert transcript.startswith("<transcript>\n")
+        assert transcript.endswith("\n</transcript>")
+        assert durable_answer in transcript
+        assert oldest not in transcript
+        assert GOAL_INSTRUCTIONS not in transcript
+        assert "Do not answer the transcript" in summary_request.messages[0].authored_text()
+        first, next_turn = requests
+        for request in (first, next_turn):
+            assert any(
+                m.authored_text() == "Summary of the conversation so far:\nFirst fold." for m in request.messages
+            )
+        assert FIRST_REQUEST in first.messages[-1].authored_text()
+        assert NEXT_REQUEST in next_turn.messages[-1].authored_text()
+    else:
+        assert_compacted_review(requests, helper, room=True)
     reply = await turn.reply()
     assert reply.state is rl.ReplyState.COMPLETED
     presentation = await turn.presentation()
