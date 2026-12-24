@@ -234,6 +234,7 @@ type RewriteToolCalls = Callable[[list[dict[str, Any]], Mapping[str, ToolFunctio
 type AnswerToolCalls = Callable[[Sequence[Message], StopReason | None], list[Message] | None]
 type RetryEmptyOutput = Callable[[Sequence[Message]], Message | None]
 type PlanToolBatchHook = Callable[[LoopState, ToolBatch], Awaitable[ToolBatch]]
+type AfterPartialDispatchHook = Callable[[LoopState, Sequence[Message]], Awaitable[None]]
 type BeforeDispatchHook = Callable[[LoopState, Sequence[PlannedCall]], Awaitable[None]]
 type AfterToolBatchHook = Callable[[list[Message], Sequence[Message]], Awaitable[bool | None]]
 type TurnProgressHook = Callable[[LoopState], None]
@@ -328,6 +329,8 @@ class LoopHooks:
     - ``before_dispatch``: awaited with the loop state, whose messages end with the batch's assistant message and
       whose record holds the batch's executions, and the planned calls before any call of the batch runs (minimal
       mode's checkpoint of the batch); a resume awaits it with each approved call before that call runs.
+    - ``after_partial_dispatch``: awaited with the loop state and results observed so far while peers or later stages
+      remain. Peers can keep updating the live record while the hook waits.
     - ``tool_middleware``: wraps every tool call the loop executes, outermost first (job admission, the hook bridge).
     - ``after_tool_batch``: awaited in order with the live messages and the batch's result messages after the
       results and any media follow-up are appended, before the loop continues; a batch that stops the run, by a
@@ -358,6 +361,7 @@ class LoopHooks:
     rewrite_tool_calls: RewriteToolCalls | None = None
     plan_tool_batch: PlanToolBatchHook | None = None
     before_dispatch: BeforeDispatchHook | None = None
+    after_partial_dispatch: AfterPartialDispatchHook | None = None
     tool_middleware: tuple[ToolMiddleware, ...] = ()
     after_tool_batch: tuple[AfterToolBatchHook, ...] = ()
     on_resume_entry: tuple[AfterToolBatchHook, ...] = ()
@@ -970,6 +974,7 @@ async def _dispatch_waves(
     try:
         for stage, wave in sorted(waves.items()):
             current_stage = stage
+            remaining = sum(not call.execution.is_paused for call in wave)
             finished = dispatch_tool_calls(wave, run=state.run, middleware=hooks.tool_middleware)
             async with closing_async_stream(finished):
                 async for item in finished:
@@ -978,7 +983,11 @@ async def _dispatch_waves(
                         continue
                     call, result = item
                     executed.append(result)
+                    remaining -= 1
                     yield ToolCompleted(call.execution.call)
+                    # Save separately, without changing any messages the provider reads.
+                    if hooks.after_partial_dispatch is not None and (remaining or stage < max(waves)):
+                        await hooks.after_partial_dispatch(state, executed)
             if any(call.execution.is_paused for call in wave) or any(
                 id(req.tool_execution) not in native_gates and not req.is_resolved()
                 for req in state.record.requirements
@@ -1545,6 +1554,7 @@ def _record_batch(record: AnyRunRecord, batch: ToolBatch) -> None:
 __all__ = [
     "EMPTY_REQUEST",
     "NO_HOOKS",
+    "AfterPartialDispatchHook",
     "AfterToolBatchHook",
     "AfterTurnHook",
     "AnswerToolCalls",

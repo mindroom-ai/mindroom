@@ -15,6 +15,7 @@ from mindroom.approval.placement import approval_tool_digest
 from mindroom.approval.response import identify_approval_tools, plan_approval_calls
 from mindroom.budgets.run_budget import RunCostBudget, run_cost_budget_scope
 from mindroom.config.agent import AgentConfig
+from mindroom.config.approval import ApprovalRuleConfig
 from mindroom.custom_tools.calculator import CalculatorTools
 from mindroom.delegation.execution import _answered_delegation_calls
 from mindroom.delegation.recovery import read_child_run
@@ -516,16 +517,17 @@ async def test_an_approved_childs_call_and_its_delegation_keep_their_own_results
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("cap", "request_count"), [(1.0, 2), (1.2, 3)])
-@pytest.mark.parametrize("nested", [False, True], ids=["direct-approval", "nested-approval"])
-async def test_approved_child_counts_prior_descendant_spend_once(
+@pytest.mark.parametrize("scenario", ["direct-approval", "nested-approval", "follow-up"])
+async def test_approved_child_counts_prior_descendant_spend_once(  # noqa: PLR0915
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     cap: float,
     request_count: int,
-    nested: bool,
+    scenario: str,
 ) -> None:
     """Approval settles the pending tool, but only a child with headroom can make another request."""
     paths = _runtime_paths(tmp_path)
+    nested = scenario == "nested-approval"
     approving_agent = "middle" if nested else "child"
     agents = {
         "leader": AgentConfig(display_name="Leader", delegate_to=["child"]),
@@ -575,8 +577,46 @@ async def test_approved_child_counts_prior_descendant_spend_once(
             identity=model_identity,
         )
     ScriptedAgents(models).install(monkeypatch)
+    if scenario == "follow-up":
+        approver.turns.insert(0, answer("Initial answer.", usage(500_000, 0)))
+        done = parent.turns[-1]
+        parent.turns[:] = [calls(tool_call("run_subagent", "first", agent_name="child", task="Start")), done]
+        assert await respond("leader", "Start", config=config, runtime_paths=paths, identity=identity, run_id="seed")
+        (initial,) = DelegationState.from_metadata(_stored_parent(config, paths, "seed").metadata).children
+        config.tool_approval.rules.append(
+            ApprovalRuleConfig(match="continue_subagent", arguments={"max_cost_usd": cap}, action="require_approval"),
+        )
+        parent.turns[:] = [
+            calls(
+                tool_call(
+                    "continue_subagent",
+                    "delegate",
+                    subagent_id=initial.subagent_id,
+                    message="More",
+                    max_cost_usd=cap,
+                ),
+            ),
+            done,
+        ]
+        request_count += 1
     paused = await respond("leader", "Delegate", config=config, runtime_paths=paths, identity=identity, run_id="p")
     assert isinstance(paused, PausedAttempt)
+    if scenario == "follow-up":
+        (pending,) = paused.tools
+        assert pending.tool_name == "continue_subagent"
+        assert pending.tool_args == {"subagent_id": initial.subagent_id, "message": "More", "max_cost_usd": cap}
+        gate = approval_calls_for(paused, default_agent="leader", toolkit_names={"continue_subagent": "delegate"})
+        paused = await resume(
+            approval_executor(config, paths),
+            paused,
+            gate,
+            agent_name="leader",
+            identity=identity,
+            config=config,
+            runtime_paths=paths,
+            decisions={pending.tool_call_id: True},
+        )
+        assert isinstance(paused, PausedAttempt)
     (retained,) = DelegationState.from_metadata(_stored_parent(config, paths, "p").metadata).children
     if nested:
         assert retained.subagents_cost_usd is None  # The middle agent hasn't handed over its result yet.
@@ -585,6 +625,8 @@ async def test_approved_child_counts_prior_descendant_spend_once(
         (retained,) = DelegationState.from_metadata(paused_child.metadata).children
     assert retained.cost_usd == pytest.approx(1.1)
     assert retained.subagents_cost_usd == pytest.approx(0.5)
+    if not nested:
+        assert retained.max_cost_usd == cap
     (pending,) = paused.tools
     call = ApprovalCall(
         tool_call_id=pending.tool_call_id,

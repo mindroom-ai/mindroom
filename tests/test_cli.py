@@ -427,6 +427,20 @@ def _probe_status(host: str, port: int) -> int:
     return httpx.get(f"http://{host}:{port}/api/health", trust_env=False).status_code
 
 
+@pytest.mark.parametrize(("method", "path"), [("GET", "/v1/runs/example"), ("POST", "/v1/runs"), ("PATCH", "/other")])
+def test_startup_listener_rejects_other_requests_as_not_ready(method: str, path: str) -> None:
+    """A restarting API must not say that a persisted run has disappeared."""
+    port = _unused_local_port()
+    with (
+        serve_startup_probes("127.0.0.1", port, detail="Preparing storage"),
+        httpx.Client(base_url=f"http://127.0.0.1:{port}", trust_env=False) as client,
+    ):
+        ready = client.get("/api/ready")
+        response = client.request(method, path)
+        assert response.status_code == ready.status_code == 503
+        assert response.json() == ready.json()
+
+
 def test_startup_probes_answer_on_every_localhost_address(monkeypatch: pytest.MonkeyPatch) -> None:
     """Like the real API server, `localhost` probes answer on both loopbacks, and a taken IPv4 loopback fails early."""
     _require_ipv6_loopback()

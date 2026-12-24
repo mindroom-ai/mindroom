@@ -90,6 +90,9 @@ from mindroom.turn_model import ModelScope, TurnBudget, resolve_turn_model
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Iterator, Sequence
 
+    from fastapi import FastAPI
+
+    from mindroom.api.app_state import EmbeddedRuntime
     from mindroom.api.openai_request_parsing import ChatCompletionRequest
     from mindroom.api.openai_streaming_protocol import ToolStreamState
     from mindroom.budgets.monitor import BudgetMonitor
@@ -97,8 +100,20 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.teams.runtime import TeamRunEvent
+    from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
-__all__ = ["chat_completions", "list_models", "router"]
+__all__ = [
+    "agent_is_offered",
+    "api_execution_identity",
+    "authenticate_request",
+    "chat_completions",
+    "current_config",
+    "list_models",
+    "prepare_agent_turn",
+    "requester_allows_model",
+    "requester_authority",
+    "router",
+]
 
 logger = get_logger(__name__)
 
@@ -284,7 +299,7 @@ class _AuthenticatedCaller:
     requester_id: str | None
 
 
-def _authenticate_request(  # noqa: PLR0911
+def authenticate_request(  # noqa: PLR0911
     request: Request,
     authorization: str | None,
     runtime_paths: RuntimePaths,
@@ -364,16 +379,16 @@ def _parse_chat_request(
     return req, config, prompt, thread_history
 
 
-def _current_config(request: Request, runtime_paths: RuntimePaths) -> Config | None:
+def current_config(app: FastAPI, runtime_paths: RuntimePaths) -> Config | None:
     """Read the live config, not the request's pinned snapshot or a different runtime's config."""
-    api_state = config_lifecycle.require_api_state(request.app)
+    api_state = config_lifecycle.require_api_state(app)
     with api_state.config_lock:
         snapshot = api_state.snapshot
         return snapshot.runtime_config if snapshot.runtime_paths == runtime_paths else None
 
 
-def _requester_authority(
-    request: Request,
+def requester_authority(
+    app: FastAPI,
     requester_id: str | None,
     config: Config,
     runtime_paths: RuntimePaths,
@@ -385,18 +400,23 @@ def _requester_authority(
     if not is_human_requester_id(requester_id, config, runtime_paths):
         return error_response(403, "API requester must be a human identity", code="permission_denied")
 
-    runtime = app_state(request.app).runtime
+    runtime = app_state(app).runtime
     return DetachedRequesterContext(
         requester_id=requester_id,
         config=config,
         runtime_paths=runtime_paths,
         agent_reply_memberships=runtime.agent_reply_memberships,
-        config_provider=partial(_current_config, request, runtime_paths),
+        config_provider=partial(current_config, app, runtime_paths),
         budget_monitor=runtime.budget_monitor,
     )
 
 
-def _requester_allows_model(model: str, authority: DetachedRequesterContext | None) -> bool:
+def requester_allows_model(
+    model: str,
+    authority: DetachedRequesterContext | None,
+    *,
+    require_resolved_membership: bool = False,
+) -> bool:
     """Apply the selected agent's or team's own responder access to a mapped caller.
 
     A team's access grants its exact member agents for team requests, so members are not checked separately.
@@ -410,7 +430,13 @@ def _requester_allows_model(model: str, authority: DetachedRequesterContext | No
         authority.config,
         authority.runtime_paths,
         authority.agent_reply_memberships,
+        require_resolved_membership=require_resolved_membership,
     )
+
+
+def agent_is_offered(agent: str, config: Config) -> bool:
+    """Runs target only agents that can appear in the OpenAI-compatible model list."""
+    return agent not in RESERVED_MODEL_NAMES and agent in openai_compatible_agent_names(config)
 
 
 async def _resolve_auto_route(
@@ -427,7 +453,7 @@ async def _resolve_auto_route(
     """
     available = openai_compatible_agent_names(config)
     if authority is not None:
-        available = [name for name in available if _requester_allows_model(name, authority)]
+        available = [name for name in available if requester_allows_model(name, authority)]
         if not available:
             return error_response(403, "No agents are authorized for this requester", code="permission_denied")
     if not available:
@@ -465,13 +491,13 @@ async def list_models(
 ) -> JSONResponse:
     """List available models (agents) in OpenAI format."""
     runtime_paths = config_lifecycle.bind_current_request_snapshot(request).runtime_paths
-    caller = _authenticate_request(request, authorization, runtime_paths)
+    caller = authenticate_request(request, authorization, runtime_paths)
     if isinstance(caller, JSONResponse):
         return caller
 
     config, _ = config_lifecycle.read_committed_runtime_config(request)
 
-    authority = _requester_authority(request, caller.requester_id, config, runtime_paths)
+    authority = requester_authority(request.app, caller.requester_id, config, runtime_paths)
     if isinstance(authority, JSONResponse):
         return authority
 
@@ -482,7 +508,7 @@ async def list_models(
         created = 0
 
     compatible_agents = [
-        name for name in openai_compatible_agent_names(config) if _requester_allows_model(name, authority)
+        name for name in openai_compatible_agent_names(config) if requester_allows_model(name, authority)
     ]
     models: list[_ModelObject] = []
     if compatible_agents:
@@ -509,7 +535,7 @@ async def list_models(
 
     # Add teams
     for team_name, team_config in config.teams.items():
-        if not _requester_allows_model(f"{TEAM_MODEL_PREFIX}{team_name}", authority):
+        if not requester_allows_model(f"{TEAM_MODEL_PREFIX}{team_name}", authority):
             continue
         if openai_incompatible_agents(team_config.agents, config):
             continue
@@ -534,7 +560,7 @@ async def chat_completions(
 ) -> JSONResponse | StreamingResponse:
     """Create a chat completion (non-streaming or streaming)."""
     runtime_paths = config_lifecycle.bind_current_request_snapshot(request).runtime_paths
-    caller = _authenticate_request(request, authorization, runtime_paths)
+    caller = authenticate_request(request, authorization, runtime_paths)
     if isinstance(caller, JSONResponse):
         return caller
 
@@ -542,10 +568,10 @@ async def chat_completions(
     if isinstance(parsed, JSONResponse):
         return parsed
     req, config, prompt, thread_history = parsed
-    authority = _requester_authority(request, caller.requester_id, config, runtime_paths)
+    authority = requester_authority(request.app, caller.requester_id, config, runtime_paths)
     if isinstance(authority, JSONResponse):
         return authority
-    config_provider = partial(_current_config, request, runtime_paths) if authority is None else None
+    config_provider = partial(current_config, request.app, runtime_paths) if authority is None else None
 
     @contextmanager
     def request_context() -> Iterator[None]:
@@ -600,7 +626,7 @@ async def _chat_completions(
             return result
         agent_name = result
 
-    if not _requester_allows_model(agent_name, authority):
+    if not requester_allows_model(agent_name, authority):
         return error_response(403, "This requester is not authorized for the model", code="permission_denied")
 
     requester_id = authority.requester_id if authority is not None else None
@@ -619,20 +645,8 @@ async def _chat_completions(
         session_id=session_id,
         requester_id=requester_id,
     )
-    execution_identity = build_tool_execution_identity(
-        channel="openai_compat",
-        agent_name=agent_name,
-        session_id=session_id,
-        runtime_paths=runtime_paths,
-        requester_id=requester_id,
-        room_id=None,
-        thread_id=None,
-        resolved_thread_id=None,
-    )
+    execution_identity = api_execution_identity(agent_name, requester_id, session_id, runtime_paths)
     runtime = app_state(request.app).runtime
-    knowledge_refresh_scheduler = runtime.knowledge_refresh_scheduler
-    budget_monitor = runtime.budget_monitor
-    budget = TurnBudget(monitor=budget_monitor, requester_id=execution_identity.requester_id)
     cost = _CompletionCost()
     completion_lock = _openai_completion_lock(
         runtime_paths=runtime_paths,
@@ -654,39 +668,20 @@ async def _chat_completions(
                 runtime_paths,
                 execution_identity=execution_identity,
                 thread_history=thread_history,
-                refresh_scheduler=knowledge_refresh_scheduler,
-                budget=budget,
+                refresh_scheduler=runtime.knowledge_refresh_scheduler,
+                budget=TurnBudget(monitor=runtime.budget_monitor, requester_id=execution_identity.requester_id),
             )
             team_completion = _stream_team_completion if req.stream else _non_stream_team_completion
             response = await team_completion(team_name, agent_name, events, config, cost)
         else:
-            # Resolve knowledge base for this agent
-            try:
-                knowledge_resolution = await resolve_agent_knowledge_access_async(
-                    agent_name,
-                    config,
-                    runtime_paths,
-                    refresh_scheduler=knowledge_refresh_scheduler,
-                    execution_identity=execution_identity,
-                )
-            except Exception:
-                logger.warning("Knowledge resolution failed, proceeding without knowledge", exc_info=True)
-                knowledge = None
-                enrichment = ()
-            else:
-                knowledge = knowledge_resolution.knowledge
-                enrichment = append_knowledge_availability_enrichment((), knowledge_resolution.unavailable)
-            turn = detached_turn_context(
-                agent_name,
-                session_id=session_id,
-                model_name=resolve_turn_model(config, runtime_paths, ModelScope(entity=agent_name), budget).model_name,
-                execution_identity=execution_identity,
-                prompt=prompt,
+            turn = await prepare_agent_turn(
+                execution_identity,
+                config,
+                runtime_paths,
+                prompt,
+                runtime,
                 thread_history=thread_history,
-                knowledge=knowledge,
-                refresh_scheduler=knowledge_refresh_scheduler,
             )
-            turn = replace(turn, transient_enrichment_items=enrichment)
             if req.stream:
                 response = await _stream_completion(turn, config, runtime_paths, cost)
             else:
@@ -699,10 +694,72 @@ async def _chat_completions(
     return _attach_openai_completion_lock_release(
         response,
         completion_lock,
-        budget_monitor,
+        runtime.budget_monitor,
         execution_identity.requester_id,
         cost,
     )
+
+
+def api_execution_identity(
+    agent: str,
+    requester: str | None,
+    session_id: str,
+    paths: RuntimePaths,
+) -> ToolExecutionIdentity:
+    """Resolve ingress identity for a detached API request without a room."""
+    return build_tool_execution_identity(
+        channel="openai_compat",
+        agent_name=agent,
+        session_id=session_id,
+        runtime_paths=paths,
+        requester_id=requester,
+        room_id=None,
+        thread_id=None,
+        resolved_thread_id=None,
+    )
+
+
+async def prepare_agent_turn(
+    execution_identity: ToolExecutionIdentity,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    prompt: str,
+    runtime: EmbeddedRuntime,
+    *,
+    thread_history: Sequence[ResolvedVisibleMessage] | None = None,
+) -> ResponseTurnContext:
+    """Resolve the model and knowledge for a detached API turn."""
+    agent_name = execution_identity.agent_name
+    session_id = execution_identity.session_id
+    knowledge_refresh_scheduler = runtime.knowledge_refresh_scheduler
+    budget = TurnBudget(monitor=runtime.budget_monitor, requester_id=execution_identity.requester_id)
+    # Resolve knowledge base for this agent
+    try:
+        knowledge_resolution = await resolve_agent_knowledge_access_async(
+            agent_name,
+            config,
+            runtime_paths,
+            refresh_scheduler=knowledge_refresh_scheduler,
+            execution_identity=execution_identity,
+        )
+    except Exception:
+        logger.warning("Knowledge resolution failed, proceeding without knowledge", exc_info=True)
+        knowledge = None
+        enrichment = ()
+    else:
+        knowledge = knowledge_resolution.knowledge
+        enrichment = append_knowledge_availability_enrichment((), knowledge_resolution.unavailable)
+    turn = detached_turn_context(
+        agent_name,
+        session_id=session_id,
+        model_name=resolve_turn_model(config, runtime_paths, ModelScope(entity=agent_name), budget).model_name,
+        execution_identity=execution_identity,
+        prompt=prompt,
+        thread_history=thread_history,
+        knowledge=knowledge,
+        refresh_scheduler=knowledge_refresh_scheduler,
+    )
+    return replace(turn, transient_enrichment_items=enrichment)
 
 
 # ---------------------------------------------------------------------------

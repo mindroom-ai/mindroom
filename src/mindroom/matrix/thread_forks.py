@@ -7,7 +7,11 @@ from enum import StrEnum
 from typing import TYPE_CHECKING, Any, TypeIs
 
 from mindroom.constants import FORK_CONTENT_KEY
-from mindroom.matrix.thread_diagnostics import THREAD_HISTORY_DEGRADED_DIAGNOSTIC, is_thread_history_degraded
+from mindroom.matrix.thread_diagnostics import (
+    THREAD_HISTORY_DEGRADED_DIAGNOSTIC,
+    THREAD_HISTORY_ROOM_RECOVERY_TRUNCATED_DIAGNOSTIC,
+    is_thread_history_degraded,
+)
 from mindroom.matrix.thread_history_result import ThreadHistoryResult, thread_history_result
 from mindroom.matrix_identifiers import storable_matrix_id
 
@@ -247,17 +251,16 @@ async def _authorize_hop(
     return auth
 
 
-async def _read_authorized_parent_segment(
+async def _authorized_parent_segment(
+    parent: ThreadHistoryResult,
     *,
-    read_thread: Callable[[str, str], Awaitable[ThreadHistoryResult]],
     auth: CrossRoomForkAuthorization,
     hop: CrossRoomForkHop,
     thread_id: str,
     parent_thread_id: str,
     logger: BoundLogger,
 ) -> tuple[list[ResolvedVisibleMessage] | None, bool, bool]:
-    """Read, cut, and post-authorize one parent segment; returns ``(segment, is_full_history, degraded)``."""
-    parent = await read_thread(hop.parent_room_id, parent_thread_id)
+    """Cut and post-authorize one parent segment; returns ``(segment, is_full_history, degraded)``."""
     own = _own_messages(parent, parent_thread_id, room_id=hop.parent_room_id)
     cut = next((i for i, m in enumerate(own) if m.event_id == hop.fork_point_event_id), None)
     if cut is None:
@@ -309,14 +312,14 @@ async def with_fork_prefix(
     segments: list[list[ResolvedVisibleMessage]] = []
     visited: set[tuple[str, str]] = {(room_id, thread_id)}
     is_full_history = history.is_full_history
+    diagnostics = dict(history.diagnostics)
     degraded = False
-    deferred_cross_room_fork = False
     current_room_id = room_id
     current_root = root
     while reference is not None:
         parent_room_id = reference.resolved_room_id(current_room_id)
         if not include_cross_room_forks and parent_room_id != current_room_id:
-            deferred_cross_room_fork = True
+            diagnostics[_CROSS_ROOM_FORK_DEFERRED_DIAGNOSTIC] = True
             break
         if len(segments) >= _MAX_FORK_DEPTH or (parent_room_id, reference.thread_id) in visited:
             logger.warning(
@@ -348,8 +351,9 @@ async def with_fork_prefix(
         if auth.decision is not CrossRoomForkDecision.ALLOWED:
             break
         visited.add((parent_room_id, reference.thread_id))
-        segment, segment_full, segment_degraded = await _read_authorized_parent_segment(
-            read_thread=read_thread,
+        parent = await read_thread(parent_room_id, reference.thread_id)
+        segment, segment_full, segment_degraded = await _authorized_parent_segment(
+            parent,
             auth=auth,
             hop=hop,
             thread_id=thread_id,
@@ -360,6 +364,8 @@ async def with_fork_prefix(
         degraded = degraded or segment_degraded
         if segment is None:
             break
+        if parent.diagnostics.get(THREAD_HISTORY_ROOM_RECOVERY_TRUNCATED_DIAGNOSTIC) is True:
+            diagnostics[THREAD_HISTORY_ROOM_RECOVERY_TRUNCATED_DIAGNOSTIC] = True
         segments.append(segment)
         current_room_id = parent_room_id
         next_root = fork_root_message(segment, reference.thread_id, room_id=parent_room_id)
@@ -367,9 +373,6 @@ async def with_fork_prefix(
         reference = None if next_root is None else thread_fork_reference(next_root.content)
 
     prefix = [m for segment in reversed(segments) for m in segment]
-    diagnostics = dict(history.diagnostics)
     if degraded:
         diagnostics[THREAD_HISTORY_DEGRADED_DIAGNOSTIC] = True
-    if deferred_cross_room_fork:
-        diagnostics[_CROSS_ROOM_FORK_DEFERRED_DIAGNOSTIC] = True
     return thread_history_result([*prefix, *history], is_full_history=is_full_history, diagnostics=diagnostics)

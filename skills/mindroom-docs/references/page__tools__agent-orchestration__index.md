@@ -83,10 +83,16 @@ run_subagent(
     resource_profile: Literal["small", "standard", "large"] | None = None,
     *,
     title: str,
+    max_cost_usd: float | None = None,
     fork_of: str | None = None,
     at_turn: int | None = None,
 ) -> str
-continue_subagent(subagent_id: str, message: str, model: str | None = None) -> str
+continue_subagent(
+    subagent_id: str,
+    message: str,
+    model: str | None = None,
+    max_cost_usd: float | None = None,
+) -> str
 ```
 
 The child starts with no history from the caller's conversation but keeps its own configured tools, workspace, memory, and tool policy.
@@ -111,6 +117,9 @@ The ID works across parent turns and restarts, but only for the same caller, req
 Follow-ups keep the child's history and mode and recheck current permissions.
 Pass `model` to switch that child from this turn on without changing the conversation's model; omit it to keep the child's model.
 Both tools enforce the caller's [allowed subagent models](https://docs.mindroom.chat/configuration/agents/).
+Pass `max_cost_usd` as a positive amount to either tool to limit known spend for that child turn and its descendants.
+MindRoom checks the limit between model requests, so a request can put spend over the limit.
+Omit it for no separate turn limit; any caller limits still apply, and a follow-up does not inherit the previous turn's limit.
 A follow-up sent while the child is still running or awaiting approval is refused; finish that turn first.
 If MindRoom restarts while a child works as a background job, the child continues on its own after the restart, from the work it had done and under the same job.
 MindRoom runs none of its calls again, and the child is told which calls finished so that it does not repeat them.
@@ -421,7 +430,7 @@ Enabling background jobs reserves the function name `job`; custom and plugin too
 | `cancel` | Ask one job to stop and return at once; accepts a full job ID or a unique prefix of at least 8 lowercase hex characters. The next notice reports how a work job ended; use `wait` for a service. |
 | `collect` | Return and acknowledge ended work jobs of the conversation that the caller may see, excluding services. |
 
-Omit `wait_timeout` to wait until completion instead of polling: MindRoom automatically wakes the caller on a newer user message or blocker.
+Omit `wait_timeout` to wait instead of polling: a newer user message, an unread blocker, or another job whose ending has not been reported to this reply (`wake_reason: "jobs_ended"`) can wake the wait.
 `job(action="wait")` and the default job handle withhold output and mark `"access": "pending"` while MindRoom is still verifying access.
 
 Each summary contains at most 500 characters; `summary_truncated` reports whether text was clipped, while `wait` retrieves the complete stored result.
