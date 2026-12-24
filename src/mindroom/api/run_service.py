@@ -159,7 +159,7 @@ class LiveRun:
             self.condition.notify_all()
         return outcome
 
-    async def prose(self, event: AIStreamChunk) -> None:
+    async def _prose(self, event: AIStreamChunk) -> None:
         """Accumulate the visible prose of a stream."""
         if isinstance(event, ToolStarted | RunFinished) or (isinstance(event, TextDelta) and event.separate):
             await self.flush()
@@ -448,6 +448,7 @@ class RunService:
                 bind_shell_background_scope(live.shell),
             ):
                 turn = await prepare_agent_turn(identity, config, paths, attempt.prompt, state.runtime)
+                # As when a crashed run goes on, the budget chooses the model again here.
                 model = turn.active_model_name
                 resume = await resume_approved_turn(live, attempt.paused, config, paths, identity, model)
                 approver = resolve_tool_approval_approver(config, paths, row.requester_id)
@@ -466,7 +467,7 @@ class RunService:
                             paths,
                             config,
                             sinks=TurnSinks(persist_interrupted=False),
-                            on_update=live.prose,
+                            on_update=live._prose,
                             resume=TurnResume(paused=resume, include_folded_tool_outputs=resume is None),
                         )
                 except ResponsePausedForApproval as suspension:

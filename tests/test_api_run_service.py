@@ -360,7 +360,7 @@ async def test_service_uses_the_terminal_reply(tmp_path: Path, monkeypatch: pyte
         if mode == "empty_delta":
             live = first.live(row.id)
             assert live is not None
-            await live.prose(TextDelta(""))
+            await live._prose(TextDelta(""))
         if mode == "restart_empty":
             await asyncio.wait_for(held.wait(), 8)
             await first.close()
