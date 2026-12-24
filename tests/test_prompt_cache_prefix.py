@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import json
 from dataclasses import asdict, replace
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from itertools import zip_longest
 from typing import TYPE_CHECKING
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -121,6 +121,9 @@ async def test_every_turn_extends_the_prompt_cache_prefix(
     team: bool,
 ) -> None:
     """Run all source kinds and intents in one thread, each between two ordinary messages."""
+    clock = Mock()
+    clock.now.return_value = datetime(2026, 12, 23, 12, tzinfo=UTC)
+    monkeypatch.setattr("mindroom.system_prompt.datetime", clock)
     origins = _origins()
     assert {origin.intent for origin in origins.values()} == set(TurnIntent)
     bot = await _streaming_bot(tmp_path)

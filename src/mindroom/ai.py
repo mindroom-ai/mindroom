@@ -1045,9 +1045,6 @@ def build_turn_agent(
 ) -> AgentBuild:
     """Build the agent and its tool surface from the response it owns."""
     goal_offer = _goal_start_offer(ctx)
-    offers = owner_effects.owner_tool_offers
-    if goal_offer is not None and (goal_offer is START_GOAL_TOOL_OFFER or not offers):
-        offers = (goal_offer,)
     return create_agent(
         ctx.entity_label,
         config,
@@ -1073,7 +1070,7 @@ def build_turn_agent(
         worker_sandbox=ctx.worker_sandbox,
         owns_run_tools=owns_run_tools,
         required_tool_names=required_tool_names,
-        owner_tool_offers=offers,
+        owner_tool_offers=(goal_offer,) if goal_offer is not None else owner_effects.owner_tool_offers,
         delegation_executor=DelegationExecutor(
             run_child=run_delegated_child_response,
             run_direct_child=partial(
