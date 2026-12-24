@@ -153,6 +153,7 @@ class LoopState:
     # Input included in request sizing but not yet observed by a lead request.
     staged_message_ids: set[str] = field(default_factory=set)
     started_monotonic: float | None = None
+    last_request_rewritten: bool = False
 
     @property
     def history_messages(self) -> Sequence[Message]:
@@ -227,6 +228,7 @@ class StopText:
 type TextContinuation = PassText | ContinueText | StopText
 type RequestDecision = SendRequest | EndRun
 type BeforeRequestHook = Callable[[LoopState], Awaitable[RequestDecision]]
+type RewriteRequestHook = Callable[[LoopState, ModelRequest], Awaitable[ModelRequest]]
 type OptionalInputHook = Callable[[LoopState], Awaitable[Message | None]]
 type AfterTurnHook = Callable[[LoopState, ModelRequest, Message], Awaitable[None]]
 type ContinueAfterTextHook = Callable[[LoopState, TurnCompleted], Awaitable[TextContinuation]]
@@ -307,6 +309,7 @@ class LoopHooks:
     - ``before_request``: awaited in order before every model request, after the request cap; a hook may rewrite
       ``state.messages`` in place (mid-turn compaction), append to them (the approval receipt), or end the loop
       (participation, the skill review's budget).
+    - ``rewrite_request``: replaces only the outgoing request, never the live transcript.
     - ``optional_input``: after request preparation, load a message for this request only. It enters replay only
       if the answering route included it and produced text or tool calls.
     - ``stream_steer``: resolves the active reply's hook per request; it may end the loop before the stream commits.
@@ -351,6 +354,7 @@ class LoopHooks:
 
     on_run_start: RunStartHook | None = None
     before_request: tuple[BeforeRequestHook, ...] = ()
+    rewrite_request: RewriteRequestHook | None = None
     optional_input: OptionalInputHook | None = None
     live_vision: LiveVision | None = None
     stream_steer: Callable[[], StreamSteerHook | None] | None = None
@@ -480,6 +484,10 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
                     stop_reason = decision.reason
                     break
                 request = state.request()
+                if hooks.rewrite_request is not None:
+                    rewritten = await hooks.rewrite_request(state, request)
+                    state.last_request_rewritten = rewritten is not request
+                    request = rewritten
                 # Only the lead request, never sizing, compaction, helpers or a resumed batch.
                 if (
                     hooks.live_vision is not None
@@ -608,6 +616,10 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
         completed = True
     finally:
         # Settle before the caller persists the record, even when the stream is cancelled or closed.
+        # A dispatched request can end without appending an assistant message (for example after Steer).
+        results_unsent = record.model_calls == calls_at_last_answer
+        if results_unsent and continuation is not None and continuation.notice is not None:
+            messages[:] = [message for message in messages if message is not continuation.notice]
         if hooks.on_loop_end is not None:
             hooks.on_loop_end(
                 messages,
@@ -615,8 +627,7 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
                 run,
                 paused=completed and progress.paused,
                 interrupted=not completed or stop_reason == "interrupted",
-                # A dispatched request can end without appending an assistant message (for example after Steer).
-                results_unsent=record.model_calls == calls_at_last_answer,
+                results_unsent=results_unsent,
             )
     yield LoopEnded(paused=progress.paused, stop_reason=stop_reason)
 
@@ -1575,6 +1586,7 @@ __all__ = [
     "PlanToolBatchHook",
     "RequestDecision",
     "RetryEmptyOutput",
+    "RewriteRequestHook",
     "RewriteToolCalls",
     "RunStartHook",
     "SendRequest",

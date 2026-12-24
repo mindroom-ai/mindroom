@@ -444,6 +444,8 @@ class ResolvedReplayPlan:
     add_history_to_context: bool
     num_history_runs: int | None = None
     num_history_messages: int | None = None
+    # A schedule can also use mode="limited", but that history must not be widened.
+    cut_to_fit: bool = False
 
 
 NO_STORED_HISTORY = ResolvedReplayPlan(mode="disabled", estimated_tokens=0, add_history_to_context=False)

@@ -33,6 +33,7 @@ from mindroom.delegation.recovery import interrupt_child, read_child_run
 from mindroom.delegation.state import DelegationChild
 from mindroom.event_journal.approval_calls import BackgroundApprovalDecision
 from mindroom.history.turn_recorder import TurnRecorder
+from mindroom.hooks.decorators import hook
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import TurnCompleted
 from mindroom.providers import registry
@@ -67,6 +68,7 @@ from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call, 
 from tests.identity_helpers import entity_ids
 from tests.providers.gemini_ollama_support import gemini_without_final_usage, priced_gemini_model
 from tests.providers.golden_support import pipeline_provider
+from tests.support.plugins import publish_hook_plugin
 from tests.support.turn_mocks import make_turn_context
 from tests.team_turn_helpers import collect_team_reply
 from tests.test_reply_endings_characterization import _ECHO_TOOL, echo_tool  # noqa: F401 - pytest fixture
@@ -85,6 +87,8 @@ if TYPE_CHECKING:
 
     from mindroom.config.ai_policy import AIPurpose
     from mindroom.constants import RuntimePaths
+    from mindroom.hooks.context import AfterAnswerContext
+    from mindroom.hooks.registry import HookRegistry
     from mindroom.llm.provider import ModelProvider
     from mindroom.tool_jobs.runtime import ToolJobRuntime
 
@@ -172,6 +176,7 @@ class _Conversation:
         run_metadata: dict[str, Any] | None = None,
         telemetry: TurnTelemetry | None = None,
         thread_id: str | None = None,
+        hook_registry: HookRegistry | None = None,
     ) -> dict[str, Any]:
         """Run one leader reply whose model takes ``steps`` and return the run metadata it publishes.
 
@@ -182,7 +187,12 @@ class _Conversation:
         self.turns += 1
         self.agents.models = {**self.agents.models, "leader": self._model("leader", list(steps))}
         context = replace(
-            _delegate_runtime_context(self.config, self.paths, execution_identity=identity),
+            _delegate_runtime_context(
+                self.config,
+                self.paths,
+                execution_identity=identity,
+                hook_registry=hook_registry,
+            ),
             membership_turn_id=f"$turn{self.turns}",
         )
         ctx = replace(
@@ -305,6 +315,36 @@ async def test_switched_child_checks_its_cap_with_predecessor_attempt_costs(
     assert len(second.requests) == 1, child.result
     assert child.budget_stopped
     assert child.cost_usd == pytest.approx(1.45)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("conversation", ["direct"], indirect=True)
+async def test_child_cost_cap_drops_unsent_continuation_notice(conversation: _Conversation) -> None:
+    """A child that wants to continue but is already over its cap saves only the work it sent."""
+    await conversation.open(mid=[answer("Mid answer", _CHILD_REQUEST)])
+    seen: list[str] = []
+    notice = "Check the second page."
+
+    @hook("turn:after_answer", agents=["mid"])
+    async def continue_review(ctx: AfterAnswerContext) -> None:
+        seen.append(ctx.answer)
+        ctx.continue_with(notice)
+
+    plugin = publish_hook_plugin(conversation.config, conversation.paths, "child-continuation", [continue_review])
+    await conversation.reply(
+        _delegate("delegate", "mid", max_cost_usd=0.001),
+        answer("Got it", _LEADER_REQUEST),
+        thread_id="$thread",
+        hook_registry=plugin.hooks,
+    )
+
+    [child] = conversation.saved_children()
+    assert seen == ["Mid answer"]
+    assert child.budget_stopped
+    assert len(conversation.agents.models["mid"].requests) == 1
+    run = await read_child_run(child, conversation.config, conversation.paths)
+    assert run is not None
+    assert all(notice not in m.authored_text() for m in run.messages)
 
 
 @pytest.mark.asyncio

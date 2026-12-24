@@ -28,7 +28,14 @@ from mindroom.event_journal.approval_calls import ApprovalCall, approval_argumen
 from mindroom.execution_preparation import render_prepared_messages_text
 from mindroom.history.interrupted_replay import _render_interrupted_replay_content
 from mindroom.history.storage import read_scope_seen_event_ids, remove_runs_answering
-from mindroom.hooks.context import HookBindings, ToolBeforeBatchContext, ToolBeforeCallContext
+from mindroom.hooks.context import (
+    AfterAnswerContext,
+    BeforeRequestContext,
+    HookBindings,
+    RequestMessage,
+    ToolBeforeBatchContext,
+    ToolBeforeCallContext,
+)
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.types import EVENT_TOOL_BEFORE_BATCH, EVENT_TOOL_BEFORE_CALL, EnrichmentItem
 from mindroom.knowledge.availability import KnowledgeAvailability
@@ -58,6 +65,7 @@ from mindroom.teams.presentation import TeamStreamPresentation
 from mindroom.teams.spec import TeamMode
 from mindroom.timing import DispatchPipelineTiming
 from mindroom.tool_system.events import FailedReply
+from mindroom.tool_system.runtime_context import current_execution_identity
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from tests.fakes.scripted_model import Await, ScriptedModel, ScriptStep, answer, calls, tool_call
 from tests.history_helpers import _completed_team_run, _team_session
@@ -95,6 +103,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.history.session_context import ScopeSessionContext
+    from mindroom.hooks.types import HookCallback
     from mindroom.teams.envelope import TeamStreamChunk
     from mindroom.teams.members import BuiltTeam, ResolvedExactTeamMembers
     from mindroom.tool_system.events import StructuredStreamChunk
@@ -1612,3 +1621,57 @@ async def test_a_resume_whose_history_cannot_be_opened_builds_no_member(
         )
 
     materialize.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_team_loop_hooks_use_leader_and_member_identities(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A member running under the leader's room account still uses its own hook filter and context."""
+    team = squad_turn(
+        tmp_path,
+        monkeypatch,
+        leader=[delegate("delegation", "checker", "Inspect"), answer("Finished.")],
+        checker=[answer("Checked.")],
+    )
+    observed: list[tuple[str, str]] = []
+    member_execution_agents: list[str | None] = []
+
+    def observe(label: str, agent_name: str) -> None:
+        observed.append((label, agent_name))
+        if agent_name == "checker":
+            identity = current_execution_identity()
+            member_execution_agents.append(identity.agent_name if identity is not None else None)
+
+    def callbacks(agent: str) -> tuple[HookCallback, HookCallback]:
+        @hook("turn:before_request", name=f"rewrite-{agent}", agents=[agent])
+        async def rewrite(ctx: BeforeRequestContext) -> tuple[RequestMessage, ...]:
+            observe(agent, ctx.agent_name)
+            return (*ctx.messages, RequestMessage(role="user", text=f"Only for {agent}"))
+
+        @hook("turn:after_answer", name=f"finished-{agent}", agents=[agent])
+        async def finished(ctx: AfterAnswerContext) -> None:
+            observe(ctx.answer, ctx.agent_name)
+
+        return rewrite, finished
+
+    plugins = publish_hook_plugin(
+        team.config,
+        team.runtime_paths,
+        "team-loop",
+        [*callbacks("squad"), *callbacks("checker")],
+    )
+    team.runtime = replace(team.runtime, plugins=plugins, hooks=HookBindings(registry=plugins.hooks))
+    await team.respond()
+    assert observed == [
+        ("squad", "squad"),
+        ("checker", "checker"),
+        ("Checked.", "checker"),
+        ("squad", "squad"),
+        ("Finished.", "squad"),
+    ]
+    assert member_execution_agents == ["checker", "checker"]
+    for name in ("checker", "squad"):
+        model = team.models["default" if name == "squad" else "checker-model"]
+        assert all(r.messages[-1].content == f"Only for {name}" for r in model.requests)

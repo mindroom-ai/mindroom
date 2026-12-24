@@ -728,25 +728,25 @@ def prepared_history_with_scheduled_limit(
     max_persisted_messages: int,
 ) -> PreparedHistoryState:
     """Limit persisted replay for this scheduled turn without permitting sticky pruning."""
-    prepared_history = replace(prepared_history, allow_tool_output_pruning=False)
-    if max_persisted_messages <= 0:
-        return replace(
-            prepared_history,
-            replay_plan=NO_STORED_HISTORY,
-            replays_persisted_history=False,
-        )
     plan = prepared_history.replay_plan
-    if plan is None or not plan.add_history_to_context or plan.mode == "disabled":
-        return prepared_history
-    if plan.num_history_messages is not None and plan.num_history_messages <= max_persisted_messages:
-        return prepared_history
+    replays_history = prepared_history.replays_persisted_history
+    if max_persisted_messages <= 0:
+        plan = NO_STORED_HISTORY
+        replays_history = False
+    elif plan is not None:
+        if (
+            plan.add_history_to_context
+            and plan.mode != "disabled"
+            and (plan.num_history_messages is None or plan.num_history_messages > max_persisted_messages)
+        ):
+            plan = replace(plan, mode="limited", num_history_messages=max_persisted_messages, cut_to_fit=False)
+        elif plan.cut_to_fit:
+            plan = replace(plan, cut_to_fit=False)
     return replace(
         prepared_history,
-        replay_plan=replace(
-            plan,
-            mode="limited",
-            num_history_messages=max_persisted_messages,
-        ),
+        replay_plan=plan,
+        replays_persisted_history=replays_history,
+        allow_tool_output_pruning=False,
     )
 
 

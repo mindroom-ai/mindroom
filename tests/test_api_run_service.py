@@ -17,6 +17,7 @@ from mindroom.config.models import ModelConfig, ModelPricing
 from mindroom.constants import resolve_runtime_paths
 from mindroom.event_journal.api_runs import ApiRunStore
 from mindroom.event_journal.store import EventJournalStore
+from mindroom.hooks.decorators import hook
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelIdentity, TextDelta, TurnCompleted
 from mindroom.llm.runs import joined_texts
@@ -24,6 +25,7 @@ from tests.api.conftest import publish_api_config
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.runtime_fakes import openai_compat_app
 from tests.scripted_agent_helpers import PROBE_TOOL, registered_probe_tools
+from tests.support.plugins import publish_hook_plugin
 from tests.support.turn_mocks import install_model_providers
 
 if TYPE_CHECKING:
@@ -34,6 +36,7 @@ if TYPE_CHECKING:
 
     from mindroom.constants import RuntimePaths
     from mindroom.event_journal.api_runs import ApiRun, EndState
+    from mindroom.hooks.context import AfterAnswerContext
 
 
 IDENTITY = ModelIdentity(id="test-model", provider="Ollama")
@@ -170,6 +173,58 @@ async def test_service_shutdown_leaves_run_and_restart_carries_cost(
             assert events[3].data == {"unknown_calls": []}
             assert joined_texts([event.data["text"] for event in events if event.kind == "message"]) == ended.output
         await resumed.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("restarts", [1, 2])
+async def test_restart_emits_checkpointed_answer_before_plugin_continuation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    restarts: int,
+) -> None:
+    """An accepted answer missing from the journal appears once even if recovery itself is interrupted."""
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "data")
+    config = run_config()
+    held = asyncio.Event()
+
+    @hook("turn:after_answer", agents=["general"])
+    async def check_report(ctx: AfterAnswerContext) -> None:
+        if ctx.answer == "FULL REPORT." and ctx.continuations == 0:
+            ctx.continue_with("Check the report.")
+
+    async def wait() -> None:
+        held.set()
+        await asyncio.Event().wait()
+
+    publish_hook_plugin(config, paths, "check-report", [check_report])
+    first = ScriptedModel([answer("FULL REPORT."), [Await(wait)]], identity=IDENTITY)
+    install_model_providers(monkeypatch, {"default": first})
+    async with api_run_runtime(tmp_path, paths, config=config) as (app, store, original):
+        service = original
+        try:
+            with registered_probe_tools():
+                await service.start()
+                row, _ = await service.submit("caller", None, None, "general", "Write the report")
+                for restart in range(restarts):
+                    await asyncio.wait_for(held.wait(), 8)
+                    held.clear()
+                    await service.close()
+                    if restart == 0:
+                        assert not await store.api_runs.events(row.id, 0)
+                    turns = [answer("Checked, all fine.")] if restart + 1 == restarts else [[Await(wait)]]
+                    install_model_providers(monkeypatch, {"default": ScriptedModel(turns, identity=IDENTITY)})
+                    service = RunService(app, paths, store.api_runs)
+                    await service.start()
+                ended = await wait_ended(store.api_runs, row)
+                assert ended.state == "completed", ended.error
+                assert ended.restarts == restarts
+                assert ended.output == "FULL REPORT.\n\nChecked, all fine."
+                messages = [
+                    event.data["text"] for event in await store.api_runs.events(row.id, 0) if event.kind == "message"
+                ]
+                assert joined_texts(messages) == ended.output
+        finally:
+            await service.close()
 
 
 @pytest.mark.asyncio
