@@ -1,0 +1,209 @@
+"""Approvals resume the exact child job, with its own tool, worker, and spending scope."""
+
+from __future__ import annotations
+
+import asyncio
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, ClassVar
+from unittest.mock import AsyncMock
+
+import pytest
+
+from mindroom.approval import manager as approval_manager
+from mindroom.config.approval import ApprovalRuleConfig
+from mindroom.delegation.background import delegation_child
+from mindroom.delegation.recovery import read_child_run
+from mindroom.delegation.state import child_execution_identity
+from mindroom.event_journal.approval_calls import tool_job_run_id
+from mindroom.llm.runs import RunStatus, ToolExecution
+from mindroom.reply_lifecycle import WriteStage
+from mindroom.session_storage.agent_storage import create_session_storage
+from mindroom.tool_jobs.instances import pin_background_tool_jobs, release_background_tool_jobs
+from mindroom.tool_jobs.runtime import register_background_runtime
+from mindroom.tool_system.authoring import Toolkit
+from mindroom.tool_system.runtime_context import tool_runtime_context
+from tests.approval_card_helpers import wait_for_pending_card
+from tests.delegation_helpers import ScriptedAgents, _delegate_runtime_context, _runtime_paths
+from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
+from tests.scripted_agent_helpers import registered_toolkit
+from tests.support.approvals import approval_manager_for_test, handle_card_response_for_test
+from tests.test_delegation_direct_audit import _identity
+from tests.tool_job_helpers import DelegatingLeader, answer_of, delegating_config, tool_job_runtime
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
+    from pathlib import Path
+
+    from mindroom.config.main import Config
+    from mindroom.constants import RuntimePaths
+    from mindroom.event_journal.approval_cards import ApprovalCardView
+    from mindroom.event_journal.models import MatrixDelivery
+    from mindroom.tool_jobs.runtime import BackgroundJob
+    from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+    from tests.tool_job_helpers import ProcessRuntime
+
+
+@dataclass
+class _Jobs:
+    """One job runtime with real approval cards delivered to a fake Matrix transport."""
+
+    runtime: ProcessRuntime
+    manager: approval_manager.ApprovalManager
+    posted: asyncio.Queue[str]
+    owner: ToolExecutionIdentity
+
+    async def next_card(self) -> tuple[BackgroundJob, ApprovalCardView]:
+        """Read the next delivered card and the job it belongs to."""
+        event_id = await asyncio.wait_for(self.posted.get(), 10)
+        assert self.manager.cards is not None
+        assert self.owner.room_id is not None
+        card = await wait_for_pending_card(
+            self.manager.cards.approvals,
+            room_id=self.owner.room_id,
+            card_event_id=event_id,
+        )
+        [job] = [job for job in self.runtime.retained_jobs() if tool_job_run_id(job.job_id) == card.call.owner_id]
+        assert (card.owner_kind, job.status) == ("job", "awaiting_approval")
+        return job, card
+
+    async def decide(self, card: ApprovalCardView, *, approve: bool = True, **extra: str) -> None:
+        """Record the requester's decision through the card response handler."""
+        status = "approved" if approve else "denied"
+        decision = await handle_card_response_for_test(
+            self.manager,
+            room_id=card.room_id,
+            sender_id=self.owner.requester_id,
+            card_event_id=card.card_event_id,
+            status=status,
+            authorize_responder=lambda _agent: True,
+            **extra,
+        )
+        assert decision.recorded_status == status
+
+
+@asynccontextmanager
+async def _job_stack(
+    config: Config,
+    paths: RuntimePaths,
+    monkeypatch: pytest.MonkeyPatch,
+) -> AsyncIterator[_Jobs]:
+    owner = _identity()
+    runtime = await tool_job_runtime(paths.storage_root)
+    instance = pin_background_tool_jobs(config, paths)
+    register_background_runtime(paths, runtime)
+    posted: asyncio.Queue[str] = asyncio.Queue()
+
+    async def send(delivery: MatrixDelivery) -> str:
+        event_id = f"$card:{delivery.delivery_id}:{delivery.stage.value}"
+        if delivery.stage is WriteStage.INITIAL:
+            posted.put_nowait(event_id)
+        return event_id
+
+    manager = approval_manager_for_test(
+        paths,
+        cards=runtime.journal.principal("router@shared"),
+        prepare_approval_event=AsyncMock(side_effect=lambda _room, _thread, content, _agent: content),
+        send_approval_delivery=send,
+        sender_bot=lambda _sender, _room: object(),
+        sender_device_id=AsyncMock(return_value="TEST"),
+    )
+    monkeypatch.setattr(approval_manager, "get_approval_store", lambda: manager)
+    try:
+        with tool_runtime_context(_delegate_runtime_context(config, paths, execution_identity=owner)):
+            yield _Jobs(runtime, manager, posted, owner)
+    finally:
+        await runtime.shutdown()
+        release_background_tool_jobs(paths, instance)
+
+
+class _Notes(Toolkit):
+    """Record an inert, in-memory side effect with the toolkit's name and the exact argument."""
+
+    effects: ClassVar[list[tuple[str, str]]] = []
+    toolkit_name = "notes"
+
+    def __init__(self) -> None:
+        super().__init__(name=self.toolkit_name, tools=[self.write_note])
+
+    async def write_note(self, text: str) -> str:
+        """Write one note."""
+        self.effects.append((self.toolkit_name, text))
+        return f"Wrote {text}"
+
+
+class _OtherNotes(_Notes):
+    """A different toolkit with the same function name."""
+
+    toolkit_name = "other_notes"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("decision", ["approve", "deny_removed", "approve_removed", "wrong_owner", "approve_planted"])
+async def test_child_job_only_restores_the_exact_approved_call(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    decision: str,
+) -> None:
+    """A card permits its call only, and cannot revive an unavailable tool or authorize another toolkit."""
+    paths = _runtime_paths(tmp_path)
+    config = delegating_config(
+        child_tools=["notes"],
+        rules=[ApprovalRuleConfig(match="write_note", action="require_approval")],
+    )
+    child_model = ScriptedModel([calls(tool_call("write_note", "note", text="approved note")), answer("Child done.")])
+    agents = ScriptedAgents({"code": child_model})
+    agents.install(monkeypatch)
+    _Notes.effects.clear()
+    with registered_toolkit("notes", _Notes), registered_toolkit("other_notes", _OtherNotes):
+        async with _job_stack(config, paths, monkeypatch) as jobs, asyncio.TaskGroup() as tasks:
+            leader = DelegatingLeader(config, paths, jobs.owner, agents)
+            parent = tasks.create_task(
+                leader.reply(
+                    calls(tool_call("run_subagent", "delegate", agent_name="code", task="Write a note")),
+                    answer("Done."),
+                ),
+            )
+            job, card = await jobs.next_card()
+            child = delegation_child(job)
+            assert card.invoking_agent == "code"
+            assert _Notes.effects == []
+            if decision.endswith("removed"):
+                config.agents["code"].tools = []
+            elif decision == "wrong_owner":
+                config.agents["code"].tools = ["other_notes"]
+            elif decision == "approve_planted":
+                # Model a stored pause with an extra harmless requirement never presented to the requester.
+                store = create_session_storage("code", config, paths, child_execution_identity(child))
+                session = store.load_session(child.session_id)
+                record = store.get_run(child.run_id)
+                assert session is not None
+                assert record is not None
+                assert record.status is RunStatus.paused
+                record.tools = [
+                    *(record.tools or ()),
+                    ToolExecution(
+                        tool_call_id="unpresented",
+                        tool_name="write_note",
+                        tool_args={"text": "unpresented note"},
+                        requires_confirmation=True,
+                        confirmed=True,
+                    ),
+                ]
+                assert store.save_run(session, record, record_usage=False) == "written"
+            await jobs.decide(card, approve=decision != "deny_removed")
+            finished = await asyncio.wait_for(parent, 10)
+            result = answer_of(finished, "delegate")
+            if decision in {"approve", "deny_removed"}:
+                assert not result.tool_call_error
+                assert "Child done." in str(result.content)
+                [message] = [message for message in child_model.requests[-1].messages if message.role == "tool"]
+                assert (message.tool_call_id, message.content) == (
+                    "note",
+                    "Wrote approved note" if decision == "approve" else "Not approved by requester",
+                )
+            else:
+                assert result.tool_call_error
+                assert len(child_model.requests) == 1
+            assert _Notes.effects == ([("notes", "approved note")] if decision == "approve" else [])
+            assert await read_child_run(child, config, paths) is not None
