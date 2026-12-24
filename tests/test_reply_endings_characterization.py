@@ -156,7 +156,15 @@ from tests.scripted_agent_helpers import registered_toolkit, stored_runs
 from tests.streaming_metadata_helpers import ai_run, running_task
 from tests.support.approvals import initialize_approval_store_for_test
 from tests.support.common import SETTLE_TIMEOUT_SECONDS, TEST_PASSWORD
-from tests.support.plugins import loop_hook_examples, publish_hook_plugin
+from tests.support.loop_hook_examples import (
+    FIRST_REQUEST,
+    NEXT_REQUEST,
+    assert_compacted_review,
+    loop_hook_examples,
+    review_steps,
+    summary_model,
+)
+from tests.support.plugins import publish_hook_plugin
 from tests.support.turn_deps import (
     install_runtime_journal_support,
     unwrap_extracted_collaborator,
@@ -5573,37 +5581,32 @@ async def test_stop_during_after_answer_hook_cannot_be_swallowed(
 
 async def test_docs_loop_plugins_in_room_goal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The same published plugins reduce the room request and leave its goal open after stopping."""
-    long = ("work in progress " * 650).strip()
     turn = await _turn(
         tmp_path,
         monkeypatch,
         streaming=False,
         seed_source=False,
-        scripts={"default": [answer(long, chunk=len(long)), answer("Review passed.")]},
+        tools=[_ECHO_TOOL],
+        scripts={"default": review_steps()},
     )
     cfg = turn.bot.config
     cfg.models["default"].context_window = 4096
     cfg.agents["general"].compaction = CompactionOverrideConfig(enabled=False, reserve_tokens=1024)
-    helper = ScriptedModel([answer("Checked the draft.")])
+    helper = summary_model()
     monkeypatch.setattr(plugin_api, "build_model_provider", lambda *_args: helper)
-    source = loop_hook_examples()
     module = ModuleType("loop_hook_examples")
-    exec(compile(source, "docs/hooks.md", "exec"), vars(module))  # noqa: S102 - execute repository examples
+    exec(compile(loop_hook_examples(), "docs/hooks.md", "exec"), vars(module))  # noqa: S102 - execute repository examples
     registry = publish_hook_plugin(cfg, turn.bot.runtime_paths, "loop-examples", iter_module_hooks(module)).hooks
     turn.bot.orchestrator.hook_registry_state.registry = registry
 
-    await _send_goal(turn, 0, "/goal Review the draft")
+    await _send_goal(turn, 0, f"/goal {FIRST_REQUEST}")
+    await _send_goal(turn, 1, NEXT_REQUEST)
 
-    assert len(helper.requests) == 1
-    first, second = turn.models["default"].requests
-    assert "Review the draft" in first.messages[-1].authored_text()
-    assert any(m.authored_text() == "Earlier context: Checked the draft." for m in second.messages)
+    assert_compacted_review(turn.models["default"].requests, helper, room=True)
     reply = await turn.reply()
-    assert reply.state is rl.ReplyState.COMPLETED, (reply.state, await turn.span_outcomes())
+    assert reply.state is rl.ReplyState.COMPLETED
     presentation = await turn.presentation()
     assert any("Review passed." in segment.text for segment in presentation.segments)
     goal = await turn.bot.journal_principal().goals.get(_ROOM, _SOURCE)
     assert goal is not None
     assert goal.status == "active"
-    runs = stored_runs(cfg, turn.bot.runtime_paths, _target(thread_id=_SOURCE).session_id)
-    assert any(long == m.authored_text() for run in runs for m in run.messages)

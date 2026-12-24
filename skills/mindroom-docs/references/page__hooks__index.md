@@ -271,66 +271,62 @@ Check `ctx.continuations` to bound your own retries even when the reply's limits
 
 ### Example: compact your own history
 
-This plugin remembers a summary by its last covered message ID and verifies the entire covered prefix before reusing it, so a member, edit, or redaction cannot reuse the wrong summary.
+This plugin stores summaries per conversation, keyed by the last covered message, and reuses them even when MindRoom prunes tool results.
 Set `agents=` to the agents with built-in compaction disabled.
 
 ```python
+import asyncio
 import json
 from hashlib import sha256
 
 from mindroom.plugin_api import RequestMessage, build_model_provider, complete_prompt, hook
 
 
-@hook("turn:before_request", agents=["general"])
+@hook("turn:before_request", agents=["general"], timeout_ms=180_000)
 async def compact(ctx):
-    limit = ctx.token_limit
-    if limit is None:
-        return None
-    system = tuple(m for m in ctx.messages if m.role == "system")
-    body = tuple(m for m in ctx.messages if m.role != "system")
-    latest = next((m for m in reversed(body) if m.role == "user" and not m.is_context), None)
-    if latest is None:
+    system = [m for m in ctx.messages if m.role == "system"]
+    body = [m for m in ctx.messages if m.role != "system"]
+    request = max((i for i, m in enumerate(body) if m.role == "user" and not m.is_context), default=None)
+    if request is None or ctx.token_limit is None:
         return None
 
-    def folded(end, text):
-        tail = tuple(m for m in body[end:] if m.id != latest.id)
-        note = RequestMessage(role="user", id="summary:" + body[end - 1].id, text="Earlier context: " + text)
-        return (*system, note, latest, *tail)
+    # One file per conversation: each summary under the ID of the last message it covers.
+    path = ctx.state_root / f"{sha256(str(ctx.session_id).encode()).hexdigest()}.json"
 
-    def key(end):
-        return ctx.state_root / (sha256(body[end - 1].id.encode()).hexdigest() + ".json")
+    def load():
+        return json.loads(path.read_text()) if path.exists() else {}
 
-    def prefix(end):
-        return sha256(repr((ctx.agent_name, body[:end])).encode()).hexdigest()
+    def compacted(end, summary):
+        last = body[end - 1]
+        note = RequestMessage(role="user", id=f"summary-{last.id}", text=f"Summary of the conversation so far:\n{summary}")
+        current = [body[request]] if request < end else []  # Keep the current request word for word.
+        return [note, *current, *body[end:]]
 
-    def safe(end):
-        results = {m.tool_call_id for m in body[end:] if m.role == "tool"}
-        return not any(c.id in results for m in body[:end] for c in m.tool_calls)
+    summaries = load()
+    end = max((i for i, m in enumerate(body, 1) if m.id in summaries), default=0)
+    kept = compacted(end, summaries[body[end - 1].id]) if end else body
+    if await ctx.count_tokens([*system, *kept]) < 0.8 * ctx.token_limit:
+        return [*system, *kept]
 
-    candidate = None
-    for end in range(len(body), 0, -1):
-        path = key(end)
-        if path.is_file() and safe(end):
-            saved_prefix, text = json.loads(path.read_text())
-            if saved_prefix == prefix(end):
-                candidate = folded(end, text)
-                break
-    if await ctx.count_tokens(candidate) < limit * 0.75:
-        return candidate
-
-    # Keep the latest request and any trailing runtime instruction verbatim.
-    boundary = len(body) - (body[-1].role == "user")
-    end = next((i for i in range(boundary, 0, -1) if safe(i)), 0)
-    transcript = "\n".join(f"{m.role}: {m.text}" for m in body[:end] if m.id != latest.id)
-    if not transcript:
-        return candidate
-    model = build_model_provider(ctx.config, ctx.runtime_paths, ctx.model_name)
-    summary = await complete_prompt(model, transcript, instructions=["Summarize earlier context in at most 200 words."])
-    if not summary.content.strip():
-        return candidate
-    key(end).write_text(json.dumps([prefix(end), summary.content]))
-    return folded(end, summary.content)
+    # Summarize all but the last step, so its tool calls stay with their results.
+    cut = max([request, *(i for i, m in enumerate(body) if m.role == "assistant")])
+    if cut <= end:
+        return [*system, *kept]
+    transcript = "\n\n".join(
+        "\n".join([f"{m.role}: {m.text}", *(f"call: {c.name}({c.arguments})" for c in m.tool_calls)])
+        for m in kept[: len(kept) - len(body[cut:])]
+    )
+    try:
+        model = await asyncio.to_thread(build_model_provider, ctx.config, ctx.runtime_paths, ctx.model_name)
+        result = await complete_prompt(model, transcript, instructions=["Summarize this for the agent that continues it."])
+    except Exception:
+        ctx.logger.exception("Could not summarize the conversation")
+        return [*system, *kept]
+    path.write_text(json.dumps({**load(), body[cut - 1].id: result.content}))
+    return [*system, *compacted(cut, result.content)]
 ```
+
+A summary stays in the plugin's own file after its messages are redacted or deleted, so a plugin that must forget has to delete the file itself.
 
 ### Example: end a goal reply early
 
@@ -370,9 +366,7 @@ async def stop_when_checked(ctx):
 | `room:member_joined` | Observer | `RoomMemberJoinedContext` | Once per join, after a human joins a room | None | 3000 |
 | `room:member_left` | Observer | `RoomMemberLeftContext` | Once per leave, after a human leaves a room | None | 3000 |
 | `config:reloaded` | Observer | `ConfigReloadedContext` | After a new config is applied and affected entities restart or update in place | None | 5000 |
-| `tool:before_batch` | Planner | `BeforeRequestContext` | `agent_name`, `room_id`, `thread_id`, `requester_id`, `session_id`, `message_received_depth`, `model_name` (config name), `messages` (tuple including system messages), `token_limit` (window minus reserve, or `None`), `await count_tokens(messages=None)` (estimate, including tools) |
-| `AfterAnswerContext` | `agent_name`, `room_id`, `thread_id`, `requester_id`, `session_id`, `message_received_depth`, `messages` (tuple ending with the answer), `answer`, `continuations` (plugin continuations in this reply, including before approval), `continue_with(text)`, `stop()` |
-| `ToolBeforeBatchContext` | After admission of a provider-issued batch, before any call dispatch | Per-call `decline()`, `set_stage()` | 200 |
+| `tool:before_batch` | Planner | `ToolBeforeBatchContext` | After admission of a provider-issued batch, before any call dispatch | Per-call `decline()`, `set_stage()` | 200 |
 | `tool:before_call` | Gate | `ToolBeforeCallContext` | Immediately before each tool call | `decline()` | 200 |
 | `tool:environment` | Collector | `ToolEnvironmentContext` | Before each tool call runs, after `tool:before_call` hooks and any approval | `set_env()`, `unset_env()`, `pass_through()`, `prepend_path()`, `decline()` | 200 |
 | `tool:result_transform` | Transformer | `ToolResultTransformContext` | After a tool call returns a result, before the model and `tool:after_call` hooks read it | Return a `str` | 30000 |
@@ -756,6 +750,8 @@ All contexts include these fields:
 | `RoomMemberJoinedContext`, `RoomMemberLeftContext` | `agent_name`, `room_id`, `event_id`, `user_id`, `sender_id`, `display_name`, `avatar_url`, `membership`, `prev_membership` |
 | `ConfigReloadedContext` | `changed_entities`, `added_entities`, `removed_entities`, `plugin_changes` |
 | `CustomEventContext` | `payload`, `source_plugin`, `room_id`, `thread_id`, `sender_id` |
+| `BeforeRequestContext` | `agent_name`, `room_id`, `thread_id`, `requester_id`, `session_id`, `message_received_depth`, `model_name` (config name), `messages` (tuple including system messages), `token_limit` (window minus reserve, or `None`), `await count_tokens(messages=None)` (estimate, including tools) |
+| `AfterAnswerContext` | `agent_name`, `room_id`, `thread_id`, `requester_id`, `session_id`, `message_received_depth`, `messages` (tuple ending with the answer), `answer`, `continuations` (plugin continuations in this reply, including before approval), `continue_with(text)`, `stop()` |
 | `ToolBeforeBatchContext` | `calls`, `agent_name`, `room_id`, `thread_id`, `requester_id`, `session_id`, `shown` |
 | `ToolBeforeCallContext` | `tool_name`, `arguments`, `agent_name`, `room_id`, `thread_id`, `requester_id`, `session_id`, `shown`, `chat_preview()`, `declined`, `decline_reason`, `decline(reason)` |
 | `ToolAfterCallContext` | `tool_name`, `arguments`, `agent_name`, `room_id`, `thread_id`, `requester_id`, `session_id`, `shown`, `chat_preview()`, `result`, `error`, `blocked`, `duration_ms` |

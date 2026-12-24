@@ -32,7 +32,14 @@ from tests.memory_plugin_support import LIFECYCLE_SOURCE, memory_events, write_m
 from tests.minimal_agent_fixtures import ScriptedProvider, offered_tools
 from tests.runtime_fixture_helpers import test_runtime_paths
 from tests.support.config_reload import initialize_from_config_file
-from tests.support.plugins import loop_hook_examples
+from tests.support.loop_hook_examples import (
+    FIRST_REQUEST,
+    NEXT_REQUEST,
+    assert_compacted_review,
+    loop_hook_examples,
+    review_steps,
+    summary_model,
+)
 from tests.support.turn_mocks import install_model_providers
 from tests.test_headless import _last_tool_result
 from tests.test_headless_mcp_minimal import _cli, _config, _forbidden
@@ -970,20 +977,25 @@ async def test_docs_loop_plugins_in_headless_goal(tmp_path: Path, monkeypatch: p
     config = _config(compaction={"enabled": False, "reserve_tokens": 1024})
     config["agents"]["general"] = config["agents"].pop("coder")
     config["plugins"] = [{"path": str(source.parent), "required": True}]
-    config["models"]["default"]["context_window"] = 8192
-    long = "work in progress " * 6500
-    model = ScriptedModel([answer(long, chunk=len(long)), answer("Review passed.")])
-    helper = ScriptedModel([answer("Checked the draft.")])
+    config["models"]["default"]["context_window"] = 4096
+    model, helper = ScriptedModel(review_steps()), summary_model()
     install_model_providers(monkeypatch, {"default": model})
     monkeypatch.setattr(plugin_api, "build_model_provider", lambda *_args: helper)
 
-    result = await run_turn(config, agent="general", prompt="Review the draft", storage=tmp_path / "state", goal=True)
+    async def echo(text: str) -> str:
+        """Return the supplied text."""
+        return text
 
+    async with HeadlessSession(
+        config,
+        agent="general",
+        storage=tmp_path / "state",
+        toolkits=[Toolkit(name="readings", tools=[echo])],
+        goal=True,
+    ) as session:
+        result = await session.send(FIRST_REQUEST)
+        next_result = await session.send(NEXT_REQUEST)
     assert result.completed
-    assert result.model_calls == 2
-    assert len(helper.requests) == 1
-    sent = [m.authored_text() for m in model.requests[1].messages]
-    assert "Earlier context: Checked the draft." in sent
-    assert "Review the draft" in sent
-    assert "Check the result" in sent[-1]
-    assert long not in sent
+    assert next_result.completed
+    assert (result.model_calls, next_result.model_calls) == (5, 1)
+    assert_compacted_review(model.requests, helper)
