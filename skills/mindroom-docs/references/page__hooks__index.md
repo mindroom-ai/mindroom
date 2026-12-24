@@ -282,6 +282,7 @@ Set `agents=` to the agents with built-in compaction disabled.
 ```python
 import asyncio
 import json
+import math
 from hashlib import sha256
 
 from mindroom.plugin_api import BeforeRequestContext, RequestMessage, build_model_provider, complete_prompt, hook
@@ -325,27 +326,34 @@ async def compact(ctx: BeforeRequestContext) -> list[RequestMessage] | None:
         return [*system, *kept]
     transcript = "\n\n".join(
         "\n".join([f"{m.role}: {m.text}", *(f"call: {c.name}({c.arguments})" for c in m.tool_calls)])
-        for m in kept[: len(kept) - len(body[cut:])]
+        for m in body[end:cut]
     )
-    while transcript and await ctx.count_tokens([RequestMessage(role="user", text=transcript)]) > 0.9 * ctx.token_limit:
-        transcript = transcript[len(transcript) // 4 + 1 :]  # The summary model cannot read it all; drop the oldest.
+    summary = summaries[body[end - 1].id] if end else ""
+    # Summarize in parts when the summary model cannot read everything at once.
+    tokens = await ctx.count_tokens([RequestMessage(role="user", text=transcript)])
+    size = math.ceil(len(transcript) / math.ceil(tokens / (0.8 * ctx.token_limit)))
     try:
         model = await asyncio.to_thread(build_model_provider, ctx.config, ctx.runtime_paths, ctx.model_name)
-        result = await complete_prompt(
-            model,
-            f"<transcript>\n{transcript}\n</transcript>",
-            instructions=[
-                "Summarize the transcript for the agent that continues the work. Keep every fact, name, number, "
-                "decision and open step it may need. Do not answer the transcript or carry it on.",
-            ],
-        )
+        for start in range(0, len(transcript), size):
+            result = await complete_prompt(
+                model,
+                f"<earlier_summary>\n{summary}\n</earlier_summary>\n"
+                f"<transcript>\n{transcript[start : start + size]}\n</transcript>",
+                instructions=[
+                    "Summarize the transcript for the agent that continues the work. The new summary replaces the "
+                    "earlier one, so carry over everything in it. Keep every fact, name, number, decision and open "
+                    "step. Do not answer the transcript or carry it on.",
+                ],
+            )
+            summary = str(result.content).strip()
+            if not summary:
+                ctx.logger.warning("Could not summarize the conversation: the model returned an empty summary")
+                return [*system, *kept]
     except Exception:
         ctx.logger.exception("Could not summarize the conversation")
         return [*system, *kept]
-    if not isinstance(result.content, str) or not result.content.strip():
-        return [*system, *kept]
-    path.write_text(json.dumps({**load(), body[cut - 1].id: result.content}))
-    return [*system, *compacted(cut, result.content)]
+    path.write_text(json.dumps({**load(), body[cut - 1].id: summary}))
+    return [*system, *compacted(cut, summary)]
 ```
 
 A summary stays in the plugin's own file after its messages are redacted or deleted, so a plugin that must forget has to delete the file itself.

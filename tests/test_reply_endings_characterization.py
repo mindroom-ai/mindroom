@@ -5656,14 +5656,15 @@ async def test_docs_loop_plugins_in_room_goal(
     cfg = turn.bot.config
     cfg.models["default"].context_window = 4096
     cfg.agents["general"].compaction = CompactionOverrideConfig(enabled=False, reserve_tokens=1024)
-    helper = summary_model()
+    summaries = [f"Ledger summary through part {i + 1}." for i in range(10)]
+    helper = ScriptedModel([answer(summary) for summary in summaries]) if stored_history else summary_model()
     monkeypatch.setattr(plugin_api, "build_model_provider", lambda *_args: helper)
     module = ModuleType("loop_hook_examples")
     exec(compile(loop_hook_examples(), "docs/hooks.md", "exec"), vars(module))  # noqa: S102 - execute repository examples
     registry = publish_hook_plugin(cfg, turn.bot.runtime_paths, "loop-examples", iter_module_hooks(module)).hooks
     turn.bot.orchestrator.hook_registry_state.registry = registry
 
-    oldest = "Discarded opening"
+    prior_prompt = "Original ledger opening" + " old notes" * 5000
     durable_answer = "The latest ledger records 7 entries."
     if stored_history:
         store = create_session_storage("general", cfg, turn.bot.runtime_paths, execution_identity=None)
@@ -5674,30 +5675,36 @@ async def test_docs_loop_plugins_in_room_goal(
             session_id=session_id,
             status=RunStatus.completed,
             messages=[
-                Message(role="user", content=oldest + " old notes" * 5000),
+                Message(role="user", content=prior_prompt),
                 Message(role="assistant", content=durable_answer),
             ],
         )
         seed_session(store, ConversationSession(session_id=session_id, kind="agent", owner_id="general", runs=[prior]))
 
     await _send_goal(turn, 0, f"/goal {FIRST_REQUEST}")
+    part_count = len(helper.requests)
     await _send_goal(turn, 1, NEXT_REQUEST)
+    assert len(helper.requests) == part_count
 
     requests = turn.models["default"].requests
     if stored_history:
-        [summary_request] = helper.requests
-        transcript = summary_request.messages[-1].authored_text()
-        assert helper.request_tokens(summary_request) <= 3072
-        assert transcript.startswith("<transcript>\n")
-        assert transcript.endswith("\n</transcript>")
-        assert durable_answer in transcript
-        assert oldest not in transcript
-        assert GOAL_INSTRUCTIONS not in transcript
-        assert "Do not answer the transcript" in summary_request.messages[0].authored_text()
+        assert part_count > 1
+        parts: list[str] = []
+        for summary_request, earlier_summary in zip(helper.requests, ["", *summaries[: part_count - 1]], strict=True):
+            payload = summary_request.messages[-1].authored_text()
+            assert helper.request_tokens(summary_request) <= 3072
+            assert payload.startswith(f"<earlier_summary>\n{earlier_summary}\n</earlier_summary>\n<transcript>\n")
+            assert payload.endswith("\n</transcript>")
+            assert GOAL_INSTRUCTIONS not in payload
+            assert "Do not answer the transcript" in summary_request.messages[0].authored_text()
+            parts.append(payload.split("<transcript>\n", 1)[1].removesuffix("\n</transcript>"))
+        assert parts[0].startswith("user: Original ledger opening")
+        assert "".join(parts) == f"user: {prior_prompt}\n\nassistant: {durable_answer}"
         first, next_turn = requests
         for request in (first, next_turn):
             assert any(
-                m.authored_text() == "Summary of the conversation so far:\nFirst fold." for m in request.messages
+                m.authored_text() == f"Summary of the conversation so far:\n{summaries[part_count - 1]}"
+                for m in request.messages
             )
         assert FIRST_REQUEST in first.messages[-1].authored_text()
         assert NEXT_REQUEST in next_turn.messages[-1].authored_text()

@@ -28,10 +28,10 @@ FIRST_REQUEST = "Review the draft word for word."
 NEXT_REQUEST = "Review the notes now."
 
 
-def review_steps() -> list[list[ScriptStep]]:
+def review_steps(*, split_second_fold: bool = False) -> list[list[ScriptStep]]:
     """Make the first result cross the threshold, then finish after two more tool batches."""
     return [
-        calls(tool_call("echo", "big", text="draft detail " * 350)),
+        calls(tool_call("echo", "big", text="draft detail " * (500 if split_second_fold else 305))),
         calls(tool_call("echo", "small", text="Small result")),
         calls(tool_call("echo", "last", text="Last result")),
         answer("Review in progress."),
@@ -40,18 +40,35 @@ def review_steps() -> list[list[ScriptStep]]:
     ]
 
 
-def summary_model() -> ScriptedModel:
-    """A second fold keeps the earlier summary's text; a third helper call is not allowed."""
-    return ScriptedModel([answer("First fold."), answer("Second fold, retaining First fold.")])
+def summary_model(*, split_second_fold: bool = False) -> ScriptedModel:
+    """Script both folds and an intermediate summary if the second fold takes two calls."""
+    return ScriptedModel(
+        [
+            answer("First fold."),
+            *([answer("Second fold, first part.")] if split_second_fold else []),
+            answer("Second fold, retaining First fold."),
+        ],
+    )
 
 
-def assert_compacted_review(requests: Sequence[ModelRequest], helper: ScriptedModel, *, room: bool = False) -> None:
+def assert_compacted_review(
+    requests: Sequence[ModelRequest],
+    helper: ScriptedModel,
+    *,
+    room: bool = False,
+    split_second_fold: bool = False,
+) -> None:
     """Every request keeps valid pairs and user order; the second turn reuses the saved fold."""
-    assert len(helper.requests) == 2
     summary_inputs = [request.messages[-1].authored_text() for request in helper.requests]
+    assert len(summary_inputs) == (3 if split_second_fold else 2)
+    assert summary_inputs[0].startswith("<earlier_summary>\n\n</earlier_summary>\n<transcript>\n")
     assert FIRST_REQUEST in summary_inputs[0]
-    assert "First fold." in summary_inputs[1]
+    assert summary_inputs[1].startswith("<earlier_summary>\nFirst fold.\n</earlier_summary>\n<transcript>\n")
     assert "call: echo(" in summary_inputs[1]
+    assert FIRST_REQUEST not in summary_inputs[1]
+    if split_second_fold:
+        assert summary_inputs[2].startswith("<earlier_summary>\nSecond fold, first part.\n</earlier_summary>\n")
+        assert all(helper.request_tokens(request) <= 3072 for request in helper.requests)
     assert len(requests) == 6
     original = requests[0].messages[-1]
     assert original.role == "user"

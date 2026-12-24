@@ -993,7 +993,12 @@ async def test_after_answer_continuations_respect_decisions_and_caps(
         assert "Keep working" in model.requests[1].messages[-1].authored_text()
 
 
-async def test_docs_loop_plugins_in_headless_goal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("split_second_fold", [False, True], ids=["single-part", "two-parts"])
+async def test_docs_loop_plugins_in_headless_goal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    split_second_fold: bool,
+) -> None:
     """Load the published examples as a plugin and keep their summary cost out of the goal reply."""
     source = _plugin(tmp_path / "example", mindroom_plugin_api="1.73")
     source.write_text(loop_hook_examples())
@@ -1001,7 +1006,8 @@ async def test_docs_loop_plugins_in_headless_goal(tmp_path: Path, monkeypatch: p
     config["agents"]["general"] = config["agents"].pop("coder")
     config["plugins"] = [{"path": str(source.parent), "required": True}]
     config["models"]["default"]["context_window"] = 4096
-    model, helper = ScriptedModel(review_steps()), summary_model()
+    model = ScriptedModel(review_steps(split_second_fold=split_second_fold))
+    helper = summary_model(split_second_fold=split_second_fold)
     install_model_providers(monkeypatch, {"default": model})
     monkeypatch.setattr(plugin_api, "build_model_provider", lambda *_args: helper)
 
@@ -1021,7 +1027,7 @@ async def test_docs_loop_plugins_in_headless_goal(tmp_path: Path, monkeypatch: p
     assert result.completed
     assert next_result.completed
     assert (result.model_calls, next_result.model_calls) == (5, 1)
-    assert_compacted_review(model.requests, helper)
+    assert_compacted_review(model.requests, helper, split_second_fold=split_second_fold)
 
 
 @pytest.mark.parametrize("action", ["steer", "interrupt"])
