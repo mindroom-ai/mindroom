@@ -2021,8 +2021,10 @@ async def test_a_child_confirmation_completion_ignores_a_later_ungated_call_with
     assert completed.status is RunStatus.completed
     [child] = state.children
     tools = _child_record(child, config, paths).tools or ()
+    [asked] = state.pending_tools
+    assert asked["pause_id"]
     assert [(tool.tool_call_id, tool.pause_id, tool.confirmed) for tool in tools] == [
-        ("same-id", None, approved),
+        ("same-id", asked["pause_id"], approved),
         ("same-id", None, None),
     ]
     [call] = [
