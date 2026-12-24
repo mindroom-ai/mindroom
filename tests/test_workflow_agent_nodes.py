@@ -108,8 +108,12 @@ async def stack(
 
 
 @pytest.mark.asyncio
-async def test_agent_node_runs_a_child_job_and_saves_the_raw_answer_and_usage(stack: WorkflowStack) -> None:
+async def test_agent_node_runs_a_child_job_and_saves_the_raw_answer_and_usage(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The node's result is what the child wrote, with no receipt after it; its job is the run's, at the owner's depth."""
+    monkeypatch.setattr(stack.jobs, "child_start_slot", MagicMock(side_effect=AssertionError("Workflow took a slot")))
     stack.child_script(answer("hi", usage(11, 3)))
 
     assert await stack.result("@0", "agent", {"prompt": "Say hi"}) == "hi"

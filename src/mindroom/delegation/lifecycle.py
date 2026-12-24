@@ -266,6 +266,7 @@ class ChildRunObservation:
     started_monotonic: float = field(default_factory=monotonic)
     job_control: JobControl | None = field(default_factory=current_job_control)
     work_paused_baseline: float = field(init=False, default=0.0)
+    release_start_slot: Callable[[], None] | None = None
 
     def __post_init__(self) -> None:
         """Snapshot the job's wait clock so earlier legs' waits do not reduce this leg's work."""
@@ -1118,6 +1119,7 @@ async def child_run_context(  # noqa: PLR0915 - Drain owned work before settling
     resume: bool = False,
     steering: SteeringChannel | None = None,
     job_turn: ChildJobTurn | None = None,
+    release_start_slot: Callable[[], None] | None = None,
 ) -> AsyncIterator[ChildRunObservation]:
     """Observe and audit one child attempt, then settle it even when its last buffered output fails to record.
 
@@ -1159,6 +1161,7 @@ async def child_run_context(  # noqa: PLR0915 - Drain owned work before settling
         parent_channel=retained.parent_channel,
         retained_attachment_ids=retained.attachment_ids,
         started_monotonic=started,
+        release_start_slot=release_start_slot,
     )
     _open_feed(observation, context)
     budget = _register_child_budget(observation)
