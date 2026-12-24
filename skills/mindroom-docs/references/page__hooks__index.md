@@ -285,7 +285,14 @@ import json
 import math
 from hashlib import sha256
 
-from mindroom.plugin_api import BeforeRequestContext, RequestMessage, build_model_provider, complete_prompt, hook
+from mindroom.plugin_api import (
+    BeforeRequestContext,
+    RequestMessage,
+    build_model_provider,
+    complete_prompt,
+    current_execution_identity,
+    hook,
+)
 
 
 @hook("turn:before_request", agents=["general"], timeout_ms=600_000)
@@ -333,7 +340,13 @@ async def compact(ctx: BeforeRequestContext) -> list[RequestMessage] | None:
     tokens = await ctx.count_tokens([RequestMessage(role="user", text=transcript)])
     size = math.ceil(len(transcript) / math.ceil(tokens / (0.8 * ctx.token_limit)))
     try:
-        model = await asyncio.to_thread(build_model_provider, ctx.config, ctx.runtime_paths, ctx.model_name)
+        model = await asyncio.to_thread(
+            build_model_provider,
+            ctx.config,
+            ctx.runtime_paths,
+            ctx.model_name,
+            execution_identity=current_execution_identity(),
+        )
         for start in range(0, len(transcript), size):
             result = await complete_prompt(
                 model,
@@ -357,6 +370,7 @@ async def compact(ctx: BeforeRequestContext) -> list[RequestMessage] | None:
 ```
 
 The first summary of a long existing conversation can take several model calls, all within `timeout_ms`.
+This example summarizes text only, so images in summarized messages are no longer sent.
 A summary stays in the plugin's own file after its messages are redacted or deleted, so a plugin that must forget has to delete the file itself.
 
 ### Example: end a goal reply early

@@ -38,6 +38,7 @@ from tests.support.loop_hook_examples import (
     FIRST_REQUEST,
     NEXT_REQUEST,
     assert_compacted_review,
+    capture_summary_provider,
     loop_hook_examples,
     review_steps,
     summary_model,
@@ -67,6 +68,7 @@ if TYPE_CHECKING:
     from mindroom.mcp.manager import MCPServerManager
     from mindroom.response_turn import ResponseTurnContext, TurnSinks
     from mindroom.tool_system.registry import ToolRegistry
+    from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 pytestmark = pytest.mark.asyncio
 
@@ -838,17 +840,19 @@ async def test_turn_hooks_run_as_the_configured_agent(
     model = ScriptedModel(turns)
     install_model_providers(monkeypatch, {"default": model})
     seen: list[tuple[str, str]] = []
+    identities: list[ToolExecutionIdentity | None] = []
 
     @hook("turn:before_request", agents=[agent])
     async def rewrite(ctx: BeforeRequestContext) -> tuple[RequestMessage, ...]:
         seen.append(("before", ctx.agent_name))
+        identities.append(plugin_api.current_execution_identity())
         return (*ctx.messages, RequestMessage(role="user", text="Plugin input"))
 
     @hook("turn:after_answer", agents=[agent])
     async def finished(ctx: AfterAnswerContext) -> None:
         seen.append((ctx.answer, ctx.agent_name))
 
-    options = {"agent": "coder", "storage": tmp_path, "hooks": [rewrite, finished]}
+    options = {"agent": "coder", "storage": tmp_path, "hooks": [rewrite, finished], "requester_id": "@alice:localhost"}
     if mode == "workflow":
         result = await run_workflow(
             config,
@@ -860,6 +864,9 @@ async def test_turn_hooks_run_as_the_configured_agent(
         reply = await run_turn(config, prompt="Ask", minimal=mode == "minimal", **options)
         assert reply.completed
     assert seen == [("before", agent), ("finished", agent)]
+    [identity] = identities
+    assert identity is not None
+    assert (identity.agent_name, identity.requester_id) == (agent, "@alice:localhost")
     assert [request.messages[-1].content == "Plugin input" for request in model.requests] == (
         [False, True, False] if mode == "delegated" else [True]
     )
@@ -944,7 +951,7 @@ async def test_rewrite_observes_history_outside_window(
         source.write_text(loop_hook_examples())
         config["plugins"] = [{"path": str(source.parent), "required": True}]
     helper = ScriptedModel([answer(" \n ") if plugin == "blank_summary" else [Await(fail)]])
-    monkeypatch.setattr(plugin_api, "build_model_provider", lambda *_args: helper)
+    monkeypatch.setattr(plugin_api, "build_model_provider", lambda *_args, **_kwargs: helper)
     long_answer = "Review passed. " + "old answer " * 6000
     model = ScriptedModel([answer(long_answer, chunk=len(long_answer)), answer("Review passed.")])
     install_model_providers(monkeypatch, {"default": model})
@@ -1013,7 +1020,8 @@ async def test_docs_loop_plugins_in_headless_goal(
     model = ScriptedModel(review_steps(split_second_fold=split_second_fold))
     helper = summary_model(split_second_fold=split_second_fold)
     install_model_providers(monkeypatch, {"default": model})
-    monkeypatch.setattr(plugin_api, "build_model_provider", lambda *_args: helper)
+    identities: list[tuple[str, str | None] | None] = []
+    monkeypatch.setattr(plugin_api, "build_model_provider", capture_summary_provider(helper, identities))
 
     async def echo(text: str) -> str:
         """Return the supplied text."""
@@ -1025,9 +1033,11 @@ async def test_docs_loop_plugins_in_headless_goal(
         storage=tmp_path / "state",
         toolkits=[Toolkit(name="readings", tools=[echo])],
         goal=True,
+        requester_id="@alice:localhost",
     ) as session:
         result = await session.send(FIRST_REQUEST)
         next_result = await session.send(NEXT_REQUEST)
+    assert identities == [("general", "@alice:localhost")] * 2
     assert result.completed
     assert next_result.completed
     assert (result.model_calls, next_result.model_calls) == (5, 1)

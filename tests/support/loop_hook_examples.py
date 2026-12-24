@@ -9,9 +9,10 @@ from typing import TYPE_CHECKING
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
 
     from mindroom.llm.provider import ModelRequest
+    from mindroom.tool_system.worker_routing import ToolExecutionIdentity
     from tests.fakes.scripted_model import ScriptStep
 
 
@@ -22,6 +23,23 @@ def loop_hook_examples() -> str:
         next(block for block in re.findall(r"```python\n(.*?)```", docs, re.DOTALL) if f"async def {name}(" in block)
         for name in ("compact", "stop_when_checked")
     )
+
+
+def capture_summary_provider(
+    helper: ScriptedModel,
+    identities: list[tuple[str, str | None] | None],
+) -> Callable[..., ScriptedModel]:
+    """Return the example's model provider and record whose login it is asked to use."""
+
+    def build(*_args: object, execution_identity: ToolExecutionIdentity | None) -> ScriptedModel:
+        identities.append(
+            (execution_identity.agent_name, execution_identity.requester_id)
+            if execution_identity is not None
+            else None,
+        )
+        return helper
+
+    return build
 
 
 FIRST_REQUEST = "Review the draft word for word."

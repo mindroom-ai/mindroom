@@ -162,6 +162,7 @@ from tests.support.loop_hook_examples import (
     FIRST_REQUEST,
     NEXT_REQUEST,
     assert_compacted_review,
+    capture_summary_provider,
     loop_hook_examples,
     review_steps,
     summary_model,
@@ -5634,6 +5635,7 @@ async def test_docs_loop_plugins_in_room_goal(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     stored_history: bool,
+    echo_tool: type[_EchoTools],
 ) -> None:
     """The same published plugins reduce the room request and leave its goal open after stopping."""
     turn = await _turn(
@@ -5652,8 +5654,13 @@ async def test_docs_loop_plugins_in_room_goal(
     cfg.models["default"].context_window = 4096
     cfg.agents["general"].compaction = CompactionOverrideConfig(enabled=False, reserve_tokens=1024)
     summaries = [f"Ledger summary through part {i + 1}." for i in range(10)]
-    helper = ScriptedModel([answer(summary) for summary in summaries]) if stored_history else summary_model()
-    monkeypatch.setattr(plugin_api, "build_model_provider", lambda *_args: helper)
+    helper = (
+        ScriptedModel([answer(summary) for summary in summaries])
+        if stored_history
+        else summary_model(split_second_fold=True)
+    )
+    identities: list[tuple[str, str | None] | None] = []
+    monkeypatch.setattr(plugin_api, "build_model_provider", capture_summary_provider(helper, identities))
     module = ModuleType("loop_hook_examples")
     exec(compile(loop_hook_examples(), "docs/hooks.md", "exec"), vars(module))  # noqa: S102 - execute repository examples
     turn.activate_plugin("loop-examples", iter_module_hooks(module))
@@ -5679,8 +5686,8 @@ async def test_docs_loop_plugins_in_room_goal(
     part_count = len(helper.requests)
     await _send_goal(turn, 1, NEXT_REQUEST)
     assert len(helper.requests) == part_count
+    assert identities == [("general", _REQUESTER)] * (1 if stored_history else 2)
 
-    requests = turn.models["default"].requests
     if stored_history:
         assert part_count > 1
         parts: list[str] = []
@@ -5694,7 +5701,7 @@ async def test_docs_loop_plugins_in_room_goal(
             parts.append(payload.split("<transcript>\n", 1)[1].removesuffix("\n</transcript>"))
         assert parts[0].startswith("user: Original ledger opening")
         assert "".join(parts) == f"user: {prior_prompt}\n\nassistant: {durable_answer}"
-        first, next_turn = requests
+        first, next_turn = turn.models["default"].requests
         for request in (first, next_turn):
             assert any(
                 m.authored_text() == f"Summary of the conversation so far:\n{summaries[part_count - 1]}"
@@ -5703,7 +5710,8 @@ async def test_docs_loop_plugins_in_room_goal(
         assert FIRST_REQUEST in first.messages[-1].authored_text()
         assert NEXT_REQUEST in next_turn.messages[-1].authored_text()
     else:
-        assert_compacted_review(requests, helper, room=True)
+        assert_compacted_review(turn.models["default"].requests, helper, room=True, split_second_fold=True)
+        assert echo_tool.calls[1:] == ["Small result", "Last result"]
     reply = await turn.reply()
     assert reply.state is rl.ReplyState.COMPLETED
     presentation = await turn.presentation()
