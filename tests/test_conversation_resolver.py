@@ -40,8 +40,9 @@ from mindroom.matrix.identity import MatrixID
 from mindroom.matrix.journal_ingress import _inbound_event
 from mindroom.matrix.projected_events import projected_event
 from mindroom.matrix.relation_lookup import RelationLookup
+from mindroom.matrix.thread_diagnostics import THREAD_HISTORY_ROOM_RECOVERY_TRUNCATED_DIAGNOSTIC
 from mindroom.matrix.thread_forks import has_deferred_cross_room_fork
-from mindroom.matrix.thread_history_result import ThreadHistoryResult
+from mindroom.matrix.thread_history_result import ThreadHistoryResult, thread_history_result
 from mindroom.matrix.thread_membership import RelatedEventUnavailableError, ThreadMembershipLookupError
 from mindroom.message_target import MessageTarget
 from mindroom.thread_utils import get_agents_in_thread
@@ -1306,11 +1307,20 @@ async def test_prefix_message_edited_in_the_parent_shows_its_edit_in_the_fork(co
 _SOURCE_ROOM_ID = "!source:localhost"
 
 
-def _room_aware_reader(pages: dict[tuple[str, str], tuple[VisibleMessage, ...]]) -> ConversationReader:
+def _room_aware_reader(
+    pages: dict[tuple[str, str], tuple[VisibleMessage, ...]],
+    *,
+    truncated_room: str | None = None,
+) -> ConversationReader:
     """Return a reader that serves one fixed page per (room_id, thread_id)."""
 
     async def read(*, room_id: str, thread_id: str, **_: object) -> ConversationPage:
-        return ConversationPage(messages=pages.get((room_id, thread_id), ()), refresh_pending=(), next_cursor=None)
+        return ConversationPage(
+            messages=pages.get((room_id, thread_id), ()),
+            refresh_pending=(),
+            next_cursor=None,
+            room_recovery_truncated=room_id == truncated_room,
+        )
 
     return cast(
         "ConversationReader",
@@ -1404,7 +1414,7 @@ async def test_dispatch_defers_cross_room_fork_without_discarding_local_history(
 @pytest.mark.parametrize("authorized", [True, False])
 async def test_strict_cross_room_fork_uses_authoritative_state(config: Config, *, authorized: bool) -> None:
     """A strict read includes authorized history even with an unsynced cache, but never leaks a denied prefix."""
-    reader = _room_aware_reader(_cross_room_fork_pages())
+    reader = _room_aware_reader(_cross_room_fork_pages(), truncated_room=_SOURCE_ROOM_ID)
     resolver = _resolver(config, conversation_reader=reader)
     client = resolver.deps.runtime.client
     assert client is not None
@@ -1430,4 +1440,11 @@ async def test_strict_cross_room_fork_uses_authoritative_state(config: Config, *
     assert [(m.room_id, m.event_id) for m in context.thread_history] == [*expected_prefix, (None, _FORK)]
     assert not context.requires_model_history_refresh
     assert not context.planning_thread_history_unavailable
+    assert isinstance(context.thread_history, ThreadHistoryResult)
+    assert context.thread_history.is_full_history
+    assert (
+        context.thread_history.diagnostics.get(THREAD_HISTORY_ROOM_RECOVERY_TRUNCATED_DIAGNOSTIC, False) is authorized
+    )
+    copied = thread_history_result(context.thread_history, is_full_history=True, diagnostics={"extra": True})
+    assert copied.diagnostics.get(THREAD_HISTORY_ROOM_RECOVERY_TRUNCATED_DIAGNOSTIC, False) is authorized
     assert reader.read_strict.await_count == (2 if authorized else 1)  # type: ignore[attr-defined]

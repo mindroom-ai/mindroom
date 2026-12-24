@@ -311,7 +311,7 @@ async def _truncate_room_recovery(principal: PrincipalStore, client: FakeClient,
         attempted_policy_rank=1,
         expected_membership_epoch=await principal.membership_epoch(ROOM),
     )
-    assert await principal.conversation_hydration_was_truncated(room_id=ROOM, thread_id=thread_id)
+    assert (await principal.read_conversation(room_id=ROOM, thread_id=thread_id, limit=1)).hydration_truncated
 
 
 class TestRoomRecoveryThatStoppedShort:

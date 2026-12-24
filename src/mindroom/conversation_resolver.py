@@ -506,11 +506,8 @@ class ConversationResolver:
         )
         # Two independent ways this page can fall short of the conversation.
         # `source_degraded` means local state might not have caught up yet.
-        # Hydration stopping at a ceiling is not ruled out by anything a caller
-        # can do: the walk already ran, it already installed its marker, and it
-        # will not run again under this membership. Only the recorded flag
-        # distinguishes a page that ends because the conversation does from one
-        # that ends because the walk ran out of allowance.
+        # A warm marker can still reflect a walk that hit its ceiling. The
+        # recorded flag says whether it did; a new room gap can require a new walk.
         return projected_thread_history(
             page,
             complete=not page.hydration_truncated and not source_degraded,

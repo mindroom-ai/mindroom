@@ -24,6 +24,7 @@ from nio.crypto.attachments import encrypt_attachment
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.config.main import Config
 from mindroom.conversation_resolver import ConversationResolver
+from mindroom.dispatch_handoff import PreparedIngress
 from mindroom.event_journal import journal, views
 from mindroom.event_journal.identity import journal_principal_id
 from mindroom.event_journal.models import DepartureSource, EventClass, EventKind, HydrationPolicy
@@ -50,6 +51,7 @@ from mindroom.thread_export.projected_history import (
 from mindroom.thread_export.service import export_threads_to_sources
 from mindroom.thread_summary.state import TruncatedThreadHistoryError, load_complete_thread_history
 from mindroom.tool_system.events import ToolTraceEntry, build_tool_trace_content, tool_markers_out_of_text
+from mindroom.turns.dispatch import _PreparedTextDispatch, _split_opening_prompt_summary_inputs
 from tests.journal_helpers import record_room_history_recovery
 from tests.journal_membership_helpers import admit_room_membership
 from tests.runtime_fixture_helpers import (
@@ -61,6 +63,7 @@ from tests.runtime_fixture_helpers import (
 )
 from tests.thread_export_helpers import thread_export_config
 from tests.tool_position_helpers import _SHELL, _marked
+from tests.turn_dispatch_helpers import make_test_turn
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterable
@@ -902,7 +905,7 @@ async def test_a_thread_fingerprint_moves_with_every_change_its_export_shows(rou
     # Without a hydration marker a strict read walks the server, so nothing local vouches for the thread.
     assert await router.thread_fingerprint(room_id=ROOM, thread_id=ROOT) is None
     await prompt_reader_for(router, homeserver, window_messages=1).read_strict(room_id=ROOM, thread_id=ROOT, limit=50)
-    assert await router.conversation_hydration_was_truncated(room_id=ROOM, thread_id=ROOT)
+    assert (await router.read_conversation(room_id=ROOM, thread_id=ROOT, limit=1)).hydration_truncated
     seen = [await router.thread_fingerprint(room_id=ROOM, thread_id=ROOT)]
     assert seen[0] is not None
 
@@ -1154,6 +1157,31 @@ async def test_summary_loader_refuses_a_thread_with_a_missed_redaction(
         await load_complete_thread_history(reader, ROOM, ROOT)
 
 
+async def test_split_opening_title_cannot_reuse_a_potentially_deleted_prompt(
+    journal_store: EventJournalStore,
+    thread_with_missed_redaction: tuple[FakeHomeserver, ConversationReader],
+) -> None:
+    """The same live follow-up can title a healthy thread, but not one with a missed redaction."""
+    homeserver, gapped_reader = thread_with_missed_redaction
+    healthy = journal_store.principal(journal_principal_id("healthy", ROUTER))
+    healthy_reader = prompt_reader_for(healthy, homeserver, window_messages=50)
+    event_id = "$reply:example.org"
+    turn = make_test_turn(
+        nio.MatrixRoom(ROOM, ROUTER),
+        PreparedIngress(ALICE, event_id, "visible reply", homeserver.events[event_id]),
+        ALICE,
+    )
+
+    for reader, expected in ((healthy_reader, ("root\nvisible reply", (ROOT, event_id))), (gapped_reader, None)):
+        resolver = ConversationResolver(deps=Mock(conversation_reader=reader))
+        await resolver.fetch_thread_history(ROOM, ROOT)
+        history = await resolver._dispatch_thread_snapshot(ROOM, ROOT)
+        assert history.is_full_history
+        dispatch = Mock(context=Mock(thread_history=history, command_event_ids=frozenset()))
+        prepared = _PreparedTextDispatch(turn, turn.handled_turn, dispatch, 0.0)
+        assert _split_opening_prompt_summary_inputs(prepared, ROOT, trusted_sender_ids=()) == expected
+
+
 async def test_a_thread_the_prompt_path_already_hydrated_still_exports_whole(
     router: PrincipalStore,
 ) -> None:
@@ -1186,7 +1214,7 @@ async def test_a_thread_the_prompt_path_already_hydrated_still_exports_whole(
         thread_id=ROOT,
         limit=50,
     )
-    assert await router.conversation_hydration_was_truncated(room_id=ROOM, thread_id=ROOT)
+    assert (await router.read_conversation(room_id=ROOM, thread_id=ROOT, limit=1)).hydration_truncated
 
     messages = await export(reader_for(router, homeserver))
 

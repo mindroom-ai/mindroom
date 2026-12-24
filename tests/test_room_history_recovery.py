@@ -596,7 +596,7 @@ async def test_unreadable_server_exhaustion_settles_the_repair(
     assert await bodies(principal) == ["readable"]
     assert await principal.conversation_is_hydrated(room_id=ROOM, thread_id=None)
     assert not await principal.conversation_is_complete(room_id=ROOM, thread_id=None)
-    assert await principal.conversation_hydration_was_truncated(room_id=ROOM, thread_id=None)
+    assert (await principal.read_conversation(room_id=ROOM, thread_id=None, limit=1)).hydration_truncated
 
 
 @pytest.mark.parametrize("require_complete", [False, True])
@@ -863,7 +863,7 @@ async def test_recording_retracts_completeness_for_the_room_and_all_threads(
         coverage = await principal.conversation_hydration_coverage(room_id=ROOM, thread_id=thread_id)
         assert coverage is not None
         assert not coverage.reached_its_end
-        assert await principal.conversation_hydration_was_truncated(room_id=ROOM, thread_id=thread_id)
+        assert (await principal.read_conversation(room_id=ROOM, thread_id=thread_id, limit=1)).hydration_truncated
 
 
 async def test_truncated_obligation_leaves_bounded_context_readable_but_incomplete(
@@ -897,7 +897,7 @@ async def test_truncated_obligation_leaves_bounded_context_readable_but_incomple
     coverage = await principal.conversation_hydration_coverage(room_id=ROOM, thread_id=None)
     assert coverage is not None
     assert not coverage.reached_its_end
-    assert await principal.conversation_hydration_was_truncated(room_id=ROOM, thread_id=None)
+    assert (await principal.read_conversation(room_id=ROOM, thread_id=None, limit=1)).hydration_truncated
 
 
 async def test_a_new_abandonment_resets_truncated_to_repairable(principal: PrincipalStore) -> None:

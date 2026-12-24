@@ -36,7 +36,6 @@ __all__ = [
     "ThreadActivity",
     "ThreadFingerprint",
     "conversation_hydration_coverage",
-    "conversation_hydration_was_truncated",
     "conversation_is_complete",
     "conversation_is_hydrated",
     "later_message_exists",
@@ -213,12 +212,17 @@ def read_conversation(
         else None
     )
     hydration = _current_hydration(transaction, principal_id, room_id=room_id, thread_id=thread_id)
+    room_recovery_truncated = hydration is not None and hydration["recovery_state"] == "truncated"
+    hydration_truncated = hydration is not None and (
+        not hydration["complete"]
+        or (room_recovery_truncated if thread_id is None else _needs_thread_walk(hydration, thread_id))
+    )
     return ConversationPage(
         messages=tuple(reversed(messages)),
         refresh_pending=tuple(refresh_pending),
         next_cursor=next_cursor,
-        hydration_truncated=_hydration_was_truncated(hydration, thread_id),
-        room_recovery_truncated=hydration is not None and hydration["recovery_state"] == "truncated",
+        hydration_truncated=hydration_truncated,
+        room_recovery_truncated=room_recovery_truncated,
     )
 
 
@@ -753,14 +757,6 @@ def _needs_thread_walk(row: Row, thread_id: str | None) -> bool:
     return thread_id is not None and row["gap_revision"] is not None and row["walk_revision"] != row["gap_revision"]
 
 
-def _hydration_was_truncated(row: Row | None, thread_id: str | None) -> bool:
-    if row is None:
-        return False
-    if not row["complete"]:
-        return True
-    return row["recovery_state"] is not None if thread_id is None else _needs_thread_walk(row, thread_id)
-
-
 def conversation_is_hydrated(
     transaction: Transaction,
     principal_id: str,
@@ -864,33 +860,6 @@ def conversation_hydration_coverage(
         reached_its_end=bool(row["complete"]) and row["recovery_state"] is None,
         attempted_policy_rank=int(row["attempted_policy_rank"]),
     )
-
-
-def conversation_hydration_was_truncated(
-    transaction: Transaction,
-    principal_id: str,
-    *,
-    room_id: str,
-    thread_id: str | None,
-) -> bool:
-    """Return whether a walk ran for this conversation and stopped at a ceiling.
-
-    The negation of `conversation_is_complete` is not this, and the difference
-    decides whether a prompt is allowed to call its page whole. A conversation
-    with no hydration row is not complete, but nothing is missing from it
-    either -- there was never anything to walk. Only a row that ran and gave up
-    proves the page is a suffix.
-
-    So an export, whose correctness is completeness, asks
-    `conversation_is_complete` and refuses anything less. A prompt, whose
-    correctness is recency, asks this and accepts everything except a proven
-    truncation.
-
-    A room gap leaves a suffix unless a thread walk after that gap read the
-    entire thread independently. That proves nothing about the room timeline.
-    """
-    row = _current_hydration(transaction, principal_id, room_id=room_id, thread_id=thread_id)
-    return _hydration_was_truncated(row, thread_id)
 
 
 def mark_conversation_hydrated(

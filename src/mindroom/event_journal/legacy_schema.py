@@ -101,7 +101,7 @@ def upgrade_hydration_walk_version(transaction: Transaction, inspector: SchemaIn
 # Legacy format: conversation_hydration did not record which sync gap a thread walk followed.
 # Last legacy release: v2026.12.629; replacement: thread walks record the outstanding recovery revision.
 # Handling: NULL preserves healthy markers but cannot certify a thread across an outstanding gap.
-# Coverage: tests/test_journal_upgrade_boundary.py::test_unversioned_hydration_markers_no_longer_stand.
+# Coverage: tests/test_journal_upgrade_boundary.py::test_hydration_upgrade_preserves_markers_only_outside_a_gap.
 def upgrade_hydration_recovery_revision(transaction: Transaction, inspector: SchemaInspector) -> None:
     """Leave existing markers without proof of a post-gap walk."""
     columns = inspector.columns("conversation_hydration")

@@ -340,10 +340,6 @@ class ConversationReadView(_HydrationMarkerView):
         """Return the newest visible event in one thread, or nothing."""
         return await self._read(reads.latest_visible_event_id, room_id=room_id, thread_id=thread_id)
 
-    async def conversation_hydration_was_truncated(self, *, room_id: str, thread_id: str | None) -> bool:
-        """Return whether a walk ran for this conversation and stopped at a ceiling."""
-        return await self._read(reads.conversation_hydration_was_truncated, room_id=room_id, thread_id=thread_id)
-
 
 class HydrationView(_MembershipEpochView, _HydrationMarkerView):
     """Building a conversation from the server and repairing one message of it."""

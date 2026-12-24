@@ -24,6 +24,7 @@ from mindroom.matrix.conversation_hydration import HYDRATED_PROMPT_WINDOW_MESSAG
 from mindroom.matrix.event_types import POLL_START_EVENT_TYPES
 from mindroom.matrix.thread_diagnostics import (
     THREAD_HISTORY_DEGRADED_DIAGNOSTIC,
+    THREAD_HISTORY_ROOM_RECOVERY_TRUNCATED_DIAGNOSTIC,
     THREAD_HISTORY_SOURCE_DEGRADED,
     THREAD_HISTORY_SOURCE_DIAGNOSTIC,
 )
@@ -132,12 +133,14 @@ def projected_thread_history(
             THREAD_HISTORY_DEGRADED_DIAGNOSTIC: True,
         }
         if source_degraded
-        else None
+        else {}
     )
     if page.refresh_pending:
         # A withheld revision is repairable. Dispatch must resolve it before
         # counting participants, even when the rest of the source is current.
-        diagnostics = {**(diagnostics or {}), THREAD_HISTORY_DEGRADED_DIAGNOSTIC: True}
+        diagnostics[THREAD_HISTORY_DEGRADED_DIAGNOSTIC] = True
+    if page.room_recovery_truncated:
+        diagnostics[THREAD_HISTORY_ROOM_RECOVERY_TRUNCATED_DIAGNOSTIC] = True
     return thread_history_result(
         messages,
         # A page with more behind it is not the whole conversation, however
