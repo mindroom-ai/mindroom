@@ -4439,7 +4439,7 @@ requires-dist = [
     { name = "mdit-py-plugins", specifier = ">=0.5" },
     { name = "mem0ai", marker = "extra == 'mem0'", specifier = ">=2.2.1" },
     { name = "microsoft-copilot-sdk", marker = "extra == 'github-copilot'", specifier = "~=2.0.4" },
-    { name = "mindroom-nio", extras = ["e2e"], specifier = "==1.4.14" },
+    { name = "mindroom-nio", extras = ["e2e"], git = "https://github.com/mindroom-ai/mindroom-nio?rev=938e1479880815a242a3d0d64d788a2863139772" },
     { name = "moviepy", marker = "extra == 'moviepy-video-tools'" },
     { name = "neo4j", marker = "extra == 'neo4j'" },
     { name = "newspaper4k", marker = "extra == 'newspaper'" },
@@ -4540,7 +4540,7 @@ desktop-helper = [
     { name = "certifi" },
     { name = "httpx", specifier = ">=0.27" },
     { name = "mcp", extras = ["cli"], specifier = ">=2.3,<3" },
-    { name = "mindroom-nio", extras = ["e2e"] },
+    { name = "mindroom-nio", extras = ["e2e"], git = "https://github.com/mindroom-ai/mindroom-nio?rev=938e1479880815a242a3d0d64d788a2863139772" },
     { name = "pillow", specifier = ">=10.2" },
     { name = "playwright" },
     { name = "pyinstaller", specifier = "==6.22.3" },
@@ -4581,7 +4581,7 @@ dev = [
 [[package]]
 name = "mindroom-nio"
 version = "1.4.14"
-source = { registry = "https://pypi.org/simple" }
+source = { git = "https://github.com/mindroom-ai/mindroom-nio?rev=938e1479880815a242a3d0d64d788a2863139772#938e1479880815a242a3d0d64d788a2863139772" }
 dependencies = [
     { name = "aiofiles" },
     { name = "aiohttp" },
@@ -4591,10 +4591,6 @@ dependencies = [
     { name = "jsonschema" },
     { name = "pycryptodome" },
     { name = "unpaddedbase64" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/1b/9b/c072f83a98358526adae1b7a1b85412271a069b4bd4a9d8a430ba89ba72e/mindroom_nio-1.4.14.tar.gz", hash = "sha256:81aa96fb15d635b863aecc85a17a7d996d566561d5e20a347436274b6b06a41d", size = 237420, upload-time = "2026-12-24T05:02:23.062Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/4d/07/16270b5f1b105843d44f2a3da13a646fe6ddb752c9a23273d7b39b051b67/mindroom_nio-1.4.14-py3-none-any.whl", hash = "sha256:a8cea7bf8350dfd1ce295f118b0fccafa76106a8cb95bb96b9cdbad75527d666", size = 274043, upload-time = "2026-12-24T05:02:21.507Z" },
 ]
 
 [package.optional-dependencies]
