@@ -15,11 +15,13 @@ from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.database import StoreDatabaseConfig
 from mindroom.delegation.lifecycle import (
     child_run_context,
+    finish_child_turn,
     note_child_run_id,
     reserve_child_turn,
     settle_child_response,
     start_child_turn,
 )
+from mindroom.delegation.records import DelegationRecordLocator, DelegationRecordOwner
 from mindroom.delegation.recovery import interrupt_child, read_child_checkpoint, read_child_run, settled_subagent
 from mindroom.delegation.state import (
     RESTART_INTERRUPTION_REASON,
@@ -39,6 +41,7 @@ from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.session_storage.agent_storage import agent_session_database_path, create_session_storage
 from mindroom.session_storage.schema import LOG_VERSION
 from mindroom.tool_system.worker_routing import serialize_tool_execution_identity
+from tests.approval_continuation_helpers import answered_calls
 from tests.runtime_fixture_helpers import test_runtime_paths
 from tests.test_delegation_audit import _child, _config, _identity, _record_dir, _start
 from tests.usage_helpers import usage_rows
@@ -280,6 +283,36 @@ async def test_read_child_ignores_unusable_workspace_namespace(tmp_path: Path, t
     if target_is_file:
         assert target.read_bytes() == b"Not a directory"
     assert sorted(tmp_path.rglob("*")) == before
+
+
+@pytest.mark.asyncio
+async def test_a_child_that_plants_a_directory_over_its_record_export_is_still_settled(tmp_path: Path) -> None:
+    """An unavailable workspace export cannot block the authoritative audit or handle writes."""
+    config, paths, child = _config(), test_runtime_paths(tmp_path), _child()
+    owner = _identity("leader", "parent-session")
+    await _start(child, config, paths)
+    await reserve_child_turn(child, owner=owner, runtime_paths=paths)
+    handle = await DelegationRecordOwner(config, paths).reopen(DelegationRecordLocator.from_dict(child.record_locator))
+    export = handle.child_workspace / handle.scoped_path / "run.json"
+    export.unlink()
+    export.mkdir()
+    paused = RunRecord(
+        run_id=child.run_id,
+        session_id=child.session_id,
+        status=RunStatus.paused,
+        tools=[ToolExecution(tool_call_id="gated", tool_name="shell", requires_confirmation=True)],
+    )
+
+    await settle_child_response(
+        child, paused, config=config, runtime_paths=paths, approval_calls=answered_calls(["gated"], approved=True)
+    )
+    await finish_child_turn(child, config=config, runtime_paths=paths, status="failed", reason="Child failed")
+
+    retained = await settled_subagent(child.subagent_id, owner=owner, config=config, runtime_paths=paths, depth=0)
+    assert (retained.status, retained.result) == ("failed", "Child failed")
+    events = [json.loads(line) for line in (handle.state_dir / "events.jsonl").read_text().splitlines()]
+    assert "approval_decision" in [event["kind"] for event in events]
+    assert (events[-1]["kind"], events[-1]["data"]["status"]) == ("delegation_finished", "failed")
 
 
 @pytest.mark.asyncio
