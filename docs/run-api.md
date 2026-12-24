@@ -22,6 +22,7 @@ The server-sent event stream uses consecutive IDs for `tool_started`, `tool_fini
 Reconnect with `?after=N` or `Last-Event-ID: N` to resume after the last stored event you received.
 Unfinished prose arrives as `text` events without IDs, starting with the full unfinished text for a new follower; the next `message` replaces that text.
 Closing the connection does not stop the run.
+If the server stops, the stream can close without an `ended` event; reconnect from the last numbered event you received.
 
 ## After a restart
 
