@@ -56,7 +56,11 @@ from mindroom.llm.provider import (
 from mindroom.llm.request_context import apply_request_headers
 from mindroom.llm.request_identity import v2_digest, wire_context_key
 from mindroom.logging_config import get_logger
-from mindroom.model_defaults import ANTHROPIC_BASE_URL_DEFAULT, ANTHROPIC_OPENROUTER_BASE_URL
+from mindroom.model_defaults import (
+    ANTHROPIC_BASE_URL_DEFAULT,
+    ANTHROPIC_OPENROUTER_BASE_URL,
+    ANTHROPIC_SYSTEM_UPDATE_MODELS,
+)
 from mindroom.native_compaction import native_compaction_route
 from mindroom.providers.anthropic.native_compaction import (
     COMPACTION_BETA,
@@ -1218,7 +1222,7 @@ def build_provider(model_config: ModelConfig, runtime_paths: RuntimePaths) -> Cl
     if (
         route == "anthropic"
         and endpoint == ANTHROPIC_BASE_URL_DEFAULT
-        and sent_model_id in {"claude-opus-5-5", "claude-opus-5-6", "claude-sonnet-5-6"}
+        and sent_model_id in ANTHROPIC_SYSTEM_UPDATE_MODELS
         and settings.cache_system_prompt
         and settings.effective_cache_ttl() == "1h"
         and not settings.has_body_overrides(("system", "messages", "cache_control"))
