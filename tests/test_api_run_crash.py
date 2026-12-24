@@ -12,7 +12,6 @@ import pytest
 
 from mindroom import run_storage
 from mindroom.api import run_approvals
-from mindroom.api.run_service import RunService
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.agent import AgentConfig
 from mindroom.constants import resolve_runtime_paths, subagent_sessions_dir
@@ -22,12 +21,18 @@ from mindroom.history import run_checkpoint
 from mindroom.llm.runs import RunStatus, joined_texts
 from mindroom.session_storage.store import persist_to as store_persist_to
 from mindroom.tool_system.authoring import Toolkit, tool
-from tests.api.conftest import publish_api_config
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
-from tests.runtime_fakes import openai_compat_app
 from tests.scripted_agent_helpers import registered_toolkit
 from tests.support.turn_mocks import install_model_providers
-from tests.test_api_run_service import IDENTITY, PERSON, gated_run_config, run_config, wait_approvals, wait_ended
+from tests.test_api_run_service import (
+    IDENTITY,
+    PERSON,
+    api_run_runtime,
+    gated_run_config,
+    run_config,
+    wait_approvals,
+    wait_ended,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -102,7 +107,7 @@ def _pause_after_session_answer(patch: pytest.MonkeyPatch) -> None:
     patch.setattr(run_storage, "persist_to", persist)
 
 
-async def _child(root: Path, mode: str, *, restart: bool) -> None:  # noqa: C901, PLR0912, PLR0915 - explicit crash barriers
+async def _child(root: Path, mode: str, *, restart: bool) -> None:  # noqa: C901, PLR0915 - explicit crash barriers
     paths = resolve_runtime_paths(config_path=root / "config.yaml", storage_path=root / "data")
     config = run_config()
     config.agents["general"].tools = ["run_probe"]
@@ -112,10 +117,6 @@ async def _child(root: Path, mode: str, *, restart: bool) -> None:  # noqa: C901
         config.agents["general"].access = access
         config.agents["general"].delegate_to = ["child"]
         config.agents["child"] = AgentConfig(display_name="Child", tools=["run_probe"], access=access)
-    app = openai_compat_app(paths)
-    publish_api_config(app, config)
-    store = EventJournalStore.open_sqlite(root / "journal.sqlite3")
-    service = RunService(app, paths, store.api_runs)
     _AppendTool.path = root / "lines"
     _AppendTool.hold_second = not restart and mode in _CHILD_MODES | {"during", "cancel"}
     _AppendTool.inside_second = asyncio.Event()
@@ -124,8 +125,8 @@ async def _child(root: Path, mode: str, *, restart: bool) -> None:  # noqa: C901
     stop = asyncio.Event()
     if mode == "child_term" and not restart:
         asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, stop.set)
-    try:
-        with pytest.MonkeyPatch.context() as patch, registered_toolkit("run_probe", _AppendTool):
+    with pytest.MonkeyPatch.context() as patch, registered_toolkit("run_probe", _AppendTool):
+        async with api_run_runtime(root, paths, config=config) as (_, store, service):
             install_model_providers(patch, {"default": model})
             if mode == "answer" and not restart:
                 _pause_after_session_answer(patch)
@@ -173,9 +174,6 @@ async def _child(root: Path, mode: str, *, restart: bool) -> None:  # noqa: C901
                     assert (ended.state, ended.cost_usd) == ("cancelled", None)
                 else:
                     await stop.wait()
-    finally:
-        await service.close()
-        await store.close()
 
 
 async def _launch(root: Path, mode: str, stage: str) -> asyncio.subprocess.Process:
@@ -296,15 +294,11 @@ async def test_cancel_while_a_subagent_works_reports_unknown_cost(tmp_path: Path
     await _child(tmp_path, "child_cancel", restart=False)
 
 
-async def _approval_child(root: Path, mode: str, stage: str) -> None:  # noqa: PLR0915 - explicit crash barriers
+async def _approval_child(root: Path, mode: str, stage: str) -> None:
     paths = resolve_runtime_paths(config_path=root / "config.yaml", storage_path=root / "data")
     config = gated_run_config("append_line")
     config.agents["general"].access = ResponderAccessConfig(users=[PERSON])
     config.agents["general"].tools = ["run_probe"]
-    app = openai_compat_app(paths)
-    publish_api_config(app, config)
-    journal = EventJournalStore.open_sqlite(root / "journal.sqlite3")
-    service = RunService(app, paths, journal.api_runs)
     _AppendTool.path = root / "lines"
     _AppendTool.hold_second = mode in _IN_FLIGHT_APPROVALS and stage == "start"
     _AppendTool.inside_second, _AppendTool.mode = asyncio.Event(), mode
@@ -321,8 +315,8 @@ async def _approval_child(root: Path, mode: str, stage: str) -> None:  # noqa: P
         msg = "Checkpoint write refused"
         raise OSError(msg)
 
-    try:
-        with pytest.MonkeyPatch.context() as patch, registered_toolkit("run_probe", _AppendTool):
+    with pytest.MonkeyPatch.context() as patch, registered_toolkit("run_probe", _AppendTool):
+        async with api_run_runtime(root, paths, config=config) as (_, _, service):
             install_model_providers(patch, {"default": model})
             if mode in {"approval_saved", "approval_idle"} and stage != "restart":
                 patch.setattr(run_approvals, "required_approval_tool_names", stop_before_call)
@@ -350,9 +344,6 @@ async def _approval_child(root: Path, mode: str, stage: str) -> None:  # noqa: P
             else:
                 assert ended.output == "Before.\n\nDone", ended.error
             assert len(model.requests) == (0 if mode in {"approval_answer", "approval_idle"} else 1)
-    finally:
-        await service.close()
-        await journal.close()
 
 
 @pytest.mark.asyncio

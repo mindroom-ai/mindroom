@@ -2212,7 +2212,6 @@ depends_on = [
     "mindroom.tool_approval_grants",
 ]
 visibility = [
-    "mindroom.api.run_service",
     "mindroom.owner_run_options",
     "mindroom._headless_approvals",
     "mindroom.workflow_runs.peer_delivery",
@@ -3455,6 +3454,7 @@ depends_on = [
     "mindroom.approval.response",
     "mindroom.approval.tool_owners",
     "mindroom.background_tasks",
+    "mindroom.redaction",
     "mindroom.response_turn",
     "mindroom.tool_system.plugins",
     "mindroom.turn_model",
@@ -3469,7 +3469,6 @@ depends_on = [
     "mindroom.api.app_state",
     "mindroom.api.openai_compat",
     "mindroom.api.run_approvals",
-    "mindroom.approval.tool_approval",
     "mindroom.authorization",
     "mindroom.background_tasks",
     "mindroom.budgets.pricing",

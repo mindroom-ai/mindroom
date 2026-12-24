@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import time
 from contextlib import aclosing
 from datetime import datetime
 from typing import TYPE_CHECKING
@@ -11,7 +12,6 @@ from typing import TYPE_CHECKING
 import httpx
 import pytest
 
-from mindroom.api import run_approvals
 from mindroom.api.app_state import app_state
 from mindroom.api.response_activity import router as activity_router
 from mindroom.api.run_service import RunService
@@ -21,6 +21,7 @@ from mindroom.config.access import ResponderAccessConfig
 from mindroom.constants import resolve_runtime_paths
 from mindroom.event_journal.store import EventJournalStore
 from mindroom.llm.provider import TextDelta
+from mindroom.redaction import REDACTION_FAILED
 from tests.api.conftest import publish_api_config
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.runtime_fakes import openai_compat_app
@@ -247,8 +248,8 @@ async def test_http_rejects_a_future_event_cursor(tmp_path: Path, monkeypatch: p
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("enforce_turn_authorization")
-@pytest.mark.parametrize("mode", ["answer", "oversized", "redaction", "expiry", "cancel", "access"])
-async def test_run_approval_http(  # noqa: PLR0915 - one shared HTTP lifecycle
+@pytest.mark.parametrize("mode", ["answer", "oversized", "redaction", "literal_key", "expiry", "cancel", "access"])
+async def test_run_approval_http(  # noqa: C901, PLR0915 - one shared HTTP lifecycle
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     mode: str,
@@ -264,11 +265,27 @@ async def test_run_approval_http(  # noqa: PLR0915 - one shared HTTP lifecycle
     )
     config = gated_run_config()
     if mode == "redaction":
-        monkeypatch.setattr(manager, "redact_sensitive_data", lambda *_a, **_kw: {"__redaction_failed__": "failed"})
+        monkeypatch.setattr(
+            manager,
+            "redact_sensitive_data",
+            lambda *_a, **_kw: {"__redaction_failed__": REDACTION_FAILED},
+        )
     config.agents["general"].access = ResponderAccessConfig(users=[PERSON])
+    if mode == "literal_key":
+        monkeypatch.setattr(manager, "redact_sensitive_data", lambda *_a, **_kw: {"__redaction_failed__": "literal"})
     secret = "sk-" + "Ab3Z" * 6
+    active, finish = asyncio.Event(), asyncio.Event()
+
+    async def hold_answer() -> None:
+        active.set()
+        await finish.wait()
+
+    final = [Await(hold_answer), *answer("Done")] if mode == "answer" else answer("Done")
     model = ScriptedModel(
-        [calls(tool_call("read_file", "a", path="x" * 2_000_001 if mode == "oversized" else secret)), answer("Done")],
+        [
+            calls(tool_call("read_file", "a", path="x" * 2_000_001 if mode == "oversized" else secret)),
+            final,
+        ],
     )
     install_model_providers(monkeypatch, {"default": model})
     async with api_run_runtime(tmp_path, paths, config=config) as (app, journal, service):
@@ -295,14 +312,18 @@ async def test_run_approval_http(  # noqa: PLR0915 - one shared HTTP lifecycle
                 assert set(call) == {"approval_id", "tool", "agent", "arguments", "expires_at"}
                 assert (call["tool"], call["agent"]) == ("read_file", "general")
                 assert datetime.fromisoformat(call["expires_at"]).tzinfo is not None
-                assert call["arguments"] == (None if mode in {"oversized", "redaction"} else {"path": "⟦secret-1⟧"})
+                shown_args = {"path": "⟦secret-1⟧"}
+                if mode == "literal_key":
+                    shown_args = {"__redaction_failed__": "literal"}
+                assert call["arguments"] == (None if mode in {"oversized", "redaction"} else shown_args)
                 assert (await client.get("/api/responses/activity")).json()["active_openai_requests"] == 0
                 approve, deny = {"decision": "approved"}, {"decision": "denied", "reason": "Not today"}
-                if mode == "answer":
+                if mode in {"answer", "literal_key"}:
                     assert (
                         await client.post(approval, headers={"Authorization": "Bearer second"}, json=approve)
                     ).status_code == 404
                     assert (await client.post(f"{path}/approvals/missing", json=approve)).status_code == 404
+                    assert (await client.post(approval, json={"decision": "maybe"})).status_code == 400
                     assert (await client.post(approval, json=approve)).status_code == 200
                     assert (await client.post(approval, json=approve)).status_code == 200
                     assert (await client.post(approval, json=deny)).status_code == 409
@@ -313,24 +334,50 @@ async def test_run_approval_http(  # noqa: PLR0915 - one shared HTTP lifecycle
                     config.agents["general"].access = ResponderAccessConfig(users=["@other:example.org"])
                     assert (await client.post(approval, json=approve)).status_code == 403
                     await service.cancel(row)
-                else:
-                    if mode == "cancel":
-                        assert (await client.post(f"{path}/cancel")).json()["state"] == "cancelled"
-                    else:
-                        live = service.live(run_id)
-                        assert live is not None
-                        async with live.condition:
-                            monkeypatch.setattr(run_approvals, "time", lambda: float("inf"))
-                            live.condition.notify_all()
-                        ended = await wait_ended(journal.api_runs, row)
-                        assert ended.output == "Done"
+                elif mode == "cancel":
+                    assert (await client.post(f"{path}/cancel")).json()["state"] == "cancelled"
                     assert (await client.post(approval, json=deny)).status_code == 409
+                else:
+                    # Move the durable deadline behind the real clock, without waking the waiting turn first.
+                    await journal.backend.write(
+                        lambda tx: tx.execute(
+                            "UPDATE approval_calls SET expires_at_ns=? WHERE owner_id=?",
+                            (time.time_ns() - 1, row.id),
+                        ),
+                    )
+                    assert (await client.post(approval, json=approve)).status_code == 409
+                if mode == "answer":
+                    try:
+                        await asyncio.wait_for(active.wait(), 8)
+                        assert (await client.get("/api/responses/activity")).json()["active_openai_requests"] == 1
+                    finally:
+                        finish.set()
                 await wait_ended(journal.api_runs, row)
                 assert (await client.get(path)).json()["approvals"] == []
                 events = await journal.api_runs.events(run_id, 0)
-                assert len([e for e in events if e.kind == "tool_started"]) == (1 if mode == "answer" else 0)
+                assert len([e for e in events if e.kind == "tool_started"]) == (
+                    1 if mode in {"answer", "literal_key"} else 0
+                )
                 if mode == "expiry":
                     assert [e.data["decision"] for e in events if e.kind == "approval_decided"] == ["expired"]
+                if mode == "answer":
+                    full = (await client.get(f"{path}/events")).text.split("\n\n")[:-1]
+                    assert [frame.split("\n")[:2] for frame in full] == [
+                        [f"id: {i}", f"event: {kind}"]
+                        for i, kind in enumerate(
+                            (
+                                "approval_requested",
+                                "approval_decided",
+                                "tool_started",
+                                "tool_finished",
+                                "message",
+                                "ended",
+                            ),
+                            1,
+                        )
+                    ]
+                    tail = await client.get(f"{path}/events?after=1")
+                    assert tail.text.split("\n\n")[:-1] == full[1:]
 
 
 @pytest.mark.asyncio

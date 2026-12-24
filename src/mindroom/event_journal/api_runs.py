@@ -275,17 +275,17 @@ class ApiRunStore:
                    JOIN api_runs AS runs ON runs.id=calls.owner_id WHERE runs.id=? AND generation=0 AND tool_call_id=?""",
                 (run_id, approval_id),
             )
-            if row is None or (resolved_by is not None and row["approver_user_id"] != resolved_by):
+            if row is None:
                 return "missing", None
             if row["decision"] is not None or row["cancel_requested"]:
-                same_answer = (
-                    resolved_by is not None and row["resolved_by"] == resolved_by and row["decision"] == status
-                )
+                saved_answer = row["resolved_by"], row["decision"]
+                same_answer = resolved_by is not None and saved_answer == (resolved_by, status)
                 return ("accepted" if same_answer else "conflict"), None
             now = time.time_ns()
             if status == "approved" and now < row["expires_at_ns"]:
-                arguments = {item["approval_id"]: item["arguments"] for item in _open_approvals(tx, run_id)}
-                if arguments.get(approval_id) is None:
+                requests = _open_approvals(tx, run_id)
+                request = next((item for item in requests if item["approval_id"] == approval_id), None)
+                if request is None or request["arguments"] is None:
                     return "conflict", None
             fenced = tx.fetchone(
                 """UPDATE api_runs SET last_event=last_event+1
