@@ -957,6 +957,61 @@ async def test_an_empty_last_attempt_completes_an_approved_response_only_for_a_q
             await _settle_scripted(tmp_path, monkeypatch, stream)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["finish", "pause"])
+async def test_approved_run_streams_progress_from_its_saved_presentation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    outcome: str,
+) -> None:
+    """Progress starts with the saved presentation, settles its tool, then follows the new work."""
+    paths, config = _usage_config(tmp_path)
+    config.agents["general"].tools.append(ToolConfigEntry(name="sleep"))
+    identity = _identity("progress-session")
+    model = _CheckedModel(
+        [
+            calls(tool_call("calculate", "approved", action="add", a=2, b=3), content="Adding first."),
+            *(
+                [_call("calculate", "gated", action="multiply", a=5, b=2)]
+                if outcome == "pause"
+                else [
+                    _call("sleep", "second", seconds=0),
+                    answer("Both results are ready."),
+                ]
+            ),
+        ]
+    )
+    install_model_providers(monkeypatch, {"default": model})
+    paused = await _paused_turn(config, paths, identity, "Add then continue.", show_tool_calls=True)
+    published: list[str] = []
+
+    async def progress(chunk: StructuredStreamChunk) -> None:
+        published.append(chunk.content)
+
+    result = await _approval_execution(tmp_path, config, paths).continue_run(
+        replace(_approved_add_continuation(paused, identity, "approval-progress"), show_tool_calls=True),
+        paused_answer=PausedAnswer(text=paused.response_text, tool_trace=paused.tool_trace),
+        tool_context=turn_tool_context(config, paths, identity),
+        quiet=False,
+        progress=progress,
+        system_enrichment_items=(),
+    )
+
+    assert published[0] == paused.response_text == "Adding first.\n\n🔧 `calculate` [1] ⏳"
+    later = [content for content in published if content != paused.response_text]
+    assert later[0] == "Adding first.\n\n🔧 `calculate` [1]"
+    assert all("🔧 `calculate` [1] ⏳" not in content for content in later)
+    if outcome == "pause":
+        assert isinstance(result, PausedAttempt)
+        assert len(later) == 2
+        assert later[-1].endswith("🔧 `calculate` [2] ⏳")
+    else:
+        assert isinstance(result, CompletedApprovalRun)
+        assert "🔧 `sleep` [2] ⏳" in later[1]
+        assert result.response_text.endswith("Both results are ready.")
+    assert result.response_text == published[-1]
+
+
 def _approved_add_continuation(
     paused: PausedAttempt,
     identity: ToolExecutionIdentity,
