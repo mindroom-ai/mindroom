@@ -385,23 +385,16 @@ class RunService:
         with detached_requester_context(authority), live_config_context(config_provider), detached_tool_scope(identity):
             turn = await prepare_agent_turn(identity, config, self.paths, prompt, runtime)
             turn = replace(turn, matrix_run_metadata=metadata, recovered_model_calls=model_calls, show_tool_calls=False)
+            sinks = TurnSinks(persist_interrupted=False)
             with recording_tool_calls(_Calls(live, config.defaults.tool_trace_preview.to_limits())):
-                result = await ai_response(
-                    turn,
-                    self.paths,
-                    config,
-                    sinks=TurnSinks(persist_interrupted=False),
-                    on_update=live.prose,
-                )
+                result = await ai_response(turn, self.paths, config, sinks=sinks, on_update=live.prose)
         await live.flush()
         cost = reply_cost_usd(result.run_metadata, completed=result.completed is not None)
         if (received := result.subagent_cost.usd) is not None:
             cost = (cost or 0.0) + received
         if result.completed is not None:
             return _Ending("completed", output=result.text, cost=cost)
-        error = (
-            redact_sensitive_text(failure_text(result.failed.reply.error))
-            if result.failed
-            else "Agent execution failed"
-        )
+        error = "Agent execution failed"
+        if result.failed:
+            error = redact_sensitive_text(failure_text(result.failed.reply.error))
         return _Ending("failed", error=error, cost=cost if cost is not None else prior_cost)

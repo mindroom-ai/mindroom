@@ -13,6 +13,7 @@ import pytest
 from mindroom.api.app_state import app_state
 from mindroom.api.run_service import RunService
 from mindroom.api.runs import _follow, router
+from mindroom.config.access import ResponderAccessConfig
 from mindroom.constants import resolve_runtime_paths
 from mindroom.event_journal.store import EventJournalStore
 from mindroom.llm.provider import TextDelta
@@ -20,7 +21,7 @@ from tests.api.conftest import publish_api_config
 from tests.fakes.scripted_model import Await, ScriptedModel, answer
 from tests.runtime_fakes import openai_compat_app
 from tests.support.turn_mocks import install_model_providers
-from tests.test_api_run_service import run_config
+from tests.test_api_run_service import run_config, wait_ended
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -122,6 +123,59 @@ async def test_followers_get_unfinished_text_then_the_numbered_message(
                 remaining = [frame async for frame in second]
             assert 'id: 1\nevent: message\ndata: {"text": "Hello"}\n\n' in remaining
             assert remaining[-1].startswith("id: 2\nevent: ended\n")
+    finally:
+        await service.close()
+        await store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
+async def test_pending_room_access_retries_only_the_already_admitted_run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A fresh request gets 503; a run taken over from a previous server waits for authoritative access."""
+    person = "@caller:example.org"
+    paths = resolve_runtime_paths(
+        config_path=tmp_path / "config.yaml",
+        storage_path=tmp_path / "data",
+        process_env={
+            "OPENAI_COMPAT_API_KEYS": "key",
+            "OPENAI_COMPAT_API_KEY_REQUESTERS": '{"key":"@caller:example.org"}',
+        },
+    )
+    config = run_config()
+    config.agents["general"].access = ResponderAccessConfig(members_of_rooms=["lobby"])
+    waiting, refresh = asyncio.Event(), asyncio.Event()
+
+    async def refresh_when_needed() -> None:
+        waiting.set()
+        await refresh.wait()
+
+    app = openai_compat_app(paths, refresh_agent_reply_memberships_when_needed=refresh_when_needed)
+    app.include_router(router)
+    publish_api_config(app, config)
+    model = ScriptedModel([answer("Allowed")])
+    install_model_providers(monkeypatch, {"default": model})
+    store = EventJournalStore.open_sqlite(tmp_path / "journal.sqlite3")
+    service = RunService(app, paths, store.api_runs)
+    app_state(app).run_service = service
+    try:
+        row, _ = await store.api_runs.submit("previous", person, person, None, "general", "Continue this")
+        await service.start()
+        await asyncio.wait_for(waiting.wait(), 8)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
+            response = await client.post(
+                "/v1/runs",
+                headers={"Authorization": "Bearer key"},
+                json={"agent": "general", "input": "New work"},
+            )
+            assert response.status_code == 503
+        assert not model.requests
+        config.agents["general"].access = ResponderAccessConfig(users=[person])
+        refresh.set()
+        ended = await wait_ended(store.api_runs, row)
+        assert ended.output == "Allowed"
     finally:
         await service.close()
         await store.close()

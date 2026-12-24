@@ -58,7 +58,7 @@ async def _public(service: RunService, row: ApiRun, status: int = 200) -> JSONRe
 
 
 @router.post("")
-async def submit(request: Request) -> JSONResponse:  # noqa: C901, PLR0911 - ordered admission refusals
+async def _submit(request: Request) -> JSONResponse:  # noqa: C901, PLR0911 - ordered admission refusals
     """Start one agent independently of the client's connection."""
     caller = _caller(request)
     if isinstance(caller, JSONResponse):
@@ -111,14 +111,14 @@ async def _lookup(request: Request, run_id: str) -> tuple[RunService, ApiRun] | 
 
 
 @router.get("/{run_id}")
-async def get_run(request: Request, run_id: str) -> JSONResponse:
+async def _get_run(request: Request, run_id: str) -> JSONResponse:
     """Read the caller's run."""
     found = await _lookup(request, run_id)
     return found if isinstance(found, JSONResponse) else await _public(*found)
 
 
 @router.post("/{run_id}/cancel")
-async def cancel(request: Request, run_id: str) -> JSONResponse:
+async def _cancel(request: Request, run_id: str) -> JSONResponse:
     """Save the caller's request to stop this run."""
     found = await _lookup(request, run_id)
     if isinstance(found, JSONResponse):
@@ -132,7 +132,7 @@ async def cancel(request: Request, run_id: str) -> JSONResponse:
 
 
 @router.get("/{run_id}/events", response_model=None)
-async def events(request: Request, run_id: str) -> JSONResponse | StreamingResponse:
+async def _events(request: Request, run_id: str) -> JSONResponse | StreamingResponse:
     """Follow stored and live events without owning the task."""
     found = await _lookup(request, run_id)
     if isinstance(found, JSONResponse):
