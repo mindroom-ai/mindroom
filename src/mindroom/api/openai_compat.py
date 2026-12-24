@@ -90,6 +90,8 @@ from mindroom.turn_model import ModelScope, TurnBudget, resolve_turn_model
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Iterator, Sequence
 
+    from fastapi import FastAPI
+
     from mindroom.api.app_state import EmbeddedRuntime
     from mindroom.api.openai_request_parsing import ChatCompletionRequest
     from mindroom.api.openai_streaming_protocol import ToolStreamState
@@ -100,7 +102,15 @@ if TYPE_CHECKING:
     from mindroom.teams.runtime import TeamRunEvent
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
-__all__ = ["chat_completions", "list_models", "prepare_agent_turn", "router"]
+__all__ = [
+    "chat_completions",
+    "current_config",
+    "list_models",
+    "prepare_agent_turn",
+    "requester_allows_model",
+    "requester_authority",
+    "router",
+]
 
 logger = get_logger(__name__)
 
@@ -366,16 +376,16 @@ def _parse_chat_request(
     return req, config, prompt, thread_history
 
 
-def _current_config(request: Request, runtime_paths: RuntimePaths) -> Config | None:
+def current_config(app: FastAPI, runtime_paths: RuntimePaths) -> Config | None:
     """Read the live config, not the request's pinned snapshot or a different runtime's config."""
-    api_state = config_lifecycle.require_api_state(request.app)
+    api_state = config_lifecycle.require_api_state(app)
     with api_state.config_lock:
         snapshot = api_state.snapshot
         return snapshot.runtime_config if snapshot.runtime_paths == runtime_paths else None
 
 
-def _requester_authority(
-    request: Request,
+def requester_authority(
+    app: FastAPI,
     requester_id: str | None,
     config: Config,
     runtime_paths: RuntimePaths,
@@ -387,18 +397,18 @@ def _requester_authority(
     if not is_human_requester_id(requester_id, config, runtime_paths):
         return error_response(403, "API requester must be a human identity", code="permission_denied")
 
-    runtime = app_state(request.app).runtime
+    runtime = app_state(app).runtime
     return DetachedRequesterContext(
         requester_id=requester_id,
         config=config,
         runtime_paths=runtime_paths,
         agent_reply_memberships=runtime.agent_reply_memberships,
-        config_provider=partial(_current_config, request, runtime_paths),
+        config_provider=partial(current_config, app, runtime_paths),
         budget_monitor=runtime.budget_monitor,
     )
 
 
-def _requester_allows_model(model: str, authority: DetachedRequesterContext | None) -> bool:
+def requester_allows_model(model: str, authority: DetachedRequesterContext | None) -> bool:
     """Apply the selected agent's or team's own responder access to a mapped caller.
 
     A team's access grants its exact member agents for team requests, so members are not checked separately.
@@ -429,7 +439,7 @@ async def _resolve_auto_route(
     """
     available = openai_compatible_agent_names(config)
     if authority is not None:
-        available = [name for name in available if _requester_allows_model(name, authority)]
+        available = [name for name in available if requester_allows_model(name, authority)]
         if not available:
             return error_response(403, "No agents are authorized for this requester", code="permission_denied")
     if not available:
@@ -473,7 +483,7 @@ async def list_models(
 
     config, _ = config_lifecycle.read_committed_runtime_config(request)
 
-    authority = _requester_authority(request, caller.requester_id, config, runtime_paths)
+    authority = requester_authority(request.app, caller.requester_id, config, runtime_paths)
     if isinstance(authority, JSONResponse):
         return authority
 
@@ -484,7 +494,7 @@ async def list_models(
         created = 0
 
     compatible_agents = [
-        name for name in openai_compatible_agent_names(config) if _requester_allows_model(name, authority)
+        name for name in openai_compatible_agent_names(config) if requester_allows_model(name, authority)
     ]
     models: list[_ModelObject] = []
     if compatible_agents:
@@ -511,7 +521,7 @@ async def list_models(
 
     # Add teams
     for team_name, team_config in config.teams.items():
-        if not _requester_allows_model(f"{TEAM_MODEL_PREFIX}{team_name}", authority):
+        if not requester_allows_model(f"{TEAM_MODEL_PREFIX}{team_name}", authority):
             continue
         if openai_incompatible_agents(team_config.agents, config):
             continue
@@ -544,10 +554,10 @@ async def chat_completions(
     if isinstance(parsed, JSONResponse):
         return parsed
     req, config, prompt, thread_history = parsed
-    authority = _requester_authority(request, caller.requester_id, config, runtime_paths)
+    authority = requester_authority(request.app, caller.requester_id, config, runtime_paths)
     if isinstance(authority, JSONResponse):
         return authority
-    config_provider = partial(_current_config, request, runtime_paths) if authority is None else None
+    config_provider = partial(current_config, request.app, runtime_paths) if authority is None else None
 
     @contextmanager
     def request_context() -> Iterator[None]:
@@ -602,7 +612,7 @@ async def _chat_completions(
             return result
         agent_name = result
 
-    if not _requester_allows_model(agent_name, authority):
+    if not requester_allows_model(agent_name, authority):
         return error_response(403, "This requester is not authorized for the model", code="permission_denied")
 
     requester_id = authority.requester_id if authority is not None else None

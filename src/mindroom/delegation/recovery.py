@@ -21,6 +21,7 @@ from mindroom.delegation.sessions import (
     SubagentSessionError,
     load_retained_subagent_turn,
     load_subagent,
+    owned_subagent_ids,
     subagent_recovery_lock,
 )
 from mindroom.delegation.state import (
@@ -75,6 +76,7 @@ __all__ = [
     "read_child_checkpoint",
     "read_child_evidence",
     "read_child_run",
+    "settle_detached_subagents",
     "settled_subagent",
 ]
 
@@ -119,6 +121,19 @@ async def settled_subagent(
                 if child.status == "running":
                     await _recover_subagent_turn(child, config=config, runtime_paths=runtime_paths)
     return child
+
+
+async def settle_detached_subagents(owner: ToolExecutionIdentity, config: Config, paths: RuntimePaths) -> str:
+    """Settle abandoned handles even if the lead never received their IDs."""
+    ids = []
+    for subagent_id in await owned_subagent_ids(owner, paths):
+        try:
+            child = await settled_subagent(subagent_id, owner=owner, config=config, runtime_paths=paths, depth=0)
+        except SubagentSessionError:
+            continue
+        if child.status == "running" or interrupted_by_restart(child):
+            ids.append(subagent_id)
+    return f"Check these retained handles with continue_subagent if needed: {', '.join(ids)}" if ids else ""
 
 
 def _job_still_runs(child: DelegationChild, runtime_paths: RuntimePaths) -> bool:
