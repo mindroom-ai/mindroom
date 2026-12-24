@@ -43,6 +43,7 @@ __all__ = [
     "persist_interrupted_replay_snapshot",
     "render_stopped_attempt",
     "split_interrupted_tool_trace",
+    "stopped_attempt_account",
     "stored_prompt_index",
     "stored_turn_input",
 ]
@@ -408,6 +409,51 @@ def render_stopped_attempt(
         ),
         max_tool_context_chars=_MAX_RETAINED_TOOL_CONTEXT_CHARS,
     )
+
+
+def _attempt_tool_calls_instruction(
+    completed_tools: Sequence[ToolTraceEntry],
+    interrupted_tools: Sequence[ToolTraceEntry],
+) -> str:
+    """Tell the replay what it can rely on and what it must check first."""
+    has_succeeded = any(not call.is_error for call in completed_tools)
+    has_failed = any(call.is_error for call in completed_tools)
+    has_interrupted = bool(interrupted_tools)
+    # Real-model A/B: without the side-effect warning models repeated finished calls; without the read-only
+    # allowance they no longer re-ran a listing whose shortened result they needed.
+    finished_guidance = (
+        "do not call a finished tool with side effects again, though a read-only call whose shortened result "
+        "is not enough may run again."
+    )
+    if has_succeeded and not (has_failed or has_interrupted):
+        return f"It already made the finished tool calls below for the current message, and their effects stand: {finished_guidance}"
+
+    verb = "made" if completed_tools else "started"
+    parts = [f"The previous attempt {verb} the tool calls below for the current message."]
+    if has_succeeded:
+        parts.append(f"The effects of finished tool calls that succeeded stand: {finished_guidance}")
+    if has_failed:
+        parts.append(
+            "Failed calls did not complete successfully and may have had partial side effects; inspect the error "
+            "and verify state before retrying a side-effecting action unless the retry is known to be safe.",
+        )
+    if has_interrupted:
+        parts.append(
+            "For any tool call that was still running when interrupted, its outcome is unknown: check whether "
+            "it already took effect before repeating it, and do not report it as succeeded unless verified.",
+        )
+    return " ".join(parts)
+
+
+def stopped_attempt_account(recorded: Sequence[ToolTraceEntry], *, partial_text: str) -> tuple[str, str]:
+    """Return the tool guidance and bounded account of a stopped attempt for its continuation prompt."""
+    finished: list[ToolTraceEntry] = []
+    running: list[ToolTraceEntry] = []
+    for call in recorded:
+        (finished if call.type == "tool_call_completed" else running).append(call)
+    guidance = _attempt_tool_calls_instruction(finished, running) if recorded else ""
+    attempt = render_stopped_attempt(partial_text=partial_text, completed_tools=finished, interrupted_tools=running)
+    return guidance, attempt
 
 
 def _build_interrupted_replay_run(

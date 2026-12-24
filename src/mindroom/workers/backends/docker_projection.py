@@ -19,14 +19,12 @@ from mindroom.constants import config_relative_path, resolve_config_relative_pat
 from mindroom.logging_config import get_logger
 from mindroom.path_confinement import open_directory_within_root, open_regular_file_at, open_regular_file_within_root
 from mindroom.tool_system.worker_routing import (
-    normalize_worker_key_part,
     resolved_worker_key_scope,
     shared_storage_root,
-    worker_key_agent_name,
     worker_log_id,
     written_by_other_workers,
 )
-from mindroom.workers.backends._dedicated_worker_common import stable_json_digest
+from mindroom.workers.backends._dedicated_worker_common import agent_names_addressed_by_worker_key, stable_json_digest
 from mindroom.workers.worker_retirement import open_worker_state_root
 from mindroom.workspaces import (
     iter_local_copy_source_entries,
@@ -39,7 +37,6 @@ if TYPE_CHECKING:
 
     from mindroom.agent_policy import ResolvedAgentPolicy
     from mindroom.constants import RuntimePaths
-    from mindroom.tool_system.worker_routing import WorkerScope
     from mindroom.workers.backends.docker_config import DockerWorkerBackendConfig
     from mindroom.workers.backends.local import LocalWorkerStatePaths
     from mindroom.workers.models import WorkerLaunchConfig
@@ -502,37 +499,12 @@ class DockerProjectionManager:
         if worker_key is None:
             return None
 
-        worker_scope = resolved_worker_key_scope(worker_key)
-        if worker_scope is None:
+        if resolved_worker_key_scope(worker_key) is None:
             msg = f"Unsupported worker key for projected agent selection: {worker_log_id(worker_key)}"
             raise WorkerBackendError(msg)
-        if worker_scope == "user":
-            user_scoped_agent_names = tuple(
-                agent_name
-                for agent_name, policy in resolved_agent_policies.items()
-                if policy.effective_execution_scope == "user"
-            )
-            if user_scoped_agent_names:
-                return user_scoped_agent_names
-            if not resolved_agent_policies:
-                return None
-            msg = f"Worker key does not match any configured agent policy: {worker_log_id(worker_key)}"
-            raise WorkerBackendError(msg)
-
-        matching_agent_names = tuple(
-            agent_name
-            for agent_name, policy in resolved_agent_policies.items()
-            if self._worker_key_targets_agent(
-                worker_key,
-                agent_name=agent_name,
-                worker_scope=policy.effective_execution_scope,
-            )
-        )
-        if len(matching_agent_names) > 1:
-            msg = f"Worker '{worker_log_id(worker_key)}' has an ambiguous normalized agent name."
-            raise WorkerBackendError(msg)
-        if matching_agent_names:
-            return (matching_agent_names[0],)
+        agent_names = agent_names_addressed_by_worker_key(worker_key, resolved_agent_policies)
+        if agent_names:
+            return agent_names
         if not resolved_agent_policies:
             return None
         msg = f"Worker key does not match any configured agent policy: {worker_log_id(worker_key)}"
@@ -572,22 +544,6 @@ class DockerProjectionManager:
             if isinstance(private_knowledge_base_id, str):
                 projected_knowledge_base_ids.append(private_knowledge_base_id)
         return _ordered_unique_nonempty_strings(projected_knowledge_base_ids)
-
-    def _worker_key_targets_agent(
-        self,
-        worker_key: str,
-        *,
-        agent_name: str,
-        worker_scope: WorkerScope | None,
-    ) -> bool:
-        expected_scope = "unscoped" if worker_scope is None else worker_scope
-        actual_scope = resolved_worker_key_scope(worker_key)
-        if actual_scope not in {expected_scope, "user_agent"}:
-            return False
-        encoded_agent_name = worker_key_agent_name(worker_key)
-        if encoded_agent_name is None:
-            return False
-        return encoded_agent_name == normalize_worker_key_part(agent_name)
 
     def _rewrite_projected_plugin_paths(
         self,

@@ -49,7 +49,13 @@ from mindroom.tool_system.tool_function import (
 )
 from mindroom.workers.backend import AuxiliaryWorkerTouchError
 from mindroom.workers.in_use import acquire_worker_in_flight
-from mindroom.workers.models import WorkerHandle, normalize_sandbox_runner_api_root, worker_api_endpoint
+from mindroom.workers.models import (
+    WorkerHandle,
+    WorkerOperation,
+    normalize_sandbox_runner_api_root,
+    runner_operation_url,
+    worker_api_endpoint,
+)
 from mindroom.workers.protocol import (
     MAX_FILE_RESPONSE_LINE,
     WORKER_PROTOCOL_VERSION,
@@ -345,6 +351,17 @@ def _checked_worker_answer[Answer: ExecuteResponse | SaveAttachmentResponse | Vi
     raise RuntimeError(error)
 
 
+def _operation_url(
+    worker_handle: WorkerHandle | None,
+    config: WorkerProxyClientConfig,
+    operation: WorkerOperation,
+) -> str:
+    """Return the URL of one operation on the dedicated worker, or on the shared runner without one."""
+    if worker_handle is not None:
+        return worker_api_endpoint(worker_handle, operation)
+    return runner_operation_url(normalize_sandbox_runner_api_root(config.proxy_url or ""), operation)
+
+
 def post_worker_proxy_request[Answer: SaveAttachmentResponse | ViewFileResponse](
     *,
     config: WorkerProxyClientConfig,
@@ -363,11 +380,7 @@ def post_worker_proxy_request[Answer: SaveAttachmentResponse | ViewFileResponse]
 
     try:
         headers = worker_request_headers(worker_handle, config=config)
-        request_url = (
-            worker_api_endpoint(worker_handle, worker_operation)
-            if worker_handle is not None
-            else f"{normalize_sandbox_runner_api_root(config.proxy_url or '')}/{worker_operation}"
-        )
+        request_url = _operation_url(worker_handle, config, worker_operation)
         with _open_worker_http_client(client_factory, timeout=config.proxy_timeout_seconds) as client:
             response = client.post(request_url, json=request.model_dump(mode="json"), headers=headers)
             _raise_for_worker_status(response)
@@ -565,17 +578,13 @@ def _arm_cancellation_and_stdin(
     client: _WorkerProxyClient,
     client_factory: _WorkerProxyClientFactory,
     worker_handle: WorkerHandle | None,
-    runner_api_root: str,
+    config: WorkerProxyClientConfig,
     headers: dict[str, str],
     stream: CallOutputStream | None,
 ) -> dict[str, object]:
     if cancellation is None:
         return {}
-    cancel_url = (
-        worker_api_endpoint(worker_handle, "execute-cancel")
-        if worker_handle is not None
-        else f"{runner_api_root}/execute/cancel"
-    )
+    cancel_url = _operation_url(worker_handle, config, "execute-cancel")
     # Arm before leasing credentials, so an abandoned call leases none.
     cancellation._arm(
         functools.partial(_post_execute_cancel, client_factory, cancel_url, headers, cancellation.request_id),
@@ -592,16 +601,12 @@ def _track_shell_scope_remote(
     *,
     client_factory: _WorkerProxyClientFactory,
     worker_handle: WorkerHandle | None,
-    runner_api_root: str,
+    config: WorkerProxyClientConfig,
     headers: dict[str, str],
 ) -> str | None:
     if shell_scope is None:
         return None
-    kill_url = (
-        worker_api_endpoint(worker_handle, "shell-scope-kill")
-        if worker_handle is not None
-        else f"{runner_api_root}/execute/shell-scope/kill"
-    )
+    kill_url = _operation_url(worker_handle, config, "shell-scope-kill")
     shell_scope.track_remote_start(
         kill_url,
         functools.partial(_post_kill_shell_scope, client_factory, kill_url, headers, shell_scope.scope_id),
@@ -711,17 +716,8 @@ def execute_worker_proxy_request(
     try:
         try:
             headers = worker_request_headers(worker_handle, config=config) | output_write_tracking_headers()
-            runner_api_root = normalize_sandbox_runner_api_root(config.proxy_url or "")
-            execute_url = (
-                worker_api_endpoint(worker_handle, "execute")
-                if worker_handle is not None
-                else f"{runner_api_root}/execute"
-            )
-            lease_url = (
-                worker_api_endpoint(worker_handle, "leases")
-                if worker_handle is not None
-                else f"{runner_api_root}/leases"
-            )
+            execute_url = _operation_url(worker_handle, config, "execute")
+            lease_url = _operation_url(worker_handle, config, "leases")
             with _open_worker_http_client(client_factory, timeout=config.proxy_timeout_seconds) as client:
                 run_as_job = job_owns_execution()
                 sent: dict[str, object] = {
@@ -733,7 +729,7 @@ def execute_worker_proxy_request(
                         client=client,
                         client_factory=client_factory,
                         worker_handle=worker_handle,
-                        runner_api_root=runner_api_root,
+                        config=config,
                         headers=headers,
                         stream=stream,
                     ),
@@ -769,7 +765,7 @@ def execute_worker_proxy_request(
                     shell_scope,
                     client_factory=client_factory,
                     worker_handle=worker_handle,
-                    runner_api_root=runner_api_root,
+                    config=config,
                     headers=headers,
                 )
                 data = _stream_execute_response(
