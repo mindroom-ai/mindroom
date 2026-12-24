@@ -6711,6 +6711,21 @@ depends_on = [
 ]
 
 [[modules]]
+path = "mindroom.orchestration.api_only"
+depends_on = [
+    "mindroom.agents",
+    "mindroom.background_tasks",
+    "mindroom.embeddings.embedder_health",
+    "mindroom.entity_resolution",
+    "mindroom.knowledge.status",
+    "mindroom.matrix.state",
+    "mindroom.orchestration.config_warnings",
+    "mindroom.runtime_state",
+    "mindroom.startup_errors",
+]
+visibility = ["mindroom.orchestrator"]
+
+[[modules]]
 path = "mindroom.orchestration.accounts"
 depends_on = [
     "mindroom.constants",
@@ -6749,16 +6764,15 @@ depends_on = [
     "mindroom.approval.recovery",
     "mindroom.egress_broker.env",
     "mindroom.matrix_rtc.call_manager",
-    "mindroom.knowledge.status",
     "mindroom.knowledge.refresh_scheduler",
     "mindroom.orchestration.accounts",
+    "mindroom.orchestration.api_only",
     "mindroom.orchestration.call_transcripts_runtime",
     "mindroom.orchestration.computer_runtime",
     "mindroom.orchestration.plugin_http_runtime",
     "mindroom.orchestration.script_checks",
     "mindroom.orchestration.workflow_runtime",
     "mindroom.agent_reply_membership_sync",
-    "mindroom.agents",
     "mindroom.api.main",
     "mindroom.api.run_service",
     "mindroom.api.plugin_origins",

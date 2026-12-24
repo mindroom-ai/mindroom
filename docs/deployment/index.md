@@ -21,6 +21,8 @@ Each option links to the page with its setup steps.
 | [Approved Egress](approved-egress.md) | Require static allowlists or human approval before Kubernetes workers reach external hostnames |
 | [Trusted upstream browser auth](trusted-upstream-auth.md) | Hosted multi-user private agents behind an authenticated access layer |
 
+If clients only need the API, see [running without Matrix](../cli.md#api-without-matrix).
+
 ## Required Configuration
 
 The full stack needs only a model provider key in its `.env`; see [Full Stack Docker Compose](../getting-started.md#full-stack-docker-compose).
