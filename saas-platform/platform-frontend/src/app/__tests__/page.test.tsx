@@ -37,7 +37,9 @@ describe('LandingPage', () => {
     render(<LandingPage />)
 
     const footer = within(document.querySelector('footer')!)
-    expect(footer.getByRole('link', { name: 'Supported by All Purpose' })).toHaveAttribute('href', 'https://allpurpose.com/')
+    const credit = footer.getByRole('link', { name: 'Supported by All Purpose' })
+    expect(credit).toHaveAttribute('href', 'https://allpurpose.com/')
+    expect(within(credit).getByRole('img', { name: 'All Purpose' })).toHaveAttribute('src', '/res/branding/all-purpose-light.svg')
   })
 
   it('links to the public documentation', () => {
