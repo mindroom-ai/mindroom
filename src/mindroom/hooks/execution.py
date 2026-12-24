@@ -928,8 +928,8 @@ async def emit_transform(
     for hook in await _eligible_hooks(registry, event_name, context):
         bound = cast("BeforeResponseContext", _bind_hook_context(registry, hook, replace(context, draft=draft)))
         invocation = await _invoke_hook(hook, bound)
-        # A failed hook returns no value, so the changes it made to the draft before failing stay.
-        draft = invocation.value if isinstance(invocation.value, type(draft)) else bound.draft
+        # The changes a failed hook made to the draft stay.
+        draft = invocation.value if invocation.succeeded and isinstance(invocation.value, type(draft)) else bound.draft
     return draft
 
 

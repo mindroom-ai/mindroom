@@ -416,7 +416,7 @@ async def test_emit_collect_discards_failed_hook_items(
 
 
 @pytest.mark.asyncio
-async def test_emit_transform_keeps_previous_draft_when_one_hook_fails(tmp_path: Path) -> None:
+async def test_emit_transform_keeps_draft_changes_when_one_hook_fails(tmp_path: Path) -> None:
     """A failed before-response hook keeps the changes of earlier hooks and those it made before failing."""
 
     @hook(EVENT_MESSAGE_BEFORE_RESPONSE, priority=10)
