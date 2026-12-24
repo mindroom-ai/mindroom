@@ -339,6 +339,7 @@ An approval that needed a job fails when it resumes while the option is off.
 
 Tools that can run as background jobs accept an optional `background_after` argument, which the tool itself never receives.
 It is how many seconds the call may hold the reply before it continues in the background, separate from a tool's own execution or network timeout.
+A MindRoom process prepares up to four background subagents at a time; you can steer or stop one while it waits, and waiting for a model response does not block new starts.
 The name `background_after` is reserved on managed tools.
 If a custom or plugin tool already declares that application parameter, exclude its toolkit as shown below or rename the parameter; the affected call is rejected before execution without breaking the agent's other tools.
 The function name `job` is reserved for the job controls, so while background jobs are on, every reply of an agent whose tools offer another function named `job` fails with `Tool function name job is reserved for managed job controls`; rename that function or turn background jobs off.
