@@ -15596,6 +15596,7 @@ depends_on = [
 path = "mindroom.delegation.direct"
 depends_on = [
     "mindroom.delegation.parent_updates",
+    "mindroom.delegation.recovery",
     "mindroom.delegation.lifecycle",
     "mindroom.delegation.sessions",
     "mindroom.response_turn",
@@ -15720,6 +15721,7 @@ visibility = [
     "mindroom.orchestration.tool_job_runtime",
     "mindroom.orchestrator",
     "mindroom.approval.continuation_runner",
+    "mindroom.delegation.direct",
     "mindroom.delegation.execution",
     "mindroom.delegation.targets",
     "mindroom.delegation.continuation",

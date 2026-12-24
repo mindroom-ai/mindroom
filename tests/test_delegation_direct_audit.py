@@ -16,6 +16,7 @@ from mindroom.agent_loop.run import run_agent
 from mindroom.agent_loop.spec import AgentSpec, RunContext, UnstoredSession
 from mindroom.ai import TurnResult, run_delegated_child_response
 from mindroom.config.agent import AgentConfig
+from mindroom.config.models import ModelPricing
 from mindroom.constants import REDACTION_MAX_TEXT_INPUT_CHARS
 from mindroom.custom_tools.delegate import DelegateTools
 from mindroom.delegation.lifecycle import (
@@ -24,13 +25,13 @@ from mindroom.delegation.lifecycle import (
     prepare_child_turn,
     start_child_turn,
 )
-from mindroom.delegation.sessions import SubagentSessionError
+from mindroom.delegation.sessions import SubagentSessionError, load_subagent
 from mindroom.delegation.state import child_execution_identity
 from mindroom.llm.errors import ProviderError
 from mindroom.llm.events import RunFinished, ToolStarted
 from mindroom.llm.message_meta import MessageMeta, ModelProvenance
 from mindroom.llm.messages import Message
-from mindroom.llm.provider import TextDelta
+from mindroom.llm.provider import ModelIdentity, TextDelta
 from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
 from mindroom.redaction import REDACTED, REDACTION_FAILED, redact_sensitive_text
 from mindroom.tool_system.invocation import ToolCall, ToolCallContext, ToolNext, execute_tool_call, run_tool_call
@@ -45,19 +46,23 @@ from tests.access_schema_support import with_responder_access
 from tests.agent_loop.helpers import collect, toolkit
 from tests.agent_tool_helpers import toolkit_offers
 from tests.delegation_helpers import (
+    ScriptedAgents,
     _delegate_runtime_context,
     _runtime_paths,
     default_delegation_executor,
     direct_failure_text,
 )
-from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls
+from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, usage
 from tests.fakes.scripted_model import tool_call as scripted_call
+from tests.identity_helpers import entity_ids
 from tests.test_delegate_tools import _make_config
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
     from pathlib import Path
 
+    from mindroom.config.main import Config
+    from mindroom.constants import RuntimePaths
     from mindroom.response_turn import ResponseTurnContext, TurnSinks
 
 _CHILD_MODEL = MessageMeta(model=ModelProvenance("test-model", "test-provider"))
@@ -75,7 +80,7 @@ def _identity() -> ToolExecutionIdentity:
     )
 
 
-def _tools(tmp_path: Path) -> tuple[DelegateTools, object, object]:
+def _tools(tmp_path: Path) -> tuple[DelegateTools, Config, RuntimePaths]:
     config = _make_config(
         {
             "leader": AgentConfig(display_name="Leader", delegate_to=["child"]),
@@ -104,6 +109,53 @@ def _only_run(tmp_path: Path) -> dict[str, object]:
     value = json.loads(paths[0].read_text(encoding="utf-8"))
     assert isinstance(value, dict)
     return value
+
+
+@pytest.mark.asyncio
+async def test_stopped_direct_child_keeps_finished_tool_and_cost(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Continue a stopped child with its finished work in history and its stopped turn priced."""
+    tools, config, paths = _tools(tmp_path)
+    config.agents["child"].tools = ["calculator"]
+    config.memory.backend = "none"
+    config.models["default"].pricing = ModelPricing(input=1, output=1)
+    entity_ids(config, paths)
+    started = asyncio.Event()
+
+    async def wait_for_stop() -> None:
+        started.set()
+        await asyncio.Event().wait()
+
+    report = scripted_call("calculate", "finished", action="add", a=2, b=3)
+    child = ScriptedModel(
+        [calls(report, metrics=usage(10_000, 0)), [Await(wait_for_stop)], answer("Continued")],
+        identity=ModelIdentity(id=config.models["default"].id, provider="OpenAI"),
+    )
+    ScriptedAgents({"child": child}).install(monkeypatch)
+    context = _delegate_runtime_context(config, paths, execution_identity=_identity())
+    with tool_runtime_context(context):
+        running = asyncio.create_task(tools.run_subagent(agent_name="child", task="Write it"))
+        try:
+            await asyncio.wait_for(started.wait(), 10)
+        finally:
+            running.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await running
+        record = _only_run(tmp_path)
+        subagent_id = str(record["subagent_id"])
+        stopped = await load_subagent(
+            subagent_id, owner=context.execution_identity, config=config, runtime_paths=paths, depth=0
+        )
+        assert stopped.status == "cancelled"
+        assert "Continued" in str(await tools.continue_subagent(subagent_id, "What did you finish?"))
+    history = child.requests[-1].messages
+    assert any(report in (message.tool_calls or []) for message in history)
+    assert any(
+        message.tool_call_id == "finished" and message.content == '{"operation": "addition", "result": 5.0}'
+        for message in history
+    )
+    assert stopped.cost_usd == pytest.approx(0.01)
 
 
 @pytest.mark.asyncio

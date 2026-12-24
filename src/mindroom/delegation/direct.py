@@ -13,6 +13,7 @@ from mindroom.delegation.lifecycle import (
     start_child_turn,
 )
 from mindroom.delegation.parent_updates import parent_channel_result
+from mindroom.delegation.recovery import interrupt_stopped_child
 from mindroom.delegation.sessions import subagent_liveness
 from mindroom.failure_text import failure_text
 from mindroom.logging_config import get_logger
@@ -61,7 +62,7 @@ async def run_direct_child_turn(
         try:
             await reserve_child_turn(child, owner=owner, runtime_paths=runtime_paths)
         except asyncio.CancelledError:
-            await _settle_cancelled(child, config=config, runtime_paths=runtime_paths)
+            await interrupt_stopped_child(child, config=config, runtime_paths=runtime_paths)
             raise
         observation = None
         try:
@@ -83,7 +84,7 @@ async def run_direct_child_turn(
                     approval_config=approval_config,
                 )
         except asyncio.CancelledError:
-            await _settle_cancelled(child, config=config, runtime_paths=runtime_paths)
+            await interrupt_stopped_child(child, config=config, runtime_paths=runtime_paths)
             raise
         except ResponsePausedForApproval:
             raise
@@ -117,13 +118,3 @@ async def run_direct_child_turn(
                 text += f"\n\nPartial text (not a final answer):\n{redact_sensitive_text(response)}"
         handoff = parent_channel_result(observation.parent_channel, "") if observation is not None else ""
         return _DirectChildResult(text, receipt, completed, handoff)
-
-
-async def _settle_cancelled(child: DelegationChild, *, config: Config, runtime_paths: RuntimePaths) -> None:
-    await finish_child_turn(
-        child,
-        config=config,
-        runtime_paths=runtime_paths,
-        status="cancelled",
-        reason="Delegation cancelled.",
-    )
