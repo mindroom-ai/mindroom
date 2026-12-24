@@ -57,8 +57,8 @@ class Capabilities:
     the URLs of every other kind (``providers/pipeline/remote_media.py``). ``system_updates`` is set on a route that
     sends a system prompt update (``providers/pipeline/prompt_hold.py``) as a system message where it stands in the
     conversation, which its model follows over the earlier system prompt; it tells whether a request caches its system
-    prompt, without which an update keeps no prefix. ``sticky_replay_recovery`` returns a copy of a failed request
-    without provider-encrypted replay state when a sticky-upstream failure calls for resending it that way, else None;
+    prompt and can send any updates in place. ``sticky_replay_recovery`` returns a copy of a failed request without
+    provider-encrypted replay state when a sticky-upstream failure calls for resending it that way, else None;
     the answer to that retry records the route's ``replay_reset_scope``, from which the route's replay and its size
     read where encrypted state starts over (``native_compaction.native_replay``). ``strict_thinking_prefix`` tells
     whether rewriting earlier in-turn messages on a request would invalidate active signed thinking blocks (for

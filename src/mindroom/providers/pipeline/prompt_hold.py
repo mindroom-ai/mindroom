@@ -2,18 +2,19 @@
 
 The system prompt leads every request, so a changed one makes the provider read the whole conversation again. A
 request that names its conversation's hold (``ModelRequest.prompt_hold``) to a route that takes a system prompt
-update (``Capabilities.system_updates``) is therefore sent the system prompt the conversation last sent, and a change
-to any of its leading system messages, such as an edited ``AGENTS.md`` or ``MEMORY.md``, as a system prompt update:
-a system message after the newest user message, which every later request sends again in the same place. So
+update (``Capabilities.system_updates``), such as eligible Claude models on the Anthropic API or OpenRouter Chat,
+is sent the prompt the conversation last sent, and changes to its leading system messages, such as an edited
+``AGENTS.md`` or ``MEMORY.md``, as a system message after the newest user message. Later requests send it again
+in the same place. So
 a line deleted from the prompt, such as a forgotten memory, stays quoted in the update until the hold starts over.
 
 One rule decides it, here and nowhere else: a request is sent the held prompt and its updates only if the file was
 written for the same cache route, tools, and settings, was used within the cache lifetime, holds as many system
-messages as the request, and every anchor it stores (the digest of the first message, and of the messages before
-each update) matches the request's messages. Any other request is sent exactly as it was built, and the hold starts
-over from it if it can be fingerprinted.
-So a request whose conversation a compaction or a history limit rewrote sends its own prompt, and one that replays
-the same messages, such as a retry or a resumed run, sends the same held prompt and updates.
+messages as the request, and every anchor it stores (the digest of the first replayed message and of the messages
+before each update) matches, and the updates still fit between the turns the route renders. Any other request is sent
+as it was built, and the hold starts over from it if it can be fingerprinted. So a request whose conversation a
+compaction or history limit rewrote sends its own prompt, and one replaying the same messages, such as a retry or
+resumed run, sends the same held prompt and updates.
 
 Only a conversation's own turns write its file. A run that only reads it (``ModelRequest.prompt_hold_pin``), such
 as an approval resumed after its turn, is sent what the file held at its first request
@@ -48,6 +49,7 @@ from mindroom.llm.messages import Message
 from mindroom.llm.prompt_cache import FIXED_24H_PROMPT_CACHE, assess_idle_prompt_cache
 from mindroom.llm.provider import TurnCompleted
 from mindroom.llm.request_identity import message_digest, request_prefixes
+from mindroom.native_compaction import native_replay
 from mindroom.providers.pipeline.wrapped import RequestProjection, WrappedProvider
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.yaml_io import write_text_atomic
@@ -172,7 +174,13 @@ def _read(inner: ModelProvider, request: ModelRequest, path: Path, now: float) -
     return None
 
 
-def _continued(state: _State, route: str, system: Sequence[Message], rest: Sequence[Message]) -> _Plan | None:
+def _continued(
+    state: _State,
+    route: str,
+    system: Sequence[Message],
+    rest: Sequence[Message],
+    first: str | None,
+) -> _Plan | None:
     """Return the plan of a request that continues the hold ``state``, or None when the hold must start over."""
     if state["route"] != route:
         return None
@@ -181,7 +189,7 @@ def _continued(state: _State, route: str, system: Sequence[Message], rest: Seque
     # A hold main wrote kept only the first text it was last told, and held the others as they were.
     current = [current, *held[1:]] if isinstance(current, str) else current
     lengths = [length for length, _, _ in updates]
-    first, *anchors = _anchors(rest, [1, *lengths])
+    anchors = _anchors(rest, lengths)
     if (
         len(held) != len(system)
         # A route leaves an empty text out, where an update could not say its lines go.
@@ -222,11 +230,7 @@ def _split(messages: Sequence[Message]) -> tuple[Sequence[Message], Sequence[Mes
 
 
 def _holds(inner: ModelProvider, request: ModelRequest) -> bool:
-    """Return whether ``request`` may hold a prompt: whether ``inner`` caches its system prompt, which an update keeps.
-
-    Not a request to a route that takes no update, one whose own content turns the cache off, nor one without a
-    leading system text and a message after it.
-    """
+    """Return whether the route caches this request's leading system text and can send an update."""
     system, rest = _split(request.messages)
     takes = inner.capabilities.system_updates
     return (
@@ -251,15 +255,25 @@ def _plan(inner: ModelProvider, request: ModelRequest, state: _State | None) -> 
     messages = request.messages
     system, rest = _split(messages)
     texts = [message.content for message in system]
+    # A native checkpoint replaces the conversation prefix even though canonical history still holds it.
+    replay = request.native_compaction
+    replayed = rest if replay is None else native_replay(rest, replay.route).messages
+    first = _anchors(replayed, [1])[0]
+    takes = inner.capabilities.system_updates
+    assert takes is not None  # _holds
     if state is not None:
+        continued = None
         with suppress(KeyError, TypeError, ValueError, IndexError):
-            continued = _continued(state, route, system, rest)
-            # A read-only request continues the hold only as it is, without an update it would have to add.
-            if continued is not None and (continued[1] is state or request.prompt_hold_pin is None):
-                return continued
+            continued = _continued(state, route, system, rest, first)
+        # A read-only request continues the hold only as it is, without an update it would have to add.
+        if (
+            continued is not None
+            and (continued[1] is state or request.prompt_hold_pin is None)
+            and (not continued[1]["updates"] or takes(replace(request, messages=continued[0])))
+        ):
+            return continued
     if request.prompt_hold_pin is not None:
         return None
-    first = _anchors(rest, [1])[0]
     return messages, {"route": route, "system": texts, "current": texts, "first": first, "updates": []}
 
 
