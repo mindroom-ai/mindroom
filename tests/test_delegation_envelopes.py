@@ -224,7 +224,7 @@ async def test_cancel_during_audit_creation_settles_record_and_receipt(
         config,
         agent_workspace_root_path(paths.storage_root, "leader"),
         execution_identity=identity,
-        delegation_executor=replace(default_delegation_executor(), run_direct_child=unused_child),
+        delegation_executor=replace(default_delegation_executor(), run_child=unused_child),
     )
     with tool_runtime_context(_delegate_runtime_context(config, paths, execution_identity=identity)):
         task = asyncio.create_task(toolkit.run_subagent(agent_name="child", task="Inspect"))

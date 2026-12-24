@@ -322,15 +322,8 @@ def decide_requirements(
     return list(requirements.values())
 
 
-def _start_run(
-    spec: AgentSpec,
-    record: AnyRunRecord,
-    ctx: RunContext,
-    hooks: LoopHooks,
-    *,
-    resuming: bool,
-) -> LoopHooks:
-    """Restore the model call budget before notifying the start hook."""
+def _restore_model_call_budget(spec: AgentSpec, record: AnyRunRecord, hooks: LoopHooks) -> LoopHooks:
+    """Set up the model call budget and count calls already recorded on the run."""
     budget = hooks.model_call_budget
     if budget is None and spec.max_model_calls_per_turn is not None:
         budget = ModelCallBudget(spec.max_model_calls_per_turn)
@@ -338,8 +331,6 @@ def _start_run(
     if budget is not None:
         budget.started = max(budget.started, record.model_calls or 0)
         record.model_calls = budget.started
-    if hooks.on_run_start is not None:
-        hooks.on_run_start(record, ctx, resuming=resuming)
     return hooks
 
 
@@ -407,7 +398,7 @@ async def drive_run[R: AnyRunRecord](  # noqa: C901, PLR0912
     run_closes = AsyncExitStack()
     run_closes.push_async_callback(close_toolkits, closes)  # Toolkit connections close last.
     try:
-        hooks = _start_run(spec, record, ctx, hooks, resuming=resumed is not None)
+        hooks = _restore_model_call_budget(spec, record, hooks)
         for call in (r.tool_execution.call for r in resumed or () if r.confirmation is False):
             yield ToolCompleted(call)
         tools, nested_host = await _prepare_run_tools(spec, ctx, record, hooks, closes, run_closes, started=started)

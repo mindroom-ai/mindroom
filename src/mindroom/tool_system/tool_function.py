@@ -283,7 +283,7 @@ class ToolFunction:
         return self.read_only and normalize_output_path_argument((arguments or {}).get(OUTPUT_PATH_ARGUMENT)) is None
 
     def planned_execution(self, call_id: str, arguments: dict[str, Any] | None) -> ToolExecution:
-        """Return the initial execution, with a result only if planning refuses the call.
+        """Create the execution record before the call runs.
 
         A call whose gate pauses its run starts paused. A confirmation an approval rule asks for stores
         ``POLICY_CONFIRMATION_APPROVAL_TYPE``, which decides how it is approved.

@@ -616,7 +616,6 @@ class _CallAgentCache:
             owns_run_tools=False,
             delegation_executor=DelegationExecutor(
                 run_child=run_delegated_child_response,
-                run_direct_child=run_delegated_child_response,
             ),
         )
         for toolkit in self.extra_toolkits:
@@ -793,7 +792,6 @@ async def build_call_tools(
                 provider=_TOOLS_ONLY_MODEL,
                 delegation_executor=DelegationExecutor(
                     run_child=run_delegated_child_response,
-                    run_direct_child=run_delegated_child_response,
                 ),
             ),
         ),

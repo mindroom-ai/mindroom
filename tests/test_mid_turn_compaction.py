@@ -31,7 +31,7 @@ from mindroom.event_journal.approval_calls import approval_arguments_digest
 from mindroom.helper_usage import HelperUsageOwner, helper_usage_owner_context
 from mindroom.history import compaction, mid_turn_compaction
 from mindroom.history.compaction import compact_running_turn
-from mindroom.history.compaction_status import carry_live_compaction_request, settle_compaction_at_loop_end
+from mindroom.history.compaction_status import settle_compaction_at_loop_end
 from mindroom.history.interrupted_replay import stored_turn_input
 from mindroom.history.mid_turn_compaction import mid_turn_compaction_hook
 from mindroom.history.replay import (
@@ -351,7 +351,6 @@ async def _run(
             before_dispatch=checkpoint.before_dispatch if checkpoint else None,
             optional_input=optional_input,
             after_turn=(consume,),
-            on_run_start=carry_live_compaction_request,
             on_loop_end=settle_compaction_at_loop_end,
         ),
         persist=persist,
@@ -1363,7 +1362,6 @@ async def test_approval_resume_consumes_seen_wake_but_not_its_new_receipt(
                 context=lambda run_id: loop_context(run_id=run_id),
                 hooks=LoopHooks(
                     before_request=(approval_receipt_hook, _before_each_request(force), hook),
-                    on_run_start=carry_live_compaction_request,
                     on_loop_end=settle_compaction_at_loop_end,
                 ),
                 persist=None,

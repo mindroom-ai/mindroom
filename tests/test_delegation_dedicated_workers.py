@@ -422,7 +422,7 @@ async def test_a_direct_child_runs_placed_in_its_own_worker(tmp_path: Path) -> N
         seen.append(placement_for_session(child.session_id))
         return "done"
 
-    executor = DelegationExecutor(run_child=run_child, run_direct_child=run_child)
+    executor = DelegationExecutor(run_child=run_child)
     with tool_runtime_context(_delegate_runtime_context(config, paths, execution_identity=_identity())):
         result = await _tools(config, paths, delegation_executor=executor).run_subagent(
             agent_name="code",

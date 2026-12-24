@@ -40,11 +40,9 @@ __all__ = [
     "DelegationChild",
     "DelegationExecutor",
     "DelegationTerminalStatus",
-    "DirectChildResponseRunner",
     "PersonaSourceKind",
     "SubagentPersona",
     "caller_tool_call_id",
-    "child_call_id",
     "child_card_id",
     "child_execution_identity",
     "child_scope",
@@ -425,13 +423,8 @@ def child_card_id(delegation_id: str, call_id: str) -> str:
     return f"{delegation_id}:{call_id}"
 
 
-def child_call_id(delegation_id: str, card_id: str) -> str:
-    """Return the child's own call id from the id ``child_card_id`` gave that call on the child's parent."""
-    return card_id.removeprefix(f"{delegation_id}:")
-
-
 class ChildResponseRunner(Protocol):
-    """Normal response envelope for a child running as a job, which can pause for approval."""
+    """Run a child in its own response envelope, whether inline or as a job."""
 
     async def __call__(
         self,
@@ -442,28 +435,12 @@ class ChildResponseRunner(Protocol):
         runtime_paths: RuntimePaths,
         refresh_scheduler: KnowledgeRefreshScheduler | None,
         paused: PausedRun | None = None,
+        supports_native_tool_approval: bool = True,
     ) -> str:
         """Execute a child response in its retained scope, reporting exact run IDs.
 
         ``paused`` supplies the stored first attempt when an approval continues it.
         """
-        ...
-
-
-class DirectChildResponseRunner(Protocol):
-    """Run a child inside its caller's tool call without pausing for approvals."""
-
-    async def __call__(
-        self,
-        child: DelegationChild,
-        *,
-        prompt: str,
-        config: Config,
-        runtime_paths: RuntimePaths,
-        refresh_scheduler: KnowledgeRefreshScheduler | None,
-        supports_native_tool_approval: bool,
-    ) -> str:
-        """Execute the child response in its own session."""
         ...
 
 
@@ -495,5 +472,4 @@ class DelegationExecutor:
     """Execution callbacks supplied by the caller for the delegation paths its build supports."""
 
     run_child: ChildResponseRunner
-    run_direct_child: DirectChildResponseRunner
     build_job: _DelegationJobBuilder | None = None

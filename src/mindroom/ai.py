@@ -156,7 +156,7 @@ from mindroom.turn_restrictions import restamp_derived_turn_restrictions
 from mindroom.usage.turn import with_prior_usage
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
+    from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterator, Mapping
     from pathlib import Path
 
     from mindroom.agent_cli.turn import ContextDocument
@@ -171,7 +171,7 @@ if TYPE_CHECKING:
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
     from mindroom.llm.events import RunEvent
     from mindroom.llm.provider import ModelProvider, ModelRequest, ModelSelected
-    from mindroom.llm.runs import AnyRunRecord, ProviderCalls, ToolExecution
+    from mindroom.llm.runs import AnyRunRecord, ProviderCalls
     from mindroom.llm.usage import Decoded
     from mindroom.owner_run_options import OwnerRunEffects
     from mindroom.reply_ai_run_progress import ReplyAiRunProgress
@@ -416,22 +416,11 @@ def _attempt_run_metadata_builder(
     )
 
 
-def _track_stream_tool_started(state: _StreamingAttemptState, event: ToolStarted) -> bool:
-    """Record a started tool call's trace; return False for a call the stream already announced."""
+def _track_stream_tool_started(state: _StreamingAttemptState, event: ToolStarted) -> None:
+    """Record a started tool call's trace and count it once."""
     _, trace_entry = state.tool_tracker.start(event.call, origin=event.origin)
-    if trace_entry is None:
-        return False
-    state.observed_tool_calls += 1
-    return True
-
-
-def _materialize_paused_agent_tool_events(
-    state: _StreamingAttemptState,
-    tools: Sequence[ToolExecution],
-) -> tuple[ToolStarted, ...]:
-    """Return the tool-start events of paused calls the stream has not announced yet."""
-    events = (ToolStarted(tool.call) for tool in tools)
-    return tuple(event for event in events if _track_stream_tool_started(state, event))
+    if trace_entry is not None:
+        state.observed_tool_calls += 1
 
 
 def _stream_completed_without_visible_output(state: _StreamingAttemptState, record: AnyRunRecord) -> bool:
@@ -1024,8 +1013,7 @@ def build_turn_agent(
         required_tool_names=required_tool_names,
         owner_tool_offers=(goal_offer,) if goal_offer is not None else owner_effects.owner_tool_offers,
         delegation_executor=DelegationExecutor(
-            run_child=run_delegated_child_response,
-            run_direct_child=partial(
+            run_child=partial(
                 run_delegated_child_response,
                 correlation_id=ctx.correlation_id,
                 tool_function_filter=ctx.tool_function_filter,
@@ -1500,8 +1488,7 @@ def _restore_paused_agent_output(state: _StreamingAttemptState, paused: PausedRu
             continue
         if tool.is_paused or tool.result is not None or tool.is_error is not None:
             _track_stream_tool_started(state, ToolStarted(tool.call))
-            # A delegation answered on an earlier leg stays paused with its answer until the whole batch has one.
-            if not tool.is_paused or tool.result is not None:
+            if not tool.is_paused:
                 state.tool_tracker.complete(tool.call)
 
 
@@ -2092,8 +2079,6 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
                 record,
                 toolkit_owners=tool_owners_by_agent(prepared_run.build),
             )
-            for tool_event in _materialize_paused_agent_tool_events(state, paused_attempt.tools):
-                yield tool_event
             yield AttemptResolved(
                 replace(
                     paused_attempt,

@@ -222,10 +222,9 @@ def hydrate_team_member_runs(
 ) -> TeamRunRecord:
     """Restore member runs onto a reloaded team record.
 
-    ``ended_member_runs`` is never stored on the team row itself, so a reloaded paused run starts without pre-pause
-    member rows. Hydrating it once from the session's stored child rows gives both live progress and final
-    ``TeamAttempt.metadata_content`` one deduplicated member set matching an in-memory ``continue_team``; paused
-    members being resumed keep their run ID so ``_MemberRuns._persist`` replaces them in place when they finish.
+    The team row does not store ``ended_member_runs``. Restore it from the session's member rows for live and
+    final usage. Resumed members keep their run IDs so persistence can replace their paused rows without counting
+    the same runs twice.
     """
     by_id: dict[str, RunRecord] = {
         row.run_id: row for row in session_runs if isinstance(row, RunRecord) and row.parent_run_id == persisted.run_id

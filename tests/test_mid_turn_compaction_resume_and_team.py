@@ -450,15 +450,12 @@ async def test_manual_compaction_at_model_call_limit_is_saved_as_skipped(
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("resume_probe")
-@pytest.mark.parametrize("live", [False, True], ids=["persisted", "live"])
 async def test_compaction_requested_by_code_mode_with_sibling_approval(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     summary_calls: SummaryCalls,
-    *,
-    live: bool,
 ) -> None:
-    """A live loop keeps the queue from code mode, but a saved approval skips it."""
+    """A saved approval reports losing a compaction request made inside Code Mode before the pause."""
     pytest.importorskip("pydantic_monty")
     model = ScriptedModel(
         [
@@ -503,27 +500,17 @@ async def test_compaction_requested_by_code_mode_with_sibling_approval(
     assert MID_TURN_COMPACTION_QUEUED_TEXT in script.get_content_string()
 
     [stored] = agent.stored_runs()
-    if live:
-        events = _resume_loop_events(agent, paused, ResumeDecisions(approved=_approved(paused)), ctx)
-        [finished] = [event.record async for event in events if isinstance(event, RunFinished)]
-    else:
-        finished = await _resume(agent, stored, identity=identity)
+    finished = await _resume(agent, stored, identity=identity)
 
     assert finished.status is RunStatus.completed
     first, resumed = model.requests
     notices = [message for message in resumed.messages if is_compaction_status_message(message)]
-    if live:
-        assert not notices
-        assert _summaries(resumed.messages)
-        [summary_input] = summary_calls.inputs
-        assert MID_TURN_COMPACTION_QUEUED_TEXT in summary_input
-    else:
-        assert not summary_calls.inputs
-        [notice] = notices
-        assert _PAUSE_SKIP in notice.get_content_string()
-        assert resumed.messages[: len(first.messages)] == first.messages
-        [resumed_script] = [message for message in resumed.messages if message.tool_name == "code_mode"]
-        assert resumed_script.content == script.content
+    assert not summary_calls.inputs
+    [notice] = notices
+    assert _PAUSE_SKIP in notice.get_content_string()
+    assert resumed.messages[: len(first.messages)] == first.messages
+    [resumed_script] = [message for message in resumed.messages if message.tool_name == "code_mode"]
+    assert resumed_script.content == script.content
 
 
 @pytest.mark.asyncio

@@ -398,20 +398,9 @@ def plan_tool_batch(
         if is_goal_start(function) and (refusal := _goal_start_refusal(function, arguments or {}, len(tool_calls))):
             calls.append(_refused(call_id, function.name, refusal, arguments, counts=True))
             continue
-        calls.append(_plan_call(function, call_id, arguments, index))
+        execution = function.planned_execution(call_id, arguments)
+        calls.append(PlannedCall(function=function, execution=execution, index=index))
     return ToolBatch(calls=tuple(calls), refused_for_failures=tuple(refused_for_failures))
-
-
-def _plan_call(
-    function: ToolFunction,
-    call_id: str,
-    arguments: dict[str, Any] | None,
-    index: int,
-) -> PlannedCall | RefusedCall:
-    execution = function.planned_execution(call_id, arguments)
-    if execution.is_error:
-        return RefusedCall(execution=execution, answer=tool_result_message(execution), counts=True)
-    return PlannedCall(function=function, execution=execution, index=index)
 
 
 def answered_tool_batch(answers: Sequence[Message]) -> ToolBatch:
