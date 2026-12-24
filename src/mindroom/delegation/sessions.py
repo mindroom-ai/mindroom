@@ -34,7 +34,6 @@ if TYPE_CHECKING:
 
 __all__ = [
     "SUBAGENT_BUSY",
-    "SUBAGENT_PREFIX_PATTERN",
     "SUBAGENT_STORAGE_CHANGED",
     "PausedChildTools",
     "SubagentSessionError",
@@ -53,7 +52,6 @@ _UNAVAILABLE = "Subagent ID is not available in this conversation."
 SUBAGENT_STORAGE_CHANGED = "Subagent storage scope changed; start a new subagent."
 SUBAGENT_BUSY = "Subagent is busy or awaiting approval. Finish its current turn before sending a follow-up."
 _SUBAGENT_ID_PATTERN = re.compile(r"[a-f0-9]{32}")
-SUBAGENT_PREFIX_PATTERN = re.compile(r"[a-f0-9]{8,31}")
 _LOOKUP_PATTERN = re.compile(r"[a-f0-9]{8}[a-f0-9-]{0,28}")
 
 
@@ -230,20 +228,14 @@ async def load_subagent(
 async def load_retained_subagent_turn(
     child: DelegationChild,
     runtime_paths: RuntimePaths,
-    *,
-    owner: ToolExecutionIdentity | None = None,
 ) -> DelegationChild | None:
-    """Read the latest attempt for this turn, verifying ownership for untrusted waits."""
+    """Read the latest attempt for an already-authorized child turn."""
     path = _path(child.subagent_id, runtime_paths)
 
     def read() -> DelegationChild | None:
         if not path.exists():
             return None
-        retained = (
-            _read(path, owner)
-            if owner is not None
-            else DelegationChild.from_dict(json.loads(path.read_text())["child"])
-        )
+        retained = DelegationChild.from_dict(json.loads(path.read_text())["child"])
         return retained if retained.delegation_id == child.delegation_id else None
 
     return await asyncio.to_thread(read)

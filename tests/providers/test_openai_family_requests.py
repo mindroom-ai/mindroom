@@ -1092,7 +1092,6 @@ async def test_a_turn_after_an_approved_run_finished_continues_the_chain_it_left
                 build_resume_request(paused=stored.messages, summary=None, history=[]),
                 approved=[approval],
                 denied={},
-                external_results={},
                 context=lambda run_id: context(run_id=run_id),
                 hooks=LoopHooks(before_request=(approval_receipt_hook,)),
                 persist=None,

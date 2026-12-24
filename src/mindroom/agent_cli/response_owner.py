@@ -27,8 +27,6 @@ if TYPE_CHECKING:
     from mindroom.agent_cli.turn import ContextDocument
     from mindroom.agent_loop.build import AgentBuild
     from mindroom.agent_loop.spec import RunContext
-    from mindroom.delegation.state import ChildResponseRunner
-    from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
     from mindroom.llm.runs import RunRecord
     from mindroom.response_turn import ResponseTurnContext
     from mindroom.run_storage import RunStorage
@@ -145,10 +143,8 @@ def bind_response_owner(
     context_documents: Mapping[str, ContextDocument],
     output_file_policy: ToolOutputFilePolicy | None,
     delegation_depth: int,
-    refresh_scheduler: KnowledgeRefreshScheduler | None,
     reload_ends_run: bool,
     sandbox_only: bool = False,
-    run_child: ChildResponseRunner | None = None,
 ) -> LiveTurnTools:
     """Register the response's owner and grant on its first attempt, or rebind its catalog after a rebuild.
 
@@ -202,9 +198,7 @@ def bind_response_owner(
         context=context_documents,
         output_file_policy=output_file_policy,
         delegation_depth=delegation_depth,
-        refresh_scheduler=refresh_scheduler,
         sandbox_only=sandbox_only,
-        run_child=run_child,
     )
     if sandbox_only:
         lifetime.register(new_owner, None)

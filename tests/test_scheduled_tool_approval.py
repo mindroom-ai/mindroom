@@ -2536,7 +2536,7 @@ async def test_scheduled_worker_admission_gets_the_spent_placement_binding(
     auxiliary: bool,
 ) -> None:
     """Spend an actual scheduled worker card and carry its exact placement into the live call."""
-    from mindroom.approval.placement import approval_tool_digest  # noqa: PLC0415
+    from mindroom.approval.placement import _approval_tool_digest  # noqa: PLC0415
 
     class Shell(Toolkit):
         def __init__(self) -> None:
@@ -2589,7 +2589,7 @@ async def test_scheduled_worker_admission_gets_the_spent_placement_binding(
         assert checked == [
             (
                 None,
-                approval_tool_digest(
+                _approval_tool_digest(
                     binding.tool_name,
                     json.loads(binding.arguments_json),
                     manager.runtime_paths,
@@ -2798,7 +2798,6 @@ async def test_an_expired_scheduled_matrix_send_can_be_approved_at_firing(
                     [],
                     approved=ready.calls,
                     denied={},
-                    external_results={},
                     context=loop.context,
                     hooks=NO_HOOKS,
                     persist=None,

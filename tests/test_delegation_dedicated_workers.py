@@ -14,10 +14,9 @@ from mindroom.config.agent import AgentConfig
 from mindroom.constants import resolve_runtime_paths
 from mindroom.custom_tools.delegate import DelegateTools
 from mindroom.delegation.lifecycle import child_run_context, prepare_child_turn, start_child_turn
-from mindroom.delegation.state import DelegationChild, DelegationExecutor, DelegationState
+from mindroom.delegation.state import DelegationChild, DelegationExecutor
 from mindroom.delegation.targets import resolve_fresh_target
 from mindroom.delegation.workers import child_placement, dedicated_worker_refusal
-from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.runtime_context import current_execution_identity, tool_runtime_context
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, agent_workspace_root_path
@@ -30,7 +29,7 @@ from tests.delegation_helpers import (
     _delegate_runtime_context,
     default_delegation_executor,
     direct_failure_text,
-    native_delegation_config,
+    inline_delegation_config,
     respond,
 )
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
@@ -70,7 +69,7 @@ def _paths(tmp_path: Path, env: dict[str, str]) -> RuntimePaths:
 
 def _config(paths: RuntimePaths, *, allowed: bool = True) -> Config:
     config = with_responder_access(
-        native_delegation_config(
+        inline_delegation_config(
             {
                 "leader": AgentConfig(
                     display_name="Leader",
@@ -417,44 +416,6 @@ def test_child_snapshot_without_worker_fields_runs_on_its_normal_worker(tmp_path
 
 
 @pytest.mark.asyncio
-async def test_a_native_child_calls_its_tools_placed_in_its_own_worker(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The tools of a child started with dedicated_worker run placed in that child's worker, and only during its run."""
-    paths = _paths(tmp_path, _KUBERNETES)
-    config = _config(paths)
-    PlacementProbeTools.seen.clear()
-    leader = ScriptedModel(
-        [
-            calls(
-                tool_call(
-                    "run_subagent",
-                    "delegate-0",
-                    agent_name="code",
-                    task="Probe",
-                    dedicated_worker=True,
-                    resource_profile="large",
-                ),
-            ),
-            answer("Parent done"),
-        ],
-    )
-    code = ScriptedModel([calls(tool_call("probe", "probe-0")), answer("Probed")])
-    ScriptedAgents({"leader": leader, "code": code}).install(monkeypatch)
-
-    with registered_toolkit("placement_probe", PlacementProbeTools):
-        await respond("leader", "delegate", config=config, runtime_paths=paths, identity=_identity(), run_id="parent")
-
-    run = create_session_storage("leader", config, paths, _identity()).get_run("parent")
-    assert run is not None
-    [child] = DelegationState.from_metadata(run.metadata).children
-    assert (child.dedicated_worker, child.worker_resource_profile) == (True, "large")
-    assert PlacementProbeTools.seen == [DedicatedWorkerPlacement(child.subagent_id, "large")]
-    assert placement_for_session(child.session_id) is None
-
-
-@pytest.mark.asyncio
 async def test_a_direct_child_runs_placed_in_its_own_worker(tmp_path: Path) -> None:
     """The direct adapter forwards the choice and runs the child placed in its worker."""
     paths = _paths(tmp_path, _DOCKER)
@@ -465,7 +426,7 @@ async def test_a_direct_child_runs_placed_in_its_own_worker(tmp_path: Path) -> N
         seen.append(placement_for_session(child.session_id))
         return "done"
 
-    executor = DelegationExecutor(run_child=run_child, run_direct_child=run_child)
+    executor = DelegationExecutor(run_child=run_child)
     with tool_runtime_context(_delegate_runtime_context(config, paths, execution_identity=_identity())):
         result = await _tools(config, paths, delegation_executor=executor).run_subagent(
             agent_name="code",
@@ -501,3 +462,40 @@ async def test_a_background_child_records_its_choice(tmp_path: Path) -> None:
 
     [child] = jobs
     assert (child.dedicated_worker, child.worker_resource_profile) == (True, "small")
+
+
+@pytest.mark.asyncio
+async def test_an_inline_child_calls_its_tools_placed_in_its_own_worker(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The tools of a child started with dedicated_worker run placed in that child's worker, and only during its run."""
+    paths = _paths(tmp_path, _KUBERNETES)
+    config = _config(paths)
+    PlacementProbeTools.seen.clear()
+    leader = ScriptedModel(
+        [
+            calls(
+                tool_call(
+                    "run_subagent",
+                    "delegate-0",
+                    agent_name="code",
+                    task="Probe",
+                    dedicated_worker=True,
+                    resource_profile="large",
+                ),
+            ),
+            answer("Parent done"),
+        ],
+    )
+    code = ScriptedModel([calls(tool_call("probe", "probe-0")), answer("Probed")])
+    ScriptedAgents({"leader": leader, "code": code}).install(monkeypatch)
+
+    with registered_toolkit("placement_probe", PlacementProbeTools):
+        await respond("leader", "delegate", config=config, runtime_paths=paths, identity=_identity(), run_id="parent")
+
+    [handle] = (paths.storage_root / "subagent_sessions").glob("*.json")
+    child = DelegationChild.from_dict(json.loads(handle.read_text())["child"])
+    assert (child.dedicated_worker, child.worker_resource_profile) == (True, "large")
+    assert PlacementProbeTools.seen == [DedicatedWorkerPlacement(child.subagent_id, "large")]
+    assert placement_for_session(child.session_id) is None

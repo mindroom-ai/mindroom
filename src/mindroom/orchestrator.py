@@ -50,7 +50,6 @@ from mindroom.budgets.monitor import BudgetMonitor
 from mindroom.config.resolution import memory_plugin_selectors
 from mindroom.config.runtime import validate_tool_registry
 from mindroom.constants import ROUTER_AGENT_NAME, tracking_dir
-from mindroom.delegation.recovery import cancel_approval_delegations
 from mindroom.desktop.identity import controller_identity_for_live_bot
 from mindroom.desktop.share_publication import run_desktop_pairing_share_publication
 from mindroom.egress_broker.env import egress_broker_enabled
@@ -675,12 +674,6 @@ class _MultiAgentOrchestrator:
             owner_absent=lambda: not self.config.needs_owner_account(),
             entity_permanently_unavailable=self.fleet.is_disabled,
             recover_unavailable_final=self._recover_unavailable_final,
-            cancel_delegations=lambda continuation, reason: cancel_approval_delegations(
-                continuation,
-                config=self.config,
-                runtime_paths=self.runtime_paths,
-                reason=reason,
-            ),
         )
         self._startup_maintenance = StartupMaintenanceController(
             setup_rooms_and_memberships=self._setup_startup_rooms_and_memberships,

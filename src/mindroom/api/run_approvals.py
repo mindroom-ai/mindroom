@@ -14,7 +14,7 @@ from mindroom.approval.response import identify_approval_tools, plan_approval_ca
 from mindroom.approval.tool_owners import required_approval_tool_names
 from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.redaction import REDACTION_FAILED
-from mindroom.response_turn import PausedAnswer, PausedRun, own_approved_calls
+from mindroom.response_turn import PausedAnswer, PausedRun
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.turn_model import ModelScope, resolve_turn_model
 
@@ -110,7 +110,7 @@ async def resume_approved_turn(
     """Rebuild the paused turn and check current toolkit access."""
     required = await required_approval_tool_names(
         identity.agent_name,
-        own_approved_calls(record, calls),
+        tuple(call for call in calls if call.approved),
         config=config,
         runtime_paths=paths,
         tools=config_plugins(config, paths).tools,

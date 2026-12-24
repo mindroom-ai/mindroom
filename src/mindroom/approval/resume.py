@@ -1,15 +1,10 @@
-"""Resume a persisted paused agent run on the agent loop, as an approval or a delegation continues it.
-
-A resume replays the stored history a replay plan selects and continues the paused request with the decisions on
-exactly the calls it waits for; the loop refuses anything but exact coverage of those calls before it runs any of
-them. Both approval resumes and live delegation continuations call ``resume_from_session`` with their replay plan.
-"""
+"""Resume a persisted agent run with approval decisions and its selected history replay."""
 
 from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING
 
 from mindroom.agent_loop.run import resume_agent
 from mindroom.agent_loop.spec import RunContext
@@ -20,8 +15,6 @@ from mindroom.history.request_messages import build_resume_request, replayed_his
 from mindroom.history.tool_output_lookup import bind_tool_output_reader
 from mindroom.llm.request_context import RequestAttribution
 from mindroom.response_turn import stream_with_llm_request_log_context
-from mindroom.run_storage import TerminalRecord
-from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.context_scope import get_tool_runtime_context
 
 if TYPE_CHECKING:
@@ -45,37 +38,16 @@ if TYPE_CHECKING:
     from mindroom.llm.runs import AnyRunRecord, RunRecord, RunRequirement
     from mindroom.run_storage import RunStorage
 
-type ResumeEvents = Callable[[RunEvent], None]
-
 
 @dataclass(frozen=True, slots=True)
 class ResumeDecisions:
-    """What one resume answers: the approved calls, the denied calls with the reasons given, and the external results.
+    """The approved calls and the denied calls with their reasons.
 
-    A denial's reason is None or empty when the requester gave none; the denied run records its default note.
-    ``external_results`` holds what an externally executed call (a delegation) returned, by the member whose run
-    waits for it, None for the run's own call, and the call id.
+    A denial without a reason uses the default note.
     """
 
     approved: tuple[ApprovalCall, ...] = ()
     denied: Mapping[str, str | None] = field(default_factory=dict)
-    external_results: Mapping[tuple[str | None, str], str] = field(default_factory=dict)
-
-
-class ContinueRun[R: AnyRunRecord](Protocol):
-    """How the delegation driver continues a paused parent run with its children's results.
-
-    ``storage`` is where the run's row lives, which the driver also writes the run's delegation state to.
-    """
-
-    @property
-    def storage(self) -> RunStorage:
-        """Where the paused run's row lives."""
-        ...
-
-    def events(self, paused: R, decisions: ResumeDecisions) -> AsyncIterator[RunEvent]:
-        """Resume ``paused`` with ``decisions``; the stream ends with ``RunFinished`` and the run's terminal record."""
-        ...
 
 
 def approval_decisions(
@@ -192,10 +164,6 @@ def resume_from_session(
         request,
         approved=decisions.approved,
         denied=decisions.denied,
-        # An agent's run waits only for calls of its own; a result naming a member answers none of them.
-        external_results={
-            call_id: result for (member, call_id), result in decisions.external_results.items() if member is None
-        },
         context=context,
         hooks=hooks,
         persist=persist,
@@ -233,30 +201,9 @@ def with_resumed_turn_log_context[EventT](
     return stream_with_llm_request_log_context(events, request_context=attribution)
 
 
-async def forward_resume[R: AnyRunRecord](
-    events: AsyncIterator[RunEvent],
-    on_event: ResumeEvents | None,
-    *,
-    paused: R,
-) -> R:
-    """Drain the resume of ``paused``, handing ``on_event`` every event but a completed or paused record; return it.
-
-    A failed resume's record reaches ``on_event`` before its failure propagates, as its stream ended with it.
-    """
-    finished = TerminalRecord(type(paused))
-    async with closing_async_stream(events):
-        async for event in events:
-            if not finished.collect(event) and on_event is not None:
-                on_event(event)
-    return finished.terminal(paused.run_id)
-
-
 __all__ = [
-    "ContinueRun",
     "ResumeDecisions",
-    "ResumeEvents",
     "approval_decisions",
-    "forward_resume",
     "resume_from_session",
     "resume_inputs",
     "with_resumed_turn_log_context",

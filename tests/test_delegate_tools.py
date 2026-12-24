@@ -144,7 +144,7 @@ class TestDelegateTools:
         else:
             with (
                 tool_runtime_context(_delegate_runtime_context(config, runtime_paths)),
-                pytest.raises(RuntimeError, match="Direct delegation requires a direct child response runner"),
+                pytest.raises(RuntimeError, match="Direct delegation requires a child response runner"),
             ):
                 await tools.run_subagent(agent_name="code", task="Do work")
 
