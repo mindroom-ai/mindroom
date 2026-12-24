@@ -13,7 +13,7 @@ import time
 from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass, field, replace
 from typing import TYPE_CHECKING, Any
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock
 
 import pytest
 from structlog.testing import capture_logs
@@ -506,7 +506,7 @@ async def test_a_subagent_a_restart_stopped_continues_from_its_own_calls_and_its
 @pytest.mark.parametrize(
     ("origin", "correlation", "refusal"),
     [
-        (None, "human:123", None),
+        (None, "human:123", "direct agent turn"),
         ("job_follow_up", "human:123", "unattended automation"),
         (None, "workflow:abc", "background script or workflow"),
     ],
@@ -516,7 +516,7 @@ async def test_a_continued_child_keeps_the_turn_that_delegated_it(
     monkeypatch: pytest.MonkeyPatch,
     origin: str | None,
     correlation: str,
-    refusal: str | None,
+    refusal: str,
 ) -> None:
     """A restarted child keeps its parent's provenance, including the restrictions on script_check authoring."""
     started, held = _held_child()
@@ -533,13 +533,8 @@ async def test_a_continued_child_keeps_the_turn_that_delegated_it(
             context.message_received_depth,
         )
         seen.append(provenance)
-        orchestrator = MagicMock()
-        policy_context = replace(context, orchestrator=orchestrator)
-        if refusal is None:
-            assert _require_script_check_authoring(policy_context) is orchestrator.script_runtime.tool_manager
-        else:
-            with pytest.raises(ReactiveTriggerStoreError, match=refusal):
-                _require_script_check_authoring(policy_context)
+        with pytest.raises(ReactiveTriggerStoreError, match=refusal):
+            _require_script_check_authoring(context)
 
     config = delegating_config(child_tools=["triggers", "script"])
     conversation = _Conversation(tmp_path, monkeypatch, config=config)
