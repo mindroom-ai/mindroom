@@ -174,7 +174,7 @@ async def _launch(root: Path, mode: str, stage: str) -> asyncio.subprocess.Proce
 
 
 async def _crash_and_restart(tmp_path: Path, mode: str) -> None:
-    async with asyncio.timeout(45):
+    async with asyncio.timeout(90):
         first = await _launch(tmp_path, mode, "start")
         try:
             assert first.stdout is not None

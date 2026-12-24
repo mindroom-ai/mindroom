@@ -116,6 +116,7 @@ __all__ = [
 ]
 
 logger = get_logger(__name__)
+_ACCESS_WAIT_SECONDS = 600  # Room grants may never resolve without Matrix.
 
 
 router = APIRouter(prefix="/v1", tags=["OpenAI Compatible"])
@@ -450,7 +451,7 @@ async def wait_for_agent_access(
     """Wait for a retained run's room grant, which might never resolve on a server without Matrix."""
     refresh = app_state(app).runtime.refresh_agent_reply_memberships_when_needed
     try:
-        async with asyncio.timeout(600):
+        async with asyncio.timeout(_ACCESS_WAIT_SECONDS):
             while True:
                 config = current_config(app, paths)
                 if config is None or not agent_is_offered(agent, config):

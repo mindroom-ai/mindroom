@@ -50,9 +50,11 @@ async def wait_ended(store: ApiRunStore, row: ApiRun) -> ApiRun:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("priced", [True, False], ids=["priced", "unpriced"])
 async def test_service_runs_one_agent_and_records_its_answer_and_calls(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    priced: bool,
 ) -> None:
     """An independent task produces numbered messages and tool events, and settles the bill once."""
     paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "data")
@@ -65,7 +67,10 @@ async def test_service_runs_one_agent_and_records_its_answer_and_calls(
     )
     install_model_providers(monkeypatch, {"default": model})
     app = openai_compat_app(paths)
-    publish_api_config(app, run_config())
+    config = run_config()
+    if not priced:
+        config.models["default"].pricing = None
+    publish_api_config(app, config)
     store = EventJournalStore.open_sqlite(tmp_path / "journal.sqlite3")
     service = RunService(app, paths, store.api_runs)
     try:
@@ -76,7 +81,7 @@ async def test_service_runs_one_agent_and_records_its_answer_and_calls(
             ended = await wait_ended(store.api_runs, row)
             assert ended.state == "completed", ended.error
             assert ended.output == "I will read it.\n\nAll done."
-            assert ended.cost_usd == pytest.approx(0.0004)
+            assert ended.cost_usd == (pytest.approx(0.0004) if priced else None)
             events = await store.api_runs.events(row.id, 0)
             assert [event.kind for event in events] == ["message", "tool_started", "tool_finished", "message", "ended"]
             assert [event.number for event in events] == list(range(1, 6))
@@ -88,9 +93,11 @@ async def test_service_runs_one_agent_and_records_its_answer_and_calls(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("priced", [True, False], ids=["priced", "unpriced"])
 async def test_service_shutdown_leaves_run_and_restart_carries_cost(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    priced: bool,
 ) -> None:
     """Shutting down leaves work to the next owner; the first tool and its spend are retained."""
     paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "data")
@@ -106,7 +113,10 @@ async def test_service_shutdown_leaves_run_and_restart_carries_cost(
     )
     install_model_providers(monkeypatch, {"default": first})
     app = openai_compat_app(paths)
-    publish_api_config(app, run_config())
+    config = run_config()
+    if not priced:
+        config.models["default"].pricing = None
+    publish_api_config(app, config)
     store = EventJournalStore.open_sqlite(tmp_path / "journal.sqlite3")
     original, resumed = RunService(app, paths, store.api_runs), RunService(app, paths, store.api_runs)
     try:
@@ -124,7 +134,7 @@ async def test_service_shutdown_leaves_run_and_restart_carries_cost(
             ended = await wait_ended(store.api_runs, row)
             assert ended.state == "completed", ended.error
             assert ended.restarts == 1
-            assert ended.cost_usd == pytest.approx(0.0004)
+            assert ended.cost_usd == (pytest.approx(0.0004) if priced else None)
             events = await store.api_runs.events(row.id, 0)
             assert [event.kind for event in events] == [
                 "tool_started",

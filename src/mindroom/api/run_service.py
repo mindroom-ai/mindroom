@@ -9,6 +9,7 @@ from functools import partial
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
+from mindroom import run_metadata_keys as keys
 from mindroom.ai import ai_response
 from mindroom.ai_run_metadata import reply_cost_usd
 from mindroom.api.app_state import app_state
@@ -31,7 +32,6 @@ from mindroom.llm.usage import RunMetrics
 from mindroom.logging_config import get_logger
 from mindroom.redaction import redact_sensitive_text
 from mindroom.response_turn import TurnSinks
-from mindroom.run_metadata_keys import CONTINUED_RUNS_METADATA_KEY, MATRIX_SOURCE_EVENT_IDS_METADATA_KEY
 from mindroom.tool_system.call_record import recording_tool_calls
 from mindroom.tool_system.context_scope import detached_requester_context
 from mindroom.tool_system.events import ToolTraceEntry, format_tool_combined
@@ -141,6 +141,7 @@ class _Ending:
     output: str | None = None
     error: str | None = None
     cost: float | None = None
+    budget_cost: float | None = None
 
 
 def _recover(
@@ -148,28 +149,27 @@ def _recover(
     config: Config,
     paths: RuntimePaths,
     identity: ToolExecutionIdentity,
-) -> tuple[InterruptedTurn, float | None, str | None]:
+) -> tuple[InterruptedTurn, float | None, bool, str | None]:
     scope = HistoryScope("agent", row.agent)
     store = create_scope_session_storage(scope=scope, config=config, runtime_paths=paths, execution_identity=identity)
     attempt = recover_interrupted_turn(store, row.session_id, scope, {row.id}, natively=True)
     records = [record for record in store.list_runs(row.session_id) if record.run_id in attempt.attempts]
     calls = {call.provider_attempt_id: call for record in records for call in record.provider_calls}
-    cost, _, _ = price_run_usage(
+    cost, unknown, _ = price_run_usage(
         sum(attempt.usage.values(), RunMetrics()),
         calls.values(),
         model_provider=None,
         model_id=None,
         prices=model_prices(config),
-        unpriced_as_zero=True,
     )
     for record in reversed(records):
         if record.status is RunStatus.completed and not is_recovered_run(record) and record.content is not None:
-            return attempt, cost, record.content
-    return attempt, cost, None
+            return attempt, cost, unknown, record.content
+    return attempt, cost, unknown, None
 
 
 def _total_cost(model_cost: float | None, receipts: SubagentCost) -> float | None:
-    return (model_cost or 0.0) + received if (received := receipts.usd) is not None else model_cost
+    return None if model_cost is None or receipts.unknown else model_cost + (receipts.usd or 0)
 
 
 @dataclass(slots=True)
@@ -271,8 +271,8 @@ class RunService:
             )
             if number is not None:
                 live.last_event = number
-                started_at = datetime.fromisoformat(row.created_at)
-                app_state(self.app).runtime.budget_monitor.response_finished(row.requester_id, ending.cost, started_at)
+                monitor = app_state(self.app).runtime.budget_monitor
+                monitor.response_finished(row.requester_id, ending.budget_cost, datetime.fromisoformat(row.created_at))
         except Exception:
             logger.exception("Couldn't settle API run", run_id=row.id)
         finally:
@@ -284,8 +284,7 @@ class RunService:
     async def _attempt(self, live: _LiveRun, *, cancelled: bool = False) -> _Ending:
         row = live.row
         config_provider = partial(current_config, self.app, self.paths)
-        config = config_provider()
-        if config is None:
+        if (config := config_provider()) is None:
             return _Ending("failed", error="Runtime configuration is unavailable")
         identity = build_tool_execution_identity(
             channel="openai_compat",
@@ -300,7 +299,7 @@ class RunService:
         attempt = await self._resume(live, config, identity, cancelled=cancelled)
         if isinstance(attempt, _Ending):
             return attempt
-        prompt, metadata, prior_cost, model_calls = attempt
+        prompt, metadata, prior_cost, prior_unknown, model_calls = attempt
         access = await wait_for_agent_access(self.app, row.agent, row.requester_id, self.paths)
         if isinstance(access, str):
             return _Ending("failed", error=access, cost=prior_cost)
@@ -313,16 +312,17 @@ class RunService:
             with recording_tool_calls(_Calls(live, config.defaults.tool_trace_preview.to_limits())):
                 result = await ai_response(turn, self.paths, config, sinks=sinks, on_update=live.prose)
         await live.flush()
-        cost = _total_cost(
-            reply_cost_usd(result.run_metadata, completed=result.completed is not None),
-            result.subagent_cost,
-        )
-        if result.completed is not None:
-            return _Ending("completed", output=result.text, cost=cost)
+        wire = result.run_metadata
+        complete = result.completed is not None
+        budget_cost = reply_cost_usd(wire, completed=complete)
+        unknown = prior_unknown or wire.get(keys.AI_RUN_METADATA_KEY, {}).get("cost_unknown", False)
+        cost = _total_cost(None if unknown else reply_cost_usd(wire, completed=False), result.subagent_cost)
+        if complete:
+            return _Ending("completed", output=result.text, cost=cost, budget_cost=budget_cost)
         error = "Agent execution failed"
         if result.failed:
             error = redact_sensitive_text(failure_text(result.failed.reply.error))
-        return _Ending("failed", error=error, cost=cost if cost is not None else prior_cost)
+        return _Ending("failed", error=error, cost=cost, budget_cost=budget_cost)
 
     async def _resume(
         self,
@@ -331,23 +331,24 @@ class RunService:
         identity: ToolExecutionIdentity,
         *,
         cancelled: bool,
-    ) -> tuple[str, dict, float | None, int] | _Ending:
+    ) -> tuple[str, dict, float | None, bool, int] | _Ending:
         row = live.row
-        prompt, metadata = row.input, {MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: [row.id]}
+        prompt, metadata = row.input, {keys.MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: [row.id]}
         if not (row.restarts or cancelled or row.cancel_requested):
-            return prompt, metadata, None, 0
-        attempt, model_cost, answer = await run_blocking_until_complete(_recover, row, config, self.paths, identity)
+            return prompt, metadata, None, False, 0
+        recovered = await run_blocking_until_complete(_recover, row, config, self.paths, identity)
+        attempt, model_cost, unknown_cost, answer = recovered
         receipts = carried_subagent_cost(attempt.ran, {}, SubagentCost.from_metadata(*attempt.ran.values()))
-        cost = _total_cost(model_cost, receipts)
+        cost = _total_cost(None if unknown_cost else model_cost, receipts)
         if cancelled or row.cancel_requested:
-            return _Ending("cancelled", cost=cost)
+            return _Ending("cancelled", cost=cost, budget_cost=model_cost)
         unknown = await self.store.unknown_calls(row, restarting=True)
         await live.emit("restarted", {"unknown_calls": unknown})
         events = await self.store.events(row.id, 0, row.last_event)
         if answer is not None:
             if answer and not any(e.kind == "message" and e.data["text"] == answer for e in events):
                 await live.emit("message", {"text": answer})
-            return _Ending("completed", output=answer, cost=cost)
+            return _Ending("completed", output=answer, cost=cost, budget_cost=model_cost or 0.0)
         if row.idle_restarts > 5:
             return _Ending("failed", error="Stopped after 5 restarts in which no call finished", cost=cost)
         account = _call_account(events)
@@ -359,5 +360,5 @@ class RunService:
                 account,
                 config,
             )
-        carried = {**metadata, CONTINUED_RUNS_METADATA_KEY: attempt.attempts, **receipts.to_metadata()}
-        return prompt, with_prior_usage(carried, attempt.usage) or metadata, cost, attempt.model_calls
+        carried = {**metadata, keys.CONTINUED_RUNS_METADATA_KEY: attempt.attempts, **receipts.to_metadata()}
+        return prompt, with_prior_usage(carried, attempt.usage) or metadata, cost, unknown_cost, attempt.model_calls
