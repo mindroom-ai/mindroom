@@ -908,11 +908,12 @@ async def test_large_import_is_responsive_and_survives_restart(
             await server.long_poll_entered.wait()
         async with first.client(AGENT, OWNER) as client:
             assert client is not None
+        synced = client.next_batch
         async with asyncio.TaskGroup() as group:
             import_task = group.create_task(first.import_keys(AGENT, OWNER, text, "import-test"))
             async with asyncio.timeout(30):
                 await server.sync_state_returned.wait()
-                while client.next_batch != f"s{len(server.sync_queries)}":  # noqa: ASYNC110 - observe concurrent sync
+                while client.next_batch == synced:  # noqa: ASYNC110 - observe concurrent sync
                     await asyncio.sleep(0.01)
             assert not client.rooms
             assert not import_task.done()
