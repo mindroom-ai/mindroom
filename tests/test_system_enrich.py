@@ -32,12 +32,14 @@ from mindroom.hooks.types import (
 from mindroom.llm.messages import system_text
 from mindroom.logging_config import get_logger
 from mindroom.matrix.users import AgentMatrixUser
+from mindroom.matrix_content_keys import SILENT_SCHEDULE_NO_REPLY_TOKEN
 from mindroom.memory.functions import MemoryPromptParts
 from mindroom.message_target import MessageTarget
 from mindroom.owner_run_options import OwnerRun, OwnerRunOption, resolve_owner_run
 from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_sources import Owned, ResponseSources
 from mindroom.response_turn import CompletedApprovalRun
+from mindroom.run_metadata_keys import SILENT_SCHEDULE_DELIVERY_ENRICHMENT_KEY
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.teams.envelope import _prepare_materialized_team_execution
 from mindroom.teams.members import BuiltTeam, ResolvedExactTeamMembers, build_team_spec, resolve_exact_team_members
@@ -814,3 +816,10 @@ async def test_an_approval_resume_runs_system_enrich_for_the_run_it_resumes(
     assert resumed.await_args.kwargs["system_enrichment_items"] == (_MARKER,)
     if member_names:
         assert team_resume.await_args.kwargs["model_name"] == "large"
+        items = team_resume.await_args.kwargs["transient_enrichment_items"]
+        if source_kind == SILENT_SCHEDULE_SOURCE_KIND:
+            [guidance] = items
+            assert guidance.key == SILENT_SCHEDULE_DELIVERY_ENRICHMENT_KEY
+            assert SILENT_SCHEDULE_NO_REPLY_TOKEN in guidance.text
+        else:
+            assert not items

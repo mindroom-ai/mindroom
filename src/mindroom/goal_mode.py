@@ -128,7 +128,6 @@ _REFUSED_GOAL_START = replace(
     _GOAL_START_TOOLKIT.functions[0],
     entrypoint=_refuse_goal_start,
     gate=None,
-    require_explicit_approval=False,
     may_stop_run=False,
 )
 REFUSED_GOAL_START_TOOL_OFFER = replace(

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import asdict, replace
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from itertools import zip_longest
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, Mock
@@ -12,15 +12,18 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from mindroom import dispatch_source
+from mindroom.agent_modes import set_agent_mode
 from mindroom.config.models import ToolConfigEntry
 from mindroom.llm.prompt_cache import FIXED_5M_PROMPT_CACHE
 from mindroom.llm.provider import Capabilities
 from mindroom.personal_status.store import new_status, save_status
 from mindroom.response_sources import Owned
+from mindroom.runtime_resolution import resolve_shared_agent_state_root
 from mindroom.tool_jobs.conversation_key import ConversationKey
 from mindroom.tool_jobs.follow_ups import follow_up_envelope
 from mindroom.turn_origin import TurnIntent, classify_turn_origin
 from tests.fakes.scripted_model import ScriptedModel, answer
+from tests.minimal_agent_fixtures import agent_cli_api  # noqa: F401 - pytest fixture
 from tests.response_runner_helpers import _noop_typing, _plain_request, _target
 from tests.runtime_fixture_helpers import runtime_paths_for
 from tests.support.turn_deps import unwrap_extracted_collaborator
@@ -113,16 +116,16 @@ def _first_change(previous: ModelRequest, current: ModelRequest) -> str | None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("team", [False, True], ids=["agent", "team"])
-async def test_every_turn_extends_the_prompt_cache_prefix(
+@pytest.mark.usefixtures("agent_cli_api")
+@pytest.mark.parametrize("mode", ["agent", "team", "minimal"])
+async def test_every_turn_extends_the_prompt_cache_prefix(  # noqa: PLR0915 - one conversation and its prefix checks
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    *,
-    team: bool,
+    mode: str,
 ) -> None:
     """Run all source kinds and intents in one thread, each between two ordinary messages."""
     clock = Mock()
-    clock.now.return_value = datetime(2026, 12, 23, 12, tzinfo=UTC)
+    clock.now.side_effect = lambda tz: datetime(2026, 12, 23, 12, tzinfo=tz) + timedelta(minutes=clock.now.call_count)
     monkeypatch.setattr("mindroom.system_prompt.datetime", clock)
     origins = _origins()
     assert {origin.intent for origin in origins.values()} == set(TurnIntent)
@@ -131,6 +134,9 @@ async def test_every_turn_extends_the_prompt_cache_prefix(
         ToolConfigEntry(name=tool) for tool in ("matrix_message", "scheduler", "shell", "thread_tags", "delegate")
     ]
     paths = runtime_paths_for(bot.config)
+    if mode == "minimal":
+        state_root = resolve_shared_agent_state_root(bot.agent_name, paths)
+        set_agent_mode(paths, state_root, bot.agent_name, _target(thread_id="$root").session_id, "minimal")
     count = len(origins)
     model = ScriptedModel(
         [answer(f"Answer {index}") for index in range(2 * count + 1)],
@@ -151,7 +157,7 @@ async def test_every_turn_extends_the_prompt_cache_prefix(
         )
         fate = (
             await runner.generate_team_response_helper(request, member_names=[bot.agent_name], team_mode="coordinate")
-            if team
+            if mode == "team"
             else await runner.generate_response(request)
         )
         assert fate == Owned(), f"turn {index}: {label}"
@@ -165,6 +171,7 @@ async def test_every_turn_extends_the_prompt_cache_prefix(
         typing_indicator=_noop_typing,
     ):
         await turn(0, ordinary)
+        assert any(tool.name == "bash" for tool in model.requests[0].tools) is (mode == "minimal")
         for number, (label, origin) in enumerate(origins.items()):
             index = 2 * number + 1
             await turn(index, origin, label)

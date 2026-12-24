@@ -1027,7 +1027,11 @@ def _goal_start_offer(ctx: ResponseTurnContext) -> OwnerToolOffer | None:
 def _matches_goal_start_offer(build: AgentBuild, ctx: ResponseTurnContext) -> bool:
     offered = build.spec.model_functions.get("start_goal")
     expected = _goal_start_offer(ctx)
-    return (offered.entrypoint if offered else None) is (expected.toolkit.functions[0].entrypoint if expected else None)
+    if expected is not None:
+        return offered is not None and offered.entrypoint is expected.toolkit.functions[0].entrypoint
+    return not is_goal_start(offered) and (
+        offered is None or offered.entrypoint is not REFUSED_GOAL_START_TOOL_OFFER.toolkit.functions[0].entrypoint
+    )
 
 
 def build_turn_agent(
