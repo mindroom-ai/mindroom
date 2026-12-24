@@ -1896,7 +1896,9 @@ async def test_idle_does_not_dispatch_for_a_different_warm_answer(
 
 @pytest.mark.parametrize(("mode", "anchors"), [("configured", True), ("scheduled", False)])
 def test_scheduled_replay_does_not_anchor_whole_history(
-    idle_compaction_env: _Environment, mode: str, anchors: bool
+    idle_compaction_env: _Environment,
+    mode: str,
+    anchors: bool,
 ) -> None:
     """A report from a capped request cannot prove the full conversation is below the idle threshold."""
     case = idle_compaction_env
