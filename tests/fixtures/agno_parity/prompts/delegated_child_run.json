@@ -146,6 +146,10 @@
                 "type": "string",
                 "description": "Switch this child from this turn on (name or name@level, as in run_subagent)."
               },
+              "max_cost_usd": {
+                "type": "number",
+                "description": "Optional USD limit for this turn and its descendants, checked between model requests."
+              },
               "mindroom_output_path": {
                 "anyOf": [
                   {
@@ -382,6 +386,10 @@
               "model": {
                 "type": "string",
                 "description": "Switch this child from this turn on (name or name@level, as in run_subagent)."
+              },
+              "max_cost_usd": {
+                "type": "number",
+                "description": "Optional USD limit for this turn and its descendants, checked between model requests."
               },
               "mindroom_output_path": {
                 "anyOf": [
@@ -649,6 +657,10 @@
               "model": {
                 "type": "string",
                 "description": "Switch this child from this turn on (name or name@level, as in run_subagent)."
+              },
+              "max_cost_usd": {
+                "type": "number",
+                "description": "Optional USD limit for this turn and its descendants, checked between model requests."
               },
               "mindroom_output_path": {
                 "anyOf": [

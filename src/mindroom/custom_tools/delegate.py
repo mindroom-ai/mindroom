@@ -349,6 +349,7 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
         subagent_id: str,
         message: str,
         model: str | None = None,
+        max_cost_usd: float | None = None,
     ) -> str | ToolOutcome | ToolOutputFileHandled:
         """Send a follow-up to an existing subagent and wait for its answer.
 
@@ -358,6 +359,7 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
             subagent_id: Subagent ID (or unique >=8-hex prefix) from run_subagent/continue_subagent.
             message: Follow-up instructions or question.
             model: Switch this child from this turn on (name or name@level, as in run_subagent).
+            max_cost_usd: Optional USD limit for this turn and its descendants, checked between model requests.
 
         Returns:
             The child's answer, stable subagent ID, and this turn's audit reference, or an error.
@@ -365,7 +367,12 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
         """
         return await self._run_direct(
             CONTINUE_SUBAGENT,
-            {"subagent_id": subagent_id, "message": message, "model": model},
+            {
+                "subagent_id": subagent_id,
+                "message": message,
+                "model": model,
+                "max_cost_usd": max_cost_usd,
+            },
         )
 
     async def steer_subagent(self, subagent_id: str, message: str) -> str:
