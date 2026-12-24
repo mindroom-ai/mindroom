@@ -225,7 +225,7 @@ class GeminiProvider:
             parts,
             tools=() if request.tool_free_text else self._generation_config(request, None).get("tools", ()),
             server_tool_parts=self._sends_server_tool_parts(request),
-            media_tool_parts=not self._client_params()["vertexai"],
+            media_model=None if self._client_params()["vertexai"] else self.identity,
             static=not start,
             fallback_model=request.fallback_model,
         )
@@ -255,6 +255,7 @@ class GeminiProvider:
                 MediaRoute(provider, upload),
                 # A decision request asks for no server-side tool parts (``without_tool_selection``).
                 server_tool_parts=self._sends_server_tool_parts(request),
+                media_model=None if client.vertexai else self.identity,
                 fallback_model=request.fallback_model,
             )
             routing = self._dispatch_routing(config, warm_only=request.overrides.warm_cache_only)

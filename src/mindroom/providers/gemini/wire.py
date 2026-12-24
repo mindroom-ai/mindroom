@@ -28,6 +28,7 @@ from google.genai.types import (
 
 from mindroom.llm.errors import MALFORMED_TOOL_CALL, InvalidRequest, ProviderError, ToolFreeRequestUnsupported
 from mindroom.llm.media import canonical_mime_type, file_text, image_mime_type, is_text_mime_type, rendered_label
+from mindroom.llm.message_meta import ModelProvenance
 from mindroom.llm.messages import stored_tool_call, system_text, tool_result_view
 from mindroom.llm.provider import ReasoningDelta, TextDelta, ToolCallReady, UsageReported, hosted_tool_started
 from mindroom.llm.tool_search import call_arguments
@@ -50,7 +51,7 @@ if TYPE_CHECKING:
 
     from mindroom.llm.media import Audio, File, Image, Video
     from mindroom.llm.messages import Message, ToolResultView
-    from mindroom.llm.provider import StopReason, StreamEvent, ToolSpec
+    from mindroom.llm.provider import ModelIdentity, StopReason, StreamEvent, ToolSpec
     from mindroom.token_counting.requests import RequestParts
 
 _ROLE_MAP = {"assistant": "model", "tool": "user"}
@@ -113,6 +114,7 @@ async def format_contents(
     route: MediaRoute,
     *,
     server_tool_parts: bool,
+    media_model: ModelIdentity | None = None,
     fallback_model: str | None = None,
 ) -> list[dict[str, Any]]:
     """Return the request contents for ``messages``, excluding the separately sent system instruction.
@@ -120,7 +122,8 @@ async def format_contents(
     Local media is read off the event loop; a file or video URL goes for Gemini to fetch, and the pipeline downloaded
     every other URL (``Capabilities.url_media``). Media that cannot be sent raises ``InvalidRequest``, so the media
     fallback replaces it with its note instead of the model never seeing it. ``server_tool_parts`` says whether the
-    request asks for server-side tool invocations. The Gemini API returns video navigation even without that flag.
+    request asks for server-side tool invocations. Video navigation instead replays only to the Gemini API
+    model that produced it (``media_model`` is None on Vertex AI).
     """
     contents: list[dict[str, Any]] = []
     # LEGACY_COMPAT: Tool results stored without their tool's name.
@@ -146,7 +149,7 @@ async def format_contents(
             message,
             role,
             server_tool_parts=server_tool_parts,
-            media_tool_parts=route.upload is not None,
+            media_model=media_model,
             fallback_model=fallback_model,
         )
         if role == "user" and message.tool_calls is None and not _is_tool_result(message):
@@ -172,7 +175,7 @@ def gemini_request_parts(
     *,
     tools: Sequence[Mapping[str, Any]],
     server_tool_parts: bool,
-    media_tool_parts: bool,
+    media_model: ModelIdentity | None,
     static: bool,
     fallback_model: str | None = None,
 ) -> None:
@@ -193,7 +196,7 @@ def gemini_request_parts(
             message,
             role,
             server_tool_parts=server_tool_parts,
-            media_tool_parts=media_tool_parts,
+            media_model=media_model,
             fallback_model=fallback_model,
         )
         if any("thought_signature" in part for part in message_parts):
@@ -226,13 +229,14 @@ def _message_parts(
     role: str,
     *,
     server_tool_parts: bool,
-    media_tool_parts: bool,
+    media_model: ModelIdentity | None,
     fallback_model: str | None,
 ) -> list[dict[str, Any]]:
     """Return the parts of one message.
 
     A model message that stored its parts (``reply_provider_data``) replays them in their order, each text part with
-    its own signature. Signatures and server-side tool parts stay on their original route.
+    its own signature. Signatures and server-side tool parts stay on their original fallback route.
+    Video navigation also requires a matching model stamp.
     """
     content = message.content
     keep_signatures = message.meta.fallback_model == fallback_model
@@ -242,7 +246,9 @@ def _message_parts(
             stored,
             message.tool_calls or [],
             server_tool_parts=server_tool_parts,
-            media_tool_parts=media_tool_parts,
+            media_tool_parts=(
+                media_model is not None and message.meta.model == ModelProvenance(media_model.id, media_model.provider)
+            ),
             keep_signatures=keep_signatures,
         )
     provider_data = message.provider_data if keep_signatures else None
@@ -280,8 +286,8 @@ def _stored_parts(
 ) -> list[dict[str, Any]]:
     """Return a stored reply's parts in order; a call the parts do not name follows them.
 
-    The Gemini API needs video navigation back to keep a video in agentic mode. Other server-side tool parts
-    go back only when requested. Vertex AI rejects both.
+    Only the originating Gemini API model takes video navigation back, even when search is enabled.
+    Other server-side tool parts go back only when requested. Vertex AI rejects both.
     """
     calls = {call.get("id"): call for call in tool_calls}
     parts: list[dict[str, Any]] = []
@@ -293,8 +299,10 @@ def _stored_parts(
         elif isinstance(entry, dict) and (call := calls.pop(entry.get("function_call_id"), None)) is not None:
             parts.append(_function_call_part(call, keep_signatures=keep_signatures))
         elif isinstance(entry, dict) and keep_signatures and (fields := entry.keys() & _SERVER_TOOL_FIELDS):
-            if server_tool_parts or (
-                media_tool_parts and all(entry[key].get("tool_type") == "MEDIA_PROCESSING" for key in fields)
+            if all(
+                isinstance(entry[key], dict)
+                and (media_tool_parts if entry[key].get("tool_type") == "MEDIA_PROCESSING" else server_tool_parts)
+                for key in fields
             ):
                 parts.append(_server_tool_part(entry))
     parts.extend(_function_call_part(call, keep_signatures=keep_signatures) for call in calls.values())
