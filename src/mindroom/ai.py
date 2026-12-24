@@ -1131,8 +1131,8 @@ async def _prepare_agent_and_prompt(
         runtime_model, build = await build_agent_off_loop(_build_agent, agent_name=agent_name)
         _mark_pipeline_timing(pipeline_timing, "agent_build_ready")
 
-    if (child := running_child_run()) is not None and child.child.run_id == ctx.run_id and child.release_start_slot:
-        child.release_start_slot()
+    if (child := running_child_run()) is not None and child.release_start_slot is not None:
+        child.release_start_slot()  # Neither compaction nor a slow model may hold up other subagents' starts.
 
     if build.surface.mode == "minimal":
         minimal = minimal_turn(
