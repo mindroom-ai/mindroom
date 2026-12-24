@@ -25,7 +25,7 @@ from mindroom.agent_loop.prompt import _MATRIX_MARKDOWN_OUTPUT_FORMAT, MARKDOWN_
 from mindroom.agent_loop.spec import AgentSpec
 from mindroom.agent_loop.tools import offered_toolkits
 from mindroom.agents import create_agent
-from mindroom.ai import TurnResult
+from mindroom.ai import TurnResult, _matches_goal_start_offer
 from mindroom.ai_policy import AIPolicyError, allowed_tags
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.ai_policy import AIPolicyConfig
@@ -94,7 +94,7 @@ from tests.runtime_fixture_helpers import (
     test_runtime_paths,
 )
 from tests.support.delivery import delivered_matrix_side_effect
-from tests.support.turn_mocks import install_model_providers
+from tests.support.turn_mocks import install_model_providers, make_turn_context
 from tests.tool_job_helpers import tool_job_runtime
 from tests.turn_model_helpers import turn_model
 
@@ -252,6 +252,14 @@ def _build(
         tool_policy=policy,
         tool_jobs=None,
     )
+
+
+def test_a_plugin_start_goal_does_not_invalidate_a_voice_build() -> None:
+    """A caller's tool sharing the name of the native goal offer does not change that offer."""
+    plugin_tool = _toolkit(_function(lambda: "Plugin result", name="start_goal"), name="plugin")
+    build = _build(plugin_tool)
+    turn = replace(make_turn_context(AGENT), inline_tools=True, reusable_build=build)
+    assert _matches_goal_start_offer(build, turn)
 
 
 def test_a_call_s_build_leaves_out_the_chat_s_markdown_format() -> None:

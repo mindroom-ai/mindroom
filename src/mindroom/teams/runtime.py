@@ -311,6 +311,7 @@ class _MemberRuns:
     ctx: RunContext
     emit: _Emit
     persist: Persist[AnyRunRecord]
+    member_task_context: str
     on_usage_updated: Callable[[], None] | None = None
     tool_output_readers: dict[str, ToolOutputReader] = field(default_factory=dict)
 
@@ -325,7 +326,7 @@ class _MemberRuns:
             self.on_usage_updated()
 
     async def run(self, member: TeamMember, task: str) -> RunRecord:
-        """Run ``member`` on the leader's task as a child of the team run; the task text is its whole input.
+        """Run ``member`` on the leader's task and its transient context, without conversation history.
 
         The member's first run builds it (``TeamMember.ensure_built``). A member that cannot be built ends the run as
         failed with why (``fail_unbuilt_run``), so the leader reads the reason as it reads a failed run's, and the team
@@ -333,6 +334,8 @@ class _MemberRuns:
         """
         ctx = self._member_context(str(uuid4()))
         run_input = [Message(role="user", content=task)]
+        if self.member_task_context:
+            run_input.append(Message(role="user", content=self.member_task_context, is_turn_context=True))
         try:
             build = await member.ensure_built()
         except Exception as error:
@@ -474,6 +477,7 @@ async def _drive_team(
             ctx,
             emit,
             persist,
+            member_task_context=spec.member_task_context,
             on_usage_updated=None if on_usage_updated is None else notify_usage,
             tool_output_readers={} if member_tool_output_readers is None else member_tool_output_readers,
         )

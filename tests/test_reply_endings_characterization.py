@@ -164,7 +164,7 @@ from tests.support.turn_inputs import drain_coalescing, message_origin
 from tests.support.turn_mocks import install_model_providers
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Mapping, Sequence
+    from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
     from pathlib import Path
 
     from mindroom.bot import AgentBot
@@ -181,6 +181,7 @@ if TYPE_CHECKING:
     )
     from mindroom.hooks.registry import HookRegistry
     from mindroom.ingress_validation import _InboundEvent
+    from mindroom.llm.provider import ModelRequest, StreamEvent
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.reply_turn.request import ResponseRequest
     from mindroom.response_runner import ResponseRunner
@@ -202,7 +203,7 @@ _BARE_PROMPT = f'<msg event_id="{_SOURCE}" from="{_REQUESTER}"><![CDATA[hello]]>
 _TEAM_HEADER = "🤝 **Team Response** (Writer, Checker):\n\n"
 _EDIT_INTERVAL = 0.0
 _TEAM_MEMBERS = "**Writer**: Writer fact.\n\n**Checker**: Checker fact."
-_QUIET_DELIVERY = "Return exactly NO_REPLY when this check completes routinely without findings."
+_QUIET_DELIVERY = 'key="silent_schedule_delivery"'
 
 
 class _EchoTools(Toolkit):
@@ -3015,6 +3016,54 @@ async def _respond_auto_approved(turn: _Turn, request: ResponseRequest, *, team:
         await shutdown_approval_runtime()
 
 
+class _FindingFreeMember(ScriptedModel):
+    """Report nothing only when the member was told how to do so."""
+
+    async def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:
+        """Play the optional tool call, then answer according to the context this member saw."""
+        if not self.turns:
+            quiet = any(
+                m.is_turn_context and _QUIET_DELIVERY in text and "return exactly NO_REPLY" in text
+                for m in request.messages
+                if (text := m.get_content_string())
+            )
+            self.turns.append(answer("NO_REPLY" if quiet else "All healthy."))
+        async for event in super().stream(request):
+            yield event
+
+
+@pytest.mark.usefixtures("echo_tool")
+@pytest.mark.parametrize("after_approval", [False, True], ids=["fresh", "approval-resume"])
+async def test_silent_team_members_report_nothing_when_their_checks_find_nothing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    after_approval: bool,
+) -> None:
+    """A finding-free team stays quiet, including a new delegation after a member approval."""
+    scripts = _team_scripts(consensus=answer("NO_REPLY"))
+    if after_approval:
+        scripts["default"].insert(1, calls(tool_call("delegate_task_to_members", "check-again", task="Check again")))
+    turn = await _turn(tmp_path, monkeypatch, streaming=True, show_tool_calls=False, scripts=scripts)
+    writer = _FindingFreeMember([calls(tool_call("echo", "inspect", text="hi"))] if after_approval else [])
+    checker = _FindingFreeMember([])
+    turn.models.update({"writer-model": writer, "checker-model": checker})
+    turn.bot.config.agents["writer"].tools = [_ECHO_TOOL]
+    request = _auditable_schedule(_plain_request(_target()))
+
+    if after_approval:
+        await _respond_auto_approved(turn, request, team=True)
+        assert len(writer.requests) == 3  # Initial call, its resume, and the new delegation.
+        assert len(checker.requests) == 2
+        assert turn.homeserver.bodies[-1] == "Done."
+    else:
+        assert await _team_reply(turn, request) == Owned()
+        assert len(writer.requests) == len(checker.requests) == 1
+        assert (await turn.reply()).state is rl.ReplyState.GONE, turn.homeserver.bodies
+        [audit] = turn.homeserver.audits.values()
+        assert audit[SILENT_SCHEDULE_RUN_CONTENT_KEY]["outcome"] == "no_report"
+
+
 @pytest.mark.usefixtures("echo_tool")
 @pytest.mark.parametrize("team", [False, True], ids=["agent", "team"])
 async def test_silent_trigger_approval_resumes_quietly_and_edits_its_visible_reply(
@@ -3067,7 +3116,11 @@ async def test_silent_trigger_approval_resumes_quietly_and_edits_its_visible_rep
     assert not turn.homeserver.audits
     assert (await turn.reply()).event_id not in {call.args[1] for call in turn.bot.client.room_redact.await_args_list}
     turn.bot.client.room_typing.assert_not_awaited()
-    assert _QUIET_DELIVERY in system_text(turn.models["default"].requests[-1].messages)
+    requests = turn.models["default"].requests
+    for sent in requests:
+        assert sent.tools == requests[0].tools
+        assert _QUIET_DELIVERY not in system_text(sent.messages)
+        assert sum(m.get_content_string().count(_QUIET_DELIVERY) for m in sent.messages) == 1
 
 
 @pytest.mark.usefixtures("echo_tool")
@@ -3242,9 +3295,12 @@ async def test_a_silent_schedule_that_reports_nothing_after_an_approval_ends_its
     assert turn.bot.client.room_typing.await_args_list == []
     assert await turn.bot.journal_principal().approvals.approval_continuation_for_source(_SOURCE) is None
     assert not await turn.pending()
-    _first, *after_pause = turn.models["default"].requests
-    assert len(after_pause) == len(resumed)
-    assert all(_QUIET_DELIVERY in system_text(request.messages) for request in after_pause)
+    requests = turn.models["default"].requests
+    assert len(requests) == 1 + len(resumed)
+    for sent in requests:
+        assert sent.tools == requests[0].tools
+        assert _QUIET_DELIVERY not in system_text(sent.messages)
+        assert sum(m.get_content_string().count(_QUIET_DELIVERY) for m in sent.messages) == 1
 
 
 @pytest.mark.usefixtures("echo_tool")

@@ -7269,6 +7269,7 @@ depends_on = [
     "mindroom.prompt_templates",
     "mindroom.providers.registry",
     "mindroom.response_turn",
+    "mindroom.run_metadata_keys",
     "mindroom.run_storage",
     "mindroom.tool_jobs.consumption",
     "mindroom.tool_jobs.execution_scope",

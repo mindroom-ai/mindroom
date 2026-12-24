@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import MethodType
 from typing import TYPE_CHECKING, Any
 
@@ -22,6 +22,7 @@ if TYPE_CHECKING:
 __all__ = [
     "GOAL_CONTINUATION_NOTICE_TEXT",
     "GOAL_INSTRUCTIONS",
+    "REFUSED_GOAL_START_TOOL_OFFER",
     "START_GOAL_TOOL_OFFER",
     "GoalTools",
     "is_goal_action",
@@ -115,6 +116,23 @@ START_GOAL_TOOL_OFFER = OwnerToolOffer(
         instructions=None,
     ),
     minimal_wire_policy="always",
+)
+
+
+def _refuse_goal_start(goal: str) -> ToolOutcome:  # noqa: ARG001 - same parameters as the real goal tool
+    return ToolOutcome(content="This turn cannot start a goal. Continue without one.", is_error=True)
+
+
+_GOAL_START_TOOLKIT = START_GOAL_TOOL_OFFER.toolkit
+_REFUSED_GOAL_START = replace(
+    _GOAL_START_TOOLKIT.functions[0],
+    entrypoint=_refuse_goal_start,
+    gate=None,
+    may_stop_run=False,
+)
+REFUSED_GOAL_START_TOOL_OFFER = replace(
+    START_GOAL_TOOL_OFFER,
+    toolkit=replace(_GOAL_START_TOOLKIT, functions=(_REFUSED_GOAL_START,)),
 )
 
 

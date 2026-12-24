@@ -1295,10 +1295,7 @@ class ResponseRunner:
             self.locked.bind_mid_turn_context(request)
             if request.pipeline_timing is not None:
                 request.pipeline_timing.mark("thread_refresh_ready")
-            system_enrichment_items = with_silent_schedule_delivery(
-                request.system_enrichment_items,
-                request.response_envelope,
-            )
+            system_enrichment_items = request.system_enrichment_items
             if request.contact is not None:
                 instructions = contact_turn_instructions(
                     self.deps.runtime.config,
@@ -1310,7 +1307,14 @@ class ResponseRunner:
                     *(item for item in system_enrichment_items if item.key != instructions.key),
                     instructions,
                 )
-            request = replace(request, system_enrichment_items=system_enrichment_items)
+            request = replace(
+                request,
+                system_enrichment_items=system_enrichment_items,
+                transient_enrichment_items=with_silent_schedule_delivery(
+                    request.transient_enrichment_items,
+                    request.response_envelope,
+                ),
+            )
             if request.selection_thread_id is not None:
                 request = await self.deps.request_preparer.prepare_selection(request)
                 # A selection's media eligibility is known only after locked preparation.

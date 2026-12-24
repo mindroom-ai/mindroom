@@ -102,6 +102,7 @@ class TeamSpec:
     leader: AgentSpec
     mode: TeamMode
     members: tuple[TeamMember, ...]
+    member_task_context: str = ""  # Transient guidance that follows each new member task.
 
     def tool_owners(self) -> dict[tuple[str, str], str]:
         """Return the authored toolkit of each function the built members offer, keyed ``(member id, function)``.
