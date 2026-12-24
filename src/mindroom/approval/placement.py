@@ -29,7 +29,6 @@ __all__ = [
     "approval_arguments",
     "approval_binds_tool",
     "approval_card_arguments",
-    "approval_tool_digest",
     "freeze_worker_approval_options",
     "pending_worker_options",
     "requests_approval_placement",
@@ -180,7 +179,7 @@ def freeze_worker_approval_options(
             )
 
 
-def approval_tool_digest(
+def _approval_tool_digest(
     name: str,
     arguments: Mapping[str, object] | None,
     runtime_paths: RuntimePaths,
@@ -214,7 +213,7 @@ def scratch_approval_digest(
 
 def approval_binds_tool(call: ApprovalCall, tool: ToolExecution, runtime_paths: RuntimePaths) -> bool:
     """Check the call's function, arguments, and placement against the live primary's mode."""
-    return call.tool_name == tool.tool_name and call.arguments_digest == approval_tool_digest(
+    return call.tool_name == tool.tool_name and call.arguments_digest == _approval_tool_digest(
         tool.tool_name,
         tool.tool_args,
         runtime_paths,

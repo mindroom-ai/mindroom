@@ -1,24 +1,17 @@
-"""Run subagents: the children a paused run's delegation calls wait on, and the child a subagent call's job runs."""
+"""Run subagent jobs from start through approval and settlement."""
 
 from __future__ import annotations
 
 import asyncio
 import json
 from contextlib import AsyncExitStack, nullcontext
-from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from functools import partial
-from typing import TYPE_CHECKING, Any, NamedTuple, NotRequired, TypedDict, Unpack, cast
-from uuid import uuid4
+from typing import TYPE_CHECKING, Any
 
-from mindroom.approval.placement import approval_tool_digest
-from mindroom.approval.receipt_readers import add_approval_receipt_reader, approval_receipt_call_ids
-from mindroom.approval.resume import ResumeDecisions, approval_decisions, forward_resume
-from mindroom.approval.tool_approval import tool_may_require_approval
 from mindroom.approval.tool_owners import required_approval_tool_names
 from mindroom.delegation.audit import record_undelivered_child_steering
 from mindroom.delegation.background import child_snapshot, delegation_job, delegation_outcome
-from mindroom.delegation.cost import SubagentCost, receive_subagent_cost, subagent_cost_metadata
 from mindroom.delegation.fork_policy import FORK_POLICY, executed_fork_policy, validate_fork_policy
 from mindroom.delegation.forking import seed_fork_child
 from mindroom.delegation.hooks import after_delegation, before_delegation
@@ -26,16 +19,12 @@ from mindroom.delegation.job_approvals import request_child_approvals
 from mindroom.delegation.lifecycle import (
     ChildJobTurn,
     DelegationPendingError,
-    authorize_delegation,
-    budget_for_child_admission,
     child_run_context,
     child_tool_result,
     child_tool_runtime_context,
-    delegation_cost_limit,
     finish_child_turn,
     live_delegation_config,
     original_prompt,
-    prepare_child_turn,
     reauthorize_child,
     reserve_child_turn,
     settle_child_response,
@@ -47,36 +36,20 @@ from mindroom.delegation.recovery import (
     interrupt_child,
     interrupt_stopped_child,
     read_child_evidence,
-    read_child_run,
 )
-from mindroom.delegation.sessions import SubagentSessionError, load_retained_subagent_turn, subagent_liveness
+from mindroom.delegation.sessions import subagent_liveness
 from mindroom.delegation.state import (
-    DELEGATION_FUNCTIONS,
-    DELEGATION_STATE_KEY,
     DELEGATION_VETOED_KEY,
     DelegationChild,
-    DelegationPendingTool,
-    DelegationState,
-    child_call_id,
-    child_card_id,
     child_execution_identity,
-    delegation_card_id,
-    member_call_id,
 )
 from mindroom.delegation.steering import steering_channel
-from mindroom.delegation.storage import delegation_storage_config, freeze_delegation_storage, open_child_storage
-from mindroom.delegation.targets import DelegationTarget, resolve_delegation_target
-from mindroom.delegation.workers import validate_sandbox_target
+from mindroom.delegation.storage import delegation_storage_config, open_child_storage
 from mindroom.failure_text import failure_text
 from mindroom.history.summarizer import summary_config_guard
-from mindroom.llm.events import RunFinished, ToolCompleted, ToolStarted
 from mindroom.llm.runs import (
     RunRecord,
-    RunRequirement,
     RunStatus,
-    TeamRunRecord,
-    ThreadWorkerPlacementChangedError,
-    ToolExecution,
 )
 from mindroom.logging_config import get_logger
 from mindroom.redaction import redact_sensitive_text
@@ -84,22 +57,13 @@ from mindroom.response_turn import (
     PausedAnswer,
     PausedRun,
     ResponsePausedForApproval,
-    apply_exact_approval_decisions,
-    own_approved_calls,
-    paused_attempt_from_response,
-    pending_approval_requirements,
 )
-from mindroom.run_storage import TerminalRecord
 from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.session_storage.checkpoint import retry_checkpoint_read
 from mindroom.session_storage.lanes import run_session_storage_operation
-from mindroom.tool_jobs.background_after import BACKGROUND_AFTER, application_arguments, read_background_after
-from mindroom.tool_jobs.control import job_owns_execution, job_stopped_by_shutdown
+from mindroom.tool_jobs.control import job_stopped_by_shutdown
 from mindroom.tool_jobs.runtime import parent_channel
-from mindroom.tool_jobs.settings import toolkit_is_background_excluded
-from mindroom.tool_system.context_bound_streams import callback_event_stream, closing_async_stream
 from mindroom.tool_system.context_scope import (
-    current_budget_monitor,
     get_detached_requester_context,
     get_tool_runtime_context,
 )
@@ -111,20 +75,19 @@ from mindroom.tool_system.output_files import (
 )
 from mindroom.tool_system.tool_function import (
     OUTPUT_PATH_ARGUMENT,
-    POLICY_CONFIRMATION_APPROVAL_TYPE,
     normalize_output_path_argument,
 )
 from mindroom.turn_model import ModelScope, resolve_turn_model
 from mindroom.workers.placements import placement_for_session
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+    from collections.abc import Awaitable, Callable, Mapping, Sequence
     from contextlib import AbstractContextManager
 
     from mindroom.agent_loop.build import AgentBuild
-    from mindroom.approval.resume import ContinueRun, ResumeEvents
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.delegation.cost import SubagentCost
     from mindroom.delegation.forking import SubagentForkCut
     from mindroom.delegation.lifecycle import ChildRunObservation
     from mindroom.delegation.state import (
@@ -134,46 +97,13 @@ if TYPE_CHECKING:
     from mindroom.delegation.steering import SteeringChannel
     from mindroom.event_journal.approval_calls import ApprovalCall
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
-    from mindroom.llm.events import RunEvent
-    from mindroom.llm.runs import AnyRunRecord
-    from mindroom.session_storage.store import ConversationStore
-    from mindroom.session_storage.types import ConversationSession
     from mindroom.tool_jobs.runtime import BackgroundOutcome, JobSpec, ToolJobRuntime
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
-__all__ = [
-    "advance_hidden_delegation_call",
-    "delegation_call_job",
-    "drive_delegation_stream",
-    "refuse_hidden_delegation_call",
-    "resume_from_approval",
-]
+__all__ = ["delegation_call_job"]
 
 logger = get_logger(__name__)
-
-
-class _DelegationOptions(TypedDict):
-    """Explicit dependencies shared by blocking and streaming delegation drivers."""
-
-    agent_name: str
-    run_child: ChildResponseRunner
-    config: Config
-    runtime_paths: RuntimePaths
-    execution_identity: ToolExecutionIdentity | None
-    delegation_depth: NotRequired[int]
-    refresh_scheduler: NotRequired[KnowledgeRefreshScheduler | None]
-    approval_calls: NotRequired[Sequence[ApprovalCall] | None]
-    tag_call_event: NotRequired[_CallEventTag]
-
-
-# How the driver's own event about the delegation call a requirement holds enters its stream; a team names the member
-# whose run made the call there, which only the requirement knows, since members number their calls independently.
-type _CallEventTag = Callable[[RunRequirement, ToolStarted | ToolCompleted], RunEvent]
-
-
-def _untagged(_requirement: RunRequirement, event: ToolStarted | ToolCompleted) -> RunEvent:
-    return event
 
 
 @dataclass(frozen=True)
@@ -185,127 +115,6 @@ class _ChildOutcome:
     parent_channel: ParentChannelState = field(default_factory=ParentChannelState)
 
 
-def _delegation_call(requirement: RunRequirement) -> bool:
-    tool = requirement.tool_execution
-    return tool.tool_name in DELEGATION_FUNCTIONS and bool(tool.external_execution_required)
-
-
-def _external_requirements(response: AnyRunRecord) -> list[RunRequirement]:
-    """Return the run's delegation calls still waiting for their answers."""
-    return [item for item in response.requirements if _delegation_call(item) and item.needs_external_execution]
-
-
-def _has_delegation_state(response: AnyRunRecord) -> bool:
-    """Return whether the native delegation driver owns this run's pause."""
-    return bool(_external_requirements(response) or (response.metadata or {}).get(DELEGATION_STATE_KEY))
-
-
-class _ApprovalResume(NamedTuple):
-    """Where a saved approval's paused run resumes from, and the decided calls its delegation driver still answers."""
-
-    events: AsyncIterator[RunEvent]
-    driver_calls: Sequence[ApprovalCall] | None
-
-
-def resume_from_approval[R: AnyRunRecord](
-    persisted: R,
-    approval_calls: Sequence[ApprovalCall],
-    continue_parent: ContinueRun[R],
-    runtime_paths: RuntimePaths,
-) -> _ApprovalResume:
-    """Return how the paused run ``persisted`` resumes with a saved approval's decided calls.
-
-    A run the delegation driver owns resumes through it, with the decisions on its children's calls; any other run
-    resumes with the decisions on its own calls, and the driver continues it if it then pauses on a delegation.
-    """
-    if _has_delegation_state(persisted):
-        return _ApprovalResume(_stored_run(persisted), approval_calls)
-    decisions = approval_decisions(approval_calls, persisted.requirements, runtime_paths)
-    return _ApprovalResume(continue_parent.events(persisted, decisions), None)
-
-
-async def _stored_run(record: AnyRunRecord) -> AsyncIterator[RunEvent]:
-    """Yield a stored run as the end of a stream, for the driver to continue."""
-    yield RunFinished(record)
-
-
-def _answered_delegation_calls(response: AnyRunRecord) -> dict[tuple[str | None, str], str]:
-    """Return the answer each delegation call of a paused run already holds, by its member and call id.
-
-    The member is the one whose run waits for the call, None for the run's own; a team's members number their calls
-    independently, so a call id alone does not name a call, as the driver's own keys say.
-    """
-    return {
-        (requirement.member_agent_id, requirement.tool_execution.tool_call_id): answer
-        for requirement in response.requirements
-        if _delegation_call(requirement) and (answer := requirement.tool_execution.result) is not None
-    }
-
-
-def _awaiting_answers[R: AnyRunRecord](response: R) -> R:
-    """Return a copy of ``response`` with its delegation calls waiting again, for the continuation that answers them.
-
-    The loop answers an external call only from the results it is handed, under its exact-coverage check.
-    """
-    awaiting = deepcopy(response)
-    for requirement in awaiting.requirements:
-        if _delegation_call(requirement):
-            requirement.tool_execution.result = None
-    return awaiting
-
-
-async def _persist_delegation_state(
-    store: ConversationStore | None,
-    session: ConversationSession,
-    response: AnyRunRecord,
-    state: DelegationState,
-) -> None:
-    """Save native child ownership on its real parent run, including hidden calls, in ``store`` and ``session``.
-
-    A paused run is saved whole, since its delegation calls carry the child answers and the ids their children are
-    kept under, and so is each paused member run of a team, which holds its own delegation calls; neither touches the
-    usage ledger: the loop recorded each run's usage when it stored the pause, and records the continuation's when
-    that ends. Any other run, such as a minimal-mode turn's checkpoint or a continued run, or a paused run the store
-    holds as final, gets only its delegation key. ``session`` then holds the run as stored.
-    """
-    # A run that gets only its delegation key, such as a minimal-mode checkpoint an approval recovery resumes, bypasses
-    # the save that stores what its turn's subagents cost, so the key carries it too.
-    changes = {DELEGATION_STATE_KEY: state.to_dict(), **subagent_cost_metadata(response.metadata)}
-    response.metadata = {**(response.metadata or {}), **changes}
-    if store is None:
-        msg = "Durable delegation requires persisted session storage"
-        raise RuntimeError(msg)
-    # The copy is taken before the lane is awaited, so the row lands as it was handed over, whatever the driver
-    # changes on the record while the lane is busy.
-    handed_over = deepcopy(response)
-
-    def persist(opened: ConversationStore) -> None:
-        paused = handed_over.status is RunStatus.paused
-        if not paused or opened.save_run(session, handed_over, record_usage=False) == "final":
-            opened.patch_run_metadata(session.session_id, handed_over.run_id, changes, session=session)
-        elif isinstance(handed_over, TeamRunRecord):
-            for member in handed_over.member_responses:
-                opened.save_run(session, member, record_usage=False)
-
-    await run_session_storage_operation(lambda: store, persist, session_id=session.session_id)
-
-
-async def _adopt_owned_retained_attempt(
-    child: DelegationChild,
-    runtime_paths: RuntimePaths,
-    owner: ToolExecutionIdentity,
-) -> bool:
-    """Verify the exact retained handle before acting on a child from parent metadata."""
-    try:
-        retained = await load_retained_subagent_turn(child, runtime_paths, owner=owner)
-    except SubagentSessionError:
-        return False
-    if retained is None:
-        return False
-    child.adopt_retained_attempt(retained)
-    return True
-
-
 async def _run_child(
     child: DelegationChild,
     *,
@@ -314,7 +123,6 @@ async def _run_child(
     runtime_paths: RuntimePaths,
     refresh_scheduler: KnowledgeRefreshScheduler | None,
     approval_calls: Sequence[ApprovalCall] | None,
-    fresh: bool,
     prompt: str | None = None,
     carried_cost: SubagentCost | None = None,
     steering: SteeringChannel | None = None,
@@ -322,17 +130,15 @@ async def _run_child(
 ) -> _ChildOutcome:
     """Run the reserved child in its execution scope; the caller holds its liveness through settlement.
 
-    ``approval_calls`` are the decided calls a paused child resumes with, or None when no approval answers it; they
-    name the child's calls by its own ids, as ``child_call_id`` gives them, and so does a bound approval receipt within
-    the scope. ``prompt`` is what a fresh child's first response is sent in place of its task, and ``carried_cost`` what
-    its turn starts from having received.
+    ``approval_calls`` names the paused child's calls by its own IDs. When it is None, a fresh run receives
+    ``prompt`` or the child's task. ``carried_cost`` is the spend inherited from before this job started.
     """
     async with child_run_context(
         child,
         config=config,
         runtime_paths=runtime_paths,
         carried_cost=carried_cost,
-        resume=not fresh,
+        resume=approval_calls is not None,
         steering=steering,
         job_turn=job_turn,
     ) as observation:
@@ -346,7 +152,7 @@ async def _run_child(
                 check_config(live)
             # Compaction can select a new config snapshot between provider requests in the same turn.
             guard = summary_config_guard(child.session_id, check_config)
-        with guard, approval_receipt_call_ids(partial(child_call_id, child.delegation_id)):
+        with guard:
             response = await _execute_child(
                 child,
                 observation=observation,
@@ -355,7 +161,6 @@ async def _run_child(
                 runtime_paths=runtime_paths,
                 refresh_scheduler=refresh_scheduler,
                 approval_calls=approval_calls,
-                fresh=fresh,
                 prompt=prompt,
                 carried_cost=carried_cost,
             )
@@ -385,7 +190,7 @@ def _require_child_context(
             and authority.requester_id == identity.requester_id
         )
     if not matches:
-        msg = "Delegation requester context does not match its retained wait"
+        msg = "Delegation requester context does not match the child owner"
         raise RuntimeError(msg)
     return context
 
@@ -399,14 +204,13 @@ async def _execute_child(
     runtime_paths: RuntimePaths,
     refresh_scheduler: KnowledgeRefreshScheduler | None,
     approval_calls: Sequence[ApprovalCall] | None,
-    fresh: bool,
     prompt: str | None,
     carried_cost: SubagentCost | None,
 ) -> _ChildOutcome:
     """Start a fresh envelope or resume the exact stored child under its own scope."""
     identity = child_execution_identity(child)
-    context = _require_child_context(identity, runtime_paths, allow_detached=fresh)
-    if fresh:
+    context = _require_child_context(identity, runtime_paths, allow_detached=approval_calls is None)
+    if approval_calls is None:
         return await _start_child_envelope(
             child,
             observation,
@@ -423,19 +227,14 @@ async def _execute_child(
             child,
             config,
             runtime_paths,
-            include_predecessor_calls=approval_calls is not None,
             retry_as=DelegationPendingError,
         ),
     )
     persisted = evidence.value
-    if persisted is None:
-        msg = "Delegated run was interrupted before retaining an outcome"
+    if persisted is None or persisted.status is not RunStatus.paused:
+        msg = "Delegated run no longer has its paused approval checkpoint"
         raise RuntimeError(msg)
-    # The attempt goes on collecting from what the turn's earlier attempts, before its pauses, received.
     observation.subagent_cost.add_stored(persisted.metadata)
-    if persisted.status != RunStatus.paused or approval_calls is None:
-        # A retained pause must never acquire ownership from a later reconstruction.
-        return _ChildOutcome(persisted, {})
     if child.worker_sandbox is not None and (
         (active_placement := placement_for_session(child.session_id)) is None
         or active_placement.subagent_id != child.subagent_id
@@ -446,7 +245,7 @@ async def _execute_child(
         raise RuntimeError(msg)
     child_context = child_tool_runtime_context(context, child, config=config)
     persisted.check_thread_worker_key(child_context.worker_target().thread_worker_key)
-    approved_calls = own_approved_calls(persisted, approval_calls)
+    approved_calls = tuple(call for call in approval_calls if call.approved)
     required_tool_names = await required_approval_tool_names(
         child.child_agent_name,
         approved_calls,
@@ -497,7 +296,7 @@ async def _execute_child(
                 required_tool_names=required_tool_names,
                 answer=PausedAnswer(text=persisted.content or ""),
                 replay_history=True,
-                checkpoints=job_owns_execution(),
+                checkpoints=True,
                 before_resume=check_budget,
             ),
         )
@@ -622,106 +421,6 @@ async def _start_child_envelope(
     return _ChildOutcome(response, toolkit_owners)
 
 
-def _same_tool_args(left: object, right: object) -> bool:
-    """Compare JSON arguments without conflating booleans and numbers."""
-    return json.dumps(left, sort_keys=True) == json.dumps(right, sort_keys=True)
-
-
-def _pending_child(
-    state: DelegationState,
-    child: DelegationChild,
-    outcome: _ChildOutcome,
-    previous: DelegationState,
-) -> None:
-    response = outcome.response
-    paused = paused_attempt_from_response(
-        response,
-        toolkit_owners=outcome.toolkit_owners,
-    )
-    if paused is None:
-        msg = "Delegated child paused without supported exact approval requirements"
-        raise RuntimeError(msg)
-    child_state = DelegationState.from_metadata(response.metadata)
-    state.pending_child_id = child.delegation_id
-    state.pending_agent_name = paused.approval_agent_name or child.child_agent_name
-    for tool in paused.tools:
-        card_id = child_card_id(child.delegation_id, tool.tool_call_id)
-        projected_dict = replace(tool, tool_call_id=card_id).to_dict()
-        state.pending_tools.append(projected_dict)
-        source = child_state.pending_tool_sources.get(tool.tool_call_id) or DelegationPendingTool(
-            child=child,
-            tool_call_id=tool.tool_call_id,
-            toolkit_name=paused.toolkit_owners.get((child.child_agent_name, tool.tool_name)),
-        )
-        # Re-reading the same pause without a decision has no live toolkit catalog. A reused call ID alone
-        # does not prove that this is the same pause.
-        if source.toolkit_name is None:
-            prior = previous.pending_tool_sources.get(card_id)
-            if (
-                prior is not None
-                and prior.child.delegation_id == source.child.delegation_id
-                and prior.child.run_id == source.child.run_id
-                and prior.tool_call_id == source.tool_call_id
-                and any(
-                    prev_tool.get("tool_call_id") == card_id
-                    and prev_tool.get("tool_name") == projected_dict.get("tool_name")
-                    and prev_tool.get("pause_id") == projected_dict.get("pause_id")
-                    and _same_tool_args(prev_tool.get("tool_args"), projected_dict.get("tool_args"))
-                    for prev_tool in previous.pending_tools
-                )
-            ):
-                source = replace(source, toolkit_name=prior.toolkit_name)
-        state.pending_tool_sources[card_id] = deepcopy(source)
-
-
-async def _complete_approved_child_tools(
-    pending_tools: Sequence[dict[str, object]],
-    tool_sources: Mapping[str, DelegationPendingTool],
-    on_event: ResumeEvents,
-    *,
-    config: Config,
-    runtime_paths: RuntimePaths,
-    failure: str | None,
-) -> None:
-    """Close the parent's tools with their exact approved attempt's result, or the reason it failed."""
-    for pending_tool in pending_tools:
-        pending_exec = ToolExecution.from_dict(pending_tool)
-        call_id = pending_exec.tool_call_id
-        source = tool_sources.get(call_id)
-        response = None if source is None else await read_child_run(source.child, config, runtime_paths)
-        reason = (response.error if response is not None else None) or failure
-        # Provider call IDs can recur; use the latest completion of this exact pause or decided confirmation.
-        tools = response.tools if response is not None else ()
-        for tool in reversed(tools or ()):
-            if source is None or tool.tool_call_id != source.tool_call_id or tool.is_paused:
-                continue
-            if pending_exec.pause_id is not None:
-                matches = tool.pause_id == pending_exec.pause_id
-            else:
-                matches = (
-                    tool.confirmed is not None
-                    and tool.tool_name == pending_exec.tool_name
-                    and _same_tool_args(tool.tool_args, pending_exec.tool_args)
-                )
-            if matches and (tool.answer is not None or reason is None):
-                on_event(ToolCompleted(replace(tool.call, tool_call_id=call_id)))
-                break
-        else:
-            if reason is not None:
-                on_event(ToolCompleted(replace(pending_exec.call, result=reason, is_error=True)))
-
-
-def _settle_pending_child_tools(
-    pending_tools: Sequence[dict[str, object]],
-    on_event: ResumeEvents,
-    *,
-    reason: str,
-) -> None:
-    """Close the current approval generation's visible tools after an interruption."""
-    for pending_tool in pending_tools:
-        on_event(ToolCompleted(replace(ToolExecution.from_dict(pending_tool).call, result=reason, is_error=True)))
-
-
 def _prepare_delegation_output(
     identity: ToolExecutionIdentity,
     config: Config,
@@ -742,26 +441,6 @@ def _prepare_delegation_output(
     )
     request = prepare_tool_output_file(policy, tool_name=tool_name, output_path=raw_path)
     return json.dumps(request) if isinstance(request, dict) else request
-
-
-def _resolve_delegation_requirement(
-    requirement: RunRequirement,
-    result: str,
-    emit_call: Callable[[ToolStarted | ToolCompleted], None],
-    *,
-    failed: bool,
-) -> str:
-    """Answer one external call with its finished result and close its live tool trace, including rejections.
-
-    Every answer says whether it ``failed``: a call delegation refused, or whose child did not complete, is marked
-    failed so Claude and Gemini read it as a failure.
-    The answer stays on the parent's call, so a later entry never advances the call again; the parent's continuation
-    hands every answer to the loop's own decision check.
-    """
-    requirement.tool_execution.is_error = failed
-    requirement.set_external_execution_result(result)
-    emit_call(ToolCompleted(requirement.tool_execution.call))
-    return result
 
 
 def _child_result_text(child: DelegationChild) -> str:
@@ -881,7 +560,6 @@ async def _run_job_child(  # noqa: C901, PLR0915 - Reserve, run and settle one j
             outcome = paused or await run(
                 config=config,
                 approval_calls=None,
-                fresh=True,
                 prompt=prompt,
                 steering=steering,
                 job_turn=job_turn,
@@ -920,7 +598,6 @@ async def _run_job_child(  # noqa: C901, PLR0915 - Reserve, run and settle one j
                 outcome = await run(
                     config=authorized,
                     approval_calls=calls,
-                    fresh=False,
                     steering=steering,
                     job_turn=job_turn,
                 )
@@ -958,7 +635,7 @@ async def _run_job_child(  # noqa: C901, PLR0915 - Reserve, run and settle one j
         return status, _child_result_text(child), receipt
 
 
-def delegation_call_job(  # noqa: C901 - Native workflow file receipts and ordinary child results differ.
+def delegation_call_job(  # noqa: C901 - Workflow file receipts and ordinary child results differ.
     child: DelegationChild,
     *,
     job_id: str,
@@ -1086,665 +763,3 @@ def delegation_call_job(  # noqa: C901 - Native workflow file receipts and ordin
         # Saved with the job, so a continuation after a restart writes the child's answer where the call asked.
         job.adapter[OUTPUT_PATH_ARGUMENT] = output_path
     return job
-
-
-def _validate_child_scope(
-    child: DelegationChild,
-    target: DelegationTarget,
-    *,
-    caller_identity: ToolExecutionIdentity,
-    config: Config,
-    depth: int,
-    fresh: bool,
-) -> None:
-    """Reject retained children whose storage, owner, or parent requirement changed."""
-    if not fresh and child.storage_bindings != freeze_delegation_storage(config, child.storage_bindings):
-        msg = "Delegation storage scope changed while awaiting approval"
-        raise RuntimeError(msg)
-    if replace(child_execution_identity(child), thread_id=caller_identity.resolved_thread_id) != replace(
-        caller_identity,
-        thread_id=caller_identity.resolved_thread_id,
-        agent_name=child.child_agent_name,
-        session_id=child.session_id,
-    ):
-        msg = "Delegation child scope no longer matches its parent execution identity"
-        raise RuntimeError(msg)
-    if (child.caller_agent_name, child.child_agent_name, child.task, child.depth) != (
-        caller_identity.agent_name,
-        target.agent_name,
-        target.task,
-        depth + 1,
-    ):
-        msg = "Delegation child no longer matches its parent requirement"
-        raise RuntimeError(msg)
-    expected_worker = (
-        (
-            target.previous_child.dedicated_worker,
-            target.previous_child.worker_resource_profile,
-            target.previous_child.worker_sandbox,
-        )
-        if target.previous_child is not None
-        else (target.dedicated_worker, target.resource_profile, target.sandbox)
-    )
-    if (child.dedicated_worker, child.worker_resource_profile, child.worker_sandbox) != expected_worker:
-        msg = "Delegation child worker placement no longer matches its parent requirement"
-        raise RuntimeError(msg)
-
-
-async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
-    requirement: RunRequirement,
-    *,
-    response: AnyRunRecord,
-    state: DelegationState,
-    previous: DelegationState,
-    persist: Callable[[DelegationState], Awaitable[None]],
-    agent_name: str,
-    run_child: ChildResponseRunner,
-    config: Config,
-    runtime_paths: RuntimePaths,
-    execution_identity: ToolExecutionIdentity,
-    delegation_depth: int,
-    refresh_scheduler: KnowledgeRefreshScheduler | None,
-    approval_calls: Sequence[ApprovalCall] | None,
-    on_event: ResumeEvents | None,
-    tag_call_event: _CallEventTag = _untagged,
-) -> str | None:
-    """Advance one existing child operation; return the parent call's result, or None while it waits for approval.
-
-    The native driver owns parent continuation. Hidden callers supply a sink
-    that saves the real parent without adding a provider requirement or message.
-    The call's own started and completed events reach `on_event` through `tag_call_event`.
-    ``execution_identity`` is a Matrix owner's: the driver refuses any other, and a hidden CLI call's is built from
-    its Matrix runtime context.
-    """
-    # Bind this exact parent call and its presentation before resolving the target.
-    tool = requirement.tool_execution
-    tool_name = tool.tool_name
-    requirement_key = delegation_card_id(requirement.member_agent_id, tool.tool_call_id)
-    if tool.pause_id is None:
-        # The call's child and hooks are kept under this id; the run that holds the call stores it with them.
-        tool.pause_id = str(uuid4())
-    pause_id = tool.pause_id
-
-    def emit_call(event: ToolStarted | ToolCompleted) -> None:
-        if on_event is not None:
-            on_event(tag_call_event(requirement, event))
-
-    emit_call(ToolStarted(tool.call))
-    # A team member's id is its config name, so its delegations run as that member.
-    caller = agent_name if requirement.member_agent_id is None else requirement.member_agent_id
-    caller_identity = replace(execution_identity, agent_name=caller)
-    # The run that made the call, a member's own run in a team, continues with its result and saves it.
-    caller_run_id = requirement.member_run_id or response.run_id
-    resolve_result = partial(_resolve_delegation_requirement, requirement, emit_call=emit_call)
-    retained = next((item for item in state.children if item.parent_requirement_id == pause_id), None)
-    # The retained child whose own approval this call waits on, the pause the presented decisions are about.
-    waited_child = retained if retained and retained.delegation_id == previous.pending_child_id else None
-    # What the decided calls answer for this call: its own card, or the calls of the child it waits on, which go to
-    # that child under its own call ids.
-    card = next((call for call in approval_calls or () if call.tool_call_id == requirement_key), None)
-    child_calls = None
-    if approval_calls is not None and waited_child is not None:
-        delegation_id = waited_child.delegation_id
-        child_calls = tuple(
-            replace(call, tool_call_id=child_call_id(delegation_id, call.tool_call_id)) for call in approval_calls
-        )
-    if card is not None or child_calls is not None:
-        # The run that made the call continues with its result, so that run reads the approval's receipt.
-        add_approval_receipt_reader(
-            caller_run_id,
-            partial(member_call_id, requirement.member_agent_id),
-        )
-
-    async def refuse(reason: str, *, interrupt_retained: bool = True) -> str:
-        if retained is not None and interrupt_retained:
-            await interrupt_child(retained, config=config, runtime_paths=runtime_paths, reason=reason)
-        if waited_child is not None and on_event is not None:
-            _settle_pending_child_tools(previous.pending_tools, on_event, reason=reason)
-        result = resolve_result(reason, failed=True)
-        if pause_id in state.hooks:
-            await after_delegation(state.hooks[pause_id], config=config, runtime_paths=runtime_paths, result=reason)
-        return result
-
-    if retained is not None and not await _adopt_owned_retained_attempt(retained, runtime_paths, caller_identity):
-        return await refuse("Subagent ID is not available in this conversation.", interrupt_retained=False)
-
-    if (
-        retained is None
-        and BACKGROUND_AFTER in (tool.tool_args or {})
-        and toolkit_is_background_excluded("delegate", config, runtime_paths)
-    ):
-        return resolve_result(f"{BACKGROUND_AFTER} is unavailable for the excluded delegate toolkit.", failed=True)
-    try:
-        # The driver runs its child inline, so it only refuses a wait budget nested execution cannot honor.
-        read_background_after(tool.tool_args, owned_execution=job_owns_execution() or delegation_depth > 0)
-    except ValueError as error:
-        return resolve_result(str(error), failed=True)
-    args = application_arguments(tool.tool_args)
-    budget, remaining, scope_key = budget_for_child_admission(config, record=response)
-    budget_refusal = budget.child_refusal(scope_key) if budget is not None and remaining <= 0 else None
-    if retained is None and budget_refusal is not None:
-        return resolve_result(budget_refusal, failed=True)
-    try:
-        max_cost_usd = delegation_cost_limit(args.get("max_cost_usd"), remaining_usd=remaining)
-    except ValueError as exc:
-        return resolve_result(str(exc), failed=True)
-    target = await resolve_delegation_target(
-        tool,
-        retained,
-        caller_identity=caller_identity,
-        config=config,
-        runtime_paths=runtime_paths,
-        depth=delegation_depth,
-    )
-    if isinstance(target, str):
-        return resolve_result(target, failed=True)
-    approval_args = tool.tool_args
-    if target.previous_child is not None:
-        subagent_id = target.previous_child.subagent_id
-        args = {**args, "subagent_id": subagent_id}
-        approval_args = {**(approval_args or {}), "subagent_id": subagent_id}
-    if target.fork is not None:
-        fork_of = target.fork.source_subagent_id
-        args = {**args, "fork_of": fork_of}
-        approval_args = {**(approval_args or {}), "fork_of": fork_of}
-
-    # Recheck current authorization and output policy, including resumed calls.
-    previous_child = retained or target.previous_child
-    authorization = authorize_delegation(
-        caller,
-        target.agent_name,
-        target.task,
-        config=config,
-        runtime_paths=runtime_paths,
-        execution_identity=caller_identity,
-        depth=delegation_depth,
-        model=target.model,
-        saved_model=retained.requested_model_name if retained is not None else target.saved_model,
-    )
-    # An existing approval still settles its tool; the child's request hook decides if it can ask the model again.
-    if retained is not None and retained.result is None and child_calls is None and budget_refusal is not None:
-        authorization = budget_refusal
-    if not isinstance(authorization, str):
-        sandbox_refusal = validate_sandbox_target(
-            caller_name=caller,
-            target=target,
-            previous_child=previous_child,
-            owner=caller_identity,
-            config=authorization,
-            runtime_paths=runtime_paths,
-            delegation_depth=delegation_depth,
-        )
-        if sandbox_refusal is not None:
-            authorization = sandbox_refusal
-    output_request = None
-    if not isinstance(authorization, str):
-        prepared_output = _prepare_delegation_output(
-            caller_identity,
-            config,
-            runtime_paths,
-            args.get(OUTPUT_PATH_ARGUMENT),
-            tool_name=tool_name,
-        )
-        if isinstance(prepared_output, str):
-            authorization = prepared_output
-        else:
-            output_request = prepared_output
-    if isinstance(authorization, str):
-        return await refuse(authorization)
-
-    # Approval and the before hook must settle before a child can start.
-    gated = tool_may_require_approval(config, tool_name, agent_name=caller)
-    card_approved = card is not None and card.approved
-    if gated and retained is None and not card_approved and state.gates.get(requirement_key) is not False:
-        # Saved gates live in session storage that worker code can write, so only an approval
-        # consumed by this continuation can start a fresh child; otherwise ask again.
-        state.gates.pop(requirement_key, None)
-    if gated and requirement_key not in state.gates:
-        projected = deepcopy(tool)
-        projected.tool_args = deepcopy(approval_args)
-        projected.external_execution_required = False
-        projected.requires_confirmation = True
-        projected.approval_type = POLICY_CONFIRMATION_APPROVAL_TYPE
-        projected.tool_call_id = requirement_key
-        state.pending_tools = [projected.to_dict()]
-        state.pending_agent_name = caller
-        await persist(state)
-        return None
-    if state.gates.get(requirement_key) is False:
-        return resolve_result("Delegation denied by requester; child was not executed.", failed=True)
-    if card is not None and card.arguments_digest != approval_tool_digest(tool_name, approval_args, runtime_paths):
-        # The approved gate card shows the projected call; the child starts from this separate requirement.
-        msg = "Saved delegation approval no longer matches its pending arguments; retry the request"
-        raise RuntimeError(msg)
-    # Hook records live in storage worker code can write, so only a started child may reuse its stored gate.
-    if retained is None or pause_id not in state.hooks:
-        state.hooks[pause_id] = await before_delegation(
-            execution_identity=caller_identity,
-            arguments=args,
-            tool_name=tool_name,
-            config=config,
-            runtime_paths=runtime_paths,
-        )
-        await persist(state)
-    hook_state = state.hooks[pause_id]
-    if hook_state.blocked_result is not None:
-        blocked_result = resolve_result(hook_state.blocked_result, failed=True)
-        await after_delegation(
-            hook_state,
-            config=config,
-            runtime_paths=runtime_paths,
-            result=blocked_result,
-        )
-        await persist(state)
-        return blocked_result
-
-    child = retained
-    fresh = child is None
-    if child is None:
-        child = prepare_child_turn(
-            caller,
-            target.agent_name,
-            target.task,
-            owner=execution_identity,
-            config=authorization,
-            runtime_paths=runtime_paths,
-            depth=delegation_depth,
-            budget_monitor=current_budget_monitor(),
-            model=target.model,
-            agent_mode=target.agent_mode,
-            previous=target.previous_child,
-            parent_tool_call_id=tool.tool_call_id,
-            parent_requirement_id=pause_id,
-            title=target.title,
-            persona=target.persona,
-            dedicated_worker=target.dedicated_worker,
-            worker_resource_profile=target.resource_profile,
-            worker_sandbox=target.sandbox,
-            max_cost_usd=max_cost_usd,
-            fork=target.fork,
-        )
-        state.children.append(child)
-
-    async def complete_approved_tools(failure: str | None) -> None:
-        if child_calls is not None and on_event is not None:
-            await _complete_approved_child_tools(
-                previous.pending_tools,
-                previous.pending_tool_sources,
-                on_event,
-                config=config,
-                runtime_paths=runtime_paths,
-                failure=failure,
-            )
-
-    channel = ParentChannelState()
-    # The liveness claim spans the child's run and its settlement, so recovery never takes the child mid-failure.
-    async with subagent_liveness(child, runtime_paths):
-        if child.result is None:
-            # Scope violations must propagate; they are not ordinary child failures.
-            _validate_child_scope(
-                child,
-                target,
-                caller_identity=caller_identity,
-                config=authorization,
-                depth=delegation_depth,
-                fresh=fresh,
-            )
-            try:
-                if fresh:
-                    if target.fork is not None:
-                        await seed_fork_child(child, target.fork, authorization, runtime_paths)
-                    await start_child_turn(
-                        child,
-                        parent_run_id=caller_run_id,
-                        config=authorization,
-                        runtime_paths=runtime_paths,
-                        caller_execution_identity=caller_identity,
-                    )
-                    # Persist the child before execution, with startup covered by cleanup.
-                    await persist(state)
-                authorized_requested_model = child.requested_model_name
-                await reserve_child_turn(child, owner=caller_identity, runtime_paths=runtime_paths)
-                if not fresh and child.requested_model_name != authorized_requested_model:
-                    rechecked = reauthorize_child(
-                        child,
-                        target.task,
-                        config=authorization,
-                        runtime_paths=runtime_paths,
-                        execution_identity=caller_identity,
-                    )
-                    if isinstance(rechecked, str):
-                        raise RuntimeError(rechecked)  # noqa: TRY301 - settle through the child failure handler below
-                    authorization = rechecked
-                child_outcome = await _run_child(
-                    child,
-                    run_child=run_child,
-                    config=authorization,
-                    runtime_paths=runtime_paths,
-                    refresh_scheduler=refresh_scheduler,
-                    approval_calls=child_calls,
-                    fresh=fresh,
-                )
-                channel = child_outcome.parent_channel
-                await complete_approved_tools(child_outcome.response.error)
-                if child_outcome.response.status is RunStatus.paused:
-                    _pending_child(
-                        state,
-                        child,
-                        child_outcome,
-                        previous if child_calls is None else DelegationState(),
-                    )
-                    await persist(state)
-                    return None
-            except ThreadWorkerPlacementChangedError:
-                # The response owner settles this refusal without dispatching the paused call.
-                raise
-            except asyncio.CancelledError:
-                await interrupt_stopped_child(child, config=config, runtime_paths=runtime_paths)
-                await after_delegation(
-                    hook_state,
-                    config=config,
-                    runtime_paths=runtime_paths,
-                    result=child.result,
-                    error=asyncio.CancelledError("Delegation cancelled."),
-                )
-                await persist(state)
-                raise
-            except Exception as error:
-                # The cause reaches the parent model and the child's record, so credentials in it are redacted.
-                reason = redact_sensitive_text(failure_text(error))
-                await interrupt_child(
-                    child,
-                    config=config,
-                    runtime_paths=runtime_paths,
-                    reason=reason,
-                    status="failed",
-                )
-                await complete_approved_tools(reason)
-            await persist(state)
-
-        # Completed and failed children both close the parent call and its after hook.
-        receipt = await finish_child_turn(child, config=config, runtime_paths=runtime_paths)
-    # The turn the parent call's answer reaches receives what the child cost.
-    receive_subagent_cost(child.delegation_id, child.cost_usd, unknown=child.cost_unknown)
-    failed = child.status != "completed"
-    formatted = await child_tool_result(
-        child,
-        _child_result_text(child),
-        receipt,
-        request=output_request,
-        handoff=parent_channel_result(channel, ""),
-        failed=failed,
-    )
-    result = resolve_result(
-        formatted if isinstance(formatted, str) else json.dumps(formatted),
-        failed=failed,
-    )
-    await after_delegation(
-        hook_state,
-        config=config,
-        runtime_paths=runtime_paths,
-        result=result,
-    )
-    return result
-
-
-def _prepare_delegation_state(
-    response: AnyRunRecord,
-    *,
-    agent_name: str,
-    config: Config,
-    approval_calls: Sequence[ApprovalCall] | None,
-    runtime_paths: RuntimePaths,
-    on_event: ResumeEvents | None,
-) -> tuple[DelegationState, DelegationState, ResumeDecisions]:
-    """Consume exact approval decisions and return the parent's state, its pre-decision snapshot, and its own decisions.
-
-    ``approval_calls`` are the decided calls of the approval this entry answers, or None when it answers none; they
-    must cover exactly the calls that approval asked about (``pending_approval_requirements``). Decisions on the
-    parent's own calls, asked about after its delegations, resume the parent; decisions on a delegation's gate are
-    kept as gates for the call they name. A child's denied calls close here; only its approved calls stay open.
-    """
-    state = DelegationState.from_metadata(response.metadata)
-    if not state.storage_bindings and isinstance(response, RunRecord):
-        state.storage_bindings = freeze_delegation_storage(config, (agent_name,))
-    previous = deepcopy(state)
-    own = ResumeDecisions()
-    if approval_calls is not None:
-        # Validate every presented identity before touching any child or gate.
-        decided = apply_exact_approval_decisions(pending_approval_requirements(response), approval_calls)
-        if state.pending_child_id is None:
-            ordinary = [item for item in response.requirements if item.needs_confirmation]
-            ordinary_ids = {item.tool_execution.tool_call_id for item in ordinary}
-            if {call.tool_call_id for call in approval_calls} == ordinary_ids:
-                own = approval_decisions(approval_calls, ordinary, runtime_paths)
-            else:
-                state.gates.update({call.tool_call_id: call.approved for call in approval_calls})
-        else:
-            previous.pending_tools = [r.tool_execution.to_dict() for r in decided if r.confirmation]
-            for requirement in decided:
-                if requirement.confirmation is False and on_event is not None:
-                    on_event(ToolCompleted(requirement.tool_execution.call))
-    state.clear_pending()
-    return state, previous, own
-
-
-async def advance_hidden_delegation_call(
-    requirement: RunRequirement,
-    *,
-    response: RunRecord,
-    store: ConversationStore | None,
-    session: ConversationSession,
-    agent_name: str,
-    run_child: ChildResponseRunner,
-    config: Config,
-    runtime_paths: RuntimePaths,
-    execution_identity: ToolExecutionIdentity,
-    delegation_depth: int,
-    refresh_scheduler: KnowledgeRefreshScheduler | None,
-    approval_calls: Sequence[ApprovalCall] | None,
-    on_event: ResumeEvents,
-) -> str | None:
-    """Advance a hidden call on its real parent run without adding it to provider history."""
-    state, previous, _ = _prepare_delegation_state(
-        response,
-        agent_name=agent_name,
-        config=config,
-        approval_calls=approval_calls,
-        runtime_paths=runtime_paths,
-        on_event=on_event,
-    )
-    if approval_calls is None:
-        # The CLI caller chooses call IDs; a new call never inherits a gate decided under the same bare ID.
-        state.gates.pop(requirement.tool_execution.tool_call_id, None)
-    persist = partial(_persist_delegation_state, store, session, response)
-    result = await _advance_delegation_call(
-        requirement,
-        response=response,
-        state=state,
-        previous=previous,
-        persist=persist,
-        agent_name=agent_name,
-        run_child=run_child,
-        config=config,
-        runtime_paths=runtime_paths,
-        execution_identity=execution_identity,
-        delegation_depth=delegation_depth,
-        refresh_scheduler=refresh_scheduler,
-        approval_calls=approval_calls,
-        on_event=on_event,
-    )
-    await persist(state)
-    return result
-
-
-async def refuse_hidden_delegation_call(
-    pause_id: str,
-    *,
-    response: RunRecord,
-    store: ConversationStore | None,
-    session: ConversationSession,
-    config: Config,
-    runtime_paths: RuntimePaths,
-    execution_identity: ToolExecutionIdentity,
-    reason: str,
-    on_event: ResumeEvents,
-) -> bool:
-    """Settle the exact hidden child whose approval cannot redispatch, leaving other waits intact."""
-    state = DelegationState.from_metadata(response.metadata)
-    pending = (pause_id, state.pending_child_id)
-    child = next(
-        (child for child in state.children if (child.parent_requirement_id, child.delegation_id) == pending),
-        None,
-    )
-    if child is None:
-        return False
-    if await _adopt_owned_retained_attempt(child, runtime_paths, execution_identity):
-        await interrupt_child(child, config=config, runtime_paths=runtime_paths, reason=reason)
-    _settle_pending_child_tools(state.pending_tools, on_event, reason=reason)
-    if hook := state.hooks.get(pause_id):
-        await after_delegation(hook, config=config, runtime_paths=runtime_paths, result=reason)
-    state.clear_pending()
-    await _persist_delegation_state(store, session, response, state)
-    return True
-
-
-async def _drive_delegations[R: AnyRunRecord](
-    response: R,
-    *,
-    continue_parent: ContinueRun[R],
-    agent_name: str,
-    run_child: ChildResponseRunner,
-    config: Config,
-    runtime_paths: RuntimePaths,
-    execution_identity: ToolExecutionIdentity | None,
-    delegation_depth: int = 0,
-    refresh_scheduler: KnowledgeRefreshScheduler | None = None,
-    approval_calls: Sequence[ApprovalCall] | None = None,
-    on_event: ResumeEvents | None = None,
-    tag_call_event: _CallEventTag = _untagged,
-) -> R:
-    """Advance one durable parent; sequential children preserve completed sibling results.
-
-    ``continue_parent`` resumes the parent with the decisions on its own calls and its children's results, and
-    holds where the parent's row lives; the loop behind it refuses anything but exact coverage of the calls the parent
-    waits for. The continuation's events reach ``on_event``.
-    """
-    storage = continue_parent.storage
-    if not _has_delegation_state(response):
-        return response
-    if execution_identity is None or execution_identity.channel != "matrix":
-        msg = "Native delegation requires a Matrix execution owner"
-        raise RuntimeError(msg)
-    state, previous, own = _prepare_delegation_state(
-        response,
-        agent_name=agent_name,
-        config=config,
-        approval_calls=approval_calls,
-        runtime_paths=runtime_paths,
-        on_event=on_event,
-    )
-    while response.status is RunStatus.paused:
-        external = _external_requirements(response)
-        # Worker code can write the stored run, and one approval binds a call ID, so a copied call must not start twice.
-        call_keys = [(item.member_agent_id, item.tool_execution.tool_call_id) for item in external]
-        if len(set(call_keys)) < len(call_keys):
-            msg = "Paused run holds the same delegation call more than once; retry the request"
-            raise RuntimeError(msg)
-        # The parent's own calls this resume decided are answered by its continuation, not asked about again.
-        decided = {call.tool_call_id for call in own.approved} | set(own.denied)
-        ordinary = [
-            requirement
-            for requirement in response.requirements
-            if requirement.needs_confirmation and requirement.tool_execution.tool_call_id not in decided
-        ]
-        if (
-            not external
-            and not ordinary
-            and any(
-                not item.is_resolved() and item.tool_execution.tool_call_id not in decided
-                for item in response.requirements
-            )
-        ):
-            return response
-        persist = partial(_persist_delegation_state, storage.store, storage.session, response)
-        # Calls answered on an earlier entry keep their answers; only the calls still waiting advance.
-        for requirement in external:
-            result = await _advance_delegation_call(
-                requirement,
-                response=response,
-                state=state,
-                previous=previous,
-                persist=persist,
-                agent_name=agent_name,
-                run_child=run_child,
-                config=config,
-                runtime_paths=runtime_paths,
-                execution_identity=execution_identity,
-                delegation_depth=delegation_depth,
-                refresh_scheduler=refresh_scheduler,
-                approval_calls=approval_calls,
-                on_event=on_event,
-                tag_call_event=tag_call_event,
-            )
-            if result is None:
-                return response
-        await persist(state)
-        # Ask for ordinary calls last, so the approval that covers them belongs to the continuation that runs them; the
-        # approval asks about the parent's own waiting calls, which the parent holds.
-        if ordinary:
-            return response
-        awaiting = _awaiting_answers(response)
-        response = await forward_resume(
-            continue_parent.events(awaiting, replace(own, external_results=_answered_delegation_calls(response))),
-            on_event,
-            paused=awaiting,
-        )
-        # A provider can reuse call IDs in the next batch; decisions belong to the batch just answered.
-        own = ResumeDecisions()
-        approval_calls = None
-        previous = DelegationState()
-        state.clear_pending()
-        # Hidden CLI pauses resume through continue_cli_approval, not this native loop.
-        state.gates.clear()
-        await _persist_delegation_state(storage.store, storage.session, response, state)
-    return response
-
-
-async def drive_delegation_stream[R: AnyRunRecord](
-    events: AsyncIterator[RunEvent],
-    *,
-    record_type: type[R],
-    continue_parent: ContinueRun[R],
-    **options: Unpack[_DelegationOptions],
-) -> AsyncIterator[RunEvent]:
-    """Pass a run's events through; when it ends paused on delegations, drive them and end with the driven record.
-
-    The run's terminal record is a ``record_type`` record, and a run that ends without one fails. A failed run's
-    record passes on as it came, before its failure propagates, the record of a failed continuation the driver ran
-    included. The driven record is paused when a child waits for approval or the parent's own calls do, else the
-    parent's continuation ended it.
-    """
-    finished = TerminalRecord(record_type)
-    async with closing_async_stream(events):
-        async for event in events:
-            if not finished.collect(event):
-                yield event
-    record = finished.terminal(options["agent_name"])
-    if record.status is not RunStatus.paused or not _has_delegation_state(record):
-        yield RunFinished(record)
-        return
-
-    async def drive(on_event: Callable[[object], None]) -> R:
-        return await _drive_delegations(
-            record,
-            continue_parent=continue_parent,
-            on_event=on_event,
-            **options,
-        )
-
-    # The driver's events stream first, then the record it returns.
-    driven_stream = callback_event_stream(drive)
-    async with closing_async_stream(driven_stream):
-        async for event in driven_stream:
-            yield RunFinished(event) if isinstance(event, RunRecord | TeamRunRecord) else cast("RunEvent", event)

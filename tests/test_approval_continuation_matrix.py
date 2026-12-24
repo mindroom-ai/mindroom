@@ -1186,7 +1186,6 @@ def _recovery(bot: AgentBot, observer: _Observer, *, recover_final: AsyncMock) -
             deliver_unavailable_notice=notice,
             journal_provider=lambda: bot._journal_store,
             recover_unavailable_final=recover_final,
-            cancel_delegations=AsyncMock(),
             manager=MagicMock(expire_continuation_cards=observer.expire),
         ),
         notice,

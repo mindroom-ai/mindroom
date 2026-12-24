@@ -38,7 +38,7 @@ from mindroom.delegation.recovery import read_child_run
 from mindroom.delegation.sessions import SUBAGENT_BUSY, SubagentSessionError
 from mindroom.delegation.state import RESTART_INTERRUPTION_REASON, TERMINAL_CHILD_STATUSES, child_execution_identity
 from mindroom.delegation.storage import open_child_storage
-from mindroom.delegation.targets import resolve_follow_up_target
+from mindroom.delegation.targets import lookup_follow_up_target
 from mindroom.event_journal.approval_calls import BackgroundApprovalDecision, CallKey, tool_job_run_id
 from mindroom.event_journal.approval_cards import ApprovalDecisionMetadata
 from mindroom.event_journal.replies import ReplyStopped
@@ -52,7 +52,6 @@ from mindroom.prompts import BACKGROUND_JOBS_CONTINUED_NOTICE, SUBAGENT_RESTART_
 from mindroom.providers.identity import model_identity
 from mindroom.reactive_triggers.store import ReactiveTriggerStoreError
 from mindroom.response_sources import ResponseSources
-from mindroom.response_turn import pending_approval_requirements
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.session_storage import store as conversation_store
 from mindroom.tool_jobs.client_cancel import cancel_stopped_reply_jobs, conversation_jobs
@@ -106,8 +105,9 @@ if TYPE_CHECKING:
     from mindroom.approval.tool_approval import BackgroundScriptToolOrigin
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.delegation.state import DelegationChild, DelegationHookState
-    from mindroom.delegation.targets import DelegationTarget
+    from mindroom.delegation.hooks import _DelegationHookState
+    from mindroom.delegation.state import DelegationChild
+    from mindroom.delegation.targets import _FollowUpLookup
     from mindroom.hooks.context import AfterAnswerContext
     from mindroom.reply_scope import SpanHandle
     from mindroom.tool_jobs.runtime import BackgroundJob, JobGrant
@@ -751,8 +751,9 @@ async def test_a_continued_subagent_is_told_its_calls_when_its_history_limits_le
             sent = _sent(continued)
             assert [call_id for role, _content, call_id in sent if role == "tool"] == []
             prompt = str(sent[-1][1])
-            assert SUBAGENT_RESTART_CONTINUATION_PROMPT in prompt
-            assert "and do not report it as succeeded unless verified." in prompt.split("\n\n", 1)[0]
+            instruction = prompt.split("\n\n", 1)[0]
+            assert f"{SUBAGENT_RESTART_CONTINUATION_PROMPT} The previous attempt made" in instruction
+            assert "and do not report it as succeeded unless verified." in instruction
             assert "The `read_file` tool finished with input preview" in prompt
             assert "The `run_shell_command` tool was still running with input preview" in prompt
             assert "check before repeating it" in prompt
@@ -792,7 +793,9 @@ def test_subagent_continuation_recovers_bounded_previews_for_retired_calls(targe
         ],
     )
 
-    account = _calls_account(run, config)
+    instruction, account = _calls_account(run, config)
+    assert "Failed calls did not complete successfully and may have had partial side effects" in instruction
+    assert "a read-only call whose shortened result is not enough may run again" in instruction
     assert f'finished with input preview "action=get_item" and output preview "{"x" * 63}…"' in account
     assert "failed with input preview" in account
     assert "stage_item" in account
@@ -866,9 +869,7 @@ async def test_a_continuation_stopped_before_its_first_call_is_sent_the_same_pro
             *_cut_short, first, second = conversation.agents.models["code"].requests
             prompt = str(_sent(second)[-1][1])
             assert prompt == str(_sent(first)[-1][1])
-            assert (
-                f"{SUBAGENT_RESTART_CONTINUATION_PROMPT}\n\n<interrupted_task>\nReport\n</interrupted_task>" in prompt
-            )
+            assert prompt.split("\n\n", 2)[1] == "<interrupted_task>\nReport\n</interrupted_task>"
             assert "The `read_file` tool finished with input preview" in prompt
             assert "The `run_shell_command` tool was still running with input preview" in prompt
             job = await conversation.job(job_id)
@@ -1588,7 +1589,7 @@ async def test_fork_job_does_not_leave_history_if_it_cannot_start(
         monkeypatch.setattr(delegation_execution, "after_delegation", after)
         if veto:
 
-            async def block(**kwargs: Any) -> DelegationHookState:  # noqa: ANN401 - forward the hook's argument map
+            async def block(**kwargs: Any) -> _DelegationHookState:  # noqa: ANN401 - forward the hook's argument map
                 state = await hooks_before_delegation(**kwargs)
                 state.blocked_result = "Fork vetoed."
                 return state
@@ -2082,7 +2083,7 @@ async def test_a_subagent_call_an_approval_rule_gates_pauses_the_reply_for_its_o
     try:
         record = await conversation.reply(_delegate("gated"), answer("Never"))
         assert record.status is RunStatus.paused
-        [asked] = [requirement.tool_execution for requirement in pending_approval_requirements(record)]
+        [asked] = [requirement.tool_execution for requirement in record.requirements]
         assert (asked.tool_name, asked.tool_args, asked.requires_confirmation, asked.approval_type) == (
             "run_subagent",
             {"task": "Report", "agent_name": "code"},
@@ -2163,7 +2164,7 @@ async def test_two_follow_ups_to_one_subagent_in_one_step_run_once(
 ) -> None:
     """Of two follow-ups to one subagent in one step, the one whose job finds the other's turn running fails as busy."""
     both_resolved, release, started = asyncio.Barrier(2), asyncio.Event(), asyncio.Event()
-    resolve = resolve_follow_up_target
+    resolve = lookup_follow_up_target
     reserve = reserve_child_turn
 
     async def resolve_together(
@@ -2173,13 +2174,13 @@ async def test_two_follow_ups_to_one_subagent_in_one_step_run_once(
         config: Config,
         runtime_paths: RuntimePaths,
         depth: int,
-    ) -> DelegationTarget | str:
-        target = await resolve(arguments, owner=owner, config=config, runtime_paths=runtime_paths, depth=depth)
-        if not isinstance(target, str):
+    ) -> _FollowUpLookup:
+        lookup = await resolve(arguments, owner=owner, config=config, runtime_paths=runtime_paths, depth=depth)
+        if lookup.target is not None:
             # A job registered before the other lookup would make that lookup return busy before reservation.
             async with asyncio.timeout(5):
                 await both_resolved.wait()
-        return target
+        return lookup
 
     async def reserve_new(child: DelegationChild, *, owner: ToolExecutionIdentity, runtime_paths: RuntimePaths) -> None:
         if child.task == "Second continuation":
@@ -2200,7 +2201,7 @@ async def test_two_follow_ups_to_one_subagent_in_one_step_run_once(
     try:
         reply = await conversation.reply(_delegate("first"), answer("Done"))
         subagent_id = subagent_id_from_result(answer_of(reply, "first").content)
-        monkeypatch.setattr(delegate_tools, "resolve_follow_up_target", resolve_together)
+        monkeypatch.setattr(delegate_tools, "lookup_follow_up_target", resolve_together)
         monkeypatch.setattr(delegation_execution, "reserve_child_turn", reserve_new)
         record = await conversation.reply(
             calls(
@@ -2478,7 +2479,7 @@ async def test_answering_a_lead_warns_once_and_settles_read_unread_and_cancelled
         ]
         await wait_for_status(conversation.runtime, refused.job_id, "failed")
 
-    async def veto(**kwargs: Any) -> DelegationHookState:  # noqa: ANN401 - Match the hook's keyword arguments.
+    async def veto(**kwargs: Any) -> _DelegationHookState:  # noqa: ANN401 - Match the hook's keyword arguments.
         state = await hooks_before_delegation(**kwargs)
         if kwargs["arguments"].get("task") == "Refuse this":
             await refuse.wait()

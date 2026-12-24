@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import replace
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -10,8 +11,8 @@ import pytest
 
 from mindroom.ai import ai_response
 from mindroom.config.agent import AgentConfig
+from mindroom.config.approval import ApprovalRuleConfig
 from mindroom.config.models import ModelConfig
-from mindroom.delegation.state import DelegationState
 from mindroom.delivery_gateway import ResponseIdentity
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.registry import HookRegistry
@@ -32,7 +33,6 @@ from mindroom.inbound_turn_normalizer import DispatchPayload
 from mindroom.matrix.thread_history_result import ThreadHistoryResult
 from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_sources import ResponseSources
-from mindroom.response_turn import CompletedApprovalRun, PausedAttempt
 from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.runtime_context import custom_event_scope, emit_custom_event, tool_runtime_context
 from tests.bot_helpers import _noop_typing_indicator
@@ -42,12 +42,9 @@ from tests.delegation_helpers import (
     ScriptedAgents,
     _delegate_runtime_context,
     _runtime_paths,
-    _saved_approval_calls,
-    approval_executor,
-    native_delegation_config,
+    inline_delegation_config,
     registered_report_tool,
     respond,
-    resume,
 )
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import entity_ids
@@ -57,13 +54,13 @@ from tests.support.delivery import delivered_matrix_side_effect
 from tests.support.turn_inputs import request_envelope
 from tests.support.turn_mocks import install_model_providers, make_turn_context, patch_response_runner_module
 from tests.test_cancelled_response_hook import _envelope, _response_hook_service, _team_bot
+from tests.test_delegation_approval_ownership import _job_stack
 from tests.test_delegation_direct_audit import _identity
-from tests.test_delegation_execution import _config as _delegation_config
-from tests.test_delegation_execution import _leader_identity, _parent_record
 from tests.test_queued_message_notify import _bot
 from tests.test_response_payload_preparation import _preparation, _request
 from tests.test_response_runner_session_lifecycle import _session_runner, _thread_request
 from tests.test_tool_hooks import _plugin, _tool_runtime_context
+from tests.tool_job_helpers import delegating_config
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -162,7 +159,7 @@ async def test_a_delegated_child_s_tool_calls_carry_its_own_turn_id_and_its_call
     async def after(ctx: ToolAfterCallContext) -> None:
         seen.append(("after", ctx.agent_name, ctx.tool_name, ctx.turn_id, ctx.parent_turn_id))
 
-    config = native_delegation_config(
+    config = inline_delegation_config(
         agents={
             "leader": AgentConfig(display_name="Leader", delegate_to=["child"]),
             "child": AgentConfig(display_name="Child", tools=["calculator"]),
@@ -215,7 +212,7 @@ async def test_a_child_resumed_after_approval_keeps_its_turn_id_when_a_model_swi
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The resumed run and the continuation a model switch starts are one child turn, so their calls share its ID."""
+    """Both the approved call and the model-switched attempt run under one child turn."""
     seen: list[tuple[str, str | None]] = []
 
     @hook(EVENT_TOOL_BEFORE_CALL, agents=["code"])
@@ -223,40 +220,43 @@ async def test_a_child_resumed_after_approval_keeps_its_turn_id_when_a_model_swi
         seen.append((ctx.tool_name, ctx.turn_id))
 
     paths = _runtime_paths(tmp_path)
-    config = _delegation_config(paths, child_tools=("report", "thread_model"))
+    config = delegating_config(
+        child_tools=["report", "thread_model"],
+        rules=[ApprovalRuleConfig(match="write_report", action="require_approval")],
+    )
     config.models["alternate"] = ModelConfig(provider="openai", id="alternate-model")
-    leader = ScriptedModel(
-        [calls(tool_call("run_subagent", "delegate-0", agent_name="code", task="Write report")), answer("Parent done")],
+    entity_ids(config, paths)
+    leader = ScriptedModel([calls(tool_call("run_subagent", "child", agent_name="code", task="Write")), answer("Done")])
+    code = ScriptedModel(
+        [
+            calls(tool_call("write_report", "report")),
+            calls(tool_call("thread_model", "switch", action="switch", model_name="alternate", when="after-toolcall")),
+        ],
     )
-    switch = tool_call(
-        "thread_model",
-        "call-switch",
-        action="switch",
-        model_name="alternate",
-        when="after-toolcall",
+    alternate = ScriptedModel(
+        [
+            calls(tool_call("thread_model", "later", action="switch", model_name="default", when="next-turn")),
+            answer("Child done"),
+        ],
     )
-    later = tool_call("thread_model", "call-later", action="switch", model_name="default", when="next-turn")
-    code = ScriptedModel([calls(tool_call("write_report", "same-call")), calls(switch), calls(later), answer("Done")])
-    ScriptedAgents({"leader": leader, "code": code}).install(monkeypatch)
+    ScriptedAgents({"leader": leader, "code": code, "alternate": alternate}).install(monkeypatch)
     registry = HookRegistry.from_plugins([_plugin("turn-ids", [before])])
-    identity = _leader_identity()
-    options = {"config": config, "runtime_paths": paths, "identity": identity, "hook_registry": registry}
-
     with registered_report_tool():
-        paused = await respond("leader", "delegate", **options, run_id="parent-run")
-        assert isinstance(paused, PausedAttempt)
-        state = DelegationState.from_metadata(_parent_record(config, paths, identity, "parent-run").metadata)
-        [pending] = state.pending_tools
-        result = await resume(
-            approval_executor(config, paths),
-            paused,
-            _saved_approval_calls(state),
-            agent_name="leader",
-            **options,
-            decisions={str(pending["tool_call_id"]): True},
-        )
+        async with _job_stack(config, paths, monkeypatch) as jobs, asyncio.TaskGroup() as tasks:
+            tasks.create_task(
+                respond(
+                    "leader",
+                    "Delegate",
+                    config=config,
+                    runtime_paths=paths,
+                    identity=jobs.owner,
+                    hook_registry=registry,
+                ),
+            )
+            _, card = await jobs.next_card()
+            await jobs.decide(card)
 
-    assert isinstance(result, CompletedApprovalRun)
+    assert len(alternate.requests) == 2
     assert [name for name, _turn in seen] == ["write_report", "thread_model", "thread_model"]
     [turn] = {turn for _name, turn in seen}
     assert turn is not None

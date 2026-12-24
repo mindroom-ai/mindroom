@@ -7,7 +7,7 @@ workspace-aware base dirs, and worker routing) and wraps every function the
 build offers as a raw livekit function tool that runs under the build's
 tool-call policy. Tool calls run inside the standard MindRoom tool runtime
 context for the call's room and sole Matrix requester. Tools needing
-confirmation, external execution, or approval are omitted because voice has
+confirmation or approval are omitted because voice has
 no approval UI.
 
 The cascaded backend delegates each transcript to the normal ``ai_response``
@@ -136,7 +136,7 @@ type _CallAuthorizationGuard = Callable[[], AbstractAsyncContextManager[bool]]
 logger = get_logger(__name__)
 
 _TEXT_CHAT_REQUIRED_MESSAGE = (
-    "This tool needs an interactive or external execution flow that is unavailable during a voice call. "
+    "This tool needs an interactive approval flow that is unavailable during a voice call. "
     "Tell the user to ask for it in the text chat instead."
 )
 
@@ -616,7 +616,6 @@ class _CallAgentCache:
             owns_run_tools=False,
             delegation_executor=DelegationExecutor(
                 run_child=run_delegated_child_response,
-                run_direct_child=run_delegated_child_response,
             ),
         )
         for toolkit in self.extra_toolkits:
@@ -793,7 +792,6 @@ async def build_call_tools(
                 provider=_TOOLS_ONLY_MODEL,
                 delegation_executor=DelegationExecutor(
                     run_child=run_delegated_child_response,
-                    run_direct_child=run_delegated_child_response,
                 ),
             ),
         ),
@@ -1305,9 +1303,6 @@ def _refuse_text_chat_functions(
     passthrough_aliases: dict[str, ApprovalAlias] = {}
 
     def callable_in_a_call(function: ToolFunction) -> ToolFunction:
-        if function.gate is ToolGate.DELEGATION:
-            # Chat hands delegation to its driver; calls run the child turn directly.
-            function = replace(function, gate=None)
         if not _function_requires_text_chat(function, config, agent_name=agent_name):
             return function
         if (

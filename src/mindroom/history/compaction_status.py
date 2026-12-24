@@ -17,7 +17,6 @@ if TYPE_CHECKING:
     from mindroom.llm.runs import AnyRunRecord
 
 __all__ = [
-    "carry_live_compaction_request",
     "reconcile_orphaned_compaction_results",
     "report_compaction_status",
     "settle_compaction_at_loop_end",
@@ -110,12 +109,6 @@ def report_compaction_status(
     candidates = {call_id: message for call_id, message in trailing.items() if call_id in call_ids}
     if not _rewrite_results(record, candidates, text, is_error=is_error):
         _append_status(messages, record, trailing, text, strict=strict)
-
-
-def carry_live_compaction_request(record: AnyRunRecord, run: RunContext, *, resuming: bool) -> None:
-    """Only a same-turn resume still has its fold in memory, so it need not report losing it."""
-    if resuming and run.compaction_requests and record.metadata is not None:
-        record.metadata.pop(_PAUSED_COMPACTION_KEY, None)
 
 
 def reconcile_orphaned_compaction_results(

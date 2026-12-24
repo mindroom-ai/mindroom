@@ -23,19 +23,21 @@ from mindroom.agent_cli.protocol import ToolCallOperation
 from mindroom.agent_cli.shell_contract import current_agent_cli_shell_env
 from mindroom.agent_loop import model_loop
 from mindroom.agent_loop import run as loop_run
-from mindroom.agent_loop.tools import dispatch_tool_calls
+from mindroom.ai import ai_response
 from mindroom.approval.execution import AgentApprovalExecution
+from mindroom.approval.manager import get_approval_store
 from mindroom.config.agent import AgentConfig
 from mindroom.config.approval import ToolApprovalConfig
 from mindroom.config.models import CompactionConfig, ModelConfig
-from mindroom.delegation.state import DelegationState, child_execution_identity
+from mindroom.constants import subagent_sessions_dir
+from mindroom.delegation.state import DelegationChild, child_execution_identity
 from mindroom.dispatch_source import ScheduledHistoryBudget
-from mindroom.event_journal.approval_calls import CallKey
+from mindroom.event_journal.approval_calls import REPLY_STOPPED_REASON, BackgroundApprovalDecision, CallKey
 from mindroom.event_journal.approval_cards import ApprovalDecisionMetadata
 from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.event_journal.projection import ProjectedEvent
 from mindroom.helper_usage import get_helper_usage_owner, record_helper_usage
-from mindroom.history.run_checkpoint import FAILED_TURN_NOTE
+from mindroom.history.run_checkpoint import FAILED_TURN_NOTE, INTERRUPTED_CALL_RESULT
 from mindroom.history.summary_message import is_compaction_summary
 from mindroom.hooks.types import EnrichmentItem
 from mindroom.llm.errors import ModelOutputLimitError, ProviderError, RateLimited
@@ -51,13 +53,17 @@ from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.reply_lifecycle import ReplyState
 from mindroom.reply_presentation import decode_presentation
 from mindroom.response_sources import ResponseSources
+from mindroom.response_turn import PausedAnswer, PausedRun, TurnResume
 from mindroom.run_metadata_keys import MATRIX_RESPONSE_EVENT_ID_METADATA_KEY, MATRIX_SOURCE_EVENT_IDS_METADATA_KEY
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.schema import quote_identifier
+from mindroom.tool_jobs.instances import pin_background_tool_jobs, release_background_tool_jobs
+from mindroom.tool_jobs.runtime import register_background_runtime
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.turn_origin import TurnIntent
 from tests.access_schema_support import with_responder_access
-from tests.approval_continuation_helpers import receipt_call_ids
+from tests.approval_card_helpers import wait_for_pending_card
+from tests.approval_continuation_helpers import decided_calls, receipt_call_ids
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.fakes.summary_model import summary_model
 from tests.identity_helpers import persist_entity_accounts
@@ -71,11 +77,14 @@ from tests.minimal_agent_fixtures import (  # noqa: F401
 from tests.response_runner_helpers import _envelope, _plain_request, _target
 from tests.scripted_agent_helpers import PROBE_TOOL, raising, registered_probe_tools, registered_toolkit, stored_runs
 from tests.streaming_metadata_helpers import ai_run
+from tests.support.approvals import handle_card_response_for_test
 from tests.support.turn_deps import unwrap_extracted_collaborator
 from tests.support.turn_inputs import message_origin
-from tests.support.turn_mocks import install_model_providers
+from tests.support.turn_mocks import install_model_providers, make_turn_context
 from tests.test_reply_records_approvals import _approval_bot
 from tests.test_reply_records_turns import _last_trace_events, _sent_bodies, _stop
+from tests.tool_job_helpers import tool_job_runtime, wait_for_status
+from tests.turn_model_helpers import turn_model
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable
@@ -83,11 +92,12 @@ if TYPE_CHECKING:
 
     from mindroom.agent_loop.model_loop import LoopHooks, LoopState
     from mindroom.bot import AgentBot
-    from mindroom.delegation.state import DelegationChild
+    from mindroom.event_journal.approval_cards import ApprovalCardView
     from mindroom.llm.provider import ModelProvider, ModelRequest
     from mindroom.reply_lifecycle import Reply
     from mindroom.session_storage.store import ConversationStore
     from mindroom.tool_system.events import ToolTraceEntry
+    from tests.tool_job_helpers import ProcessRuntime
 
 pytestmark = pytest.mark.asyncio
 
@@ -161,6 +171,7 @@ class _Chat:
     providers: dict[str, ModelProvider]
     # What each approved run that failed raised to its approval.
     raised: list[BaseException]
+    jobs: ProcessRuntime | None = None
 
     async def say(self, source: str = "$event", **request: Any) -> None:  # noqa: ANN401
         """Send one message and run its reply until it ends or waits for an approval."""
@@ -172,16 +183,13 @@ class _Chat:
         await runner.generate_response(replace(message, **request))
 
     async def decide(self, **approved: bool) -> None:
-        """Answer the waiting reply's cards by call id, then run the reply until it ends or waits again.
-
-        The card of a subagent's call names the subagent's run before the call's own id.
-        """
+        """Answer the reply's cards and run its continuation until it ends or waits again."""
         approvals = self.bot.journal_principal().approvals
         waiting = await approvals.approval_continuation_for_source("$event")
         assert waiting is not None
-        assert {call.tool_call_id.rpartition(":")[2] for call in waiting.calls} == set(approved)
+        assert {call.tool_call_id for call in waiting.calls} == set(approved)
         for call_id in (call.tool_call_id for call in waiting.calls):
-            approve = approved[call_id.rpartition(":")[2]]
+            approve = approved[call_id]
             decided = await approvals.resolve_approval_call(
                 CallKey(waiting.approval_id, waiting.generation, call_id),
                 requested_status="approved" if approve else "denied",
@@ -192,6 +200,35 @@ class _Chat:
         runner = unwrap_extracted_collaborator(self.bot._response_runner)
         await runner.handoff_approval_source("$event")
         await runner.inbox.wait_for_source_owned_inbox_responses()
+
+    async def child_card(self) -> ApprovalCardView:
+        """Wait for the child's own job to ask the requester about its call."""
+        manager = get_approval_store()
+        assert manager is not None
+        assert manager.cards is not None
+        card = await wait_for_pending_card(
+            manager.cards.approvals,
+            room_id=_target().room_id,
+            card_event_id="$approval-card",
+        )
+        assert card.owner_kind == "job"
+        assert await self.bot.journal_principal().approvals.approval_continuation_for_source("$event") is None
+        return card
+
+    async def decide_child(self, *, approved: bool = True) -> None:
+        """Answer the child's card independently of the reply that started the job."""
+        await self.child_card()
+        manager = get_approval_store()
+        assert manager is not None
+        decision = await handle_card_response_for_test(
+            manager,
+            room_id=_target().room_id,
+            sender_id=_USER,
+            card_event_id="$approval-card",
+            status="approved" if approved else "denied",
+            authorize_responder=lambda _agent: True,
+        )
+        assert decision.recorded_status == ("approved" if approved else "denied")
 
     async def stop(self) -> None:
         """Stop the reply as its user does, and wait until it settled."""
@@ -204,10 +241,9 @@ class _Chat:
         return [run for run in runs if isinstance(run, RunRecord)]
 
     def only_child(self) -> DelegationChild:
-        """Return the only child of the only reply run."""
-        [parent] = self.rows()
-        [child] = DelegationState.from_metadata(parent.metadata).children
-        return child
+        """Return the saved handle for the only child of the reply."""
+        [handle] = subagent_sessions_dir(self.bot.runtime_paths).glob("*.json")
+        return DelegationChild.from_dict(json.loads(handle.read_text())["child"])
 
     def last_request_text(self) -> str:
         """Return the last request's conversation, without its system prompt."""
@@ -272,7 +308,12 @@ def _inbound(event_id: str, kind: EventKind, event_class: EventClass, **source: 
 
 
 @asynccontextmanager
-async def _chat(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *turns: list) -> AsyncIterator[_Chat]:
+async def _chat(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *turns: list,
+    child_jobs: bool = False,
+) -> AsyncIterator[_Chat]:
     """Open a conversation whose model takes ``turns``, one per request; the desk's calls wait for an approval."""
     model = ScriptedModel(list(turns))
     providers: dict[str, ModelProvider] = {"default": model, "large": model}
@@ -300,7 +341,20 @@ async def _chat(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *turns: list) -
             bot.config.tool_approval = ToolApprovalConfig.model_validate(
                 {"rules": [{"match": name, "action": "require_approval"} for name in ("publish", "announce")]},
             )
-            yield _Chat(bot, model, providers, raised)
+            if not child_jobs:
+                yield _Chat(bot, model, providers, raised)
+                return
+            bot.config.background_tool_jobs.enabled = True
+            bot.config.background_tool_jobs.exclude_toolkits = ["desk"]
+            paths = bot.runtime_paths
+            instance = pin_background_tool_jobs(bot.config, paths)
+            runtime = await tool_job_runtime(paths.storage_root)
+            register_background_runtime(paths, runtime)
+            try:
+                yield _Chat(bot, model, providers, raised, runtime)
+            finally:
+                await runtime.shutdown()
+                release_background_tool_jobs(paths, instance)
 
 
 def _delegate() -> list:
@@ -467,6 +521,42 @@ async def test_the_run_stays_stored_as_paused_while_its_approved_call_runs(
         assert [(run.run_id, run.status) for run in chat.rows()] == [(paused.run_id, RunStatus.completed)]
 
 
+async def test_a_captured_pause_cannot_resume_after_its_session_is_removed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A resume that already holds the run must not execute if its session disappears before setup."""
+    async with _chat(tmp_path, monkeypatch, _publish(), answer("Never requested.")) as chat:
+        await chat.say()
+        [row] = chat.rows()
+        assert row.status is RunStatus.paused
+        waiting = await chat.bot.journal_principal().approvals.approval_continuation_for_source("$event")
+        assert waiting is not None
+        approved = decided_calls(waiting.calls, {"one": True})
+        config, paths = chat.bot.config, chat.bot.runtime_paths
+        store = create_session_storage("general", config, paths, None)
+        with store.transaction(write=True) as connection:
+            connection.execute(
+                f"DELETE FROM {quote_identifier(store.names.sessions)} WHERE session_id = ?",  # noqa: S608
+                (row.session_id,),
+            )
+        paused = PausedRun(
+            record=row,
+            model=turn_model(config, paths, "general"),
+            calls=approved,
+            required_tool_names=("publish",),
+            answer=PausedAnswer(text="Publishing."),
+            replay_history=True,
+        )
+        turn = make_turn_context("general", session_id=row.session_id, run_id=row.run_id)
+        result = await ai_response(turn, paths, config, resume=TurnResume(paused=paused))
+
+    assert result.failed is not None
+    assert str(result.failed.reply.error) == "Paused run's session is no longer available"
+    assert _DeskTools.ran == []
+    assert len(chat.model.requests) == 1
+
+
 _FAILURES = {
     "rate-limit": (RateLimited("Slow down.", provider="Synthetic"), "Rate limit reached", True),
     "output-limit": (ModelOutputLimitError("The answer was cut off."), "The answer was cut off.", True),
@@ -594,59 +684,6 @@ async def test_a_shutdown_in_an_approved_run_stores_only_the_run_s_own_cancelled
         assert await chat.bot.journal_principal().is_pending("$event")
 
 
-async def test_a_subagent_s_run_stays_stored_as_paused_while_its_approved_call_runs(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A subagent the reply waits for keeps its paused row, as the reply's own run does; only a job's checkpoints."""
-    async with _chat(tmp_path, monkeypatch, _delegate(), answer("The helper published.")) as chat:
-        helper = _add_helper(chat, _publish(), answer("Published."))
-        await chat.say()
-        during: list[RunStatus] = []
-
-        async def read_rows() -> None:
-            during.extend(row.status for row in _helper_rows(chat))
-
-        monkeypatch.setattr(_DeskTools, "during", read_rows)
-        await chat.decide(one=True)
-
-        assert _DeskTools.ran == ["published notes"]
-        assert during == [RunStatus.paused]
-        paused, resumed = helper.requests
-        assert resumed.messages[: len(paused.messages)] == paused.messages
-        [row] = _helper_rows(chat)
-        assert (row.status, row.content) == (RunStatus.completed, "Publishing.\n\nPublished.")
-        assert (await chat.shown()).body.endswith("The helper published.")
-
-
-async def test_a_failed_approved_child_keeps_each_tool_outcome_in_the_parent_trace(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The call that finished keeps its result, and the call the failed run cut short gets the reason."""
-
-    def dispatch(planned, **kwargs):  # noqa: ANN001, ANN202, ANN003
-        if any(item.execution.tool_call_id == "two" and item.execution.confirmed for item in planned):
-            msg = "Tool dispatch stopped."
-            raise RuntimeError(msg)
-        return dispatch_tool_calls(planned, **kwargs)
-
-    monkeypatch.setattr(model_loop, "dispatch_tool_calls", dispatch)
-    batch = calls(tool_call("publish", "one", title="notes"), tool_call("announce", "two", title="notes"))
-    async with _chat(tmp_path, monkeypatch, _delegate(), answer("The helper stopped.")) as chat:
-        _add_helper(chat, batch)
-        await chat.say()
-        await chat.decide(one=True, two=True)
-
-        assert _DeskTools.ran == ["published notes"]
-        trace = {(entry.tool_call_id or "").rpartition(":")[2]: entry for entry in await chat.trace()}
-        assert trace["one"].type == trace["two"].type == "tool_call_completed"
-        assert trace["one"].is_error is False
-        assert trace["two"].is_error is True
-        assert "published notes" in (trace["one"].result_preview or "")
-        assert "Tool dispatch stopped." in (trace["two"].result_preview or "")
-
-
 @pytest.mark.parametrize("subagent", [False, True], ids=["reply", "subagent"])
 async def test_a_switch_in_the_gated_batch_continues_on_the_new_model_after_approval(
     tmp_path: Path,
@@ -658,7 +695,7 @@ async def test_a_switch_in_the_gated_batch_continues_on_the_new_model_after_appr
     switch = tool_call("thread_model", "switch", action="switch", model_name="large", when="after-toolcall")
     batch = calls(switch, tool_call("publish", "one", title="notes"))
     turns = [_delegate(), answer("The helper published.")] if subagent else [batch]
-    async with _chat(tmp_path, monkeypatch, *turns) as chat:
+    async with _chat(tmp_path, monkeypatch, *turns, child_jobs=subagent) as chat:
         large = chat.providers["large"] = ScriptedModel([answer("Published on large.")])
         if subagent:
             old = _add_helper(chat, batch)
@@ -666,8 +703,13 @@ async def test_a_switch_in_the_gated_batch_continues_on_the_new_model_after_appr
         else:
             old = chat.model
             chat.bot.config.agents["general"].max_model_calls_per_turn = 2
-        await chat.say()
-        await chat.decide(one=True)
+        if subagent:
+            async with asyncio.TaskGroup() as tasks:
+                tasks.create_task(chat.say())
+                await chat.decide_child()
+        else:
+            await chat.say()
+            await chat.decide(one=True)
 
         assert _DeskTools.ran == ["published notes"]
         assert len(old.requests) == len(large.requests) == 1
@@ -1110,11 +1152,16 @@ async def test_a_shell_command_after_an_approval_still_calls_mindroom_agent(
     """The stored system prompt offers `mindroom-agent` in the shell, so it works before the pause and after it."""
     turns = [_shell("before"), _publish(), _shell("after"), answer("Done.")]
     reply = turns if runs == "reply" else [_delegate(), answer("The helper published.")]
-    async with _chat(tmp_path, monkeypatch, *reply) as chat:
+    async with _chat(tmp_path, monkeypatch, *reply, child_jobs=runs == "subagent") as chat:
         helper = _add_helper(chat, *([] if runs == "reply" else turns))
         _script_shell(chat, monkeypatch)
-        await chat.say()
-        await chat.decide(one=True)
+        if runs == "subagent":
+            async with asyncio.TaskGroup() as tasks:
+                tasks.create_task(chat.say())
+                await chat.decide_child()
+        else:
+            await chat.say()
+            await chat.decide(one=True)
 
         *_, last = (chat.model if runs == "reply" else helper).requests
         assert STANDARD_CLI_NOTE in system_text(last.messages)
@@ -1247,39 +1294,21 @@ async def test_a_denial_remains_the_call_result_after_an_unexpected_failure(
             assert "The `publish` tool was still running" not in replay
 
 
-@pytest.mark.parametrize("approved_child", [False, True], ids=["later-subagent", "approved-subagent"])
-async def test_stopping_a_reply_while_a_subagent_works_keeps_its_earlier_work(
+async def test_stopping_a_reply_while_an_inline_subagent_works_keeps_its_earlier_work(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    *,
-    approved_child: bool,
 ) -> None:
-    """Stop ends the subagent without losing the reply's text or completed tool call."""
+    """Stop ends the inline child without losing the reply's text or completed tool call."""
     hold, working, ended = _Chat.blocked()
-
     async with _chat(tmp_path, monkeypatch, _publish(), _delegate(), answer("Next.")) as chat:
-        decided_call = "one"
-        if approved_child:
-            chat.bot.config.tool_approval = ToolApprovalConfig.model_validate(
-                {"rules": [{"match": "announce", "action": "require_approval"}]},
-            )
-            helper = _add_helper(chat, calls(tool_call("announce", "child", title="notes")), answer("Never sent."))
-            decided_call = "child"
-        else:
-            helper = _add_helper(chat, [Await(hold)])
+        _add_helper(chat, [Await(hold)])
         await chat.say()
-        if approved_child:
-            monkeypatch.setattr(_DeskTools, "during", hold)
-        approval = asyncio.create_task(chat.decide(**{decided_call: True}))
-        try:
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(chat.decide(one=True))
             await asyncio.wait_for(working.wait(), _SETTLE_SECONDS)
             await chat.stop()
-        finally:
-            await asyncio.wait_for(approval, _SETTLE_SECONDS)
 
         assert ended.is_set()
-        if approved_child:
-            assert len(helper.requests) == 1
         assert (await chat.shown()).state is ReplyState.CANCELLED
         assert chat.only_child().status == "cancelled"
         rows = _helper_rows(chat)
@@ -1292,84 +1321,84 @@ async def test_stopping_a_reply_while_a_subagent_works_keeps_its_earlier_work(
         assert "published notes" in history
 
 
-async def test_a_hidden_delegation_answered_before_its_sibling_paused_is_completed_in_stopped_history(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Restore an earlier child result even when the hidden paused trace keeps only pending calls."""
-    hold, working, _ = _Chat.blocked()
-    batch = calls(
-        tool_call("run_subagent", "first", agent_name="helper", task="Summarize the notes."),
-        tool_call("run_subagent", "second", agent_name="helper", task="Publish the notes."),
-    )
-    async with _chat(tmp_path, monkeypatch, batch, answer("Next.")) as chat:
-        chat.bot.config.defaults.show_tool_calls = False
-        _add_helper(chat, answer("First child result."), _publish(), [Await(hold)])
-        await chat.say()
-        assert [entry.tool_call_id for entry in await chat.trace() if entry.tool_name == "run_subagent"] == ["second"]
-
-        approval = asyncio.create_task(chat.decide(one=True))
-        try:
-            await asyncio.wait_for(working.wait(), _SETTLE_SECONDS)
-        finally:
-            await chat.stop()
-            await asyncio.wait_for(approval, _SETTLE_SECONDS)
-
-        await chat.say("$next")
-        history = chat.last_request_text()
-        assert history.count("The `run_subagent` tool finished") == 1
-        assert "First child result." in history
-        assert history.count("The `run_subagent` tool was still running") == 1
-
-
-@pytest.mark.parametrize(
-    ("child_denied", "streaming"),
-    [(False, False), (True, False), (True, True)],
-    ids=["reply-call", "child-call", "streamed-child-call"],
-)
 async def test_a_stop_leaves_the_denial_in_the_next_request(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    *,
-    child_denied: bool,
-    streaming: bool,
 ) -> None:
-    """The live reply and a stopped reply distinguish a denial from a tool that ran."""
-    monkeypatch.setattr("mindroom.approval.continuation_runner.should_use_streaming", AsyncMock(return_value=streaming))
-    tool = "publish" if child_denied else "announce"
+    """The next reply sees the denied, completed, and interrupted calls with their real results."""
+    monkeypatch.setattr("mindroom.approval.continuation_runner.should_use_streaming", AsyncMock(return_value=False))
     hold, working, ended = _Chat.blocked()
     batch = calls(tool_call("announce", "two", title="notes"), tool_call("publish", "one", title="notes"))
-    turns = [_delegate()] if child_denied else [batch, _delegate()]
-    async with _chat(tmp_path, monkeypatch, *turns, answer("Next.")) as chat:
-        child_turns = [_publish(), [Await(hold)]] if child_denied else [[Await(hold)]]
-        _add_helper(chat, *child_turns)
+    async with _chat(tmp_path, monkeypatch, batch, _delegate(), answer("Next.")) as chat:
+        _add_helper(chat, [Await(hold)])
         await chat.say()
-        decisions = {"one": False} if child_denied else {"one": True, "two": False}
-        approval = asyncio.create_task(chat.decide(**decisions))
-        try:
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(chat.decide(one=True, two=False))
             await asyncio.wait_for(working.wait(), _SETTLE_SECONDS)
-            if streaming:
-                await chat.wait_for_shown_denial(tool)
-        finally:
             await chat.stop()
-            await asyncio.wait_for(approval, _SETTLE_SECONDS)
 
         assert ended.is_set()
         assert (await chat.shown()).state is ReplyState.CANCELLED
-        assert _DeskTools.ran == ([] if child_denied else ["published notes"])
-        [denial] = [entry for entry in _last_trace_events(chat.bot) if entry["tool_name"] == tool]
+        assert _DeskTools.ran == ["published notes"]
+        [denial] = [entry for entry in _last_trace_events(chat.bot) if entry["tool_name"] == "announce"]
         assert (denial["type"], denial["is_error"], denial["result_preview"]) == (
             "tool_call_completed",
             True,
             "Not approved by requester",
         )
         await chat.say("$next")
-        history = chat.last_request_text()
-        assert history.count(f"The `{tool}` tool failed") == 1
-        assert "Not approved by requester" in history
-        assert f"The `{tool}` tool was still running" not in history
-        assert history.count("The `run_subagent` tool ") == 1
-        assert history.count("The `publish` tool finished") == (0 if child_denied else 1)
+        messages = chat.model.requests[-1].messages
+        assert [call["function"]["name"] for message in messages for call in message.tool_calls or ()] == [
+            "announce",
+            "publish",
+            "run_subagent",
+        ]
+        assert [
+            (message.tool_name, message.get_content_string()) for message in messages if message.role == "tool"
+        ] == [
+            ("announce", "Not approved by requester"),
+            ("publish", "published notes"),
+            ("run_subagent", INTERRUPTED_CALL_RESULT),
+        ]
+
+
+@pytest.mark.parametrize("approved", [True, False], ids=["approved", "denied"])
+async def test_stopping_the_parent_does_not_undo_the_child_jobs_decision(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    approved: bool,
+) -> None:
+    """A settled decision belongs to the child job, not to the reply that was waiting for it."""
+    working, release = asyncio.Event(), asyncio.Event()
+
+    async def hold() -> None:
+        working.set()
+        await release.wait()
+
+    async with _chat(tmp_path, monkeypatch, _delegate(), child_jobs=True) as chat:
+        helper = _add_helper(chat, _publish(), [*([Await(hold)] if not approved else []), *answer("Child done.")])
+        if approved:
+            monkeypatch.setattr(_DeskTools, "during", hold)
+        async with asyncio.TaskGroup() as tasks:
+            replying = tasks.create_task(chat.say())
+            try:
+                await chat.decide_child(approved=approved)
+                await asyncio.wait_for(working.wait(), _SETTLE_SECONDS)
+                await chat.stop()
+                await asyncio.wait_for(replying, _SETTLE_SECONDS)
+                assert (await chat.shown()).state is ReplyState.CANCELLED
+                assert chat.jobs is not None
+                [job] = chat.jobs.retained_jobs()
+                assert job.status == "running"
+            finally:
+                release.set()
+        await wait_for_status(chat.jobs, job.job_id, "completed")
+        assert chat.only_child().status == "completed"
+        assert _DeskTools.ran == (["published notes"] if approved else [])
+        assert _tool_results(helper.requests[-1]) == {
+            "one": "published notes" if approved else "Not approved by requester",
+        }
 
 
 @pytest.mark.parametrize("child", [False, True], ids=["reply-call", "child-call"])
@@ -1380,23 +1409,38 @@ async def test_a_stop_while_waiting_for_approval_shows_the_call_never_ran(
     child: bool,
 ) -> None:
     """An unanswered approval never started its tool, even when requested by a subagent."""
-    async with _chat(tmp_path, monkeypatch, _delegate() if child else _publish()) as chat:
+    async with _chat(tmp_path, monkeypatch, _delegate() if child else _publish(), child_jobs=child) as chat:
         if child:
-            _add_helper(chat, _publish())
-        await chat.say()
-        await chat.stop()
-        runner = unwrap_extracted_collaborator(chat.bot._response_runner)
-        await runner.handoff_approval_source("$event")
-        await runner.inbox.wait_for_source_owned_inbox_responses()
-
+            helper = _add_helper(chat, _publish())
+            async with asyncio.TaskGroup() as tasks:
+                tasks.create_task(chat.say())
+                card = await chat.child_card()
+                await chat.stop()
+            assert chat.jobs is not None
+            [job] = chat.jobs.retained_jobs()
+            await wait_for_status(chat.jobs, job.job_id, "cancelled")
+            manager = get_approval_store()
+            assert manager is not None
+            assert manager.cards is not None
+            assert await manager.cards.approvals.detached_decision(card.call) == BackgroundApprovalDecision(
+                "denied",
+                REPLY_STOPPED_REASON,
+            )
+            assert len(helper.requests) == 1
+        else:
+            await chat.say()
+            await chat.stop()
+            runner = unwrap_extracted_collaborator(chat.bot._response_runner)
+            await runner.handoff_approval_source("$event")
+            await runner.inbox.wait_for_source_owned_inbox_responses()
+            [call] = [entry for entry in _last_trace_events(chat.bot) if entry["tool_name"] == "publish"]
+            assert (call["type"], call["is_error"], call["result_preview"]) == (
+                "tool_call_completed",
+                True,
+                "Tool approval request ended because the reply was stopped.",
+            )
         assert (await chat.shown()).state is ReplyState.CANCELLED
         assert _DeskTools.ran == []
-        [call] = [entry for entry in _last_trace_events(chat.bot) if entry["tool_name"] == "publish"]
-        assert (call["type"], call["is_error"], call["result_preview"]) == (
-            "tool_call_completed",
-            True,
-            "Tool approval request ended because the reply was stopped.",
-        )
 
 
 async def test_an_approved_subagent_renders_its_task_once_after_a_model_switch(
@@ -1405,11 +1449,19 @@ async def test_an_approved_subagent_renders_its_task_once_after_a_model_switch(
 ) -> None:
     """The new attempt takes the original task, not the already rendered user message."""
     switch = tool_call("thread_model", "switch", action="switch", model_name="large", when="after-toolcall")
-    async with _chat(tmp_path, monkeypatch, _delegate(), answer("Published."), answer("All done.")) as chat:
+    async with _chat(
+        tmp_path,
+        monkeypatch,
+        _delegate(),
+        answer("Published."),
+        answer("All done."),
+        child_jobs=True,
+    ) as chat:
         helper = _add_helper(chat, _publish(), calls(switch, content="Switching."))
         chat.bot.config.agents["helper"].tools = ["desk", PROBE_TOOL, "thread_model"]
-        await chat.say()
-        await chat.decide(one=True)
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(chat.say())
+            await chat.decide_child()
 
         assert len(helper.requests) == 2
         assert (await chat.shown()).body.endswith("All done.")
@@ -1429,20 +1481,23 @@ async def test_a_switch_after_an_approval_keeps_its_child_settled(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The fresh attempt must not copy the child state from before the approval."""
+    """Changing the parent model does not replay a completed job or lose its result."""
     switch = tool_call("thread_model", "switch", action="switch", model_name="large", when="after-toolcall")
-    async with _chat(tmp_path, monkeypatch, _delegate(), calls(switch), answer("All done.")) as chat:
+    async with _chat(tmp_path, monkeypatch, _delegate(), calls(switch), answer("All done."), child_jobs=True) as chat:
         _add_helper(chat, _publish(), answer("Published."))
-        await chat.say()
-        await chat.decide(one=True)
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(chat.say())
+            await chat.decide_child()
 
         assert (await chat.shown()).body.endswith("All done.")
         assert chat.raised == []
-        spent, final = chat.rows()
-        [child] = DelegationState.from_metadata(spent.metadata).children
-        [carried] = DelegationState.from_metadata(final.metadata).children
-        assert carried.child_agent_name == child.child_agent_name
-        assert carried.status == child.status == "completed"
+        [final] = chat.rows()
+        child = chat.only_child()
+        assert child.child_agent_name == "helper"
+        assert child.status == "completed"
+        [delegation] = [tool for tool in final.tools or () if tool.tool_name == "run_subagent"]
+        assert "Published." in str(delegation.result)
+        assert final.status is RunStatus.completed
 
 
 def _helper_usage(store: ConversationStore) -> list[str]:
@@ -1469,14 +1524,17 @@ async def test_a_subagent_s_helper_model_is_charged_to_its_own_conversation(
         helper = HelperUsage(run_id="extraction", model="memory-model", provider="openai", metrics=metrics)
         await record_helper_usage(helper, owner=owner, kind="memory_extraction", requester_id=_USER)
 
-    async with _chat(tmp_path, monkeypatch, _delegate(), answer("The helper published.")) as chat:
+    async with _chat(tmp_path, monkeypatch, _delegate(), answer("The helper published."), child_jobs=gated) as chat:
         _add_helper(chat, _publish(), answer("Published."))
         monkeypatch.setattr(_DeskTools, "during", use_helper_model)
         if not gated:
             chat.bot.config.tool_approval = ToolApprovalConfig()
-        await chat.say()
         if gated:
-            await chat.decide(one=True)
+            async with asyncio.TaskGroup() as tasks:
+                tasks.create_task(chat.say())
+                await chat.decide_child()
+        else:
+            await chat.say()
 
         assert _DeskTools.ran == ["published notes"]
         store, child_session = _helper_store(chat)

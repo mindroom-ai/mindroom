@@ -59,7 +59,7 @@ from tests.delegation_helpers import (
     _delegate_runtime_context,
     _runtime_paths,
     direct_failure_text,
-    native_delegation_config,
+    inline_delegation_config,
 )
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.identity_helpers import entity_ids
@@ -809,7 +809,7 @@ def _delegating_turn(
         agents["child"].delegate_to = ["grandchild"]
         agents["grandchild"] = AgentConfig(display_name="Grandchild", tools=["calculator"])
         models["grandchild"] = ScriptedModel(grandchild_turns)
-    config = native_delegation_config(agents=agents)
+    config = inline_delegation_config(agents=agents)
     if child_model is not None:
         config.models["default"] = child_model
         models["child"].identity = model_identity(child_model)
@@ -1306,7 +1306,7 @@ async def test_a_run_the_child_does_not_own_reports_no_usage(seen: _Sink) -> Non
     """Only the child's own run counts as its usage, not another run whose loop runs in the child's context."""
     child = _child()
     _open(seen, delegation_id=child.delegation_id)
-    config = native_delegation_config(agents={"child": AgentConfig(display_name="Child")})
+    config = inline_delegation_config(agents={"child": AgentConfig(display_name="Child")})
     before_request = lifecycle.child_usage_hook(config)
     used = RunMetrics(tokens=TokenCounts(input_tokens=7, output_tokens=3))
 
@@ -1522,7 +1522,7 @@ async def test_a_workflow_participant_reports_source_workflow(
 ) -> None:
     """A workflow child run on the direct path ends completed with source='workflow'."""
     paths = _runtime_paths(tmp_path)
-    config = native_delegation_config({"leader": AgentConfig(display_name="Leader", tools=["workflow"])})
+    config = inline_delegation_config({"leader": AgentConfig(display_name="Leader", tools=["workflow"])})
     entity_ids(config, paths)
     identity = _identity()
     ScriptedAgents({"leader": ScriptedModel([answer("Answer 0.")])}).install(monkeypatch)

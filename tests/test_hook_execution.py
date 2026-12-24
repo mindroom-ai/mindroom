@@ -416,8 +416,8 @@ async def test_emit_collect_discards_failed_hook_items(
 
 
 @pytest.mark.asyncio
-async def test_emit_transform_keeps_previous_draft_when_one_hook_fails(tmp_path: Path) -> None:
-    """Transformer failures should not discard changes from earlier hooks."""
+async def test_emit_transform_keeps_draft_changes_when_one_hook_fails(tmp_path: Path) -> None:
+    """A failed before-response hook keeps the changes of earlier hooks and those it made before failing."""
 
     @hook(EVENT_MESSAGE_BEFORE_RESPONSE, priority=10)
     async def append_one(ctx: BeforeResponseContext) -> None:
@@ -425,7 +425,7 @@ async def test_emit_transform_keeps_previous_draft_when_one_hook_fails(tmp_path:
 
     @hook(EVENT_MESSAGE_BEFORE_RESPONSE, priority=20)
     async def fail_midway(ctx: BeforeResponseContext) -> None:
-        del ctx
+        ctx.draft.response_text += " two"
         raise RuntimeError
 
     @hook(EVENT_MESSAGE_BEFORE_RESPONSE, priority=30)
@@ -436,7 +436,7 @@ async def test_emit_transform_keeps_previous_draft_when_one_hook_fails(tmp_path:
 
     result = await emit_transform(registry, EVENT_MESSAGE_BEFORE_RESPONSE, _before_response_context(tmp_path))
 
-    assert result.response_text == "start one three"
+    assert result.response_text == "start one two three"
 
 
 @pytest.mark.asyncio

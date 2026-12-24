@@ -253,7 +253,6 @@ async def test_approval_resumed_helpers_keep_caller_usage_and_reset_context(  # 
             scope_context.session.session_id,
             paused.run_id,
             {"agent_mode": "minimal"},
-            session=scope_context.session,
         )
     calls_ = (
         ApprovalCall(
