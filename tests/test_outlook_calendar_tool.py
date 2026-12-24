@@ -11,18 +11,14 @@ import pytest
 
 from mindroom.custom_tools import outlook_calendar
 from mindroom.custom_tools.outlook_calendar import OutlookCalendarTools
-from mindroom.oauth.microsoft import microsoft_oauth_provider
 from mindroom.tool_system.declarations import SetupType, ToolFileAccess
 from mindroom.tool_system.registry import builtin_tool_registry
 from tests.agent_tool_helpers import toolkit_offers
 from tests.microsoft_graph_test_support import (
     FakeGraph,
     assert_refused_by_call_validation,
+    connected_toolkit,
     model_description,
-    publish_grant,
-    runtime_paths,
-    save_client_config,
-    worker_target,
 )
 
 if TYPE_CHECKING:
@@ -121,18 +117,14 @@ def _tools(
     *,
     write: bool = True,
 ) -> tuple[OutlookCalendarTools, FakeGraph]:
-    graph = FakeGraph(_Graph(routes)).install(monkeypatch)
-    paths = runtime_paths(tmp_path)
-    manager = save_client_config(paths)
-    publish_grant(microsoft_oauth_provider("outlook_calendar"), manager)
-    tools = OutlookCalendarTools(
-        runtime_paths=paths,
-        credentials_manager=manager,
-        worker_target=worker_target(),
-        runtime_config=None,
+    return connected_toolkit(
+        OutlookCalendarTools,
+        "outlook_calendar",
+        tmp_path,
+        monkeypatch,
+        _Graph(routes),
         write=write,
     )
-    return tools, graph
 
 
 def test_registered_metadata_declares_a_primary_runtime_oauth_tool() -> None:
