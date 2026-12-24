@@ -48,7 +48,6 @@ from mindroom.message_target import MessageTarget
 from mindroom.providers import registry as provider_registry
 from mindroom.response_runner import _paused_with_committed_presentation
 from mindroom.response_turn import PausedAnswer, ResponsePausedForApproval, TurnSinks
-from mindroom.run_metadata_keys import CONTINUED_RUNS_METADATA_KEY
 from mindroom.run_storage import RunStorage
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.store import persist_to
@@ -60,7 +59,6 @@ from mindroom.tool_system.context_scope import current_tool_call
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_function import ToolOutcome
-from mindroom.usage.turn import with_prior_usage
 from tests.agent_tool_helpers import UnansweredCallTools
 from tests.ai_user_id_helpers import team_orchestrator
 from tests.approval_continuation_helpers import approval_continuation, decided_calls
@@ -135,8 +133,7 @@ def replay_run_metadata(turn: InterruptedTurn, jobs: Mapping[str, str | None]) -
     if not turn.attempts:
         return {}
     cost = SubagentCost.from_metadata(*turn.ran.values())
-    received = carried_subagent_cost(turn.ran, jobs, cost).to_metadata()
-    return with_prior_usage({CONTINUED_RUNS_METADATA_KEY: turn.attempts, **received}, turn.usage) or {}
+    return turn.continuation_metadata(carried_subagent_cost(turn.ran, jobs, cost))
 
 
 def native_delegation_config(agents: Mapping[str, AgentConfig], **fields: object) -> Config:

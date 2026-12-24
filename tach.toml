@@ -3493,7 +3493,6 @@ depends_on = [
     "mindroom.tool_system.events",
     "mindroom.tool_system.runtime_context",
     "mindroom.usage.settlement",
-    "mindroom.usage.turn",
     "mindroom.session_storage.lanes",
     "mindroom.delegation.state",
 ]
@@ -7160,7 +7159,6 @@ depends_on = [
     "mindroom.turn_restrictions",
     "mindroom.cancellation",
     "mindroom.tool_jobs.instances",
-    "mindroom.usage.turn",
     "mindroom.usage.turn_storage",
 ]
 
@@ -13873,6 +13871,7 @@ expose = [
     "persist_interrupted_replay_snapshot",
     "render_stopped_attempt",
     "split_interrupted_tool_trace",
+    "stopped_attempt_account",
     "stored_prompt_index",
     "stored_turn_input",
 ]

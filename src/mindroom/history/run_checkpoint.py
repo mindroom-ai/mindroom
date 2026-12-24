@@ -32,7 +32,7 @@ from mindroom.session_storage.codec import source_event_ids
 from mindroom.session_storage.store import write_with_session_state
 from mindroom.session_storage.summary_rows import folded_tool_call_ids, has_folded_wake
 from mindroom.usage.storage import carry_request_usage
-from mindroom.usage.turn import merge_usage, turn_metrics_by_run
+from mindroom.usage.turn import merge_usage, turn_metrics_by_run, with_prior_usage
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
@@ -45,6 +45,7 @@ if TYPE_CHECKING:
         RequestDecision,
     )
     from mindroom.agent_loop.tools import PlannedCall
+    from mindroom.delegation.cost import SubagentCost
     from mindroom.history.types import HistoryScope
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.llm.usage import RunMetrics
@@ -304,6 +305,11 @@ class InterruptedTurn(NamedTuple):
     prompt_folded: bool = False
     owner_run: OwnerRun | None = None
     model_calls: int = 0
+
+    def continuation_metadata(self, receipts: SubagentCost) -> dict[str, Any]:
+        """Link the attempts the next run continues and carry their receipts and usage into it."""
+        metadata = {CONTINUED_RUNS_METADATA_KEY: self.attempts, **receipts.to_metadata()}
+        return with_prior_usage(metadata, self.usage) or metadata
 
 
 async def wake_was_folded(store: ConversationStore, session_id: str, scope: HistoryScope, ids: Collection[str]) -> bool:

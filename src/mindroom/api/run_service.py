@@ -54,7 +54,6 @@ from mindroom.tool_system.context_scope import detached_requester_context
 from mindroom.tool_system.events import ToolTraceEntry
 from mindroom.tool_system.runtime_context import detached_tool_scope, live_config_context
 from mindroom.usage.settlement import price_run_usage
-from mindroom.usage.turn import with_prior_usage
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -523,6 +522,5 @@ class RunService:
         if any(account):
             base = "Continue from the compacted history." if attempt.prompt_folded else prompt
             prompt = continuation_prompt(base, account, config)
-        metadata.update({keys.CONTINUED_RUNS_METADATA_KEY: attempt.attempts, **recovered.receipts.to_metadata()})
-        metadata = with_prior_usage(metadata, attempt.usage) or metadata
+        metadata.update(attempt.continuation_metadata(recovered.receipts))
         return _Resumed(prompt, metadata, recovered.cost, recovered.unknown, attempt.model_calls)
