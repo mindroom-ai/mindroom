@@ -56,6 +56,7 @@ from mindroom.delegation.sessions import (
     update_subagent_turn,
 )
 from mindroom.delegation.state import (
+    PARENT_DELEGATION_ID_KEY,
     RESTART_INTERRUPTION_REASON,
     TERMINAL_CHILD_STATUSES,
     DelegationChild,
@@ -129,12 +130,14 @@ if TYPE_CHECKING:
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.session_storage.store import ConversationStore
     from mindroom.tool_jobs.control import JobControl
+    from mindroom.tool_jobs.runtime import ToolJobRuntime
     from mindroom.tool_system.output_files import ToolOutputFileRequest
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
     from mindroom.workers.models import ScriptResourceProfileName, WorkerSandboxConfig
 
 __all__ = [
+    "ChildJobTurn",
     "ChildRunObservation",
     "DelegationPendingError",
     "NodeAdmission",
@@ -145,6 +148,7 @@ __all__ = [
     "bot_in_room",
     "budget_for_child_admission",
     "caller_grants_child",
+    "child_job_reminder_hook",
     "child_own_usage",
     "child_run_context",
     "child_steering_before_request_hook",
@@ -172,6 +176,7 @@ __all__ = [
     "reserve_child_turn",
     "retained_child_own_usage",
     "running_child_id",
+    "running_child_job_turn",
     "running_child_run",
     "settle_child_response",
     "start_child_turn",
@@ -187,6 +192,42 @@ type _DelegationGrant = Literal["delegate", "workflow"]
 
 
 @dataclass
+class ChildJobTurn:
+    """Keep a managed subagent's budget and unread spend across its approval pauses."""
+
+    runtime: ToolJobRuntime
+    child: DelegationChild
+    cost: SubagentCost | None = None
+    budget: RunCostBudget | None = None
+    reminded: bool = False
+    noticed_jobs: set[str] = field(default_factory=set)
+
+    async def drain(self) -> None:
+        """Join children before pricing this turn, including when it ends at an approval card."""
+        if job_stopped_by_shutdown():
+            return
+        owner, depth = child_execution_identity(self.child), self.child.depth
+        jobs = await self.runtime.cancel_and_drain_owned(owner=owner, depth=depth)
+        if self.cost is None:
+            return
+        for job in jobs:
+            if (
+                job.consumed
+                or not job.is_terminal
+                or job.adapter.get(PARENT_DELEGATION_ID_KEY) != self.child.delegation_id
+            ):
+                continue
+            child = DelegationChild.from_dict(job.adapter["child"])
+            self.cost.record_receipt(child.delegation_id, child.cost_usd, unknown=child.cost_unknown)
+        self.child.subagents_cost_usd, self.child.subagents_cost_unknown = self.cost.usd, self.cost.unknown
+
+    def release_budget(self) -> None:
+        """Release the turn's slot even if its last attempt paused for approval."""
+        if self.budget is not None:
+            self.budget.unregister_child(self.child.delegation_id)
+
+
+@dataclass
 class ChildRunObservation:
     """Exact terminal evidence collected while one child response envelope runs, and the child's live audit.
 
@@ -199,6 +240,7 @@ class ChildRunObservation:
     child: DelegationChild
     audit: ChildAudit
     parent: ChildRunObservation | None = None
+    job_turn: ChildJobTurn | None = None
     steering: SteeringChannel | None = None
     parent_channel: ParentChannelState = field(default_factory=ParentChannelState)
     retained_attachment_ids: tuple[str, ...] = ()
@@ -301,6 +343,12 @@ def running_child_run() -> ChildRunObservation | None:
     return _CHILD_RUN.get()
 
 
+def running_child_job_turn() -> ChildJobTurn | None:
+    """Return the live turn of a Matrix subagent that can manage its own jobs."""
+    observation = _CHILD_RUN.get()
+    return None if observation is None else observation.job_turn
+
+
 @contextmanager
 def bind_child_run(observation: ChildRunObservation | None) -> Iterator[None]:
     """Carry a live delegation observation across a private dispatch boundary."""
@@ -327,7 +375,11 @@ def running_child_id() -> str | None:
 def active_delegation_edges(owner: ToolExecutionIdentity) -> tuple[tuple[str, str, _DelegationGrant], ...]:
     """Return the exact active native ancestry for a retained leaf execution owner, with each edge's grant."""
     observation = _CHILD_RUN.get()
-    if observation is None or child_execution_identity(observation.child) != owner:
+    canonical = replace(owner, thread_id=owner.resolved_thread_id)
+    if observation is None:
+        return ()
+    identity = child_execution_identity(observation.child)
+    if replace(identity, thread_id=identity.resolved_thread_id) != canonical:
         return ()
     edges = []
     while observation is not None:
@@ -904,6 +956,7 @@ def child_steering_before_request_hook() -> BeforeRequestHook:
         observation = _CHILD_RUN.get()
         if observation is None or not observation.owns(state.record) or observation.steering is None:
             return SendRequest()
+        observation.steering.released.clear()
         if notes := observation.steering.drain():
             state.messages.append(
                 Message(role="user", content=format_steering_message(notes), meta=MessageMeta(parent_steering=True)),
@@ -912,6 +965,40 @@ def child_steering_before_request_hook() -> BeforeRequestHook:
         return SendRequest()
 
     return inject
+
+
+def child_job_reminder_hook() -> ContinueAfterTextHook:
+    """Give a lead one chance to collect its jobs before its answer ends their turn."""
+
+    async def remind(state: LoopState, _turn: TurnCompleted) -> TextContinuation:
+        observation = _CHILD_RUN.get()
+        if (
+            observation is None
+            or not observation.owns(state.record)
+            or (lead := observation.job_turn) is None
+            or lead.reminded
+            or not state.can_request
+            or state.no_tools
+        ):
+            return PassText()
+        owner = child_execution_identity(lead.child)
+        running, unread = lead.runtime.owned_job_counts(owner, lead.child.depth)
+        if not (running or unread):
+            return PassText()
+        lead.reminded = True
+        state.messages.append(
+            Message(
+                role="user",
+                content=(
+                    f"Your subagents have {running} running jobs and {unread} unread results. "
+                    'Use job(action="wait") or job(action="collect") if you need them, '
+                    "or answer again to stop any remaining jobs."
+                ),
+            ),
+        )
+        return ContinueText()
+
+    return remind
 
 
 def child_steering_continue_hook() -> ContinueAfterTextHook:
@@ -1032,7 +1119,7 @@ def _child_shell_scratch(child: DelegationChild, runtime_paths: RuntimePaths) ->
 
 
 @asynccontextmanager
-async def child_run_context(
+async def child_run_context(  # noqa: PLR0915 - Drain owned work before settling the attempt.
     child: DelegationChild,
     *,
     config: Config,
@@ -1040,6 +1127,7 @@ async def child_run_context(
     carried_cost: SubagentCost | None = None,
     resume: bool = False,
     steering: SteeringChannel | None = None,
+    job_turn: ChildJobTurn | None = None,
 ) -> AsyncIterator[ChildRunObservation]:
     """Observe and audit one child attempt, then settle it even when its last buffered output fails to record.
 
@@ -1065,12 +1153,17 @@ async def child_run_context(
             direct=carried_cost.direct.copy(),
         )
     )
+    if job_turn is not None:
+        if job_turn.cost is None:
+            job_turn.cost = received
+        received = job_turn.cost
     retained = await load_paused_child_tools(child, runtime_paths) if resume else PausedChildTools()
     observation = ChildRunObservation(
         child,
         audit,
         parent=parent,
         steering=steering,
+        job_turn=job_turn,
         previews=previews,
         subagent_cost=received,
         parent_channel=retained.parent_channel,
@@ -1110,8 +1203,10 @@ async def child_run_context(
                 await flush_child_audit(audit)
         finally:
             try:
-                child.subagents_cost_usd, child.subagents_cost_unknown = received.usd, received.unknown
                 response = observation.current_record()
+                if job_turn is not None and (response is None or response.status != RunStatus.paused):
+                    await job_turn.drain()
+                child.subagents_cost_usd, child.subagents_cost_unknown = received.usd, received.unknown
                 # The record won't accept more events after terminal settlement. An approval pause keeps the mailbox open.
                 undelivered = ()
                 if steering is not None and (response is None or response.status != RunStatus.paused):
@@ -1145,6 +1240,8 @@ def _register_child_budget(observation: ChildRunObservation) -> RunCostBudget | 
         parent_key = binding.parent_child_id
     observation.caller_budget = budget
     observation.caller_budget_key = (binding.scope_key if binding is not None else None) or parent_key
+    if observation.job_turn is not None and observation.job_turn.budget is not None:
+        return observation.job_turn.budget
     if budget is None:
         if child.max_cost_usd is None:
             return None
@@ -1157,6 +1254,8 @@ def _register_child_budget(observation: ChildRunObservation) -> RunCostBudget | 
         workflow_branch=child.workflow_branch,
         cap_parent=None if binding is None else binding.scope_key,
     )
+    if observation.job_turn is not None:
+        observation.job_turn.budget = budget
     return budget
 
 
@@ -1176,7 +1275,8 @@ def _finish_budget_attempt(budget: RunCostBudget | None, observation: ChildRunOb
                     status["child_spend_usd"] = budget.child_spend_usd
                 observation.child.budget_status = facts | status
     finally:
-        budget.unregister_child(key)
+        if observation.job_turn is None:
+            budget.unregister_child(key)
 
 
 def report_child_approval_wait(child: DelegationChild, *, awaiting: bool) -> None:

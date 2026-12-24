@@ -22,7 +22,7 @@ from mindroom.agent_loop import run as agent_loop_run
 from mindroom.approval import manager as approval_manager
 from mindroom.config.agent import AgentConfig
 from mindroom.config.approval import ApprovalRuleConfig
-from mindroom.config.models import ModelConfig
+from mindroom.config.models import ModelConfig, ModelPricing
 from mindroom.custom_tools import delegate as delegate_tools
 from mindroom.custom_tools.triggers import _require_script_check_authoring
 from mindroom.delegation import execution as delegation_execution
@@ -47,17 +47,19 @@ from mindroom.live_frames.subagents import _run_meta
 from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
 from mindroom.orchestration import tool_job_runtime as tool_job_coordinator
 from mindroom.prompts import BACKGROUND_JOBS_CONTINUED_NOTICE, SUBAGENT_RESTART_CONTINUATION_PROMPT
+from mindroom.providers.identity import model_identity
 from mindroom.reactive_triggers.store import ReactiveTriggerStoreError
 from mindroom.response_sources import ResponseSources
 from mindroom.response_turn import pending_approval_requirements
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.session_storage import store as conversation_store
-from mindroom.tool_jobs.client_cancel import cancel_stopped_reply_jobs
+from mindroom.tool_jobs.client_cancel import cancel_stopped_reply_jobs, conversation_jobs
 from mindroom.tool_jobs.control import current_job_id
 from mindroom.tool_jobs.conversation import current_source_turn
 from mindroom.tool_jobs.conversation_key import ConversationKey
-from mindroom.tool_jobs.instances import pin_background_tool_jobs
+from mindroom.tool_jobs.instances import pin_background_tool_jobs, tool_job_instance
 from mindroom.tool_jobs.notices import JobNotices, job_notice_context, turn_start_job_context_messages
+from mindroom.tool_jobs.publication import _jobs_state_content
 from mindroom.tool_jobs.runtime import _REPLY_STOPPED_REASON, describe_job, register_background_runtime
 from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.runtime_context import tool_runtime_context
@@ -71,7 +73,7 @@ from tests.delegation_helpers import (
     registered_report_tool,
     subagent_id_from_result,
 )
-from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
+from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.reply_span_helpers import reply_span, seed_finished_reply
 from tests.scripted_agent_helpers import PROBE_TOOL, registered_probe_tools
 from tests.support.approvals import FakeApprovalTransport, approval_manager_for_test
@@ -95,7 +97,7 @@ from tests.tool_job_helpers import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Mapping
+    from collections.abc import AsyncIterator, Callable, Mapping
     from pathlib import Path
 
     from mindroom.approval.tool_approval import BackgroundScriptToolOrigin
@@ -104,7 +106,7 @@ if TYPE_CHECKING:
     from mindroom.delegation.state import DelegationChild, DelegationHookState
     from mindroom.delegation.targets import DelegationTarget
     from mindroom.reply_scope import SpanHandle
-    from mindroom.tool_jobs.runtime import BackgroundJob
+    from mindroom.tool_jobs.runtime import BackgroundJob, JobGrant
     from tests.tool_job_helpers import ProcessRuntime
 
 _IDENTITY = ToolExecutionIdentity("matrix", "leader", DELEGATING_REQUESTER, "!room:example.org", None, None, "parent")
@@ -126,6 +128,7 @@ class _Conversation:
     monkeypatch: pytest.MonkeyPatch
     config: Config = field(default_factory=_config)
     allowed: bool = True
+    grant: Callable[[BackgroundJob], JobGrant] | None = None
     crashed: list[ProcessRuntime] = field(default_factory=list)
     runtime: ProcessRuntime = field(init=False)
     paths: RuntimePaths = field(init=False)
@@ -142,7 +145,7 @@ class _Conversation:
     async def _start_runtime(self) -> None:
         self.runtime = await tool_job_runtime(
             self.tmp_path,
-            grant=lambda _job: "allowed" if self.allowed else "denied",
+            grant=self.grant or (lambda _job: "allowed" if self.allowed else "denied"),
             cancel=settle_stopped_subagent(self.config, self.paths),
             continues=tool_job_coordinator._is_subagent_job,
             source_turn=current_source_turn,
@@ -1493,19 +1496,25 @@ async def test_a_subagent_is_busy_while_its_job_has_yet_to_reserve_the_continuat
 
 
 @pytest.mark.asyncio
-async def test_a_subagent_that_waited_for_its_own_subagent_is_not_continued_after_a_restart(
+async def test_a_subagent_that_waited_for_an_inline_subagent_is_not_continued_after_a_restart(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A child waiting on a nested subagent holds a paused run history never replays, so its job ends interrupted."""
+    """A restart cannot replay a paused turn that was waiting for an inline subagent."""
     config = delegating_config()
     config.agents["code"].delegate_to = ["helper"]
     config.agents["helper"] = AgentConfig(display_name="Helper")
     with_responder_access(config, "helper", users=[DELEGATING_REQUESTER])
     started, held = _held_child()
     conversation = _Conversation(tmp_path, monkeypatch, config=config)
+
+    async def keep_nested_inline() -> None:
+        instance = tool_job_instance(conversation.paths)
+        assert instance is not None
+        instance.settings.exclude_toolkits = ["delegate"]
+
     await conversation.open(
-        calls(tool_call("run_subagent", "nested", task="Help", agent_name="helper")),
+        [Await(keep_nested_inline), *calls(tool_call("run_subagent", "nested", task="Help", agent_name="helper"))],
         answer("Never"),
     )
     conversation.agents.models["helper"] = ScriptedModel([held, answer("Never")])
@@ -2161,7 +2170,7 @@ async def test_two_follow_ups_to_one_subagent_in_one_step_run_once(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Of two follow-ups to one subagent in one step, the one whose job finds the other's turn running fails as busy."""
-    both_resolved, release = asyncio.Barrier(2), asyncio.Event()
+    both_resolved, release, started = asyncio.Barrier(2), asyncio.Event(), asyncio.Event()
     resolve = resolve_follow_up_target
     reserve = reserve_child_turn
 
@@ -2181,14 +2190,21 @@ async def test_two_follow_ups_to_one_subagent_in_one_step_run_once(
         return target
 
     async def reserve_new(child: DelegationChild, *, owner: ToolExecutionIdentity, runtime_paths: RuntimePaths) -> None:
+        if child.task == "Second continuation":
+            await started.wait()
         try:
             await reserve(child, owner=owner, runtime_paths=runtime_paths)
         except SubagentSessionError:
             release.set()
             raise
 
-    conversation = _Conversation(tmp_path, monkeypatch)
-    await conversation.open(answer("First answer"), [Await(release.wait), *answer("Follow-up answer")], answer("Never"))
+    async def hold_nested() -> None:
+        started.set()
+        await release.wait()
+
+    conversation = _Conversation(tmp_path, monkeypatch, _swarm_config())
+    await conversation.open(answer("First answer"), calls(_spawn("research")), answer("Follow-up answer"))
+    _script(conversation, research=ScriptedModel([[Await(hold_nested), *answer("Kept running")]]))
     try:
         reply = await conversation.reply(_delegate("first"), answer("Done"))
         subagent_id = subagent_id_from_result(answer_of(reply, "first").content)
@@ -2196,15 +2212,17 @@ async def test_two_follow_ups_to_one_subagent_in_one_step_run_once(
         monkeypatch.setattr(delegation_execution, "reserve_child_turn", reserve_new)
         record = await conversation.reply(
             calls(
-                tool_call("continue_subagent", "again", subagent_id=subagent_id, message="And now?"),
-                tool_call("continue_subagent", "twice", subagent_id=subagent_id, message="And now?"),
+                tool_call("continue_subagent", "again", subagent_id=subagent_id, message="First continuation"),
+                tool_call("continue_subagent", "twice", subagent_id=subagent_id, message="Second continuation"),
             ),
             answer("Done"),
         )
         answers = [json.loads(str(answer_of(record, call_id).content))["result"] for call_id in ("again", "twice")]
         assert answers.count("Follow-up answer") == 1
         assert sum(answer.startswith(f"Delegation to 'code' failed: {SUBAGENT_BUSY}") for answer in answers) == 1
-        assert len(conversation.agents.models["code"].requests) == 2
+        assert len(conversation.agents.models["code"].requests) == 3
+        assert _child_job(conversation, "research").status == "completed"
+        assert "Kept running" in _request_text(conversation, "code")
     finally:
         release.set()
         await conversation.runtime.shutdown()
@@ -2248,3 +2266,563 @@ async def test_a_running_subagent_job_saves_the_child_it_started_with_its_audit_
         assert saved.record_locator["delegation_id"] == saved.delegation_id
     finally:
         await conversation.close()
+
+
+def _swarm_config() -> Config:
+    config = _config()
+    config.agents["code"].delegate_to = ["research", "review"]
+    config.agents["research"] = AgentConfig(display_name="Research", delegate_to=["reader"])
+    config.agents["review"] = AgentConfig(display_name="Review", tools=["report"])
+    config.agents["reader"] = AgentConfig(display_name="Reader")
+    for name in ("research", "review", "reader"):
+        with_responder_access(config, name, users=[DELEGATING_REQUESTER])
+    return config
+
+
+def _script(conversation: _Conversation, **models: ScriptedModel) -> None:
+    conversation.agents.models = {**conversation.agents.models, **models}
+
+
+def _spawn(agent: str, *, background_after: float | None = None) -> dict:
+    return tool_call("run_subagent", agent, task=f"Ask {agent}", agent_name=agent, background_after=background_after)
+
+
+def _request_text(conversation: _Conversation, agent: str, index: int = -1) -> str:
+    return "\n".join(str(message.content) for message in conversation.agents.models[agent].requests[index].messages)
+
+
+@pytest.mark.asyncio
+async def test_subagent_jobs_overlap_and_only_their_starter_sees_their_results(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Run peers concurrently and hand every result only to the agent that requested it."""
+    both = asyncio.Barrier(2)
+    conversation = _Conversation(tmp_path, monkeypatch, _swarm_config())
+    await conversation.open(calls(_spawn("research"), _spawn("review")), answer("Code report"))
+    _script(
+        conversation,
+        research=ScriptedModel([[Await(both.wait), *calls(_spawn("reader"))], answer("Research report")]),
+        review=ScriptedModel([[Await(both.wait), *answer("Review report")]]),
+        reader=ScriptedModel([answer("Reader report")]),
+    )
+    try:
+        record = await conversation.reply(_delegate("lead"), answer("Chat report"))
+        assert json.loads(str(answer_of(record, "lead").content))["result"] == "Code report"
+        assert "Research report" in _request_text(conversation, "code")
+        assert "Review report" in _request_text(conversation, "code")
+        assert "Reader report" in _request_text(conversation, "research")
+        assert "Reader report" not in _request_text(conversation, "code")
+        assert not any(
+            f"{name} report" in _request_text(conversation, "leader") for name in ("Research", "Review", "Reader")
+        )
+        assert sorted(
+            (job.depth, job.owner.agent_name, job.status) for job in conversation.runtime.retained_jobs()
+        ) == [
+            (0, "leader", "completed"),
+            (1, "code", "completed"),
+            (1, "code", "completed"),
+            (2, "research", "completed"),
+        ]
+    finally:
+        await conversation.close()
+
+
+@pytest.mark.asyncio
+async def test_cancelling_a_lead_races_a_child_admission(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A journal write in flight cannot leave a child behind when its lead ends."""
+    saving, saved = asyncio.Event(), asyncio.Event()
+
+    async def hold(row: dict, _payload: object) -> None:
+        if row["depth"] == 1 and not saving.is_set():
+            saving.set()
+            await saved.wait()
+
+    conversation = _Conversation(tmp_path, monkeypatch, _swarm_config())
+    await conversation.open(calls(_spawn("research", background_after=0)), answer("Never"))
+    _script(conversation, research=ScriptedModel([_held_child()[1]]))
+    try:
+        intercept_job_saves(monkeypatch, before=hold)
+        record = await conversation.reply(_delegate("lead", background_after=0), answer("Chat report"))
+        job_id = json.loads(str(answer_of(record, "lead").content))["job_id"]
+        async with asyncio.timeout(JOB_TEST_TIMEOUT):
+            await saving.wait()
+            cancelling = asyncio.create_task(conversation.runtime.cancel(job_id, owner=_IDENTITY, depth=0, drain=True))
+            saved.set()
+            assert (await cancelling).status == "cancelled"
+        jobs = conversation.runtime.retained_jobs()
+        assert sorted((job.depth, job.status) for job in jobs) == [(0, "cancelled"), (1, "cancelled")]
+        assert all(
+            entry.claim is None and (entry.task is None or entry.task.done())
+            for entry in conversation.runtime._entries.values()
+        )
+    finally:
+        saved.set()
+        await conversation.close()
+
+
+def _child_job(conversation: _Conversation, name: str) -> BackgroundJob:
+    [job] = [job for job in conversation.runtime.retained_jobs() if job.tool_name == name]
+    return job
+
+
+def _wait_for_child(conversation: _Conversation, name: str) -> list:
+    call = tool_call("job", "wait")
+
+    async def resolve() -> None:
+        call["function"]["arguments"] = json.dumps({"action": "wait", "job_id": _child_job(conversation, name).job_id})
+
+    return [Await(resolve), *calls(call)]
+
+
+async def _wait_until_awaited(conversation: _Conversation, name: str) -> None:
+    async with asyncio.timeout(JOB_TEST_TIMEOUT):
+        while not (  # noqa: ASYNC110 - Claim acquisition has no event.
+            len(conversation.agents.models["code"].requests) > 1
+            and any(
+                job.tool_name == name and job.job_id in conversation.runtime.awaited_job_ids()
+                for job in conversation.runtime.retained_jobs()
+            )
+        ):
+            await asyncio.sleep(0.01)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["ending", "blocker", "steer"])
+async def test_a_nested_wait_wakes_only_its_lead(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    reason: str,
+) -> None:
+    """Another child or a steer wakes the lead even though its chosen child is still running."""
+    wake, noticed, finish = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    conversation = _Conversation(tmp_path, monkeypatch, _swarm_config())
+
+    async def observe() -> None:
+        noticed.set()
+        await finish.wait()
+
+    await conversation.open(
+        calls(_spawn("research", background_after=0), _spawn("review", background_after=0)),
+        _wait_for_child(conversation, "research"),
+        [Await(observe), *calls(tool_call("job", "owned", action="list"))],
+        answer("Provisional"),
+        answer("Final"),
+    )
+    if reason == "blocker":
+        review = [
+            [Await(wake.wait), *calls(tool_call("notify_parent", "block", kind="blocker", message="Review blocked"))],
+            _held_child()[1],
+        ]
+    else:
+        review = [[Await(wake.wait), *answer("Review ended")]]
+    _script(conversation, research=ScriptedModel([_held_child()[1]]), review=ScriptedModel(review))
+    try:
+        record = await conversation.reply(_delegate("lead", background_after=0), answer("Chat report"))
+        subagent_id = json.loads(str(answer_of(record, "lead").content))["subagent_id"]
+        await _wait_until_awaited(conversation, "research")
+        if reason == "steer":
+            await conversation.reply(
+                calls(tool_call("steer_subagent", "steer", subagent_id=subagent_id, message="Change plan")),
+                answer("Steered"),
+            )
+        else:
+            wake.set()
+        await asyncio.wait_for(noticed.wait(), JOB_TEST_TIMEOUT)
+        text = _request_text(conversation, "code")
+        review_job = _child_job(conversation, "review")
+        expected = {
+            "ending": delegation_child(review_job).subagent_id,
+            "blocker": "Review blocked",
+            "steer": "Change plan",
+        }[reason]
+        assert expected in text
+        key = ConversationKey("leader", _IDENTITY.room_id, None, DELEGATING_REQUESTER, False)
+        assert not await conversation.runtime.active_blocker_jobs(key)
+        assert not await conversation.runtime.ended_jobs(key)
+        assert not conversation.runtime.blocker_follow_up_candidate_keys()
+        assert _jobs_state_content(conversation.runtime.live_jobs())["total"] == 1
+        assert [
+            job.tool_name for job in conversation_jobs(conversation.runtime, room_id=key.room_id, thread_id=None)
+        ] == ["code"]
+        finish.set()
+        await wait_for_status(conversation.runtime, _child_job(conversation, "code").job_id, "completed")
+        assert expected not in _request_text(conversation, "leader")
+        assert '"tool": "research"' in _request_text(conversation, "code")
+    finally:
+        await conversation.close()
+
+
+@pytest.mark.asyncio
+async def test_answering_a_lead_warns_once_and_settles_read_unread_and_cancelled_spend(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A lead's first answer is nudged; its second ends the remaining work and charges each result once."""
+    config = _swarm_config()
+    config.agents["code"].delegate_to.append("reader")
+    config.models["default"] = ModelConfig(provider="openai", id="priced", pricing=ModelPricing(input=1, output=1))
+    conversation = _Conversation(tmp_path, monkeypatch, config)
+    held, paid = asyncio.Event(), asyncio.Event()
+
+    async def stop_here() -> None:
+        held.set()
+        await asyncio.Event().wait()
+
+    async def children_ready() -> None:
+        await held.wait()
+        await wait_for_status(conversation.runtime, _child_job(conversation, "review").job_id, "completed")
+        paid.set()
+
+    await conversation.open(
+        calls(_spawn("reader"), _spawn("research", background_after=0), _spawn("review", background_after=0)),
+        [Await(children_ready), *answer("Provisional")],
+        answer("Final"),
+    )
+    _script(
+        conversation,
+        reader=ScriptedModel([answer("Read", usage(100_000, 0))]),
+        review=ScriptedModel([answer("Unread", usage(200_000, 0))]),
+        research=ScriptedModel(
+            [
+                calls(tool_call("notify_parent", "working", message="Working"), metrics=usage(300_000, 0)),
+                [Await(stop_here)],
+            ],
+        ),
+    )
+    for model in conversation.agents.models.values():
+        assert isinstance(model, ScriptedModel)
+        model.identity = model_identity(config.models["default"])
+    try:
+        record = await conversation.reply(_delegate("lead"), answer("Done"))
+        assert paid.is_set()
+        assert json.loads(str(answer_of(record, "lead").content))["result"] == "Final"
+        assert "1 running jobs and 1 unread results" in _request_text(conversation, "code")
+        assert len(conversation.agents.models["code"].requests) == 3
+        assert _child_job(conversation, "research").status == "cancelled"
+        assert delegation_child(_child_job(conversation, "code")).subagents_cost_usd == pytest.approx(0.6)
+    finally:
+        await conversation.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("decision", ["approved", "denied", "cancelled"])
+async def test_approving_work_inside_a_swarm(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    decision: str,
+) -> None:
+    """A nested job asks privately while the lead goes on, or a paused lead is cancelled with its own child."""
+    resumed = asyncio.Event()
+    config = _swarm_config()
+    config.models["default"] = ModelConfig(provider="openai", id="priced", pricing=ModelPricing(input=1, output=1))
+    conversation = _Conversation(tmp_path, monkeypatch, config)
+    gating = calls(tool_call("write_report", "write-once"))
+    with registered_report_tool() as reports:
+        await conversation.open(
+            calls(
+                _spawn("research", background_after=0)
+                if decision == "cancelled"
+                else _spawn("review", background_after=0),
+            ),
+            gating
+            if decision == "cancelled"
+            else [Await(resumed.wait), *calls(tool_call("job", "collect", action="collect"))],
+            answer("Lead done"),
+        )
+        child_started, child_held = _held_child()
+        _script(
+            conversation,
+            research=ScriptedModel(
+                [calls(tool_call("notify_parent", "spent", message="Working"), metrics=usage(100_000, 0)), child_held],
+                identity=model_identity(config.models["default"]),
+            ),
+            review=ScriptedModel([gating, answer("Review done")]),
+        )
+        cards = JobApprovalCards(asyncio.get_running_loop().create_future(), conversation.runtime.journal)
+        monkeypatch.setattr(approval_manager, "get_approval_store", lambda: cards)
+        try:
+            await conversation.reply(_delegate("lead", background_after=0), answer("Chat free"))
+            await asyncio.wait_for(cards.posted.wait(), JOB_TEST_TIMEOUT)
+            lead_job = _child_job(conversation, "code")
+            if decision == "cancelled":
+                await asyncio.wait_for(child_started.wait(), JOB_TEST_TIMEOUT)
+                assert lead_job.status == "awaiting_approval"
+                assert _child_job(conversation, "research").status == "running"
+                await conversation.runtime.cancel(lead_job.job_id, owner=_IDENTITY, depth=0, drain=True)
+                assert _child_job(conversation, "research").status == "cancelled"
+                assert delegation_child(_child_job(conversation, "code")).subagents_cost_usd == pytest.approx(0.1)
+            else:
+                nested = _child_job(conversation, "review")
+                assert (lead_job.status, nested.status) == ("running", "awaiting_approval")
+                key = ConversationKey("leader", _IDENTITY.room_id, None, DELEGATING_REQUESTER, False)
+                assert (await conversation.runtime.conversation_working_state(key)).awaiting_approval
+                assert [run_id for run_id, _call_id, _tool in cards.requested] == [tool_job_run_id(nested.job_id)]
+                cards.decision.set_result(BackgroundApprovalDecision(decision, "Decided"))
+                await wait_for_status(conversation.runtime, nested.job_id, "completed")
+                resumed.set()
+                await wait_for_status(conversation.runtime, lead_job.job_id, "completed")
+                assert "Review done" in _request_text(conversation, "code")
+            assert reports.written == (["written"] if decision == "approved" else [])
+        finally:
+            if not cards.decision.done():
+                cards.decision.cancel()
+            await conversation.close()
+
+
+@pytest.mark.asyncio
+async def test_cancelling_a_lead_drains_revoked_descendants(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Turn teardown does not need permission to read a descendant's job or result."""
+    config = _swarm_config()
+    with_responder_access(config, "leader", users=[DELEGATING_REQUESTER])
+    conversation = _Conversation(tmp_path, monkeypatch, config)
+    coordinator = None
+
+    def grant(job: BackgroundJob) -> JobGrant:
+        assert coordinator is not None
+        return coordinator._grant(job)
+
+    conversation.grant = grant
+    deepest, held = _held_child()
+    await conversation.open(calls(_spawn("research")), answer("Never"))
+    coordinator = stopped_job_coordinator(conversation.runtime, config, conversation.paths, None)
+    _script(
+        conversation,
+        research=ScriptedModel([calls(_spawn("reader")), answer("Never")]),
+        reader=ScriptedModel([held]),
+    )
+    try:
+        await conversation.reply(_delegate("lead", background_after=0), answer("Chat free"))
+        await asyncio.wait_for(deepest.wait(), JOB_TEST_TIMEOUT)
+        config.agents["code"].delegate_to = []
+        config.agents["research"].delegate_to = []
+        job = _child_job(conversation, "code")
+        assert (
+            await conversation.runtime.cancel(job.job_id, owner=_IDENTITY, depth=0, drain=True)
+        ).status == "cancelled"
+        assert {(job.depth, job.status) for job in conversation.runtime.retained_jobs()} == {
+            (0, "cancelled"),
+            (1, "cancelled"),
+            (2, "cancelled"),
+        }
+        assert not conversation.runtime.awaited_job_ids()
+        assert all(entry.task is None and entry.drain is None for entry in conversation.runtime._entries.values())
+    finally:
+        await conversation.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("during_admission", [False, True])
+async def test_a_stopped_reply_refuses_a_late_nested_approval(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    during_admission: bool,
+) -> None:
+    """A Stop travels down to a job published after the reply's Stop enumerated the runtime."""
+    can_start, saving, saved = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    conversation = _Conversation(tmp_path, monkeypatch, _swarm_config())
+
+    async def hold(row: dict, _payload: object) -> None:
+        if during_admission and row["depth"] == 1 and not saving.is_set():
+            saving.set()
+            await saved.wait()
+
+    async def child_ended() -> None:
+        await wait_for_status(conversation.runtime, _child_job(conversation, "review").job_id, "cancelled")
+
+    with registered_report_tool() as reports:
+        await conversation.open(
+            [Await(can_start.wait), *calls(_spawn("review", background_after=0))],
+            [Await(child_ended), *calls(tool_call("job", "collect", action="collect"))],
+            answer("Lead done"),
+        )
+        _script(conversation, review=ScriptedModel([calls(tool_call("write_report", "write")), answer("Never")]))
+        cards = JobApprovalCards(asyncio.get_running_loop().create_future(), conversation.runtime.journal)
+        monkeypatch.setattr(approval_manager, "get_approval_store", lambda: cards)
+        intercept_job_saves(monkeypatch, before=hold)
+        try:
+            async with _replying(conversation) as reply, asyncio.timeout(JOB_TEST_TIMEOUT):
+                await conversation.reply(_delegate("lead", background_after=0), answer("Chat free"))
+                lead_id = _child_job(conversation, "code").job_id
+                if during_admission:
+                    can_start.set()
+                    await saving.wait()
+                    stopping = asyncio.create_task(reply.stop())
+                    try:
+                        while not conversation.runtime._entries[lead_id].control.reply_stopped:  # noqa: ASYNC110
+                            await asyncio.sleep(0)
+                    finally:
+                        saved.set()
+                    await stopping
+                else:
+                    await reply.stop()
+                    can_start.set()
+                await wait_for_status(conversation.runtime, lead_id, "completed")
+                nested = _child_job(conversation, "review")
+                assert (nested.reply_id, nested.reply_stop_order) == (reply.span.reply_id, None)
+                assert nested.status == "cancelled"
+                assert not cards.posted.is_set()
+                assert reports.written == []
+        finally:
+            cards.decision.cancel()
+            await conversation.close()
+
+
+@pytest.mark.asyncio
+async def test_restart_only_resumes_the_root_job_and_carries_unread_spend(  # noqa: PLR0915 - Two turns and three job levels.
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A resumed lead can continue an interrupted child and cannot spend its earlier cap again."""
+    config = _swarm_config()
+    config.models["default"] = ModelConfig(provider="openai", id="priced", pricing=ModelPricing(input=1, output=1))
+    identity = model_identity(config.models["default"])
+    lead_started, lead_held = _held_child()
+    child_started, child_held = _held_child()
+    deepest_started, deepest_held = _held_child()
+    conversation = _Conversation(tmp_path, monkeypatch, config)
+    follow = tool_call("continue_subagent", "follow")
+    followed_id = None
+
+    async def resolve() -> None:
+        assert followed_id is not None
+        follow["function"]["arguments"] = json.dumps({"subagent_id": followed_id, "message": "Please finish"})
+
+    await conversation.open(
+        calls(_spawn("review")),
+        answer("Prior turn"),
+        calls(_spawn("research", background_after=0), metrics=usage(50_000, 0)),
+        lead_held,
+        [Await(resolve), *calls(follow)],
+        calls(tool_call("job", "collect", action="collect")),
+        answer("Lead resumed"),
+    )
+    code = conversation.agents.models["code"]
+    assert isinstance(code, ScriptedModel)
+    code.identity = identity
+    _script(
+        conversation,
+        review=ScriptedModel([answer("Prior cost", usage(400_000, 0))], identity=identity),
+        research=ScriptedModel(
+            [
+                calls(_spawn("reader", background_after=0), metrics=usage(100_000, 0)),
+                child_held,
+                answer("Resumed research", usage(20_000, 0)),
+            ],
+            identity=identity,
+        ),
+        reader=ScriptedModel(
+            [
+                calls(tool_call("notify_parent", "checkpoint", message="Before restart"), metrics=usage(200_000, 0)),
+                deepest_held,
+            ],
+            identity=identity,
+        ),
+    )
+    try:
+        first = await conversation.reply(_delegate("first"), answer("Prior chat"))
+        code_id = subagent_id_from_result(answer_of(first, "first").content)
+        again = calls(
+            tool_call(
+                "continue_subagent",
+                "again",
+                subagent_id=code_id,
+                message="New turn",
+                max_cost_usd=1,
+                background_after=0,
+            ),
+        )
+        second = await conversation.reply(again, answer("Chat free"))
+        lead_id = json.loads(str(answer_of(second, "again").content))["job_id"]
+        async with asyncio.timeout(JOB_TEST_TIMEOUT):
+            await asyncio.gather(lead_started.wait(), child_started.wait(), deepest_started.wait())
+            research = _child_job(conversation, "research")
+            followed_id = delegation_child(research).subagent_id
+            await conversation.restart()
+            entry = conversation.runtime._entries[lead_id]
+            while not entry.job.is_terminal:
+                await entry.changed.wait()
+            assert entry.job.status == "completed", (entry.job.status, entry.job.result)
+        lead = delegation_child(await conversation.job(lead_id))
+        assert lead.max_cost_usd == pytest.approx(0.65)
+        assert lead.cost_usd == pytest.approx(0.37)
+        assert "Resumed research" in _request_text(conversation, "code")
+        assert followed_id in _request_text(conversation, "code", -3)
+        assert "interrupted" in _request_text(conversation, "code", -3)
+        interrupted = conversation.runtime.retained_job(research.job_id)
+        assert interrupted is not None
+        assert interrupted.status == "interrupted"
+        [completed] = [
+            job
+            for job in conversation.runtime.retained_jobs()
+            if job.tool_name == "research" and job.status == "completed"
+        ]
+        assert delegation_child(completed).session_id == delegation_child(interrupted).session_id
+        prior_run = await read_child_run(delegation_child(interrupted), conversation.config, conversation.paths)
+        assert prior_run is not None
+        assert any(tool.tool_name == "run_subagent" for tool in prior_run.tools or ())
+        assert _child_job(conversation, "reader").status == "interrupted"
+        assert len(conversation.agents.models["reader"].requests) == 2
+    finally:
+        await conversation.close()
+
+
+@pytest.mark.asyncio
+async def test_a_paused_lead_keeps_counting_running_children_against_its_cap(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only the resumed lead's combined spend reaches the limit, without another tool request or nudge."""
+    config = _swarm_config()
+    config.models["default"] = ModelConfig(provider="openai", id="priced", pricing=ModelPricing(input=1, output=1))
+    conversation = _Conversation(tmp_path, monkeypatch, config)
+    child_spend = asyncio.Event()
+    spent, held = _held_child()
+    with registered_report_tool() as reports:
+        await conversation.open(
+            calls(_spawn("research", background_after=0), metrics=usage(100_000, 0)),
+            calls(tool_call("write_report", "approve"), metrics=usage(100_000, 0)),
+            calls(tool_call("job", "list", action="list"), metrics=usage(450_000, 0)),
+            answer("Partial report"),
+        )
+        _script(
+            conversation,
+            research=ScriptedModel(
+                [
+                    [
+                        Await(child_spend.wait),
+                        *calls(tool_call("notify_parent", "spend", message="Working"), metrics=usage(400_000, 0)),
+                    ],
+                    held,
+                ],
+            ),
+        )
+        for model in conversation.agents.models.values():
+            assert isinstance(model, ScriptedModel)
+            model.identity = model_identity(config.models["default"])
+        cards = JobApprovalCards(asyncio.get_running_loop().create_future(), conversation.runtime.journal)
+        monkeypatch.setattr(approval_manager, "get_approval_store", lambda: cards)
+        try:
+            await conversation.reply(_delegate("lead", background_after=0, max_cost_usd=1), answer("Chat free"))
+            async with asyncio.timeout(JOB_TEST_TIMEOUT):
+                await cards.posted.wait()
+                job = _child_job(conversation, "code")
+                assert job.status == "awaiting_approval"
+                child_spend.set()
+                await spent.wait()
+                cards.decision.set_result(BackgroundApprovalDecision("approved", "Go ahead"))
+                entry = conversation.runtime._entries[job.job_id]
+                while not entry.job.is_terminal:
+                    await entry.changed.wait()
+            lead = delegation_child(entry.job)
+            assert lead.budget_stopped, entry.job.result
+            assert lead.cost_usd == pytest.approx(1.05)
+            assert _child_job(conversation, "research").status == "cancelled"
+            assert len(conversation.agents.models["code"].requests) == 3
+            assert "unread results" not in _request_text(conversation, "code")
+            assert reports.written == ["written"]
+        finally:
+            if not cards.decision.done():
+                cards.decision.cancel()
+            await conversation.close()

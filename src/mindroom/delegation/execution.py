@@ -24,6 +24,7 @@ from mindroom.delegation.forking import seed_fork_child
 from mindroom.delegation.hooks import after_delegation, before_delegation
 from mindroom.delegation.job_approvals import request_child_approvals
 from mindroom.delegation.lifecycle import (
+    ChildJobTurn,
     DelegationPendingError,
     authorize_delegation,
     budget_for_child_admission,
@@ -316,6 +317,7 @@ async def _run_child(
     prompt: str | None = None,
     carried_cost: SubagentCost | None = None,
     steering: SteeringChannel | None = None,
+    job_turn: ChildJobTurn | None = None,
 ) -> _ChildOutcome:
     """Run the reserved child in its execution scope; the caller holds its liveness through settlement.
 
@@ -331,6 +333,7 @@ async def _run_child(
         carried_cost=carried_cost,
         resume=not fresh,
         steering=steering,
+        job_turn=job_turn,
     ) as observation:
         guard: AbstractContextManager[None] = nullcontext()
         # Both new work and approved resumes cross this boundary; receipt-only recovery does not.
@@ -773,7 +776,7 @@ def _require_interactive_approval(owner: ToolExecutionIdentity) -> None:
         raise RuntimeError(msg)
 
 
-async def _run_job_child(  # noqa: C901
+async def _run_job_child(  # noqa: C901, PLR0915 - Reserve, run and settle one job even when it pauses.
     child: DelegationChild,
     *,
     job_id: str,
@@ -821,9 +824,12 @@ async def _run_job_child(  # noqa: C901
     # Settlement stays inside this claim, so recovery cannot take a child that failed before its terminal state.
     async with subagent_liveness(child, runtime_paths), AsyncExitStack() as stack:
         steering: SteeringChannel | None = None
+        job_turn: ChildJobTurn | None = None
         primary_error: str | None = None
 
-        async def audit_unread_steering() -> None:
+        async def end_paused_turn() -> None:
+            if job_turn is not None:
+                await job_turn.drain()
             if steering is not None:
                 await record_undelivered_child_steering(
                     child,
@@ -845,6 +851,14 @@ async def _run_job_child(  # noqa: C901
                 await runtime.save_adapter(job_id, child=child_snapshot(child))
             # Publish only after reserving the turn, so a competing follow-up cannot replace its mailbox.
             await reserve_child_turn(child, owner=owner, runtime_paths=runtime_paths)
+            if (
+                owner.channel == "matrix"
+                and child.agent_mode == "standard"
+                and child.worker_sandbox is None
+                and child.workflow_run_id is None
+            ):
+                job_turn = ChildJobTurn(runtime, child)
+                stack.callback(job_turn.release_budget)
             if child.workflow_run_id is None:
                 steering = stack.enter_context(
                     steering_channel(
@@ -869,6 +883,7 @@ async def _run_job_child(  # noqa: C901
                 fresh=True,
                 prompt=prompt,
                 steering=steering,
+                job_turn=job_turn,
             )
             while outcome.response.status == RunStatus.paused:
                 _require_interactive_approval(owner)
@@ -892,7 +907,7 @@ async def _run_job_child(  # noqa: C901
                     execution_identity=owner,
                 )
                 if isinstance(authorized, str):
-                    await audit_unread_steering()
+                    await end_paused_turn()
                     await interrupt_child(
                         child,
                         config=live_config,
@@ -906,15 +921,16 @@ async def _run_job_child(  # noqa: C901
                     approval_calls=calls,
                     fresh=False,
                     steering=steering,
+                    job_turn=job_turn,
                 )
         except asyncio.CancelledError:
             try:
-                await audit_unread_steering()
+                await end_paused_turn()
             finally:
                 await interrupt_stopped_child(child, config=config, runtime_paths=runtime_paths)
             raise
         except Exception as error:
-            await audit_unread_steering()
+            await end_paused_turn()
             # What the failed child hands its caller, credentials redacted, however its cleanup ends.
             primary_error = redact_sensitive_text(failure_text(error))
             try:

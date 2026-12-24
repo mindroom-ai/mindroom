@@ -8,7 +8,9 @@ from dataclasses import dataclass, field
 from itertools import groupby
 from typing import TYPE_CHECKING
 
+from mindroom.delegation.lifecycle import running_child_job_turn, running_child_run
 from mindroom.delegation.parent_updates import append_result_note, render_parent_handoff, undelivered_updates
+from mindroom.delegation.state import child_execution_identity
 from mindroom.hooks.enrichment import runtime_enrichment_message
 from mindroom.tool_jobs.conversation import current_conversation, current_ended_jobs
 from mindroom.tool_jobs.runtime import describe_job, job_visible_to_current_follow_up, parent_channel
@@ -24,6 +26,7 @@ if TYPE_CHECKING:
 __all__ = [
     "JobNotices",
     "clear_turn_start_job_notes",
+    "has_unnoticed_endings",
     "job_notice_context",
     "job_notice_hook",
     "turn_start_job_context_messages",
@@ -31,11 +34,16 @@ __all__ = [
 ]
 
 
+def _noticed_jobs() -> set[str]:
+    lead = running_child_job_turn()
+    return set() if lead is None else lead.noticed_jobs
+
+
 @dataclass
 class JobNotices:
     """The job notices one reply has told its model about, across all of its attempts."""
 
-    noticed: set[str] = field(default_factory=set)
+    noticed: set[str] = field(default_factory=_noticed_jobs)
     # The notes each attempt opens with until a compaction folds them.
     start_notes: tuple[str, ...] = ()
     started: bool = False
@@ -60,8 +68,14 @@ def _job_notice_text(jobs: Sequence[BackgroundJob], notice: str) -> str:
     for job in jobs:
         # A restart stopped an interrupted job at an unknown point, and it is never run again on its own.
         partly = "; it may have partly run" if job.status == "interrupted" else ""
-        lines.append(f"{describe_job(job)} {job.status}{partly}")
+        child = f" (subagent `{job.adapter['child']['subagent_id']}`)" if job.depth and job.kind == "delegation" else ""
+        lines.append(f"{describe_job(job)}{child} {job.status}{partly}")
     return "\n".join([*lines, notice])
+
+
+def has_unnoticed_endings(jobs: tuple[BackgroundJob, ...]) -> bool:
+    """Check whether this model still needs to hear about any of these endings."""
+    return (notices := _NOTICES.get()) is not None and any(job.job_id not in notices.noticed for job in jobs)
 
 
 async def unnoticed_ended_jobs() -> tuple[BackgroundJob, ...]:
@@ -81,23 +95,29 @@ async def _unnoticed_notice(notices: JobNotices, *, split_blockers: bool = False
     if jobs:
         notices.noticed.update(job.job_id for job in jobs)
         notes.append(_job_notice_text(jobs, context.current_config.get_prompt("BACKGROUND_JOBS_ENDED_NOTICE")))
-    if (current := current_conversation()) is not None:
+    if (lead := running_child_job_turn()) is not None:
+        runtime = lead.runtime
+        active = await runtime.owned_parent_update_jobs(child_execution_identity(lead.child), lead.child.depth)
+    elif (current := current_conversation()) is not None:
         runtime, key = current
-        for job in await runtime.active_parent_update_jobs(key):
-            if not job_visible_to_current_follow_up(job):
-                continue
-            if updates := undelivered_updates(parent_channel(job)):
-                await runtime.acknowledge_parent_updates(job.job_id, updates[-1].seq)
-                subagent_id = job.adapter["child"]["subagent_id"]
-                heading = f"Running subagent `{subagent_id}`, job {describe_job(job)}:"
-                # Give each blocker its own summary unit only for turn-start handoffs.
-                for _, group in groupby(
-                    updates,
-                    key=lambda note: note.seq if split_blockers and note.kind == "blocker" else None,
-                ):
-                    chunk = tuple(group)
-                    attachment_ids = [aid for note in chunk for aid in note.attachment_ids]
-                    notes.append(render_parent_handoff(chunk, attachment_ids, heading=heading))
+        active = await runtime.active_parent_update_jobs(key)
+    else:
+        return notes
+    for job in active:
+        if not job_visible_to_current_follow_up(job):
+            continue
+        if updates := undelivered_updates(parent_channel(job)):
+            await runtime.acknowledge_parent_updates(job.job_id, updates[-1].seq)
+            subagent_id = job.adapter["child"]["subagent_id"]
+            heading = f"Running subagent `{subagent_id}`, job {describe_job(job)}:"
+            # Give each blocker its own summary unit only for turn-start handoffs.
+            for _, group in groupby(
+                updates,
+                key=lambda note: note.seq if split_blockers and note.kind == "blocker" else None,
+            ):
+                chunk = tuple(group)
+                attachment_ids = [aid for note in chunk for aid in note.attachment_ids]
+                notes.append(render_parent_handoff(chunk, attachment_ids, heading=heading))
     return notes
 
 
@@ -155,7 +175,12 @@ def job_notice_hook(entity_name: str) -> AfterToolBatchHook:
     async def after_tool_batch(messages: list[Message], _results: Sequence[Message]) -> None:
         notices = _NOTICES.get()
         context = get_tool_runtime_context()
-        if notices is None or context is None or context.recipient != entity_name:
+        if notices is None or context is None:
+            return
+        if running_child_run() is not None and running_child_job_turn() is None:
+            return
+        recipient = context.agent_name if running_child_job_turn() is not None else context.recipient
+        if recipient != entity_name:
             return
         result = next((message for message in reversed(messages) if message.role == "tool"), None)
         if result is None or not isinstance(result.content, str | None):

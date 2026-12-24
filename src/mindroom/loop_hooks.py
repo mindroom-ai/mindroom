@@ -34,6 +34,7 @@ from mindroom.budgets.run_budget import current_run_cost_budget
 from mindroom.config.models import ModelTable
 from mindroom.custom_tools.read_tool_output import READ_TOOL_OUTPUT_NAME
 from mindroom.delegation.lifecycle import (
+    child_job_reminder_hook,
     child_steering_before_request_hook,
     child_steering_continue_hook,
     child_usage_hook,
@@ -180,13 +181,11 @@ def agent_loop_hooks(
         functions=build.spec.functions,
         participation=participation,
         job_definitions=jobs,
-        # A delegated child cannot collect jobs; its caller hears when they end. A team member hears of its
-        # own jobs too: the notice reaches only the member whose account posts an ad hoc team's replies.
-        job_notices_for=jobs.name if jobs is not None and jobs.depth == 0 and not jobs.inline_only else None,
+        job_notices_for=jobs.name if jobs is not None and not jobs.inline_only else None,
         queued_notices=queued_notices,
         steering=steering,
         before_compaction=(child_steering_before_request_hook(),),
-        continue_after_text=(child_steering_continue_hook(),),
+        continue_after_text=(child_job_reminder_hook(), child_steering_continue_hook()),
         mail_hooks=peer_mail_hooks(
             build,
             config=turn.config,

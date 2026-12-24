@@ -21,6 +21,7 @@ from mindroom.delegation.parent_updates import (
     render_parent_handoff,
     undelivered_updates,
 )
+from mindroom.delegation.state import PARENT_DELEGATION_ID_KEY
 from mindroom.llm.runs import RunRecord, TeamRunRecord
 from mindroom.logging_config import get_logger
 from mindroom.session_storage.lanes import run_session_storage_operation
@@ -466,6 +467,8 @@ class StagedConsumptions:
                 (child.delegation_id, child.cost_usd, child.cost_unknown)
                 if job.kind == "delegation"
                 and not job.consumed
+                # A subagent's jobs are charged to the turn that started them, not to later readers.
+                and ((parent := job.adapter.get(PARENT_DELEGATION_ID_KEY)) is None or parent == running_child_id())
                 and (child := delegation_child(job))
                 # A vetoed continuation can still carry spend from the turn it was continuing.
                 and (

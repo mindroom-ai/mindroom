@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
 from weakref import WeakValueDictionary
 
+from mindroom.active_runs import without_active_run
 from mindroom.ai_runtime import queued_message_signal_context
 from mindroom.approval.receipt_readers import without_approval_receipt
 from mindroom.background_tasks import (
@@ -53,6 +54,7 @@ from mindroom.shell.background_scope import bind_shell_background_scope
 from mindroom.tool_jobs.background_after import validate_wait_seconds
 from mindroom.tool_jobs.control import (
     JobControl,
+    current_job_control,
     current_pending_human_messages,
     job_control_context,
     pending_human_messages_context,
@@ -645,7 +647,7 @@ def _work_job_wait_note(job: BackgroundJob) -> str | None:
     """Give timed-out running work jobs guidance without promising follow-up for turn-bounded jobs."""
     if job.status != "running" or job.is_service or DETACHED_WORKFLOW_ADMISSION in job.adapter:
         return None
-    return work_job_wait_note(job.job_id)
+    return work_job_wait_note(job.job_id, turn_bounded=job.depth > 0)
 
 
 def format_job_handle(
@@ -790,7 +792,7 @@ def _conversation_key(owner: ToolExecutionIdentity) -> tuple[str, str | None, st
 
 
 def _ended_room_key(job: BackgroundJob | None) -> tuple[str, str] | None:
-    if job is None or job.status not in TERMINAL_STATUSES or job.owner.room_id is None:
+    if job is None or job.depth != 0 or job.status not in TERMINAL_STATUSES or job.owner.room_id is None:
         return None
     return (job.owner.recipient, job.owner.room_id)
 
@@ -1241,7 +1243,8 @@ class ToolJobRuntime:
         if not owner.session_id or job.depth != depth:
             return False
         answers = (
-            caller.agent_name == caller.recipient
+            depth == 0
+            and caller.agent_name == caller.recipient
             and _conversation_key(job.owner) == _conversation_key(caller)
             and job.owner.session_id == caller.session_id
         )
@@ -1498,6 +1501,7 @@ class ToolJobRuntime:
             entry.job
             for entry in entries.values()
             if entry.interruption is not None
+            and entry.job.depth == 0
             and entry.job.status in _RUNNING_STATUSES
             and not is_workflow_node_job(entry.job)
             and self._grant(entry.job) == "allowed"
@@ -1688,6 +1692,8 @@ class ToolJobRuntime:
         adapter = _canonical_job_adapter(job, source, inherited)
         await self._publish(entry, job, accepted=True, adapter=adapter)
         self._add_entry(entry)
+        if job.depth and job.reply_id is not None and (parent := current_job_control()) is not None:
+            entry.control.reply_stopped |= parent.reply_stopped
         if self._shutting_down:
             entry.control.cancel(shutdown=True)
             return
@@ -1749,6 +1755,8 @@ class ToolJobRuntime:
                 created_at=datetime.now(UTC).isoformat(),
             )
             await self._publish(entry, entry.job, parent_channel=state)
+            if entry.job.depth and kind == "blocker":
+                self.signal_endings()
             return update
 
     async def acknowledge_parent_updates(self, job_id: str, up_to_seq: int) -> None:
@@ -1782,13 +1790,28 @@ class ToolJobRuntime:
                 [
                     await self._snapshot(entry)
                     for entry in _active_parent_entries(entries.values(), include)
-                    if entry.job.silent == key.silent and self._grant(entry.job) == "allowed"
+                    if entry.job.depth == 0 and entry.job.silent == key.silent and self._grant(entry.job) == "allowed"
                 ],
             )
 
     async def active_parent_update_jobs(self, key: ConversationKey) -> tuple[BackgroundJob, ...]:
         """Return readable running subagent jobs with unacknowledged updates, excluding active waits."""
         return await self._active_parent_jobs(key, lambda state: state.next_seq - 1 > state.delivered_seq)
+
+    async def owned_parent_update_jobs(self, owner: ToolExecutionIdentity, depth: int) -> tuple[BackgroundJob, ...]:
+        """Read updates for a managed subagent, without exposing them to the room's reply."""
+        async with self._lock:
+            entries = self._by_conversation.get(_conversation_key(owner), {})
+            return tuple(
+                [
+                    await self._snapshot(entry)
+                    for entry in _active_parent_entries(
+                        entries.values(),
+                        lambda state: state.next_seq - 1 > state.delivered_seq,
+                    )
+                    if self._visible(entry, owner, depth)
+                ],
+            )
 
     async def active_blocker_jobs(self, key: ConversationKey) -> tuple[BackgroundJob, ...]:
         """Return unread blockers, including those already admitted for a wake."""
@@ -1803,7 +1826,7 @@ class ToolJobRuntime:
         return {
             key
             for entry in _active_parent_entries(self._live.values(), can_wake_for_blocker)
-            if (key := _follow_up_key(entry.job)) is not None
+            if entry.job.depth == 0 and (key := _follow_up_key(entry.job)) is not None
         }
 
     async def set_awaiting_approval(
@@ -1952,6 +1975,7 @@ class ToolJobRuntime:
                 with (
                     # A newer human message releases replies, never the background work they wait for.
                     pending_human_messages_context(None),
+                    without_active_run(),
                     # The job is not part of an approval continuation that starts it: a run the job resumes with
                     # approvals of its own never reads that continuation's receipt.
                     without_approval_receipt(),
@@ -2184,6 +2208,18 @@ class ToolJobRuntime:
                         snapshot = await self._snapshot(entry)
                         await self._publish(entry, entry.job, parent_channel=mark_delivered(state, state.next_seq - 1))
                         return _JobWait(snapshot, wake_reason="blocker" if after_revision is not None else None)
+                    if (
+                        depth
+                        and has_unnoticed_endings is not None
+                        and any(
+                            self._visible(other, owner, depth)
+                            for other in _active_parent_entries(
+                                self._by_conversation.get(_conversation_key(owner), {}).values(),
+                                has_unseen_blocker,
+                            )
+                        )
+                    ):
+                        return _JobWait(await self._snapshot(entry), wake_reason="blocker")
                     if after_revision is not None and entry.progress_revision > after_revision:
                         return _JobWait(await self._snapshot(entry), wake_reason="progress")
                     if (
@@ -2358,40 +2394,44 @@ class ToolJobRuntime:
                 return await self._snapshot(entry)
         return await wait_for_future_until_complete(pending)
 
-    async def cancel_and_drain_owned(self, *, owner: ToolExecutionIdentity) -> None:
-        """Join this exact owner's root jobs without closing or quiescing its runtime."""
+    async def cancel_and_drain_owned(
+        self,
+        *,
+        owner: ToolExecutionIdentity,
+        depth: int = 0,
+    ) -> tuple[BackgroundJob, ...]:
+        """Stop and join this exact owner's jobs and return their rows for settlement, regardless of grant."""
+        owner = self._canonical_owner(owner)
 
-        async def cancel_owned(entry: _Entry) -> None:
-            try:
-                await self.cancel(entry.job.job_id, owner=owner, depth=0, drain=True)
-            except BaseException as error:
-                # Turn teardown must stop execution even if the journal refused the cancellation request.
-                try:
-                    async with self._lock:
-                        if entry.drain is None:
-                            self._cancel_execution(entry)
-                        drain = self._cancel_drain(entry)
-                    await wait_for_future_until_complete(drain)
-                except BaseException as cleanup_error:
-                    msg = "Could not cancel and settle the owned tool job"
-                    raise BaseExceptionGroup(msg, [error, cleanup_error]) from None
-                raise
+        async def drain_owned() -> tuple[BackgroundJob, ...]:
+            drains, failures = [], []
+            async with self._lock:
+                if self._shutting_down or self._closed:
+                    return ()  # Shutdown owns these stops and preserves their restart reason.
+                entries = [
+                    entry
+                    for entry in self._by_conversation.get(_conversation_key(owner), {}).values()
+                    if entry.job.owner == owner and entry.job.depth == depth and not is_workflow_node_job(entry.job)
+                ]
+                for entry in entries:
+                    if self._shutting_down:
+                        break
+                    if entry.job.is_terminal and entry.saved and entry.drain is None:
+                        continue
+                    try:
+                        drains.append(await self._request_cancel(entry))
+                    except Exception as error:
+                        # Stop execution even if the journal refused the cancellation request.
+                        failures.append(error)
+                        self._cancel_execution(entry)
+                        drains.append(self._cancel_drain(entry))
+            outcomes = await asyncio.gather(*drains, return_exceptions=True)
+            if errors := [*failures, *(outcome for outcome in outcomes if isinstance(outcome, BaseException))]:
+                msg = "Could not drain all owned tool jobs"
+                raise BaseExceptionGroup(msg, errors)
+            return tuple(entry.job for entry in entries)
 
-        async with self._lock:
-            entries = [
-                entry
-                for entry in self._entries.values()
-                if (
-                    entry.job.owner == owner
-                    and entry.job.depth == 0
-                    and self._grant(entry.job) == "allowed"
-                    and (entry.job.status not in TERMINAL_STATUSES or entry.drain is not None or not entry.saved)
-                )
-            ]
-        outcomes = await asyncio.gather(*(cancel_owned(entry) for entry in entries), return_exceptions=True)
-        if failures := [outcome for outcome in outcomes if isinstance(outcome, BaseException)]:
-            msg = "Could not drain all owned tool jobs"
-            raise BaseExceptionGroup(msg, failures)
+        return await run_coroutine_until_complete(drain_owned())
 
     async def cancel_revoked(
         self,
@@ -2540,9 +2580,10 @@ class ToolJobRuntime:
         *,
         exclude: str | None = None,
     ) -> tuple[BackgroundJob, ...]:
+        owner = self._canonical_owner(owner)
         ended = (
             self._snapshot_fields(entry)
-            for entry in self._entries.values()
+            for entry in self._by_conversation.get(_conversation_key(owner), {}).values()
             if (job := entry.job).job_id != exclude
             and job.owner == owner
             and job.depth == depth
@@ -2553,16 +2594,25 @@ class ToolJobRuntime:
             and not job.is_service
             and not is_workflow_node_job(job)
             and self._grant(job) == "allowed"
+            and job_visible_to_current_follow_up(job)
             and (
                 DETACHED_WORKFLOW_ADMISSION not in job.adapter or "workflow" in job.adapter or entry.provisional_handle
             )
         )
         return tuple(sorted(ended, key=lambda job: (job.created_at, job.job_id)))
 
-    async def ended_for_owner(self, owner: ToolExecutionIdentity) -> tuple[BackgroundJob, ...]:
+    async def ended_for_owner(self, owner: ToolExecutionIdentity, depth: int = 0) -> tuple[BackgroundJob, ...]:
         """Read the exact owner's unclaimed endings without relying on a Matrix conversation key."""
         async with self._lock:
-            return () if self._closed else self._ended_for_owner(owner, 0)
+            return () if self._closed else self._ended_for_owner(owner, depth)
+
+    def owned_job_counts(self, owner: ToolExecutionIdentity, depth: int) -> tuple[int, int]:
+        """Count a subagent's running jobs and unread results at the point it answers."""
+        running = sum(
+            not entry.job.is_terminal and not is_workflow_node_job(entry.job) and self._visible(entry, owner, depth)
+            for entry in self._by_conversation.get(_conversation_key(owner), {}).values()
+        )
+        return running, len(self._ended_for_owner(owner, depth))
 
     async def ended_jobs(self, key: ConversationKey, *, include_cancelled: bool = True) -> tuple[BackgroundJob, ...]:
         """Return one conversation's ended top-level jobs that nobody acknowledged or reads now, oldest first.

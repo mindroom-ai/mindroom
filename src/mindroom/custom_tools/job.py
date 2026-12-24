@@ -9,6 +9,8 @@ from typing import TYPE_CHECKING, Any, Literal
 from pydantic import StrictInt  # noqa: TC002 - Runtime tool argument validation.
 
 from mindroom.active_runs import pause_current_active_run
+from mindroom.delegation.lifecycle import running_child_job_turn, running_child_run
+from mindroom.delegation.state import child_execution_identity
 from mindroom.tool_jobs.consumption import (
     StagedConsumptions,
     job_failure_text,
@@ -18,7 +20,7 @@ from mindroom.tool_jobs.control import waiting_on_jobs
 from mindroom.tool_jobs.conversation import current_approval_wait_timeout, current_ended_jobs
 from mindroom.tool_jobs.detached import DetachedJobTurn, current_detached_job_turn
 from mindroom.tool_jobs.instances import get_background_runtime
-from mindroom.tool_jobs.notices import unnoticed_ended_jobs
+from mindroom.tool_jobs.notices import has_unnoticed_endings, unnoticed_ended_jobs
 from mindroom.tool_jobs.runtime import (
     JobAccessError,
     JobUnavailableError,
@@ -126,14 +128,14 @@ async def _claimed_result(runtime: ToolJobRuntime, job: BackgroundJob, claim: Jo
         raise
 
 
-async def _collect(runtime: ToolJobRuntime, owner: ToolExecutionIdentity) -> Any:  # noqa: ANN401 - Tool value.
+async def _collect(runtime: ToolJobRuntime, owner: ToolExecutionIdentity, depth: int) -> Any:  # noqa: ANN401 - Tool value.
     """Return every ended, unacknowledged job of this caller with its result, acknowledging each once this call saves."""
     entries: list[tuple[BackgroundJob, int | None]] = []
     staging = StagedConsumptions()
     try:
         for job in await current_ended_jobs():
             try:
-                waited = await runtime.wait(job.job_id, owner=owner, depth=0, timeout=0)
+                waited = await runtime.wait(job.job_id, owner=owner, depth=depth, timeout=0)
             except JobAccessError:
                 # A team member collects only its own jobs; the team collects them all.
                 continue
@@ -165,6 +167,9 @@ def _job_runtime(
 ) -> DetachedJobTurn | ToolJobRuntime | None:
     if (turn := current_detached_job_turn(paths, owner, depth=depth)) is not None:
         return turn
+    if depth:
+        lead = running_child_job_turn()
+        return lead.runtime if lead is not None and lead.child.depth == depth else None
     return get_background_runtime(paths) if owner is not None and owner.channel == "matrix" else None
 
 
@@ -172,22 +177,31 @@ async def _wait(
     runtime: ToolJobRuntime,
     owner: ToolExecutionIdentity,
     turn: DetachedJobTurn | None,
+    depth: int,
     job_id: str,
     wait_timeout: float | None,
     after_revision: int | None,
 ) -> object:
+    observation = running_child_run() if depth else None
+    steering = None if observation is None else observation.steering
     with waiting_on_jobs():
         waited = await runtime.wait(
             job_id,
             owner=owner,
-            depth=0,
+            depth=depth,
             timeout=wait_timeout,
             after_revision=after_revision,
             approval_timeout=current_approval_wait_timeout(),
             pause_on_human_wait=pause_current_active_run,
-            release=None if turn is None else turn.released,
-            has_unnoticed_endings=None if turn is None else turn.session.has_unnoticed,
-            room_endings=unnoticed_ended_jobs if turn is None and owner.agent_name == owner.recipient else None,
+            release=turn.released if turn is not None else None if steering is None else steering.released,
+            has_unnoticed_endings=turn.session.has_unnoticed
+            if turn is not None
+            else has_unnoticed_endings
+            if depth
+            else None,
+            room_endings=unnoticed_ended_jobs
+            if not depth and turn is None and owner.agent_name == owner.recipient
+            else None,
         )
     if waited.claim is not None:
         return await _claimed_result(runtime, waited.job, waited.claim)
@@ -198,6 +212,7 @@ async def _cancel(
     runtime: ToolJobRuntime,
     owner: ToolExecutionIdentity,
     turn: DetachedJobTurn | None,
+    depth: int,
     job_id: str,
 ) -> object:
     session = None if turn is None else turn.session
@@ -214,7 +229,7 @@ async def _cancel(
             await runtime.cancel(
                 job_id,
                 owner=owner,
-                depth=0,
+                depth=depth,
                 drain=session is not None,
                 before_cancel=None if session is None else reserve_cancel,
             ),
@@ -243,8 +258,9 @@ def _validate_progress_cursor(action: str, revision: int | None) -> None:
 class JobTools(Toolkit):
     """Discover and manage jobs belonging to the exact caller and conversation."""
 
-    def __init__(self, runtime_paths: RuntimePaths, *, detached: bool = False) -> None:
+    def __init__(self, runtime_paths: RuntimePaths, *, detached: bool = False, depth: int = 0) -> None:
         self._runtime_paths = runtime_paths
+        self._depth = depth
         super().__init__(
             name="job",
             tools=[self.job],
@@ -255,7 +271,7 @@ class JobTools(Toolkit):
                 "jobs without cancelling: omit/null waits until completion or a newer message you answer (or the "
                 "tool's default cap), 0 backgrounds immediately and returns a job handle. Manage jobs with `job`. "
                 'If you need a result before answering, call `job(action="wait", job_id=...)` without `wait_timeout` '
-                "instead of polling."
+                "instead of polling." + (" Your subagents run only while your turn is active." if depth else "")
             ),
         )
 
@@ -269,18 +285,18 @@ class JobTools(Toolkit):
         enabled: bool,
         output_file_policy: ToolOutputFilePolicy | None = None,
     ) -> Toolkit | None:
-        """Build the reserved toolkit for an authorized top-level Matrix or headless caller.
+        """Build job controls for an authorized Matrix caller or headless lead.
 
         ``offered`` names the functions the caller's other toolkits offer, none of which may be ``job``.
         """
         available = _job_runtime(runtime_paths, owner, depth=depth)
-        if not enabled or depth != 0 or available is None:
+        if not enabled or available is None:
             return None
         if "job" in offered:
             msg = "Tool function name job is reserved for managed job controls"
             raise ValueError(msg)
         return configure_toolkit_functions(
-            JobTools(runtime_paths, detached=isinstance(available, DetachedJobTurn)),
+            JobTools(runtime_paths, detached=isinstance(available, DetachedJobTurn), depth=depth),
             output_files=output_file_policy,
         )
 
@@ -304,8 +320,8 @@ class JobTools(Toolkit):
             limit: Maximum number of jobs to list, from 1 to 100; active jobs first.
             offset: Number of accessible jobs to skip, at least zero.
             wait_timeout: Seconds to wait; omit `wait_timeout` (null) to wait until completion instead of polling.
-                A newer user message, an unread blocker from that job (even one sent before the wait), or another job
-                that ended and has not been reported to you can wake you.
+                A newer user message, an unread blocker from that job, or an unreported job ending can wake you.
+                A subagent also wakes when steered or when any of its children sends a blocker.
                 Use 0 to check immediately.
             after_revision: Workflow wait only. Wake when a node settles after this nonnegative progress revision,
                 or return the result if the job ends. Use the last progress_revision from a job handle or list.
@@ -315,30 +331,31 @@ class JobTools(Toolkit):
 
         """
         # The jobs the running call's caller started in its conversation, as its identity names them.
-        owner = current_execution_identity()
-        available = _job_runtime(self._runtime_paths, owner)
+        depth = self._depth
+        lead = running_child_job_turn() if depth else None
+        owner = child_execution_identity(lead.child) if lead is not None else current_execution_identity()
+        available = _job_runtime(self._runtime_paths, owner, depth=depth)
         if owner is None or available is None:
             return "Job controls require a managed conversation."
         if isinstance(available, DetachedJobTurn):
             turn, runtime = available, available.session.runtime
         else:
             turn, runtime = None, available
-        # Job controls exist only for the top-level caller, so every job they reach has depth 0.
         try:
             _validate_progress_cursor(action, after_revision)
             if action == "list":
                 if runtime is None:
                     validate_job_list_bounds(limit, offset)
                     return "[]"
-                jobs = await runtime.list_jobs(owner=owner, depth=0, limit=limit, offset=offset)
+                jobs = await runtime.list_jobs(owner=owner, depth=depth, limit=limit, offset=offset)
                 return json.dumps([job_summary(job) for job in jobs])
             if action == "collect":
-                return _NO_ENDINGS if runtime is None else await _collect(runtime, owner)
+                return _NO_ENDINGS if runtime is None else await _collect(runtime, owner, depth)
             if job_id is None or runtime is None:
                 return "job_id is required for this action." if job_id is None else _UNAVAILABLE
             if action == "wait":
-                return await _wait(runtime, owner, turn, job_id, wait_timeout, after_revision)
-            return await _cancel(runtime, owner, turn, job_id)
+                return await _wait(runtime, owner, turn, depth, job_id, wait_timeout, after_revision)
+            return await _cancel(runtime, owner, turn, depth, job_id)
         except JobUnavailableError:
             return _UNAVAILABLE
         except ValueError as error:

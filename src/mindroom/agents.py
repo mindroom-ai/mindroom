@@ -52,7 +52,7 @@ from mindroom.custom_tools.job import JobTools
 from mindroom.custom_tools.subagent_parent import SubagentParentTools
 from mindroom.custom_tools.tool_payloads import custom_tool_payload
 from mindroom.custom_tools.workflow_peers import WorkflowPeerTools
-from mindroom.delegation.lifecycle import running_child_run
+from mindroom.delegation.lifecycle import running_child_job_turn, running_child_run
 from mindroom.delegation.personas import (
     caller_toolkit_names,
     persona_allows,
@@ -1306,12 +1306,17 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
     """
     config = agent_tools.config
     agent_name = agent_tools.agent_name
-    # Only a top-level agent's own calls can become jobs: a nested subagent's run inside its parent's job, a minimal
-    # agent's return to the CLI command that made them, and a voice call's finish inside the call's turn.
     sandboxed = worker_sandbox is not None
     calls_as_jobs = (
         background_tool_jobs_enabled(config, runtime_paths)
         and delegation_depth == 0
+        and not minimal_mode
+        and not inline_tools
+        and not sandboxed
+    )
+    leads_jobs = (
+        running_child_job_turn() is not None
+        and background_tool_jobs_enabled(config, runtime_paths)
         and not minimal_mode
         and not inline_tools
         and not sandboxed
@@ -1403,7 +1408,7 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
         tool_name = tool_entry.name
         authored_name = tool_entry.authored_name or tool_name
         toolkit_calls_as_jobs = (
-            calls_as_jobs
+            (calls_as_jobs or (tool_name == "delegate" and leads_jobs))
             and not headless_workflow
             and not toolkit_is_background_excluded(tool_name, config, runtime_paths)
         )
@@ -1568,6 +1573,7 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
         depth=delegation_depth,
         enabled=not sandboxed
         and narrowed_tools is None
+        and (delegation_depth == 0 or leads_jobs)
         and background_tool_jobs_enabled(config, runtime_paths)
         and (not headless_workflow or (calls_as_jobs and tool_function_filter is None)),
         output_file_policy=output_file_policy,

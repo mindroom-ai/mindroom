@@ -23,7 +23,14 @@ from mindroom.config.worker_backend import scratch_workers_enabled
 from mindroom.custom_tools.job import JobTools
 from mindroom.custom_tools.subagent_parent import SubagentParentTools
 from mindroom.custom_tools.workflow_peers import WorkflowPeerTools
-from mindroom.delegation.state import STEER_SUBAGENT
+from mindroom.delegation.lifecycle import running_child_job_turn
+from mindroom.delegation.state import (
+    PARENT_DELEGATION_ID_KEY,
+    STEER_SUBAGENT,
+    child_execution_identity,
+    is_delegate_toolkit_function,
+    is_delegation_function,
+)
 from mindroom.failure_text import failure_text
 from mindroom.llm.runs import denial_note_for
 from mindroom.logging_config import get_logger
@@ -41,7 +48,7 @@ from mindroom.tool_jobs.background_after import (
     service_schema,
 )
 from mindroom.tool_jobs.consumption import StagedConsumptions, consume_tool_job, job_outcome, session_state_delta
-from mindroom.tool_jobs.control import counted_tool_call, job_checkpoint, job_owns_execution
+from mindroom.tool_jobs.control import counted_tool_call, current_job_id, job_checkpoint, job_owns_execution
 from mindroom.tool_jobs.conversation import current_approval_wait_timeout
 from mindroom.tool_jobs.detached import ManagedWorkflowToolkit, current_detached_job_turn
 from mindroom.tool_jobs.execution_authority import (
@@ -213,8 +220,10 @@ def wait_mode(
     # A call a CLI command makes returns to that command, whose own result is what the reply saves.
     if (
         inline_only
-        or job_owns_execution()
-        or depth > 0
+        or (
+            (job_owns_execution() or depth > 0)
+            and not (is_delegation_function(tool.function) and running_child_job_turn() is not None)
+        )
         or tool.function.controls_run
         or tool.function.require_explicit_approval
         or cli_dispatch_active()
@@ -430,6 +439,15 @@ def _inline_workflow_control(call: ToolCall, *, depth: int) -> bool:
     return True
 
 
+def _owner_for_tool(context: ToolRuntimeContext, tool: JobTool) -> ToolExecutionIdentity:
+    """Use the subagent's own session identity for its private job and delegation controls."""
+    if (lead := running_child_job_turn()) is not None and (
+        is_delegate_toolkit_function(tool.function) or isinstance(tool.toolkit, JobTools | SubagentParentTools)
+    ):
+        return child_execution_identity(lead.child)
+    return context.execution_identity
+
+
 async def _admit(actor: JobActor, inner: Sequence[ToolMiddleware], call: ToolCall, call_next: ToolNext) -> object:
     """Admit one call: run it here, as a managed job, or not at all when a job-gated call cannot become one."""
     scope = _job_scope()
@@ -478,7 +496,7 @@ async def _admit(actor: JobActor, inner: Sequence[ToolMiddleware], call: ToolCal
     if job_approval and mode != "managed":
         raise ValueError(_UNASKABLE)
     background_after = _wait_budget(call, mode=mode, depth=actor.depth, inline_only=actor.inline_only)
-    owner = scope.context.execution_identity
+    owner = _owner_for_tool(scope.context, job_call.tool)
     job_checkpoint()
     with authorized_tool_call(owner, job_call):
         # Access may change after the call was offered, as a reload that removed its toolkit does: the call fails.
@@ -588,7 +606,7 @@ def _wait_budget(call: ToolCall, *, mode: ToolWaitMode, depth: int, inline_only:
         raise ValueError(msg)
     background_after = read_background_after(
         call.arguments,
-        owned_execution=inline_only or job_owns_execution() or depth > 0,
+        owned_execution=mode == "inline" and (inline_only or job_owns_execution() or depth > 0),
     )
     if call.function.require_explicit_approval and background_after is not None:
         msg = f"{BACKGROUND_AFTER} is not supported for tools that require explicit approval"
@@ -807,7 +825,13 @@ async def _run_managed_call(  # noqa: C901, PLR0912, PLR0915 - Keep admission, i
                 reference = resources.acquire()
                 span = current_span()
                 # A workflow run's job is tied to no reply, so a later Stop of the reply that started it ends no run.
-                reply = None if span is None or job.kind == "workflow" else span
+                reply = None if span is None or job.kind == "workflow" or depth else span
+                reply_id = None if reply is None else reply.reply_id
+                stop_order = None if reply is None else reply.reply.stop_receipt_order
+                if depth and (lead := running_child_job_turn()) is not None:
+                    job.adapter[PARENT_DELEGATION_ID_KEY] = lead.child.delegation_id
+                    if (parent_id := current_job_id()) is not None and (parent := runtime.retained_job(parent_id)):
+                        reply_id, stop_order = parent.reply_id, parent.reply_stop_order
                 try:
                     _, claim = await runtime.start(
                         job_id,
@@ -825,9 +849,9 @@ async def _run_managed_call(  # noqa: C901, PLR0912, PLR0915 - Keep admission, i
                         reattach=True,
                         # A Stop of the reply making the call refuses the job every later approval, and a stopped span
                         # starts none.
-                        reply_id=None if reply is None else reply.reply_id,
-                        reply_stop_order=None if reply is None else reply.reply.stop_receipt_order,
-                        span_stopped=stopped if turn is not None else None if span is None else span.stopped,
+                        reply_id=reply_id,
+                        reply_stop_order=stop_order,
+                        span_stopped=stopped if turn is not None else None if span is None or depth else span.stopped,
                         # Only the service default has no work allowance in which to evaluate the approval policy.
                         pre_execution_approval=service and background_after is None and job.pre_execution_approval,
                         progress_revision=job.progress_revision,
