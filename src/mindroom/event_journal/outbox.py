@@ -162,7 +162,6 @@ def enqueue(
     edits_event_id: str | None,
     result: Mapping[str, object] | None = None,
     edit_target_pending: bool = False,
-    permanent_failure_reason: str | None = None,
     reply_id: str | None = None,
     span_id: str | None = None,
     reply_sequence: int | None = None,
@@ -171,9 +170,6 @@ def enqueue(
     """Record delivery intent without changing its durable membership owner."""
     if (payload is None) == (response_intent is None):
         msg = "A Matrix delivery requires exactly one of payload or response_intent"
-        raise ValueError(msg)
-    if permanent_failure_reason is not None and not permanent_failure_reason:
-        msg = "A permanent Matrix delivery failure requires a reason"
         raise ValueError(msg)
     _lock_delivery_stages(transaction, principal_id, delivery_id)
     existing_owner = transaction.fetchone(
@@ -190,6 +186,7 @@ def enqueue(
         or int(existing_owner["membership_epoch"]) != membership_epoch
     ):
         return None
+    permanent_failure_reason: str | None = None
     if stage is DeliveryStage.FINAL and edit_target_pending:
         initial = transaction.fetchone(
             """
@@ -202,9 +199,7 @@ def enqueue(
             # A reply row takes its edit target from its reply when it is claimed.
             edits_event_id = str(initial["acknowledged_event_id"])
             edit_target_pending = False
-        elif (
-            permanent_failure_reason is None and initial is not None and initial["permanent_failure_reason"] is not None
-        ):
+        elif initial is not None and initial["permanent_failure_reason"] is not None:
             permanent_failure_reason = "required edit target was permanently refused: " + str(
                 initial["permanent_failure_reason"],
             )
