@@ -1105,7 +1105,8 @@ depends_on = [
     "mindroom.tool_system.context_scope",
     "mindroom.usage.turn",
 ]
-visibility = ["mindroom.api.run_service", 
+visibility = [
+    "mindroom.api.run_service",
     "mindroom.agent_cli.delegation",
     "mindroom.agent_cli.turn",
     "mindroom.agent_cli.cli_approval_recovery",
@@ -6283,7 +6284,8 @@ depends_on = [
     "mindroom.llm",
     "mindroom.redaction",
 ]
-visibility = ["mindroom.api.run_service", 
+visibility = [
+    "mindroom.api.run_service",
     "mindroom.owner_run_options",
     "mindroom.skill_learning.transcript",
     "mindroom.approval.execution",
@@ -10718,7 +10720,8 @@ depends_on = [
 [[modules]]
 path = "mindroom.tool_system.context_scope"
 depends_on = []
-visibility = ["mindroom.api.run_service", 
+visibility = [
+    "mindroom.api.run_service",
     "mindroom.turns.interactive_answers",
     "mindroom.memory.functions",
     "mindroom.execution_preparation",
@@ -11378,7 +11381,8 @@ visibility = [
 [[modules]]
 path = "mindroom.tool_system.call_record"
 depends_on = ["mindroom.tool_system.tool_function"]
-visibility = ["mindroom.api.run_service", 
+visibility = [
+    "mindroom.api.run_service",
     "mindroom.custom_tools.code_mode",
     "mindroom.reply_scope",
     "mindroom.tool_jobs.execution",
@@ -15146,7 +15150,8 @@ depends_on = [
     "mindroom.history.team_scope",
     "mindroom.background_tasks",
 ]
-visibility = ["mindroom.api.run_service", 
+visibility = [
+    "mindroom.api.run_service",
     "mindroom.headless",
     "mindroom.orchestration.idle_compaction_runtime",
     "mindroom.approval.continuation_runner",
@@ -15639,7 +15644,8 @@ depends_on = [
     "mindroom.session_storage.checkpoint",
     "mindroom.usage.turn",
 ]
-visibility = ["mindroom.api.run_service", 
+visibility = [
+    "mindroom.api.run_service",
     "mindroom.orchestration.tool_job_runtime",
     "mindroom.orchestrator",
     "mindroom.approval.continuation_runner",
@@ -18563,7 +18569,8 @@ depends_on = [
     "mindroom.usage.storage",
     "mindroom.usage.turn",
 ]
-visibility = ["mindroom.api.run_service", 
+visibility = [
+    "mindroom.api.run_service",
     "mindroom.skill_learning.transcript",
     "mindroom.agent_cli.checkpoint",
     "mindroom.conversation_state_writer",
