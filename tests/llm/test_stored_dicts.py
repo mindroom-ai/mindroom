@@ -950,7 +950,7 @@ def test_a_decision_is_recorded_on_the_call(decision: str, note: str | None) -> 
     assert (execution.confirmed, execution.confirmation_note) == (approved, recorded_note)
     # The call still records that it needed confirmation; a resume clears that once it acts on the decision.
     assert execution.requires_confirmation is True
-    assert owned.is_resolved() is True
+    assert owned.needs_confirmation is False
     assert owned.needs_confirmation is False
 
 

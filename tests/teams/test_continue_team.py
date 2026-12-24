@@ -250,7 +250,7 @@ async def test_a_member_that_pauses_again_keeps_the_team_paused_without_a_leader
     [member] = store.members
     assert member.status is RunStatus.paused
     assert record.member_responses == [member]
-    [waiting] = [requirement for requirement in record.requirements if not requirement.is_resolved()]
+    [waiting] = [requirement for requirement in record.requirements if requirement.needs_confirmation]
     assert (waiting.tool_execution.tool_call_id, waiting.member_agent_id, waiting.member_run_id) == (
         "call-again",
         "checker",

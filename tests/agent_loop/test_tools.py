@@ -370,10 +370,10 @@ def test_empty_list_arguments_plan_as_no_arguments() -> None:
 
 
 def test_paused_calls_carry_their_pause_flags_and_the_batch_pauses() -> None:
-    functions = spec(ScriptedModel([]), toolkit(add), gated(echo), toolkit(boom, name="extra")).functions
+    functions = spec(ScriptedModel([]), toolkit(add), gated(echo)).functions
 
     batch = plan_tool_batch(
-        [tool_call("add", "c1", a=1, b=2), tool_call("echo", "c2", text="x"), tool_call("boom", "c3", reason="r")],
+        [tool_call("add", "c1", a=1, b=2), tool_call("echo", "c2", text="x")],
         functions,
         calls_so_far=0,
         max_tool_calls_per_turn=None,
@@ -381,19 +381,16 @@ def test_paused_calls_carry_their_pause_flags_and_the_batch_pauses() -> None:
         failing_tools={},
     )
 
-    plain, confirmation, external_call = (call.execution for call in batch.planned)
-    assert (plain.requires_confirmation, plain.external_execution_required, plain.approval_type) == (None, None, None)
+    plain, confirmation = (call.execution for call in batch.planned)
+    assert not plain.is_paused
     assert (
         confirmation.requires_confirmation,
-        confirmation.external_execution_required,
         confirmation.approval_type,
     ) == (
         True,
         None,
         "mindroom_policy",
     )
-    assert (external_call.requires_confirmation, external_call.external_execution_required) == (None, True)
-    assert external_call.approval_type is None
     assert batch.paused
 
 

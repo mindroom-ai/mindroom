@@ -292,14 +292,6 @@ expose = [
     "minimal_system_message",
 ]
 
-[[interfaces]]
-from = ["mindroom.agent_cli.delegation"]
-expose = [
-    "advance_cli_delegation",
-    "approval_calls_for_cli_pause",
-    "refuse_cli_delegation",
-]
-
 [[modules]]
 path = "mindroom.agent_cli.events"
 depends_on = [

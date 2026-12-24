@@ -459,7 +459,7 @@ async def test_handoff_is_saved_without_corrupting_the_output_receipt(  # noqa: 
                 )
             # Collection wraps the original receipt in a section headed by job ID and status.
             result = str(answer_of(read, "read").content).partition(":\n")[2]
-        receipt = json.loads(result)["mindroom_tool_output"]
+        receipt = (json.loads(result) if managed else literal_eval(result))["mindroom_tool_output"]
         assert receipt["status"] == "saved_to_file"
         report = (agent_workspace_root_path(tmp_path, "leader") / receipt["path"]).read_text()
         assert report == "Child report"

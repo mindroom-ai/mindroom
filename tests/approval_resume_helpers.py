@@ -221,14 +221,6 @@ AGENT_RESUMES = {
                 usage(260, 9, time_to_first_token=0.25),
             ),
         ),
-        AgentResume(
-            "$delegation-approved",
-            "run-delegation-approved",
-            approve=True,
-            prompt="Ask the helper to multiply 6 by 7.",
-            code=answer("The helper found 42.", usage(330, 6, time_to_first_token=0.25)),
-            helper=answer("42", usage(100, 1, time_to_first_token=0.25)),
-        ),
     )
 }
 

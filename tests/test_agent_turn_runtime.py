@@ -14,10 +14,9 @@ from dataclasses import dataclass, replace
 from functools import partial
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, ClassVar
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, patch
 
 import httpx
-import nio
 import pytest
 from structlog.testing import capture_logs
 
@@ -2210,48 +2209,6 @@ async def test_the_runner_leaves_a_paused_run_as_the_loop_stored_it(
     assert [requirement.needs_confirmation for requirement in record.requirements or []] == [True]
     [row] = usage_rows(reply.storage, paused.run_id)
     assert row["metrics"]["input_tokens"] == 7
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("streaming", [True, False])
-async def test_the_runner_records_the_failure_over_a_pause_with_no_approval_to_ask_for(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    probe: type[_ProbeToolkit],
-    streaming: bool,
-) -> None:
-    """Through ``ResponseRunner``, a pause nothing can resume fails the reply, and the failure lands over the ``PAUSED`` row.
-
-    The loop stores the pause; the lifecycle owner then records the failure over the row as its interrupted-turn
-    record, so it no longer waits for an approval that never comes. The reply says why, streamed or delivered whole.
-    """
-    reply = _reply(
-        tmp_path,
-        monkeypatch,
-        [calls(tool_call("touch", "call_1", label="outside"), metrics=usage(7, 1))],
-        tools=(EXTERNAL_PROBE_TOOL,),
-    )
-    runner = _runner(reply)
-    presence = MagicMock(spec=nio.PresenceGetResponse)
-    presence.presence = "online" if streaming else "offline"
-    presence.last_active_ago = 0
-    runner.deps.runtime.client.get_presence = AsyncMock(return_value=presence)
-
-    await runner.generate_response(_request())
-
-    content = runner.deps.runtime.client.room_send.await_args.kwargs["content"]
-    body = content.get("m.new_content", content)["body"]
-    assert body.startswith("⚠️ agent run ")
-    assert body.endswith(" paused on ['touch'] without an approval to ask for")
-    assert probe.calls == []
-    session = reply.storage.load_session(SESSION_ID)
-    assert session is not None
-    [record] = session.runs
-    assert record.status is RunStatus.completed
-    assert record.metadata is not None
-    assert record.metadata["mindroom_original_status"] == "error"
-    assert record.metadata["mindroom_replay_state"] == "interrupted"
-    assert not record.requirements
 
 
 def _call_mirror(seen: list[tuple[str, bool, str | None]]) -> list[object]:

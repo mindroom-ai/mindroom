@@ -725,17 +725,6 @@ async def test_child_placement_reserve_scope_and_continuation_fail_closed_on_san
     with pytest.raises(RuntimeError, match="placement no longer matches its retained session"):
         await reserve_child_turn(tampered_rw, owner=owner, runtime_paths=paths)
 
-    target = DelegationTarget("leader", "audit", dedicated_worker=True, resource_profile="small", sandbox=ro_sandbox)
-    with pytest.raises(RuntimeError, match="worker placement no longer matches its parent requirement"):
-        delegation_execution._validate_child_scope(
-            tampered_rw,
-            target,
-            caller_identity=owner,
-            config=cfg,
-            depth=0,
-            fresh=False,
-        )
-
     assert DelegationChild.from_dict(asdict(child)).worker_sandbox == ro_sandbox
     with pytest.raises(TypeError, match="Invalid worker sandbox snapshot"):
         DelegationChild.from_dict({**asdict(child), "worker_sandbox": {"mount_dir": None, "mount_read_only": True}})

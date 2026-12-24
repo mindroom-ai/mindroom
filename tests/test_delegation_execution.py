@@ -20,8 +20,7 @@ from mindroom.config.main import Config
 from mindroom.config.models import BackgroundToolJobsConfig, CompactionConfig, DefaultsConfig, ModelConfig, ModelPricing
 from mindroom.constants import subagent_sessions_dir
 from mindroom.custom_tools.delegate import DelegateTools
-from mindroom.delegation import activity, execution, lifecycle
-from mindroom.delegation.hooks import before_delegation
+from mindroom.delegation import activity, direct, lifecycle
 from mindroom.delegation.lifecycle import authorize_delegation
 from mindroom.delegation.state import DelegationChild
 from mindroom.history.storage import append_compaction_chunk, new_scope_session, read_chunk_basis
@@ -176,6 +175,7 @@ async def test_a_childs_activity_keeps_a_long_key_whole_for_its_caller_to_mask(
     """A child's report keeps a key longer than the shown output from its first line, so the caller can mask all of it."""
     paths = _runtime_paths(tmp_path)
     config = _config(paths)
+    config.tool_approval.rules = []
     identity = _leader_identity()
     key = "-----BEGIN PRIVATE KEY-----\n" + "\n".join("A" * 64 for _ in range(50)) + "\n-----END PRIVATE KEY-----"
     leader = ScriptedModel(
@@ -188,8 +188,8 @@ async def test_a_childs_activity_keeps_a_long_key_whole_for_its_caller_to_mask(
     ScriptedAgents({"leader": leader, "code": code}).install(monkeypatch)
     reports: list[str] = []
 
-    with registered_report_tool():
-        paused = await respond(
+    with registered_report_tool(), tool_progress_reporter(reports.append):
+        result = await respond(
             "leader",
             "delegate",
             config=config,
@@ -197,9 +197,7 @@ async def test_a_childs_activity_keeps_a_long_key_whole_for_its_caller_to_mask(
             identity=identity,
             run_id="parent-run",
         )
-        assert isinstance(paused, PausedAttempt)
-        with tool_progress_reporter(reports.append):
-            await _approve_the_child_s_pending_call(config, paths, paused, "card-0")
+        assert isinstance(result, str)
 
     assert reports[-1].endswith(key)
 
@@ -564,16 +562,17 @@ async def test_native_fork_does_not_run_if_storage_changes_at_start(
     )
     leader = DelegatingLeader(config, paths, owner, providers)
 
-    async def reload(**kwargs: Any) -> object:  # noqa: ANN401 - forward the hook's arguments
+    start = lifecycle.start_child_turn
+
+    async def reload(*args: Any, **kwargs: Any) -> None:  # noqa: ANN401 - forward the start arguments
+        await start(*args, **kwargs)
         nonlocal live
-        state = await before_delegation(**kwargs)
         live = config.model_copy(deep=True)
         live.agents["code"].private = AgentPrivateConfig(per="user", root="private_notes")
-        return state
 
     with tool_runtime_context(context):
         source = subagent_id_from_result(await toolkit.run_subagent("Research", agent_name="code"))
-        monkeypatch.setattr(execution, "before_delegation", reload)
+        monkeypatch.setattr(direct, "start_child_turn", reload)
         call = tool_call("run_subagent", "fork", task="Branch", agent_name="code", fork_of=source)
         reply = await leader.reply(calls(call), answer("Done"))
     assert len(code.requests) == 1

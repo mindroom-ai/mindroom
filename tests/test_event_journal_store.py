@@ -6705,7 +6705,6 @@ class TestApprovalContinuations:
             "cli_call": {"arguments": {"items": ["notes"]}},
             "continuation_count": 2,
             "correlation_id": "correlation",
-            "delegation_storage_bindings": {"helper": {"route": ["local"]}},
             "dispatch_policy_source_kind": "message",
             "entity_kind": "team",
             "execution_identity": {
@@ -6891,6 +6890,17 @@ class TestApprovalContinuations:
         assert loaded is not None
         assert loaded.attachment_ids == ("att_input",)
         assert loaded.runtime_attachment_ids == ()
+
+    async def test_legacy_delegation_bindings_are_ignored(self, alice: PrincipalStore) -> None:
+        """Old approval context keys must not change how ordinary continuations load."""
+        await self.admit_sources(alice)
+        await paused_for_approval(alice, self.continuation())
+        expected = await alice.approvals.approval_continuation("approval-1")
+        assert expected is not None
+        context = await self.stored_context(alice)
+        context["delegation_storage_bindings"] = {"helper": {"route": ["local"]}}
+        await self.store_context(alice, context)
+        assert await alice.approvals.approval_continuation("approval-1") == expected
 
     @staticmethod
     async def stored_context(store: PrincipalStore) -> dict[str, Any]:

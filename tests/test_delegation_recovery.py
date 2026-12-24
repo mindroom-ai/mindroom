@@ -441,7 +441,7 @@ async def test_budget_cancellation_only_marks_undispatched_approval_calls(tmp_pa
     assert stored.tools is not None
     pending, external, finished = stored.tools
     assert pending.to_dict()["never_started"] is True
-    assert "never_started" not in external.to_dict()
+    assert not external.is_paused
     assert "never_started" not in finished.to_dict()
     assert finished.result == "already wrote"
 

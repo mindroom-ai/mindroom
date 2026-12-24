@@ -33,10 +33,8 @@ from tests.approval_continuation_helpers import (
     RECEIPT_CALLS,
     RECEIPT_TEXT,
     carries_approval_receipt,
-    receipt_call_ids,
     receipts,
     repeats_each_request,
-    request_call_ids,
 )
 from tests.delegation_helpers import (
     RECALLED_MEMORY,
@@ -585,105 +583,6 @@ async def test_a_resumed_parent_continued_after_two_delegations_keeps_the_one_re
     assert receipts(resumed) == [_build_approval_receipt(decided)]
     assert [len(receipts(request)) for request in leader.requests] == [0, 1, 1, 1]
     assert _receipt_flags(code) == [False, False]
-
-
-@pytest.mark.asyncio
-async def test_an_approved_child_and_the_parent_it_answers_each_read_the_receipt_once(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The approved child reads the receipt when it resumes, and its parent when it continues with the child's answer.
-
-    The approval card belongs to the parent's turn, so the continuation names the parent's run.
-    """
-    config, paths, identity = _leader_delegating_to_code(tmp_path, report_writer="code")
-    leader = ScriptedModel(
-        [
-            calls(tool_call("run_subagent", "delegate-1", agent_name="code", task="Write the report")),
-            answer("The report is written."),
-        ],
-    )
-    code = ScriptedModel([calls(tool_call("write_report", "call-1")), answer("Written.")])
-    ScriptedAgents({"leader": leader, "code": code}).install(monkeypatch)
-    options = {"config": config, "runtime_paths": paths, "identity": identity}
-
-    with registered_report_tool():
-        paused = await respond("leader", "Have the report written", **options)
-        assert isinstance(paused, PausedAttempt)
-        approvals = approval_calls_for(paused, default_agent="leader", toolkit_names={"write_report": "report"})
-        decided = tuple(replace(call, decision=ApprovalDecision.APPROVED) for call in approvals)
-        with approval_receipt_context(decided, run_id=paused.run_id):
-            result = await resume(
-                approval_executor(config, paths),
-                paused,
-                approvals,
-                agent_name="leader",
-                **options,
-                decisions={call.tool_call_id: True for call in approvals},
-            )
-
-    assert isinstance(result, CompletedApprovalRun)
-    # Each model's fresh request, then its first request after the approval.
-    assert _receipt_flags(code) == [False, True]
-    assert _receipt_flags(leader) == [False, True]
-    # The card names the child's call ``<delegation-id>:call-1``; the child reads it under its own id.
-    assert [call.tool_call_id.rpartition(":")[2] for call in approvals] == ["call-1"]
-    assert receipt_call_ids(code.requests[1]) == ["call-1"]
-    assert request_call_ids(code.requests[1]) == ["call-1"]
-
-
-@pytest.mark.asyncio
-async def test_every_run_between_the_card_and_a_nested_child_s_approved_call_reads_the_receipt_once(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Each run that continues with the answer of an approved call below it reads the receipt, as the child does.
-
-    The leader delegates to ``code``, which delegates to ``helper``, whose gated call the approval decides: ``helper``
-    reads it when it resumes, and ``code`` and the leader each when they continue with their child's answer.
-    """
-    config, paths, identity = _leader_delegating_to_code(tmp_path, report_writer="helper", helper=True)
-    leader = ScriptedModel(
-        [
-            calls(tool_call("run_subagent", "delegate-1", agent_name="code", task="Have the report written")),
-            answer("The report is written."),
-        ],
-    )
-    code = ScriptedModel(
-        [
-            calls(tool_call("run_subagent", "delegate-2", agent_name="helper", task="Write the report")),
-            answer("The helper wrote it."),
-        ],
-    )
-    helper = ScriptedModel([calls(tool_call("write_report", "call-1")), answer("Written.")])
-    ScriptedAgents({"leader": leader, "code": code, "helper": helper}).install(monkeypatch)
-    options = {"config": config, "runtime_paths": paths, "identity": identity}
-
-    with registered_report_tool() as report:
-        paused = await respond("leader", "Have the report written", **options)
-        assert isinstance(paused, PausedAttempt)
-        approvals = approval_calls_for(paused, default_agent="leader", toolkit_names={"write_report": "report"})
-        decided = tuple(replace(call, decision=ApprovalDecision.APPROVED) for call in approvals)
-        with approval_receipt_context(decided, run_id=paused.run_id):
-            result = await resume(
-                approval_executor(config, paths),
-                paused,
-                approvals,
-                agent_name="leader",
-                **options,
-                decisions={call.tool_call_id: True for call in approvals},
-            )
-
-    assert isinstance(result, CompletedApprovalRun)
-    assert len(report.written) == 1
-    # Each model's fresh request, then its first request after the approval.
-    assert _receipt_flags(helper) == [False, True]
-    # The card names the helper's call ``<delegation-id>:<delegation-id>:call-1``; the helper reads it under its own id.
-    assert [call.tool_call_id.count(":") for call in approvals] == [2]
-    assert receipt_call_ids(helper.requests[1]) == ["call-1"]
-    assert request_call_ids(helper.requests[1]) == ["call-1"]
-    assert _receipt_flags(code) == [False, True]
-    assert _receipt_flags(leader) == [False, True]
 
 
 @pytest.mark.asyncio

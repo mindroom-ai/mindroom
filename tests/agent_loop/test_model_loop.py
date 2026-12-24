@@ -1364,11 +1364,11 @@ async def test_a_batch_that_ignores_a_refusal_and_pauses_ends_the_run_once_its_r
 
     stored = RunRecord.from_dict(record.to_dict())
     [requirement] = stored.requirements
-    requirement.set_external_execution_result("Try the mirror.")
+    requirement.reject("Try the mirror.")
     with capture_logs() as logs:
         events, resumed = await run_loop(agent, messages, record=stored, resumed=[requirement])
 
-    # The resume answers the delegation, then ends with the line that says why, without another request.
+    # The resume answers the denied call, then ends with the line that says why, without another request.
     assert len(model.requests) == 1
     assert [message.content for message in messages if message.role == "tool"][-1] == "Try the mirror."
     stop = f"Stopped: tool boom failed in {MAX_CONSECUTIVE_TOOL_FAILURES} requests with no success in between."
@@ -1515,7 +1515,7 @@ async def test_after_batch_stop_leaves_a_paused_batch_paused_with_its_requiremen
     assert events[-1] == LoopEnded(paused=True)
     assert len(model.requests) == 1
     [requirement] = record.requirements
-    assert (requirement.tool_execution.tool_call_id, requirement.is_resolved()) == ("c2", False)
+    assert (requirement.tool_execution.tool_call_id, requirement.needs_confirmation) == ("c2", True)
     assert record.tools is not None
     assert [(t.tool_call_id, t.result, t.stop_after_call) for t in record.tools] == [
         ("c1", "fine", False),
