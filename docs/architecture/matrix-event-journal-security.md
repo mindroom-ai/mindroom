@@ -63,8 +63,8 @@ A redaction one login observes is applied to the projection, pending journal row
   An ended job, read or not, is deleted 30 days after its last change, or one day after it when the call that started the job returned its result inline, once its turn has finished and no approval in its session is pending; redacting the message that started it or the bot leaving the room does not delete it sooner.
   `tool_job_owner` holds only the runtime generation that owns the jobs.
 - `room_event_claims` holds room and event IDs with the name of the entity that runs one per-event job, such as a member hook, and no message text; a claim write removes the rows older than seven days, except command claims, which are kept.
-- `api_runs` holds each API run's prompt in `input`, its answer in `output`, its failure text in `error`, and its caller, requester, and agent.
-  `api_run_events.data` holds the run's streamed answer text, redacted previews of tool arguments and results, approval requests with their arguments, approval decisions with their reasons, and the final output and error again.
+- `api_runs` holds each API run's prompt in `input`, its answer in `output`, its failure text in `error`, the client's `Idempotency-Key` exactly as sent, and its caller, requester, and agent; without a mapped requester, the caller is a SHA-256 digest of the bearer key.
+  `api_run_events.data` holds each finished message of the answer, redacted previews of tool arguments and results, approval requests with their arguments, approval decisions with their reasons, and the final output and error again.
   In approval arguments, only the values of fields whose names mark them as secret and tokens in known credential formats are hidden, so any other sensitive text is stored readable.
   Arguments too large or too deeply nested to review are not stored.
   Submitting a new run deletes every run that ended more than 30 days earlier, with its events and `approval_calls` rows; no timer does this, so an idle install keeps them longer.
