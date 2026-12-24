@@ -55,4 +55,4 @@ async def apply_api_only_config(
             check_embedder_health(config, paths, reason="startup"),
             name="embedder_startup_health_check",
         )
-        warn_about_config_risks(config, paths)
+    warn_about_config_risks(config, paths)

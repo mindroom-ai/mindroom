@@ -330,7 +330,6 @@ _TABLES = (
         number BIGINT NOT NULL,
         kind TEXT NOT NULL,
         data TEXT NOT NULL,
-        call_id TEXT,
         PRIMARY KEY (run_id, number)
     )
     """,
@@ -816,10 +815,6 @@ _TABLES = (
 
 
 _INDEXES = (
-    """
-    CREATE INDEX IF NOT EXISTS api_run_events_calls ON api_run_events (run_id, call_id, kind)
-    WHERE call_id IS NOT NULL
-    """,
     "CREATE INDEX IF NOT EXISTS reply_messages_by_id ON reply_messages (reply_id)",
     """
     CREATE INDEX IF NOT EXISTS approval_card_scopes_scope ON approval_card_scopes (principal_id, scope_key)

@@ -7,10 +7,33 @@ from typing import TYPE_CHECKING
 
 import pytest
 
+from mindroom.event_journal.api_runs import ApiRunStore
+
 if TYPE_CHECKING:
     from mindroom.event_journal.store import EventJournalStore
 
 pytestmark = pytest.mark.asyncio
+
+
+async def test_new_run_does_not_read_events_for_unknown_calls(
+    journal_store: EventJournalStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Calls on the first running attempt may still finish, so polling need not load the journal."""
+    runs = journal_store.api_runs
+    run, _ = await runs.submit("owner", "caller", None, None, "agent", "go")
+    await runs.append(run.id, "owner", "tool_started", {"call_id": "first", "tool": "write"})
+    row = await runs.get(run.id, "caller")
+    assert row is not None
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ApiRunStore, "events", None)
+        assert await runs.unknown_calls(row) == []
+
+    await runs.end(run.id, "owner", "failed")
+    ended = await runs.get(run.id, "caller")
+    assert ended is not None
+    assert await runs.unknown_calls(ended) == [{"call_id": "first", "tool": "write"}]
 
 
 async def test_submit_is_idempotent_per_caller(journal_store: EventJournalStore) -> None:

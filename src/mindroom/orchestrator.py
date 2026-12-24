@@ -1839,10 +1839,6 @@ class _MultiAgentOrchestrator:
             sync_mcp=self._sync_mcp_manager,
             services=self._services,
         )
-        try:
-            warn_about_config_risks(plan.new_config, self.runtime_paths)
-        except Exception:
-            logger.warning("config_risk_warning_failed", exc_info=True)
         before, after = current_config.agents | current_config.teams, plan.new_config.agents | plan.new_config.teams
         added, removed = frozenset(after.keys() - before.keys()), frozenset(before.keys() - after.keys())
         edited = {name for name in before.keys() & after.keys() if before[name] != after[name]}

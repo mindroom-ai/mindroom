@@ -18,7 +18,7 @@ from mindroom.constants import resolve_runtime_paths
 from mindroom.event_journal.api_runs import ApiRunStore
 from mindroom.event_journal.store import EventJournalStore
 from mindroom.llm.messages import Message
-from mindroom.llm.provider import ModelIdentity, TurnCompleted
+from mindroom.llm.provider import ModelIdentity, TextDelta, TurnCompleted
 from mindroom.llm.runs import joined_texts
 from tests.api.conftest import publish_api_config
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
@@ -322,9 +322,9 @@ async def test_agent_removed_or_owner_lost(tmp_path: Path, monkeypatch: pytest.M
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["final_only", "empty", "restart_empty"])
+@pytest.mark.parametrize("mode", ["final_only", "empty_delta", "empty", "restart_empty"])
 async def test_service_uses_the_terminal_reply(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
-    """A reply can finish without streaming a single delta."""
+    """A reply can finish without streaming any visible text."""
     paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "data")
     app = openai_compat_app(paths)
     publish_api_config(app, run_config())
@@ -334,7 +334,7 @@ async def test_service_uses_the_terminal_reply(tmp_path: Path, monkeypatch: pyte
         held.set()
         await asyncio.Event().wait()
 
-    if mode == "final_only":
+    if mode in {"final_only", "empty_delta"}:
         turns = [[TurnCompleted(message=Message(role="assistant", content="Done."), stop_reason="end")]]
     else:
         turns = [answer(""), [Await(wait)] if mode == "restart_empty" else answer("")]
@@ -344,6 +344,10 @@ async def test_service_uses_the_terminal_reply(tmp_path: Path, monkeypatch: pyte
     try:
         await first.start()
         row, _ = await first.submit("caller", None, None, "general", "Work")
+        if mode == "empty_delta":
+            live = first.live(row.id)
+            assert live is not None
+            await live.prose(TextDelta(""))
         if mode == "restart_empty":
             await asyncio.wait_for(held.wait(), 8)
             await first.close()
@@ -353,7 +357,7 @@ async def test_service_uses_the_terminal_reply(tmp_path: Path, monkeypatch: pyte
             )
             await second.start()
         ended = await wait_ended(store.api_runs, row)
-        if mode == "final_only":
+        if mode in {"final_only", "empty_delta"}:
             assert (ended.state, ended.output) == ("completed", "Done.")
         else:
             assert (ended.state, ended.error, ended.output) == ("failed", EMPTY_RESPONSE_NOTICE, None)

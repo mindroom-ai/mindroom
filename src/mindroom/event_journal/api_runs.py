@@ -72,8 +72,8 @@ def storable_run_text(text: str) -> str:
 def _insert_event(tx: Transaction, run_id: str, number: int, kind: str, data: dict) -> None:
     data = {key: storable_run_text(value) if isinstance(value, str) else value for key, value in data.items()}
     tx.execute(
-        "INSERT INTO api_run_events (run_id, number, kind, data, call_id) VALUES (?, ?, ?, ?, ?)",
-        (run_id, number, kind, json.dumps(data), data.get("call_id")),
+        "INSERT INTO api_run_events (run_id, number, kind, data) VALUES (?, ?, ?, ?)",
+        (run_id, number, kind, json.dumps(data)),
     )
 
 
@@ -150,6 +150,8 @@ class ApiRunStore:
 
     async def unknown_calls(self, row: ApiRun) -> list[dict[str, str]]:
         """Report unmatched starts, excluding calls that may still be running on this server."""
+        if row.ended_at is None and not row.restarts:
+            return []
         events = await self.events(row.id, 0, row.last_event)
         before = max((e.number for e in events if e.kind == "restarted"), default=0) if row.ended_at is None else None
         return [

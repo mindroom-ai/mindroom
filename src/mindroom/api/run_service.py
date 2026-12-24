@@ -139,7 +139,7 @@ class _LiveRun:
     async def prose(self, event: AIStreamChunk) -> None:
         if isinstance(event, ToolStarted | RunFinished) or (isinstance(event, TextDelta) and event.separate):
             await self.flush()
-        if isinstance(event, TextDelta):
+        if isinstance(event, TextDelta) and event.text:
             async with self.condition:
                 self.spoke = True
                 self.text += storable_run_text(event.text)
@@ -158,22 +158,10 @@ class _Calls:
     live: _LiveRun
     limits: ToolTracePreviewLimits
 
-    def _previews(
-        self,
-        call_id: str,
-        tool: str,
-        args: Mapping[str, object],
-        result: object = None,
-        *,
-        failed: bool = False,
-    ) -> tuple[str | None, str | None]:
-        arguments = dict(args)
-        _, trace = format_tool_combined(tool, arguments, result, is_error=failed, preview_limits=self.limits)
-        return replace(trace, call=ReportedCall(call_id, tool, arguments)).public_previews()
-
     async def started(self, tool_name: str, args: Mapping[str, object]) -> str:
         call_id = uuid4().hex
-        arguments, _ = self._previews(call_id, tool_name, args)
+        _, trace = format_tool_combined(tool_name, dict(args), None, preview_limits=self.limits)
+        arguments, _ = replace(trace, call=ReportedCall(call_id, tool_name, dict(args))).public_previews()
         await self.live.emit("tool_started", {"call_id": call_id, "tool": tool_name, "arguments": arguments})
         return call_id
 
@@ -183,7 +171,8 @@ class _Calls:
             result = f"{type(result).__name__}: {result}"
         elif isinstance(result, ToolValue):
             result = result.content
-        _, preview = self._previews(call_id, tool_name, args, result, failed=failed)
+        _, trace = format_tool_combined(tool_name, dict(args), result, is_error=failed, preview_limits=self.limits)
+        _, preview = replace(trace, call=ReportedCall(call_id, tool_name, dict(args))).public_previews()
         data = {"call_id": call_id, "tool": tool_name, "failed": failed, "result": preview}
         try:
             await self.live.emit("tool_finished", data)

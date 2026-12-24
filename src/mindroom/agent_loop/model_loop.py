@@ -967,8 +967,6 @@ async def _dispatch_waves(
     waves: dict[int, list[PlannedCall]] = {}
     for call in planned:
         waves.setdefault(call.stage, []).append(call)
-    partial_dispatch = hooks.after_partial_dispatch
-    last_stage = max(waves, default=-1) if partial_dispatch is not None else -1
     # The record already holds every native gate, including ones in later waves. Only this wave's gates and
     # requirements left by tools that ran (e.g. a delegation's paused member) can stop it.
     native_gates = {id(call.execution) for call in planned if call.execution.is_paused}
@@ -988,8 +986,8 @@ async def _dispatch_waves(
                     remaining -= 1
                     yield ToolCompleted(call.execution.call)
                     # Save separately, without changing any messages the provider reads.
-                    if partial_dispatch is not None and (remaining or stage < last_stage):
-                        await partial_dispatch(state, executed)
+                    if hooks.after_partial_dispatch is not None and (remaining or stage < max(waves)):
+                        await hooks.after_partial_dispatch(state, executed)
             if any(call.execution.is_paused for call in wave) or any(
                 id(req.tool_execution) not in native_gates and not req.is_resolved()
                 for req in state.record.requirements
