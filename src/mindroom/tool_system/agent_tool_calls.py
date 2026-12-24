@@ -171,9 +171,9 @@ class PreparedAgentToolCatalog:
     """One turn's catalog of the agent's tools, each under the registered tool it comes from.
 
     Tools run under ``authority``: the agent's Matrix runtime or its headless requester and identity.
-    ``run`` is the turn's run identity, whose session holds the state its calls share and receives the catalog's
-    checkpoints and delegations; ``store`` is the store they write, and ``record`` is the run itself once known: the live run after its first
-    tool batch is planned, or the stored run a recovery continues. ``middleware`` is the build's tool-call policy,
+    ``run`` identifies the turn and holds the session its calls share. ``store`` stores that session's checkpoints.
+    ``record`` is the live run once its first tool batch is planned, or the stored run an approval resumes.
+    ``middleware`` is the build's tool-call policy,
     which every call runs through, and ``max_tool_calls_per_turn`` bounds the calls of one turn. The toolkits it
     connects, the ones a run reaches only through it and every deferred toolkit it materializes, stay connected until
     it closes.
@@ -199,7 +199,7 @@ class PreparedAgentToolCatalog:
     _closes: list[ToolkitClose] = field(default_factory=list, init=False)
 
     def __post_init__(self) -> None:
-        """Refuse a run outside a stored session, since the catalog's checkpoints and delegations write its session."""
+        """Require a stored session for the catalog's checkpoints."""
         if isinstance(self.run.session, UnstoredSession):
             msg = "A tool catalog needs a run that belongs to a session"
             raise TypeError(msg)
@@ -255,7 +255,7 @@ class PreparedAgentToolCatalog:
 
     @property
     def session(self) -> ConversationSession:
-        """Return the session the turn's run belongs to, which the catalog's checkpoints and delegations write."""
+        """Return the session where this turn saves checkpoints."""
         session = self.run.session
         assert not isinstance(session, UnstoredSession)
         return session

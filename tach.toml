@@ -15025,8 +15025,7 @@ path = "mindroom.delegation.legacy_records"
 depends_on = ["mindroom.path_confinement"]
 visibility = ["mindroom.delegation.records"]
 
-# Delegation child snapshots earlier releases stored, rewritten once at startup and in the conversation layout's step to
-# version 5.
+# Earlier delegation child snapshots in session files, rewritten once at startup.
 [[modules]]
 path = "mindroom.delegation.legacy_snapshots"
 depends_on = [

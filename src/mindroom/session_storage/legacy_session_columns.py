@@ -4,9 +4,8 @@ Before layout version 4, every session row named its kind and owner (Agno's ``se
 ``team_id``) and kept ``session_state`` inside the ``session_data`` object beside the session's usage totals. Version 4
 records the database's owner once, in its meta row, and gives the state a column of its own. The conversion of an
 Agno-layout database (``legacy_agno3_conversion``) ends here too, and so does a database at version 2, whose agent rows
-first take their agent's name (``legacy_agent_session_owners``). ``upgrade_layout`` also takes a database at version 4
-the rest of the way: the delegation snapshots' rewrite of version 5, the paused-run rewrite of version 6, the history
-metadata and pre-ledger usage of version 7, then the paused calls stored once of version 8.
+first take their agent's name (``legacy_agent_session_owners``). Later steps rewrite paused runs, flatten history
+metadata, add pre-ledger usage baselines, and fold duplicate confirmation records into their tool rows.
 """
 
 from __future__ import annotations

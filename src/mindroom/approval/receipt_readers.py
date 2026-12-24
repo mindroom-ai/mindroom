@@ -37,7 +37,7 @@ def approval_receipt_context(calls: tuple[ApprovalCall, ...], *, run_id: str) ->
     """Bind all decisions for this reply in pause order; reject any call still awaiting a decision.
 
     The resumed run and any explicitly registered readers, such as resumed team members or a recovered CLI call's
-    follow-up, read the receipt once before their first request. Newly started children and jobs do not inherit it.
+    follow-up, read the receipt once before their first request. Newly started children and jobs do not read it.
     """
     pending = next((call for call in calls if call.decision is None), None)
     if pending is not None:

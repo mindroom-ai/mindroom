@@ -125,8 +125,8 @@ def continue_team(
 
     ``messages`` is the leader's resume request, built from ``paused`` as ``build_resume_request`` builds it, and
     ``context`` returns the context of the run with a given id, which the resume calls with ``paused``'s.
-    Every member whose paused run the resume continues must be built (``TeamMember.ensure_built``): its run in this
-    team built it, or a saved approval's resume builds it first. Every call the team waits for must be covered
+    The caller builds each member whose paused run will resume (``TeamMember.ensure_built``).
+    Every call the team waits for must be covered
     exactly, as ``resume_agent`` requires, and every decision must name a waiting call, else ``ValueError`` here
     before anything runs.
     A member whose resumed run ends answers the delegation call that waited on it (``answer_delegation``), even while
@@ -356,7 +356,7 @@ class _MemberRuns:
         return await self._finish(member, ctx.run_id, stream)
 
     async def resume(self, planned: _MemberResume) -> RunRecord:
-        """Resume a member's paused run, under that run's hooks, from its stored messages, which hold no history."""
+        """Resume a member with fresh hooks and its stored messages, which contain no conversation history."""
         build, paused = planned.build, planned.paused
         stream = resume_planned(
             build.spec,
