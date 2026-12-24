@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING
 
 import pytest
@@ -26,8 +27,12 @@ from tests.scripted_agent_helpers import PROBE_TOOL, registered_probe_tools
 from tests.support.turn_mocks import install_model_providers
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
     from pathlib import Path
 
+    from fastapi import FastAPI
+
+    from mindroom.constants import RuntimePaths
     from mindroom.event_journal.api_runs import ApiRun, EndState
 
 
@@ -41,6 +46,26 @@ def run_config() -> Config:
         agents={"general": AgentConfig(display_name="General", tools=[PROBE_TOOL])},
         models={"default": ModelConfig(provider="ollama", id="test-model", pricing=ModelPricing(input=1, output=2))},
     )
+
+
+@asynccontextmanager
+async def api_run_runtime(
+    root: Path,
+    paths: RuntimePaths,
+    *,
+    app: FastAPI | None = None,
+    config: Config | None = None,
+) -> AsyncIterator[tuple[FastAPI, EventJournalStore, RunService]]:
+    """Own the app, journal and service without starting the service before a test is ready."""
+    app = openai_compat_app(paths) if app is None else app
+    publish_api_config(app, run_config() if config is None else config)
+    store = EventJournalStore.open_sqlite(root / "journal.sqlite3")
+    service = RunService(app, paths, store.api_runs)
+    try:
+        yield app, store, service
+    finally:
+        await service.close()
+        await store.close()
 
 
 async def wait_ended(store: ApiRunStore, row: ApiRun) -> ApiRun:
@@ -70,14 +95,10 @@ async def test_service_runs_one_agent_and_records_its_answer_and_calls(
         identity=IDENTITY,
     )
     install_model_providers(monkeypatch, {"default": model})
-    app = openai_compat_app(paths)
     config = run_config()
     if not priced:
         config.models["default"].pricing = None
-    publish_api_config(app, config)
-    store = EventJournalStore.open_sqlite(tmp_path / "journal.sqlite3")
-    service = RunService(app, paths, store.api_runs)
-    try:
+    async with api_run_runtime(tmp_path, paths, config=config) as (_, store, service):
         with registered_probe_tools():
             await service.start()
             row, created = await service.submit("caller", None, "key", "general", "Read the note")
@@ -91,9 +112,6 @@ async def test_service_runs_one_agent_and_records_its_answer_and_calls(
             assert [event.number for event in events] == list(range(1, 6))
             assert events[1].data["call_id"] == events[2].data["call_id"]
             assert "contents of note" in events[2].data["result"]
-    finally:
-        await service.close()
-        await store.close()
 
 
 @pytest.mark.asyncio
@@ -119,14 +137,11 @@ async def test_service_shutdown_leaves_run_and_restart_carries_cost(
         identity=IDENTITY,
     )
     install_model_providers(monkeypatch, {"default": first})
-    app = openai_compat_app(paths)
     config = run_config()
     if not priced:
         config.models["default"].pricing = None
-    publish_api_config(app, config)
-    store = EventJournalStore.open_sqlite(tmp_path / "journal.sqlite3")
-    original, resumed = RunService(app, paths, store.api_runs), RunService(app, paths, store.api_runs)
-    try:
+    async with api_run_runtime(tmp_path, paths, config=config) as (app, store, original):
+        resumed = RunService(app, paths, store.api_runs)
         with registered_probe_tools():
             await original.start()
             row, _ = await original.submit("caller", None, None, "general", "Read the note")
@@ -154,10 +169,7 @@ async def test_service_shutdown_leaves_run_and_restart_carries_cost(
             ]
             assert events[3].data == {"unknown_calls": []}
             assert joined_texts([event.data["text"] for event in events if event.kind == "message"]) == ended.output
-    finally:
         await resumed.close()
-        await original.close()
-        await store.close()
 
 
 @pytest.mark.asyncio
@@ -349,3 +361,19 @@ async def test_service_uses_the_terminal_reply(tmp_path: Path, monkeypatch: pyte
         await first.close()
         await second.close()
         await store.close()
+
+
+@pytest.mark.asyncio
+async def test_more_than_five_idle_restarts_fail(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """After six idle restarts there is no seventh model attempt."""
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "data")
+    model = ScriptedModel([answer("Do not run.")], identity=IDENTITY)
+    install_model_providers(monkeypatch, {"default": model})
+    async with api_run_runtime(tmp_path, paths) as (_, journal, service):
+        row, _ = await journal.api_runs.submit("old", "caller", None, None, "general", "Work")
+        for _ in range(5):
+            await journal.api_runs.take_over("idle-owner")
+        await service.start()
+        ended = await wait_ended(journal.api_runs, row)
+        assert (ended.state, ended.idle_restarts) == ("failed", 6)
+        assert not model.requests

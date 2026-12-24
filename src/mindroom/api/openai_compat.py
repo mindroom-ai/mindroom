@@ -104,6 +104,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "agent_is_offered",
+    "api_execution_identity",
     "authenticate_request",
     "chat_completions",
     "current_config",
@@ -435,9 +436,7 @@ def requester_allows_model(
 
 def agent_is_offered(agent: str, config: Config) -> bool:
     """Runs target only agents that can appear in the OpenAI-compatible model list."""
-    return not (
-        agent in RESERVED_MODEL_NAMES or agent.startswith(TEAM_MODEL_PREFIX)
-    ) and agent in openai_compatible_agent_names(config)
+    return agent not in RESERVED_MODEL_NAMES and agent in openai_compatible_agent_names(config)
 
 
 async def _resolve_auto_route(
@@ -646,20 +645,8 @@ async def _chat_completions(
         session_id=session_id,
         requester_id=requester_id,
     )
-    execution_identity = build_tool_execution_identity(
-        channel="openai_compat",
-        agent_name=agent_name,
-        session_id=session_id,
-        runtime_paths=runtime_paths,
-        requester_id=requester_id,
-        room_id=None,
-        thread_id=None,
-        resolved_thread_id=None,
-    )
+    execution_identity = api_execution_identity(agent_name, requester_id, session_id, runtime_paths)
     runtime = app_state(request.app).runtime
-    knowledge_refresh_scheduler = runtime.knowledge_refresh_scheduler
-    budget_monitor = runtime.budget_monitor
-    budget = TurnBudget(monitor=budget_monitor, requester_id=execution_identity.requester_id)
     cost = _CompletionCost()
     completion_lock = _openai_completion_lock(
         runtime_paths=runtime_paths,
@@ -670,7 +657,6 @@ async def _chat_completions(
 
     response: JSONResponse | StreamingResponse
     try:
-        # Team execution path
         if agent_name.startswith(TEAM_MODEL_PREFIX):
             team_name = agent_name.removeprefix(TEAM_MODEL_PREFIX)
             events = detached_team_events(
@@ -681,8 +667,8 @@ async def _chat_completions(
                 runtime_paths,
                 execution_identity=execution_identity,
                 thread_history=thread_history,
-                refresh_scheduler=knowledge_refresh_scheduler,
-                budget=budget,
+                refresh_scheduler=runtime.knowledge_refresh_scheduler,
+                budget=TurnBudget(monitor=runtime.budget_monitor, requester_id=execution_identity.requester_id),
             )
             team_completion = _stream_team_completion if req.stream else _non_stream_team_completion
             response = await team_completion(team_name, agent_name, events, config, cost)
@@ -707,9 +693,28 @@ async def _chat_completions(
     return _attach_openai_completion_lock_release(
         response,
         completion_lock,
-        budget_monitor,
+        runtime.budget_monitor,
         execution_identity.requester_id,
         cost,
+    )
+
+
+def api_execution_identity(
+    agent: str,
+    requester: str | None,
+    session_id: str,
+    paths: RuntimePaths,
+) -> ToolExecutionIdentity:
+    """Resolve ingress identity for a detached API request without a room."""
+    return build_tool_execution_identity(
+        channel="openai_compat",
+        agent_name=agent,
+        session_id=session_id,
+        runtime_paths=paths,
+        requester_id=requester,
+        room_id=None,
+        thread_id=None,
+        resolved_thread_id=None,
     )
 
 

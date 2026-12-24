@@ -234,6 +234,7 @@ type RewriteToolCalls = Callable[[list[dict[str, Any]], Mapping[str, ToolFunctio
 type AnswerToolCalls = Callable[[Sequence[Message], StopReason | None], list[Message] | None]
 type RetryEmptyOutput = Callable[[Sequence[Message]], Message | None]
 type PlanToolBatchHook = Callable[[LoopState, ToolBatch], Awaitable[ToolBatch]]
+type AfterPartialDispatchHook = Callable[[LoopState, Sequence[Message]], Awaitable[None]]
 type BeforeDispatchHook = Callable[[LoopState, Sequence[PlannedCall]], Awaitable[None]]
 type AfterToolBatchHook = Callable[[list[Message], Sequence[Message]], Awaitable[bool | None]]
 type TurnProgressHook = Callable[[LoopState], None]
@@ -360,7 +361,7 @@ class LoopHooks:
     rewrite_tool_calls: RewriteToolCalls | None = None
     plan_tool_batch: PlanToolBatchHook | None = None
     before_dispatch: BeforeDispatchHook | None = None
-    after_partial_dispatch: Callable[[LoopState, Sequence[Message]], Awaitable[None]] | None = None
+    after_partial_dispatch: AfterPartialDispatchHook | None = None
     tool_middleware: tuple[ToolMiddleware, ...] = ()
     after_tool_batch: tuple[AfterToolBatchHook, ...] = ()
     on_resume_entry: tuple[AfterToolBatchHook, ...] = ()
@@ -966,7 +967,8 @@ async def _dispatch_waves(
     waves: dict[int, list[PlannedCall]] = {}
     for call in planned:
         waves.setdefault(call.stage, []).append(call)
-    last_stage = max(waves, default=-1)
+    partial_dispatch = hooks.after_partial_dispatch
+    last_stage = max(waves, default=-1) if partial_dispatch is not None else -1
     # The record already holds every native gate, including ones in later waves. Only this wave's gates and
     # requirements left by tools that ran (e.g. a delegation's paused member) can stop it.
     native_gates = {id(call.execution) for call in planned if call.execution.is_paused}
@@ -986,8 +988,8 @@ async def _dispatch_waves(
                     remaining -= 1
                     yield ToolCompleted(call.execution.call)
                     # Save separately, without changing any messages the provider reads.
-                    if hooks.after_partial_dispatch is not None and (remaining or stage < last_stage):
-                        await hooks.after_partial_dispatch(state, executed)
+                    if partial_dispatch is not None and (remaining or stage < last_stage):
+                        await partial_dispatch(state, executed)
             if any(call.execution.is_paused for call in wave) or any(
                 id(req.tool_execution) not in native_gates and not req.is_resolved()
                 for req in state.record.requirements
@@ -1554,6 +1556,7 @@ def _record_batch(record: AnyRunRecord, batch: ToolBatch) -> None:
 __all__ = [
     "EMPTY_REQUEST",
     "NO_HOOKS",
+    "AfterPartialDispatchHook",
     "AfterToolBatchHook",
     "AfterTurnHook",
     "AnswerToolCalls",

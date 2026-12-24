@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from contextlib import suppress
 from dataclasses import asdict
 from time import monotonic
 from typing import TYPE_CHECKING
@@ -32,6 +33,7 @@ if TYPE_CHECKING:
     from mindroom.event_journal.api_runs import ApiRun
 
 __all__ = ["router"]
+_HEARTBEAT_SECONDS = 15
 router = APIRouter(prefix="/v1/runs", tags=["Runs"])
 
 
@@ -79,27 +81,26 @@ async def _submit(request: Request) -> JSONResponse:  # noqa: C901, PLR0911 - or
     key = request.headers.get("Idempotency-Key")
     if not body.input.strip() or "\x00" in body.input or (key is not None and (len(key) > 255 or "\x00" in key)):
         return error_response(400, "Invalid run input or idempotency key")
-    if key is not None and (existing := await service.store.replay(caller[0], key)) is not None:
-        if (existing.agent, existing.input) != (body.agent, body.input):
-            return error_response(409, "Idempotency key already names a different run")
-        return await _public(service, existing)
-    if not agent_is_offered(body.agent, config):
-        return error_response(404, "Agent is not offered on /v1", code="model_not_found")
-    authority = requester_authority(request.app, caller[1], config, snapshot.runtime_paths)
-    try:
-        if isinstance(authority, JSONResponse) or not requester_allows_model(
-            body.agent,
-            authority,
-            require_resolved_membership=True,
-        ):
-            return error_response(403, "Requester is not authorized for this agent", code="permission_denied")
-    except ReplyMembershipPendingError:
-        await app_state(request.app).runtime.refresh_agent_reply_memberships_when_needed()
-        return error_response(503, "Room membership is still loading; try again", error_type="server_error")
-    try:
-        row, created = await run_coroutine_until_complete(service.submit(*caller, key, body.agent, body.input))
-    except RuntimeError:
-        return error_response(503, "Run service is not ready", error_type="server_error")
+    row = await service.store.replay(caller[0], key) if key is not None else None
+    created = False
+    if row is None:
+        if not agent_is_offered(body.agent, config):
+            return error_response(404, "Agent is not offered on /v1", code="model_not_found")
+        authority = requester_authority(request.app, caller[1], config, snapshot.runtime_paths)
+        try:
+            if isinstance(authority, JSONResponse) or not requester_allows_model(
+                body.agent,
+                authority,
+                require_resolved_membership=True,
+            ):
+                return error_response(403, "Requester is not authorized for this agent", code="permission_denied")
+        except ReplyMembershipPendingError:
+            await app_state(request.app).runtime.refresh_agent_reply_memberships_when_needed()
+            return error_response(503, "Room membership is still loading; try again", error_type="server_error")
+        try:
+            row, created = await run_coroutine_until_complete(service.submit(*caller, key, body.agent, body.input))
+        except RuntimeError:
+            return error_response(503, "Run service is not ready", error_type="server_error")
     if (row.agent, row.input) != (body.agent, body.input):
         return error_response(409, "Idempotency key already names a different run")
     return await _public(service, row, 202 if created else 200)
@@ -152,7 +153,7 @@ async def _events(request: Request, run_id: str) -> JSONResponse | StreamingResp
 
 
 async def _follow(service: RunService, row: ApiRun, after: int) -> AsyncIterator[str]:  # noqa: C901, PLR0912
-    offset, heartbeat = 0, monotonic() + 15
+    offset, heartbeat = 0, monotonic() + _HEARTBEAT_SECONDS
     while True:
         live = service.live(row.id)
         if live is None:
@@ -162,15 +163,13 @@ async def _follow(service: RunService, row: ApiRun, after: int) -> AsyncIterator
             through, text, done = current.last_event, "", current.ended_at is not None
         else:
             async with live.condition:
-                if live.last_event <= after and len(live.text) == offset and not live.done:
-                    try:
-                        async with asyncio.timeout(15):
+                if live.last_event <= after and len(live.text) == offset and not live.task.done():
+                    with suppress(TimeoutError):
+                        async with asyncio.timeout(_HEARTBEAT_SECONDS):
                             await live.condition.wait()
-                    except TimeoutError:
-                        pass
-                through, text, done = live.last_event, live.text, live.done
+                through, text, done = live.last_event, live.text, live.task.done()
         if through > after:
-            heartbeat = monotonic() + 15
+            heartbeat = monotonic() + _HEARTBEAT_SECONDS
             for event in await service.store.events(row.id, after, through):
                 yield f"id: {event.number}\nevent: {event.kind}\ndata: {json.dumps(event.data)}\n\n"
                 if event.kind == "ended":
@@ -178,14 +177,14 @@ async def _follow(service: RunService, row: ApiRun, after: int) -> AsyncIterator
                 if event.kind == "message":
                     offset = 0
             after = through
-        if not done and text[offset:]:
-            heartbeat = monotonic() + 15
-            yield f"event: text\ndata: {json.dumps({'text': text[offset:]})}\n\n"
-            offset = len(text)
         if done:
             return
+        if delta := text[offset:]:
+            heartbeat = monotonic() + _HEARTBEAT_SECONDS
+            yield f"event: text\ndata: {json.dumps({'text': delta})}\n\n"
+            offset = len(text)
         if live is None:
             await asyncio.sleep(1)
         if monotonic() >= heartbeat:
-            heartbeat = monotonic() + 15
+            heartbeat = monotonic() + _HEARTBEAT_SECONDS
             yield ": keep-alive\n\n"

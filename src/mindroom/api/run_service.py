@@ -6,7 +6,7 @@ import asyncio
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from functools import partial
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 from uuid import uuid4
 
 from fastapi.responses import JSONResponse
@@ -14,10 +14,10 @@ from fastapi.responses import JSONResponse
 from mindroom import run_metadata_keys as keys
 from mindroom.ai import ai_response
 from mindroom.ai_run_metadata import reply_cost_usd
-from mindroom.ai_runtime import EMPTY_RESPONSE_NOTICE
 from mindroom.api.app_state import app_state
 from mindroom.api.openai_compat import (
     agent_is_offered,
+    api_execution_identity,
     current_config,
     prepare_agent_turn,
     requester_allows_model,
@@ -30,7 +30,7 @@ from mindroom.delegation.continuation import continuation_prompt
 from mindroom.delegation.cost import SubagentCost, carried_subagent_cost
 from mindroom.delegation.recovery import settle_detached_subagents
 from mindroom.delegation.state import DELEGATION_FUNCTIONS
-from mindroom.event_journal.api_runs import storable_run_text
+from mindroom.event_journal.api_runs import recorded_calls, storable_run_text
 from mindroom.failure_text import failure_text
 from mindroom.history.interrupted_replay import render_stopped_attempt
 from mindroom.history.run_checkpoint import is_recovered_run, recover_interrupted_turn
@@ -50,19 +50,18 @@ from mindroom.tool_system.context_scope import detached_requester_context
 from mindroom.tool_system.events import ToolTraceEntry, format_tool_combined
 from mindroom.tool_system.runtime_context import detached_tool_scope, live_config_context
 from mindroom.tool_system.tool_function import ToolOutcome, ToolValue
-from mindroom.tool_system.worker_routing import build_tool_execution_identity
 from mindroom.usage.settlement import price_run_usage
 from mindroom.usage.turn import with_prior_usage
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Mapping
 
     from fastapi import FastAPI
 
     from mindroom.ai import AIStreamChunk
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths, ToolTracePreviewLimits
-    from mindroom.event_journal.api_runs import ApiRun, ApiRunEvent, ApiRunStore, EndState
+    from mindroom.event_journal.api_runs import ApiRun, ApiRunStore, EndState
     from mindroom.history.run_checkpoint import InterruptedTurn
     from mindroom.session_storage.store import ConversationStore
     from mindroom.tool_system.runtime_context import DetachedRequesterContext
@@ -85,29 +84,28 @@ async def _wait_for_agent_access(
     refresh = app_state(app).runtime.refresh_agent_reply_memberships_when_needed
     try:
         async with asyncio.timeout(_ACCESS_WAIT_SECONDS):
-            while True:
-                config = current_config(app, paths)
-                if config is None or not agent_is_offered(agent, config):
-                    return "Agent is no longer offered on /v1"
+            while (config := current_config(app, paths)) is not None and agent_is_offered(agent, config):
                 authority = requester_authority(app, requester, config, paths)
-                if isinstance(authority, JSONResponse):
-                    return "Requester is no longer authorized for the agent"
                 try:
-                    allowed = requester_allows_model(agent, authority, require_resolved_membership=True)
+                    if not isinstance(authority, JSONResponse) and requester_allows_model(
+                        agent,
+                        authority,
+                        require_resolved_membership=True,
+                    ):
+                        return config, authority
                 except ReplyMembershipPendingError:
                     await refresh()
                     await asyncio.sleep(0.25)
-                else:
-                    return (config, authority) if allowed else "Requester is no longer authorized for the agent"
+                    continue
+                return "Requester is no longer authorized for the agent"
+            return "Agent is no longer offered on /v1"
     except TimeoutError:
         return "Room membership did not resolve for this requester"
 
 
-def _call_account(events: Sequence[ApiRunEvent]) -> str:
-    results = {e.data["call_id"]: e.data for e in events if e.kind == "tool_finished"}
+def _call_account(calls: list[tuple[dict, dict | None]]) -> str:
     completed, interrupted = [], []
-    for info in (event.data for event in events if event.kind == "tool_started"):
-        result = results.get(info["call_id"])
+    for info, result in calls:
         entry = ToolTraceEntry(
             "tool_call_started" if result is None else "tool_call_completed",
             info["tool"],
@@ -126,7 +124,6 @@ class _LiveRun:
     last_event: int
     condition: asyncio.Condition = field(default_factory=asyncio.Condition)
     text: str = ""
-    done: bool = False
     task: asyncio.Task[None] = field(init=False)
     turn: asyncio.Task[_Ending] = field(init=False)
     spoke: bool = False
@@ -149,7 +146,7 @@ class _LiveRun:
                 self.condition.notify_all()
         elif isinstance(event, RunFinished) and not self.spoke and (text := event.record.content):
             self.spoke = True
-            await self.emit("message", {"text": storable_run_text(text)})
+            await self.emit("message", {"text": text})
 
     async def flush(self) -> None:
         if self.text:
@@ -161,10 +158,22 @@ class _Calls:
     live: _LiveRun
     limits: ToolTracePreviewLimits
 
+    def _previews(
+        self,
+        call_id: str,
+        tool: str,
+        args: Mapping[str, object],
+        result: object = None,
+        *,
+        failed: bool = False,
+    ) -> tuple[str | None, str | None]:
+        arguments = dict(args)
+        _, trace = format_tool_combined(tool, arguments, result, is_error=failed, preview_limits=self.limits)
+        return replace(trace, call=ReportedCall(call_id, tool, arguments)).public_previews()
+
     async def started(self, tool_name: str, args: Mapping[str, object]) -> str:
         call_id = uuid4().hex
-        _, trace = format_tool_combined(tool_name, dict(args), None, preview_limits=self.limits)
-        arguments, _ = replace(trace, call=ReportedCall(call_id, tool_name, dict(args))).public_previews()
+        arguments, _ = self._previews(call_id, tool_name, args)
         await self.live.emit("tool_started", {"call_id": call_id, "tool": tool_name, "arguments": arguments})
         return call_id
 
@@ -174,13 +183,10 @@ class _Calls:
             result = f"{type(result).__name__}: {result}"
         elif isinstance(result, ToolValue):
             result = result.content
-        _, trace = format_tool_combined(tool_name, dict(args), result, is_error=failed, preview_limits=self.limits)
-        _, preview = replace(trace, call=ReportedCall(call_id, tool_name, dict(args))).public_previews()
+        _, preview = self._previews(call_id, tool_name, args, result, failed=failed)
+        data = {"call_id": call_id, "tool": tool_name, "failed": failed, "result": preview}
         try:
-            await self.live.emit(
-                "tool_finished",
-                {"call_id": call_id, "tool": tool_name, "failed": failed, "result": preview},
-            )
+            await self.live.emit("tool_finished", data)
         except Exception:
             logger.warning("Couldn't record a finished API run tool", call_id=call_id, exc_info=True)
 
@@ -193,58 +199,53 @@ class _Ending:
     budget_cost: float | None = None
 
 
-async def _recover(
-    row: ApiRun,
-    config: Config,
-    paths: RuntimePaths,
-    identity: ToolExecutionIdentity,
-) -> tuple[InterruptedTurn, float | None, bool, tuple[str, int] | None]:
+class _Recovered(NamedTuple):
+    attempt: InterruptedTurn
+    receipts: SubagentCost
+    model_cost: float | None
+    cost: float | None
+    unknown: bool
+    answer: tuple[str, int] | None
+
+
+class _Resumed(NamedTuple):
+    prompt: str
+    metadata: dict
+    cost: float | None = None
+    unknown: bool = False
+    model_calls: int = 0
+
+
+async def _recover(row: ApiRun, config: Config, paths: RuntimePaths, identity: ToolExecutionIdentity) -> _Recovered:
     scope = HistoryScope("agent", row.agent)
 
-    def read(store: ConversationStore) -> tuple[InterruptedTurn, float | None, bool, tuple[str, int] | None]:
+    def read(store: ConversationStore) -> _Recovered:
         attempt = recover_interrupted_turn(store, row.session_id, scope, {row.id}, natively=True)
         records = [record for record in store.list_runs(row.session_id) if record.run_id in attempt.attempts]
         calls = {call.provider_attempt_id: call for record in records for call in record.provider_calls}
-        cost, unknown, _ = price_run_usage(
-            sum(attempt.usage.values(), RunMetrics()),
-            calls.values(),
-            model_provider=None,
-            model_id=None,
-            prices=model_prices(config),
-        )
+        metrics, prices = sum(attempt.usage.values(), RunMetrics()), model_prices(config)
+        cost, unknown, _ = price_run_usage(metrics, calls.values(), model_provider=None, model_id=None, prices=prices)
+        answer = None
         for record in reversed(records):
             if record.status is RunStatus.completed and not is_recovered_run(record) and record.content is not None:
-                return attempt, cost, unknown, (record.content, (record.metadata or {}).get(_PROSE_CURSOR, 0))
-        return attempt, cost, unknown, None
+                answer = record.content, (record.metadata or {}).get(_PROSE_CURSOR, 0)
+                break
+        receipts = carried_subagent_cost(attempt.ran, {}, SubagentCost.from_metadata(*attempt.ran.values()))
+        return _Recovered(attempt, receipts, cost, _total_cost(None if unknown else cost, receipts), unknown, answer)
 
-    return await run_session_storage_operation(
-        partial(
-            create_scope_session_storage,
+    def open_store() -> ConversationStore:
+        return create_scope_session_storage(
             scope=scope,
             config=config,
             runtime_paths=paths,
             execution_identity=identity,
-        ),
-        read,
-        session_id=row.session_id,
-    )
+        )
+
+    return await run_session_storage_operation(open_store, read, session_id=row.session_id)
 
 
 def _total_cost(model_cost: float | None, receipts: SubagentCost) -> float | None:
     return None if model_cost is None or receipts.unknown else model_cost + (receipts.usd or 0)
-
-
-def _identity(row: ApiRun, paths: RuntimePaths) -> ToolExecutionIdentity:
-    return build_tool_execution_identity(
-        channel="openai_compat",
-        agent_name=row.agent,
-        session_id=row.session_id,
-        runtime_paths=paths,
-        requester_id=row.requester_id,
-        room_id=None,
-        thread_id=None,
-        resolved_thread_id=None,
-    )
 
 
 @dataclass(slots=True)
@@ -268,8 +269,8 @@ class RunService:
 
     async def close(self) -> None:
         """Close admission and interrupt tasks without recording a terminal outcome."""
-        self.ready = False
         async with self._admission:
+            self.ready = False
             tasks = []
             for live in self._active.values():
                 tasks.append(live.task)
@@ -320,52 +321,41 @@ class RunService:
         live.turn = asyncio.create_task(self._attempt(live), name=f"api-turn:{row.id}")
         live.task = asyncio.create_task(self._drive(live), name=f"api-run:{row.id}")
 
-    async def _drive(self, live: _LiveRun) -> None:  # noqa: C901 - supervise one turn through settlement
+    async def _drive(self, live: _LiveRun) -> None:
         row = live.row
         responses = app_state(self.app).openai_responses
         identity = ActiveResponseIdentity(row.agent, row.requester_id)
         responses.add(identity)
         try:
             await asyncio.wait((live.turn,))
-            try:
-                if live.turn.cancelled():
-                    if not self.ready:
-                        return
-                    saved = await self.store.get(row.id, row.caller)
-                    if saved is None or saved.owner != row.owner or not self.ready:
-                        return
-                    ending = (
-                        await self._cancel_ending(saved)
-                        if saved.cancel_requested
-                        else _Ending(
-                            "failed",
-                            error="The agent's turn was cancelled",
-                        )
-                    )
-                else:
-                    ending = live.turn.result()
-            except Exception as exc:
-                logger.exception("API run failed", run_id=row.id)
-                ending = _Ending("failed", error=redact_sensitive_text(failure_text(exc)))
-            if not self.ready:
-                return
+            if live.turn.cancelled():
+                if (
+                    not self.ready
+                    or (saved := await self.store.get(row.id, row.caller)) is None
+                    or saved.owner != row.owner
+                ):
+                    return
+                ending = _Ending("failed", error="The agent's turn was cancelled")
+                if self.ready and saved.cancel_requested:
+                    ending = await self._resume(live, saved, current_config(self.app, self.paths))
+                    assert isinstance(ending, _Ending)
+            elif (error := live.turn.exception()) is not None:
+                logger.error("API run failed", run_id=row.id, exc_info=error)
+                ending = _Ending("failed", error=redact_sensitive_text(failure_text(error)))
+            else:
+                ending = live.turn.result()
             events = await self.store.events(row.id, 0, live.last_event)
-            finished = {event.data["call_id"] for event in events if event.kind == "tool_finished"}
             missing_cost = any(
-                event.kind == "tool_started"
-                and event.data["tool"] in DELEGATION_FUNCTIONS
-                and event.data["call_id"] not in finished
-                for event in events
+                start["tool"] in DELEGATION_FUNCTIONS and result is None for start, result in recorded_calls(events)
             )
+            output = joined_texts([e.data["text"] for e in events if e.kind == "message"])
             if not self.ready:
                 return
             number = await self.store.end(
                 row.id,
                 row.owner,
                 ending.state,
-                output=joined_texts([event.data["text"] for event in events if event.kind == "message"])
-                if ending.state == "completed"
-                else None,
+                output=output if ending.state == "completed" else None,
                 error=ending.error,
                 cost_usd=None if missing_cost else ending.cost,
             )
@@ -385,86 +375,85 @@ class RunService:
             responses.discard(identity)
             self._active.pop(row.id, None)
             async with live.condition:
-                live.done = True
                 live.condition.notify_all()
 
-    async def _cancel_ending(self, row: ApiRun) -> _Ending:
-        config = current_config(self.app, self.paths)
-        if config is None or not agent_is_offered(row.agent, config):
-            return _Ending("cancelled")
-        attempt, model_cost, unknown, _ = await _recover(row, config, self.paths, _identity(row, self.paths))
-        receipts = carried_subagent_cost(attempt.ran, {}, SubagentCost.from_metadata(*attempt.ran.values()))
-        return _Ending("cancelled", cost=_total_cost(None if unknown else model_cost, receipts), budget_cost=model_cost)
-
-    async def _attempt(self, live: _LiveRun) -> _Ending:  # noqa: PLR0911 - ordered terminal outcomes
+    async def _attempt(self, live: _LiveRun) -> _Ending:
         row = live.row
-        unknown = []
-        if row.restarts:
-            unknown = await self.store.unknown_calls(row, restarting=True)
-            await live.emit("restarted", {"unknown_calls": unknown})
-        if row.cancel_requested:
-            return await self._cancel_ending(row)
         config_provider = partial(current_config, self.app, self.paths)
-        if (config := config_provider()) is None:
-            return _Ending("failed", error="Runtime configuration is unavailable")
-        if not agent_is_offered(row.agent, config):
-            return _Ending("failed", error="Agent is no longer offered on /v1")
-        identity = _identity(row, self.paths)
-        attempt = await self._resume(live, config, identity, unknown)
+        identity = api_execution_identity(row.agent, row.requester_id, row.session_id, self.paths)
+        attempt = await self._resume(live, row, config_provider())
         if isinstance(attempt, _Ending):
             return attempt
-        prompt, metadata, prior_cost, prior_unknown, model_calls = attempt
         access = await _wait_for_agent_access(self.app, row.agent, row.requester_id, self.paths)
         if isinstance(access, str):
-            return _Ending("failed", error=access, cost=prior_cost)
+            return _Ending("failed", error=access, cost=attempt.cost)
         config, authority = access
-        metadata[_PROSE_CURSOR] = live.last_event
+        attempt.metadata[_PROSE_CURSOR] = live.last_event
         with detached_requester_context(authority), live_config_context(config_provider), detached_tool_scope(identity):
-            turn = await prepare_agent_turn(identity, config, self.paths, prompt, app_state(self.app).runtime)
-            turn = replace(turn, matrix_run_metadata=metadata, recovered_model_calls=model_calls, show_tool_calls=False)
+            turn = await prepare_agent_turn(identity, config, self.paths, attempt.prompt, app_state(self.app).runtime)
+            turn = replace(
+                turn,
+                matrix_run_metadata=attempt.metadata,
+                recovered_model_calls=attempt.model_calls,
+                show_tool_calls=False,
+            )
             sinks = TurnSinks(persist_interrupted=False)
             with recording_tool_calls(_Calls(live, config.defaults.tool_trace_preview.to_limits())):
                 result = await ai_response(turn, self.paths, config, sinks=sinks, on_update=live.prose)
         await live.flush()
         wire = result.run_metadata
-        complete = result.completed is not None
-        budget_cost = reply_cost_usd(wire, completed=complete)
-        unknown = prior_unknown or wire.get(keys.AI_RUN_METADATA_KEY, {}).get("cost_unknown", False)
+        budget_cost = reply_cost_usd(wire, completed=result.completed is not None)
+        unknown = attempt.unknown or wire.get(keys.AI_RUN_METADATA_KEY, {}).get("cost_unknown", False)
         cost = _total_cost(None if unknown else reply_cost_usd(wire, completed=False), result.subagent_cost)
         if result.completed is not None:
-            if result.completed.status is RunStatus.error:
-                return _Ending("failed", error=result.text or EMPTY_RESPONSE_NOTICE, cost=cost, budget_cost=budget_cost)
-            return _Ending("completed", cost=cost, budget_cost=budget_cost)
-        failed = result.failed
-        error = redact_sensitive_text(failure_text(failed.reply.error)) if failed else "Agent execution failed"
+            if result.completed.status is not RunStatus.error:
+                return _Ending("completed", cost=cost, budget_cost=budget_cost)
+            error = result.text
+        else:
+            error = (
+                redact_sensitive_text(failure_text(result.failed.reply.error))
+                if result.failed
+                else "Agent execution failed"
+            )
         return _Ending("failed", error=error, cost=cost, budget_cost=budget_cost)
 
-    async def _resume(
+    async def _resume(  # noqa: C901 - ordered recovery outcomes
         self,
         live: _LiveRun,
-        config: Config,
-        identity: ToolExecutionIdentity,
-        unknown: list[dict[str, str]],
-    ) -> tuple[str, dict, float | None, bool, int] | _Ending:
-        row = live.row
+        row: ApiRun,
+        config: Config | None,
+    ) -> _Resumed | _Ending:
+        # A cancel must not announce a restart the turn already announced.
+        restart = row.restarts and live.last_event == live.row.last_event
+        events = await self.store.events(row.id, 0, row.last_event) if restart else ()
+        calls = recorded_calls(events)
+        unknown = [{"call_id": start["call_id"], "tool": start["tool"]} for start, result in calls if result is None]
+        if restart:
+            await live.emit("restarted", {"unknown_calls": unknown})
+        if config is None or not agent_is_offered(row.agent, config):
+            return (
+                _Ending("cancelled") if row.cancel_requested else _Ending("failed", "Agent is no longer offered on /v1")
+            )
         prompt, metadata = row.input, {keys.MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: [row.id]}
-        if not row.restarts:
-            return prompt, metadata, None, False, 0
-        attempt, model_cost, unknown_cost, answer = await _recover(row, config, self.paths, identity)
-        receipts = carried_subagent_cost(attempt.ran, {}, SubagentCost.from_metadata(*attempt.ran.values()))
-        cost = _total_cost(None if unknown_cost else model_cost, receipts)
-        if answer is not None:
-            text, after = answer
+        if not (row.restarts or row.cancel_requested):
+            return _Resumed(prompt, metadata)
+        identity = api_execution_identity(row.agent, row.requester_id, row.session_id, self.paths)
+        recovered = await _recover(row, config, self.paths, identity)
+        if row.cancel_requested:
+            return _Ending("cancelled", cost=recovered.cost, budget_cost=recovered.model_cost)
+        if recovered.answer is not None:
+            text, after = recovered.answer
             text = storable_run_text(text).strip()
-            for event in await self.store.events(row.id, after, row.last_event):
-                if event.kind == "message":
+            for event in events:
+                if event.number > after and event.kind == "message":
                     text = text.removeprefix(event.data["text"].strip()).lstrip()
             if text:
                 await live.emit("message", {"text": text})
-            return _Ending("completed", cost=cost, budget_cost=model_cost or 0.0)
+            return _Ending("completed", cost=recovered.cost, budget_cost=recovered.model_cost or 0.0)
         if row.idle_restarts > 5:
-            return _Ending("failed", error="Stopped after 5 restarts in which no call finished", cost=cost)
-        account = _call_account(await self.store.events(row.id, 0, row.last_event))
+            return _Ending("failed", error="Stopped after 5 restarts in which no call finished", cost=recovered.cost)
+        attempt = recovered.attempt
+        account = _call_account(calls)
         if unknown and (handles := await settle_detached_subagents(identity, config, self.paths)):
             account = f"{account}\n\n{handles}"
         if account:
@@ -473,5 +462,11 @@ class RunService:
                 account,
                 config,
             )
-        carried = {**metadata, keys.CONTINUED_RUNS_METADATA_KEY: attempt.attempts, **receipts.to_metadata()}
-        return prompt, with_prior_usage(carried, attempt.usage) or metadata, cost, unknown_cost, attempt.model_calls
+        carried = {**metadata, keys.CONTINUED_RUNS_METADATA_KEY: attempt.attempts, **recovered.receipts.to_metadata()}
+        return _Resumed(
+            prompt,
+            with_prior_usage(carried, attempt.usage) or carried,
+            recovered.cost,
+            recovered.unknown,
+            attempt.model_calls,
+        )

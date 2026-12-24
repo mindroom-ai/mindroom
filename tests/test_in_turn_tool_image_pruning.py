@@ -24,6 +24,7 @@ from tests.history_helpers import replay_settings
 from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
     from pathlib import Path
 
     from mindroom.agent_loop.model_loop import BeforeRequestHook, LoopState
@@ -225,7 +226,7 @@ async def test_loop_hooks_prunes_before_compaction_and_checkpoint_without_mutati
         async def before_dispatch(_state: LoopState, _planned: Any) -> None:  # noqa: ANN401
             return None
 
-        async def after_partial_dispatch(_state: LoopState) -> None:
+        async def after_partial_dispatch(_state: LoopState, _results: Sequence[Message]) -> None:
             pytest.fail("A single-call batch must not save between results")
 
         return CheckpointHooks(before_request, before_dispatch, after_partial_dispatch)

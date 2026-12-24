@@ -144,7 +144,7 @@ from .event_journal.opening import OpenEventJournal, bind_event_journal, open_ev
 from .logging_config import get_logger, setup_logging
 from .orchestration.accounts import prepare_managed_accounts, prepare_owner_account, validate_entity_accounts
 from .orchestration.agent_state_migration import agent_state_prerequisites_error
-from .orchestration.api_only import apply_api_only_config, initialize_api_only, require_offline_storage, sync_workspaces
+from .orchestration.api_only import apply_api_only_config, require_offline_storage
 from .orchestration.call_transcripts_runtime import CallTranscriptsRuntimeCoordinator
 from .orchestration.computer_runtime import ComputerRuntimeCoordinator
 from .orchestration.config_lifecycle import ConfigReloadLifecycle, load_published_config, load_startup_config
@@ -179,6 +179,7 @@ from .orchestration.script_runtime import (
     build_script_runtime,
     optional_script_gateway_url,
 )
+from .orchestration.services import sync_workspaces
 from .orchestration.storage_preparation import prepare_configured_storage, prepare_runtime_storage
 from .orchestration.thread_auto_reopen_runtime import ThreadAutoReopenCoordinator
 from .orchestration.thread_snooze_runtime import ThreadSnoozeRuntimeCoordinator
@@ -1286,8 +1287,6 @@ class _MultiAgentOrchestrator:
         config = self.config
         staged = await self._prepare_startup_plugins(config)
         async with self._plugin_publication(staged):
-            if not self._journal_held:
-                await self._bind_event_journal()
             self._commit_plugins(staged, config)
         await self._plugin_lifespans.apply_published()
 
@@ -1342,10 +1341,10 @@ class _MultiAgentOrchestrator:
         shutdown = self._reset_runtime_shutdown_event()
         config = self.config
         async with self.config_reload.startup_publication_admission() as apply_lock, apply_lock:
-            await initialize_api_only(
+            await apply_api_only_config(
                 config,
                 self.runtime_paths,
-                initialize_plugins=self._publish_startup_plugins,
+                publish=self._publish_startup_plugins,
                 sync_mcp=self._sync_mcp_manager,
                 services=self._services,
             )
@@ -1832,11 +1831,11 @@ class _MultiAgentOrchestrator:
         await self._plugin_lifespans.apply_published()
 
     async def _apply_api_only_update_plan(self, current_config: Config, plan: ConfigUpdatePlan) -> bool:
-        changed = await apply_api_only_config(
-            current_config,
+        await apply_api_only_config(
             plan.new_config,
             self.runtime_paths,
             publish=partial(self._publish_api_only_reload, plan),
+            previous=current_config,
             sync_mcp=self._sync_mcp_manager,
             services=self._services,
         )
@@ -1848,7 +1847,7 @@ class _MultiAgentOrchestrator:
         added, removed = frozenset(after.keys() - before.keys()), frozenset(before.keys() - after.keys())
         edited = {name for name in before.keys() & after.keys() if before[name] != after[name]}
         await self._emit_config_reloaded(replace(plan, start=added, remove=removed), edited | added)
-        return changed
+        return current_config.agents.keys() != plan.new_config.agents.keys()
 
     async def _apply_config_update_plan(self, current_config: Config, plan: ConfigUpdatePlan) -> bool:
         """Apply one computed config update plan: stop what changes, publish the new config, then start."""
@@ -2256,7 +2255,7 @@ async def _watch_skills_task(orchestrator: _MultiAgentOrchestrator) -> None:
             logger.info("Skills changed; cache cleared")
 
 
-async def _run_api_server(  # noqa: C901, PLR0915
+async def _run_api_server(  # noqa: PLR0915
     host: str,
     port: int,
     log_level: str,
@@ -2314,18 +2313,13 @@ async def _run_api_server(  # noqa: C901, PLR0915
         await orchestrator.wait_until_runtime_ready()
         await runs.start()
 
-    async def stop_runs() -> None:
-        await cancel_logged_task(starting_runs)
-        await runs.close()
-
-    async def drain_matrix_http(stop_grace: asyncio.Event | None = None) -> None:
+    async def drain_api(stop_grace: asyncio.Event | None = None) -> None:
         orchestrator.matrix_http_target = None
-        await asyncio.gather(
-            stop_runs(),
-            target.drain(timeout_seconds=_MATRIX_HTTP_DRAIN_SECONDS, stop_grace=stop_grace),
-        )
+        await cancel_logged_task(starting_runs)
+        draining = target.drain(timeout_seconds=_MATRIX_HTTP_DRAIN_SECONDS, stop_grace=stop_grace)
+        await asyncio.gather(runs.close(), draining)
 
-    server = _SignalAwareUvicornServer(config, shutdown_requested, on_started=on_started, on_stopping=drain_matrix_http)
+    server = _SignalAwareUvicornServer(config, shutdown_requested, on_started=on_started, on_stopping=drain_api)
     logger.info("embedded_api_server_starting", **api_server.log_context())
     borrowed = None
     stack = ExitStack()
@@ -2378,13 +2372,10 @@ async def _run_api_server(  # noqa: C901, PLR0915
                     failure_message="API run recovery failed",
                 )
                 try:
-                    if borrowed is not None:
-                        await server.serve(sockets=borrowed.sockets)
-                    else:
-                        await server.serve()
+                    await server.serve(sockets=borrowed.sockets if borrowed is not None else None)
                 finally:
                     # An aborted serve may not reach Uvicorn's shutdown hook. A finished drain is a no-op here.
-                    await drain_matrix_http()
+                    await drain_api()
         except SystemExit as exc:
             _raise_embedded_api_server_exit(api_server, reason="server.serve() raised SystemExit", cause=exc)
     finally:
@@ -2684,14 +2675,14 @@ def _start_auxiliary_tasks(
         )
         for task_name, operation, supervisor_name in auxiliary_specs
     ]
-    tasks.append(
-        create_background_task(
-            _watch_event_journal(orchestrator, shutdown_requested, journal_lost),
-            name="event_journal_watch",
-        ),
-    )
-    tasks.extend(heap_tasks)
-    return tasks
+    journal_watch = _watch_event_journal(orchestrator, shutdown_requested, journal_lost)
+    tasks.append(create_background_task(journal_watch, name="event_journal_watch"))
+    if not orchestrator.no_matrix:
+        tasks += [
+            create_background_task(run_provisioning_heartbeat(runtime_paths), name="provisioning_heartbeat"),
+            create_background_task(orchestrator.publish_desktop_shares(), name="desktop_pairing_shares"),
+        ]
+    return [*tasks, *heap_tasks]
 
 
 async def main(
@@ -2735,7 +2726,7 @@ async def main(
             release_file_lock(runtime_lock)
 
 
-async def _run_runtime(  # noqa: C901, PLR0912, PLR0915
+async def _run_runtime(  # noqa: C901, PLR0915
     log_level: str,
     runtime_paths: RuntimePaths,
     *,
@@ -2744,7 +2735,7 @@ async def _run_runtime(  # noqa: C901, PLR0912, PLR0915
     api_port: int,
     api_host: str,
     api_socket_holder: Path | None = None,
-    no_matrix: bool = False,
+    no_matrix: bool,
 ) -> None:
     """Run the multi-agent bot system until it stops."""
     orchestrator: _MultiAgentOrchestrator | None = None
@@ -2851,17 +2842,6 @@ async def _run_runtime(  # noqa: C901, PLR0912, PLR0915
         auxiliary_tasks.extend(
             _start_auxiliary_tasks(orchestrator, runtime_paths, shutdown_requested, journal_lost),
         )
-        if not no_matrix:
-            # Pairing credentials and a pending Desktop share withdrawal can outlive the Matrix fleet.
-            # The heartbeat ends by itself for unpaired or rejected installs, so it must not be restarted;
-            # create_background_task logs an unexpected failure as soon as it happens.
-            auxiliary_tasks.extend(
-                (
-                    create_background_task(run_provisioning_heartbeat(runtime_paths), name="provisioning_heartbeat"),
-                    create_background_task(orchestrator.publish_desktop_shares(), name="desktop_pairing_shares"),
-                ),
-            )
-
         if api:
             api_task = asyncio.create_task(
                 _run_api_server(

@@ -22,28 +22,24 @@ from tests.api.conftest import publish_api_config
 from tests.fakes.scripted_model import Await, ScriptedModel, answer
 from tests.runtime_fakes import openai_compat_app
 from tests.support.turn_mocks import install_model_providers
-from tests.test_api_run_service import run_config, wait_ended
+from tests.test_api_run_service import api_run_runtime, run_config, wait_ended
 
 if TYPE_CHECKING:
     from pathlib import Path
 
 
 @pytest.mark.asyncio
-async def test_run_http_lifecycle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: PLR0915
+async def test_run_http_lifecycle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Exercise readiness, idempotency, isolation, validation, event resume and repeated cancellation."""
     paths = resolve_runtime_paths(
         config_path=tmp_path / "config.yaml",
         storage_path=tmp_path / "data",
         process_env={"OPENAI_COMPAT_API_KEYS": "first,second"},
     )
-    app = openai_compat_app(paths)
-    app.include_router(router)
-    publish_api_config(app, run_config())
     install_model_providers(monkeypatch, {"default": ScriptedModel([answer("Done")])})
-    store = EventJournalStore.open_sqlite(tmp_path / "journal.sqlite3")
-    service = RunService(app, paths, store.api_runs)
-    app_state(app).run_service = service
-    try:
+    async with api_run_runtime(tmp_path, paths) as (app, store, service):
+        app.include_router(router)
+        app_state(app).run_service = service
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
             request = {"agent": "general", "input": "Do it"}
             headers = {"Authorization": "Bearer first", "Idempotency-Key": "key"}
@@ -84,9 +80,6 @@ async def test_run_http_lifecycle(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
             run = (await client.get(path, headers=headers)).json()
             assert run["state"] == "completed"
             assert run == (await client.post(f"{path}/cancel", headers=headers)).json()
-    finally:
-        await service.close()
-        await store.close()
 
 
 @pytest.mark.asyncio
@@ -96,28 +89,18 @@ async def test_followers_get_unfinished_text_then_the_numbered_message(
 ) -> None:
     """A follower joining during a message gets its full prefix; disconnecting the first leaves the task alone."""
     paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "data")
-    ready, release, midway, finish = asyncio.Event(), asyncio.Event(), asyncio.Event(), asyncio.Event()
-
-    async def begin() -> None:
-        ready.set()
-        await release.wait()
+    midway, finish = asyncio.Event(), asyncio.Event()
 
     async def pause() -> None:
         midway.set()
         await finish.wait()
 
-    model = ScriptedModel([[Await(begin), TextDelta("Hel"), Await(pause), *answer("lo")]])
+    model = ScriptedModel([[TextDelta("Hel"), Await(pause), *answer("lo")]])
     install_model_providers(monkeypatch, {"default": model})
-    app = openai_compat_app(paths)
-    publish_api_config(app, run_config())
-    store = EventJournalStore.open_sqlite(tmp_path / "journal.sqlite3")
-    service = RunService(app, paths, store.api_runs)
-    try:
+    async with api_run_runtime(tmp_path, paths) as (_, _, service):
         await service.start()
         row, _ = await service.submit("caller", None, None, "general", "Greet me")
         async with asyncio.timeout(8), aclosing(_follow(service, row, 0)) as first:
-            await ready.wait()
-            release.set()
             assert await anext(first) == 'event: text\ndata: {"text": "Hel"}\n\n'
             await midway.wait()
             async with aclosing(_follow(service, row, 0)) as second:
@@ -127,9 +110,6 @@ async def test_followers_get_unfinished_text_then_the_numbered_message(
                 remaining = [frame async for frame in second]
             assert 'id: 1\nevent: message\ndata: {"text": "Hello"}\n\n' in remaining
             assert remaining[-1].startswith("id: 2\nevent: ended\n")
-    finally:
-        await service.close()
-        await store.close()
 
 
 @pytest.mark.asyncio
@@ -197,20 +177,13 @@ async def test_follower_started_before_takeover_sees_the_run_continue_promptly(
     """A follower may open the stored stream before a restarted server is ready to take over work."""
     paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "data")
     install_model_providers(monkeypatch, {"default": ScriptedModel([answer("Done")])})
-    app = openai_compat_app(paths)
-    publish_api_config(app, run_config())
-    store = EventJournalStore.open_sqlite(tmp_path / "journal.sqlite3")
-    service = RunService(app, paths, store.api_runs)
-    try:
+    async with api_run_runtime(tmp_path, paths) as (_, store, service):
         row, _ = await store.api_runs.submit("previous", "caller", None, None, "general", "Finish the work")
         await store.api_runs.append(row.id, "previous", "message", {"text": "Working"})
         async with aclosing(_follow(service, row, 0)) as frames:
             assert (await anext(frames)).startswith("id: 1\nevent: message\n")
             await service.start()
             assert (await asyncio.wait_for(anext(frames), 5)).startswith("id: 2\nevent: restarted\n")
-    finally:
-        await service.close()
-        await store.close()
 
 
 @pytest.mark.asyncio
@@ -227,12 +200,8 @@ async def test_cancelling_a_visible_run_leaves_no_activity_or_text_after_end(
 
     paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "data")
     install_model_providers(monkeypatch, {"default": ScriptedModel([[TextDelta("Partial"), Await(hold)]])})
-    app = openai_compat_app(paths)
-    app.include_router(activity_router)
-    publish_api_config(app, run_config())
-    store = EventJournalStore.open_sqlite(tmp_path / "journal.sqlite3")
-    service = RunService(app, paths, store.api_runs)
-    try:
+    async with api_run_runtime(tmp_path, paths) as (app, _, service):
+        app.include_router(activity_router)
         await service.start()
         row, _ = await service.submit("caller", None, None, "general", "Start")
         await asyncio.wait_for(waiting.wait(), 8)
@@ -245,9 +214,6 @@ async def test_cancelling_a_visible_run_leaves_no_activity_or_text_after_end(
         frames = [frame async for frame in _follow(service, row, 0)]
         assert frames[-1].startswith("id: 1\nevent: ended\n")
         assert (active, inactive) == (1, 0)
-    finally:
-        await service.close()
-        await store.close()
 
 
 @pytest.mark.asyncio
@@ -258,13 +224,10 @@ async def test_http_rejects_a_future_event_cursor(tmp_path: Path, monkeypatch: p
         storage_path=tmp_path / "data",
         process_env={"OPENAI_COMPAT_API_KEYS": "test-key"},
     )
-    app = openai_compat_app(paths)
-    app.include_router(router)
-    publish_api_config(app, run_config())
     install_model_providers(monkeypatch, {"default": ScriptedModel([[Await(asyncio.Event().wait)]])})
-    store = EventJournalStore.open_sqlite(tmp_path / "journal.sqlite3")
-    service = app_state(app).run_service = RunService(app, paths, store.api_runs)
-    try:
+    async with api_run_runtime(tmp_path, paths) as (app, _, service):
+        app.include_router(router)
+        app_state(app).run_service = service
         await service.start()
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app),
@@ -276,6 +239,3 @@ async def test_http_rejects_a_future_event_cursor(tmp_path: Path, monkeypatch: p
             async with asyncio.timeout(2):
                 events = await client.get(f"/v1/runs/{started.json()['id']}/events?after=1")
             assert events.status_code == 400
-    finally:
-        await service.close()
-        await store.close()

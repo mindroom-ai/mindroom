@@ -104,6 +104,36 @@ app()
 """
 
 
+def _launch_settings(root: Path, port: int, script: str, *script_args: str) -> tuple[list[str], dict[str, str]]:
+    checkout = Path(__file__).resolve().parents[1]
+    command = [
+        sys.executable,
+        "-c",
+        script,
+        *script_args,
+        "run",
+        "--no-matrix",
+        "--api-host",
+        "127.0.0.1",
+        "--api-port",
+        str(port),
+        "--config",
+        str(root / "config.yaml"),
+        "--storage-path",
+        str(root / "storage"),
+    ]
+    return command, {
+        "PATH": os.environ["PATH"],
+        "HOME": str(root),
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONUNBUFFERED": "1",
+        "PYTHONPATH": os.pathsep.join((str(checkout / "src"), str(checkout))),
+        "MINDROOM_AUTO_BUILD_FRONTEND": "0",
+        "OPENAI_API_KEY": "unused",
+        "OPENAI_COMPAT_API_KEYS": "test-key",
+    }
+
+
 def _until(process: subprocess.Popen, log: Path, condition: Callable[[], bool]) -> None:
     deadline = time.monotonic() + 100
     while time.monotonic() < deadline:
@@ -143,45 +173,23 @@ def test_no_matrix_serves_tools_reloads_and_stops(tmp_path: Path) -> None:  # no
     settings["agents"] = {"old": agent, "worker": worker}
     config.write_text(json.dumps(settings))
     log = tmp_path / "run.log"
-    checkout = Path(__file__).resolve().parents[1]
     with socket.socket() as homeserver, socket.socket() as api_socket, log.open("w") as output:
         homeserver.bind(("127.0.0.1", 0))  # Reserve a closed port so another service cannot claim it.
         api_socket.bind(("127.0.0.1", 0))
         matrix_port, api_port = homeserver.getsockname()[1], api_socket.getsockname()[1]
         api_socket.close()
+        command, process_env = _launch_settings(tmp_path, api_port, _RUN, str(matrix_port))
         process = subprocess.Popen(
-            [
-                sys.executable,
-                "-c",
-                _RUN,
-                str(matrix_port),
-                "run",
-                "--no-matrix",
-                "--api-host",
-                "127.0.0.1",
-                "--api-port",
-                str(api_port),
-                "--config",
-                str(config),
-                "--storage-path",
-                str(tmp_path / "storage"),
-            ],
+            command,
             cwd=tmp_path,
             stdout=output,
             stderr=subprocess.STDOUT,
             env={
-                "PATH": os.environ["PATH"],
-                "HOME": str(tmp_path),
-                "PYTHONDONTWRITEBYTECODE": "1",
-                "PYTHONUNBUFFERED": "1",
-                "PYTHONPATH": os.pathsep.join((str(checkout / "src"), str(checkout))),
+                **process_env,
                 "MATRIX_HOMESERVER": f"http://127.0.0.1:{matrix_port}",
                 "MINDROOM_PROVISIONING_URL": f"http://127.0.0.1:{matrix_port}",
                 "MINDROOM_LOCAL_CLIENT_ID": "paired-id",
                 "MINDROOM_LOCAL_CLIENT_SECRET": "paired-secret",
-                "MINDROOM_AUTO_BUILD_FRONTEND": "0",
-                "OPENAI_API_KEY": "unused",
-                "OPENAI_COMPAT_API_KEYS": "test-key",
                 "OPENAI_COMPAT_API_KEY_REQUESTERS": '{"test-key":"@operator:localhost"}',
                 "MINDROOM_API_KEY": "test-key",
             },
@@ -314,36 +322,19 @@ def test_sigterm_hands_an_active_api_only_run_to_the_next_server(tmp_path: Path)
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
-    checkout = Path(__file__).resolve().parents[1]
-    env = {
-        "PATH": os.environ["PATH"],
-        "HOME": str(tmp_path),
-        "PYTHONPATH": os.pathsep.join((str(checkout / "src"), str(checkout))),
-        "MINDROOM_AUTO_BUILD_FRONTEND": "0",
-        "OPENAI_API_KEY": "unused",
-        "OPENAI_COMPAT_API_KEYS": "test-key",
-    }
-    command = [
-        sys.executable,
-        "-c",
-        _RESTARTABLE_RUN,
-        "run",
-        "--no-matrix",
-        "--api-host",
-        "127.0.0.1",
-        "--api-port",
-        str(port),
-        "--config",
-        str(config),
-        "--storage-path",
-        str(tmp_path / "storage"),
-    ]
+    command, process_env = _launch_settings(tmp_path, port, _RESTARTABLE_RUN)
     log = tmp_path / "restart.log"
     headers = {"Authorization": "Bearer test-key", "Idempotency-Key": "restart"}
     with log.open("w") as output, httpx.Client(base_url=f"http://127.0.0.1:{port}", headers=headers) as client:
         run_id = ""
         for restarted in (False, True):
-            with subprocess.Popen(command, cwd=tmp_path, env=env, stdout=output, stderr=subprocess.STDOUT) as process:
+            with subprocess.Popen(
+                command,
+                cwd=tmp_path,
+                env=process_env,
+                stdout=output,
+                stderr=subprocess.STDOUT,
+            ) as process:
                 try:
                     _until(process, log, lambda: client.get("/api/ready").status_code == 200)
                     if restarted:

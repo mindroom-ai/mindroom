@@ -3419,7 +3419,6 @@ depends_on = [
     "mindroom.authorization",
     "mindroom.background_tasks",
     "mindroom.requester_identity",
-    "mindroom.event_journal",
 ]
 
 [[modules]]
@@ -3430,7 +3429,6 @@ depends_on = [
     "mindroom.api.app_state",
     "mindroom.api.openai_compat",
     "mindroom.authorization",
-    "mindroom.background_tasks",
     "mindroom.budgets.pricing",
     "mindroom.cancellation",
     "mindroom.delegation.continuation",
@@ -3453,9 +3451,10 @@ depends_on = [
     "mindroom.tool_system.events",
     "mindroom.tool_system.runtime_context",
     "mindroom.tool_system.tool_function",
-    "mindroom.tool_system.worker_routing",
     "mindroom.usage.settlement",
     "mindroom.usage.turn",
+    "mindroom.session_storage.lanes",
+    "mindroom.delegation.state",
 ]
 
 [[modules]]
@@ -6716,15 +6715,14 @@ depends_on = [
 [[modules]]
 path = "mindroom.orchestration.api_only"
 depends_on = [
-    "mindroom.agents",
     "mindroom.background_tasks",
     "mindroom.embeddings.embedder_health",
     "mindroom.entity_resolution",
-    "mindroom.knowledge.status",
     "mindroom.matrix.state",
     "mindroom.orchestration.config_warnings",
     "mindroom.runtime_state",
     "mindroom.startup_errors",
+    "mindroom.orchestration.services",
 ]
 visibility = ["mindroom.orchestrator"]
 
@@ -6860,6 +6858,7 @@ depends_on = [
     "mindroom.hooks.execution",
     "mindroom.hooks.registry",
     "mindroom.hooks.types",
+    "mindroom.orchestration.services",
 ]
 
 [[modules]]
@@ -21866,7 +21865,7 @@ expose = ["PluginReloadDeferredError", "PluginWatchState", "WATCH_DEFERRED_RELOA
 
 [[modules]]
 path = "mindroom.orchestration.services"
-depends_on = []
+depends_on = ["mindroom.agents", "mindroom.knowledge.status"]
 
 [[modules]]
 path = "mindroom.orchestration.turn_recovery"

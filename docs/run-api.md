@@ -31,4 +31,4 @@ If the server stops, the stream can close without an `ended` event; reconnect fr
 MindRoom continues an interrupted run without automatically repeating tool calls and keeps an answer that had already finished.
 A call cut off while it ran may have worked: `restarted` and the run's `unknown_calls` identify those calls, and the agent decides whether to check the result or do more work.
 Cancellation does not undo effects that already happened.
-The run fails after five consecutive restarts in which no tool call finished, or if its agent or access is no longer available.
+The run fails after more than five consecutive restarts in which no tool call finished, or if its agent or access is no longer available.

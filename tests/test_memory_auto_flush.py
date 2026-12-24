@@ -2219,7 +2219,7 @@ async def test_service_flushes_after_config_publication_even_if_runtime_sync_fai
     with (
         patch.object(_MemoryAutoFlushWorker, "run", capture_worker),
         patch(
-            "mindroom.orchestration.api_only.reconcile_knowledge_mode_transition_states",
+            "mindroom.orchestration.services.reconcile_knowledge_mode_transition_states",
             side_effect=OSError("disk error"),
         ),
     ):

@@ -10,11 +10,13 @@ from typing import TYPE_CHECKING, Literal
 from uuid import uuid4
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from .backend import Transaction, TransactionBackend
 
-__all__ = ["MAX_EVENT_NUMBER", "ApiRun", "ApiRunEvent", "ApiRunStore", "EndState", "storable_run_text"]
+__all__ = ["ApiRun", "ApiRunEvent", "ApiRunStore", "EndState", "recorded_calls", "storable_run_text"]
 
-MAX_EVENT_NUMBER = 2**63 - 1
+_RETENTION = timedelta(days=30)
 
 type EndState = Literal["completed", "failed", "cancelled"]
 
@@ -52,6 +54,16 @@ class ApiRunEvent:
     data: dict
 
 
+def recorded_calls(events: Sequence[ApiRunEvent], *, before: int | None = None) -> list[tuple[dict, dict | None]]:
+    """Pair each started call with its result, optionally selecting starts before a cursor."""
+    results = {e.data["call_id"]: e.data for e in events if e.kind == "tool_finished"}
+    return [
+        (e.data, results.get(e.data["call_id"]))
+        for e in events
+        if e.kind == "tool_started" and (before is None or e.number < before)
+    ]
+
+
 def storable_run_text(text: str) -> str:
     """Replace characters that cannot round-trip through both journal databases."""
     return text.replace("\x00", "�").encode("utf-8", "replace").decode()
@@ -85,7 +97,7 @@ class ApiRunStore:
         key = run_id if key is None else key
 
         def write(tx: Transaction) -> tuple[ApiRun, bool]:
-            tx.execute("DELETE FROM api_runs WHERE ended_at < ?", ((now - timedelta(days=30)).isoformat(),))
+            tx.execute("DELETE FROM api_runs WHERE ended_at < ?", ((now - _RETENTION).isoformat(),))
             row = tx.fetchone(
                 """INSERT INTO api_runs (id, caller, idempotency_key, requester_id, agent, input,
                    session_id, owner, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -109,7 +121,7 @@ class ApiRunStore:
 
     async def replay(self, caller: str, key: str) -> ApiRun | None:
         """Read a retained idempotency key before checking access for a new turn."""
-        cutoff = (datetime.now(UTC) - timedelta(days=30)).isoformat()
+        cutoff = (datetime.now(UTC) - _RETENTION).isoformat()
         sql = "SELECT * FROM api_runs WHERE caller=? AND idempotency_key=? AND (ended_at IS NULL OR ended_at>=?)"
         row = await self.backend.read(lambda tx: tx.fetchone(sql, (caller, key, cutoff)))
         return ApiRun(**row) if row is not None else None
@@ -125,32 +137,26 @@ class ApiRunStore:
         )
         return tuple(ApiRun(**row) for row in rows)
 
-    async def events(self, run_id: str, after: int, through: int = MAX_EVENT_NUMBER) -> tuple[ApiRunEvent, ...]:
+    async def events(self, run_id: str, after: int, through: int | None = None) -> tuple[ApiRunEvent, ...]:
         """Read durable frames in order up to the follower's snapshot."""
         rows = await self.backend.read(
             lambda tx: tx.fetchall(
                 """SELECT number, kind, data FROM api_run_events
-                   WHERE run_id=? AND number>? AND number<=? ORDER BY number""",
+                   WHERE run_id=? AND number>? AND number<=COALESCE(?, number) ORDER BY number""",
                 (run_id, after, through),
             ),
         )
         return tuple(ApiRunEvent(row["number"], row["kind"], json.loads(row["data"])) for row in rows)
 
-    async def unknown_calls(self, row: ApiRun, *, restarting: bool = False) -> list[dict[str, str]]:
+    async def unknown_calls(self, row: ApiRun) -> list[dict[str, str]]:
         """Report unmatched starts, excluding calls that may still be running on this server."""
-        rows = await self.backend.read(
-            lambda tx: tx.fetchall(
-                """SELECT s.call_id, s.data FROM api_run_events s
-                   WHERE s.run_id=? AND s.kind='tool_started' AND s.number<=?
-                   AND (? OR s.number<(SELECT MAX(r.number) FROM api_run_events r
-                       WHERE r.run_id=s.run_id AND r.kind='restarted' AND r.number<=?))
-                   AND NOT EXISTS (SELECT 1 FROM api_run_events f WHERE f.run_id=s.run_id
-                       AND f.call_id=s.call_id AND f.kind='tool_finished' AND f.number<=?)
-                   ORDER BY s.number""",
-                (row.id, row.last_event, restarting or row.ended_at is not None, row.last_event, row.last_event),
-            ),
-        )
-        return [{"call_id": item["call_id"], "tool": json.loads(item["data"])["tool"]} for item in rows]
+        events = await self.events(row.id, 0, row.last_event)
+        before = max((e.number for e in events if e.kind == "restarted"), default=0) if row.ended_at is None else None
+        return [
+            {"call_id": start["call_id"], "tool": start["tool"]}
+            for start, result in recorded_calls(events, before=before)
+            if result is None
+        ]
 
     async def append(self, run_id: str, owner: str, kind: str, data: dict) -> int | None:
         """Allocate a number and commit its frame; a refused start must not run a tool."""

@@ -99,11 +99,10 @@ from tests.support.plugins import publish_hook_plugin
 from tests.support.turn_mocks import install_model_providers, make_turn_context
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Collection, Iterator, Sequence
+    from collections.abc import Collection, Iterator, Sequence
     from pathlib import Path
 
     from mindroom.agent_loop.model_loop import LoopState, TextContinuation
-    from mindroom.ai import AIStreamChunk
     from mindroom.hooks.context import ToolBeforeBatchContext
     from mindroom.llm.provider import ModelRequest
     from mindroom.llm.runs import AnyRunRecord
@@ -143,7 +142,6 @@ async def _respond(
     sinks: TurnSinks | None = None,
     owner_run: OwnerRun | None = None,
     recovered_model_calls: int = 0,
-    on_update: Callable[[AIStreamChunk], Awaitable[None]] | None = None,
 ) -> TurnResult:
     ctx = replace(
         make_turn_context(
@@ -157,7 +155,7 @@ async def _respond(
         owner_run=owner_run,
         recovered_model_calls=recovered_model_calls,
     )
-    return await ai_response(ctx, runtime_paths_for(config), config, sinks=sinks, on_update=on_update)
+    return await ai_response(ctx, runtime_paths_for(config), config, sinks=sinks)
 
 
 def _thinking_call(call: dict[str, Any], *, signature: str) -> list[Any]:
