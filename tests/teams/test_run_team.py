@@ -339,7 +339,14 @@ async def test_a_member_approval_pauses_the_team_with_the_member_run_embedded() 
     )
 
     [member] = store.members
-    waiting = execution(multiplication, requires_confirmation=True, approval_type="mindroom_policy")
+    [pause_id] = [tool.pause_id for tool in member.tools or ()]
+    assert pause_id
+    waiting = execution(
+        multiplication,
+        requires_confirmation=True,
+        approval_type="mindroom_policy",
+        pause_id=pause_id,
+    )
     paused_member = RunRecord(
         run_id=member.run_id,
         agent_id="checker",

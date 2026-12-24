@@ -150,6 +150,16 @@ def _registered_reports() -> Iterator[type[_ReportTools]]:
         yield _ReportTools
 
 
+async def _waiting_card(child: DelegationChild, config: Config, paths: RuntimePaths) -> str:
+    """Return the card id of the one call the child's stored run waits on, which names that pause of the call."""
+    run = await read_child_run(child, config, paths)
+    assert run is not None
+    [waiting] = pending_approval_requirements(run)
+    call = waiting.tool_execution
+    assert call.pause_id is not None
+    return child_card_id(child.delegation_id, f"{call.pause_id}:{call.tool_call_id}")
+
+
 async def _unused_child(*_args: object, **_kwargs: object) -> str:
     msg = "This delegation must never start a child"
     raise AssertionError(msg)
@@ -433,7 +443,7 @@ async def test_a_background_subagent_runs_its_child_once(  # noqa: C901, PLR0915
         job_id = the_job().job_id
         await wait_for_status(runtime, job_id, "awaiting_approval")
         # The card names the child's turn with its call, under the job.
-        card = child_card_id(delegation_child(the_job()).delegation_id, "write-once")
+        card = await _waiting_card(delegation_child(the_job()), config, paths)
         assert cards.requested == [(tool_job_run_id(job_id), card, "write_report")]
         assert reports.effects == []
         if exclude_after_acceptance:
@@ -617,7 +627,7 @@ async def test_a_parent_waits_for_its_childs_approval_no_longer_than_a_gated_cal
             assert result.status is RunStatus.completed
             handle = json.loads(str(answer_of(result, "first").content))
             assert handle["status"] == "awaiting_approval"
-            card = child_card_id(delegation_child(runtime._entries[handle["job_id"]].job).delegation_id, "w")
+            card = await _waiting_card(delegation_child(runtime._entries[handle["job_id"]].job), config, paths)
             assert cards.requested == [(tool_job_run_id(handle["job_id"]), card, "write_report")]
             assert reports.effects == []
         finally:
@@ -697,12 +707,7 @@ async def test_a_job_child_gets_a_new_card_when_its_next_delegation_reuses_a_cal
                 assert card.call not in call_keys
                 call_keys.append(card.call)
                 # Recovery reads the same pause ID from the child's durable approval requirements.
-                retained = await read_child_run(child, config, paths)
-                assert retained is not None
-                [waiting] = pending_approval_requirements(retained)
-                pause_id = waiting.tool_execution.pause_id
-                assert pause_id is not None
-                assert card.call.tool_call_id == child_card_id(child.delegation_id, f"{pause_id}:same-id")
+                assert card.call.tool_call_id == await _waiting_card(child, config, paths)
                 assert len(writer.requests) == started
                 decision = await handle_card_response_for_test(
                     manager,
