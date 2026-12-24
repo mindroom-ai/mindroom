@@ -23,6 +23,7 @@ from mindroom.agent_cli.protocol import ToolCallOperation
 from mindroom.agent_cli.shell_contract import current_agent_cli_shell_env
 from mindroom.agent_loop import model_loop
 from mindroom.agent_loop import run as loop_run
+from mindroom.ai import ai_response
 from mindroom.approval.execution import AgentApprovalExecution
 from mindroom.approval.manager import get_approval_store
 from mindroom.config.agent import AgentConfig
@@ -52,6 +53,7 @@ from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.reply_lifecycle import ReplyState
 from mindroom.reply_presentation import decode_presentation
 from mindroom.response_sources import ResponseSources
+from mindroom.response_turn import PausedAnswer, PausedRun, TurnResume
 from mindroom.run_metadata_keys import MATRIX_RESPONSE_EVENT_ID_METADATA_KEY, MATRIX_SOURCE_EVENT_IDS_METADATA_KEY
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.schema import quote_identifier
@@ -61,7 +63,7 @@ from mindroom.tool_system.authoring import Toolkit
 from mindroom.turn_origin import TurnIntent
 from tests.access_schema_support import with_responder_access
 from tests.approval_card_helpers import wait_for_pending_card
-from tests.approval_continuation_helpers import receipt_call_ids
+from tests.approval_continuation_helpers import decided_calls, receipt_call_ids
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.fakes.summary_model import summary_model
 from tests.identity_helpers import persist_entity_accounts
@@ -78,10 +80,11 @@ from tests.streaming_metadata_helpers import ai_run
 from tests.support.approvals import handle_card_response_for_test
 from tests.support.turn_deps import unwrap_extracted_collaborator
 from tests.support.turn_inputs import message_origin
-from tests.support.turn_mocks import install_model_providers
+from tests.support.turn_mocks import install_model_providers, make_turn_context
 from tests.test_reply_records_approvals import _approval_bot
 from tests.test_reply_records_turns import _last_trace_events, _sent_bodies, _stop
 from tests.tool_job_helpers import tool_job_runtime, wait_for_status
+from tests.turn_model_helpers import turn_model
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable
@@ -516,6 +519,42 @@ async def test_the_run_stays_stored_as_paused_while_its_approved_call_runs(
         assert row.status is RunStatus.paused
         # The finished run replaces that row under its own id.
         assert [(run.run_id, run.status) for run in chat.rows()] == [(paused.run_id, RunStatus.completed)]
+
+
+async def test_a_captured_pause_cannot_resume_after_its_session_is_removed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A resume that already holds the run must not execute if its session disappears before setup."""
+    async with _chat(tmp_path, monkeypatch, _publish(), answer("Never requested.")) as chat:
+        await chat.say()
+        [row] = chat.rows()
+        assert row.status is RunStatus.paused
+        waiting = await chat.bot.journal_principal().approvals.approval_continuation_for_source("$event")
+        assert waiting is not None
+        approved = decided_calls(waiting.calls, {"one": True})
+        config, paths = chat.bot.config, chat.bot.runtime_paths
+        store = create_session_storage("general", config, paths, None)
+        with store.transaction(write=True) as connection:
+            connection.execute(
+                f"DELETE FROM {quote_identifier(store.names.sessions)} WHERE session_id = ?",  # noqa: S608
+                (row.session_id,),
+            )
+        paused = PausedRun(
+            record=row,
+            model=turn_model(config, paths, "general"),
+            calls=approved,
+            required_tool_names=("publish",),
+            answer=PausedAnswer(text="Publishing."),
+            replay_history=True,
+        )
+        turn = make_turn_context("general", session_id=row.session_id, run_id=row.run_id)
+        result = await ai_response(turn, paths, config, resume=TurnResume(paused=paused))
+
+    assert result.failed is not None
+    assert str(result.failed.reply.error) == "Paused run's session is no longer available"
+    assert _DeskTools.ran == []
+    assert len(chat.model.requests) == 1
 
 
 _FAILURES = {
