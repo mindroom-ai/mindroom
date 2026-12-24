@@ -82,7 +82,14 @@ class _Server:
     soft_logout: bool = False
     refuse_read: bool = False
     refuse_send: bool = False
-    peer_keys: dict[str, Any] = field(default_factory=dict)
+    peer_keys: dict[tuple[str, str], dict[str, Any]] = field(default_factory=dict)
+    joined: list[str] = field(default_factory=lambda: [OWNER, _PEER])
+    federation_failures: dict[str, object] = field(default_factory=dict)
+    key_messages: list[tuple[str, str, dict[str, Any]]] = field(default_factory=list)
+    key_cursors: dict[tuple[str, str], int] = field(default_factory=dict)
+    queries: list[set[str]] = field(default_factory=list)
+    invitee: str | None = None
+    history_visibility: str = "joined"
     e2ee_failure: tuple[str, int | str] | None = None
     dropped_shares: int = 0
     shared_keys: int = 0
@@ -140,6 +147,36 @@ class _Server:
                 "next_batch": f"s{len(self.sync_queries)}",
                 "device_one_time_keys_count": {"signed_curve25519": 50},
             }
+            if self.invitee is not None and not request.query.get("timeout"):
+                batch["rooms"] = {
+                    "join": {
+                        ROOM: {
+                            "state": {
+                                "events": [
+                                    room_event(
+                                        "$e",
+                                        "m.room.encryption",
+                                        {"algorithm": "m.megolm.v1.aes-sha2"},
+                                        state_key="",
+                                    ),
+                                    room_event(
+                                        "$h",
+                                        "m.room.history_visibility",
+                                        {"history_visibility": self.history_visibility},
+                                        state_key="",
+                                    ),
+                                    room_event(
+                                        "$invite",
+                                        "m.room.member",
+                                        {"membership": "invite"},
+                                        state_key=self.invitee,
+                                    ),
+                                ],
+                            },
+                            "timeline": {"events": [], "limited": False, "prev_batch": "t1"},
+                        },
+                    },
+                }
             if self.include_room_state:
                 batch["rooms"] = {
                     "join": {
@@ -202,12 +239,12 @@ class _Server:
             return web.json_response({"chunk": list(reversed(self.events.values()))})
         raise AssertionError(request.path)
 
-    async def peer_answer(self, request: web.Request, action: str) -> web.Response:
+    async def peer_answer(self, request: web.Request, action: str) -> web.Response:  # noqa: C901 - fake endpoint dispatch
         if "/sendToDevice/" in request.path:
             action = "sendToDevice"
         if self.e2ee_failure and self.e2ee_failure[0] == action:
             _, status = self.e2ee_failure
-            if status != "drop" or action != "sendToDevice" or self.dropped_shares:
+            if status != "drop" or action not in {"sendToDevice", "joined_members"} or self.dropped_shares:
                 self.e2ee_failure = None
             if status == "drop":
                 self.dropped_shares += 1
@@ -218,17 +255,30 @@ class _Server:
             code = "M_LIMIT_EXCEEDED" if status == 429 else "M_UNKNOWN"
             return web.json_response({"errcode": code, "error": "Unavailable", "retry_after_ms": 1}, status=status)
         if action == "joined_members":
-            joined = {
-                OWNER: {"display_name": "Alice", "avatar_url": None},
-                _PEER: {"display_name": "Bob", "avatar_url": None},
-            }
-            return web.json_response({"joined": joined})
+            return web.json_response(
+                {"joined": {user: {"display_name": user, "avatar_url": None} for user in self.joined}},
+            )
+        body = await request.json()
         if action == "query":
-            return web.json_response({"device_keys": {OWNER: {}, _PEER: {"PEER": self.peer_keys["device_keys"]}}})
+            users = set(body["device_keys"])
+            self.queries.append(users)
+            keys = {user: {} for user in users}
+            for (user, device), peer in self.peer_keys.items():
+                if user in users:
+                    keys[user][device] = peer["device_keys"]
+            return web.json_response({"device_keys": keys, "failures": self.federation_failures})
         if action == "claim":
-            key, value = next(iter(self.peer_keys["one_time_keys"].items()))
-            return web.json_response({"one_time_keys": {_PEER: {"PEER": {key: value}}}})
-        assert _PEER in (await request.json())["messages"]
+            found = {}
+            for user, devices in body["one_time_keys"].items():
+                for device in devices:
+                    peer = self.peer_keys.get((user, device))
+                    if peer and peer["one_time_keys"]:
+                        key, value = next(iter(peer["one_time_keys"].items()))
+                        found.setdefault(user, {})[device] = {key: value}
+            return web.json_response({"one_time_keys": found})
+        self.key_messages.extend(
+            (user, device, content) for user, devices in body["messages"].items() for device, content in devices.items()
+        )
         self.shared_keys += 1
         return web.json_response({})
 
@@ -292,13 +342,12 @@ async def test_upload_restart_lock_and_owner_removal(tmp_path: Path, server: _Se
         assert _ACCESS not in record.read_text()
         async with asyncio.timeout(3):
             await server.first_poll.wait()
-        assert server.sync_queries[0]["full_state"] == "true"
-        filtering = json.loads(server.sync_queries[0]["filter"])["room"]
-        assert filtering["state"]["lazy_load_members"] is True
-        assert filtering["timeline"]["types"] == [
-            "m.room.member",
-            "m.room.encryption",
-        ]
+        assert "full_state" not in server.sync_queries[0]
+        assert json.loads(server.sync_queries[0]["filter"]) == {
+            "room": {"rooms": []},
+            "presence": {"types": []},
+            "account_data": {"types": []},
+        }
         async with first.client(AGENT, "@other:example.com") as client:
             assert client is None
         await second.sync(config)
@@ -831,7 +880,7 @@ async def test_large_import_is_responsive_and_survives_restart(
     server: _Server,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Import 10,000 distinct sessions while the sync loop keeps processing and measure loop stalls."""
+    """Import 10,000 distinct sessions while the key sync loop progresses without applying rooms."""
     config, paths = _setup(tmp_path, server)
     file = tmp_path / "large-export"
     await asyncio.to_thread(_make_large_export, file, 10_000)
@@ -860,9 +909,9 @@ async def test_large_import_is_responsive_and_survives_restart(
             import_task = group.create_task(first.import_keys(AGENT, OWNER, text, "import-test"))
             async with asyncio.timeout(12):
                 await server.sync_state_returned.wait()
-                while ROOM not in client.rooms:  # noqa: ASYNC110 - observe nio apply the concurrent sync
+                while client.next_batch != f"s{len(server.sync_queries)}":  # noqa: ASYNC110 - observe concurrent sync
                     await asyncio.sleep(0.01)
-            assert client.rooms[ROOM].encrypted
+            assert not client.rooms
             assert not import_task.done()
         assert import_task.result() == save_calls == 10_000
         assert len(server.sync_queries) >= 2
@@ -952,7 +1001,7 @@ def test_rejects_key_export_above_chat_round_limit() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("endpoint", ["query", "claim", "sendToDevice"])
+@pytest.mark.parametrize("endpoint", ["joined_members", "query", "claim", "sendToDevice"])
 @pytest.mark.parametrize("status", [429, 503, "drop"])
 async def test_failed_key_sharing_never_sends_an_unreadable_event(
     tmp_path: Path,
@@ -964,7 +1013,7 @@ async def test_failed_key_sharing_never_sends_an_unreadable_event(
     peer = nio.AsyncClient(server.url, _PEER, config=nio.AsyncClientConfig(store=SqliteMemoryStore))
     peer.restore_login(_PEER, "PEER", _ACCESS)
     assert peer.olm is not None
-    server.peer_keys = peer.olm.share_keys()
+    server.peer_keys[(_PEER, "PEER")] = peer.olm.share_keys()
     server.e2ee_failure = (endpoint, status)
     config, paths = _setup(tmp_path, server)
     devices = OwnerDevices(paths)
@@ -1249,3 +1298,177 @@ async def test_encryption_learned_by_http_cannot_downgrade_after_restart(tmp_pat
     finally:
         await first.close()
         await second.close()
+
+
+def _real_peer(server: _Server, user: str, device: str, *, has_one_time_key: bool = True) -> nio.AsyncClient:
+    client = nio.AsyncClient(server.url, user, config=nio.AsyncClientConfig(store=SqliteMemoryStore))
+    client.restore_login(user, device, _ACCESS)
+    assert client.olm is not None
+    keys = client.olm.share_keys()
+    if not has_one_time_key:
+        keys["one_time_keys"] = {}
+    server.peer_keys[user, device] = keys
+    return client
+
+
+async def _own_send(config: Config, paths: RuntimePaths, message: str) -> dict[str, Any]:
+    with owner_turn(config, paths), single_attempt_transport():
+        return json.loads(await owner_toolkit(config, paths).matrix_user_write("send", room_id=ROOM, message=message))
+
+
+def _wire_event(server: _Server, result: dict[str, Any]) -> nio.MegolmEvent:
+    assert result["status"] == "ok", result
+    event = nio.Event.parse_event({**server.events[result["event_id"]], "room_id": ROOM})
+    assert isinstance(event, nio.MegolmEvent)
+    return event
+
+
+async def _peer_decrypt(server: _Server, peer: nio.AsyncClient, event: nio.MegolmEvent) -> str:
+    assert peer.device_id is not None
+    recipient = peer.user_id, peer.device_id
+    start = server.key_cursors.get(recipient, 0)
+    server.key_cursors[recipient] = len(server.key_messages)
+    inbox = [
+        room_event("$key", "m.room.encrypted", content, sender=OWNER)
+        for user, device, content in server.key_messages[start:]
+        if (user, device) == recipient
+    ]
+    sync = nio.SyncResponse.from_dict({"next_batch": event.event_id, "to_device": {"events": inbox}})
+    await peer.receive_response(sync)
+    clear = peer.decrypt_event(event)
+    assert isinstance(clear, nio.RoomMessageText)
+    return clear.body
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("visibility", ["joined", "shared"])
+async def test_invited_and_keyless_devices_receive_no_room_key(
+    tmp_path: Path,
+    server: _Server,
+    visibility: str,
+) -> None:
+    """Key sharing follows joined members, regardless of history visibility or invite state."""
+    config, paths = _setup(tmp_path, server)
+    devices = OwnerDevices(paths)
+    bob = _real_peer(server, _PEER, "PHONE")
+    carol = _real_peer(server, "@carol:example.com", "INVITED")
+    keyless = _real_peer(server, _PEER, "NO-KEY", has_one_time_key=False)
+    server.invitee = carol.user_id
+    server.history_visibility = visibility
+    try:
+        await devices.sync(config)
+        await devices.turn_on(AGENT, OWNER)
+        await asyncio.wait_for(server.long_poll_entered.wait(), timeout=5)
+        first = _wire_event(server, await _own_send(config, paths, "first"))
+        assert await _peer_decrypt(server, bob, first) == "first"
+        second = _wire_event(server, await _own_send(config, paths, "second"))
+        assert second.session_id == first.session_id
+        assert await _peer_decrypt(server, bob, second) == "second"
+        assert server.queries == [{OWNER, _PEER}] * 2
+        assert [(user, device) for user, device, _ in server.key_messages] == [(_PEER, "PHONE")]
+        for excluded in (carol, keyless):
+            with pytest.raises(nio.EncryptionError):
+                await _peer_decrypt(server, excluded, second)
+        async with devices.client(AGENT, OWNER) as client:
+            assert client is not None
+            assert not client.rooms
+    finally:
+        await devices.close()
+        await asyncio.gather(bob.close(), carol.close(), keyless.close())
+
+
+@pytest.mark.asyncio
+async def test_fresh_recipients_rotate_for_joins_leaves_and_new_devices(tmp_path: Path, server: _Server) -> None:
+    """A new device and member receive keys after a restart, and removals rotate without a sync hint."""
+    config, paths = _setup(tmp_path, server)
+    before, after = OwnerDevices(paths), OwnerDevices(paths)
+    phone = _real_peer(server, _PEER, "PHONE")
+    laptop, carol = None, None
+    try:
+        await before.sync(config)
+        await before.turn_on(AGENT, OWNER)
+        first = _wire_event(server, await _own_send(config, paths, "first"))
+        assert await _peer_decrypt(server, phone, first) == "first"
+        await before.close()
+        laptop = _real_peer(server, _PEER, "LAPTOP")
+        carol = _real_peer(server, "@carol:example.com", "CAROL")
+        server.joined.append(carol.user_id)
+        await after.sync(config)
+        await after.turn_on(AGENT, OWNER)
+        added = _wire_event(server, await _own_send(config, paths, "added"))
+        assert {await _peer_decrypt(server, p, added) for p in (phone, laptop, carol)} == {"added"}
+        assert added.session_id != first.session_id
+        del server.peer_keys[_PEER, "PHONE"]
+        without_phone = _wire_event(server, await _own_send(config, paths, "without phone"))
+        assert without_phone.session_id != added.session_id
+        assert await _peer_decrypt(server, laptop, without_phone) == "without phone"
+        with pytest.raises(nio.EncryptionError):
+            await _peer_decrypt(server, phone, without_phone)
+        server.joined.remove(carol.user_id)
+        without_carol = _wire_event(server, await _own_send(config, paths, "without carol"))
+        assert without_carol.session_id != without_phone.session_id
+        assert await _peer_decrypt(server, laptop, without_carol) == "without carol"
+        with pytest.raises(nio.EncryptionError):
+            await _peer_decrypt(server, carol, without_carol)
+    finally:
+        await before.close()
+        await after.close()
+        await asyncio.gather(*(peer.close() for peer in (phone, laptop, carol) if peer is not None))
+
+
+@pytest.mark.asyncio
+async def test_partial_key_query_excludes_devices_from_dead_federation(tmp_path: Path, server: _Server) -> None:
+    """A 200 response's good devices still get keys, but cached devices of a failed server do not."""
+    config, paths = _setup(tmp_path, server)
+    devices = OwnerDevices(paths)
+    bob = _real_peer(server, _PEER, "PHONE")
+    remote = _real_peer(server, "@remote:remote.example", "REMOTE")
+    server.joined.append(remote.user_id)
+    try:
+        await devices.sync(config)
+        await devices.turn_on(AGENT, OWNER)
+        first = _wire_event(server, await _own_send(config, paths, "before failure"))
+        assert await _peer_decrypt(server, remote, first) == "before failure"
+        server.federation_failures = {"remote.example": {"status": 503, "message": "Unavailable"}}
+        second = _wire_event(server, await _own_send(config, paths, "during failure"))
+        assert await _peer_decrypt(server, bob, second) == "during failure"
+        assert second.session_id != first.session_id
+        with pytest.raises(nio.EncryptionError):
+            await _peer_decrypt(server, remote, second)
+    finally:
+        await devices.close()
+        await asyncio.gather(bob.close(), remote.close())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("endpoint", ["joined_members", "query", "sendToDevice"])
+async def test_recipient_failure_retires_previously_shared_session(
+    tmp_path: Path,
+    server: _Server,
+    endpoint: str,
+) -> None:
+    """A fresh lookup failure cannot reuse a previously shared session or post a room event."""
+    config, paths = _setup(tmp_path, server)
+    devices = OwnerDevices(paths)
+    phone = _real_peer(server, _PEER, "PHONE")
+    laptop = None
+    try:
+        await devices.sync(config)
+        await devices.turn_on(AGENT, OWNER)
+        before = _wire_event(server, await _own_send(config, paths, "before failure"))
+        assert await _peer_decrypt(server, phone, before) == "before failure"
+        if endpoint == "sendToDevice":
+            laptop = _real_peer(server, _PEER, "LAPTOP")
+        server.e2ee_failure = (endpoint, 503)
+        assert (await _own_send(config, paths, "refused"))["status"] == "error"
+        assert len(server.events) == 1
+        recovered = _wire_event(server, await _own_send(config, paths, "recovered"))
+        assert recovered.session_id != before.session_id
+        assert await _peer_decrypt(server, phone, recovered) == "recovered"
+        if laptop is not None:
+            assert await _peer_decrypt(server, laptop, recovered) == "recovered"
+    finally:
+        await devices.close()
+        await phone.close()
+        if laptop is not None:
+            await laptop.close()

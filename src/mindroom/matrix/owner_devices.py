@@ -87,6 +87,7 @@ class _Device:
     task: asyncio.Task[None] | None = None
     client: OwnerDeviceClient | None = None
     fingerprint: str | None = None
+    borrow_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     loans: set[asyncio.Task] = field(default_factory=set)
     failure_type: str | None = None
     failure_reason: str | None = None
@@ -343,7 +344,11 @@ class OwnerDevices:
         assert task is not None
         device.loans.add(task)
         try:
-            yield client
+            async with device.borrow_lock:
+                try:
+                    yield client
+                finally:
+                    client.rooms.clear()
         except asyncio.CancelledError:
             if client.process_shutdown_transport_fenced:
                 msg = "The Matrix device was turned off."
