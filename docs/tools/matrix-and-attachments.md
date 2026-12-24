@@ -471,7 +471,7 @@ This requires the application-service token configured above and a valid `MINDRO
 Keep MSC4190 `device_management` **off** for this application service: enabling it prevents this device login and gives the token power to replace people's cross-signing keys.
 
 If your Chat client supports the Matrix device controls, turn on the device in your personal agent's connections, then compare its fingerprint with the device named “<agent> (acts as you)” in your Matrix client and verify it there.
-Import a Matrix room-key export (up to 16 MiB) and its passphrase through those controls over direct HTTPS to give the device access to older messages; do not paste either into a chat.
+Import a Matrix room-key export (up to 15 MiB) and its passphrase through those controls over direct HTTPS to give the device access to older messages; do not paste either into a chat.
 The Connections import endpoint is not available over Matrix HTTP.
 Messages the device has no key for are still unreadable, and the MCP gateway does not use this device.
 The tool encrypts messages, edits, and files in encrypted rooms; reactions and redaction reasons remain visible to the homeserver.
