@@ -572,10 +572,13 @@ class ClaudeProvider:
         return params
 
     def _takes_system_update(self, request: ModelRequest) -> bool:
-        """Check for our system breakpoint and for updates left between the right wire turns."""
+        """Return whether the request caches its system prompt and any updates fit between the rendered turns.
+
+        The hold checks the original request, then checks again if it places updates. Attachments carry no markers
+        and do not change turn roles, so reading them is left to the send.
+        """
         if not request.overrides.prompt_cache:
             return False
-        # Attachments carry no markers and do not change the turn roles; leave reading them to the send.
         bare = [replace(message, images=None, audio=None, videos=None, files=None) for message in request.messages]
         unmarked = replace(
             request,
@@ -1226,7 +1229,6 @@ def build_provider(model_config: ModelConfig, runtime_paths: RuntimePaths) -> Cl
         and settings.cache_system_prompt
         and settings.effective_cache_ttl() == "1h"
         and not settings.has_body_overrides(("system", "messages", "cache_control"))
-        and str(provider._client().base_url).rstrip("/") == ANTHROPIC_BASE_URL_DEFAULT
     ):
         capabilities = replace(capabilities, system_updates=provider._takes_system_update)
     return replace(provider, capabilities=capabilities)

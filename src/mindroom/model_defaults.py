@@ -93,8 +93,8 @@ class ModelPreset:
 _ANTHROPIC_FABLE = "claude-fable-5-2"
 _ANTHROPIC_OPUS = "claude-opus-5-6"
 _ANTHROPIC_SONNET = "claude-sonnet-5-6"
-# Only the direct Anthropic model IDs proven to follow a mid-conversation system update.
-ANTHROPIC_SYSTEM_UPDATE_MODELS = frozenset({"claude-opus-5-5", "claude-opus-5-6", "claude-sonnet-5-6"})
+# Sonnet 5.6 can miscalculate when an update follows a calculation-only question.
+ANTHROPIC_SYSTEM_UPDATE_MODELS = frozenset({"claude-opus-5-5", "claude-opus-5-6"})
 _ANTHROPIC_HAIKU = "claude-haiku-5-5"
 # The context window Claude Code gives a model id without its ``[1m]`` suffix.
 _CLAUDE_CODE_CONTEXT_WINDOW = 200_000

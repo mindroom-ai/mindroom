@@ -2,19 +2,19 @@
 
 The system prompt leads every request, so a changed one makes the provider read the whole conversation again. A
 request that names its conversation's hold (``ModelRequest.prompt_hold``) to a route that takes a system prompt
-update (``Capabilities.system_updates``), such as eligible Claude models on the Anthropic API or OpenRouter Chat,
-is sent the prompt the conversation last sent, and changes to its leading system messages, such as an edited
-``AGENTS.md`` or ``MEMORY.md``, as a system message after the newest user message. Later requests send it again
-in the same place. So
+update (``Capabilities.system_updates``) is therefore sent the system prompt the conversation last sent, and a change
+to any of its leading system messages, such as an edited ``AGENTS.md`` or ``MEMORY.md``, as a system prompt update:
+a system message after the newest user message, which every later request sends again in the same place. So
 a line deleted from the prompt, such as a forgotten memory, stays quoted in the update until the hold starts over.
+This applies to eligible Claude Opus models on Anthropic's direct API and OpenRouter Chat.
 
 One rule decides it, here and nowhere else: a request is sent the held prompt and its updates only if the file was
 written for the same cache route, tools, and settings, was used within the cache lifetime, holds as many system
-messages as the request, and every anchor it stores (the digest of the first replayed message and of the messages
-before each update) matches, and the updates still fit between the turns the route renders. Any other request is sent
-as it was built, and the hold starts over from it if it can be fingerprinted. So a request whose conversation a
-compaction or history limit rewrote sends its own prompt, and one replaying the same messages, such as a retry or
-resumed run, sends the same held prompt and updates.
+messages as the request, and every anchor it stores (the digest of the first replayed message, and of the messages before
+each update) matches the request's messages, and the updates fit between the rendered turns. Any other request is
+sent exactly as it was built, and the hold starts over from it if it can be fingerprinted.
+So a request whose conversation a compaction or a history limit rewrote sends its own prompt, and one that replays
+the same messages, such as a retry or a resumed run, sends the same held prompt and updates.
 
 Only a conversation's own turns write its file. A run that only reads it (``ModelRequest.prompt_hold_pin``), such
 as an approval resumed after its turn, is sent what the file held at its first request

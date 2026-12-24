@@ -405,7 +405,7 @@ async def test_claude_restarts_the_hold_when_the_answer_after_an_update_does_not
     """Without a replayed assistant turn, an update would wrongly precede another user turn."""
     okay = _default_answer("anthropic")
     wire = Wire(okay, sse_reply(blocks), okay)
-    model = pipeline_provider(route_provider("anthropic", tmp_path, wire, extra_kwargs=_CACHE))
+    model = pipeline_provider(route_provider("anthropic", tmp_path, wire, id=_DIRECT_OPUS, extra_kwargs=_CACHE))
     first = _hold_request(tmp_path)
     if blocks:
         first = replace(first, overrides=replace(first.overrides, omit_thinking_setting=True))
@@ -431,7 +431,7 @@ async def test_claude_uses_the_held_prefix_for_on_demand_compaction_then_restart
     }
     okay = _default_answer("anthropic")
     wire = Wire(okay, okay, okay, httpx.Response(200, json=claude_message([signed], stop_reason="compaction")), okay)
-    adapter = route_provider("anthropic", tmp_path, wire, extra_kwargs=_CACHE)
+    adapter = route_provider("anthropic", tmp_path, wire, id=_DIRECT_OPUS, extra_kwargs=_CACHE)
     model = pipeline_provider(adapter)
     native = native_settings(adapter)
     assert native is not None
@@ -492,7 +492,7 @@ def _extra_body(**body: Any) -> dict[str, Any]:  # noqa: ANN401 - any wire value
         ),
         ("anthropic", _DIRECT_OPUS, _extra_body(model="claude-haiku-5-5"), False),
         ("anthropic", "claude-haiku-5-5", _extra_body(model="claude-opus-5-5"), True),
-        ("anthropic", "claude-sonnet-5-6", {}, True),
+        ("anthropic", "claude-sonnet-5-6", {}, False),
     ],
 )
 async def test_claude_only_holds_a_prompt_for_an_eligible_wire_route(
