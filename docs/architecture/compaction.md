@@ -6,6 +6,7 @@ User-facing behavior is in [Context Window](../configuration/history.md#context-
 ## Terms
 
 - **Fold**: a compaction during a reply.
+  A scoped fold adds a summary row to the conversation's scope, and a run-local fold changes only its own run (see [Where the summary replays](#where-the-summary-replays)).
 - **Cut**: the removal of stored history that an edit or redaction causes.
 - **Barrier**: a summary row without text, which only retires the summaries before it.
 - **Limit**: the replay window minus `reserve_tokens`, which no request should exceed.
@@ -19,7 +20,7 @@ User-facing behavior is in [Context Window](../configuration/history.md#context-
 - A summary cut off by the output limit, a content filter, or a tool call is never stored.
   A route that reports no stop reason cannot show a cut-off, so its summaries count as complete.
 - Replay never drops a saved summary, so a summary that would not fit beside the rest of the request is not stored.
-- A fold survives a crash of its turn: the restarted attempt replays its summary and knows which tool calls already ran and what they returned.
+- A scoped fold survives a crash of its turn: the restarted attempt replays its summary and knows which tool calls already ran and what they returned.
 - Regenerating the reply to an edited message removes every summary that covers the message, and so does the scope's next ordinary reply, `/compact`, or idle compaction after a redaction.
   An approval resume only blanks the deleted message's text, because a cut would also remove the waiting run (see [Redaction](bot-runtime.md#redaction)).
   Summaries written when compaction deleted runs are an exception to this and to the first guarantee (see [Cuts](#cuts)).
@@ -61,7 +62,9 @@ User-facing behavior is in [Context Window](../configuration/history.md#context-
 
 ## The summary request
 
-- On a warm prompt cache, compaction first sends a fork: the reply's own request with the compaction prompt appended, so the provider reads the history from its cache.
+- On a warm prompt cache, compaction first sends a fork: the reply's own prefix with the compaction prompt appended, so the provider reads the history from its cache.
+  During a reply, that prefix is the live request.
+  Before a reply, for `/compact`, and when idle, it is the system messages and the stored history, without any incoming message.
   The fork keeps the tools, system prompt, replay policy, and thinking setting unchanged, and sends the prompt as transient context so that Claude and OpenRouter cache breakpoints stay on the reply's prefix.
 - A fork needs the reply's own model and connection, a prefix that still matches the request of the newest assistant answer within the route's cache lifetime, and room in the model's real context window.
   `src/mindroom/history/summary_fork.py` lists what else rules it out, such as structured output and most native compaction.
@@ -86,17 +89,21 @@ User-facing behavior is in [Context Window](../configuration/history.md#context-
   A fast model that reads the prompt last restarts the request even when the summary records it finished (evidence in `docs/dev/2026-10-10-compaction-unification-design.md`).
   Approval resumes and later turns reproduce that prefix byte for byte.
 - The scope's summary is marked as history, so it is never stored in a run, and an approval resume rebuilds it with the rest of its history.
-- A request without persisted replay (team members, workflow participants, scheduled tasks with `history_limit: 0`) compacts run-locally: its summary is an ordinary message of its own run and is stored with it.
+- A fold is run-local when its request replays no stored history (team members, workflow participants, scheduled tasks with `history_limit: 0`), or when its run stores in no scope (listening turns).
+  Its summary is an ordinary message of its own run, covers any history the request did replay, and is saved only when that run is.
 
 ## Sizing
 
 - History is fitted once before a reply, and the mid-turn hook checks every model request of the reply, the first included.
   Both use the same sizer, but neither passes its size to the other, because they size different requests: the provisional first request, and the one that is sent, with its receipt and notices.
 - Between the trigger and the limit, native compaction goes first.
-  Text compaction there skips a trigger that the request would still reach with the summary as its only history, because it would rewrite the summary on every reply.
+  Before a reply, a client-triggered native route also goes first above the limit, if the stored history fits the model's own window and is large enough to be worth compacting.
+- Between the trigger and the limit, text compaction skips a trigger that the request would still reach with the summary as its only history, because it would rewrite the summary on every reply.
 - The mid-turn hook folds above the limit, or already above the trigger on a client-triggered native route once the current turn has an assistant exchange; until then the check before the reply owns the trigger.
 - A provider-reported size wins even when the estimate is larger.
   The estimate carries a family margin that counts most text high (see [token counting](token-counting.md#evidence)), so taking the larger count would compact conversations early on every reply.
+- A reported size counts only for a request that extends the one it was reported for, with the same prompt, tools, history, model, and endpoint; otherwise the route estimates the whole request.
+  After tool outputs are pruned, the size is never below the last reported size minus the estimated savings, so losing the report does not look like savings.
 - Trimming still uses estimates, since only they can size a candidate subset of runs.
 - The history estimate keeps its margin because no fixed tokenizer fits every provider.
   On one Qwen thread, tool results counted 1.49 times their characters / 4, tool call arguments 1.44 times, and assistant text 1.20 times.
@@ -115,10 +122,10 @@ User-facing behavior is in [Context Window](../configuration/history.md#context-
 - The request keeps each tool batch whole, but the XML summarizer reads every folded message as its own unit.
   A model can read several large files in one parallel batch, and a batch larger than one summary input would be cut short and lose the later results.
   Each tool result therefore names its own tool and arguments.
-- A fold stores its summary row and the messages it took in one transaction, because the rewritten request no longer holds those messages, so the run's next checkpoint or final save would drop them.
+- A scoped fold stores its summary row and the messages it took in one transaction, because the rewritten request no longer holds those messages, so the run's next checkpoint or final save would drop them.
   A folded message never replays again, whichever copy of the run is saved later.
 - The row keeps the event ids the running run had answered and read at the fold, so a cut finds what the fold summarized even after that run's row is gone.
-- The fold's in-memory effects and its success notice happen together with its commit, even when the turn is cancelled meanwhile, so a stopped reply never reports a stored fold as failed.
+- A scoped fold's in-memory effects and its success notice happen together with its commit, even when the turn is cancelled meanwhile, so a stopped reply never reports a stored fold as failed.
 - An interrupted record leaves out exactly the calls the stored summary holds.
   The folded rows name only the attempt that folded them, so the turn recorder's set covers the turn's earlier attempts, and the rows cover paths without a recorder, such as a restarted CLI approval recovery.
 - An automatic fold that is refused or fails stops automatic folds for the reply, unless it only lost to a concurrent change of the conversation.
