@@ -115,7 +115,7 @@ When a child in a Matrix conversation calls a tool that needs approval, the appr
 Subagent calls that run as [background jobs](#background-jobs) start at the same time when a parent makes several in one step; inline delegations in Matrix run one at a time.
 A standard Matrix subagent running as a background job can start and continue its own subagents as jobs, then use `job` and `steer_subagent` to manage them.
 These jobs run only until the subagent's turn ends, including while it waits for approval; the other tools of a subagent still run inline.
-Only the immediate caller receives the jobs' results and updates.
+Only the immediate caller's model receives the jobs' results and updates.
 This does not apply to minimal or sandboxed subagents, agents in workflows, or subagents running inline or outside Matrix.
 Delegated runs through the OpenAI-compatible API have fewer tools available; see [OpenAI-Compatible API](../openai-api.md).
 Both calls accept the standard `mindroom_output_path` argument described in [Execution & Coding](execution-and-coding.md#workspace-and-tool-output-files).
@@ -392,7 +392,7 @@ An approval wait still shows up and notifies as usual. To check or stop a servic
 ### Seeing and cancelling jobs
 
 MindRoom Chat shows a jobs bar in the room or thread with the chat agent's running jobs, a ✕ to cancel a job, and **Stop all**.
-Jobs a subagent starts are private to it and do not appear in the bar or `!jobs`, but their approval cards still appear in the thread.
+Jobs a subagent starts do not appear in the bar or `!jobs`, but their approval cards still appear in the thread.
 A call the reply still waits for joins the bar once it has run for 5 seconds, so the many calls that end sooner never appear; a job waiting for approval or being cancelled, or one its call left running in the background, appears at once.
 The bar lists an agent's jobs only in rooms where the agent may send the `io.mindroom.background_jobs` state event, which the rooms MindRoom creates allow; elsewhere, use `!jobs`.
 The bar lists only the newest of an agent's running jobs in a room that fit in 27,000 bytes of room state.
