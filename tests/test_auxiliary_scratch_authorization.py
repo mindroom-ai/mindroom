@@ -17,6 +17,7 @@ from mindroom.agent_cli.minimal_agent import prepare_minimal_catalog
 from mindroom.agent_cli.protocol import ToolCallOperation
 from mindroom.agent_loop.spec import RunContext
 from mindroom.ai import ai_response
+from mindroom.approval.response import identify_approval_tools, plan_approval_calls
 from mindroom.approval.tool_owners import authorize_prepared_tool_call
 from mindroom.authorization import is_sender_allowed_for_responder
 from mindroom.bot_runtime_view import BotRuntimeState
@@ -67,7 +68,7 @@ from tests.auxiliary_shell_helpers import (  # noqa: F401 - pytest fixtures
     build_agent,
     route_scratch,
 )
-from tests.delegation_helpers import approval_calls_for, approval_executor
+from tests.delegation_helpers import approval_executor
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import entity_ids
 from tests.minimal_agent_fixtures import (  # noqa: F401 - pytest fixture
@@ -550,6 +551,15 @@ async def test_approved_auxiliary_shell_and_followup_use_the_rebuilt_worker(  # 
             assert not posts
             assert (paused.cli_call is not None) is minimal
             assert paused.tools[0].tool_args == initial
+            plan = await plan_approval_calls(
+                identify_approval_tools(paused, default_agent_name="code"),
+                config=config,
+                runtime_paths=paths,
+                requester_id=reply.requester_id,
+                toolkit_owners=paused.toolkit_owners,
+                room_id=reply.room_id,
+                thread_id=reply.resolved_thread_id,
+            )
             continuation = approval_continuation(
                 run_id=paused.run_id,
                 session_id=reply.session_id,
@@ -561,14 +571,7 @@ async def test_approved_auxiliary_shell_and_followup_use_the_rebuilt_worker(  # 
                 state="claimed",
                 origin=origin,
                 cli_call=paused.cli_call,
-                calls=decided_calls(
-                    approval_calls_for(
-                        paused,
-                        default_agent="code",
-                        toolkit_names={tool.tool_name: "shell" for tool in paused.tools},
-                    ),
-                    {tool.tool_call_id: True for tool in paused.tools},
-                ),
+                calls=decided_calls(plan.calls, {tool.tool_call_id: True for tool in plan.tools}),
             )
             journal = EventJournalStore.open_sqlite(tmp_path / "approval.sqlite3")
             try:
