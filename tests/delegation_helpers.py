@@ -558,7 +558,7 @@ async def respond_team(
     runtime = _delegate_runtime_context(
         config,
         runtime_paths,
-        execution_identity=identity,
+        execution_identity=replace(identity, transport_agent_name=team_name),
         agent_name=team_name,
         correlation_id=correlation_id,
     )
@@ -616,7 +616,7 @@ async def resume_team(
     runtime = _delegate_runtime_context(
         config,
         runtime_paths,
-        execution_identity=identity,
+        execution_identity=replace(identity, transport_agent_name=team_name),
         agent_name=team_name,
         correlation_id=correlation_id,
     )
