@@ -408,7 +408,7 @@ def test_a_paused_team_runs_embedded_members_become_its_member_rows(tmp_path: Pa
 
 
 def test_an_embedded_member_s_own_requirement_folds_into_its_call(tmp_path: Path) -> None:
-    """A paused team row's embedded member's delegation call keeps the id its own requirement stored, with no team copy."""
+    """The member's confirmation folds into its tool row even without a copy on the team row."""
     database = _agno_database(tmp_path, (_SESSION, "team", "squad"))
     tool = ToolExecution(tool_call_id="call", tool_name="run_subagent", requires_confirmation=True)
     embedded = _run("member", status=RunStatus.paused, parent_run_id="team", tools=[tool])
@@ -421,7 +421,7 @@ def test_an_embedded_member_s_own_requirement_folds_into_its_call(tmp_path: Path
     )
     stored = {
         **team_run.to_dict(),
-        "member_responses": [with_requirements(embedded, stored_requirement(tool, "own"))],
+        "member_responses": [with_requirements(embedded, stored_requirement(tool, "own", confirmation=True))],
         "requirements": [],
     }
     _insert_run(database, stored, run_index=0)
@@ -430,7 +430,7 @@ def test_an_embedded_member_s_own_requirement_folds_into_its_call(tmp_path: Path
 
     member = store.get_run("member")
     assert member is not None
-    assert member.tools == [replace(tool, pause_id="own")]
+    assert member.tools == [replace(tool, confirmed=True)]
 
 
 def test_a_team_row_s_copy_takes_the_embedded_member_call_its_member_s_entry_took(tmp_path: Path) -> None:
