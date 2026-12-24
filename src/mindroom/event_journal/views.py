@@ -340,10 +340,6 @@ class ConversationReadView(_HydrationMarkerView):
         """Return the newest visible event in one thread, or nothing."""
         return await self._read(reads.latest_visible_event_id, room_id=room_id, thread_id=thread_id)
 
-    async def conversation_hydration_was_truncated(self, *, room_id: str, thread_id: str | None) -> bool:
-        """Return whether a walk ran for this conversation and stopped at a ceiling."""
-        return await self._read(reads.conversation_hydration_was_truncated, room_id=room_id, thread_id=thread_id)
-
 
 class HydrationView(_MembershipEpochView, _HydrationMarkerView):
     """Building a conversation from the server and repairing one message of it."""
@@ -422,6 +418,7 @@ class HydrationView(_MembershipEpochView, _HydrationMarkerView):
         attempted_policy_rank: int = 0,
         expected_membership_epoch: int,
         expected_projection_generation: int | None = None,
+        recovery_revision: int | None = None,
     ) -> bool:
         """Install a hydration in bounded writes, then publish it once complete.
 
@@ -463,6 +460,7 @@ class HydrationView(_MembershipEpochView, _HydrationMarkerView):
             attempted_policy_rank=attempted_policy_rank,
             expected_membership_epoch=expected_membership_epoch,
             expected_projection_generation=expected_projection_generation,
+            recovery_revision=recovery_revision,
         )
 
     async def install_refetched_revision(

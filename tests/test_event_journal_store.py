@@ -5041,7 +5041,7 @@ class TestMembershipEpoch:
         )
 
         assert not await alice.conversation_is_complete(room_id=ROOM, thread_id=None)
-        assert await alice.conversation_hydration_was_truncated(room_id=ROOM, thread_id=None)
+        assert (await alice.read_conversation(room_id=ROOM, thread_id=None, limit=1)).hydration_truncated
 
     async def test_rejoining_drops_answers_the_previous_membership_never_sent(
         self,
