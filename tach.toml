@@ -3435,11 +3435,7 @@ depends_on = [
     "mindroom.approval.response",
     "mindroom.approval.tool_owners",
     "mindroom.event_journal",
-    "mindroom.history.session_context",
-    "mindroom.history.types",
-    "mindroom.llm",
     "mindroom.response_turn",
-    "mindroom.session_storage.lanes",
     "mindroom.tool_system.plugins",
     "mindroom.turn_model",
 ]
@@ -15191,7 +15187,6 @@ depends_on = [
     "mindroom.background_tasks",
 ]
 visibility = [
-    "mindroom.api.run_approvals",
     "mindroom.api.run_service",
     "mindroom.headless",
     "mindroom.orchestration.idle_compaction_runtime",

@@ -240,8 +240,8 @@ class ApiRunStore:
                     arguments_digest=call.arguments_digest,
                 )
                 assert inserted, "an API pause ID must be new"
-                if call.decision is not None:
-                    approval_calls.resolve_call(tx, key, requested=call.decision, reason=call.reason, metadata=None)
+                if (decision := call.decision) is not None:
+                    approval_calls.resolve_call(tx, key, requested=decision.value, reason=call.reason, metadata=None)
                     continue
                 number += 1
                 data = {

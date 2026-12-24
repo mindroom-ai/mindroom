@@ -18,7 +18,7 @@ from mindroom.config.agent import AgentConfig
 from mindroom.constants import resolve_runtime_paths, subagent_sessions_dir
 from mindroom.event_journal.api_runs import ApiRunStore
 from mindroom.event_journal.store import EventJournalStore
-from mindroom.llm.runs import joined_texts
+from mindroom.llm.runs import RunStatus, joined_texts
 from mindroom.session_storage.store import persist_to as store_persist_to
 from mindroom.tool_system.authoring import Toolkit, tool
 from tests.api.conftest import publish_api_config
@@ -92,7 +92,8 @@ def _pause_after_session_answer(patch: pytest.MonkeyPatch) -> None:
 
         async def saved(record: AnyRunRecord) -> None:
             await save(record)
-            await _hold()
+            if record.status is RunStatus.completed:
+                await _hold()
 
         return saved
 
@@ -219,8 +220,8 @@ async def _finish_process(root: Path, mode: str) -> None:
 async def _crash_and_restart(tmp_path: Path, mode: str) -> None:
     async with asyncio.timeout(90):
         await _kill_at_barrier(tmp_path, mode, "start")
-        if mode == "answer":
-            # The next owner is over the idle restart limit, but the answer was already saved.
+        if mode in {"answer", "approval_idle"}:
+            # Neither a retained final answer nor a retained pause may trigger a seventh attempt.
             journal = EventJournalStore.open_sqlite(tmp_path / "journal.sqlite3")
             try:
                 for _ in range(5):
@@ -305,8 +306,9 @@ async def _approval_child(root: Path, mode: str, stage: str) -> None:
     _AppendTool.path = root / "lines"
     _AppendTool.hold_second = mode == "approval_running" and stage == "start"
     _AppendTool.inside_second, _AppendTool.mode = asyncio.Event(), mode
-    turns = [calls(tool_call("append_line", "one", text="second"))] if stage == "start" else []
-    model = ScriptedModel([*turns, answer("Done")], identity=IDENTITY)
+    first = [calls(tool_call("append_line", "one", text="second"), content="Before.")] if stage == "start" else []
+    final = [] if stage != "start" and mode in {"approval_answer", "approval_idle"} else [answer("Done")]
+    model = ScriptedModel([*first, *final], identity=IDENTITY)
 
     async def stop_before_call(*_args: object, **_kwargs: object) -> tuple[str, ...]:
         await _hold()
@@ -315,8 +317,10 @@ async def _approval_child(root: Path, mode: str, stage: str) -> None:
     try:
         with pytest.MonkeyPatch.context() as patch, registered_toolkit("run_probe", _AppendTool):
             install_model_providers(patch, {"default": model})
-            if mode == "approval_saved" and stage != "restart":
+            if mode in {"approval_saved", "approval_idle"} and stage != "restart":
                 patch.setattr(run_approvals, "required_approval_tool_names", stop_before_call)
+            if mode == "approval_answer" and stage == "start":
+                _pause_after_session_answer(patch)
             await service.start()
             if stage == "start":
                 row, _ = await service.submit(PERSON, PERSON, "key", "general", "Append a line")
@@ -330,8 +334,13 @@ async def _approval_child(root: Path, mode: str, stage: str) -> None:
                     await _hold()
                 assert await service.decide(row, approval["approval_id"], "approved", None) == "accepted"
             ended = await wait_ended(service.store, row)
-            assert ended.output == "Done", ended.error
-            assert len(model.requests) == 1
+            if mode == "approval_idle":
+                assert ended.state == "failed"
+                assert ended.idle_restarts == 6
+                assert ended.error == "Stopped after 5 restarts in which no call finished"
+            else:
+                assert ended.output == "Before.\n\nDone", ended.error
+            assert len(model.requests) == (0 if mode in {"approval_answer", "approval_idle"} else 1)
     finally:
         await service.close()
         await journal.close()
@@ -367,6 +376,20 @@ async def test_exact_approval_survives_sigkill(tmp_path: Path, mode: str, restar
         )
     finally:
         await journal.close()
+
+
+@pytest.mark.asyncio
+async def test_saved_approval_obeys_idle_restart_limit(tmp_path: Path) -> None:
+    """An answered pause cannot restart forever without dispatching a call."""
+    await _crash_and_restart(tmp_path, "approval_idle")
+    assert not (tmp_path / "lines").exists()
+
+
+@pytest.mark.asyncio
+async def test_restart_after_approved_final_answer_does_not_repeat_prose(tmp_path: Path) -> None:
+    """Replaying the retained final answer must consume the prose before its approval pause too."""
+    await _crash_and_restart(tmp_path, "approval_answer")
+    assert (tmp_path / "lines").read_text().splitlines() == ["second"]
 
 
 if __name__ == "__main__":

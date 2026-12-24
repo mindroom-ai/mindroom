@@ -141,26 +141,27 @@ async def _decide(request: Request, run_id: str, approval_id: str) -> JSONRespon
     if isinstance(found, JSONResponse):
         return found
     service, row = found
-    if row.requester_id is None or not await service.store.approval_answers(run_id, (approval_id,)):
+    if row.requester_id is None:
         return error_response(404, "Approval not found")
     config = bind_current_request_snapshot(request).runtime_config
     if not service.ready or config is None:
         return error_response(503, "Run service is not ready", error_type="server_error")
-    if not agent_is_offered(row.agent, config):
-        return error_response(403, "Agent is no longer offered on /v1", code="permission_denied")
-    if (refusal := await _access(request, row.agent, row.requester_id, config)) is not None:
-        return refusal
     try:
         body = _Decision.model_validate_json(await request.body())
     except ValidationError:
         return error_response(400, "Invalid request body")
+    if not agent_is_offered(row.agent, config):
+        return error_response(403, "Agent is no longer offered on /v1", code="permission_denied")
+    if (refusal := await _access(request, row.agent, row.requester_id, config)) is not None:
+        return refusal
     outcome = await run_coroutine_until_complete(service.decide(row, approval_id, body.decision, body.reason))
     if outcome == "unowned":
         return error_response(503, "Run service is not ready", error_type="server_error")
     if outcome == "conflict":
         return error_response(409, "Approval cannot accept this decision")
-    current = await service.store.get(run_id, row.caller) if outcome == "accepted" else None
-    return error_response(404, "Approval not found") if current is None else await _public(service, current)
+    if outcome == "accepted" and (current := await service.store.get(run_id, row.caller)) is not None:
+        return await _public(service, current)
+    return error_response(404, "Approval not found")
 
 
 @router.post("/{run_id}/cancel")

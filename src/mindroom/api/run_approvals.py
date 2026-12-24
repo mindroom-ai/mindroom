@@ -6,7 +6,6 @@ import asyncio
 from contextlib import suppress
 from dataclasses import replace
 from datetime import datetime
-from functools import partial
 from time import time
 from typing import TYPE_CHECKING
 
@@ -15,11 +14,7 @@ from mindroom.approval.placement import approval_card_arguments
 from mindroom.approval.response import identify_approval_tools, plan_approval_calls
 from mindroom.approval.tool_owners import required_approval_tool_names
 from mindroom.event_journal.approval_calls import approval_arguments_digest
-from mindroom.history.session_context import create_scope_session_storage
-from mindroom.history.types import HistoryScope
-from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.response_turn import PausedAnswer, PausedRun, own_approved_calls
-from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.turn_model import ModelScope, resolve_turn_model
 
@@ -27,10 +22,11 @@ if TYPE_CHECKING:
     from mindroom.api.run_service import LiveRun
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.llm.runs import RunRecord
     from mindroom.response_turn import PausedAttempt
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
-__all__ = ["ask_for_approvals", "read_paused_record", "resume_approved_turn", "wait_for_approvals"]
+__all__ = ["ask_for_approvals", "pending_approval_ids", "resume_approved_turn", "wait_for_approvals"]
 
 
 async def ask_for_approvals(live: LiveRun, paused: PausedAttempt, config: Config, paths: RuntimePaths) -> None:
@@ -59,7 +55,7 @@ async def ask_for_approvals(live: LiveRun, paused: PausedAttempt, config: Config
                 agent_name=call.invoking_agent,
                 worker_options=tool.worker_approval_options,
             )
-            if (digest or approval_arguments_digest(arguments)) == call.arguments_digest:
+            if (digest or approval_arguments_digest(tool.tool_args)) == call.arguments_digest:
                 redacted = build_full_event_arguments(arguments, {})
                 full = redacted if redacted is not None and "__redaction_failed__" not in redacted else None
         calls.append((replace(call, tool_call_id=tool.pause_id), full))
@@ -72,19 +68,16 @@ async def wait_for_approvals(live: LiveRun) -> None:
     """Wait only on the durable deadlines and notifications from the authenticated decision route."""
     async with live.condition:
         while calls := await live.store.open_approvals(live.row.id):
-            now = time()
-            deadlines = [
-                (datetime.fromisoformat(call["expires_at"]).timestamp(), call["approval_id"]) for call in calls
-            ]
-            for deadline, approval_id in deadlines:
-                if deadline <= now:
-                    await live.decide(approval_id, "expired", None, None)
-            if (delay := min(deadline for deadline, _ in deadlines) - now) > 0:
+            call = min(calls, key=lambda call: call["expires_at"])
+            if (delay := datetime.fromisoformat(call["expires_at"]).timestamp() - time()) > 0:
                 with suppress(TimeoutError):
                     await asyncio.wait_for(live.condition.wait(), delay)
+            elif await live.decide(call["approval_id"], "expired", None, None) == "unowned":
+                raise asyncio.CancelledError
 
 
-def _pending_ids(record: RunRecord) -> dict[str, str]:
+def pending_approval_ids(record: RunRecord) -> dict[str, str]:
+    """Map durable pause IDs to the provider IDs in this particular batch."""
     ids = {}
     for requirement in record.requirements:
         if requirement.needs_confirmation:
@@ -92,31 +85,6 @@ def _pending_ids(record: RunRecord) -> dict[str, str]:
             assert tool.pause_id is not None
             ids[tool.pause_id] = tool.tool_call_id
     return ids
-
-
-async def read_paused_record(
-    live: LiveRun,
-    config: Config,
-    paths: RuntimePaths,
-    identity: ToolExecutionIdentity,
-) -> RunRecord | None:
-    """Recover only the newest attempt, and only if the whole pause has its journal rows."""
-    open_store = partial(
-        create_scope_session_storage,
-        scope=HistoryScope("agent", identity.agent_name),
-        config=config,
-        runtime_paths=paths,
-        execution_identity=identity,
-    )
-    records = await run_session_storage_operation(
-        open_store,
-        lambda store: store.list_runs(live.row.session_id),
-        session_id=live.row.session_id,
-    )
-    if not records or not isinstance(record := records[-1], RunRecord) or record.status is not RunStatus.paused:
-        return None
-    ids = _pending_ids(record)
-    return record if ids and len(await live.store.approval_answers(live.row.id, tuple(ids))) == len(ids) else None
 
 
 async def resume_approved_turn(
@@ -127,7 +95,7 @@ async def resume_approved_turn(
     identity: ToolExecutionIdentity,
 ) -> PausedRun:
     """Translate pause IDs back to the provider calls of this attempt and check current toolkit access."""
-    ids = _pending_ids(record)
+    ids = pending_approval_ids(record)
     answers = await live.store.approval_answers(live.row.id, tuple(ids))
     assert len(answers) == len(ids)
     assert all(call.decision is not None for call in answers)
@@ -141,14 +109,10 @@ async def resume_approved_turn(
         execution_identity=identity,
         delegation_depth=0,
     )
+    scope = ModelScope(entity=identity.agent_name, explicit=record.model_name)
     return PausedRun(
         record=record,
-        model=resolve_turn_model(
-            config,
-            paths,
-            ModelScope(entity=identity.agent_name, explicit=record.model_name),
-            None,
-        ),
+        model=resolve_turn_model(config, paths, scope, None),
         calls=calls,
         required_tool_names=required,
         answer=PausedAnswer(text=record.content or ""),

@@ -11,6 +11,7 @@ import pytest
 from mindroom.ai_runtime import EMPTY_RESPONSE_NOTICE
 from mindroom.api.app_state import app_state
 from mindroom.api.run_service import RunService
+from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.agent import AgentConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.main import Config
@@ -539,3 +540,46 @@ async def test_run_delegates_inline(tmp_path: Path, monkeypatch: pytest.MonkeyPa
             assert "read_file" not in {tool.name for tool in model.requests[1].tools}
             events = await service.store.events(row.id, 0)
             assert [e.data["tool"] for e in events if e.kind == "tool_started"] == ["run_subagent"]
+
+
+@pytest.mark.asyncio
+async def test_waiting_owner_retires_on_refused_expiry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The old turn stops at its deadline without expiring the new owner's approval."""
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "data")
+    config = gated_run_config(timeout_days=0.00002)
+    model = ScriptedModel([calls(tool_call("read_file", "a", path="note"))], identity=IDENTITY)
+    install_model_providers(monkeypatch, {"default": model})
+    async with api_run_runtime(tmp_path, paths, config=config) as (_, journal, service):
+        with registered_probe_tools():
+            await service.start()
+            row, _ = await service.submit(PERSON, PERSON, None, "general", "Read the note")
+            live = service.live(row.id)
+            assert live is not None
+            (approval,) = await wait_approvals(journal.api_runs, row)
+            (claimed,) = await journal.api_runs.take_over("new")
+            assert await asyncio.wait((live.task,), timeout=5) == ({live.task}, set())
+            assert live.turn.cancelled()
+            assert await journal.api_runs.get(row.id, row.caller) == claimed
+            assert await journal.api_runs.open_approvals(row.id) == [approval]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
+async def test_access_loss_after_pause_retains_cost(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Not executing the approved call does not discard the cost of reaching the pause."""
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "data")
+    config = gated_run_config()
+    config.agents["general"].access = ResponderAccessConfig(users=[PERSON])
+    model = ScriptedModel([calls(tool_call("read_file", "a", path="note"), metrics=usage(100, 20))], identity=IDENTITY)
+    install_model_providers(monkeypatch, {"default": model})
+    async with api_run_runtime(tmp_path, paths, config=config) as (app, journal, service):
+        with registered_probe_tools():
+            await service.start()
+            row, _ = await service.submit(PERSON, PERSON, None, "general", "Read the note")
+            (approval,) = await wait_approvals(journal.api_runs, row)
+            config.agents["general"].access = ResponderAccessConfig(users=["@other:example.org"])
+            publish_api_config(app, config)
+            assert await service.decide(row, approval["approval_id"], "approved", None) == "accepted"
+            ended = await wait_ended(journal.api_runs, row)
+            assert (ended.state, ended.error) == ("failed", "Requester is no longer authorized for the agent")
+            assert ended.cost_usd == pytest.approx(0.00014)
