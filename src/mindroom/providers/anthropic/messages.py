@@ -681,7 +681,7 @@ class ClaudeProvider:
             cache_system_prompt=settings.cache_system_prompt and overrides.prompt_cache,
             automatic_breakpoint=settings.effective_cache_control() is not None,
             prompt_cache_ttl=overrides.prompt_cache_ttl,
-            before_turn=conversation.cache_anchor_turn,
+            anchor_turn=conversation.cache_anchor_turn,
         )
         if overrides.plain_text:
             _drop_output_format(body)

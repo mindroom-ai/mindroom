@@ -3832,7 +3832,7 @@ def _message_breakpoints(body: dict[str, Any]) -> tuple[list[tuple[str, Any]], l
 
 
 def _cached_message_prefixes(wire: Wire) -> list[int]:
-    """Read the longest stored prefix within 20 blocks of a marker, then write at the new markers."""
+    """Read the longest stored prefix among the 20 positions each marker checks, then write at the new markers."""
     entries: set[str] = set()
     reads: list[int] = []
     for index in range(len(wire.requests)):
@@ -3840,7 +3840,7 @@ def _cached_message_prefixes(wire: Wire) -> list[int]:
         prefixes = [json.dumps(blocks[:end], sort_keys=True) for end in range(len(blocks) + 1)]
         reads.append(
             max(
-                (end for mark in markers for end in range(max(0, mark - 20), mark + 1) if prefixes[end] in entries),
+                (end for mark in markers for end in range(max(0, mark - 19), mark + 1) if prefixes[end] in entries),
                 default=0,
             ),
         )
@@ -3982,7 +3982,7 @@ async def test_a_claude_fallback_leaves_the_primary_routes_cache_boundary_behind
     messages[-2] = replace(messages[-2], content="Edited middle request.")
     messages.append(Message(role="user", content="Follow-up."))
     await run_loop(agent, messages)
-    assert _message_breakpoints(primary_wire.body())[1] == [1, 5]
+    assert _message_breakpoints(primary_wire.body())[1] == [2, 5]
     assert _message_breakpoints(fallback_wire.body())[1] == [4, 5]
     assert messages[-1].meta.attempt_rewritten
     assert messages[-1].meta.request_identity is None

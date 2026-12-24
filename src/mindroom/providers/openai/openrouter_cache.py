@@ -122,7 +122,7 @@ def request_kwargs_with_prompt_cache(
         candidates,
         cache_control,
         MESSAGE_RUNG_COUNT,
-        before_turn=anchor,
+        anchor_turn=anchor,
     )
     prepared_kwargs = {**request_kwargs, "messages": prepared}
 

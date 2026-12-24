@@ -105,15 +105,16 @@ def mark_message_cache_rungs(
     cache_control: dict[str, str],
     rung_budget: int,
     *,
-    before_turn: int | None = None,
+    anchor_turn: int | None = None,
 ) -> list[Any]:
     """Return a copy of the messages with the newest cacheable block of up to ``rung_budget`` trailing messages marked.
 
-    Normally mark at most one block per message, scanning from the end. With two rungs, put the older one before
-    the anchor turn if both sides can be marked. An existing marker occupies a rung. The input is never mutated.
+    Normally mark at most one block per message, scanning from the end. With two rungs, put the older one at
+    the anchor turn or before it if both sides can be marked. An existing marker occupies a rung. The input is never
+    mutated.
     """
-    if before_turn is not None and rung_budget == MESSAGE_RUNG_COUNT:
-        before, after = messages[:before_turn], messages[before_turn:]
+    if anchor_turn is not None and rung_budget == MESSAGE_RUNG_COUNT:
+        before, after = messages[: anchor_turn + 1], messages[anchor_turn + 1 :]
         newest = mark_message_cache_rungs(after, cache_control, 1)
         if newest != after and (earlier := mark_message_cache_rungs(before, cache_control, 1)) != before:
             return [*earlier, *newest]
