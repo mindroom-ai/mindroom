@@ -27,8 +27,18 @@ if TYPE_CHECKING:
 _RUN = r"""
 import json
 import sys
+from dataclasses import replace
 from pathlib import Path
 from pytest import MonkeyPatch
+from mindroom.agents import create_agent
+from mindroom.tool_jobs.execution_authority import JobCall, authorized_tool_call, check_current_execution_authority
+from mindroom.tool_jobs.instances import get_background_runtime
+from mindroom.tool_system.context_scope import get_detached_requester_context
+from mindroom.tool_system.invocation import ToolCallContext
+from mindroom.tool_system.plugins import config_plugins
+from mindroom.tool_system.runtime_context import current_execution_identity
+from mindroom.turn_model import TurnModel
+from mindroom.workers.models import WorkerSandboxConfig
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.support.plugins import write_generation_probe_plugin
 from tests.support.turn_mocks import install_model_providers
@@ -48,6 +58,26 @@ manifest.write_text(json.dumps({**json.loads(manifest.read_text()), 'lifecycle_m
     "    Path('plugin-started').touch()\n    yield\n    Path('plugin-stopped').touch()\n"
 )
 
+async def check_sandbox_grant():
+    authority = get_detached_requester_context()
+    parent = current_execution_identity()
+    assert authority is not None and parent is not None
+    paths, config = authority.runtime_paths, authority.config
+    child = replace(parent, agent_name='worker', transport_agent_name=parent.agent_name)
+    build = create_agent(
+        'worker', config, paths, child, knowledge=None, provider=model,
+        model=TurnModel('default', 'default', None, False), plugins=config_plugins(config, paths),
+        delegation_depth=1, worker_sandbox=WorkerSandboxConfig(),
+    )
+    assert get_background_runtime(paths) is None
+    tool = build.tool_jobs.tools['run_shell_command']
+    assert tool.sandboxed
+    call = JobCall(tool=tool, arguments={'args': 'true'}, team=False, context=ToolCallContext(
+        run_id='sandbox-check', session_id=child.session_id, user_id=child.requester_id,
+    ))
+    with authorized_tool_call(child, call):
+        check_current_execution_authority()
+
 async def tool_results():
     results = {message.tool_call_id: str(message.content) for message in model.requests[-1].messages
                if message.role == 'tool'}
@@ -55,7 +85,7 @@ async def tool_results():
     assert 'mcp:hello' in results['mcp']
 
 model = ScriptedModel([
-    calls(tool_call('which_generation', 'plugin'), tool_call('echo_echo', 'mcp', text='hello')),
+    [Await(check_sandbox_grant), *calls(tool_call('which_generation', 'plugin'), tool_call('echo_echo', 'mcp', text='hello'))],
     [Await(tool_results), *answer('Tools worked.')],
     answer('New agent.'),
 ])
@@ -97,10 +127,11 @@ def test_no_matrix_serves_tools_reloads_and_stops(tmp_path: Path) -> None:  # no
         "memory": {"backend": "none"},
         "plugins": ["./plugins/echo"],
         "mcp_servers": {"echo": {"transport": "stdio", "command": sys.executable, "args": [str(mcp_script)]}},
-        "agents": {},
+        "background_tool_jobs": {"enabled": True},
     }
     agent = {"display_name": "Echo", "tools": [GENERATION_PROBE_TOOL, "mcp_echo"], "include_default_tools": False}
-    settings["agents"] = {"old": agent}
+    worker = {"display_name": "Worker", "worker_scope": "user_agent", "tools": ["shell"], "worker_tools": ["shell"]}
+    settings["agents"] = {"old": agent, "worker": worker}
     config.write_text(json.dumps(settings))
     log = tmp_path / "run.log"
     checkout = Path(__file__).resolve().parents[1]
@@ -140,6 +171,7 @@ def test_no_matrix_serves_tools_reloads_and_stops(tmp_path: Path) -> None:  # no
                 "MINDROOM_AUTO_BUILD_FRONTEND": "0",
                 "OPENAI_API_KEY": "unused",
                 "OPENAI_COMPAT_API_KEYS": "test-key",
+                "OPENAI_COMPAT_API_KEY_REQUESTERS": '{"test-key":"@operator:localhost"}',
                 "MINDROOM_API_KEY": "test-key",
             },
         )
@@ -176,7 +208,7 @@ def test_no_matrix_serves_tools_reloads_and_stops(tmp_path: Path) -> None:  # no
                 assert initial.status_code == 200, initial.text
                 assert initial.json()["choices"][0]["message"]["content"] == "Tools worked."
 
-                settings["agents"] = {"new": agent}
+                settings["agents"] = {"new": agent, "worker": worker}
                 edited = config.with_suffix(".new")
                 edited.write_text(json.dumps(settings))
                 edited.replace(config)
