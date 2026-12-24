@@ -7,7 +7,7 @@ export function PaintedHouse() {
         <source media="(min-width: 40rem)" srcSet="/house/day.avif" />
         <img
           src="/house/day-tall.avif"
-          alt="A painted house by the sea, open like a dollhouse, in the shape of the M in MindRoom’s logo: two towers of lit rooms, with a golden library hanging between them"
+          alt="A painted house of glass and timber by the sea, in the shape of the M in MindRoom’s logo: two towers of lit rooms, with a golden library hanging between them"
           fetchPriority="high"
           className={`${imageClass} dark:opacity-0 motion-safe:dark:transition-opacity motion-safe:dark:delay-1200 motion-safe:dark:duration-0`}
         />

@@ -527,7 +527,7 @@ export default function LandingPage() {
         </div>
       </nav>
 
-      <section className="paint relative -mt-[72px] overflow-hidden bg-[#b5a0cc] dark:bg-[#111b42]">
+      <section className="paint relative -mt-[72px] overflow-hidden bg-[#bfaad6] dark:bg-[#17204a]">
         <div className="relative flow-root lg:min-h-[max(49.5vw,min(100svh_-_62px,72vw))]">
           <div className={`${containerClass} relative z-10`}>
             <div className="pt-28 lg:w-[min(590px,42vw)] lg:pb-10">
@@ -556,7 +556,7 @@ export default function LandingPage() {
           </div>
           <PaintedHouse />
         </div>
-        <div className="paint bg-[#2f5566] text-[0.9375rem] font-[550] text-cream [--focus-ring:var(--color-cream)] dark:bg-[#0d1d36]">
+        <div className="paint bg-[#2f5566] text-[0.9375rem] font-[550] text-cream [--focus-ring:var(--color-cream)] dark:bg-[#0c2446]">
           <div className={`${containerClass} flex flex-wrap items-center justify-between gap-x-7 gap-y-2 pt-[18px] pb-[22px]`}>
             <ul className="flex flex-wrap gap-x-7 gap-y-2">
               {heroFacts.map((fact) => <li key={fact}>{fact}</li>)}
