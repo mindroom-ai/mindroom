@@ -21,10 +21,13 @@ from mindroom.ai_policy import team_ai_policy_scope, with_ai_policy_scope
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.delegation.execution import delegation_call_job
 from mindroom.delegation.state import DelegationExecutor
+from mindroom.hooks.enrichment import render_enrichment_block
 from mindroom.knowledge.utils import resolve_agent_knowledge_access_async
+from mindroom.llm.messages import render_transient_context
 from mindroom.loop_hooks import HookTurn, agent_loop_hooks
 from mindroom.prompt_templates import openai_compat_identity, render_prompt_template
 from mindroom.providers import registry as provider_registry
+from mindroom.run_metadata_keys import SILENT_SCHEDULE_DELIVERY_ENRICHMENT_KEY
 from mindroom.system_prompt import render_session_context
 from mindroom.teams.formation import (
     not_materializable_team_agents_message,
@@ -50,6 +53,7 @@ if TYPE_CHECKING:
     from mindroom.history.session_context import ScopeSessionContext
     from mindroom.history.types import ResolvedHistorySettings
     from mindroom.hooks.registry import HookRegistry
+    from mindroom.hooks.types import EnrichmentItem
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
     from mindroom.knowledge.search import AgentKnowledge
     from mindroom.knowledge.utils import KnowledgeAvailabilityDetail
@@ -403,6 +407,7 @@ def build_team_spec(
     configured_team_name: str | None,
     timezone: str,
     system_enrichment: str = "",
+    transient_enrichment_items: Sequence[EnrichmentItem] = (),
     owner_tool_offers: tuple[OwnerToolOffer, ...] = (),
 ) -> BuiltTeam:
     """Build the team the leader loop runs: its model, prompt, job controls, call budget, and members.
@@ -460,8 +465,14 @@ def build_team_spec(
         tool_instructions=toolkit_instructions(leader.toolkits),
         turn_context=turn_context,
     )
+    quiet_items = [item for item in transient_enrichment_items if item.key == SILENT_SCHEDULE_DELIVERY_ENRICHMENT_KEY]
     return BuiltTeam(
-        spec=TeamSpec(leader=replace(leader, system_messages=system_messages), mode=mode, members=team_members),
+        spec=TeamSpec(
+            leader=replace(leader, system_messages=system_messages),
+            mode=mode,
+            members=team_members,
+            member_task_context=render_transient_context((render_enrichment_block(quiet_items),)),
+        ),
         history_settings=team_scope.history_settings,
         timezone=timezone,
         leader_middleware=() if jobs is None else jobs.middleware,

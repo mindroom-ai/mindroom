@@ -21,7 +21,11 @@ from mindroom.matrix_content_keys import SILENT_SCHEDULE_NO_REPLY_TOKEN
 from mindroom.memory.prompting import strip_user_turn_time_prefix
 from mindroom.personal_status.store import read_status
 from mindroom.requester_identity import canonical_human_requester_id
-from mindroom.run_metadata_keys import ABSENT_MENTIONED_ENTITIES_ENRICHMENT_KEY, MATRIX_MESSAGE_TARGET_ENRICHMENT_KEY
+from mindroom.run_metadata_keys import (
+    ABSENT_MENTIONED_ENTITIES_ENRICHMENT_KEY,
+    MATRIX_MESSAGE_TARGET_ENRICHMENT_KEY,
+    SILENT_SCHEDULE_DELIVERY_ENRICHMENT_KEY,
+)
 from mindroom.teams.presentation import strip_team_display
 from mindroom.timestamp_formatting import format_timestamp_ms
 from mindroom.tool_system.events import strip_matching_visible_tool_markers
@@ -326,7 +330,7 @@ def with_silent_schedule_delivery(
     envelope: MessageEnvelope,
 ) -> tuple[EnrichmentItem, ...]:
     """Append quiet-delivery guidance, as a ``persist=False`` item, only for silent wakes."""
-    enrichment_key = "silent_schedule_delivery"
+    enrichment_key = SILENT_SCHEDULE_DELIVERY_ENRICHMENT_KEY
     if not envelope.origin.silent:
         return tuple(items)
     filtered_items = tuple(item for item in items if item.key != enrichment_key)
@@ -336,9 +340,9 @@ def with_silent_schedule_delivery(
             key=enrichment_key,
             minimal_required=True,
             text=(
-                f"Return exactly {SILENT_SCHEDULE_NO_REPLY_TOKEN} when this check completes "
-                "routinely without findings. Report findings or failures normally, and do not include "
-                f"{SILENT_SCHEDULE_NO_REPLY_TOKEN} with a report."
+                f"For the automated message just before this guidance, return exactly {SILENT_SCHEDULE_NO_REPLY_TOKEN} "
+                "if the check completes routinely without findings. Report findings or failures normally without "
+                f"{SILENT_SCHEDULE_NO_REPLY_TOKEN}."
             ),
             persist=False,
         ),

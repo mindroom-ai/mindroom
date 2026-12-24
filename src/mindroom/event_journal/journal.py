@@ -28,6 +28,7 @@ from mindroom.event_journal.history_recovery import (
 from mindroom.logging_config import get_logger
 from mindroom.matrix_content_keys import ROUTE_REVISION_KEY
 from mindroom.matrix_identifiers import storable_matrix_id
+from mindroom.redaction import MAX_CANONICAL_JSON_INTEGER
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.turn_restrictions import TurnRestrictions, from_legacy_hook_source, parse_turn_restrictions
 
@@ -249,17 +250,20 @@ def _require_matching_semantic_event(
     )
     if row is None:
         raise IngestionBatchIntegrityError
-    envelope = tuple(row[column] for column in ("room_id", "sender", "origin_server_ts"))
-    if tuple(map(type, envelope)) != (str, str, int) or envelope != (
-        event.room_id,
-        event.sender,
-        event.origin_server_ts,
-    ):
+    room_id, sender, origin_server_ts = (row[column] for column in ("room_id", "sender", "origin_server_ts"))
+    # nio caps timestamps since 1.4.14, but a row stored before that can hold a larger one.
+    if (type(room_id), type(sender), type(origin_server_ts)) != (str, str, int) or (
+        room_id,
+        sender,
+        min(origin_server_ts, MAX_CANONICAL_JSON_INTEGER),
+    ) != (event.room_id, event.sender, event.origin_server_ts):
         raise IngestionBatchIntegrityError
     # An opaque history marker identifies an envelope, whose encrypted kind
     # and thread are unknown. It never owns a callback or becomes actionable.
+    # A redacted membership event still arrives, without any thread relation.
     if EventKind.OPAQUE_HISTORY not in (row["kind"], event.kind) and (
-        row["kind"] != event.kind.value or decode_thread_id(row["thread_id"]) != event.thread_id
+        row["kind"] != event.kind.value
+        or (event.kind is not EventKind.ROOM_LIFECYCLE and decode_thread_id(row["thread_id"]) != event.thread_id)
     ):
         raise IngestionBatchIntegrityError
     return row
