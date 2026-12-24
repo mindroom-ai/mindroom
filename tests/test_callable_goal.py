@@ -65,9 +65,10 @@ from mindroom.response_turn import (
 from mindroom.run_metadata_keys import MATRIX_SOURCE_EVENT_IDS_METADATA_KEY
 from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.session_storage.agent_storage import create_session_storage
+from mindroom.tool_jobs.control import JobControl, job_control_context
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.turn_continuation import TURN_CONTINUATION_LIMIT
-from mindroom.turn_restrictions import NO_TOOLS_DENIAL_MESSAGE, TurnRestrictions
+from mindroom.turn_restrictions import DENY_ALL, NO_TOOLS_DENIAL_MESSAGE, TurnRestrictions
 from tests.approval_continuation_helpers import (
     approval_continuation,
     resumed_approval,
@@ -306,32 +307,35 @@ async def _publish_goal_proposal(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("wildcard_rule", [False, True])
-async def test_an_automated_turn_cannot_ask_for_goal_approval(
+@pytest.mark.parametrize("case", ["scheduled", "wildcard-approval", "denies-all", "inside-job"])
+async def test_a_turn_without_goal_authority_refuses_without_a_card(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     card_publication: Callable[[AgentBot], asyncio.Queue[tuple[int, dict[str, object]]]],
-    *,
-    wildcard_rule: bool,
+    case: str,
 ) -> None:
-    """The advertised tool refuses an automated goal proposal without asking anybody to approve it."""
+    """The tool surface stays available without granting authority to propose a goal."""
     bot = await _streaming_bot(tmp_path)
-    if wildcard_rule:
+    if case == "wildcard-approval":
         bot.config.tool_approval = ToolApprovalConfig(rules=[ApprovalRuleConfig(match="*", action="require_approval")])
     cards = card_publication(bot)
     model = ScriptedModel([calls(tool_call("start_goal", "proposal", goal="Check the deployment.")), answer("Done.")])
     install_model_providers(monkeypatch, {"default": model})
     request = _plain_request(_target())
-    origin = message_origin(source_kind=SCHEDULED_SOURCE_KIND)
+    origin = request.response_envelope.origin
+    if case in {"scheduled", "wildcard-approval"}:
+        origin = message_origin(source_kind=SCHEDULED_SOURCE_KIND)
+    elif case == "denies-all":
+        origin = replace(origin, restrictions=DENY_ALL)
     request = replace(request, response_envelope=replace(request.response_envelope, origin=origin))
     runner = unwrap_extracted_collaborator(bot._response_runner)
 
-    assert await runner.generate_response(request) == Owned()
+    with job_control_context(JobControl()) if case == "inside-job" else nullcontext():
+        assert await runner.generate_response(request) == Owned()
     first, second = model.requests
     assert "start_goal" in offered_tools(first)
     assert any(
-        "This turn cannot start a goal. A person has to ask for it in a message." in m.get_content_string()
-        for m in second.messages
+        "This turn cannot start a goal. Continue without one." in m.get_content_string() for m in second.messages
     )
     assert cards.empty()
     assert await bot.journal_principal().goals.get(request.room_id, request.thread_id) is None
@@ -944,7 +948,7 @@ async def test_goal_proposal_is_refused_at_the_continuation_limit(
         )
     [first, last] = model.requests
     assert "start_goal" in offered_tools(first)
-    assert any("This turn cannot start a goal." in m.get_content_string() for m in last.messages)
+    assert any("This turn cannot start a goal. Continue without one." in m.get_content_string() for m in last.messages)
 
 
 @pytest.mark.asyncio

@@ -120,7 +120,7 @@ START_GOAL_TOOL_OFFER = OwnerToolOffer(
 
 
 def _refuse_goal_start(goal: str) -> ToolOutcome:  # noqa: ARG001 - same parameters as the real goal tool
-    return ToolOutcome(content="This turn cannot start a goal. A person has to ask for it in a message.", is_error=True)
+    return ToolOutcome(content="This turn cannot start a goal. Continue without one.", is_error=True)
 
 
 _GOAL_START_TOOLKIT = START_GOAL_TOOL_OFFER.toolkit

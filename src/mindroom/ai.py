@@ -138,7 +138,6 @@ from mindroom.run_storage import (
     without_terminal_record,
 )
 from mindroom.timing import DispatchPipelineTiming, emit_timing_event, timed, timed_block, timing_scope
-from mindroom.tool_jobs.control import job_owns_execution
 from mindroom.tool_jobs.execution import offered_definitions
 from mindroom.tool_jobs.notices import turn_start_job_context_messages
 from mindroom.tool_jobs.settings import background_tool_jobs_enabled
@@ -1020,10 +1019,8 @@ def _goal_start_offer(ctx: ResponseTurnContext) -> OwnerToolOffer | None:
         return START_GOAL_TOOL_OFFER
     identity = ctx.execution_identity
     matrix_reply = ctx.room_id is not None and identity is not None and identity.channel == "matrix"
-    if matrix_reply and ctx.supports_native_tool_approval and ctx.delegation_depth == 0 and not job_owns_execution():
-        runtime = get_tool_runtime_context()
-        if runtime is None or not (runtime.turn_restrictions.no_tools or runtime.turn_restrictions.denies_all):
-            return REFUSED_GOAL_START_TOOL_OFFER
+    if matrix_reply and ctx.supports_native_tool_approval and ctx.delegation_depth == 0:
+        return REFUSED_GOAL_START_TOOL_OFFER
     return None
 
 
