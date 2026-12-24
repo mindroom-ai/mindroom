@@ -36,11 +36,11 @@ SESSION_COLUMNS = tuple(_SESSION_COLUMN_TYPES)
 _SESSION_COLUMN_SQL = ", ".join(f"{column} {column_type}" for column, column_type in _SESSION_COLUMN_TYPES.items())
 # The layout version ``<sessions>_log_meta`` records: 2 for storage v2, 3 once an agent's session rows name that agent
 # (``legacy_agent_session_owners``), 4 once the meta row names the database's owner and each session row holds its
-# state in a column of its own (``legacy_session_columns``), 5 once every delegation child its runs' metadata holds has
-# the current shape (``delegation.legacy_snapshots``), 6 once the paused runs earlier releases stored are rewritten
-# (``legacy_paused_runs``), 7 once each session row holds its owner's history state in one metadata value
-# (``legacy_scope_metadata``) and the usage ledger holds the usage each session's stored totals counted beyond it
-# (``legacy_usage_totals``), and 8 once each paused call is stored once, as its tool row (``legacy_run_requirements``).
+# state in a column of its own (``legacy_session_columns``), 5 for a rewrite of run metadata nothing reads any more, 6
+# once the paused runs earlier releases stored are rewritten (``legacy_paused_runs``), 7 once each session row holds its
+# owner's history state in one metadata value (``legacy_scope_metadata``) and the usage ledger holds the usage each
+# session's stored totals counted beyond it (``legacy_usage_totals``), and 8 once each paused call is stored once, as
+# its tool row (``legacy_run_requirements``).
 LOG_VERSION = 8
 # The first version whose meta row names the database's owner.
 OWNER_VERSION = 4

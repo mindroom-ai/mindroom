@@ -10,13 +10,12 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from mindroom.approval.recovery import ApprovalRecovery
 from mindroom.delivery_gateway import DeliveryGateway
 from mindroom.event_journal.approval_calls import ApprovalCall, CallKey
 from mindroom.event_journal.approval_cards import ApprovalCardReservation, ApprovalDecisionMetadata
 from mindroom.event_journal.approval_continuations import ApprovalContinuation, ApprovalFailure
 from mindroom.event_journal.approval_store import ApprovalStore
-from mindroom.event_journal.store import EventJournalStore, PrincipalStore
+from mindroom.event_journal.store import EventJournalStore
 from mindroom.reply_lifecycle import ApprovalFailureKind
 from tests.approval_continuation_helpers import admit_approval_source, approval_continuation
 from tests.reply_span_helpers import paused_for_approval
@@ -65,35 +64,9 @@ def _settling(
             "mindroom.approval.continuation_runner.prepare_approval_failure",
             new=AsyncMock(return_value=continuation),
         ),
-        patch("mindroom.approval.continuation_runner.cancel_approval_delegations", new=cancel_children),
         patch.object(runner.deps.replies, "finish_approval", new=AsyncMock(side_effect=finish)),
     ):
         yield runner.approvals, cancel_children
-
-
-@pytest.mark.asyncio
-async def test_source_failure_cancels_children_before_finishing(tmp_path: Path) -> None:
-    """A stopped approval cannot leave paused child records after its source is released."""
-    continuation = _continuation()
-    order: list[str] = []
-
-    async def cancel(*_args: object, **_kwargs: object) -> None:
-        order.append("children")
-
-    async def finish(_approval_id: str) -> bool:
-        order.append("source")
-        return True
-
-    with _settling(tmp_path, continuation, finish=finish, cancel=cancel) as (approvals, cancel_children):
-        assert await approvals._settle(continuation, ApprovalFailure(ApprovalFailureKind.USER_STOP))
-        cancel_children.assert_awaited_once_with(
-            continuation,
-            config=approvals.deps.runtime.config,
-            runtime_paths=approvals.deps.runtime_paths,
-            reason=ApprovalFailure(ApprovalFailureKind.USER_STOP).reason,
-        )
-
-    assert order == ["children", "source"]
 
 
 async def _denial_of_a_failing_replys_card(tmp_path: Path, failure: ApprovalFailure) -> str:
@@ -200,36 +173,3 @@ async def test_failure_reply_is_marked_interrupted(tmp_path: Path, failure: Appr
         assert await approvals._settle(continuation, failure)
 
     assert write_note.await_args.kwargs["note"] == note
-
-
-@pytest.mark.asyncio
-async def test_unavailable_owner_cancels_children_before_discarding() -> None:
-    """Startup cleanup must settle descendants even when their owning bot cannot start."""
-    continuation = _continuation()
-    order: list[str] = []
-
-    async def cancel(_continuation: ApprovalContinuation, _reason: str) -> None:
-        order.append("children")
-
-    async def discard(*_args: object, **_kwargs: object) -> tuple[object, ...]:
-        order.append("source")
-        return ()
-
-    store = MagicMock(spec=PrincipalStore)
-    store.approvals.approval_continuation = AsyncMock(return_value=continuation)
-    store.load_matrix_delivery = AsyncMock(return_value=None)
-    store.approvals.discard_unavailable_approval_continuation = AsyncMock(side_effect=discard)
-    journal = MagicMock(spec=EventJournalStore)
-    journal.principal.return_value = store
-    notice_store = MagicMock(spec=PrincipalStore)
-    notice_store.principal_id = "router@test"
-    recovery = ApprovalRecovery(
-        deliver_unavailable_notice=AsyncMock(return_value=notice_store),
-        journal_provider=lambda: journal,
-    )
-    recovery.cancel_delegations = AsyncMock(side_effect=cancel)
-    with patch("mindroom.approval.recovery.prepare_approval_failure", new=AsyncMock(return_value=continuation)):
-        assert await recovery._discard_unavailable("leader@test", continuation, "owner removed")
-
-    assert order == ["children", "source"]
-    recovery.cancel_delegations.assert_awaited_once_with(continuation, "owner removed")

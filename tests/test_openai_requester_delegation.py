@@ -21,12 +21,17 @@ from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.budgets import BudgetsConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, ModelPricing
-from mindroom.constants import resolve_runtime_paths
+from mindroom.constants import resolve_runtime_paths, subagent_sessions_dir
 from mindroom.custom_tools.delegate import DelegateTools
 from mindroom.llm.provider import TextDelta
 from mindroom.routing_judgment import ResponderSelection
-from mindroom.tool_system.context_scope import get_detached_requester_context, get_tool_runtime_context
-from mindroom.tool_system.worker_routing import agent_workspace_root_path
+from mindroom.tool_system.context_scope import (
+    detached_requester_context,
+    get_detached_requester_context,
+    get_tool_runtime_context,
+)
+from mindroom.tool_system.runtime_context import DetachedRequesterContext, detached_tool_scope
+from mindroom.tool_system.worker_routing import ToolExecutionIdentity, agent_workspace_root_path
 from tests.access_schema_support import membership_index
 from tests.api.conftest import publish_api_config
 from tests.budget_helpers import budget_monitor_with_spend
@@ -45,7 +50,6 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.response_turn import ResponseTurnContext
     from mindroom.tool_system.tool_function import ToolOutcome
-    from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 
 @dataclass
@@ -120,6 +124,28 @@ def api(tmp_path: Path) -> Iterator[_ApiHarness]:
     publish_api_config(app, config)
     with TestClient(app) as client:
         yield _ApiHarness(client, config, runtime_paths)
+
+
+@pytest.mark.asyncio
+async def test_api_cannot_start_a_minimal_subagent_without_a_cli_endpoint(api: _ApiHarness) -> None:
+    """A permitted API requester gets the mode refusal before a child is reserved."""
+    identity = ToolExecutionIdentity("openai_compat", "leader", "@alice:example.org", None, None, None, "reply")
+    authority = DetachedRequesterContext(
+        requester_id="@alice:example.org",
+        config=api.config,
+        runtime_paths=api.runtime_paths,
+        agent_reply_memberships=membership_index(api.config, {}),
+        config_provider=lambda: api.config,
+        budget_monitor=None,
+    )
+    with detached_requester_context(authority), detached_tool_scope(identity):
+        result = await _delegate_tools(api, identity).run_subagent("Inspect", agent_name="specialist", minimal=True)
+
+    assert (
+        "minimal mode requires an active Matrix conversation context or a headless CLI endpoint"
+        in direct_failure_text(result)
+    )
+    assert not list(subagent_sessions_dir(api.runtime_paths).glob("*.json"))
 
 
 @pytest.mark.parametrize("stream", [False, True])

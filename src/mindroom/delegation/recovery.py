@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING, Literal
 
 from mindroom.delegation.background import delegation_child
 from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost
-from mindroom.delegation.hooks import after_delegation
 from mindroom.delegation.lifecycle import (
     DelegationPendingError,
     finish_child_turn,
@@ -25,11 +24,9 @@ from mindroom.delegation.sessions import (
     subagent_recovery_lock,
 )
 from mindroom.delegation.state import (
-    DELEGATION_STATE_KEY,
     RESTART_INTERRUPTION_REASON,
     TERMINAL_CHILD_STATUSES,
     DelegationChild,
-    DelegationState,
     child_execution_identity,
     child_scope,
     interrupted_by_restart,
@@ -43,9 +40,7 @@ from mindroom.delegation.storage import (
 )
 from mindroom.event_journal.tool_jobs import TERMINAL_STATUSES
 from mindroom.history.run_checkpoint import checkpoint_has_settled_usage, is_recovered_run, recover_interrupted_run
-from mindroom.history.session_context import create_scope_session_storage
 from mindroom.history.storage import new_scope_session
-from mindroom.history.types import HistoryScope
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.llm.usage import Decoded
 from mindroom.session_storage.checkpoint import checkpoint_read_errors, retry_checkpoint_read
@@ -60,14 +55,12 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.delegation.cost import DirectChildRun
-    from mindroom.event_journal.approval_continuations import ApprovalContinuation
-    from mindroom.llm.runs import AnyRunRecord, ToolExecution
+    from mindroom.llm.runs import ToolExecution
     from mindroom.session_storage.store import ConversationStore
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 __all__ = [
     "ChildToolEvidence",
-    "cancel_approval_delegations",
     "confirmation_call_ids",
     "interrupt_child",
     "interrupt_stopped_child",
@@ -233,7 +226,7 @@ async def paused_for_approval(child: DelegationChild, config: Config, paths: Run
     run = await read_child_run(turn, config, paths)
     waits = [tool for tool in (run.tools or ()) if tool.is_paused] if run is not None else []
     paused = run is not None and run.status == RunStatus.paused and bool(waits)
-    return run if paused and not any(tool.external_execution_required for tool in waits) else None
+    return run if paused else None
 
 
 def confirmation_call_ids(run: RunRecord | None) -> frozenset[str]:
@@ -330,7 +323,6 @@ async def interrupt_child(  # noqa: C901 - persist the exact run before settling
         await settle_child_response(child, response, config=config, runtime_paths=runtime_paths)
         return response
     if response is not None and (not recovered or budget_stop is not None):
-        await _cancel_delegations(response, config=config, runtime_paths=runtime_paths, reason=reason)
 
         def persist(storage: ConversationStore) -> None:
             # The run exists; this rewrites its row through a stand-in session.
@@ -350,14 +342,12 @@ async def interrupt_child(  # noqa: C901 - persist the exact run before settling
                     and tool.requires_confirmation
                     and tool.confirmed is None
                     and tool.result is None
-                    and not tool.external_execution_required
                 ):
                     tool.never_started = True
                 if tool.is_paused:
                     tool.result = reason
                     tool.is_error = True
                 tool.requires_confirmation = False
-                tool.external_execution_required = False
             storage.save_run(stand_in, response, record_usage=record_usage)
 
         # The save runs in the parent's context; the child's run keeps its own stored cost, not the parent's.
@@ -379,67 +369,3 @@ async def interrupt_child(  # noqa: C901 - persist the exact run before settling
         interrupted_run=response,
     )
     return response
-
-
-async def _cancel_delegations(
-    response: AnyRunRecord,
-    *,
-    config: Config,
-    runtime_paths: RuntimePaths,
-    reason: str,
-) -> None:
-    """Cancel retained descendants without running any of their pending tools."""
-    state = DelegationState.from_metadata(response.metadata)
-    for child in state.children:
-        if child.status not in TERMINAL_CHILD_STATUSES:
-            await interrupt_child(child, config=config, runtime_paths=runtime_paths, reason=reason)
-    for pause_id, hook_state in state.hooks.items():
-        child = next((item for item in state.children if item.parent_requirement_id == pause_id), None)
-        await after_delegation(
-            hook_state,
-            config=config,
-            runtime_paths=runtime_paths,
-            result=child.result if child is not None else None,
-            error=asyncio.CancelledError(reason) if child is None or child.status == "cancelled" else None,
-        )
-    state.clear_pending()
-    if (response.metadata or {}).get(DELEGATION_STATE_KEY):
-        response.metadata = {**(response.metadata or {}), DELEGATION_STATE_KEY: state.to_dict()}
-
-
-async def cancel_approval_delegations(
-    continuation: ApprovalContinuation,
-    *,
-    config: Config,
-    runtime_paths: RuntimePaths,
-    reason: str,
-) -> None:
-    """Read the frozen root scope and settle its retained child waits on failure."""
-    config = delegation_storage_config(config, continuation.delegation_storage_bindings)
-    scope = continuation.history_scope
-    if scope is None:
-        if continuation.entity_kind == "team":
-            return
-        scope = HistoryScope(kind="agent", scope_id=continuation.entity_name)
-    if scope.kind == "agent" and continuation.entity_name not in config.agents:
-        return
-    storage, response = await run_session_storage_operation(
-        partial(
-            create_scope_session_storage,
-            scope=scope,
-            config=config,
-            runtime_paths=runtime_paths,
-            execution_identity=continuation.execution_identity,
-        ),
-        lambda opened: (opened, opened.get_run(continuation.run_id)),
-        session_id=continuation.session_id,
-    )
-    if response is not None and bool((response.metadata or {}).get(DELEGATION_STATE_KEY)):
-        await _cancel_delegations(response, config=config, runtime_paths=runtime_paths, reason=reason)
-        changes = {DELEGATION_STATE_KEY: (response.metadata or {})[DELEGATION_STATE_KEY]}
-        run_id = response.run_id
-        await run_session_storage_operation(
-            lambda: storage,
-            lambda opened: opened.patch_run_metadata(continuation.session_id, run_id, changes),
-            session_id=continuation.session_id,
-        )

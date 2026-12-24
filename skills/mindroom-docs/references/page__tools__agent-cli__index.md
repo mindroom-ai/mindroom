@@ -222,6 +222,7 @@ Run such a script as a [background job](https://docs.mindroom.chat/tools/agent-o
 ## Approvals, shells, and limits
 
 CLI calls follow the agent's existing approval rules and interactive questions, and an approval applies to the exact tool and arguments shown.
+In a minimal conversation, subagents started through the CLI run inside their call and are not offered tools that need approval.
 Each Bash command starts a fresh shell: workspace files persist, but shell variables and directory changes do not carry over.
 Use `bash(command=..., workdir=...)` to change directories for one call; relative paths start at the default command directory, as with [`run_shell_command`](https://docs.mindroom.chat/tools/execution-and-coding/#shell).
 Omit `tail` to let large output spill to a file when storage is writable.

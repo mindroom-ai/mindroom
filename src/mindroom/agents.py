@@ -929,14 +929,10 @@ def _apply_tool_approval_capability(
 ) -> AdaptedToolkit:
     """Apply the approval rules to the functions of ``adapted``, the toolkit ``toolkit`` was adapted to.
 
-    A caller with neither durable resume nor inline approval hides functions whose own rules or native
-    confirmation may ask, as well as alias-gated functions unless their approval alias explicitly opts into
-    non-resumable passthrough (wrapping those so only calls triggering approval rules are refused). Otherwise each
-    function an approval rule gates pauses the run for its approval, or, with ``approvals_as_jobs``, asks for it as
-    the first phase of its call's job when the call can become one. Without ``approvals_as_jobs`` the delegation
-    functions pause for their native driver, which owns the policy gate and the exact child wait; with it they are
-    ordinary calls whose subagents run as jobs. ``tools`` is the registry the toolkit was built from, whose approval
-    aliases let another function's rules gate its functions too.
+    Without approval support, hide functions that can ask for confirmation, including through an approval alias.
+    An alias that opts into non-resumable passthrough stays available but refuses calls that need approval.
+    When approvals are supported, a policy gate asks on the calling turn unless ``approvals_as_jobs`` lets the call
+    ask as its job's first phase. A subagent call's own approval stays with the calling turn.
     """
 
     def offered_non_resumable(function: ToolFunction, *, own_may_gate: bool, may_gate: bool) -> ToolFunction | None:
@@ -964,8 +960,6 @@ def _apply_tool_approval_capability(
         if not resumable and not inline_approval:
             return offered_non_resumable(function, own_may_gate=own_may_gate, may_gate=may_gate)
         delegation = is_delegation_function(function)
-        if delegation and resumable and not approvals_as_jobs:
-            return replace(function, gate=ToolGate.DELEGATION)
         # A function that asks for its own confirmation keeps it; a rule may gate any other.
         if function.gate is ToolGate.CONFIRM or not may_gate:
             return function
@@ -1316,7 +1310,7 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
     persona_tools = persona.tools if persona is not None else None
     hook_middleware = build_tool_hook_middleware(HookBindings(registry=plugins.hooks), config, runtime_paths)
     room_tools = turn_keeps_room_tools(execution_identity)
-    # Roomless resumes use inline gates because jobs and native delegation gates need a room.
+    # Roomless turns use inline approval because durable reply approval and jobs need a room.
     resumable = supports_native_tool_approval and room_tools
     inline_approval = inline_approval or (supports_native_tool_approval and not room_tools)
     detached = get_detached_requester_context()

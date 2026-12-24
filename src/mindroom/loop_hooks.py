@@ -42,7 +42,7 @@ from mindroom.delegation.lifecycle import (
     running_child_job_turn,
     running_child_run,
 )
-from mindroom.history.compaction_status import carry_live_compaction_request, settle_compaction_at_loop_end
+from mindroom.history.compaction_status import settle_compaction_at_loop_end
 from mindroom.history.context_gauge import ChildMeterLimits
 from mindroom.history.message_content import has_in_turn_fallback, prune_in_turn_tool_images
 from mindroom.history.mid_turn_compaction import mid_turn_compaction_hook
@@ -449,7 +449,6 @@ def _loop_hooks(  # noqa: C901 - composes independent optional hooks
         )
 
     return LoopHooks(
-        on_run_start=carry_live_compaction_request,
         before_request=tuple(before_request),
         rewrite_request=request_rewriter(turn, model, scope, history_settings, hook_agent, tool_hook_registry),
         stream_steer=_stream_steer if queued_notices and steering else None,

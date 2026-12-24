@@ -6,7 +6,7 @@ resume continues a paused one, so both run the leader the same way.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 from mindroom.agent_loop.spec import RunContext
@@ -24,7 +24,7 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.delegation.cost import SubagentCost
     from mindroom.history.tool_output_lookup import ToolOutputReader
-    from mindroom.history.types import HistoryScope, MidTurnCompactionRequest, PreparedHistoryState, ResolvedReplayPlan
+    from mindroom.history.types import PreparedHistoryState, ResolvedReplayPlan
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelRequest
     from mindroom.llm.runs import ProviderCalls, TeamRunRecord
@@ -39,9 +39,7 @@ if TYPE_CHECKING:
 class LeaderRun:
     """How the leader of ``built`` runs: where its run stores, its hooks, its request settings, and its model.
 
-    ``model_name`` is the configured model the team run uses, which its tool calls carry. Every run shares the
-    stored session's ``session_state`` with its tools, which the store writes back, and ``compaction_requests``
-    across ``start`` and ``resume`` so a member's mid-turn compaction request survives a delegation pause.
+    The run's tools use the configured ``model_name`` and share the stored session's state with the leader.
     """
 
     built: BuiltTeam
@@ -50,10 +48,7 @@ class LeaderRun:
     request_template: ModelRequest
     model_name: str
     tool_output_reader: ToolOutputReader
-    compaction_requests: dict[HistoryScope, MidTurnCompactionRequest] = field(default_factory=dict)
     on_usage_updated: TeamUsageHook | None = None
-    # Shared by start and same-turn resumes only; approval recovery constructs a new LeaderRun.
-    _member_tool_output_readers: dict[str, ToolOutputReader] = field(default_factory=dict, init=False, repr=False)
 
     def start(
         self,
@@ -76,14 +71,12 @@ class LeaderRun:
                 metadata=metadata,
                 history_scope=self.storage.scope,
                 model_name=self.model_name,
-                compaction_requests=self.compaction_requests,
                 tool_output_reader=self.tool_output_reader,
             ),
             hooks=self.hooks,
             persist=persist_into(records, self.storage, on_saved=acknowledge_saved_run),
             request_template=self.request_template,
             on_usage_updated=self.on_usage_updated,
-            member_tool_output_readers=self._member_tool_output_readers,
             prior_provider_calls=prior_provider_calls,
         )
 
@@ -105,7 +98,6 @@ class LeaderRun:
             user_id=user_id,
             model_name=self.model_name,
             history_scope=self.storage.scope,
-            compaction_requests=self.compaction_requests,
             tool_output_reader=self.tool_output_reader,
         )
         template = rebase_resumed_native_history(
@@ -126,7 +118,6 @@ class LeaderRun:
             persist=persist_into(records, self.storage, on_saved=acknowledge_saved_run),
             request_template=template,
             on_usage_updated=self.on_usage_updated,
-            member_tool_output_readers=self._member_tool_output_readers,
         )
 
 
